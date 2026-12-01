@@ -69,8 +69,8 @@ impl ProviderError {
                 return true;
             }
         }
-        // 2. HTTP 400 + message signature (Anthropic "prompt is too long", others).
-        if self.http_status == Some(400) {
+        // 2. HTTP 400 或流内 `response.failed`（无 HTTP 状态码）+ 经典超窗提示词特征。
+        if matches!(self.http_status, None | Some(400)) {
             let m = self.message.to_ascii_lowercase();
             const NEEDLES: [&str; 11] = [
                 "context length",

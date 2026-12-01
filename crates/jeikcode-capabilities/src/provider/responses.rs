@@ -178,25 +178,23 @@ impl LlmProvider for ResponsesProvider {
         let idle_timeout = self.cfg.idle_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
 
+        // 先在建流前完成 HTTP OPEN，使 400 超窗、429 限流与 5xx/传输异常直接作为
+        // `Err(ProviderError)` 返回给内核 `agent.rs`，从而触发硬超窗自动压缩自愈与统一重试。
+        let resp = open_responses_stream(
+            &client,
+            &url,
+            &body_bytes,
+            &signer,
+            &api_key,
+            &session_id,
+            &retry,
+            rate_limit_retry_owner,
+            open_timeout,
+        )
+        .await?;
+
         let s = async_stream::stream! {
             let mut dec = ResponsesSseDecoder::default();
-            let resp = match open_responses_stream(
-                &client,
-                &url,
-                &body_bytes,
-                &signer,
-                &api_key,
-                &session_id,
-                &retry,
-                rate_limit_retry_owner,
-                open_timeout,
-            ).await {
-                Ok(r) => r,
-                Err(e) => {
-                    yield StreamEvent::Error(e);
-                    return;
-                }
-            };
             let mut bytes = resp.bytes_stream();
             loop {
                 match tokio::time::timeout(idle_timeout, bytes.next()).await {
@@ -252,7 +250,6 @@ async fn open_responses_stream(
     rate_limit_retry_owner: jeikcode_kernel::provider::RateLimitRetryOwner,
     open_timeout: Duration,
 ) -> Result<reqwest::Response, ProviderError> {
-    let _ = rate_limit_retry_owner;
     let mut attempt = 1u32;
     loop {
         let http = client.get();
@@ -294,18 +291,32 @@ async fn open_responses_stream(
             Ok(resp) if resp.status().is_success() => return Ok(resp),
             Ok(resp) => {
                 let status = resp.status().as_u16();
-                let detail = resp.text().await.unwrap_or_default();
-                let retryable = status == 429 || (500..600).contains(&status);
-                if retryable && attempt < policy.max_attempts {
-                    tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
+                if retry::should_retry_open_status(status, rate_limit_retry_owner)
+                    && attempt < policy.max_attempts
+                {
+                    let wait = retry::parse_retry_after(resp.headers())
+                        .unwrap_or_else(|| retry::compute_backoff(attempt, policy));
+                    tokio::time::sleep(wait).await;
                     attempt += 1;
                     continue;
                 }
+                let retry_after_secs =
+                    retry::parse_retry_after(resp.headers()).map(|d| d.as_secs());
+                let detail = resp.text().await.unwrap_or_default();
+                let provider_code = serde_json::from_str::<Value>(&detail).ok().and_then(|v| {
+                    v.pointer("/error/code")
+                        .or_else(|| v.get("code"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
                 return Err(ProviderError {
-                    retryable,
+                    retryable: retry::is_retryable_status(status),
+                    resumable: false,
                     message: super::friendly_http_error(status, &detail),
                     http_status: Some(status),
-                    ..Default::default()
+                    code: provider_code,
+                    retry_after_secs,
                 });
             }
             Err(e) => {
@@ -325,6 +336,12 @@ async fn open_responses_stream(
     }
 }
 
+fn is_deepseek_responses(model: &str, base_url: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    let u = base_url.to_ascii_lowercase();
+    m.contains("deepseek") || u.contains("deepseek")
+}
+
 fn build_request_body(
     model: &str,
     messages: &[Message],
@@ -338,10 +355,11 @@ fn build_request_body(
     body.insert("model".into(), json!(model));
     body.insert(
         "input".into(),
-        json!(format_input(
+        json!(format_input_with_plain_reasoning(
             messages,
             cfg.supports_vision,
             policy == ReasoningPolicy::Include,
+            is_deepseek_responses(model, &cfg.base_url),
         )),
     );
     body.insert("stream".into(), json!(true));
@@ -437,7 +455,17 @@ fn build_request_body(
 
 /// Map kernel history onto Responses `input[]`. Consecutive user items merge into ONE
 /// user message with discrete content parts, aligning with Claude & Gemini.
+#[cfg(test)]
 fn format_input(messages: &[Message], supports_vision: bool, echo_reasoning: bool) -> Vec<Value> {
+    format_input_with_plain_reasoning(messages, supports_vision, echo_reasoning, true)
+}
+
+fn format_input_with_plain_reasoning(
+    messages: &[Message],
+    supports_vision: bool,
+    echo_reasoning: bool,
+    allow_plain_reasoning: bool,
+) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
         match m.role {
@@ -533,7 +561,11 @@ fn format_input(messages: &[Message], supports_vision: bool, echo_reasoning: boo
                             echoed_block = true;
                         }
                     }
-                    if !echoed_block {
+                    // 跨模型切换保护：标准 OpenAI/Grok Responses 端点只接受本厂商的加密密文块，
+                    // 拒绝无密文的 `reasoning_text`；且历史若携带其他厂商签名块（如 Anthropic/Gemini），
+                    // 绝不能退化拼装成 DeepSeek 明文推理块发往上游导致 400。
+                    let has_foreign_signed_blocks = !m.reasoning_blocks.is_empty() && !echoed_block;
+                    if !echoed_block && allow_plain_reasoning && !has_foreign_signed_blocks {
                         if let Some(reasoning) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
                             out.push(json!({
                                 "type": "reasoning",
@@ -870,9 +902,16 @@ impl ResponsesSseDecoder {
                     .and_then(Value::as_str)
                     .unwrap_or("responses error")
                     .to_string();
+                let code = v
+                    .pointer("/response/error/code")
+                    .or_else(|| v.pointer("/error/code"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 Some(vec![StreamEvent::Error(ProviderError {
                     retryable: false,
                     message: msg,
+                    code,
                     ..Default::default()
                 })])
             }
@@ -1391,5 +1430,63 @@ mod tests {
         assert!(body["reasoning"].get("max_tokens").is_none());
         assert_eq!(body["max_output_tokens"].as_u64(), Some(8192));
         assert!((body["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-4);
+    }
+
+    #[test]
+    fn openai_responses_drops_foreign_plain_and_signed_reasoning_on_model_switch() {
+        // 模拟 1M Claude/Gemini 会话切换到 272K OpenAI Responses：
+        // 外来厂商的推理文本与签名块不得拼装为无密文 `reasoning_text` 发往 OpenAI Responses。
+        let cfg = ResponsesConfig::new("k", "https://api.openai.com/v1", "gpt-5.4");
+        let mut from_claude = Message::assistant("answer", vec![]);
+        from_claude.reasoning = Some("claude thought".into());
+        from_claude.reasoning_blocks = vec![ReasoningBlock {
+            text: "claude thought".into(),
+            opaque: Some("sig_anthropic".into()),
+            provider: Some("anthropic".into()),
+            id: None,
+        }];
+        let mut from_plain = Message::assistant("answer2", vec![]);
+        from_plain.reasoning = Some("generic thought".into());
+
+        let body = build_request_body(
+            "gpt-5.4",
+            &[
+                Message::user("q1"),
+                from_claude,
+                Message::user("q2"),
+                from_plain,
+            ],
+            &[],
+            &ChatOptions::default(),
+            &cfg,
+            ReasoningPolicy::Include,
+            "sess-1",
+        );
+        let input = body["input"].as_array().unwrap();
+        assert!(
+            input.iter().all(|item| item["type"] != "reasoning"),
+            "OpenAI Responses must not emit foreign/plain reasoning items: {input:?}"
+        );
+    }
+
+    #[test]
+    fn sse_response_failed_preserves_context_length_exceeded_code() {
+        let mut dec = ResponsesSseDecoder::default();
+        let chunk = concat!(
+            "event: response.failed\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Your input exceeds the context window of this model.\"}}}\n\n",
+        );
+        let evs = dec.feed(chunk.as_bytes());
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            StreamEvent::Error(err) => {
+                assert_eq!(err.code.as_deref(), Some("context_length_exceeded"));
+                assert!(
+                    err.is_context_overflow(),
+                    "SSE response.failed overflow error must trigger kernel hard-overflow recovery"
+                );
+            }
+            other => panic!("expected StreamEvent::Error, got {other:?}"),
+        }
     }
 }

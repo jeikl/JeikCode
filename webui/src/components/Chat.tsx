@@ -9,7 +9,7 @@
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { InputHistory, canNavigateInputHistory, inputHistoryKey } from '../lib/inputHistory';
-import { resolveComposerEnterAction, resolveComposerEscapeAction, isMobileComposer, tailQueuedCard } from '../lib/composerShortcuts';
+import { resolveComposerEnterAction, resolveComposerEscapeAction, canEscapeRestoreLastTurn, isMobileComposer, tailQueuedCard } from '../lib/composerShortcuts';
 import { createTimelineFollow } from '../lib/timelineFollow';
 import { collapseComposerTextarea, resizeComposerTextarea } from '../lib/composerLayout';
 
@@ -328,6 +328,7 @@ import {
   mergeAuthoritativeTail,
   findCausalGap,
   isTerminalNoticeAlreadyExplained,
+  isErrorNoticeAlreadyRenderedForCurrentTurn,
   filterUnpersistedLocalNotices,
   mergeUnpersistedLocalNotices,
   type ChatRecoveryEvent,
@@ -913,13 +914,11 @@ export function Chat({
    */
   function confirmActivityIdleFromAuthority(sid: string, opts?: { ensureIdleWatch?: boolean }) {
     if (!sid) return;
-    const confirmGen = sessionGenerationRef.current;
     const confirmOp = currentOperationBySessionRef.current.get(sid) ?? null;
     void fetchRuntimeAuthority(sid)
       .then(({ runtime, running }) => {
-        if (sessionGenerationRef.current !== confirmGen) return;
-        // A newer operation owns the session now: this response belongs to the
-        // displaced turn and must not settle/arm the replacement.
+        // 仅当同一会话已换发更新回合（operation_id 变化）时才丢弃本次确认；
+        // 用户切换到其他会话（sessionGenerationRef 递增）时绝不能放弃清理，否则切回会残留假 busy。
         if ((currentOperationBySessionRef.current.get(sid) ?? null) !== confirmOp) return;
         if (activeIdRef.current === sid) {
           applyServerRuntime(sid, runtime ?? { running }, opts);
@@ -948,10 +947,10 @@ export function Chat({
     sessionWatchersRef.current.get(targetSid)?.abort();
     sessionWatchersRef.current.delete(targetSid);
     localActiveStreamsBySessionRef.current.delete(targetSid);
+    // 后台会话只能使用其自身的项目桶 hash，绝不能误借当前前台视图的 `viewedProjectHashRef`（多项目会串桶）。
     const ph =
       projectHashBySessionRef.current.get(targetSid) ||
-      viewedProjectHashRef.current ||
-      activeSession?.project_hash ||
+      (activeSession?.id === targetSid ? activeSession.project_hash : '') ||
       '';
     if (ph) void syncSessionCacheFromDisk(ph, targetSid);
   }
@@ -2947,7 +2946,9 @@ export function Chat({
 
     // Live reattach via event bus fan-out.
     const watchAbort = new AbortController();
-    detachedWatchAbortRef.current = watchAbort;
+    if (!opts?.background && activeIdRef.current === loadId) {
+      detachedWatchAbortRef.current = watchAbort;
+    }
     sessionWatchersRef.current.set(loadId, watchAbort);
     localActiveStreamsBySessionRef.current.set(loadId, {
       abortController: watchAbort,
@@ -2956,12 +2957,16 @@ export function Chat({
       watchOnly: true,
     });
 
+    const isForegroundPoll = activeIdRef.current === loadId;
     const effectiveProjectHash =
       projectHash ||
-      activeSession?.project_hash ||
-      viewedProjectHashRef.current ||
       projectHashBySessionRef.current.get(loadId) ||
+      (activeSession?.id === loadId ? activeSession.project_hash : '') ||
+      (isForegroundPoll ? (viewedProjectHashRef.current ?? '') : '') ||
       '';
+    if (effectiveProjectHash) {
+      projectHashBySessionRef.current.set(loadId, effectiveProjectHash);
+    }
 
     // 活跃会话切回对账：画布仅在本地为空时用快照垫底（避免滞后磁盘尾部覆盖在途内容）；
     // todo 清单则一律以服务端 TodoBoard 为准整表覆盖 —— 它与画布不同，不是磁盘快照，
@@ -3150,10 +3155,13 @@ export function Chat({
             if (activeIdRef.current === loadId) {
               setBusyAndClock(false);
               busyRef.current = false;
-            }
-            if (effectiveProjectHash) {
-              settleToIdleWatch(effectiveProjectHash, loadId, exitGen);
-              void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
+              if (effectiveProjectHash) {
+                settleToIdleWatch(effectiveProjectHash, loadId, exitGen);
+                void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
+              }
+            } else {
+              // 后台会话收尾绝不能调用前台结算路径污染当前正在运行的前台会话 busy/idleWatch。
+              settleBackgroundSessionFromAuthority(loadId);
             }
           });
       }
@@ -3188,9 +3196,11 @@ export function Chat({
             if (activeIdRef.current === loadId) {
               setBusyAndClock(false);
               busyRef.current = false;
+              settleToIdleWatch(effectiveProjectHash, loadId, sessionGenerationRef.current);
+              void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
+            } else {
+              settleBackgroundSessionFromAuthority(loadId);
             }
-            settleToIdleWatch(effectiveProjectHash, loadId, sessionGenerationRef.current);
-            void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
           }
         })
         .catch(() => {});
@@ -3272,14 +3282,32 @@ export function Chat({
       meta.revision > knownRevision;
     const hasCausalGap = revisionAdvanced || (canvas.length > 0 && !cachedHeadIsContiguous(canvas, diskOffset));
     const merged = hasCausalGap ? diskTail : mergeAuthoritativeTail(diskTail, canvas, diskOffset);
-    // 关键保全：若本地画布尾部持有尚未落盘的新提问（如「立即发送」刚画上的 bq 或本端在途 POST 提问），
-    // 即使上一回合由于停止/回溯导致了版本跃迁，也绝对不能把这颗属于新回合的提问气泡抹掉！
-    const unpersistedLocalUser = (() => {
-      const last = canvas[canvas.length - 1];
-      if (last && last.role === 'user' && !diskTail.some((d) => d.id === last.id)) {
-        return last;
+    // 关键保全：若本地画布尾部持有尚未落盘的新回合（无论是刚画上的乐观提问，还是已经开始流式吐字的
+    // `[新提问, 在途助手回复]` 尾巴），即使上一回合因为停止/回溯/压缩引起 revision 跃迁，
+    // 也绝不能把属于新回合的未落盘尾部整体抹回上一轮结束态！
+    const unpersistedLocalTail: Message[] = (() => {
+      let lastUserIdx = -1;
+      for (let i = canvas.length - 1; i >= 0; i -= 1) {
+        if (canvas[i]?.role === 'user') {
+          lastUserIdx = i;
+          break;
+        }
       }
-      return undefined;
+      if (lastUserIdx < 0) return [];
+      const lastUser = canvas[lastUserIdx]!;
+      const userCoveredOnDisk = diskTail.some(
+        (d) =>
+          (lastUser.id && (d.id === lastUser.id || d.clientInputId === lastUser.id)) ||
+          (lastUser.clientInputId &&
+            (d.id === lastUser.clientInputId || d.clientInputId === lastUser.clientInputId)),
+      );
+      if (userCoveredOnDisk) return [];
+      const trailing = canvas.slice(lastUserIdx);
+      const isTailUserOnly = trailing.length === 1;
+      if (isTailUserOnly || isLocalTurnInFlight(sid)) {
+        return trailing;
+      }
+      return [];
     })();
 
     // 保全本地尚未在磁盘落盘的系统命令通知（如 /compact 本地回退或尚在当前窗口的实时通知）：
@@ -3287,8 +3315,14 @@ export function Chat({
     const unpersistedLocalNotices = filterUnpersistedLocalNotices(canvas, diskTail);
 
     let clean = merged;
-    if (unpersistedLocalUser && !clean.some((m) => m.id === unpersistedLocalUser.id)) {
-      clean = [...clean, unpersistedLocalUser];
+    for (const row of unpersistedLocalTail) {
+      const exists =
+        (row.id && clean.some((m) => m.id === row.id || m.clientInputId === row.id)) ||
+        (row.clientInputId &&
+          clean.some((m) => m.id === row.clientInputId || m.clientInputId === row.clientInputId));
+      if (!exists) {
+        clean = [...clean, row];
+      }
     }
     clean = mergeUnpersistedLocalNotices(clean, unpersistedLocalNotices);
     messageCacheRef.current.set(sid, clean);
@@ -3509,9 +3543,14 @@ export function Chat({
    */
   const syncSessionCacheFromDisk = useCallback(async (hash: string, sid: string): Promise<boolean> => {
     if (!hash || !sid) return false;
-    // 上一回合的终态绝不能把旧磁盘尾部对账到本端正在发送的新回合上。
-    // 只认真正在收发的发送流：观察流条目断网后永不更新，不能拦住后台缓存自愈。
-    if (hasRunningLocalSend(sid)) return true;
+    // 单事件总线（RPC 202 + `/chat/watch`）模式下，在途回合由存活的观察流与运行态集合共同标识：
+    // 若本端有真实发送流或存活观察流正在推流本回合，拒绝非权威的中间态磁盘回读，防止旧快照抹掉新提问与流式正文。
+    // （当服务端确认空闲、收到终态或用户停止时，调用方会先清理运行态并中止 watcher，再触发对账。）
+    const liveWatcher = sessionWatchersRef.current.get(sid);
+    const activeLiveTurn =
+      Boolean(liveWatcher && !liveWatcher.signal.aborted) &&
+      (localTurnSessionsRef.current.has(sid) || backgroundRunningSessionsRef.current.has(sid));
+    if (hasRunningLocalSend(sid) || activeLiveTurn) return true;
     try {
       const todoEpochAtPull = todoLiveEpoch(sid);
       const detail = await pullSession({ projectHash: hash, sessionId: sid, mode: 'snapshot', limit: HISTORY_PAGE });
@@ -3663,58 +3702,72 @@ export function Chat({
     ) {
       return;
     }
+    const isForeground = activeIdRef.current === loadId;
     sessionWatchersRef.current.get(loadId)?.abort();
     sessionWatchersRef.current.delete(loadId);
     localActiveStreamsBySessionRef.current.delete(loadId);
     stopDetachedHistoryPoll(loadId);
-    pendingSelfEchoRef.current = [];
-    if (requestIdRef.current === loadId) requestIdRef.current = null;
-    // 观察结束回空闲:recovery 状态机复位,否则 allowSend/allowQueueDrain 会一直
-    // 停在 detached_active(false),输入框被锁住。
-    transitionChatRecovery({ type: 'authoritative_terminal' });
+    if (isForeground) {
+      pendingSelfEchoRef.current = [];
+      if (requestIdRef.current === loadId) requestIdRef.current = null;
+      // 观察结束回空闲:recovery 状态机复位,否则 allowSend/allowQueueDrain 会一直
+      // 停在 detached_active(false),输入框被锁住。
+      transitionChatRecovery({ type: 'authoritative_terminal' });
+    } else {
+      pendingSelfEchoBySessionRef.current.delete(loadId);
+    }
     backgroundRunningSessionsRef.current.delete(loadId);
     localTurnSessionsRef.current.delete(loadId);
     onTurnRunningChange?.(loadId, false);
-    setHistoryHint(null);
-    setBusyAndClock(false);
-    busyRef.current = false;
     markSessionTerminalSettled(loadId);
-    commitActiveTodosIntoLastAssistant();
+    if (isForeground) {
+      setHistoryHint(null);
+      setBusyAndClock(false);
+      busyRef.current = false;
+      commitActiveTodosIntoLastAssistant();
+    } else {
+      archiveBackgroundTodos(loadId);
+    }
     const currentOutline =
       turnOutlineBySessionRef.current.get(loadId) ??
-      (turnOutlineRef.current.length > 0 ? turnOutlineRef.current : []);
+      (isForeground && turnOutlineRef.current.length > 0 ? turnOutlineRef.current : []);
     // 回合结束进入待机：输入框上方已归档沉淀，持久化缓存写入 null，绝不残留脏待办。
     // 用 L1 全量画布 ∪ 当前窗口，避免温切换的 48 条窗口把更早历史从 L2 截断。
     const payload = canvasCachePayload(loadId);
-    commitCanvasCache(projectHash, loadId, {
-      messages: payload.messages,
-      todos: null,
-      turns: currentOutline,
-      tokenUsage: cachedTokenUsageFor(loadId),
-      historyOffset: payload.offset,
-      historyTotal: payload.total,
-      revision: cacheRevisionBySessionRef.current.get(loadId),
-      phase: 'terminal',
-      operationId: null,
-      lastSeq: null,
-    });
+    if (projectHash) {
+      commitCanvasCache(projectHash, loadId, {
+        messages: payload.messages,
+        todos: null,
+        turns: currentOutline,
+        tokenUsage: cachedTokenUsageFor(loadId),
+        historyOffset: payload.offset,
+        historyTotal: payload.total,
+        revision: cacheRevisionBySessionRef.current.get(loadId),
+        phase: 'terminal',
+        operationId: null,
+        lastSeq: null,
+      });
+    }
     // API turn 已落盘:通知 App 刷新侧栏(消息数/自动命名标题),新建会话才会出现。
     onTurnDone?.();
-    startIdleWatch(projectHash, loadId, loadGeneration);
+    // 只有前台当前正在查看的会话才允许挂载全局单槽 `idleWatchAbortRef`；
+    // 后台会话绝不能劫持前台的 idleWatch 或熄灭前台正在运行会话的 busy！
+    if (isForeground && projectHash) {
+      startIdleWatch(projectHash, loadId, loadGeneration);
+    }
     // 终态已到：磁盘已结算，强制对账一次，补回流里可能丢掉（或被去重吞掉）的尾段正文。
     // 但若队列里还有待发的 steer/queue，下一回合马上会被 drain 发出；此时先去
     // 对账旧磁盘会把新回合的乐观气泡/首个 loop 覆盖掉（用户气泡消失 + 新 loop
     // 被接到上一轮下面）。让新回合自己的终态再做一次权威对账。
-    const targetQueued =
-      loadId === activeIdRef.current
-        ? queuedRef.current
-        : (queuedBySessionRef.current.get(loadId) ?? []);
+    const targetQueued = isForeground
+      ? queuedRef.current
+      : (queuedBySessionRef.current.get(loadId) ?? []);
     const hasQueuedNextTurn = targetQueued.some(
       (item) => item.kind === 'queue' || item.kind === 'steer' || item.kind === 'steering',
     );
-    if (!hasQueuedNextTurn) {
+    if (!hasQueuedNextTurn && projectHash) {
       settleDiskCatchUp(projectHash, loadId);
-    } else {
+    } else if (projectHash) {
       // If the queued/steer turn never starts (or dies without a terminal),
       // recover the previous tail once it is safe. The callback re-checks
       // busy/local-turn, so a healthy new turn is never clobbered.
@@ -3990,21 +4043,29 @@ export function Chat({
         // revision 闸门判断；直接做一次定向磁盘尾部对账（通知/压缩边界）。
         if (event.type === 'display_appended') {
           const sid = event.session_id;
+          const isActive = activeIdRef.current === sid;
           const hash =
             projectHashBySessionRef.current.get(sid) ??
-            (sid === activeIdRef.current ? activeSession?.project_hash : undefined) ??
-            viewedProjectHashRef.current ??
+            (isActive ? activeSession?.project_hash : undefined) ??
+            (isActive ? viewedProjectHashRef.current : undefined) ??
             '';
           if (!hash) return;
-          if (activeIdRef.current === sid) {
+          if (isActive) {
             void syncSessionCacheFromDisk(hash, sid);
           } else {
-            messageCacheRef.current.delete(sid);
-            turnOutlineBySessionRef.current.delete(sid);
-            historyOffsetBySessionRef.current.delete(sid);
-            historyTotalBySessionRef.current.delete(sid);
-            hasOlderBySessionRef.current.delete(sid);
-            void deleteSessionCache(hash, sid);
+            // 后台会话正在运行时，绝对不能删除 L1 `messageCacheRef`：否则 `applyEventToSessionCache`
+            // 会在 `!msgs || msgs.length === 0` 处丢弃该会话后续所有流式帧；待后台结算时再统一对账。
+            const bgRunning =
+              backgroundRunningSessionsRef.current.has(sid) ||
+              localTurnSessionsRef.current.has(sid);
+            if (!bgRunning) {
+              messageCacheRef.current.delete(sid);
+              turnOutlineBySessionRef.current.delete(sid);
+              historyOffsetBySessionRef.current.delete(sid);
+              historyTotalBySessionRef.current.delete(sid);
+              hasOlderBySessionRef.current.delete(sid);
+              void deleteSessionCache(hash, sid);
+            }
           }
           return;
         }
@@ -4019,26 +4080,32 @@ export function Chat({
           // only cause flicker and can race a newer local edit.
           if (event.revision > 0 && event.revision === known) return;
           cacheRevisionBySessionRef.current.set(sid, event.revision);
+          const isActive = activeIdRef.current === sid;
           const hash =
             projectHashBySessionRef.current.get(sid) ??
-            (sid === activeIdRef.current ? activeSession?.project_hash : undefined) ??
-            viewedProjectHashRef.current ??
+            (isActive ? activeSession?.project_hash : undefined) ??
+            (isActive ? viewedProjectHashRef.current : undefined) ??
             '';
-          if (activeIdRef.current === sid) {
+          if (isActive) {
             // 前台：压缩完成/通知落盘也会走 mutation，必须立刻对齐磁盘尾部。
-            // `syncSessionCacheFromDisk` 自己会拒绝仍在本地发送的回合，因此
+            // `syncSessionCacheFromDisk` 自己会拒绝仍在本地发送/活跃推流的回合，因此
             // 不能再因为 `busyRef`（压缩期间同样为 true）而跳过。
             if (hash) void syncSessionCacheFromDisk(hash, sid);
           } else {
-            // 后台：丢掉可能已过期的 L1/L2 与派生大纲，下次切回走一次真拉取。
-            messageCacheRef.current.delete(sid);
-            // A deleted/rewritten branch must not survive in the rail cache:
-            // its indices point at rows that no longer exist.
-            turnOutlineBySessionRef.current.delete(sid);
-            historyOffsetBySessionRef.current.delete(sid);
-            historyTotalBySessionRef.current.delete(sid);
-            hasOlderBySessionRef.current.delete(sid);
-            if (hash) void deleteSessionCache(hash, sid);
+            // 后台：若仍在运行中，保留内存缓存以免后续流式帧全部被丢弃；空闲时再清掉过期缓存。
+            const bgRunning =
+              backgroundRunningSessionsRef.current.has(sid) ||
+              localTurnSessionsRef.current.has(sid);
+            if (!bgRunning) {
+              messageCacheRef.current.delete(sid);
+              // A deleted/rewritten branch must not survive in the rail cache:
+              // its indices point at rows that no longer exist.
+              turnOutlineBySessionRef.current.delete(sid);
+              historyOffsetBySessionRef.current.delete(sid);
+              historyTotalBySessionRef.current.delete(sid);
+              hasOlderBySessionRef.current.delete(sid);
+              if (hash) void deleteSessionCache(hash, sid);
+            }
           }
           return;
         }
@@ -4304,6 +4371,16 @@ export function Chat({
 
   /** Project hash for the session on screen, including before App metadata arrives. */
   const viewedProjectHashRef = useRef<string | null>(activeSession?.project_hash ?? null);
+  // 随当前会话与 `activeSession` 实时同步，切换工作目录进入空白新会话时立刻清空，
+  // 杜绝旧项目 A 的 hash 泄漏到项目 B 的新建/观察请求中。
+  viewedProjectHashRef.current =
+    sessionId == null
+      ? null
+      : activeSession?.id === sessionId
+        ? (activeSession.project_hash ?? projectHashBySessionRef.current.get(sessionId) ?? null)
+        : (projectHashBySessionRef.current.get(sessionId) ?? null);
+  /** 正在飞行中的后端停止请求（按会话索引），供紧随其后的编辑/截断/删除操作顺序等待，杜绝 Stop 与 Edit 竞态。 */
+  const stopInFlightPromiseRef = useRef<Map<string, Promise<void>>>(new Map());
   /** Last freshness signature we already parsed. Unchanged files are not read. */
   const freshnessSigRef = useRef('');
   /** Snapshot of a finished transcript. Ignore a leftover `state.running=true`
@@ -4377,6 +4454,15 @@ export function Chat({
         const prevHasOlder = historyOffsetRef.current > 0 || hasOlder;
         hasOlderBySessionRef.current.set(prevId, prevHasOlder);
       }
+      // 离开当前会话前先刷出 rAF 缓冲文本，再读取 `messagesRef.current` 写入缓存，
+      // 防止切走瞬间最后一批尚未绘制的流式文本被直接丢弃。
+      if (textRafRef.current != null) {
+        window.cancelAnimationFrame(textRafRef.current);
+        textRafRef.current = null;
+      }
+      flushPendingText();
+      pendingTextRef.current = [];
+      pendingTextSessionIdRef.current = null;
       const detachedController = abortRef.current;
       // Prefer the ref: disk settlement writes it immediately, while React
       // state can still be the longer partial canvas from before the turn ended.
@@ -4456,13 +4542,8 @@ export function Chat({
       } else if (prevId) {
         pendingSelfEchoBySessionRef.current.delete(prevId);
       }
-      if (textRafRef.current != null) {
-        window.cancelAnimationFrame(textRafRef.current);
-        textRafRef.current = null;
-      }
-      flushPendingText();
-      pendingTextRef.current = [];
-      pendingTextSessionIdRef.current = null;
+      // 切会话立刻清空旧会话的提问弹窗状态，防止 `onLiveReview` 瞬态把旧弹窗挂到新 sessionId 上。
+      setUserInputReq(null);
       activeIdRef.current = sessionId;
       canvasReadySessionIdRef.current = null;
       if (sessionId) {
@@ -4733,9 +4814,8 @@ export function Chat({
     if (cached && cached.length > 0) {
       loadedForRef.current = sessionId;
       const effectiveHash =
-        activeSession?.project_hash ||
+        (activeSession?.id === sessionId ? activeSession.project_hash : undefined) ||
         projectHashBySessionRef.current.get(sessionId) ||
-        viewedProjectHashRef.current ||
         '';
       if (effectiveHash) projectHashBySessionRef.current.set(sessionId, effectiveHash);
 
@@ -10290,7 +10370,6 @@ export function Chat({
           // is still running; keep the stop button until `/chat/active` confirms
           // the session is actually idle.
           const settleSid = event.session_id || doneSid;
-          const settleGen = sessionGenerationRef.current;
           const settleEpoch = bumpConfirmIdleEpoch(settleSid);
           const completedOpId = (event as { operation_id?: string }).operation_id;
           const expectedOpId = settleSid
@@ -10301,11 +10380,13 @@ export function Chat({
             (settleSid === activeIdRef.current ? activeSession?.project_hash : undefined) ||
             (settleSid === activeIdRef.current ? viewedProjectHashRef.current : undefined) ||
             '';
-          const isStaleConfirm = () =>
-            sessionGenerationRef.current !== settleGen ||
-            (Boolean(settleSid) && currentConfirmIdleEpoch(settleSid) !== settleEpoch);
+          const isSameSessionSuperseded = () =>
+            Boolean(settleSid) && currentConfirmIdleEpoch(settleSid) !== settleEpoch;
           const finishTerminal = () => {
-            if (isStaleConfirm()) return;
+            // 仅当同一会话已经开启新回合（confirmIdleEpoch 变化）时放弃收尾；
+            // 若只是用户切去了别的会话（sessionGenerationRef 变化），仍必须把该会话的运行态
+            // 清理干净，否则切回该已完成会话时会误判 `destRunning === true` 残留假 busy。
+            if (isSameSessionSuperseded()) return;
             if (settleSid) {
               localTurnSessionsRef.current.delete(settleSid);
               backgroundRunningSessionsRef.current.delete(settleSid);
@@ -10320,7 +10401,7 @@ export function Chat({
             markTurnTerminal(settleSid);
             if (settleSid) {
               markSessionTerminalSettled(settleSid);
-              settleToIdleWatch(settleHash, settleSid, settleGen);
+              settleToIdleWatch(settleHash, settleSid, sessionGenerationRef.current);
             }
           };
           if (!settleSid) {
@@ -10330,26 +10411,26 @@ export function Chat({
             // `/loop`·`/goal` 控制器。只看 `/chat/active` 会在 loop 的 wakeup
             // 间隙误判空闲，把运行态熄灭（只能刷新恢复）。
             const ensureLiveWatcherOnContinuation = () => {
-              if (isStaleConfirm() || isSessionInManualStopGuard(settleSid)) return;
+              if (isSameSessionSuperseded() || isSessionInManualStopGuard(settleSid)) return;
               const w = sessionWatchersRef.current.get(settleSid);
               const wAlive = !!w && !w.signal.aborted;
               const hasFgPost =
                 activeIdRef.current === settleSid &&
                 (abortRef.current !== null || activeStreamRequestIdRef.current !== null);
               if (!wAlive && !hasFgPost && settleHash) {
-                startDetachedHistoryPoll(settleHash, settleSid, settleGen, {
+                startDetachedHistoryPoll(settleHash, settleSid, sessionGenerationRef.current, {
                   background: activeIdRef.current !== settleSid,
                 });
               }
             };
             const shutdownRetryDelaysMs = [150, 300, 600, 1000, 1500, 2000];
             const confirmIdle = (retryIdx: number) => {
-              if (isStaleConfirm()) return;
+              if (isSameSessionSuperseded()) return;
               const attemptsLeft = shutdownRetryDelaysMs.length - retryIdx;
               const delayMs = shutdownRetryDelaysMs[retryIdx] ?? 2000;
               void getChatRuntime(settleSid)
                 .then((runtime) => {
-                  if (isStaleConfirm()) return;
+                  if (isSameSessionSuperseded()) return;
                   const action = resolveDoneConfirmation({
                     runtime,
                     completedOperationId: completedOpId,
@@ -10362,14 +10443,20 @@ export function Chat({
                     return;
                   }
                   if (action === 'wait_controller') {
-                    // /loop 或 /goal 处于轮次间隔等待期：收掉旧回合的运行中标记并保持被动 idleWatch，
-                    // 绝不能再起 DetachedHistoryPoll（否则会把刚刚结束的这轮再重放卡死）。
+                    // /loop 或 /goal 处于轮次间隔等待期：收掉旧回合的运行中标记并清空前台 busy，
+                    // 保持被动 idleWatch，避免残留假 busy 导致按 Esc 误撤回已完成的轮次。
                     localTurnSessionsRef.current.delete(settleSid);
                     backgroundRunningSessionsRef.current.delete(settleSid);
+                    onTurnRunningChange?.(settleSid, false);
+                    setSessionCompacting(settleSid, false);
+                    if (settleSid === activeIdRef.current) {
+                      setBusyAndClock(false);
+                      busyRef.current = false;
+                    }
                     markTurnTerminal(settleSid);
                     markSessionTerminalSettled(settleSid);
-                    if (settleHash) {
-                      startIdleWatch(settleHash, settleSid, settleGen);
+                    if (settleHash && settleSid === activeIdRef.current) {
+                      startIdleWatch(settleHash, settleSid, sessionGenerationRef.current);
                     }
                     return;
                   }
@@ -10383,7 +10470,7 @@ export function Chat({
                   // 旧 daemon 没有 /chat/runtime：退回 /chat/active 的既有口径。
                   void getActiveChatSessions()
                     .then((actives) => {
-                      if (isStaleConfirm()) return;
+                      if (isSameSessionSuperseded()) return;
                       if (actives.includes(settleSid) && !isSessionInManualStopGuard(settleSid)) {
                         if (attemptsLeft > 0) {
                           window.setTimeout(() => confirmIdle(retryIdx + 1), delayMs);
@@ -10393,7 +10480,7 @@ export function Chat({
                       finishTerminal();
                     })
                     .catch(() => {
-                      if (!isStaleConfirm()) finishTerminal();
+                      if (!isSameSessionSuperseded()) finishTerminal();
                     });
                 });
             };
@@ -10592,15 +10679,9 @@ export function Chat({
             (activeIdRef.current
               ? turnUserAnchorBySessionRef.current.get(activeIdRef.current)
               : undefined);
-          const alreadySettledError = messagesRef.current.some((m) =>
-            m.parts.some(
-              (p) =>
-                p.kind === 'notice' &&
-                ((p.severity === 'error' &&
-                  p.status === 'settled' &&
-                  (!anchor || !p.anchorMessageId || p.anchorMessageId === anchor)) ||
-                  (!!event.message && !!p.text && p.text.includes(event.message))),
-            ),
+          const alreadySettledError = isErrorNoticeAlreadyRenderedForCurrentTurn(
+            messagesRef.current,
+            { message: event.message, anchor },
           );
           if (!alreadySettledError) {
             const anchorIsUser =
@@ -11385,20 +11466,28 @@ export function Chat({
           if (!turnArmedAtRef.current.has(effectiveSid)) {
             armTurn(effectiveSid);
           }
-        } else if (!messageCacheRef.current.has(effectiveSid)) {
-          // 切走后缓存可能还是空的（落地页首发后立刻切走，切换块因 prevId 为空未落盘）。
-          // 用本轮的乐观提问补一个起点，否则 applyEventToSessionCache 会把后续推流帧整体丢弃。
-          messageCacheRef.current.set(effectiveSid, [
-            {
-              role: 'user' as const,
-              parts: [{ kind: 'text' as const, text }],
-              images: images.length ? images : undefined,
-              ts: now,
-              // 右栏锚点身份 = 绝对下标；新会话的首条提问下标为 0。
-              sourceIndex: historyTotalBySessionRef.current.get(effectiveSid) ?? 0,
-            },
-            { role: 'assistant' as const, parts: [] },
-          ]);
+        } else {
+          // 用户在 POST 飞行期间切走了视图：必须把该会话纳入后台运行集合并挂起完成看门狗，
+          // 否则 `startDetachedHistoryPoll` 的循环条件会立刻退出，导致后台丢流。
+          backgroundRunningSessionsRef.current.add(effectiveSid);
+          ensureBackgroundFinishWatch();
+          if (!messageCacheRef.current.has(effectiveSid)) {
+            // 切走后缓存可能还是空的（落地页首发后立刻切走，切换块因 prevId 为空未落盘）。
+            // 用带完整 `id` / `clientInputId` 的乐观提问补起点，避免后续推流帧丢弃或对账重复。
+            messageCacheRef.current.set(effectiveSid, [
+              {
+                role: 'user' as const,
+                id: requestId,
+                clientInputId: requestId,
+                parts: [{ kind: 'text' as const, text }],
+                images: images.length ? images : undefined,
+                ts: now,
+                // 右栏锚点身份 = 绝对下标；新会话的首条提问下标为 0。
+                sourceIndex: historyTotalBySessionRef.current.get(effectiveSid) ?? 0,
+              },
+              { role: 'assistant' as const, parts: [] },
+            ]);
+          }
         }
         onSessionId(effectiveSid, { claimView: stillViewingTurn });
         onTurnRunningChange?.(effectiveSid, true);
@@ -11410,9 +11499,9 @@ export function Chat({
       // 单事件总线架构：提问由后端承认（202 Accepted）并自动发布至广播总线，
       // 前端统一由 watchChatSession 接收全量实时事件与回放，彻底杜绝双流竞态。
       const currentProjectHash =
-        activeSession?.project_hash ||
-        viewedProjectHashRef.current ||
         (effectiveSid ? projectHashBySessionRef.current.get(effectiveSid) : undefined) ||
+        (effectiveSid && activeSession?.id === effectiveSid ? activeSession.project_hash : undefined) ||
+        (stillViewingTurn ? viewedProjectHashRef.current : undefined) ||
         '';
       if (effectiveSid) {
         startDetachedHistoryPoll(currentProjectHash, effectiveSid, sessionGenerationRef.current, {
@@ -11906,8 +11995,8 @@ export function Chat({
     opts?: { silentFailure?: boolean },
   ): Promise<boolean> {
     if (q.kind !== 'queue') return false;
-    // request id is an admission alias before session_assigned lands on a new chat.
-    const sid = sessionId ?? activeIdRef.current ?? requestIdRef.current;
+    // 与 `setQueued` 保持一致优先读 `activeIdRef.current`，避免切换会话瞬态把转向发往旧 sessionId。
+    const sid = activeIdRef.current ?? sessionId ?? requestIdRef.current;
     if (sid) {
       recordUserSteer(sid);
     }
@@ -12625,6 +12714,11 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        // 若刚点击过「停止」，先等待后端停止彻底落盘再发改写请求，避免早停与改写竞态。
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         try {
           await patchSessionMessage(effectiveHash, sid, targetIndex, {
             text: newText,
@@ -12725,6 +12819,12 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        // 若用户在发消息 2–3s 后点击「停止」并紧接着编辑提交，先等待后端 stop 完成释放与落盘，
+        // 避免 truncate 与正在收尾的旧回合并发交错。
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         try {
           const result = await truncateSession(effectiveHash, sid, {
             target_index: targetIndex,
@@ -12750,22 +12850,30 @@ export function Chat({
         resyncTodosAfterMutation(sid);
         clearFutureInputsAfterRewrite(sid);
         clearStreamCursor(sid);
+        // 每次回溯重发必须铸造全新 `requestId`，绝不复用已被 `truncate(inclusive=false)` 删掉的旧 id：
+        // 1. 避免后端 `display.jsonl` 的 `admitted_prompt_ids` 幂等去重把新提问吞掉；
+        // 2. 让前端对账明确区分被删旧行与新重发提问，防止 `SessionMutated` 拉盘抹掉用户气泡。
+        const nextRequestId = randomUUID();
         // 乐观截断：画布与内存缓存同步截断！
         const targetMatches = (m: Message): boolean =>
           targetMsg?.id
             ? m.id === targetMsg.id || m.clientInputId === targetMsg.id
             : m.sourceIndex === targetIndex;
-        // 原地改写该提问正文并保留（inclusive: true），绝不将首问截断成空数组 [] 导致落地页闪烁！
+        // 原地改写该提问正文并赋予全新身份（inclusive: true），绝不将首问截断成空数组 [] 导致落地页闪烁！
         setMessages({
           type: 'replace_match',
           match: targetMatches,
           update: (row) => ({
             ...row,
+            id: nextRequestId,
+            clientInputId: nextRequestId,
             parts: [{ kind: 'text', text: newText }],
             images: newImages.length ? newImages : undefined,
           }),
         });
-        setMessages({ type: 'truncate_match', match: targetMatches, inclusive: true });
+        const newTargetMatches = (m: Message): boolean =>
+          m.id === nextRequestId || m.clientInputId === nextRequestId || m.sourceIndex === targetIndex;
+        setMessages({ type: 'truncate_match', match: newTargetMatches, inclusive: true });
         const editedLabel = compactTurnNavText(
           stripSteerEnvelopeForDisplay(stripInjectedRemindersForDisplay(newText)),
         );
@@ -12774,7 +12882,11 @@ export function Chat({
           : (turnOutlineBySessionRef.current.get(sid) ?? []);
         const filteredTurns = baseOutline
           .filter((t) => t.index <= sourceIndex)
-          .map((t) => (t.index === sourceIndex || (targetMsg?.id && t.id === targetMsg.id) ? { ...t, label: editedLabel } : t));
+          .map((t) =>
+            t.index === sourceIndex || (targetMsg?.id && t.id === targetMsg.id)
+              ? { ...t, id: nextRequestId, label: editedLabel }
+              : t,
+          );
         // The rollback is destructive: never re-commit the pre-rollback canvas
         // under the new revision. A cold reader is correct; force this tab to
         // reconcile with disk instead of marking the stale cache authoritative.
@@ -12785,11 +12897,11 @@ export function Chat({
         setEditingSourceIndex(null);
         setBubbleEditDraft(null);
         clearBubbleEditDraft(sid);
-        // 提问已在画布上就绪，直接向后端发送新一轮
+        // 提问已在画布上就绪，直接向后端发送新一轮（携带全新身份 `nextRequestId`）
         window.setTimeout(() => {
           void deliver(newText, newImages, modeState.confirmedMode, undefined, tempModel, {
             alreadyOnCanvas: true,
-            requestId: targetMsg?.id,
+            requestId: nextRequestId,
           });
         }, 50);
       },
@@ -12825,6 +12937,10 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         let missing = false;
         try {
           // Deleting a USER message is branch deletion: the prompt and every
@@ -12914,6 +13030,10 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         let mutationRevision: number | undefined;
         try {
           const result = await truncateSession(effectiveHash, sid, {
@@ -13015,6 +13135,10 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         let missing = false;
         try {
           const result = await deleteSessionMessage(effectiveHash, sid, resolvedIndex, {
@@ -13350,11 +13474,31 @@ export function Chat({
       showToast(t('chat.detachedStopped'), 'info');
     }
 
+    const stopTask = (async () => {
+      try {
+        await stopRunningTurn(currentSid, requestAlias);
+      } catch (error) {
+        pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
+      }
+    })();
+    if (currentSid) stopInFlightPromiseRef.current.set(currentSid, stopTask);
+    if (requestAlias && requestAlias !== currentSid) {
+      stopInFlightPromiseRef.current.set(requestAlias, stopTask);
+    }
+
     try {
-      await stopRunningTurn(currentSid, requestAlias);
-    } catch (error) {
-      pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
+      await stopTask;
     } finally {
+      if (currentSid && stopInFlightPromiseRef.current.get(currentSid) === stopTask) {
+        stopInFlightPromiseRef.current.delete(currentSid);
+      }
+      if (
+        requestAlias &&
+        requestAlias !== currentSid &&
+        stopInFlightPromiseRef.current.get(requestAlias) === stopTask
+      ) {
+        stopInFlightPromiseRef.current.delete(requestAlias);
+      }
       finalizePendingToolsOnCanvas();
       const superseded = stopWasSuperseded();
       // 强制确保终态归位，防止任何意外残留状态；但新回合已经接管时不能抹掉它的运行态。
@@ -13398,6 +13542,7 @@ export function Chat({
 
   /**
    * 纯播放状态下按 Esc 取消：停止当前回合，并将本轮用户消息（正文/转向消息及附件）无损回落到输入框。
+   * 安全不变量：绝不撤回已经完成的整轮对话（先验画布完成态 + 后端 `/chat/runtime` 权威核验）。
    */
   async function handleStopAndRestoreLastUserMessage() {
     const currentMsgs = messagesRef.current;
@@ -13413,6 +13558,28 @@ export function Chat({
       return;
     }
 
+    const sid = activeIdRef.current || sessionId || activeSession?.id;
+    // 防误撤回第一道防线：若最后一轮已出现带完成耗时的助手回复，直接停止而不删历史。
+    if (!canEscapeRestoreLastTurn(currentMsgs)) {
+      await handleStop();
+      return;
+    }
+    // 防误撤回第二道防线：若本端无在途 POST 且未在交接保护期，先向服务端核实回合确在运行；
+    // 若服务端已空闲（仅残留假 busy），只收尾状态，绝不截断已完成的对话。
+    if (sid && !hasRunningLocalSend(sid) && !isSessionTurnHandoverProtected(sid)) {
+      const stillRunning = await getChatRuntime(sid)
+        .then((runtime) => serverRuntimeRunning(runtime))
+        .catch(() => true);
+      if (!canEscapeRestoreLastTurn(messagesRef.current, { serverRunning: stillRunning })) {
+        settleSessionRunningState(sid);
+        if (activeIdRef.current === sid) {
+          setBusyAndClock(false);
+          busyRef.current = false;
+        }
+        return;
+      }
+    }
+
     const lastUserMsg = currentMsgs[lastUserIdx];
     const userText = stripSteerEnvelopeForDisplay(messageText(lastUserMsg));
     const userImages = lastUserMsg.images ?? [];
@@ -13426,11 +13593,10 @@ export function Chat({
     messagesRef.current = rolledBackMsgs;
     setMessages({ type: 'replace', rows: rolledBackMsgs });
 
-    const sid = activeIdRef.current || sessionId || activeSession?.id;
     const effectiveHash =
       projectHashBySessionRef.current.get(sid || '') ||
+      (activeSession?.id === sid ? activeSession?.project_hash : undefined) ||
       viewedProjectHashRef.current ||
-      activeSession?.project_hash ||
       '';
     if (sid && effectiveHash) {
       // 回落到输入框 = 物理回退这一轮：清单回退到这些动作发生之前（不是全清）。

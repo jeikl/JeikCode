@@ -1279,6 +1279,21 @@ function matchesTerminalEventPrefix(stopReason: string | undefined, eventId: str
 }
 
 /**
+ * 截取“当前回合尾部”消息切片（从最后一条 `role === 'user'` 提问开始往后）。
+ * 历史较早回合遗留的错误通知绝不能跨回合屏蔽当前轮次的新错误或未完成提示。
+ */
+function currentTurnMessagesForNoticeCheck(
+  messages: TerminalNoticeMessageLike[],
+): TerminalNoticeMessageLike[] {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') {
+      return messages.slice(i);
+    }
+  }
+  return messages;
+}
+
+/**
  * Determine across all 11 locales whether the terminal reason in a `done` event
  * has already been surfaced by a settled, causally-anchored notice card.
  */
@@ -1287,15 +1302,17 @@ export function isTerminalNoticeAlreadyExplained(
   opts: { stopReason?: string; detail?: string; noticeAnchor?: string },
 ): boolean {
   const { stopReason, detail, noticeAnchor } = opts;
-  return messages.some((message) =>
+  const currentTurn = currentTurnMessagesForNoticeCheck(messages);
+  return currentTurn.some((message) =>
     message.parts.some((part) => {
       if (part.kind === 'rate_limited') {
         return stopReason === 'rate_limited';
       }
       if (part.kind !== 'notice') return false;
-      const anchorMatches =
-        !noticeAnchor || !part.anchorMessageId || part.anchorMessageId === noticeAnchor;
-      if (detail && part.text && part.text.includes(detail)) {
+      const anchorMatches = noticeAnchor
+        ? part.anchorMessageId === noticeAnchor || !part.anchorMessageId
+        : true;
+      if (detail && part.text && part.text.includes(detail) && anchorMatches) {
         return true;
       }
       if (part.severity === 'error' && part.status === 'settled' && anchorMatches) {
@@ -1307,6 +1324,33 @@ export function isTerminalNoticeAlreadyExplained(
         typeof part.eventId === 'string' &&
         matchesTerminalEventPrefix(stopReason, part.eventId)
       ) {
+        return true;
+      }
+      return false;
+    }),
+  );
+}
+
+/**
+ * 判定当前回合是否已渲染过等价的已结算错误通知，仅检查当前回合（最后一条用户提问之后），
+ * 防止旧会话历史中遗留的无锚点错误或同类错误把当前新失败静默吞掉。
+ */
+export function isErrorNoticeAlreadyRenderedForCurrentTurn(
+  messages: TerminalNoticeMessageLike[],
+  opts: { message?: string; anchor?: string },
+): boolean {
+  const { message: errMessage, anchor } = opts;
+  const currentTurn = currentTurnMessagesForNoticeCheck(messages);
+  return currentTurn.some((m) =>
+    m.parts.some((p) => {
+      if (p.kind !== 'notice') return false;
+      const anchorMatches = anchor
+        ? p.anchorMessageId === anchor || !p.anchorMessageId
+        : true;
+      if (p.severity === 'error' && p.status === 'settled' && anchorMatches) {
+        return true;
+      }
+      if (errMessage && p.text && p.text.includes(errMessage) && anchorMatches) {
         return true;
       }
       return false;

@@ -151,24 +151,23 @@ impl LlmProvider for GeminiProvider {
         let session_id = self.session_id.get().cloned().unwrap_or_default();
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
 
+        // 先在建流前完成 HTTP OPEN，使 400 超窗、429 限流与瞬时故障作为 `Err(ProviderError)`
+        // 返回给内核，恢复硬超窗自动压缩与统一重试链路。
+        let resp = open_stream(
+            &client.get(),
+            &url,
+            &body,
+            &api_key,
+            &session_id,
+            &policy,
+            rate_limit_retry_owner,
+            open_timeout,
+        )
+        .await?;
+
         let s = async_stream::stream! {
             // 重试调度已统一到内核；本层只发一次流并上报失败分类。
-            let resp = match open_stream(
-                &client.get(),
-                &url,
-                &body,
-                &api_key,
-                &session_id,
-                &policy,
-                rate_limit_retry_owner,
-                open_timeout,
-            ).await {
-                Ok(r) => r,
-                Err(e) => {
-                    yield StreamEvent::Error(e);
-                    return;
-                }
-            };
+            let resp = resp;
 
             loop {
                 let mut dec = GeminiSseDecoder::default();

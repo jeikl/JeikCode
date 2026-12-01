@@ -4326,6 +4326,47 @@ impl RunningAgent {
                                 .await;
                             return;
                         }
+                        // 部分上游（如 Responses API 的 `response.failed` SSE 事件）会在 HTTP 200
+                        // 开流后、输出任何内容前通过流内错误上报 `context_length_exceeded`。
+                        // 尚未输出任何可见内容时复用硬超窗压缩自愈阶梯重发本轮。
+                        if !saw_stream_content
+                            && self.compaction.is_enabled()
+                            && e.is_context_overflow()
+                            && overflow_attempt < MAX_OVERFLOW_ATTEMPTS
+                        {
+                            let ov_round = round as u32;
+                            let ov_attempt = u32::from(overflow_attempt) + 1;
+                            let overflow_event_id =
+                                format!("overflow:{}:r{round}", turn_ctx.turn_id);
+                            self.emit_system_notice(
+                                convo,
+                                &turn_ctx,
+                                &mut notice_revisions,
+                                &mut notice_anchors,
+                                overflow_event_id.clone(),
+                                NoticeKind::Warning,
+                                NoticeSeverity::Warning,
+                                NoticeStatus::Active,
+                                i18n::format_agent_context_overflow(ov_round, ov_attempt),
+                                None,
+                                false,
+                            )
+                            .await;
+                            active_overflow_notice =
+                                Some((overflow_event_id, ov_round, ov_attempt));
+                            let _ = self
+                                .run_compaction(
+                                    convo,
+                                    CompactTrigger::Overflow {
+                                        attempt: overflow_attempt,
+                                    },
+                                    Some(&turn_ctx),
+                                )
+                                .await;
+                            overflow_attempt += 1;
+                            retry_this_round = true;
+                            break;
+                        }
                         // 已开流后断流：按统一阶梯接续。已经产出的内容原样保留，
                         // 下一次请求把它作为 assistant 前缀带上（新气泡继续写）；
                         // 没拼完的工具调用从未进入 `pending_calls`，天然被丢弃。
@@ -8584,5 +8625,118 @@ mod synthetic_send_tests {
             "noop on tier 0/1 must escalate through tier 2 instead of aborting early"
         );
         assert_eq!(committed_epochs, 1);
+    }
+
+    #[tokio::test]
+    async fn stream_error_context_overflow_before_content_recovers_via_compaction() {
+        use crate::stream::ProviderError;
+        use crate::tool::ToolDef;
+        use futures::stream::BoxStream;
+        use std::sync::atomic::AtomicUsize;
+
+        struct SseOverflowOnceProvider {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for SseOverflowOnceProvider {
+            fn model_name(&self) -> &str {
+                "gpt-5.4"
+            }
+
+            fn context_window(&self) -> u32 {
+                272_000
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(
+                        futures::stream::iter(vec![StreamEvent::Error(ProviderError {
+                            retryable: false,
+                            resumable: false,
+                            message: "Your input exceeds the context window of this model.".into(),
+                            http_status: None,
+                            code: Some("context_length_exceeded".into()),
+                            retry_after_secs: None,
+                        })])
+                        .boxed(),
+                    )
+                } else {
+                    Ok(futures::stream::iter(vec![
+                        StreamEvent::TextDelta("recovered after compact".into()),
+                        StreamEvent::Done { truncated: false },
+                    ])
+                    .boxed())
+                }
+            }
+        }
+
+        struct OverflowDrainStrategy;
+
+        #[async_trait::async_trait]
+        impl CompactionStrategy for OverflowDrainStrategy {
+            async fn plan(&self, view: &CompactionView<'_>) -> CompactionPlan {
+                if matches!(view.trigger, CompactTrigger::Overflow { .. })
+                    && view.messages.len() > view.sacred_floor + 1
+                {
+                    return CompactionPlan {
+                        drain_from: view.sacred_floor,
+                        drain_to: view.messages.len() - 1,
+                        summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
+                        rewrites: vec![],
+                        resume_note: None,
+                    };
+                }
+                CompactionPlan::noop()
+            }
+        }
+
+        let provider = Arc::new(SseOverflowOnceProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let snapshot = SessionSnapshot::new(vec![
+            Message::system("sys"),
+            Message::user("first"),
+            Message::assistant("big history ".repeat(200), vec![]),
+        ]);
+        let mut handle = Agent::builder()
+            .provider(provider.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot)
+            .compaction(Arc::new(OverflowDrainStrategy))
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "next".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut text = String::new();
+        let mut stop_reason = None;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::TextDelta(t) => text.push_str(&t),
+                AgentEvent::TurnComplete { reason } => {
+                    stop_reason = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(stop_reason, Some(StopReason::Stopped));
+        assert_eq!(text, "recovered after compact");
     }
 }

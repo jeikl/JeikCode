@@ -47,6 +47,7 @@ import {
   userTextsMatch,
   findPendingSelfEchoIndex,
   isTerminalNoticeAlreadyExplained,
+  isErrorNoticeAlreadyRenderedForCurrentTurn,
   noticeAlreadyPresentInMessages,
   filterUnpersistedLocalNotices,
   mergeUnpersistedLocalNotices,
@@ -1409,5 +1410,78 @@ test('mergeUnpersistedLocalNotices 按锚点就位并丢弃窗口外历史通知
     ['u-14', 'a-14-msg', 'compact:epoch:16', 'a-14-tail', 'compact:local:current'],
   );
 });
+
+test('旧会话历史轮次的错误通知不得吞掉当前新回合的报错或未完成提示 (#106)', () => {
+  const msgs = [
+    { id: 'u-1', role: 'user', parts: [{ kind: 'text', text: '历史提问' }] },
+    {
+      id: 'err-old-1',
+      role: 'system',
+      parts: [
+        {
+          kind: 'notice',
+          eventId: 'err-old:1',
+          severity: 'error',
+          status: 'settled',
+          // 旧版无 anchorMessageId 的历史错误，或相同报错文本
+          text: 'HTTP 400: context_length_exceeded',
+        },
+      ],
+    },
+    { id: 'u-2', role: 'user', parts: [{ kind: 'text', text: '这个可以卸载吗?' }] },
+  ];
+
+  // 新回合 u-2 尚未渲染任何错误卡：绝不能因为 u-1 历史存在旧错误就把新报错静默屏蔽
+  assert.equal(
+    isErrorNoticeAlreadyRenderedForCurrentTurn(msgs, {
+      message: 'HTTP 400: context_length_exceeded',
+      anchor: 'u-2',
+    }),
+    false,
+  );
+  assert.equal(
+    isTerminalNoticeAlreadyExplained(msgs, {
+      stopReason: 'provider_error',
+      detail: 'HTTP 400: context_length_exceeded',
+      noticeAnchor: 'u-2',
+    }),
+    false,
+  );
+
+  // 当前回合 u-2 自己渲染了已结算错误卡后，才抑制同一回合的重复兜底提示
+  const withCurrentErr = [
+    ...msgs,
+    {
+      id: 'err-cur-2',
+      role: 'system',
+      parts: [
+        {
+          kind: 'notice',
+          eventId: 'err-open:2:r1',
+          severity: 'error',
+          status: 'settled',
+          anchorMessageId: 'u-2',
+          text: 'HTTP 400: context_length_exceeded',
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    isErrorNoticeAlreadyRenderedForCurrentTurn(withCurrentErr, {
+      message: 'HTTP 400: context_length_exceeded',
+      anchor: 'u-2',
+    }),
+    true,
+  );
+  assert.equal(
+    isTerminalNoticeAlreadyExplained(withCurrentErr, {
+      stopReason: 'provider_error',
+      detail: 'HTTP 400: context_length_exceeded',
+      noticeAnchor: 'u-2',
+    }),
+    true,
+  );
+});
+
 
 

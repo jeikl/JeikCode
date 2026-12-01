@@ -2788,22 +2788,33 @@ fn append_streaming_before_pending(
     working_dir: &std::path::Path,
     absolute_index_base: usize,
 ) {
-    // The live partial is the current round's assistant row. Project it BEFORE
-    // pending inputs: a queued steer belongs to the next round boundary, so a
-    // mid-turn refresh must render aq1, as1, steer1 — not aq1, steer1, as1.
-    // With no partial, pending steers stay after the last user row and the
-    // provider merges that same-round user run at the wire.
-    append_interrupted_partial(messages, session_id);
-    append_pending_inputs(
+    let all_inputs = jeikcode_capabilities::session::inputs::list_global(session_id);
+    // 严格保持因果顺序：
+    // 1. 当前回合尚未落盘的开场用户提问（delivery != "steer"）必须在助手半截回复之前，
+    //    避免读盘拼装产出 `[助手半截回复, 用户提问]` 倒灌顺序；
+    // 2. 当前轮次正在推流的助手半截回复紧随开场提问之后；
+    // 3. 回合中途已折叠的转向消息（promoted steer）排在当前轮助手半截回复之后，
+    //    保持 `aq1 -> as1 -> steer1` 的因果顺序。
+    append_pending_opening_prompts(
         messages,
         turns,
-        session_id,
+        &all_inputs,
+        operation_id,
+        working_dir,
+        absolute_index_base,
+    );
+    append_interrupted_partial(messages, session_id);
+    append_promoted_steers(
+        messages,
+        turns,
+        &all_inputs,
         operation_id,
         working_dir,
         absolute_index_base,
     );
 }
 
+#[cfg(test)]
 fn append_pending_inputs(
     messages: &mut Vec<MessageInfo>,
     turns: &mut Vec<SessionTurnOutline>,
@@ -2812,7 +2823,34 @@ fn append_pending_inputs(
     working_dir: &std::path::Path,
     absolute_index_base: usize,
 ) {
-    let mut existing: std::collections::HashSet<String> = messages
+    let all_inputs = jeikcode_capabilities::session::inputs::list_global(session_id);
+    append_pending_opening_prompts(
+        messages,
+        turns,
+        &all_inputs,
+        operation_id,
+        working_dir,
+        absolute_index_base,
+    );
+    append_promoted_steers(
+        messages,
+        turns,
+        &all_inputs,
+        operation_id,
+        working_dir,
+        absolute_index_base,
+    );
+}
+
+fn append_pending_opening_prompts(
+    messages: &mut Vec<MessageInfo>,
+    turns: &mut Vec<SessionTurnOutline>,
+    all_inputs: &[jeikcode_capabilities::session::SessionInput],
+    operation_id: Option<&str>,
+    working_dir: &std::path::Path,
+    absolute_index_base: usize,
+) {
+    let existing: std::collections::HashSet<String> = messages
         .iter()
         .filter_map(|message| message.id.clone())
         .collect();
@@ -2821,18 +2859,13 @@ fn append_pending_inputs(
         .filter_map(|message| message.seq)
         .max()
         .unwrap_or(0);
-    let all_inputs = jeikcode_capabilities::session::inputs::list_global(session_id);
     if let Some(operation_id) = operation_id {
         for input in all_inputs.iter().filter(|input| {
             input.status == "admitted"
                 && input.operation_id.as_deref() == Some(operation_id)
                 && (!input.text.trim().is_empty() || !input.images.is_empty())
         }) {
-            // Queued steers live in `/chat/queue` as cancellable cards until the
-            // kernel actually folds them at a round boundary (`Steered`). Projecting
-            // an un-folded steer into `messages` prematurely paints a user bubble
-            // below the in-flight assistant round while that round continues
-            // streaming above it.
+            // 尚未折叠的 steer 留在 `/chat/queue` 队列卡片中，不在开场阶段提前画成用户气泡。
             if input.delivery == "steer" {
                 continue;
             }
@@ -2891,10 +2924,29 @@ fn append_pending_inputs(
             });
         }
     }
+}
+
+fn append_promoted_steers(
+    messages: &mut Vec<MessageInfo>,
+    turns: &mut Vec<SessionTurnOutline>,
+    all_inputs: &[jeikcode_capabilities::session::SessionInput],
+    operation_id: Option<&str>,
+    working_dir: &std::path::Path,
+    absolute_index_base: usize,
+) {
+    let mut existing: std::collections::HashSet<String> = messages
+        .iter()
+        .filter_map(|message| message.id.clone())
+        .collect();
+    let mut next_seq = messages
+        .iter()
+        .filter_map(|message| message.seq)
+        .max()
+        .unwrap_or(0);
     // 只对仍属于当前活动回合（或最新未结算尾巴）的已折叠 steer 做补偿投影；
     // 会话已空闲且存在更新的主提问/回合时，绝不能把压缩前的历史 promoted steer 拉到会话末尾。
-    for input in &all_inputs {
-        if !promoted_steer_belongs_to_unsettled_tail(input, operation_id, &all_inputs, messages) {
+    for input in all_inputs {
+        if !promoted_steer_belongs_to_unsettled_tail(input, operation_id, all_inputs, messages) {
             continue;
         }
         let message_id = input
@@ -2953,7 +3005,7 @@ fn append_pending_inputs(
     append_folded_steer_outline(
         messages,
         turns,
-        &all_inputs,
+        all_inputs,
         operation_id,
         working_dir,
         absolute_index_base,
@@ -3767,8 +3819,8 @@ struct SessionChatShard {
     standby_watchers: HashMap<String, HashMap<String, mpsc::UnboundedSender<(u64, ChatEvent)>>>,
     /// Session-scoped event cursor surviving operation teardown.
     session_seq: HashMap<String, u64>,
-    /// Session-scoped last terminal frame `(seq, ChatEvent)` retained for late watchers.
-    session_terminal: HashMap<String, (u64, ChatEvent)>,
+    /// Session-scoped last terminal frame `(seq, ChatEvent, client_operation_id)` retained for late watchers.
+    session_terminal: HashMap<String, (u64, ChatEvent, Option<String>)>,
 }
 
 struct ActiveChatShards {
@@ -3960,16 +4012,25 @@ impl ActiveChatRegistry {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
-        for alias in aliases {
-            let target = active_chat_shard_idx(&alias);
+        for alias in &aliases {
+            let target = active_chat_shard_idx(alias);
             if let Some((_, map)) = alias_guards.iter_mut().find(|(id, _)| *id == target) {
-                map.insert(alias, operation_id.clone());
+                map.insert(alias.clone(), operation_id.clone());
             }
+            // 新回合被受理时立刻清除旧回合遗留的 `session_terminal` 缓存，
+            // 防止本回合快速失败或延迟挂载 `/chat/watch` 时错把上一轮的旧 `Done` 复播给前端。
+            let sess_shard = active_chat_shard_idx(alias);
+            self.shards.sessions[sess_shard]
+                .write()
+                .await
+                .session_terminal
+                .remove(alias);
         }
 
         if let Some(sid) = session_id.as_deref() {
             let sess_shard = active_chat_shard_idx(sid);
             let mut sess_guard = self.shards.sessions[sess_shard].write().await;
+            sess_guard.session_terminal.remove(sid);
             let drained = Self::drain_standby_locked(&mut sess_guard, sid, &bus_for_drain);
             if drained > 0 {
                 tracing::debug!(
@@ -4205,7 +4266,7 @@ impl ActiveChatRegistry {
         let sess_shard = active_chat_shard_idx(session_id);
         let mut sess = self.shards.sessions[sess_shard].write().await;
         if replay_terminal {
-            if let Some((seq, terminal)) = sess.session_terminal.get(session_id) {
+            if let Some((seq, terminal, _)) = sess.session_terminal.get(session_id) {
                 let _ = standby_tx.send((*seq, terminal.clone()));
             }
         }
@@ -4294,6 +4355,23 @@ impl ActiveChatRegistry {
     async fn admitted_user_for_session(&self, session_id: &str) -> Option<AdmittedUser> {
         let op_id = self.operation_for_session(session_id).await?;
         self.admitted_user_message(&op_id).await
+    }
+
+    /// 获取该会话当前活动回合对应的客户端 `request_id`（在 `record_user_message` 落位前即可读取）。
+    async fn request_id_for_session(&self, session_id: &str) -> Option<String> {
+        let op_id = self.operation_for_session(session_id).await?;
+        let op_shard = active_chat_shard_idx(&op_id);
+        self.shards.operations[op_shard]
+            .read()
+            .await
+            .get(&op_id)
+            .and_then(|op| {
+                op.request_id.clone().or_else(|| {
+                    op.admitted_user
+                        .as_ref()
+                        .and_then(|u| u.client_input_id.clone())
+                })
+            })
     }
 
     async fn replay_admitted_user(
@@ -4836,6 +4914,11 @@ impl ActiveChatRegistry {
             .high_water()
             .saturating_add(1);
         op.terminal_reached = true;
+        let client_op_id = op.request_id.clone().or_else(|| {
+            op.admitted_user
+                .as_ref()
+                .and_then(|u| u.client_input_id.clone())
+        });
         let aliases = op.aliases.clone();
         for alias in aliases {
             let sess_shard = active_chat_shard_idx(&alias);
@@ -4843,8 +4926,20 @@ impl ActiveChatRegistry {
                 .write()
                 .await
                 .session_terminal
-                .insert(alias, (seq, terminal.clone()));
+                .insert(alias, (seq, terminal.clone(), client_op_id.clone()));
         }
+    }
+
+    /// 读取该会话最近一条缓存终态对应的客户端 `operation_id`（即 `request_id`），
+    /// 供回合在 `/chat/watch` 建立前即快速结束时补全终态帧的 `operation_id` 身份。
+    async fn last_terminal_operation_id(&self, session_id: &str) -> Option<String> {
+        let sess_shard = active_chat_shard_idx(session_id);
+        self.shards.sessions[sess_shard]
+            .read()
+            .await
+            .session_terminal
+            .get(session_id)
+            .and_then(|(_, _, op_id)| op_id.clone())
     }
 
     /// Evict all in-memory tracking state when a session is deleted.
@@ -5766,6 +5861,63 @@ mod folded_steer_outline_tests {
                 .collect::<Vec<_>>(),
             vec![("user", Some("q-1")), ("user", Some("steer-1"))]
         );
+
+        jeikcode_capabilities::session::inputs::clear_global(&session_id);
+        jeikcode_capabilities::session::partial::clear_global(&session_id);
+        jeikcode_capabilities::session::partial::clear_archived_global(&session_id);
+    }
+
+    #[test]
+    fn opening_prompt_projects_before_partial_assistant_without_inversion() {
+        let _guard = crate::jeikcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(dir.path());
+        let session_id = format!("pending-order-{}", uuid::Uuid::new_v4());
+
+        let mut opening = jeikcode_capabilities::session::SessionInput {
+            id: "op-open-1".into(),
+            seq: 0,
+            session_id: session_id.clone(),
+            delivery: "prompt".into(),
+            status: "admitted".into(),
+            text: "用户开场提问".into(),
+            images: Vec::new(),
+            created_at: 1_700_000_001_000,
+            message_id: Some("op-open-1".into()),
+            operation_id: Some("op-open-1".into()),
+            anchor_message_id: None,
+            turn_id: None,
+        };
+        jeikcode_capabilities::session::inputs::append_global(&mut opening).unwrap();
+        jeikcode_capabilities::session::partial::save_global(
+            &jeikcode_capabilities::session::PartialStream {
+                session_id: session_id.clone(),
+                message_id: Some("m-as-open".into()),
+                part_id: Some("m-as-open:1:text".into()),
+                text: "助手半截回复".into(),
+                updated_at: 1_700_000_001_200,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut messages = Vec::new();
+        let mut turns = Vec::new();
+        append_streaming_before_pending(
+            &mut messages,
+            &mut turns,
+            &session_id,
+            Some("op-open-1"),
+            std::path::Path::new("/project"),
+            0,
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].id.as_deref(), Some("op-open-1"));
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].id.as_deref(), Some("m-as-open"));
 
         jeikcode_capabilities::session::inputs::clear_global(&session_id);
         jeikcode_capabilities::session::partial::clear_global(&session_id);
@@ -12528,6 +12680,70 @@ pub struct ForkSessionResponse {
     pub created_at: u64,
 }
 
+/// 判定目标消息 id 是否属于“尚未写入 canonical snapshot 的最新尾部用户提问”。
+///
+/// 只有当目标确实排在 `snapshot.messages` 所有存续消息之后（早停 / 尚未落盘尾部），
+/// 才允许 `truncate_session(inclusive=false)` 在不改动 snapshot 的前提下清理尾部 display/inputs；
+/// 若目标早于任意存续快照消息（即已被上下文压缩移出 snapshot 的历史消息），返回 `false`，
+/// 强制 fail-closed，彻底杜绝“假截断 snapshot + 真截断 display.jsonl”导致的双账本分裂与历史销毁。
+fn is_unpersisted_tail_prompt(
+    manager: &NativeSessionManager,
+    session_id: &str,
+    snapshot_messages: &[jeikcode_kernel::message::Message],
+    target_id: &str,
+) -> bool {
+    let target_id = target_id.trim();
+    if target_id.is_empty() {
+        return false;
+    }
+    let surviving_ids: std::collections::HashSet<&str> = snapshot_messages
+        .iter()
+        .filter_map(|message| message.id.as_deref())
+        .collect();
+    if let Some((_meta, records)) = manager.read_display(session_id).ok().flatten() {
+        if let Some(target_pos) = records
+            .iter()
+            .position(|record| record.id.as_deref() == Some(target_id))
+        {
+            if !records[target_pos].role.eq_ignore_ascii_case("user") {
+                return false;
+            }
+            let last_snap_pos = records.iter().rposition(|record| {
+                record
+                    .id
+                    .as_deref()
+                    .is_some_and(|rid| surviving_ids.contains(rid))
+            });
+            return last_snap_pos.map_or(true, |last| target_pos > last);
+        }
+    }
+    jeikcode_capabilities::session::inputs::list_global(session_id)
+        .into_iter()
+        .any(|input| {
+            input.id == target_id && input.status == "admitted" && input.delivery != "steer"
+        })
+}
+
+/// 判定目标消息 id 是否仍存在于展示账本中（说明它属于已被压缩移出工作集的历史消息）。
+fn target_compacted_in_display(
+    manager: &NativeSessionManager,
+    session_id: &str,
+    target_id: Option<&str>,
+) -> bool {
+    let Some(tid) = target_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    manager
+        .read_display(session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|(_meta, records)| {
+            records
+                .iter()
+                .any(|record| record.id.as_deref() == Some(tid))
+        })
+}
+
 fn resolve_target_message_index(
     messages: &[jeikcode_kernel::message::Message],
     target_index: usize,
@@ -12779,22 +12995,25 @@ async fn patch_session_message(
             req.expected_role.as_deref(),
             req.expected_message_id.as_deref(),
         );
-        let real_index = match target_idx {
-            Some(idx) => idx,
-            None => {
-                if req.expected_role.as_deref() == Some("user") || req.expected_message_id.is_some() {
-                    let mut user_msg = jeikcode_kernel::message::Message::user(req.expected_text.as_deref().unwrap_or(""));
-                    user_msg.id = req.expected_message_id.clone();
-                    snapshot.messages.push(user_msg);
-                    snapshot.messages.len() - 1
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "message not found" })),
-                    )
+        let Some(real_index) = target_idx else {
+            // 严禁在 snapshot 中找不到目标时往末尾伪造假消息：若目标仍在 display.jsonl 中，
+            // 说明它已被上下文压缩移出工作集，必须 fail-closed 保护历史数据完整性。
+            if target_compacted_in_display(&manager, &id, req.expected_message_id.as_deref()) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "compacted": true,
+                        "error": "target message was compacted out of context"
+                    })),
+                )
                     .into_response();
-                }
             }
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "success": false, "error": "message not found" })),
+            )
+                .into_response();
         };
         let display_target_id = snapshot.messages[real_index]
             .id
@@ -13212,34 +13431,48 @@ async fn truncate_session(
             req.expected_role.as_deref(),
             req.target_message_id.as_deref(),
         );
-        let real_index = match target_idx {
-            Some(idx) => idx,
-            None => {
-                if req.expected_role.as_deref() == Some("user") || req.target_message_id.is_some() {
-                    let mut user_msg = jeikcode_kernel::message::Message::user(req.expected_text.as_deref().unwrap_or(""));
-                    user_msg.id = req.target_message_id.clone();
-                    snapshot.messages.push(user_msg);
-                    snapshot.messages.len() - 1
+        let (real_index, display_target_id, keep_count) = match target_idx {
+            Some(idx) => {
+                let display_id = snapshot.messages[idx]
+                    .id
+                    .clone()
+                    .or_else(|| req.target_message_id.clone());
+                let keep = if req.inclusive.unwrap_or(false) {
+                    (idx + 1).min(snapshot.messages.len())
                 } else {
+                    idx.min(snapshot.messages.len())
+                };
+                (Some(idx), display_id, keep)
+            }
+            None => {
+                // 仅允许对“尚未落盘 snapshot 的最新尾部用户提问”做排他回滚（早停 / Esc 撤回场景）；
+                // 已被压缩移出 snapshot 的历史消息严禁伪造尾插或单独截断 display.jsonl，
+                // 必须直接返回 `notFound: true` 保护 `snapshot` 与 `display.jsonl` 强一致。
+                let can_clean_unpersisted_tail = !req.inclusive.unwrap_or(false)
+                    && req.target_message_id.as_deref().is_some_and(|tid| {
+                        is_unpersisted_tail_prompt(&manager, &id, &snapshot.messages, tid)
+                    });
+                if !can_clean_unpersisted_tail {
+                    let compacted = target_compacted_in_display(
+                        &manager,
+                        &id,
+                        req.target_message_id.as_deref(),
+                    );
                     return (
                         StatusCode::OK,
-                        Json(serde_json::json!({ "success": true, "notFound": true })),
+                        Json(serde_json::json!({
+                            "success": true,
+                            "notFound": true,
+                            "compacted": compacted
+                        })),
                     )
-                    .into_response();
+                        .into_response();
                 }
+                (None, req.target_message_id.clone(), snapshot.messages.len())
             }
         };
 
-        let display_target_id = snapshot.messages[real_index]
-            .id
-            .clone()
-            .or_else(|| req.target_message_id.clone());
-        let keep_count = if req.inclusive.unwrap_or(false) {
-            (real_index + 1).min(snapshot.messages.len())
-        } else {
-            real_index.min(snapshot.messages.len())
-        };
-
+        let _ = real_index;
         snapshot.messages.truncate(keep_count);
         let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
         let (turn_c, req_c) =
@@ -17130,6 +17363,48 @@ pub(crate) struct AdmittedChatTurn {
     pub terminal_sent: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// 为已受理的用户提问解析权威项目桶：
+/// 1. 草稿会话优先使用 `POST /sessions` 绑定时的工作目录；
+/// 2. 已有会话若客户端竞态传入了其他项目的 `working_dir`，通过 `resolve_session_by_id`
+///    校正到该会话真实归属的项目桶，避免提问被写入错误项目的 `display.jsonl`；
+/// 3. 全新会话则按请求目录建桶。
+fn resolve_admitted_session_bucket(
+    session_id: &str,
+    working_dir: Option<&std::path::Path>,
+) -> String {
+    if let Some(draft_dir) = crate::native_live::session_draft_working_dir(session_id) {
+        return NativeSessionManager::project_hash(&draft_dir);
+    }
+    if let Some(dir) = working_dir {
+        let candidate = NativeSessionManager::project_hash(dir);
+        let candidate_mgr =
+            NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(&candidate));
+        let exists_in_candidate = candidate_mgr
+            .meta_path(session_id)
+            .ok()
+            .is_some_and(|p| p.exists())
+            || candidate_mgr
+                .snapshot_path(session_id)
+                .ok()
+                .is_some_and(|p| p.exists())
+            || candidate_mgr
+                .legacy_path(session_id)
+                .ok()
+                .is_some_and(|p| p.exists());
+        if exists_in_candidate {
+            return candidate;
+        }
+        if let Ok(Some(resolved)) = resolve_session_by_id(session_id) {
+            return resolved.project_hash;
+        }
+        return candidate;
+    }
+    if let Ok(Some(resolved)) = resolve_session_by_id(session_id) {
+        return resolved.project_hash;
+    }
+    String::new()
+}
+
 /// Persist the admitted prompt before any model request. This is the exact
 /// behavior of a WebUI send: the prompt gets an identity, an input-log row and
 /// a display admission row even if the client disconnects before the first frame.
@@ -17170,13 +17445,7 @@ fn persist_admitted_user_fields(
         );
     }
 
-    let bucket = if let Some(dir) = working_dir {
-        NativeSessionManager::project_hash(dir)
-    } else if let Ok(Some(resolved)) = resolve_session_by_id(session_id) {
-        resolved.project_hash
-    } else {
-        String::new()
-    };
+    let bucket = resolve_admitted_session_bucket(session_id, working_dir);
     if bucket.is_empty() {
         return;
     }
@@ -17595,10 +17864,17 @@ pub(crate) async fn finalize_chat_task(
     match inner.await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            let _ = event_tx.send(ChatEvent::Error {
+            let err_event = ChatEvent::Error {
                 message: e.to_string(),
                 message_id: None,
-            });
+            };
+            // 在 `complete()` 清理 operation 之前登记会话级终态缓存，确保 RPC 模式
+            // （202 Accepted 后异步挂载 `/chat/watch`）不会漏收早错或复播上一轮旧终态。
+            terminal_sent.store(true, std::sync::atomic::Ordering::Release);
+            cleanup_chats
+                .mark_terminal(cleanup_operation_id, &err_event)
+                .await;
+            let _ = event_tx.send(err_event);
         }
         Err(join_error) => {
             tracing::error!(
@@ -17607,10 +17883,14 @@ pub(crate) async fn finalize_chat_task(
                 cancelled = join_error.is_cancelled(),
                 "chat task failed"
             );
-            let _ = event_tx.send(ChatEvent::Error {
+            let err_event = ChatEvent::Error {
                 message: "chat task failed".into(),
                 message_id: None,
-            });
+            };
+            cleanup_chats
+                .mark_terminal(cleanup_operation_id, &err_event)
+                .await;
+            let _ = event_tx.send(err_event);
             if !terminal_sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
                 let session_id = cleanup_chats
                     .session_id(cleanup_operation_id)
@@ -18986,11 +19266,15 @@ async fn prepare_chat_watch(
     // Client correlation id of the running turn (= persisted user message id).
     // Stamped on terminal frames so a late terminal for a displaced turn is
     // ignorable by the reattached browser.
-    let watch_operation_id = state
-        .active_chats
-        .admitted_user_for_session(&session_id)
-        .await
-        .and_then(|user| user.client_input_id);
+    let watch_operation_id = match state.active_chats.request_id_for_session(&session_id).await {
+        Some(id) => Some(id),
+        None => {
+            state
+                .active_chats
+                .last_terminal_operation_id(&session_id)
+                .await
+        }
+    };
     // live 与 replay 共用同一个 session 级 seq；replay 布尔只描述送达路径。
     // 前端按 seq 只应用一次，live 追加、replay 替换。
     let replay_len = replay_head.len();
@@ -28015,6 +28299,97 @@ mod tests {
         assert!(
             rx2.try_recv().is_err(),
             "cleared session must not replay lingering terminal frames"
+        );
+    }
+
+    #[tokio::test]
+    async fn admit_clears_stale_terminal_and_finalize_preserves_early_error_with_op_id() {
+        let registry = ActiveChatRegistry::default();
+        let sid = "session-early-err";
+
+        // 1. 第一回合正常完成，留下 Done 终态缓存
+        let first = registry.admit(Some(sid), Some("req-1")).await.unwrap();
+        registry
+            .mark_terminal(&first.operation_id, &done_event(sid))
+            .await;
+        assert!(registry.complete(&first.operation_id).await);
+
+        // 2. 第二回合受理后必须立刻清掉旧 Done，防止新回合异常退出时复播旧 Done
+        let second = registry.admit(Some(sid), Some("req-2")).await.unwrap();
+        assert!(
+            registry.last_terminal_operation_id(sid).await.is_none(),
+            "admit must evict previous turn terminal cache"
+        );
+
+        // 3. 模拟 process_chat_request 早错进入 finalize_chat_task：
+        //    必须写入 Error 终态并保留 req-2 的 operation_id，供迟到的 /chat/watch 接收。
+        let (tx_ev, _rx_ev) = tokio::sync::mpsc::unbounded_channel();
+        let terminal_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing =
+            tokio::spawn(async { Err::<(), anyhow::Error>(anyhow::anyhow!("model not found")) });
+        finalize_chat_task(
+            failing,
+            &tx_ev,
+            &registry,
+            &second.operation_id,
+            sid,
+            &terminal_sent,
+        )
+        .await;
+
+        assert_eq!(
+            registry.last_terminal_operation_id(sid).await.as_deref(),
+            Some("req-2")
+        );
+        let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = registry
+            .subscribe_or_standby(sid, None, &watch_tx, true)
+            .await;
+        assert!(matches!(outcome, WatchOutcome::Standby));
+        match watch_rx.try_recv().expect("early error must be replayed") {
+            (_, ChatEvent::Error { message, .. }) => assert!(message.contains("model not found")),
+            other => panic!("expected replayed ChatEvent::Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compacted_historical_message_is_never_classified_as_unpersisted_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = NativeSessionManager::with_root(dir.path().to_path_buf());
+        let sid = "sess-compacted-guard";
+
+        // 展示账本包含 Turn 1..3，其中 Turn 2 (u-2) 已被上下文压缩移出 snapshot，
+        // snapshot 仅剩 Turn 1 (u-1) + Turn 3 (u-3, a-3)。
+        manager
+            .append_display_user(sid, "u-1", "q1", &[], Some(100))
+            .unwrap();
+        manager
+            .append_display_user(sid, "u-2", "q2-compacted", &[], Some(200))
+            .unwrap();
+        manager
+            .append_display_user(sid, "u-3", "q3-active", &[], Some(300))
+            .unwrap();
+        manager
+            .append_display_user(sid, "u-4-tail", "q4-unpersisted", &[], Some(400))
+            .unwrap();
+
+        let mut u1 = jeikcode_kernel::message::Message::user("q1");
+        u1.id = Some("u-1".into());
+        let mut u3 = jeikcode_kernel::message::Message::user("q3-active");
+        u3.id = Some("u-3".into());
+        let snapshot_messages = vec![u1, u3];
+
+        // u-2 位于存续消息 u-3 之前：绝不是未落盘尾巴，截断必须 fail-closed
+        assert!(
+            !is_unpersisted_tail_prompt(&manager, sid, &snapshot_messages, "u-2"),
+            "compacted turn u-2 must not be treated as unpersisted tail"
+        );
+        assert!(target_compacted_in_display(&manager, sid, Some("u-2")));
+
+        // u-4-tail 严格位于存续消息 u-3 之后：属于未落盘尾部提问，允许排他清理
+        assert!(
+            is_unpersisted_tail_prompt(&manager, sid, &snapshot_messages, "u-4-tail"),
+            "unpersisted tail prompt strictly after snapshot tail may be cleaned"
         );
     }
 
