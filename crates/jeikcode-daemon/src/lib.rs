@@ -24832,7 +24832,12 @@ async fn fs_list(
     // canonicalize 消解 `..`/符号链接；失败时退回展开后的路径。
     // Windows 上 canonicalize 会加 `\\?\` 扩展长度前缀，剥掉它，否则 webui
     // 拿到 `\\?\D:\path` 回传给 /cd，会与 TUI 的 `D:\path` 落进不同的会话 hash 桶。
-    let expanded = normalize_dir_arg(&q.path);
+    let raw_path = if q.path.trim().is_empty() {
+        "~"
+    } else {
+        q.path.as_str()
+    };
+    let expanded = normalize_dir_arg(raw_path);
     let dir = expanded.canonicalize().unwrap_or(expanded);
     let dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir);
     match list_subdirs(&dir) {
@@ -24872,11 +24877,118 @@ async fn fs_mkdir(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum NativePickResult {
     Selected(String),
     Canceled,
     Unavailable,
+}
+
+fn validate_picked_dir(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.is_dir() {
+        let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(p);
+        return Some(clean.to_string_lossy().to_string());
+    }
+    None
+}
+
+fn is_ssh_session() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
+}
+
+fn decode_success_dialog_stdout(stdout: &[u8]) -> NativePickResult {
+    if let Some(valid) = decode_native_picked_path(stdout)
+        .as_deref()
+        .and_then(validate_picked_dir)
+    {
+        return NativePickResult::Selected(valid);
+    }
+    NativePickResult::Canceled
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_dialog_parts(
+    success: bool,
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> NativePickResult {
+    if success {
+        return decode_success_dialog_stdout(stdout);
+    }
+
+    let stderr_text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    const DISPLAY_ERRORS: &[&str] = &[
+        "cannot open display",
+        "failed to open display",
+        "unable to init server",
+        "could not connect",
+        "cannot connect to x server",
+        "no $display",
+        "no protocol specified",
+        "no wayland display",
+    ];
+    if DISPLAY_ERRORS
+        .iter()
+        .any(|needle| stderr_text.contains(needle))
+    {
+        return NativePickResult::Unavailable;
+    }
+
+    // zenity: 1 = 取消/关闭，5 = 超时；kdialog: 1 = 取消。其他错误码视为工具不可用。
+    match code {
+        Some(1 | 5) => NativePickResult::Canceled,
+        _ => NativePickResult::Unavailable,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn classify_linux_dialog_output(output: &std::process::Output) -> NativePickResult {
+    classify_linux_dialog_parts(
+        output.status.success(),
+        output.status.code(),
+        &output.stdout,
+        &output.stderr,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_dialog_parts(success: bool, stdout: &[u8], stderr: &[u8]) -> NativePickResult {
+    if success {
+        return decode_success_dialog_stdout(stdout);
+    }
+
+    let stderr_text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if stderr_text.contains("-128") || stderr_text.contains("user canceled") {
+        NativePickResult::Canceled
+    } else {
+        NativePickResult::Unavailable
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn classify_macos_dialog_output(output: &std::process::Output) -> NativePickResult {
+    classify_macos_dialog_parts(output.status.success(), &output.stdout, &output.stderr)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_windows_powershell_parts(success: bool, stdout: &[u8]) -> NativePickResult {
+    if success {
+        decode_success_dialog_stdout(stdout)
+    } else {
+        NativePickResult::Unavailable
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn classify_windows_powershell_output(output: &std::process::Output) -> NativePickResult {
+    classify_windows_powershell_parts(output.status.success(), &output.stdout)
 }
 
 #[cfg(target_os = "windows")]
@@ -24985,21 +25097,27 @@ fn pick_directory_modern() -> NativePickResult {
     }
 }
 
-pub fn pick_directory_native() -> Option<String> {
+fn pick_directory_native_outcome() -> NativePickResult {
+    // 通过 SSH 登录启动的服务进程不尝试在宿主机弹出原生窗口，避免盲弹到远端显示器或卡死；
+    // 让浏览器直接回退到网页版目录浏览器。
+    if is_ssh_session() {
+        tracing::info!("fs/pick_dir: SSH session detected; falling back to web directory picker");
+        return NativePickResult::Unavailable;
+    }
+
     #[cfg(target_os = "windows")]
     {
         // 1. 优先尝试现代 Windows IFileOpenDialog（资源管理器同款，支持快速访问、地址栏、搜索、UTF-16 零乱码）
         match pick_directory_modern() {
             NativePickResult::Selected(path) => {
-                let p = std::path::Path::new(&path);
-                if p.is_dir() {
-                    let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(p);
-                    return Some(clean.to_string_lossy().to_string());
+                if let Some(valid) = validate_picked_dir(&path) {
+                    return NativePickResult::Selected(valid);
                 }
+                return NativePickResult::Unavailable;
             }
             NativePickResult::Canceled => {
                 // 用户主动点击取消，直接退出，绝不 fallback 二次弹窗
-                return None;
+                return NativePickResult::Canceled;
             }
             NativePickResult::Unavailable => {
                 tracing::info!(
@@ -25025,79 +25143,81 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         cmd.stdin(std::process::Stdio::null());
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        let output = cmd.output().ok()?;
-        if output.status.success() {
-            if let Some(path) = decode_native_picked_path(&output.stdout) {
-                let p = std::path::Path::new(&path);
-                if p.is_dir() {
-                    let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(p);
-                    return Some(clean.to_string_lossy().to_string());
-                }
+        return match cmd.output() {
+            Ok(output) => classify_windows_powershell_output(&output),
+            Err(e) => {
+                tracing::info!(error = %e, "fs/pick_dir: powershell fallback unavailable");
+                NativePickResult::Unavailable
             }
-        }
+        };
     }
 
     #[cfg(target_os = "macos")]
     {
         let script = r#"POSIX path of (choose folder with prompt "选择项目目录 / Select Project Directory")"#;
-        let output = std::process::Command::new("osascript")
+        return match std::process::Command::new("osascript")
             .args(["-e", script])
             .output()
-            .ok()?;
-        if output.status.success() {
-            if let Some(path) = decode_native_picked_path(&output.stdout) {
-                let p = std::path::Path::new(&path);
-                if p.is_dir() {
-                    return Some(path);
-                }
+        {
+            Ok(output) => classify_macos_dialog_output(&output),
+            Err(e) => {
+                tracing::info!(error = %e, "fs/pick_dir: osascript unavailable");
+                NativePickResult::Unavailable
             }
-        }
+        };
     }
 
     #[cfg(target_os = "linux")]
     {
-        // 若处于 Headless（无图形界面环境），快速返回，不产生无效外部进程调用延迟
-        let has_display =
-            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
-        if has_display {
-            if let Ok(output) = std::process::Command::new("zenity")
-                .args([
+        // 若处于 Headless（无图形界面环境），快速返回 Unavailable 触发网页端目录浏览器兜底
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return NativePickResult::Unavailable;
+        }
+
+        let candidates: [(&str, &[&str]); 2] = [
+            (
+                "zenity",
+                &[
                     "--file-selection",
                     "--directory",
                     "--title=选择项目目录 / Select Project Directory",
-                ])
-                .output()
-            {
-                if output.status.success() {
-                    if let Some(path) = decode_native_picked_path(&output.stdout) {
-                        let p = std::path::Path::new(&path);
-                        if p.is_dir() {
-                            return Some(path);
-                        }
-                    }
-                }
-            }
-            if let Ok(output) = std::process::Command::new("kdialog")
-                .args([
+                ],
+            ),
+            (
+                "kdialog",
+                &[
                     "--getexistingdirectory",
                     "--title",
                     "选择项目目录 / Select Project Directory",
-                ])
-                .output()
-            {
-                if output.status.success() {
-                    if let Some(path) = decode_native_picked_path(&output.stdout) {
-                        let p = std::path::Path::new(&path);
-                        if p.is_dir() {
-                            return Some(path);
-                        }
+                ],
+            ),
+        ];
+
+        for (program, args) in candidates {
+            match std::process::Command::new(program).args(args).output() {
+                Ok(output) => {
+                    let outcome = classify_linux_dialog_output(&output);
+                    if outcome != NativePickResult::Unavailable {
+                        return outcome;
                     }
                 }
+                Err(_) => continue,
             }
         }
+        return NativePickResult::Unavailable;
     }
 
-    None
+    #[allow(unreachable_code)]
+    NativePickResult::Unavailable
+}
+
+pub fn pick_directory_native() -> Option<String> {
+    match pick_directory_native_outcome() {
+        NativePickResult::Selected(path) => Some(path),
+        NativePickResult::Canceled | NativePickResult::Unavailable => None,
+    }
 }
 
 fn decode_native_picked_path(raw: &[u8]) -> Option<String> {
@@ -25133,6 +25253,31 @@ impl Drop for PickDirFlightGuard {
     }
 }
 
+fn fs_pick_dir_json(result: NativePickResult) -> serde_json::Value {
+    match result {
+        NativePickResult::Selected(path) => {
+            let p = PathBuf::from(&path);
+            let canon = p.canonicalize().unwrap_or(p);
+            let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(&canon);
+            serde_json::json!({
+                "path": clean.to_string_lossy(),
+                "canceled": false,
+                "unavailable": false
+            })
+        }
+        NativePickResult::Canceled => serde_json::json!({
+            "path": null,
+            "canceled": true,
+            "unavailable": false
+        }),
+        NativePickResult::Unavailable => serde_json::json!({
+            "path": null,
+            "canceled": false,
+            "unavailable": true
+        }),
+    }
+}
+
 async fn fs_pick_dir() -> impl IntoResponse {
     if PICK_DIR_IN_FLIGHT
         .compare_exchange(
@@ -25148,29 +25293,17 @@ async fn fs_pick_dir() -> impl IntoResponse {
         );
         return Json(serde_json::json!({
             "path": null,
-            "canceled": true
+            "canceled": true,
+            "unavailable": false,
+            "in_flight": true
         }));
     }
     let _guard = PickDirFlightGuard;
-    let result = tokio::task::spawn_blocking(pick_directory_native)
+    let result = tokio::task::spawn_blocking(pick_directory_native_outcome)
         .await
-        .unwrap_or(None);
+        .unwrap_or(NativePickResult::Unavailable);
 
-    match result {
-        Some(path) => {
-            let p = PathBuf::from(&path);
-            let canon = p.canonicalize().unwrap_or(p);
-            let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(&canon);
-            Json(serde_json::json!({
-                "path": clean.to_string_lossy(),
-                "canceled": false
-            }))
-        }
-        None => Json(serde_json::json!({
-            "path": null,
-            "canceled": true
-        })),
-    }
+    Json(fs_pick_dir_json(result))
 }
 
 /// Options controlling how [`run_server`] builds and runs the API server.
@@ -25599,7 +25732,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/commands", get(get_commands))
         .route("/api/commands", get(get_commands))
         // Filesystem API
-        .route("/fs/list", get(fs_tree))
+        .route("/fs/list", get(fs_list))
         .route("/fs/mkdir", post(fs_mkdir))
         .route("/fs/pick_dir", post(fs_pick_dir))
         .route(
@@ -26122,6 +26255,96 @@ mod fs_list_tests {
             normalize_dir_arg(r"/?/D:\桌面\项目"),
             PathBuf::from(r"D:\桌面\项目")
         );
+    }
+
+    #[test]
+    fn native_picker_classifiers_distinguish_cancel_from_unavailable() {
+        use base64::Engine;
+        let base = std::env::temp_dir().join(format!(
+            "jeikcode_pick_classify_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir_str = base.to_string_lossy().to_string();
+
+        // Linux: 无显示环境或异常退出码 -> Unavailable；取消退出码 -> Canceled
+        assert_eq!(
+            classify_linux_dialog_parts(
+                false,
+                Some(1),
+                b"",
+                b"Gtk-WARNING **: cannot open display:"
+            ),
+            NativePickResult::Unavailable
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(
+                false,
+                Some(1),
+                b"",
+                b"qt.qpa.xcb: could not connect to display"
+            ),
+            NativePickResult::Unavailable
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(false, Some(255), b"", b""),
+            NativePickResult::Unavailable
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(false, Some(1), b"", b""),
+            NativePickResult::Canceled
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(false, Some(5), b"", b""),
+            NativePickResult::Canceled
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(true, Some(0), dir_str.as_bytes(), b""),
+            NativePickResult::Selected(validate_picked_dir(&dir_str).unwrap())
+        );
+
+        // macOS: (-128) User canceled -> Canceled；其他非 0 错误 -> Unavailable
+        assert_eq!(
+            classify_macos_dialog_parts(false, b"", b"execution error: User canceled. (-128)"),
+            NativePickResult::Canceled
+        );
+        assert_eq!(
+            classify_macos_dialog_parts(
+                false,
+                b"",
+                b"execution error: No user interaction allowed. (-1713)"
+            ),
+            NativePickResult::Unavailable
+        );
+
+        // Windows PowerShell: 正常退出空输出 -> Canceled；非 0 退出 -> Unavailable
+        let b64_dir = base64::engine::general_purpose::STANDARD.encode(dir_str.as_bytes());
+        assert_eq!(
+            classify_windows_powershell_parts(true, b64_dir.as_bytes()),
+            NativePickResult::Selected(validate_picked_dir(&dir_str).unwrap())
+        );
+        assert_eq!(
+            classify_windows_powershell_parts(true, b""),
+            NativePickResult::Canceled
+        );
+        assert_eq!(
+            classify_windows_powershell_parts(false, b""),
+            NativePickResult::Unavailable
+        );
+
+        // /fs/pick_dir JSON 载荷区分 canceled 与 unavailable
+        let canceled_json = fs_pick_dir_json(NativePickResult::Canceled);
+        assert_eq!(canceled_json["canceled"], true);
+        assert_eq!(canceled_json["unavailable"], false);
+        assert!(canceled_json["path"].is_null());
+
+        let unavailable_json = fs_pick_dir_json(NativePickResult::Unavailable);
+        assert_eq!(unavailable_json["canceled"], false);
+        assert_eq!(unavailable_json["unavailable"], true);
+        assert!(unavailable_json["path"].is_null());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
@@ -26735,23 +26958,23 @@ mod tests {
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     }
 
+    fn encode_query_val(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(*b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    }
+
     #[tokio::test]
     async fn fs_tree_supports_workspaces_outside_bound_working_dir() {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt as _;
-
-        fn encode_query_val(s: &str) -> String {
-            let mut out = String::with_capacity(s.len());
-            for b in s.as_bytes() {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    out.push(*b as char);
-                } else {
-                    out.push_str(&format!("%{:02X}", b));
-                }
-            }
-            out
-        }
 
         let home = ScopedChatHome::new();
         let bound_dir = home._dir.path().join("source");
@@ -26862,6 +27085,84 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "AGENTS.md"));
+    }
+
+    #[tokio::test]
+    async fn fs_list_route_expands_tilde_and_returns_drives_and_shortcuts() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let home = ScopedChatHome::new();
+        let temp_root = home._dir.path().join("fs_list_case");
+        std::fs::create_dir_all(temp_root.join("visible_proj")).unwrap();
+        std::fs::create_dir_all(temp_root.join(".hidden_cfg")).unwrap();
+
+        let state = chat_test_state(&home);
+        let app = Router::new()
+            .route("/fs/list", axum::routing::get(crate::fs_list))
+            .with_state(state);
+
+        // 1. 临时目录验证：列举普通子目录、过滤点开头隐藏目录、返回 drives 与 shortcuts
+        let dir_uri = format!(
+            "/fs/list?path={}",
+            encode_query_val(&temp_root.to_string_lossy())
+        );
+        let dir_resp = app
+            .clone()
+            .oneshot(Request::builder().uri(dir_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dir_resp.status(), StatusCode::OK);
+        let dir_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dir_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let dirs = dir_body["dirs"].as_array().unwrap();
+        assert!(dirs.iter().any(|d| d == "visible_proj"));
+        assert!(!dirs.iter().any(|d| d == ".hidden_cfg"));
+        assert!(!dir_body["drives"].as_array().unwrap().is_empty());
+        assert!(dir_body["shortcuts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "home"));
+
+        // 2. `~` 与空路径均可展开到真实用户主目录，不存在的 `~/...` 返回 400
+        if let Some(real_home) = jeikcode_config::util::real_home_dir() {
+            let canon_home = real_home.canonicalize().unwrap_or(real_home);
+            let expected_home = jeikcode_capabilities::pathnorm::strip_verbatim_path(&canon_home)
+                .to_string_lossy()
+                .to_string();
+            for uri in ["/fs/list?path=~", "/fs/list?path="] {
+                let tilde_resp = app
+                    .clone()
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(tilde_resp.status(), StatusCode::OK);
+                let tilde_body: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(tilde_resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(tilde_body["path"], expected_home);
+            }
+        }
+
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/fs/list?path=~/no_such_dir_xyz_999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

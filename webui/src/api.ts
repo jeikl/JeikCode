@@ -2755,6 +2755,10 @@ export async function listDir(path: string): Promise<FsListResult> {
   const resp = await apiFetch('/fs/list?path=' + encodeURIComponent(clean), {
     headers: authHeaders(),
   });
+  if (!resp.ok) {
+    const e = await resp.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${resp.status}`);
+  }
   const body = await resp.json() as FsListResult;
   if (body && typeof body.path === 'string') {
     body.path = stripExtendedPathPrefix(body.path);
@@ -2776,7 +2780,14 @@ export async function mkdir(path: string): Promise<{ path: string }> {
   return body;
 }
 
-export async function pickNativeDirectory(): Promise<{ path: string | null; canceled: boolean }> {
+export interface NativePickDirResult {
+  path: string | null;
+  canceled: boolean;
+  unavailable?: boolean;
+  in_flight?: boolean;
+}
+
+export async function pickNativeDirectory(): Promise<NativePickDirResult> {
   const r = await apiFetch('/fs/pick_dir', {
     method: 'POST',
     headers: { ...authHeaders() },
@@ -2789,7 +2800,7 @@ export async function pickNativeDirectory(): Promise<{ path: string | null; canc
 }
 
 /**
- * 统一的目录选择入口：本机回环呼起系统原生文件夹对话框，远端访问或原生接口报错时回退到网页端目录浏览器。
+ * 统一的目录选择入口：本机回环呼起系统原生文件夹对话框，远端访问、无图形环境或原生接口报错时回退到网页端目录浏览器。
  * 通过 `inFlightRef` 防止用户重复点击导致原生弹窗叠开。
  */
 export async function pickDirectoryWithFallback(opts: {
@@ -2797,7 +2808,7 @@ export async function pickDirectoryWithFallback(opts: {
   inFlightRef: { current: boolean };
   onPicked: (path: string) => void | Promise<void>;
   onFallback: () => void;
-  pickNative?: () => Promise<{ path: string | null; canceled: boolean }>;
+  pickNative?: () => Promise<NativePickDirResult>;
 }): Promise<void> {
   if (!opts.isLoopback) {
     opts.onFallback();
@@ -2807,6 +2818,10 @@ export async function pickDirectoryWithFallback(opts: {
   opts.inFlightRef.current = true;
   try {
     const res = await (opts.pickNative ?? pickNativeDirectory)();
+    if (res.unavailable) {
+      opts.onFallback();
+      return;
+    }
     if (!res.canceled && res.path) {
       await opts.onPicked(res.path);
     }

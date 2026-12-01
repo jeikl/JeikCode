@@ -970,4 +970,34 @@ test('pickDirectoryWithFallback prevents re-entrant opens and only falls back on
   });
   assert.equal(errorFallback, 1);
   assert.equal(inFlightRef.current, false);
+
+  // 4. 服务端原生选择器不可用（无 GUI / SSH 会话 / 缺少弹窗工具）时自动回退到网页版浏览器
+  let unavailableFallback = 0;
+  let unavailablePicked: string | null = null;
+  await pickDirectoryWithFallback({
+    isLoopback: true,
+    inFlightRef,
+    onPicked: (p) => { unavailablePicked = p; },
+    onFallback: () => { unavailableFallback += 1; },
+    pickNative: async () => ({ path: null, canceled: false, unavailable: true }),
+  });
+  assert.equal(unavailableFallback, 1);
+  assert.equal(unavailablePicked, null);
+  assert.equal(inFlightRef.current, false);
+});
+
+test('listDir throws backend error message on non-ok response', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ success: false, error: 'Directory not found' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+
+  try {
+    const { listDir } = await import('./api.ts');
+    await assert.rejects(() => listDir('~/missing-dir'), /Directory not found/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
