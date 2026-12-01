@@ -21,6 +21,42 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.1 (2026-12-01)
+
+- **[WebUI & Daemon] Headless / SSH-tunneled folder picker fallback and directory listing (#115)**:
+  - Automatically falls back to the built-in web directory browser when adding a project over SSH tunnels or on headless Linux servers without a native GUI folder dialog, while keeping the native OS folder picker unchanged for local Desktop and local GUI WebUI users.
+  - Restores full directory listing support for the project picker, file picker, and `@` directory completion, including home-directory expansion, drive/shortcut navigation, and hidden-directory filtering.
+
+- **[Multi-Project & Sessions] Concurrent workspace isolation, rollback safety, and compacted-message protection (#116)**:
+  - Prevents concurrent sessions across multiple project directories from cross-writing into the wrong project bucket, leaking project context across tabs, or getting stuck in a busy state after switching back.
+  - Protects compacted historical messages from accidentally deleting earlier retained turns during edit or rollback actions, and prevents pressing `Esc` from reverting an already completed turn.
+
+- **[Chat Timeline] Causal message ordering, stop-then-edit reliability, and modal/steer isolation (#89)**:
+  - Fixes message ordering inversion and missing replies when interrupted or in-flight turns reconcile with persisted history, keeping opening prompts, partial replies, and mid-turn steers in strict causal order.
+  - Serializes stop requests with immediate edit, rollback, delete, and regenerate actions so newly edited prompts are no longer dropped while an answer continues streaming, and isolates interactive input prompts and queued steers to the active session.
+
+- **[Models & Compaction] Seamless recovery and clear errors after switching to a smaller context window (#106)**:
+  - Restores automatic context-overflow compaction and retry when continuing a long session after switching from a large-context model (such as 1M) to a smaller-context model (such as 272K), including cross-provider reasoning cleanup and stream-level overflow errors.
+  - Ensures fast-failing turns always surface clear error notices instead of silently resetting to idle, without historical error cards suppressing new turn failures.
+
+---
+
+- **[WebUI 与服务端] 无界面 / SSH 隧道环境新增项目回退与目录浏览修复（#115）**：
+  - 在无桌面环境的 Linux 服务端或经 SSH 端口转发访问 WebUI 时，点击侧栏 `+` 新增项目会自动打开网页版目录浏览器，同时保持本机 Desktop 与本地桌面 WebUI 用户的原生系统文件夹选框体验不变。
+  - 恢复项目选框、文件选框与 `@` 目录补全依赖的目录列表能力，补齐主目录展开、快捷入口导航与隐藏目录过滤。
+
+- **[多项目与会话] 多工作区并行隔离、防误撤回与已压缩消息编辑保护（#116）**：
+  - 修复多项目并行运行时的跨项目会话落盘串桶、跨会话项目上下文残留以及切回页面后状态永久卡忙的问题。
+  - 编辑或回滚已被压缩出上下文的历史消息时直接拒绝破坏性截断，不再误删保留的中间轮次；同时阻止 `Esc` 撤回已完成的对话轮次。
+
+- **[对话时间线] 消息因果保序、停止后速改防丢气泡与跨会话交互隔离（#89）**：
+  - 修复中断或进行中回合与磁盘记录对齐时出现的回复倒灌、顺序错位及丢失回复问题，严格保持开场提问、半截回复与中途转向的因果顺序。
+  - 将停止请求与随后的编辑、回滚、删除和重试串行化，避免刚改完回车就丢失用户提问；同时将交互输入弹窗与队列转向严格隔离在当前会话内。
+
+- **[模型与上下文压缩] 切换更小上下文模型后的自动超窗恢复与报错可见性（#106）**：
+  - 修复从超大上下文模型（如 1M）切换至较小上下文模型（如 272K）继续旧会话时无回复、无报错直接回到发送态的问题，打通建流前与流内超窗自动压缩恢复，并清理跨厂商不兼容的历史思考块。
+  - 确保快速失败的回合稳定展示明确的错误提示，且不再被旧轮次的历史报错卡片误吞。
+
 ## v7.5.5 (2026-11-27)
 
 **v7.5.5 consolidates the v7.5.4 stable line (beta.1 through beta.5) with follow-up automatic compaction stability fixes. It streamlines model reasoning and code search with YAML-only prompt defaults, the `<command_execution>` tuning block, and fact-only `code_explore` output; stabilizes long agentic sessions with reasoning-aware, bounce-free compaction and compaction-protected session ID injection; enforces reversible desktop CLI ownership (#114); upgrades the WebUI editor, right preview/diff routing, elapsed badges, notice reconciliation, and folder pickers; and fixes multi-workspace file browsing on `--dir`-bound remote daemons.**
