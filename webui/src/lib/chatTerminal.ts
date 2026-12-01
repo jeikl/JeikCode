@@ -1241,6 +1241,7 @@ export interface TerminalNoticePartLike {
   id?: string;
   text?: string;
   eventId?: string;
+  noticeKind?: string;
   severity?: string;
   status?: string;
   anchorMessageId?: string;
@@ -1255,27 +1256,6 @@ export interface TerminalNoticeMessageLike {
   sourceIndexAuthority?: 'disk' | 'outline';
   transient?: boolean;
   turnId?: number;
-}
-
-function matchesTerminalEventPrefix(stopReason: string | undefined, eventId: string): boolean {
-  switch (stopReason) {
-    case 'max_rounds':
-      return eventId.startsWith('warn-max-rounds:') || eventId.startsWith('err-max-rounds:');
-    case 'tool_loop_detected':
-      return eventId.startsWith('err-tool-loop:');
-    case 'repeat_loop':
-      return eventId.startsWith('err-repeat:') || eventId.startsWith('err-echo:');
-    case 'rate_limited':
-      return eventId.startsWith('rl:');
-    case 'timeout':
-      return eventId.startsWith('err-ttft:') || eventId.startsWith('err-stall:');
-    case 'max_continuations':
-      return eventId.startsWith('err-max-cont:');
-    case 'policy_denied':
-      return eventId.startsWith('err-policy:');
-    default:
-      return false;
-  }
 }
 
 /**
@@ -1294,36 +1274,62 @@ function currentTurnMessagesForNoticeCheck(
 }
 
 /**
- * Determine across all 11 locales whether the terminal reason in a `done` event
- * has already been surfaced by a settled, causally-anchored notice card.
+ * 解析通知分片的权威锚点身份：
+ * - 显式携带 `anchorMessageId` 时严格以该字段为准；
+ * - 挂在助手消息内部的 part（如 `rate_limited`）继承其所属助手行的 `message.id`；
+ * - 独立 `role: 'system'` 通知行不得把自身 `eventId` 冒充为因果锚点，缺失即返回 `undefined`。
+ */
+function effectiveNoticeAnchor(
+  message: TerminalNoticeMessageLike,
+  part: TerminalNoticePartLike,
+): string | undefined {
+  if (part.anchorMessageId) return part.anchorMessageId;
+  return message.role === 'assistant' ? message.id : undefined;
+}
+
+function matchesStrictAnchor(
+  message: TerminalNoticeMessageLike,
+  part: TerminalNoticePartLike,
+  expectedAnchor?: string,
+): boolean {
+  if (!expectedAnchor) return true;
+  return effectiveNoticeAnchor(message, part) === expectedAnchor;
+}
+
+/**
+ * 纯 ID 与结构化状态机校验：判断当前回合是否已有权威通知卡片完整解释本次 `done` 异常终态。
+ * 彻底移除文案 `includes`、无锚点放行与 `eventId` 前缀猜测。
  */
 export function isTerminalNoticeAlreadyExplained(
   messages: TerminalNoticeMessageLike[],
-  opts: { stopReason?: string; detail?: string; noticeAnchor?: string },
+  opts: { stopReason?: string; explainedByEventId?: string; noticeAnchor?: string },
 ): boolean {
-  const { stopReason, detail, noticeAnchor } = opts;
+  const { stopReason, explainedByEventId, noticeAnchor } = opts;
   const currentTurn = currentTurnMessagesForNoticeCheck(messages);
   return currentTurn.some((message) =>
     message.parts.some((part) => {
       if (part.kind === 'rate_limited') {
-        return stopReason === 'rate_limited';
+        if (stopReason !== 'rate_limited') return false;
+        if (explainedByEventId && part.eventId === explainedByEventId) {
+          return matchesStrictAnchor(message, part, noticeAnchor);
+        }
+        return matchesStrictAnchor(message, part, noticeAnchor);
       }
       if (part.kind !== 'notice') return false;
-      const anchorMatches = noticeAnchor
-        ? part.anchorMessageId === noticeAnchor || !part.anchorMessageId
-        : true;
-      if (detail && part.text && part.text.includes(detail) && anchorMatches) {
+      if (!matchesStrictAnchor(message, part, noticeAnchor)) return false;
+      // 1. 最高权威：命中后端在 `done` 终态帧显式关联的精确 `explained_by_event_id`。
+      if (explainedByEventId && part.eventId === explainedByEventId) {
         return true;
       }
-      if (part.severity === 'error' && part.status === 'settled' && anchorMatches) {
+      // 2. 结构化终态枚举匹配（严格要求本回合、严格锚点一致、状态已结算）。
+      if (part.status !== 'settled') return false;
+      if (part.severity === 'error') {
         return true;
       }
-      if (
-        part.status === 'settled' &&
-        anchorMatches &&
-        typeof part.eventId === 'string' &&
-        matchesTerminalEventPrefix(stopReason, part.eventId)
-      ) {
+      if (stopReason === 'rate_limited' && part.noticeKind === 'rate_limit') {
+        return true;
+      }
+      if (stopReason === 'timeout' && part.noticeKind === 'timeout') {
         return true;
       }
       return false;
@@ -1332,28 +1338,23 @@ export function isTerminalNoticeAlreadyExplained(
 }
 
 /**
- * 判定当前回合是否已渲染过等价的已结算错误通知，仅检查当前回合（最后一条用户提问之后），
- * 防止旧会话历史中遗留的无锚点错误或同类错误把当前新失败静默吞掉。
+ * 纯 ID 与结构化状态机校验：判断当前回合是否已渲染过对应锚点的已结算错误通知，
+ * 严禁跨回合、无锚点放行或按错误文本子串 `includes` 吞掉当前新报错。
  */
 export function isErrorNoticeAlreadyRenderedForCurrentTurn(
   messages: TerminalNoticeMessageLike[],
-  opts: { message?: string; anchor?: string },
+  opts: { eventId?: string; anchor?: string },
 ): boolean {
-  const { message: errMessage, anchor } = opts;
+  const { eventId, anchor } = opts;
   const currentTurn = currentTurnMessagesForNoticeCheck(messages);
-  return currentTurn.some((m) =>
-    m.parts.some((p) => {
-      if (p.kind !== 'notice') return false;
-      const anchorMatches = anchor
-        ? p.anchorMessageId === anchor || !p.anchorMessageId
-        : true;
-      if (p.severity === 'error' && p.status === 'settled' && anchorMatches) {
+  return currentTurn.some((message) =>
+    message.parts.some((part) => {
+      if (part.kind !== 'notice') return false;
+      if (!matchesStrictAnchor(message, part, anchor)) return false;
+      if (eventId && part.eventId === eventId) {
         return true;
       }
-      if (errMessage && p.text && p.text.includes(errMessage) && anchorMatches) {
-        return true;
-      }
-      return false;
+      return part.severity === 'error' && part.status === 'settled';
     }),
   );
 }

@@ -739,9 +739,19 @@ export type SSEEvent =
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
   | { type: 'steered'; count: number; inputs: { text: string; images?: ImageData[]; message_id?: string }[]; client_input_ids?: Array<string | null>; timestamps?: Array<number | null>; anchor_message_id?: string }
-  | { type: 'done'; tokens: unknown; tool_calls: unknown; session_id: string; stop_reason?: string; message?: string; message_id?: string; operation_id?: string }
+  | {
+      type: 'done';
+      tokens: unknown;
+      tool_calls: unknown;
+      session_id: string;
+      stop_reason?: string;
+      message?: string;
+      message_id?: string;
+      operation_id?: string;
+      explained_by_event_id?: string;
+    }
   | { type: 'stopped'; session_id?: string; operation_id?: string }
-  | { type: 'error'; message: string; message_id?: string; operation_id?: string }
+  | { type: 'error'; message: string; message_id?: string; operation_id?: string; event_id?: string }
   /** 连上来的第一帧权威运行状态：不靠 replay/轮询收尾。 */
   | { type: 'state'; running: boolean; stop_reason?: string; message?: string }
   | { type: 'warning'; message: string; message_id?: string; /** Live path: committed compaction's post-context tokens. */ tokens_after?: number }

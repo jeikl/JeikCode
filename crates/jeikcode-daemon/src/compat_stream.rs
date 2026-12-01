@@ -1947,6 +1947,7 @@ mod tests {
             stop_reason: Some("stopped".into()),
             message: None,
             message_id: None,
+            explained_by_event_id: None,
         }));
         let deltas = openai_content_deltas(&all);
         assert!(deltas.contains("# 标题"), "{deltas}");

@@ -2207,8 +2207,8 @@ struct NativeLiveWireProjector {
     current_message_id: Option<String>,
     part_seq: u32,
     last_part_kind: Option<String>,
-    /// 最近一次已通过 `SystemNotice` 收口终态错误的文本，避免伴随错误事件重复成卡。
-    last_settled_error_notice_text: Option<String>,
+    /// 本轮已通过 `SystemNotice` 收口终态错误的精确 `event_id`，用于按身份抑制伴随错误事件重复成卡。
+    last_settled_error_notice_id: Option<String>,
     pending_rate_limit_notice: Option<(String, Option<String>)>,
 }
 
@@ -2269,6 +2269,7 @@ impl NativeLiveWireProjector {
             self.current_message_id = Some(message_id.clone());
             self.part_seq = 0;
             self.last_part_kind = None;
+            self.last_settled_error_notice_id = None;
             return None;
         }
         // Identity-only boundary for the STORED user prompt: the `user` echo
@@ -2279,6 +2280,7 @@ impl NativeLiveWireProjector {
             ..
         })) = &event
         {
+            self.last_settled_error_notice_id = None;
             return Some(LiveWireEvent::UserIdentified {
                 message_id: message_id.clone(),
                 turn_ordinal: *turn_ordinal,
@@ -2458,7 +2460,7 @@ impl NativeLiveWireProjector {
                     if notice.status == jeikcode_kernel::event::NoticeStatus::Settled
                         && notice.severity == jeikcode_kernel::event::NoticeSeverity::Error
                     {
-                        self.last_settled_error_notice_text = Some(notice.text.trim().to_string());
+                        self.last_settled_error_notice_id = Some(notice.event_id.clone());
                     }
                     LiveWireEvent::SystemNotice {
                         session_id: self.session_id.clone(),
@@ -2477,7 +2479,7 @@ impl NativeLiveWireProjector {
                     }
                 }
                 Kernel::Error { message, .. } => {
-                    if self.last_settled_error_notice_text.as_deref() == Some(message.trim()) {
+                    if self.last_settled_error_notice_id.is_some() {
                         return None;
                     }
                     LiveWireEvent::Error { message }

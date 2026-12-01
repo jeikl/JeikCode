@@ -1121,6 +1121,7 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
             let _ = err_tx.send(ChatEvent::Error {
                 message: e.to_string(),
                 message_id: None,
+                event_id: None,
             });
         }
         cleanup_chats.complete(&cleanup_op).await;

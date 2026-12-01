@@ -12,7 +12,7 @@
  * and a live event may only extend what is not already painted.
  */
 
-import { appendReasoningPart, type MsgPart, type PartSegment } from './toolRows.ts';
+import { appendReasoningPart, type MsgPart, type NoticeMeta, type PartSegment } from './toolRows.ts';
 import { normalizeCanvas } from './canvas/canvasStore.ts';
 import { isSteerUserMessage } from './turnTimer.ts';
 import {
@@ -1551,18 +1551,42 @@ export function paintAssistantNotice<T extends ProjectionMessage>(
   text: string,
   targetId?: string,
   id?: string,
+  meta?: Pick<NoticeMeta, 'eventId' | 'severity' | 'status' | 'noticeKind'>,
 ): T[] {
   if (!text) return messages;
-  // 身份优先：同一条通知（同 id）只存在一行。重试提示被终态详情改写时，
+  const partMeta: NoticeMeta = {
+    ...(meta?.eventId ? { eventId: meta.eventId } : {}),
+    ...(meta?.severity ? { severity: meta.severity } : {}),
+    ...(meta?.status ? { status: meta.status } : {}),
+    ...(meta?.noticeKind ? { noticeKind: meta.noticeKind } : {}),
+    ...(targetId ? { anchorMessageId: targetId } : {}),
+  };
+  // 身份优先：同一条通知（同 id 或同 eventId）只存在一行。重试提示被终态详情改写时，
   // 原地替换文本，而不是追加第二张卡。
-  if (id) {
-    const existing = messages.findIndex((message) => message.id === id);
+  const matchId = meta?.eventId ?? id;
+  if (matchId) {
+    const existing = messages.findIndex(
+      (message) =>
+        message.id === matchId ||
+        (id && message.id === id) ||
+        (meta?.eventId && message.parts.some((p) => p.kind === 'notice' && p.eventId === meta.eventId)),
+    );
     if (existing >= 0) {
       const current = messages[existing]!;
-      const already = current.parts.some((part) => part.kind === 'notice' && part.text === text);
+      const already = current.parts.some(
+        (part) =>
+          part.kind === 'notice' &&
+          part.text === text &&
+          (!meta?.severity || part.severity === meta.severity) &&
+          (!meta?.status || part.status === meta.status) &&
+          (!targetId || part.anchorMessageId === targetId),
+      );
       if (already) return messages;
       const next = messages.slice();
-      next[existing] = { ...current, parts: [{ kind: 'notice', text }] } as unknown as T;
+      next[existing] = {
+        ...current,
+        parts: [{ kind: 'notice', text, id: `${current.id ?? matchId}:1:notice`, ...partMeta }],
+      } as unknown as T;
       return next;
     }
   }
@@ -1587,14 +1611,17 @@ export function paintAssistantNotice<T extends ProjectionMessage>(
     if (target >= 0) at = target + 1;
   }
 
-  const noticeId = id ?? (targetId ? `notice-${targetId}` : `notice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const noticeId =
+    meta?.eventId ??
+    id ??
+    (targetId ? `notice-${targetId}` : `notice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   const row = {
     role: 'system',
     id: noticeId,
     // Live advisory only. `stripTransientNoticeRows` removes it before it can
     // become a durable canvas row; durable boundaries use `authoritative_notice`.
     transient: true,
-    parts: [{ kind: 'notice', text, id: `${noticeId}:1:notice` }],
+    parts: [{ kind: 'notice', text, id: `${noticeId}:1:notice`, ...partMeta }],
   } as unknown as T;
   const next = messages.slice();
   next.splice(at, 0, row);

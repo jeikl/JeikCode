@@ -2248,6 +2248,7 @@ mod global_events_tests {
             stop_reason: None,
             message: None,
             message_id: None,
+            explained_by_event_id: None,
         })
         .expect("send Done");
         tx.send(ChatEvent::Stopped).expect("send Stopped");
@@ -4459,6 +4460,7 @@ impl ActiveChatRegistry {
                                             "chat stream lagged by {skipped} events; reconnect"
                                         ),
                                         message_id: None,
+                                        event_id: None,
                                     },
                                 ));
                                 break;
@@ -14184,6 +14186,10 @@ pub enum ChatEvent {
         /// tail of turn N+1's answer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        /// 本回合内已完整结算的终态系统通知精确 `event_id`（供前端按精确 ID 去重，
+        /// 替代文案包含与 `eventId` 前缀猜测）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explained_by_event_id: Option<String>,
     },
     /// A tool requires user approval. The browser must POST the decision back
     /// to `/chat/permission`, correlated by `session_id` and `approval_id`.
@@ -14217,6 +14223,10 @@ pub enum ChatEvent {
         /// own turn instead of the newest assistant bubble.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        /// 若同回合已通过已结算的 Error `SystemNotice` 呈现过该故障，则携带其精确 `event_id`，
+        /// 供前端按精确 ID 去重而不依赖文本比对。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
     },
     /// Non-fatal advisory (e.g. "conversation compacted"). A distinct severity from
     /// `Error` so clients render a muted notice instead of a red error.
@@ -15316,6 +15326,64 @@ mod chat_event_type_tests {
     }
 
     #[test]
+    fn terminal_done_carries_exact_explained_by_event_id_without_prefix_or_text_heuristics() {
+        let mut projector = ChatRuntimeProjector::default();
+        let _ = projector.project_runtime(
+            jeikcode_coding::CodingRuntimeEvent::Agent(
+                jeikcode_kernel::event::AgentEvent::AssistantMessage {
+                    message_id: "m-round-3".into(),
+                },
+            ),
+            "session-1",
+        );
+        let notice_events = projector.project_runtime(
+            jeikcode_coding::CodingRuntimeEvent::Agent(
+                jeikcode_kernel::event::AgentEvent::SystemNotice(
+                    jeikcode_kernel::event::SystemNotice {
+                        event_id: "custom-opaque-notice-id-42".into(),
+                        part_id: "custom-opaque-notice-id-42:1:notice".into(),
+                        kind: jeikcode_kernel::event::NoticeKind::Warning,
+                        severity: jeikcode_kernel::event::NoticeSeverity::Warning,
+                        status: jeikcode_kernel::event::NoticeStatus::Settled,
+                        revision: 1,
+                        text: "localized warning".into(),
+                        anchor_message_id: Some("m-round-3".into()),
+                        anchor_part_id: None,
+                        turn_id: Some(3),
+                        persist: true,
+                    },
+                ),
+            ),
+            "session-1",
+        );
+        assert_eq!(notice_events.len(), 1);
+        let done = projector.project_runtime(
+            jeikcode_coding::CodingRuntimeEvent::TurnFinished(
+                jeikcode_coding::TurnCompletion::Completed {
+                    turn_id: 3,
+                    reason: jeikcode_kernel::event::StopReason::MaxRounds,
+                    snapshot: std::sync::Arc::new(jeikcode_kernel::message::SessionSnapshot::new(
+                        Vec::new(),
+                    )),
+                    stats: jeikcode_coding::RuntimeTurnStats::default(),
+                },
+            ),
+            "session-1",
+        );
+        assert!(matches!(
+            done.as_slice(),
+            [ChatEvent::Done {
+                stop_reason: Some(reason),
+                explained_by_event_id: Some(eid),
+                message_id: Some(anchor),
+                ..
+            }] if reason == "max_rounds"
+                && eid == "custom-opaque-notice-id-42"
+                && anchor == "m-round-3"
+        ));
+    }
+
+    #[test]
     fn start_failure_snapshot_unavailable_is_an_authoritative_error() {
         // `/chat` used to emit Agent Error (a Warning) when prepare hit
         // SessionInUse, so the WebUI spinner never got a terminal event.
@@ -16191,8 +16259,10 @@ struct ChatRuntimeProjector {
     partial_last_save: Option<std::time::Instant>,
     partial_bytes_since_save: usize,
     partial_tools: Vec<jeikcode_capabilities::session::PartialToolCall>,
-    /// 最近一次已通过 `SystemNotice` 收口终态错误的文本，避免伴随 `Agent::Error` 重复成卡。
-    last_settled_error_notice_text: Option<String>,
+    /// 本轮已通过 `SystemNotice` 收口终态错误的精确 `event_id`，用于按身份抑制伴随 `Agent::Error` 重复成卡。
+    last_settled_error_notice_id: Option<String>,
+    /// 本回合已结算的终态说明通知精确 `event_id`，随 `ChatEvent::Done` 下发供前端按 ID 精确去重。
+    last_settled_terminal_notice_id: Option<String>,
     pending_rate_limit_notice: Option<(String, Option<String>)>,
 }
 
@@ -16222,7 +16292,8 @@ impl Default for ChatRuntimeProjector {
             partial_last_save: None,
             partial_bytes_since_save: 0,
             partial_tools: Vec::new(),
-            last_settled_error_notice_text: None,
+            last_settled_error_notice_id: None,
+            last_settled_terminal_notice_id: None,
             pending_rate_limit_notice: None,
         }
     }
@@ -16555,6 +16626,7 @@ impl ChatRuntimeProjector {
                     ChatEvent::Error {
                         message: format!("compact failed: {error}"),
                         message_id: self.notice_anchor(),
+                        event_id: None,
                     },
                     ChatEvent::SessionStatus {
                         session_id: permission_session_id.to_string(),
@@ -16595,6 +16667,13 @@ impl ChatRuntimeProjector {
                 if let Some(event) = self.finish() {
                     events.push(event);
                 }
+                let explained_by_event_id = (!matches!(
+                    reason,
+                    jeikcode_kernel::event::StopReason::Stopped
+                        | jeikcode_kernel::event::StopReason::Cancelled
+                ))
+                .then(|| self.last_settled_terminal_notice_id.clone())
+                .flatten();
                 events.push(ChatEvent::Done {
                     tokens: self.total_tokens,
                     tool_calls: self.tool_call_count,
@@ -16602,6 +16681,7 @@ impl ChatRuntimeProjector {
                     stop_reason: Some(stop_reason_wire(reason).to_string()),
                     message: self.last_error.clone(),
                     message_id: self.notice_anchor(),
+                    explained_by_event_id,
                 });
                 if reason == jeikcode_kernel::event::StopReason::Cancelled {
                     // Legacy clients still understand `stopped`; typed clients latch
@@ -16634,6 +16714,7 @@ impl ChatRuntimeProjector {
                 events.push(ChatEvent::Error {
                     message: error.message,
                     message_id: self.notice_anchor(),
+                    event_id: self.last_settled_error_notice_id.clone(),
                 });
                 events
             }
@@ -16822,6 +16903,7 @@ impl ChatRuntimeProjector {
                 self.part_seq = 0;
                 self.part_rev = 0;
                 self.last_part_kind = None;
+                self.last_settled_error_notice_id = None;
                 self.reset_partial_stream();
                 self.partial_message_id = Some(message_id);
                 Vec::new()
@@ -16839,6 +16921,8 @@ impl ChatRuntimeProjector {
                 // 否则会挂到上一轮回答底部 / 下一条 loop 下面。
                 self.current_user_message_id = Some(message_id.clone());
                 self.current_message_id = None;
+                self.last_settled_error_notice_id = None;
+                self.last_settled_terminal_notice_id = None;
                 self.note_activity();
                 // A new turn starts: the previous turn's partial must have been
                 // committed/cleared; drop any stale checkpoint.
@@ -17112,14 +17196,23 @@ impl ChatRuntimeProjector {
                 if notice.kind == jeikcode_kernel::event::NoticeKind::RateLimit {
                     // 限流由紧随其后的 Agent::RateLimited 结合 WebUI 本地化文案统一出卡，
                     // 在此暂存 event_id 与因果锚点，避免实时阶段出现两张卡。
+                    self.last_settled_terminal_notice_id = Some(notice.event_id.clone());
                     self.pending_rate_limit_notice =
                         Some((notice.event_id, notice.anchor_message_id));
                     return Vec::new();
                 }
-                if notice.status == jeikcode_kernel::event::NoticeStatus::Settled
-                    && notice.severity == jeikcode_kernel::event::NoticeSeverity::Error
-                {
-                    self.last_settled_error_notice_text = Some(notice.text.trim().to_string());
+                if notice.status == jeikcode_kernel::event::NoticeStatus::Settled {
+                    if notice.severity == jeikcode_kernel::event::NoticeSeverity::Error {
+                        self.last_settled_error_notice_id = Some(notice.event_id.clone());
+                        self.last_settled_terminal_notice_id = Some(notice.event_id.clone());
+                    } else if matches!(
+                        notice.kind,
+                        jeikcode_kernel::event::NoticeKind::Warning
+                            | jeikcode_kernel::event::NoticeKind::Timeout
+                            | jeikcode_kernel::event::NoticeKind::RateLimit
+                    ) {
+                        self.last_settled_terminal_notice_id = Some(notice.event_id.clone());
+                    }
                 }
                 vec![ChatEvent::SystemNotice {
                     session_id: session_id.to_string(),
@@ -17138,8 +17231,8 @@ impl ChatRuntimeProjector {
             Agent::Error { message, .. } => {
                 self.last_error = Some(message.clone());
                 // Agent errors are diagnostics until the runtime emits TurnFinished.
-                // 若前面已有同文 Settled Error SystemNotice 收口，则不再额外发第二张 Warning 卡。
-                if self.last_settled_error_notice_text.as_deref() == Some(message.trim()) {
+                // 若本轮已通过已结算的 Error SystemNotice（精确 event_id）收口，则不再额外发第二张 Warning 卡。
+                if self.last_settled_error_notice_id.is_some() {
                     return Vec::new();
                 }
                 vec![ChatEvent::Warning {
@@ -17207,6 +17300,8 @@ impl ChatRuntimeProjector {
                 self.part_seq = 0;
                 self.part_rev = 0;
                 self.last_part_kind = None;
+                self.last_settled_error_notice_id = None;
+                self.last_settled_terminal_notice_id = None;
                 self.reset_partial_stream();
                 events.push(ChatEvent::Steered {
                     count,
@@ -17867,6 +17962,7 @@ pub(crate) async fn finalize_chat_task(
             let err_event = ChatEvent::Error {
                 message: e.to_string(),
                 message_id: None,
+                event_id: None,
             };
             // 在 `complete()` 清理 operation 之前登记会话级终态缓存，确保 RPC 模式
             // （202 Accepted 后异步挂载 `/chat/watch`）不会漏收早错或复播上一轮旧终态。
@@ -17886,6 +17982,7 @@ pub(crate) async fn finalize_chat_task(
             let err_event = ChatEvent::Error {
                 message: "chat task failed".into(),
                 message_id: None,
+                event_id: None,
             };
             cleanup_chats
                 .mark_terminal(cleanup_operation_id, &err_event)
@@ -17903,6 +18000,7 @@ pub(crate) async fn finalize_chat_task(
                     session_id,
                     stop_reason: Some("internal_error".into()),
                     message: Some("chat task failed".into()),
+                    explained_by_event_id: None,
                 });
             }
         }
@@ -18547,7 +18645,8 @@ pub(crate) async fn process_chat_request(
             .unwrap_or_else(|| "coding runtime event stream closed before turn terminal".into());
         let fallback_error = ChatEvent::Error {
             message,
-            message_id: None,
+            message_id: projector.notice_anchor(),
+            event_id: projector.last_settled_error_notice_id.clone(),
         };
         terminal_sent.store(true, std::sync::atomic::Ordering::Release);
         active_chats
@@ -18875,6 +18974,7 @@ mod chat_watch_frame_tests {
                 stop_reason: Some("cancelled".into()),
                 message: None,
                 message_id: None,
+                explained_by_event_id: None,
             },
             "s-1",
             None,
@@ -19330,6 +19430,7 @@ fn spawn_chat_watch_bus_pump(
                         ChatEvent::Error {
                             message: format!("chat stream lagged by {skipped} events; reconnect"),
                             message_id: None,
+                            event_id: None,
                         },
                     ));
                     break;
@@ -28178,6 +28279,7 @@ mod tests {
             stop_reason: Some("stopped".into()),
             message: None,
             message_id: None,
+            explained_by_event_id: None,
         }
     }
 
@@ -28745,6 +28847,7 @@ mod tests {
                     stop_reason: None,
                     message: None,
                     message_id: None,
+                    explained_by_event_id: None,
                 },
             )
             .await;
@@ -31552,6 +31655,7 @@ mod channel_mode_tests {
                 stop_reason: None,
                 message: None,
                 message_id: None,
+                explained_by_event_id: None,
             },
         ];
         let (perm, user) = pending_interactive_from_replay(&sequenced(&events));

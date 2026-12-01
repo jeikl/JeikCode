@@ -71,7 +71,7 @@ export type MsgPart =
   | { kind: 'reasoning'; text: string; id?: string; ids?: string[]; rev?: number; segments?: PartSegment[] }
   | { kind: 'tool'; tool: ToolRow }
   | ({ kind: 'notice'; text: string; id?: string } & NoticeMeta)
-  | { kind: 'rate_limited'; text: string; eventId?: string }
+  | { kind: 'rate_limited'; text: string; eventId?: string; anchorMessageId?: string }
   /**
    * Frozen session todo list attached to the previous assistant reply when
    * the user starts the next turn. Live updates use the sticky panel instead.

@@ -8956,9 +8956,27 @@ export function Chat({
 
   // Append a non-fatal advisory as its OWN notice part (never merged into a text run,
   // never styled as an error). Mirrors appendToLastAssistant's last-assistant guard.
-  function pushNoticeToLastAssistant(text: string, messageId?: string) {
-    const noticeId = messageId ? `notice-${messageId}` : `notice-${randomUUID()}`;
-    setMessages({ type: 'notice', text, targetId: messageId, id: noticeId });
+  function pushNoticeToLastAssistant(
+    text: string,
+    messageId?: string,
+    meta?: {
+      eventId?: string;
+      severity?: 'info' | 'warning' | 'error';
+      status?: 'active' | 'settled';
+      noticeKind?: 'retry' | 'timeout' | 'rate_limit' | 'compaction' | 'truncation' | 'command' | 'error' | 'warning';
+    },
+  ) {
+    const noticeId = meta?.eventId ?? (messageId ? `notice-${messageId}` : `notice-${randomUUID()}`);
+    setMessages({
+      type: 'notice',
+      text,
+      targetId: messageId,
+      id: noticeId,
+      eventId: meta?.eventId,
+      severity: meta?.severity,
+      status: meta?.status,
+      noticeKind: meta?.noticeKind,
+    });
     const currentSid = sessionId ?? activeIdRef.current;
     if (currentSid) {
       messageCacheRef.current.set(currentSid, messagesRef.current);
@@ -10315,11 +10333,11 @@ export function Chat({
             const noticeAnchor =
               event.message_id ??
               (doneSid ? turnUserAnchorBySessionRef.current.get(doneSid) : undefined);
-            // 已经用同一条详情或结构化 settled 通知卡提示过的故障不再补一张
-            // “回合未完成”，全面兼容 11 种语言的 warn-max-rounds / err-tool-loop / rl 卡片。
+            // 按后端下发的精确 `explained_by_event_id`、严格锚点与结构化终态字段去重，
+            // 不再依赖文本子串或 `eventId` 前缀启发式。
             const alreadyExplained = isTerminalNoticeAlreadyExplained(messagesRef.current, {
               stopReason: event.stop_reason,
-              detail: terminal.detail,
+              explainedByEventId: event.explained_by_event_id,
               noticeAnchor,
             });
             if (!alreadyExplained) {
@@ -10681,7 +10699,7 @@ export function Chat({
               : undefined);
           const alreadySettledError = isErrorNoticeAlreadyRenderedForCurrentTurn(
             messagesRef.current,
-            { message: event.message, anchor },
+            { eventId: event.event_id, anchor },
           );
           if (!alreadySettledError) {
             const anchorIsUser =
@@ -10689,7 +10707,12 @@ export function Chat({
             if (anchorIsUser) {
               // A provider failure before the first assistant boundary: keep the
               // notice under its own prompt instead of the newest answer.
-              pushNoticeToLastAssistant(errorText, anchor);
+              pushNoticeToLastAssistant(errorText, anchor, {
+                eventId: event.event_id,
+                severity: 'error',
+                status: 'settled',
+                noticeKind: 'error',
+              });
             } else {
               appendToLastAssistant(
                 '\n\n' + errorText,

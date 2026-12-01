@@ -1194,16 +1194,16 @@ test('长会话切换回来：缓存尾部的无下标 steer 与流式工具行�
   );
 });
 
-test('多语言 done 终端识别：warn-max-rounds / err-tool-loop / rl 卡片按结构化前缀抑制重复兜底卡，/loop 未发卡仍兜底', () => {
-  // 1) 中文/日文等任意语言下的 warn-max-rounds Settled 警告卡，detail 仍是英文 slug "max_rounds"
+test('多语言 done 终端识别：按精确 explainedByEventId、严格锚点与结构化枚举去重，禁用前缀/文案启发式', () => {
+  // 1) 后端显式下发不透明 `explainedByEventId`（无任何固定前缀）+ 精确锚点即可命中
   const localizedWarnMsgs = [
     {
-      id: 'warn-max-rounds:3',
-      role: 'assistant',
+      id: 'opaque-notice-3',
+      role: 'system',
       parts: [
         {
           kind: 'notice',
-          eventId: 'warn-max-rounds:3',
+          eventId: 'opaque-notice-3',
           severity: 'warning',
           status: 'settled',
           anchorMessageId: 'a-anchor-3',
@@ -1215,62 +1215,105 @@ test('多语言 done 终端识别：warn-max-rounds / err-tool-loop / rl 卡片�
   assert.equal(
     isTerminalNoticeAlreadyExplained(localizedWarnMsgs, {
       stopReason: 'max_rounds',
-      detail: 'max_rounds',
+      explainedByEventId: 'opaque-notice-3',
       noticeAnchor: 'a-anchor-3',
     }),
     true,
   );
-  // 锚点属于旧回合时不得误抑制当前新锚点的兜底提示
+  // 锚点不匹配时，即使 eventId 相同也绝不误抑制新锚点的兜底提示
   assert.equal(
     isTerminalNoticeAlreadyExplained(localizedWarnMsgs, {
       stopReason: 'max_rounds',
-      detail: 'max_rounds',
+      explainedByEventId: 'opaque-notice-3',
       noticeAnchor: 'a-anchor-4',
     }),
     false,
   );
-
-  // 2) err-tool-loop Warning 卡同样抑制 ToolLoopDetected 的红色兜底重复卡
+  // 独立 system 通知缺少 anchorMessageId 时，面对带明确 noticeAnchor 的终态必须 fail-closed（不空锚点放行）
   assert.equal(
     isTerminalNoticeAlreadyExplained(
       [
         {
-          id: 'err-tool-loop:2',
-          role: 'assistant',
+          id: 'unanchored-err',
+          role: 'system',
           parts: [
             {
               kind: 'notice',
-              eventId: 'err-tool-loop:2',
-              severity: 'warning',
+              eventId: 'unanchored-err',
+              severity: 'error',
               status: 'settled',
-              text: 'ツールループを検出しました',
+              text: 'HTTP 400: context_length_exceeded',
             },
           ],
         },
       ],
-      { stopReason: 'tool_loop_detected', detail: 'tool_loop_detected' },
+      {
+        stopReason: 'provider_error',
+        noticeAnchor: 'a-anchor-5',
+      },
     ),
-    true,
+    false,
   );
 
-  // 3) rate_limited 卡片已存在时抑制重复兜底
+  // 2) 不依赖前缀匹配：未下发 explainedByEventId 的 warning 不会靠 `err-tool-loop:` 前缀猜中；
+  //    一旦后端下发精确 explainedByEventId，即可跨全语种精确去重。
+  const toolLoopWarn = [
+    {
+      id: 'err-tool-loop:2',
+      role: 'system',
+      parts: [
+        {
+          kind: 'notice',
+          eventId: 'err-tool-loop:2',
+          severity: 'warning',
+          status: 'settled',
+          anchorMessageId: 'a-loop-2',
+          text: 'ツールループを検出しました',
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    isTerminalNoticeAlreadyExplained(toolLoopWarn, {
+      stopReason: 'tool_loop_detected',
+      explainedByEventId: 'err-tool-loop:2',
+      noticeAnchor: 'a-loop-2',
+    }),
+    true,
+  );
+  assert.equal(
+    isTerminalNoticeAlreadyExplained(toolLoopWarn, {
+      stopReason: 'tool_loop_detected',
+      noticeAnchor: 'a-loop-2',
+    }),
+    false,
+  );
+
+  // 3) rate_limited 卡片已存在时抑制重复兜底（校验严格锚点）
   assert.equal(
     isTerminalNoticeAlreadyExplained(
       [
         {
-          id: 'rl:5',
+          id: 'a-rl-5',
           role: 'assistant',
-          parts: [{ kind: 'rate_limited', text: '限流中', eventId: 'rl:5:r1' }],
+          parts: [
+            {
+              kind: 'rate_limited',
+              text: '限流中',
+              eventId: 'rl:5:r1',
+              anchorMessageId: 'a-rl-5',
+            },
+          ],
         },
       ],
-      { stopReason: 'rate_limited', detail: 'rate_limited' },
+      { stopReason: 'rate_limited', explainedByEventId: 'rl:5:r1', noticeAnchor: 'a-rl-5' },
     ),
     true,
   );
 
   // 4) /loop 或 /goal 未发射 SystemNotice 触限停机：仍允许 chat.incomplete 兜底提示
   assert.equal(
-    isTerminalNoticeAlreadyExplained([], { stopReason: 'max_rounds', detail: 'max_rounds' }),
+    isTerminalNoticeAlreadyExplained([], { stopReason: 'max_rounds', noticeAnchor: 'a-6' }),
     false,
   );
 });
@@ -1434,7 +1477,7 @@ test('旧会话历史轮次的错误通知不得吞掉当前新回合的报错�
   // 新回合 u-2 尚未渲染任何错误卡：绝不能因为 u-1 历史存在旧错误就把新报错静默屏蔽
   assert.equal(
     isErrorNoticeAlreadyRenderedForCurrentTurn(msgs, {
-      message: 'HTTP 400: context_length_exceeded',
+      eventId: 'err-open:2:r1',
       anchor: 'u-2',
     }),
     false,
@@ -1442,13 +1485,39 @@ test('旧会话历史轮次的错误通知不得吞掉当前新回合的报错�
   assert.equal(
     isTerminalNoticeAlreadyExplained(msgs, {
       stopReason: 'provider_error',
-      detail: 'HTTP 400: context_length_exceeded',
+      explainedByEventId: 'err-open:2:r1',
       noticeAnchor: 'u-2',
     }),
     false,
   );
 
-  // 当前回合 u-2 自己渲染了已结算错误卡后，才抑制同一回合的重复兜底提示
+  // 即使当前回合 u-2 存在文案恰好包含同样错误字符的 warning 通知，也不按文本 includes 吞掉真实错误
+  const withWarningSameText = [
+    ...msgs,
+    {
+      id: 'warn-cur-2',
+      role: 'system',
+      parts: [
+        {
+          kind: 'notice',
+          eventId: 'warn-retry:2',
+          severity: 'warning',
+          status: 'active',
+          anchorMessageId: 'u-2',
+          text: '正在重试：HTTP 400: context_length_exceeded',
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    isErrorNoticeAlreadyRenderedForCurrentTurn(withWarningSameText, {
+      eventId: 'err-open:2:r1',
+      anchor: 'u-2',
+    }),
+    false,
+  );
+
+  // 当前回合 u-2 自己渲染了已结算错误卡（同锚点/精确 eventId）后，才抑制同一回合的重复兜底提示
   const withCurrentErr = [
     ...msgs,
     {
@@ -1468,7 +1537,7 @@ test('旧会话历史轮次的错误通知不得吞掉当前新回合的报错�
   ];
   assert.equal(
     isErrorNoticeAlreadyRenderedForCurrentTurn(withCurrentErr, {
-      message: 'HTTP 400: context_length_exceeded',
+      eventId: 'err-open:2:r1',
       anchor: 'u-2',
     }),
     true,
@@ -1476,7 +1545,7 @@ test('旧会话历史轮次的错误通知不得吞掉当前新回合的报错�
   assert.equal(
     isTerminalNoticeAlreadyExplained(withCurrentErr, {
       stopReason: 'provider_error',
-      detail: 'HTTP 400: context_length_exceeded',
+      explainedByEventId: 'err-open:2:r1',
       noticeAnchor: 'u-2',
     }),
     true,
