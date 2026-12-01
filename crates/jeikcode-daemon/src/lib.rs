@@ -199,6 +199,8 @@ pub(crate) struct ProviderInfo {
     pub reasoning_model: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
 }
 
 /// Create a structured JSON error response.
@@ -13734,6 +13736,9 @@ async fn fork_session_by_id(
 pub struct ModelInfo {
     /// Selection id (config key / alias). Often `account/alias`.
     pub provider: String,
+    /// Optional user-facing model display name (kept distinct from selection id when cross-account duplicates exist).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// Wire model identifier sent to the upstream API.
     pub model: String,
     /// Parent provider-account id when this row comes from `[models.*]`.
@@ -13776,9 +13781,12 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
     ids.sort();
     ids.iter()
         .filter_map(|id| {
-            let account = logical_models.get(id).map(|m| m.account.clone());
+            let model_entry = logical_models.get(id);
+            let account = model_entry.map(|m| m.account.clone());
+            let display_name = model_entry.and_then(|m| m.display_name.clone());
             config.provider_config_for_selection(id).map(|p| ModelInfo {
                 provider: id.clone(),
+                display_name,
                 model: p.model.clone(),
                 account,
                 provider_type: p.provider_type.clone(),
@@ -13859,17 +13867,20 @@ pub fn resolve_chat_provider(
         return Ok((requested, provider));
     }
 
-    // Public id: first '/' splits account from wire model (wire may itself contain '/').
-    if let Some((account, model)) = requested.split_once('/') {
-        let account = account.trim();
-        let model = model.trim();
-        if !account.is_empty() && !model.is_empty() {
-            let mut entries: Vec<(String, _)> = config.logical_models().into_iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (id, profile) in entries {
+    // Public id: `account/wire_model` where either `account` or `wire_model` may contain '/'.
+    if requested.contains('/') {
+        let mut entries: Vec<(String, _)> = config.logical_models().into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (slash_idx, _) in requested.match_indices('/') {
+            let account = requested[..slash_idx].trim();
+            let model = requested[slash_idx + 1..].trim();
+            if account.is_empty() || model.is_empty() {
+                continue;
+            }
+            for (id, profile) in &entries {
                 if profile.account == account && profile.model == model {
-                    if let Some(provider) = config.provider_config_for_selection(&id) {
-                        return Ok((id, provider));
+                    if let Some(provider) = config.provider_config_for_selection(id) {
+                        return Ok((id.clone(), provider));
                     }
                 }
             }
@@ -26996,6 +27007,33 @@ mod tests {
             resolve_chat_provider(&config, Some("claude/claude-opus-4-7".into())).unwrap();
         assert_eq!(sel, "claude");
         assert_eq!(p.model, "claude-opus-4-7");
+    }
+
+    #[test]
+    fn resolve_public_id_supports_slashes_in_both_account_and_model() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "default_model": "ds-alias",
+            "provider_accounts": {
+                "org/newapi": {
+                    "provider": "chat-completions",
+                    "base_url": "https://newapi.example/v1"
+                }
+            },
+            "models": {
+                "ds-alias": {
+                    "account": "org/newapi",
+                    "model": "deepseek-ai/DeepSeek-V3",
+                    "context_window": 131072
+                }
+            }
+        }))
+        .unwrap();
+
+        let (sel, p) =
+            resolve_chat_provider(&config, Some("org/newapi/deepseek-ai/DeepSeek-V3".into()))
+                .unwrap();
+        assert_eq!(sel, "ds-alias");
+        assert_eq!(p.model, "deepseek-ai/DeepSeek-V3");
     }
 
     #[test]

@@ -11,6 +11,7 @@ import {
   ConfigInfo,
   ProviderInfo,
   AccountInfo,
+  createAccount,
   createOrUpdateAccount,
   deleteAccount,
   createProvider,
@@ -25,6 +26,13 @@ import { languageOptions, Lang } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Select } from './Select';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
+import { providerDisplayName } from '../lib/modelLabel';
+import {
+  PROVIDER_TYPE_OPTIONS,
+  normalizeProviderType,
+  toPresetProviderId,
+  protocolTag,
+} from '../lib/providerProtocol';
 
 // 上下文窗口预设（计算机标准二进制 1024 进制：256K / 512K / 1M / 2M）。
 const CONTEXT_WINDOW_PRESETS = [262144, 524288, 1048576, 2097152];
@@ -45,28 +53,6 @@ function fmtMaxTokens(v: number): string {
   return String(v);
 }
 
-/** 与 TUI `/provider` 对齐的可自定义协议 + ollama。 */
-const PROVIDER_TYPE_OPTIONS = [
-  { value: 'openai', label: 'openai (Chat Completions)' },
-  { value: 'anthropic', label: 'anthropic (Messages)' },
-  { value: 'responses', label: 'responses (OpenAI Responses)' },
-  { value: 'gemini', label: 'gemini (generateContent)' },
-  { value: 'ollama', label: 'ollama' },
-];
-
-
-function normalizeProviderType(type: string | undefined): string {
-  const t = (type || 'openai').toLowerCase();
-  if (t === 'claude') return 'anthropic';
-  if (t === 'openai-compatible') return 'openai';
-  if (t === 'anthropic-compatible') return 'anthropic';
-  if (t === 'responses-compatible' || t === 'openai-responses') return 'responses';
-  if (t === 'gemini-compatible' || t === 'google-gemini') return 'gemini';
-  return t;
-}
-
-// Compact line glyphs for the provider/model manager. Kept inline so the
-// settings dialog does not pull a second icon dependency into its chunk.
 function PlusGlyph() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
@@ -144,24 +130,6 @@ function HistoryGlyph() {
       <path d="M8 5.4V8l1.8 1.1" />
     </svg>
   );
-}
-
-function protocolTag(type: string | undefined): { label: string; tone: string } | null {
-  const normalized = normalizeProviderType(type);
-  if (normalized === 'ollama') return null;
-  if (normalized === 'openai') return { label: 'completions', tone: 'green' };
-  if (normalized === 'responses') return { label: 'responses', tone: 'green' };
-  if (normalized === 'anthropic') return { label: 'anthropic', tone: 'amber' };
-  if (normalized === 'gemini') return { label: 'gemini', tone: 'blue' };
-  return { label: normalized || 'custom', tone: 'neutral' };
-}
-
-/** Persist account.provider as a curated preset id (align with TUI). */
-function toPresetProviderId(type: string | undefined): string {
-  const wire = normalizeProviderType(type);
-  // WebUI uses short wire name `responses`; registry key is `responses-compatible`.
-  if (wire === 'responses') return 'responses-compatible';
-  return wire;
 }
 
 /** 把 context_window 数值格式化为标准计算机 M/K 标签（杜绝 1.048576M 异常）：1048576 → "1M"，262144 → "256K"。 */
@@ -321,12 +289,10 @@ export function LanguageDialog({ onClose }: { onClose: () => void }) {
 /** 提供商账号编辑弹窗 */
 function AccountFormDialog({
   editing,
-  existingIds = [],
   onClose,
   onSaved,
 }: {
   editing?: { id: string; type: string; base_url?: string; has_api_key: boolean; skip_tls_verify?: boolean };
-  existingIds?: string[];
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -347,27 +313,23 @@ function AccountFormDialog({
       setError(t('settings.nameModelRequired'));
       return;
     }
-    if (
-      existingIds.some(
-        (existing) =>
-          existing.toLowerCase() === trimmedId.toLowerCase() &&
-          (!isEdit || existing.toLowerCase() !== originalId.toLowerCase()),
-      )
-    ) {
-      setError(t('settings.nameExists'));
-      return;
-    }
     setSaving(true);
     setError(null);
     try {
-      // 编辑时 path 用原 id；body.id 可换成新名以触发服务端重命名。
-      await createOrUpdateAccount(isEdit ? originalId : trimmedId, {
+      const payload = {
         id: trimmedId,
         type: toPresetProviderId(type),
         base_url: baseUrl.trim() || undefined,
         api_key: apiKey.trim() || undefined,
         skip_tls_verify: skipTls,
-      });
+      };
+      if (isEdit) {
+        // 编辑时 path 用原 id；body.id 可换成新名以触发服务端重命名（重名自动加 `-2`）。
+        await createOrUpdateAccount(originalId, { ...payload, deduplicate: true });
+      } else {
+        // 新建统一走 POST，重名时由服务端自动生成 `-2`、`-3` 后缀，不覆盖已有账号。
+        await createAccount(payload);
+      }
       onSaved();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -462,7 +424,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [showAddModel, setShowAddModel] = useState(false);
   const [addModelDefaultAccount, setAddModelDefaultAccount] = useState<string | undefined>(undefined);
   const [editModelTarget, setEditModelTarget] = useState<ProviderInfo | null>(null);
-  const [deleteModelTarget, setDeleteModelTarget] = useState<string | null>(null);
+  const [deleteModelTarget, setDeleteModelTarget] = useState<ProviderInfo | null>(null);
 
   const [editAccountTarget, setEditAccountTarget] = useState<{ id: string; type: string; base_url?: string; has_api_key: boolean; skip_tls_verify?: boolean } | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
@@ -563,6 +525,16 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
 
   const [searchQuery, setSearchQuery] = useState('');
 
+  const defaultModelDisplay = useMemo(() => {
+    if (!config?.default_provider) return t('settings.notSet');
+    const matched = config.providers.find((p) => p.name === config.default_provider);
+    if (!matched) return config.default_provider;
+    const label = providerDisplayName(matched);
+    return matched.account && matched.display_name
+      ? `${matched.account} · ${label}`
+      : label;
+  }, [config, t]);
+
   const filteredAccountGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return accountGroups;
@@ -574,6 +546,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
           (group.account.base_url && group.account.base_url.toLowerCase().includes(q));
         const matchingModels = group.models.filter(
           (m) =>
+            providerDisplayName(m).toLowerCase().includes(q) ||
             m.name.toLowerCase().includes(q) ||
             m.model.toLowerCase().includes(q) ||
             m.type.toLowerCase().includes(q)
@@ -652,9 +625,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
               </div>
 
               <div class="model-config-overview-stats">
-                <div class="model-config-stat-chip default-provider" title={t('settings.activeDefaultModel')}>
+                <div
+                  class="model-config-stat-chip default-provider"
+                  title={config.default_provider || t('settings.activeDefaultModel')}
+                >
                   <StarGlyph filled />
-                  <strong>{config.default_provider || t('settings.notSet')}</strong>
+                  <strong>{defaultModelDisplay}</strong>
                 </div>
                 <div class="model-config-stat-chip">
                   <span>{t('settings.statsProviders', { n: accountGroups.length })}</span>
@@ -805,9 +781,11 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                           models
                             .sort((a, b) => {
                               if (a.is_default !== b.is_default) return a.is_default ? -1 : 1;
-                              return a.name.localeCompare(b.name);
+                              return providerDisplayName(a).localeCompare(providerDisplayName(b));
                             })
-                            .map((p) => (
+                            .map((p) => {
+                              const modelTitle = providerDisplayName(p);
+                              return (
                               <div
                                 key={p.name}
                                 class={`model-card ${p.is_default ? 'default' : ''}${p.is_default ? '' : ' is-selectable'}`}
@@ -823,13 +801,13 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                               >
                                 <div class="model-card-head">
                                   <div class="model-card-name-row">
-                                    <span class="model-card-name">{p.name}</span>
+                                    <span class="model-card-name">{modelTitle}</span>
                                     {p.is_default && (
                                       <span class="model-card-default-star" title={t('settings.default')}>
                                         <StarGlyph filled />
                                       </span>
                                     )}
-                                    {p.model && p.model !== p.name && (
+                                    {p.model && p.model !== modelTitle && (
                                       <span class="model-card-id" title={p.model}>{p.model}</span>
                                     )}
                                   </div>
@@ -860,7 +838,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                     <button
                                       class="model-card-icon-btn danger"
                                       type="button"
-                                      onClick={() => setDeleteModelTarget(p.name)}
+                                      onClick={() => setDeleteModelTarget(p)}
                                       title={t('settings.delete')}
                                       aria-label={t('settings.delete')}
                                     >
@@ -899,7 +877,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                   </div>
                                 )}
                               </div>
-                            ))
+                            );
+                            })
                         )}
                       </div>
                     )}
@@ -915,7 +894,6 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <ProviderFormDialog
         defaultAccount={addModelDefaultAccount}
         accounts={config?.accounts ?? []}
-        existingNames={config?.providers.map((p) => p.name) ?? []}
         onClose={() => {
           setShowAddModel(false);
           setAddModelDefaultAccount(undefined);
@@ -932,7 +910,6 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <ProviderFormDialog
         editing={editModelTarget}
         accounts={config?.accounts ?? []}
-        existingNames={config?.providers.map((p) => p.name) ?? []}
         onClose={() => setEditModelTarget(null)}
         onSaved={() => {
           setEditModelTarget(null);
@@ -943,7 +920,6 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
 
     {showAddAccount && (
       <AccountFormDialog
-        existingIds={(config?.accounts ?? []).map((a) => a.id)}
         onClose={() => setShowAddAccount(false)}
         onSaved={() => {
           setShowAddAccount(false);
@@ -955,7 +931,6 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     {editAccountTarget && (
       <AccountFormDialog
         editing={editAccountTarget}
-        existingIds={(config?.accounts ?? []).map((a) => a.id)}
         onClose={() => setEditAccountTarget(null)}
         onSaved={() => {
           setEditAccountTarget(null);
@@ -967,11 +942,15 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     {deleteModelTarget && (
       <ConfirmDialog
         title={t('settings.deleteTitle')}
-        body={t('settings.deleteConfirm', { name: deleteModelTarget })}
+        body={t('settings.deleteConfirm', {
+          name: deleteModelTarget.account && deleteModelTarget.display_name
+            ? `${deleteModelTarget.account} / ${providerDisplayName(deleteModelTarget)}`
+            : providerDisplayName(deleteModelTarget),
+        })}
         confirmLabel={t('settings.delete')}
         cancelLabel={t('common.cancel')}
         onConfirm={async () => {
-          await deleteProvider(deleteModelTarget);
+          await deleteProvider(deleteModelTarget.name);
           reload(true);
         }}
         onClose={() => setDeleteModelTarget(null)}
@@ -1013,14 +992,12 @@ function ProviderFormDialog({
   editing,
   defaultAccount,
   accounts = [],
-  existingNames = [],
   onClose,
   onSaved,
 }: {
   editing?: ProviderInfo;
   defaultAccount?: string;
   accounts?: AccountInfo[];
-  existingNames?: string[];
   onClose: () => void;
   onSaved: () => void;
 }) {
@@ -1045,7 +1022,7 @@ function ProviderFormDialog({
   const selectedAccount = accounts.find((a) => a.id === account);
 
   const [name] = useState(editing?.name ?? '');
-  const [nameInput, setNameInput] = useState(editing?.name ?? '');
+  const [nameInput, setNameInput] = useState(editing ? providerDisplayName(editing) : '');
   const [model, setModel] = useState(editing?.model ?? '');
   const [contextWindow, setContextWindow] = useState<number | ''>(
     editing?.context_window ?? 262144,
@@ -1188,14 +1165,6 @@ function ProviderFormDialog({
       setError(t('settings.allRequired'));
       return;
     }
-    if (
-      existingNames.some(
-        (n) => n.toLowerCase() !== name.toLowerCase() && n.toLowerCase() === newName.toLowerCase(),
-      )
-    ) {
-      setError(t('settings.nameExists'));
-      return;
-    }
     setSaving(true);
     setError(null);
     const isOff = reasoningEffort === 'off';
@@ -1220,8 +1189,9 @@ function ProviderFormDialog({
     const accountType = normalizeProviderType(selectedAccount.type);
     try {
       if (isEdit) {
-        await updateProvider(name, {
-          ...(newName !== name ? { name: newName } : {}),
+        const updated = await updateProvider(name, {
+          name: newName,
+          allow_duplicate: true,
           model: model.trim(),
           account: selectedAccount.id,
           context_window: cwVal,
@@ -1230,11 +1200,12 @@ function ProviderFormDialog({
           ...advanced,
         });
         if (setDefault && !editing?.is_default) {
-          await setDefaultProvider(newName);
+          await setDefaultProvider(updated.name || name);
         }
       } else {
         await createProvider({
           name: newName,
+          allow_duplicate: true,
           type: accountType,
           model: model.trim(),
           account: selectedAccount.id,

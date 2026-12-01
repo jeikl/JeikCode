@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { modelAliasLabel, modelSourceLabel } from './modelLabel.ts';
+import { modelAliasLabel, modelSourceLabel, providerDisplayName } from './modelLabel.ts';
 
-test('alias is the selection id', () => {
+test('alias prefers display_name and falls back to selection id', () => {
   assert.equal(
     modelAliasLabel({ provider: 'gemini-3.8-flash-high' }),
     'gemini-3.8-flash-high',
   );
+  assert.equal(
+    modelAliasLabel({ provider: 'newapi-2/gpt-4o', display_name: 'gpt-4o' }),
+    'gpt-4o',
+  );
+  assert.equal(
+    providerDisplayName({ name: 'newapi/gpt-4o', display_name: 'gpt-4o' }),
+    'gpt-4o',
+  );
+  assert.equal(providerDisplayName({ name: 'legacy-alias' }), 'legacy-alias');
 });
 
 test('source is account/modelId', () => {

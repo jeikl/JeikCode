@@ -1,8 +1,13 @@
-import type { ModelInfo } from '../api';
+import type { ModelInfo, ProviderInfo } from '../api';
 
-/** 下拉主文案：配置里的模型别名（selection id）。 */
-export function modelAliasLabel(m: Pick<ModelInfo, 'provider'>): string {
-  return m.provider.trim() || 'model';
+/** 下拉主文案：优先展示模型 display_name，其次才是配置键（selection id）。 */
+export function modelAliasLabel(m: Pick<ModelInfo, 'provider' | 'display_name'>): string {
+  return m.display_name?.trim() || m.provider.trim() || 'model';
+}
+
+/** 模型管理列表主文案：优先展示 display_name，兼容旧配置直接展示 name。 */
+export function providerDisplayName(p: Pick<ProviderInfo, 'name' | 'display_name'>): string {
+  return p.display_name?.trim() || p.name.trim();
 }
 
 /**

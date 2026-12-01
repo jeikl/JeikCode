@@ -152,9 +152,13 @@ pub fn resolve_supports_vision(explicit: Option<bool>, provider_type: &str, mode
     if let Some(v) = explicit {
         return v;
     }
-    match provider_type {
-        "openai" | "claude" | "anthropic" | "responses" | "openai-responses" => false,
-        "gemini" | "google-gemini" | "gemini-compatible" => true,
+    match super::provider_preset::ProviderType::from_alias(provider_type) {
+        Some(
+            super::provider_preset::ProviderType::OpenAi
+            | super::provider_preset::ProviderType::Anthropic
+            | super::provider_preset::ProviderType::Responses,
+        ) => false,
+        Some(super::provider_preset::ProviderType::Gemini) => true,
         _ => crate::util::model_name_suggests_vision(model),
     }
 }
@@ -518,14 +522,15 @@ impl ProviderConfig {
             }
         }
 
-        let env_var = match self.provider_type.as_str() {
-            "openai" | "openai-compat" | "openai_compat" | "responses" | "openai-responses" => {
-                "OPENAI_API_KEY"
-            }
-            "claude" | "anthropic" => "ANTHROPIC_API_KEY",
-            "ollama" => "OLLAMA_API_KEY",
-            "gemini" | "google-gemini" | "gemini-compatible" => "GEMINI_API_KEY",
-            _ => "",
+        let env_var = match super::provider_preset::ProviderType::from_alias(&self.provider_type) {
+            Some(
+                super::provider_preset::ProviderType::OpenAi
+                | super::provider_preset::ProviderType::Responses,
+            ) => "OPENAI_API_KEY",
+            Some(super::provider_preset::ProviderType::Anthropic) => "ANTHROPIC_API_KEY",
+            Some(super::provider_preset::ProviderType::Ollama) => "OLLAMA_API_KEY",
+            Some(super::provider_preset::ProviderType::Gemini) => "GEMINI_API_KEY",
+            None => "",
         };
 
         if !env_var.is_empty() {
@@ -616,9 +621,9 @@ fn default_context_window() -> usize {
 }
 
 pub fn default_context_window_for(provider_type: &str) -> usize {
-    match provider_type {
-        "ollama" => 8000,
-        "gemini" | "google-gemini" | "gemini-compatible" => 1_048_576,
+    match super::provider_preset::ProviderType::from_alias(provider_type) {
+        Some(super::provider_preset::ProviderType::Ollama) => 8000,
+        Some(super::provider_preset::ProviderType::Gemini) => 1_048_576,
         _ => 128000,
     }
 }
@@ -1161,5 +1166,27 @@ output_per_million = 0
         };
 
         assert_eq!(cfg.resolved_api_key(), Some("sk-openai-std".to_string()));
+    }
+
+    #[test]
+    fn protocol_helpers_accept_new_and_case_insensitive_aliases() {
+        assert!(!resolve_supports_vision(None, "chat-completions", "gpt-4o"));
+        assert!(!resolve_supports_vision(None, "CHAT", "gpt-4o"));
+        assert!(!resolve_supports_vision(
+            None,
+            "ANTHROPIC-COMPATIBLE",
+            "claude-4"
+        ));
+        assert!(!resolve_supports_vision(
+            None,
+            "Responses-Compatible",
+            "gpt-5"
+        ));
+        assert!(resolve_supports_vision(None, "GEMINI", "custom-model"));
+
+        assert_eq!(default_context_window_for("GEMINI"), 1_048_576);
+        assert_eq!(default_context_window_for("Gemini-Compatible"), 1_048_576);
+        assert_eq!(default_context_window_for("chat-completions"), 128_000);
+        assert_eq!(default_context_window_for("OLLAMA"), 8_000);
     }
 }

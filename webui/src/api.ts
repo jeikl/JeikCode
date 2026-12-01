@@ -802,6 +802,8 @@ export type SSEEvent =
 export interface ModelInfo {
   /** Selection id / 模型别名（配置键）。 */
   provider: string;
+  /** 可选展示名（跨账号同名模型在界面保留一致名称，底层通过 selection id 绑定账号）。 */
+  display_name?: string | null;
   /** Wire model id（上游模型 ID）。 */
   model: string;
   /** 所属提供商账号 id。 */
@@ -2073,6 +2075,7 @@ export interface AccountInfo {
 
 export interface ProviderInfo {
   name: string;
+  display_name?: string | null;
   type: string;
   model: string;
   account?: string;
@@ -2578,9 +2581,10 @@ export async function getTunnelStatus(): Promise<TunnelStatus> {
 
 export interface CreateProviderBody {
   name: string;
-  type: string; // openai | anthropic | responses | ollama | claude
+  type: string; // chat-completions | responses | anthropic | gemini (plus legacy aliases)
   model: string;
   account?: string;
+  allow_duplicate?: boolean;
   api_key?: string;
   base_url?: string;
   context_window?: number;
@@ -2594,7 +2598,7 @@ export interface CreateProviderBody {
   set_default?: boolean;
 }
 
-export async function createProvider(body: CreateProviderBody): Promise<unknown> {
+export async function createProvider(body: CreateProviderBody): Promise<ProviderInfo> {
   const r = await apiFetch('/providers', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -2611,6 +2615,7 @@ export async function deleteProvider(name: string): Promise<void> {
 
 export interface UpdateProviderBody {
   name?: string;
+  allow_duplicate?: boolean;
   type?: string;
   model?: string;
   account?: string;
@@ -2628,7 +2633,7 @@ export interface UpdateProviderBody {
 }
 
 /** PATCH /providers/:name —— 部分更新已有 provider（可改名：body.name 传新名）。 */
-export async function updateProvider(name: string, body: UpdateProviderBody): Promise<unknown> {
+export async function updateProvider(name: string, body: UpdateProviderBody): Promise<ProviderInfo> {
   const r = await apiFetch(`/providers/${encodeURIComponent(name)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -2640,12 +2645,27 @@ export async function updateProvider(name: string, body: UpdateProviderBody): Pr
 
 export interface CreateOrUpdateAccountBody {
   id?: string;
+  deduplicate?: boolean;
   type?: string;
   base_url?: string;
   api_key?: string;
   clear_api_key?: boolean;
   clear_base_url?: boolean;
   skip_tls_verify?: boolean;
+}
+
+/** POST /provider-accounts —— 新建提供商账号，若同名已存在由服务端自动追加 `-2` 后缀。 */
+export async function createAccount(body: CreateOrUpdateAccountBody): Promise<AccountInfo> {
+  const r = await apiFetch('/provider-accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
 }
 
 export async function createOrUpdateAccount(

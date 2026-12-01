@@ -30,20 +30,6 @@ enum Tab {
     Models,
 }
 
-/// A unique account id derived from a preset id, avoiding collisions with
-/// existing accounts or legacy provider names.
-fn unique_account_id(base: &str, config: &Config) -> String {
-    let taken =
-        |id: &str| config.provider_accounts.contains_key(id) || config.providers.contains_key(id);
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..)
-        .map(|n| format!("{base}-{n}"))
-        .find(|candidate| !taken(candidate))
-        .unwrap_or_else(|| base.to_string())
-}
-
 /// Which add-form field has focus.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FormField {
@@ -774,6 +760,7 @@ impl ProviderPanel {
                         | "anthropic-compatible"
                         | "responses-compatible"
                         | "gemini-compatible"
+                        | "ollama"
                 )
                 || ids.iter().any(|i| i == p.id)
             {
@@ -962,7 +949,7 @@ impl ProviderPanel {
             }
         };
         let account = ProviderAccountConfig {
-            provider: preset.id.to_string(),
+            provider: preset.provider_type.config_protocol().to_string(),
             display_name: None,
             api_key: {
                 let k = form.api_key.trim();
@@ -979,7 +966,7 @@ impl ProviderPanel {
             renderer,
             ConfigReloadSelection::KeepCurrent,
             move |persisted| {
-                let account_id = unique_account_id(&base_id, persisted);
+                let account_id = persisted.unique_account_id(&base_id, None);
                 persisted
                     .provider_accounts
                     .insert(account_id.clone(), account);
@@ -1088,8 +1075,8 @@ impl ProviderPanel {
         if form.is_legacy {
             if let Some(p) = desired.providers.get_mut(&form.id) {
                 if vendor_changed {
-                    // Legacy dispatches on the wire `type`; store the preset's wire.
-                    p.provider_type = preset.provider_type.wire().to_string();
+                    // 新配置统一保存标准协议名（chat-completions / responses / anthropic / gemini）。
+                    p.provider_type = preset.provider_type.config_protocol().to_string();
                 }
                 if clear_key {
                     p.api_key = None;
@@ -1102,8 +1089,8 @@ impl ProviderPanel {
             }
         } else if let Some(a) = desired.provider_accounts.get_mut(&form.id) {
             if vendor_changed {
-                // New-schema stores the preset id.
-                a.provider = preset.id.to_string();
+                // 新配置统一保存四大标准协议名（chat-completions / responses / anthropic / gemini）。
+                a.provider = preset.provider_type.config_protocol().to_string();
             }
             if clear_key {
                 a.api_key = None;
@@ -1116,7 +1103,7 @@ impl ProviderPanel {
             }
         } else if let Some(original_provider) = &form.materialize_provider {
             let provider = if vendor_changed {
-                preset.id.to_string()
+                preset.provider_type.config_protocol().to_string()
             } else {
                 original_provider.clone()
             };
@@ -1273,19 +1260,7 @@ impl ProviderPanel {
                     // name (or a repeat add) never silently overwrites a
                     // different model profile.
                     let base = format!("{account_id}/{model_name}");
-                    let model_id = if persisted.models.contains_key(&base)
-                        || persisted.providers.contains_key(&base)
-                    {
-                        (2..)
-                            .map(|n| format!("{base}-{n}"))
-                            .find(|candidate| {
-                                !persisted.models.contains_key(candidate)
-                                    && !persisted.providers.contains_key(candidate)
-                            })
-                            .unwrap_or(base)
-                    } else {
-                        base
-                    };
+                    let model_id = persisted.unique_selection_id(&base, None);
                     let grok = model_name.to_ascii_lowercase().contains("grok");
                     let gemini =
                         jeikcode_capabilities::provider::model_supports_thinking(&model_name);
@@ -2653,6 +2628,8 @@ mod tests {
         // A preset without a default endpoint (nothing to dispatch against) is
         // not listed either.
         assert!(!ids.contains(&"xiaomi-mimo".to_string()));
+        // Ollama 不再在 TUI 展示未配置的快捷行（仅当用户已有持久化配置时保留编辑）。
+        assert!(!ids.contains(&"ollama".to_string()));
         // A keyed preset vendor prompts for a key when you add its first model.
         assert!(account_needs_key(&cfg, "deepseek"));
     }

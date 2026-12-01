@@ -36,7 +36,10 @@ fn empty_config() -> Config {
 /// CodingPlan models — which no longer live in `config.providers` — are still
 /// selectable in the webui. Each selection id is reconstructed into a
 /// `ProviderConfig` view via the resolution boundary.
-pub(crate) fn config_response(config: &Config) -> ConfigResponse {
+/// Build sorted API views of all logical models and accounts for `/config` and `/providers`.
+pub(crate) fn catalog_providers_and_accounts(
+    config: &Config,
+) -> (String, Vec<ProviderInfo>, Vec<crate::AccountInfo>) {
     let default_selection = config.effective_model_selection().unwrap_or_default();
     let logical_models = config.logical_models();
     let mut ids: Vec<String> = logical_models.keys().cloned().collect();
@@ -45,11 +48,7 @@ pub(crate) fn config_response(config: &Config) -> ConfigResponse {
         .iter()
         .filter_map(|id| {
             config.provider_config_for_selection(id).map(|p| {
-                let mut info = provider_info(id, &p, &default_selection);
-                if let Some(m) = logical_models.get(id) {
-                    info.account = Some(m.account.clone());
-                }
-                info
+                model_provider_info_from_catalog(&logical_models, id, &p, &default_selection)
             })
         })
         .collect();
@@ -70,6 +69,40 @@ pub(crate) fn config_response(config: &Config) -> ConfigResponse {
             }
         })
         .collect();
+
+    (default_selection, providers, accounts)
+}
+
+/// Build a `ProviderInfo` enriched with `account` and `display_name` from `config.logical_models()`.
+pub(crate) fn model_provider_info(
+    config: &Config,
+    id: &str,
+    p: &ProviderConfig,
+    default_provider: &str,
+) -> ProviderInfo {
+    let logical_models = config.logical_models();
+    model_provider_info_from_catalog(&logical_models, id, p, default_provider)
+}
+
+fn model_provider_info_from_catalog(
+    logical_models: &std::collections::HashMap<
+        String,
+        jeikcode_config::config::provider::ModelProfileConfig,
+    >,
+    id: &str,
+    p: &ProviderConfig,
+    default_provider: &str,
+) -> ProviderInfo {
+    let mut info = provider_info(id, p, default_provider);
+    if let Some(m) = logical_models.get(id) {
+        info.account = Some(m.account.clone());
+        info.display_name = m.display_name.clone();
+    }
+    info
+}
+
+pub(crate) fn config_response(config: &Config) -> ConfigResponse {
+    let (default_selection, providers, accounts) = catalog_providers_and_accounts(config);
 
     let language = config
         .language
@@ -121,6 +154,7 @@ pub(crate) fn provider_info(
         supports_vision: p.supports_vision,
         reasoning_model: p.reasoning_model,
         account: None,
+        display_name: None,
     }
 }
 
@@ -133,16 +167,12 @@ pub(crate) fn validate_provider_name(name: &str) -> Result<String, String> {
     if trimmed == "." || trimmed == ".." {
         return Err("Provider name cannot be '.' or '..'".into());
     }
-    if trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
+    if trimmed.contains('\0')
         || trimmed.contains('\n')
         || trimmed.contains('\r')
         || trimmed.contains('\t')
     {
-        return Err(
-            "Provider name cannot contain /, \\, NUL, newline, carriage return, or tab".into(),
-        );
+        return Err("Provider name cannot contain NUL, newline, carriage return, or tab".into());
     }
     Ok(trimmed.to_string())
 }
@@ -2642,5 +2672,27 @@ mod tests {
             written["future_window_geometry"]["width"], 1280,
             "a partial settings write must not drop fields owned by the desktop shell"
         );
+    }
+
+    #[test]
+    fn validate_provider_name_allows_slashes_and_rejects_control_chars() {
+        assert_eq!(
+            validate_provider_name("deepseek-ai/DeepSeek-V3").unwrap(),
+            "deepseek-ai/DeepSeek-V3"
+        );
+        assert_eq!(
+            validate_provider_name("org/newapi/v1").unwrap(),
+            "org/newapi/v1"
+        );
+        assert_eq!(
+            validate_provider_name(r"team\provider").unwrap(),
+            r"team\provider"
+        );
+        assert!(validate_provider_name("").is_err());
+        assert!(validate_provider_name("   ").is_err());
+        assert!(validate_provider_name(".").is_err());
+        assert!(validate_provider_name("..").is_err());
+        assert!(validate_provider_name("bad\nname").is_err());
+        assert!(validate_provider_name("bad\0name").is_err());
     }
 }

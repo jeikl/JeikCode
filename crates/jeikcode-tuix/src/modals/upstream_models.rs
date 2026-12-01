@@ -23,25 +23,30 @@ pub struct UpstreamListSpec {
 /// Gemini: `{base}/models` when base already has `/v1beta` or `/v1`, else `{base}/v1beta/models`.
 /// Ollama: `{origin}/api/tags`.
 pub fn models_endpoint(protocol: &str, base_url: &str) -> String {
+    use jeikcode_config::config::provider_preset::ProviderType;
     let base = base_url.trim().trim_end_matches('/');
-    let p = protocol.to_ascii_lowercase();
-    if p == "ollama" {
-        let origin = base
-            .strip_suffix("/v1")
-            .unwrap_or(base)
-            .trim_end_matches('/');
-        return format!("{origin}/api/tags");
-    }
-    if p == "gemini" || p == "google-gemini" || p == "gemini-compatible" {
-        if base.ends_with("/v1beta") || base.ends_with("/v1") {
-            return format!("{base}/models");
+    match ProviderType::from_alias(protocol) {
+        Some(ProviderType::Ollama) => {
+            let origin = base
+                .strip_suffix("/v1")
+                .unwrap_or(base)
+                .trim_end_matches('/');
+            format!("{origin}/api/tags")
         }
-        return format!("{base}/v1beta/models");
-    }
-    if base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
+        Some(ProviderType::Gemini) => {
+            if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1beta/models")
+            }
+        }
+        _ => {
+            if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            }
+        }
     }
 }
 
@@ -101,22 +106,26 @@ pub async fn fetch_upstream_model_ids(spec: UpstreamListSpec) -> Result<Vec<Stri
     }
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut req = client.get(&url);
-    let protocol = spec.protocol.to_ascii_lowercase();
-    if protocol == "anthropic" || protocol == "claude" {
-        if !spec.api_key.is_empty() {
-            req = req
-                .header("x-api-key", spec.api_key.as_str())
-                .header("anthropic-version", "2023-06-01");
+    match jeikcode_config::config::provider_preset::ProviderType::from_alias(&spec.protocol) {
+        Some(jeikcode_config::config::provider_preset::ProviderType::Anthropic) => {
+            if !spec.api_key.is_empty() {
+                req = req
+                    .header("x-api-key", spec.api_key.as_str())
+                    .header("anthropic-version", "2023-06-01");
+            }
         }
-    } else if protocol == "gemini" || protocol == "google-gemini" || protocol == "gemini-compatible"
-    {
-        if !spec.api_key.is_empty() {
-            req = req
-                .header("x-goog-api-key", spec.api_key.as_str())
-                .bearer_auth(&spec.api_key);
+        Some(jeikcode_config::config::provider_preset::ProviderType::Gemini) => {
+            if !spec.api_key.is_empty() {
+                req = req
+                    .header("x-goog-api-key", spec.api_key.as_str())
+                    .bearer_auth(&spec.api_key);
+            }
         }
-    } else if !spec.api_key.is_empty() {
-        req = req.bearer_auth(&spec.api_key);
+        _ => {
+            if !spec.api_key.is_empty() {
+                req = req.bearer_auth(&spec.api_key);
+            }
+        }
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {

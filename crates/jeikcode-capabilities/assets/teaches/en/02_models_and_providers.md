@@ -34,7 +34,7 @@ provider = "deepseek"                       # Built-in preset ID
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 
 [provider_accounts.custom-proxy]
-provider = "openai-compatible"              # Custom OpenAI-compatible proxy protocol
+provider = "chat-completions"               # Standard OpenAI Chat Completions protocol (also accepts chat / openai-compatible)
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 base_url = "https://api.your-proxy.com/v1"
 
@@ -103,12 +103,13 @@ reasoning_history = "exclude"
 | `gemini` | Google Gemini | Gemini generateContent | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
 | `ollama` | Local Ollama | Ollama Native | `http://localhost:11434` | (No key needed) |
 
-### 4.2 Custom Protocol Types (`provider`)
-- `openai-compatible` / `openai`: Standard OpenAI Chat endpoints; `base_url` requires `/v1`.
-- `responses-compatible` / `responses`: Modern OpenAI Responses endpoint (`POST /v1/responses`).
-- `anthropic-compatible` / `anthropic`: Anthropic Messages endpoints.
-- `gemini-compatible` / `gemini`: Google Gemini native streaming endpoints.
-- `ollama`: Ollama local endpoints.
+### 4.2 Standard Protocol Types (`provider` / `type`, case-insensitive)
+New configurations default to the four standard protocol identifiers below, while legacy fields and aliases remain supported (all case-insensitive):
+- `chat-completions` (alias `chat`; legacy `openai` / `openai-compatible` / `openai-compat` / `completions`): Standard OpenAI Chat Completions endpoints; `base_url` requires `/v1`.
+- `responses` (legacy `responses-compatible` / `openai-responses`): Modern OpenAI Responses endpoint (`POST /v1/responses`).
+- `anthropic` (legacy `anthropic-compatible` / `anthropic-messages` / `claude`): Anthropic Messages endpoints.
+- `gemini` (legacy `gemini-compatible` / `google-gemini` / `gemini-generatecontent`): Google Gemini native streaming endpoints.
+- Legacy `ollama` configurations remain supported in backend resolution, though Ollama is no longer shown in TUI or WebUI selectors.
 
 ---
 

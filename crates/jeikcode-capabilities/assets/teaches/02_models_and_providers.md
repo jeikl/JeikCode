@@ -34,7 +34,7 @@ provider = "deepseek"                       # 内置预设 ID
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 
 [provider_accounts.custom-proxy]
-provider = "openai-compatible"              # 自定义 OpenAI 兼容中转协议
+provider = "chat-completions"               # 标准 OpenAI Chat Completions 协议（亦兼容 chat / openai-compatible 等历史写法）
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 base_url = "https://api.your-proxy.com/v1"
 
@@ -103,12 +103,13 @@ reasoning_history = "exclude"
 | `gemini` | Google Gemini | Gemini generateContent | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
 | `ollama` | 本地 Ollama | Ollama 原生 | `http://localhost:11434` | (无需密钥) |
 
-### 4.2 自定义协议类型 (`provider`)
-- `openai-compatible` / `openai`：标准 OpenAI Chat 接口，`base_url` 需含 `/v1`。
-- `responses-compatible` / `responses`：OpenAI Responses 新接口（`POST /v1/responses`）。
-- `anthropic-compatible` / `anthropic`：Anthropic Messages 接口。
-- `gemini-compatible` / `gemini`：Google Gemini 原生流式接口。
-- `ollama`：Ollama 本地接口。
+### 4.2 标准协议类型 (`provider` / `type`，不区分大小写)
+新配置默认保存为以下四种标准协议标识，同时继续兼容历史字段与常见别名（均不区分大小写）：
+- `chat-completions`（简写 `chat`，兼容旧版 `openai` / `openai-compatible` / `openai-compat` / `completions`）：标准 OpenAI Chat Completions 接口，`base_url` 需含 `/v1`。
+- `responses`（兼容旧版 `responses-compatible` / `openai-responses`）：OpenAI Responses 新接口（`POST /v1/responses`）。
+- `anthropic`（兼容旧版 `anthropic-compatible` / `anthropic-messages` / `claude`）：Anthropic Messages 接口。
+- `gemini`（兼容旧版 `gemini-compatible` / `google-gemini` / `gemini-generatecontent`）：Google Gemini 原生流式接口。
+- 历史 `ollama` 配置仍可按旧配置解析运行，但不再在 TUI / WebUI 界面展示。
 
 ---
 

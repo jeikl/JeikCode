@@ -85,8 +85,9 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
             .user_agent
             .clone()
             .unwrap_or_else(|| self.default_user_agent.clone());
-        let provider: Arc<dyn LlmProvider> = match cfg.provider_type.as_str() {
-            "responses" | "openai-responses" => {
+        use jeikcode_config::config::provider_preset::ProviderType;
+        let provider: Arc<dyn LlmProvider> = match ProviderType::from_alias(&cfg.provider_type) {
+            Some(ProviderType::Responses) => {
                 let mut rc = ResponsesConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 rc.context_window = cfg.context_window;
                 rc.apply_timeouts(&cfg.timeouts);
@@ -117,7 +118,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                         .map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
             }
-            "claude" | "anthropic" => {
+            Some(ProviderType::Anthropic) => {
                 let mut ac = AnthropicConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 ac.context_window = cfg.context_window;
                 ac.apply_timeouts(&cfg.timeouts);
@@ -148,7 +149,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                         .map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
             }
-            "ollama" => {
+            Some(ProviderType::Ollama) => {
                 let mut oc = OllamaConfig::new(&cfg.base_url, &cfg.model);
                 oc.api_key = cfg.api_key.clone();
                 oc.context_window = cfg.context_window;
@@ -163,7 +164,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                     OllamaProvider::new(oc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
             }
-            "gemini" | "google-gemini" | "gemini-compatible" => {
+            Some(ProviderType::Gemini) => {
                 let mut gc = GeminiConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 gc.context_window = cfg.context_window;
                 gc.apply_timeouts(&cfg.timeouts);
@@ -188,7 +189,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                     GeminiProvider::new(gc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
             }
-            _ => {
+            Some(ProviderType::OpenAi) | None => {
                 let mut pc = OpenAiCompatConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 pc.context_window = cfg.context_window;
                 pc.apply_timeouts(&cfg.timeouts);

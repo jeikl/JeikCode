@@ -23,6 +23,7 @@ function areModelsEqual(a: ModelInfo[], b: ModelInfo[]): boolean {
     const mb = b[i];
     if (
       ma.provider !== mb.provider ||
+      ma.display_name !== mb.display_name ||
       ma.model !== mb.model ||
       ma.account !== mb.account ||
       ma.is_default !== mb.is_default ||
@@ -412,8 +413,9 @@ export function ModelSelector({
       const providerMatches = provider.toLowerCase().includes(q);
       const matchedModels = list.filter((m) => {
         const alias = modelAliasLabel(m).toLowerCase();
+        const selectionId = m.provider.toLowerCase();
         const wire = m.model.toLowerCase();
-        return alias.includes(q) || wire.includes(q);
+        return alias.includes(q) || selectionId.includes(q) || wire.includes(q);
       });
       if (providerMatches || matchedModels.length > 0) {
         // 如果提供商名字匹配，保留其所有模型（匹配的排前面），否则仅保留匹配的模型

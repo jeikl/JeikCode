@@ -24,7 +24,7 @@ pub enum ProviderType {
 }
 
 impl ProviderType {
-    /// The wire `type` string used by the provider factory and persisted config.
+    /// The wire `type` string used by the provider factory and runtime DTOs.
     pub fn wire(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
@@ -33,6 +33,92 @@ impl ProviderType {
             Self::Responses => "responses",
             Self::Gemini => "gemini",
         }
+    }
+
+    /// 新配置默认落盘的协议标识。
+    pub fn config_protocol(self) -> &'static str {
+        match self {
+            Self::OpenAi => "chat-completions",
+            Self::Responses => "responses",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Ollama => "ollama",
+        }
+    }
+
+    /// 不区分大小写解析协议类型与历史别名。
+    pub fn from_alias(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chat-completions"
+            | "chat"
+            | "chat_completions"
+            | "chatcompletions"
+            | "openai-chat"
+            | "openai-chat-completions"
+            | "openai"
+            | "openai-compatible"
+            | "openai-compat"
+            | "openai_compat"
+            | "openai_compatible"
+            | "completions" => Some(Self::OpenAi),
+            "responses"
+            | "responses-compatible"
+            | "responses_compatible"
+            | "responses-compat"
+            | "openai-responses"
+            | "openai_responses" => Some(Self::Responses),
+            "anthropic"
+            | "anthropic-compatible"
+            | "anthropic_compatible"
+            | "anthropic-compat"
+            | "anthropic-messages"
+            | "claude" => Some(Self::Anthropic),
+            "gemini"
+            | "gemini-compatible"
+            | "gemini_compatible"
+            | "gemini-compat"
+            | "google-gemini"
+            | "google_gemini"
+            | "gemini-generatecontent" => Some(Self::Gemini),
+            "ollama" => Some(Self::Ollama),
+            _ => None,
+        }
+    }
+}
+
+/// 将请求或配置中的协议字段规范化为新配置标准写法；内置厂商预设（如 `deepseek`、`openai`、`ollama`）保持原样。
+pub fn canonical_protocol_for_persistence(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "chat-completions"
+        | "chat"
+        | "chat_completions"
+        | "chatcompletions"
+        | "openai-chat"
+        | "openai-chat-completions"
+        | "openai-compatible"
+        | "openai-compat"
+        | "openai_compat"
+        | "openai_compatible"
+        | "completions" => "chat-completions".to_string(),
+        "responses"
+        | "responses-compatible"
+        | "responses_compatible"
+        | "responses-compat"
+        | "openai-responses"
+        | "openai_responses" => "responses".to_string(),
+        "anthropic"
+        | "anthropic-compatible"
+        | "anthropic_compatible"
+        | "anthropic-compat"
+        | "anthropic-messages" => "anthropic".to_string(),
+        "gemini"
+        | "gemini-compatible"
+        | "gemini_compatible"
+        | "gemini-compat"
+        | "gemini-generatecontent" => "gemini".to_string(),
+        _ => trimmed.to_string(),
     }
 }
 
@@ -264,12 +350,27 @@ pub fn preset(id: &str) -> Option<&'static ProviderPreset> {
 /// silently ignore a Responses selection.
 pub fn canonical_preset_id(id: &str) -> &str {
     match id.trim().to_ascii_lowercase().as_str() {
-        "responses" | "openai-responses" => "responses-compatible",
+        "chat-completions"
+        | "chat"
+        | "chat_completions"
+        | "chatcompletions"
+        | "openai-chat"
+        | "openai-chat-completions"
+        | "openai-compat"
+        | "openai_compat"
+        | "openai_compatible"
+        | "completions" => "openai-compatible",
+        "responses"
+        | "openai-responses"
+        | "openai_responses"
+        | "responses_compatible"
+        | "responses-compat" => "responses-compatible",
         "claude" => "anthropic",
-        "google-gemini" => "gemini",
-        "openai-compat" | "openai_compat" => "openai-compatible",
-        "anthropic-compat" => "anthropic-compatible",
-        "gemini-compat" => "gemini-compatible",
+        "anthropic-compat" | "anthropic_compatible" | "anthropic-messages" => {
+            "anthropic-compatible"
+        }
+        "google-gemini" | "google_gemini" => "gemini",
+        "gemini-compat" | "gemini_compatible" | "gemini-generatecontent" => "gemini-compatible",
         _ => id.trim(),
     }
 }
@@ -431,5 +532,91 @@ mod tests {
         );
         assert_eq!(preset_or_compatible("claude").id, "anthropic");
         assert_eq!(preset_or_compatible("google-gemini").id, "gemini");
+    }
+
+    #[test]
+    fn protocol_aliases_are_case_insensitive_and_persist_canonical_names() {
+        assert_eq!(ProviderType::OpenAi.config_protocol(), "chat-completions");
+        assert_eq!(ProviderType::Responses.config_protocol(), "responses");
+        assert_eq!(ProviderType::Anthropic.config_protocol(), "anthropic");
+        assert_eq!(ProviderType::Gemini.config_protocol(), "gemini");
+
+        for alias in [
+            "chat-completions",
+            "CHAT-COMPLETIONS",
+            "chat",
+            "Chat",
+            "openai",
+            "OpenAI-Compatible",
+            "openai-compat",
+        ] {
+            assert_eq!(
+                ProviderType::from_alias(alias),
+                Some(ProviderType::OpenAi),
+                "alias={alias}"
+            );
+            assert_eq!(
+                preset_or_compatible(alias).provider_type,
+                ProviderType::OpenAi,
+                "preset alias={alias}"
+            );
+        }
+
+        for alias in [
+            "responses",
+            "RESPONSES",
+            "responses-compatible",
+            "OpenAI-Responses",
+        ] {
+            assert_eq!(
+                ProviderType::from_alias(alias),
+                Some(ProviderType::Responses),
+                "alias={alias}"
+            );
+        }
+
+        for alias in ["anthropic", "Anthropic", "anthropic-compatible", "CLAUDE"] {
+            assert_eq!(
+                ProviderType::from_alias(alias),
+                Some(ProviderType::Anthropic),
+                "alias={alias}"
+            );
+        }
+
+        for alias in ["gemini", "GEMINI", "gemini-compatible", "Google-Gemini"] {
+            assert_eq!(
+                ProviderType::from_alias(alias),
+                Some(ProviderType::Gemini),
+                "alias={alias}"
+            );
+        }
+
+        assert_eq!(
+            ProviderType::from_alias("OLLAMA"),
+            Some(ProviderType::Ollama)
+        );
+        assert_eq!(
+            canonical_protocol_for_persistence("CHAT"),
+            "chat-completions"
+        );
+        assert_eq!(
+            canonical_protocol_for_persistence("OpenAI-Compatible"),
+            "chat-completions"
+        );
+        assert_eq!(
+            canonical_protocol_for_persistence("Responses-Compatible"),
+            "responses"
+        );
+        assert_eq!(
+            canonical_protocol_for_persistence("ANTHROPIC-COMPATIBLE"),
+            "anthropic"
+        );
+        assert_eq!(
+            canonical_protocol_for_persistence("Gemini-Compatible"),
+            "gemini"
+        );
+        // 内置厂商预设保持原名，避免丢失默认端点与环境变量映射。
+        assert_eq!(canonical_protocol_for_persistence("deepseek"), "deepseek");
+        assert_eq!(canonical_protocol_for_persistence("openai"), "openai");
     }
 }
