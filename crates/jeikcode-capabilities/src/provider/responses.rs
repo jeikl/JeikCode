@@ -25,11 +25,12 @@ use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ToolChoice};
 use jeikcode_kernel::stream::{ProviderError, StreamEvent, TokenUsage};
 use jeikcode_kernel::tool::{ToolCall, ToolDef};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Attribution stamped onto [`jeikcode_kernel::message::ReasoningBlock::provider`]
-/// so a later Completions/Anthropic adapter will not echo this ciphertext.
-const RESPONSES_PROVIDER: &str = "openai-responses";
+/// 历史快照兼容标记：旧版 Responses 密文块在 `provider_scope` 升级前使用该固定串。
+const LEGACY_RESPONSES_PROVIDER: &str = "openai-responses";
 
 #[derive(Clone)]
 pub struct ResponsesConfig {
@@ -50,7 +51,7 @@ pub struct ResponsesConfig {
     /// reasoning + send `reasoning.effort`; `Some(false)` ⇒ neither.
     pub reasoning_model: Option<bool>,
     /// Override for [`ReasoningPolicy`] from `reasoning_history = include|exclude`.
-    /// `None` ⇒ derive from `reasoning_model` then model name / base URL.
+    /// `None` ⇒ 默认 Include（仅在 `reasoning_model == Some(false)` 时 Exclude）。
     pub reasoning_policy: Option<ReasoningPolicy>,
     /// Thinking budget in tokens. The Responses API has no official numeric
     /// budget field (`reasoning` only carries `effort`/`summary`), so this is
@@ -60,6 +61,17 @@ pub struct ResponsesConfig {
     pub thinking_type: Option<String>,
     /// Explicit thinking enabled switch.
     pub thinking_enabled: Option<bool>,
+    /// 稳定的配置/端点身份标识（由 `CodingAgentConfig.provider_name` 注入，
+    /// 未提供时回退到规范化的 `base_url`），用于构造本端点的 `provider_scope`。
+    pub provider_identity: Option<String>,
+    /// 是否在工具定义上显式发送 `"strict": false`（默认 true，遇严检网关 400 可自适应关闭）。
+    pub supports_strict_mode: bool,
+    /// 工具参数 Schema 投影方言覆盖（`"default"` | `"gemini"` | `"moonshot"` | `"none"`）。
+    pub tool_schema_sanitizer: Option<String>,
+    /// 通用自定义 HTTP Header。
+    pub extra_headers: Option<BTreeMap<String, String>>,
+    /// 通用自定义请求体顶层合并字段。
+    pub extra_body: Option<Value>,
 }
 
 impl ResponsesConfig {
@@ -87,6 +99,11 @@ impl ResponsesConfig {
             thinking_budget: None,
             thinking_type: None,
             thinking_enabled: None,
+            provider_identity: None,
+            supports_strict_mode: true,
+            tool_schema_sanitizer: None,
+            extra_headers: None,
+            extra_body: None,
         }
     }
 }
@@ -97,21 +114,25 @@ pub struct ResponsesProvider {
     client: std::sync::Arc<SwappableClient>,
     url: String,
     session_id: std::sync::OnceLock<String>,
+    /// 会话级自适应位：当上游网关因不支持工具上的 `strict` 字段报 400 时自动置 true。
+    strict_unsupported: AtomicBool,
 }
 
 impl ResponsesProvider {
     pub fn new(cfg: ResponsesConfig) -> Result<Self, ProviderError> {
-        let policy = cfg.reasoning_policy.unwrap_or_else(|| {
-            if cfg.reasoning_model == Some(false) {
+        // Responses 协议原生支持推理项；不再回退到 Chat 的 `ReasoningPolicy::derive`，
+        // 避免 `gpt-5.4` 或代理别名被误判为 Exclude。
+        let policy = cfg
+            .reasoning_policy
+            .unwrap_or(if cfg.reasoning_model == Some(false) {
                 ReasoningPolicy::Exclude
             } else {
-                ReasoningPolicy::derive(&cfg.model, &cfg.base_url)
-            }
-        });
+                ReasoningPolicy::Include
+            });
         let connect_timeout = cfg.connect_timeout;
         let skip_tls_verify = cfg.skip_tls_verify;
         let user_agent = cfg.user_agent.clone();
-        let url = format!("{}/responses", cfg.base_url.trim_end_matches('/'));
+        let url = super::append_endpoint_path_idempotent(&cfg.base_url, "/responses");
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
         let client = std::sync::Arc::new(SwappableClient::new_shared(
             connect_timeout,
@@ -125,8 +146,36 @@ impl ResponsesProvider {
             client,
             url,
             session_id: std::sync::OnceLock::new(),
+            strict_unsupported: AtomicBool::new(false),
         })
     }
+
+    fn scope(&self) -> String {
+        responses_provider_scope(&self.cfg)
+    }
+}
+
+fn responses_provider_scope(cfg: &ResponsesConfig) -> String {
+    super::build_provider_scope(
+        "responses",
+        cfg.provider_identity.as_deref(),
+        &cfg.base_url,
+        &cfg.model,
+    )
+}
+
+fn is_strict_field_rejected(err: &ProviderError) -> bool {
+    if err.http_status != Some(400) && err.http_status != Some(422) {
+        return false;
+    }
+    let m = err.message.to_ascii_lowercase();
+    m.contains("strict")
+        && (m.contains("unknown")
+            || m.contains("unrecognized")
+            || m.contains("unsupported")
+            || m.contains("not allowed")
+            || m.contains("extra_forbidden")
+            || m.contains("unexpected"))
 }
 
 #[async_trait]
@@ -143,6 +192,10 @@ impl LlmProvider for ResponsesProvider {
         self.policy == ReasoningPolicy::Exclude
     }
 
+    fn provider_scope(&self) -> String {
+        self.scope()
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         let _ = self.session_id.set(session_id.to_string());
     }
@@ -154,21 +207,7 @@ impl LlmProvider for ResponsesProvider {
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
         let session_id = self.session_id.get().cloned().unwrap_or_default();
-        let body = build_request_body(
-            &self.cfg.model,
-            messages,
-            tools,
-            options,
-            &self.cfg,
-            self.policy,
-            &session_id,
-        );
-        super::wire_dump_request(&self.cfg.model, &body);
-        let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError {
-            retryable: false,
-            message: format!("request body serialization failed: {e}"),
-            ..Default::default()
-        })?;
+        let scope = self.scope();
         let url = self.url.clone();
         let client = self.client.clone();
         let signer = self.cfg.request_signer.clone();
@@ -177,24 +216,82 @@ impl LlmProvider for ResponsesProvider {
         let open_timeout = self.cfg.open_timeout;
         let idle_timeout = self.cfg.idle_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
+        let extra_headers = self.cfg.extra_headers.clone();
+
+        let send_strict =
+            self.cfg.supports_strict_mode && !self.strict_unsupported.load(Ordering::Relaxed);
+        let mut body = build_request_body_with_strict(
+            &self.cfg.model,
+            messages,
+            tools,
+            options,
+            &self.cfg,
+            self.policy,
+            &session_id,
+            send_strict,
+        );
+        super::wire_dump_request(&self.cfg.model, &body);
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError {
+            retryable: false,
+            message: format!("request body serialization failed: {e}"),
+            ..Default::default()
+        })?;
 
         // 先在建流前完成 HTTP OPEN，使 400 超窗、429 限流与 5xx/传输异常直接作为
         // `Err(ProviderError)` 返回给内核 `agent.rs`，从而触发硬超窗自动压缩自愈与统一重试。
-        let resp = open_responses_stream(
+        let resp = match open_responses_stream(
             &client,
             &url,
             &body_bytes,
             &signer,
             &api_key,
             &session_id,
+            extra_headers.as_ref(),
             &retry,
             rate_limit_retry_owner,
             open_timeout,
         )
-        .await?;
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) if send_strict && !tools.is_empty() && is_strict_field_rejected(&err) => {
+                // 网关拒收工具上的 `strict` 字段：记会话级降级位并原地重试一次。
+                self.strict_unsupported.store(true, Ordering::Relaxed);
+                body = build_request_body_with_strict(
+                    &self.cfg.model,
+                    messages,
+                    tools,
+                    options,
+                    &self.cfg,
+                    self.policy,
+                    &session_id,
+                    false,
+                );
+                super::wire_dump_request(&self.cfg.model, &body);
+                let retry_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError {
+                    retryable: false,
+                    message: format!("request body serialization failed: {e}"),
+                    ..Default::default()
+                })?;
+                open_responses_stream(
+                    &client,
+                    &url,
+                    &retry_bytes,
+                    &signer,
+                    &api_key,
+                    &session_id,
+                    extra_headers.as_ref(),
+                    &retry,
+                    rate_limit_retry_owner,
+                    open_timeout,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let s = async_stream::stream! {
-            let mut dec = ResponsesSseDecoder::default();
+            let mut dec = ResponsesSseDecoder::with_scope(scope);
             let mut bytes = resp.bytes_stream();
             loop {
                 match tokio::time::timeout(idle_timeout, bytes.next()).await {
@@ -239,6 +336,7 @@ impl LlmProvider for ResponsesProvider {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_responses_stream(
     client: &SwappableClient,
     url: &str,
@@ -246,11 +344,13 @@ async fn open_responses_stream(
     signer: &Option<std::sync::Arc<dyn RequestSigner>>,
     api_key: &str,
     session_id: &str,
+    extra_headers: Option<&BTreeMap<String, String>>,
     policy: &RetryPolicy,
     rate_limit_retry_owner: jeikcode_kernel::provider::RateLimitRetryOwner,
     open_timeout: Duration,
 ) -> Result<reqwest::Response, ProviderError> {
     let mut attempt = 1u32;
+    let mut tls12_probe = false;
     loop {
         let http = client.get();
         let mut req = http
@@ -265,16 +365,24 @@ async fn open_responses_stream(
                     code: Some(error.code().to_string()),
                     ..Default::default()
                 })?;
-                req = req.bearer_auth(auth.bearer.as_deref().unwrap_or(api_key));
+                let bearer = auth.bearer.as_deref().unwrap_or(api_key).trim();
+                if !bearer.is_empty() {
+                    req = req.bearer_auth(bearer);
+                }
                 for (name, value) in &auth.headers {
                     req = req.header(name.as_str(), value.as_str());
                 }
             }
             None => {
-                req = req.bearer_auth(api_key);
+                let trimmed_key = api_key.trim();
+                if !trimmed_key.is_empty() {
+                    req = req.bearer_auth(trimmed_key);
+                }
             }
         }
         req = super::apply_session_affinity(req, session_id);
+        req = super::apply_extra_headers(req, extra_headers);
+        let was_capped = tls12_probe || jeikcode_config::tls::should_cap_url(url);
         let sent = match retry::send_with_ttfb(req, open_timeout).await {
             retry::OpenSend::Timeout => {
                 if attempt < policy.max_attempts {
@@ -288,8 +396,14 @@ async fn open_responses_stream(
             retry::OpenSend::Response(resp) => Ok(resp),
         };
         match sent {
-            Ok(resp) if resp.status().is_success() => return Ok(resp),
             Ok(resp) => {
+                if tls12_probe {
+                    jeikcode_config::tls::latch_managed_tls12();
+                    tls12_probe = false;
+                }
+                if resp.status().is_success() {
+                    return Ok(resp);
+                }
                 let status = resp.status().as_u16();
                 if retry::should_retry_open_status(status, rate_limit_retry_owner)
                     && attempt < policy.max_attempts
@@ -302,14 +416,9 @@ async fn open_responses_stream(
                 }
                 let retry_after_secs =
                     retry::parse_retry_after(resp.headers()).map(|d| d.as_secs());
-                let detail = resp.text().await.unwrap_or_default();
-                let provider_code = serde_json::from_str::<Value>(&detail).ok().and_then(|v| {
-                    v.pointer("/error/code")
-                        .or_else(|| v.get("code"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                });
+                let raw_text = resp.text().await.unwrap_or_default();
+                let detail = super::extract_http_error_detail(&raw_text);
+                let provider_code = super::extract_provider_error_code(&raw_text);
                 return Err(ProviderError {
                     retryable: retry::is_retryable_status(status),
                     resumable: false,
@@ -320,14 +429,22 @@ async fn open_responses_stream(
                 });
             }
             Err(e) => {
-                if attempt < policy.max_attempts {
-                    let _ = client.rebuild(false);
-                    tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
+                if super::handle_open_transport_retry(
+                    client,
+                    url,
+                    &e,
+                    attempt,
+                    policy,
+                    was_capped,
+                    &mut tls12_probe,
+                )
+                .await?
+                {
                     attempt += 1;
                     continue;
                 }
                 return Err(ProviderError {
-                    retryable: true,
+                    retryable: retry::is_retryable_reqwest_error(&e),
                     message: format!("open failed: {}", retry::err_chain(&e)),
                     ..Default::default()
                 });
@@ -336,12 +453,7 @@ async fn open_responses_stream(
     }
 }
 
-fn is_deepseek_responses(model: &str, base_url: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    let u = base_url.to_ascii_lowercase();
-    m.contains("deepseek") || u.contains("deepseek")
-}
-
+#[cfg(test)]
 fn build_request_body(
     model: &str,
     messages: &[Message],
@@ -351,15 +463,39 @@ fn build_request_body(
     policy: ReasoningPolicy,
     session_id: &str,
 ) -> Value {
+    build_request_body_with_strict(
+        model,
+        messages,
+        tools,
+        options,
+        cfg,
+        policy,
+        session_id,
+        cfg.supports_strict_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request_body_with_strict(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolDef],
+    options: &ChatOptions,
+    cfg: &ResponsesConfig,
+    policy: ReasoningPolicy,
+    session_id: &str,
+    send_strict: bool,
+) -> Value {
     let mut body = Map::new();
+    let target_scope = responses_provider_scope(cfg);
     body.insert("model".into(), json!(model));
     body.insert(
         "input".into(),
-        json!(format_input_with_plain_reasoning(
+        json!(format_input_for_responses(
             messages,
             cfg.supports_vision,
             policy == ReasoningPolicy::Include,
-            is_deepseek_responses(model, &cfg.base_url),
+            &target_scope,
         )),
     );
     body.insert("stream".into(), json!(true));
@@ -369,16 +505,16 @@ fn build_request_body(
         body.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
     if !session_id.is_empty() {
-        body.insert("prompt_cache_key".into(), json!(session_id));
+        // OpenAI / 兼容 Responses 网关限制 prompt_cache_key 最多 64 Unicode 字符。
+        body.insert(
+            "prompt_cache_key".into(),
+            json!(super::truncate_unicode_chars(session_id, 64)),
+        );
     }
     let is_effort_off = super::thinking::is_effort_off(options.reasoning_effort.as_ref())
         || cfg.thinking_enabled == Some(false)
         || cfg.thinking_type.as_deref() == Some("disabled");
 
-    // The Responses API supports only `reasoning.effort` (+ optional summary).
-    // There is no official numeric thinking-budget field, so `thinking_budget`
-    // is intentionally ignored for this protocol. `max_output_tokens` is the
-    // kernel-resolved output budget; thinking never expands it.
     let max_output_tokens = options
         .max_tokens
         .or(cfg.max_tokens)
@@ -386,8 +522,6 @@ fn build_request_body(
         .max(16);
     body.insert("max_output_tokens".into(), json!(max_output_tokens));
 
-    // Per-model custom thinking level (`reasoning.effort`). Independent of
-    // whether we also ask for encrypted_content replay (`include`).
     let wire_effort = if is_effort_off {
         Some("none".to_string())
     } else {
@@ -402,10 +536,6 @@ fn build_request_body(
         body.insert("reasoning".into(), Value::Object(reasoning_obj));
     }
 
-    // Reasoning models (and gateways that inject `reasoning.effort`) reject
-    // sampling params. Omit temperature whenever effort rides the wire, or the
-    // model is marked as a reasoner — otherwise short auxiliary calls (session
-    // title) 400 before any TextDelta arrives.
     let omit_temperature =
         wire_effort.as_deref().is_some_and(|e| e != "none") || cfg.reasoning_model == Some(true);
     if let Some(t) = options.temperature {
@@ -429,56 +559,86 @@ fn build_request_body(
         }
     }
     if !tools.is_empty() {
+        let explicit_family =
+            super::tool_schema::SchemaFamily::from_config(cfg.tool_schema_sanitizer.as_deref());
+        let schema_family = super::tool_schema::family_for(&cfg.model, explicit_family);
         let t: Vec<Value> = tools
             .iter()
             .map(|td| {
-                json!({
-                    "type": "function",
-                    "name": td.name,
-                    "description": td.description,
-                    "parameters": super::tool_schema::project(
+                let mut tool = Map::new();
+                tool.insert("type".into(), json!("function"));
+                tool.insert("name".into(), json!(td.name));
+                tool.insert("description".into(), json!(td.description));
+                tool.insert(
+                    "parameters".into(),
+                    super::tool_schema::project(
                         super::sanitize_schema_for_wire(&td.parameters),
-                        super::tool_schema::family_for(&cfg.model, None),
+                        schema_family,
                     ),
-                    // Responses 在省略 `strict` 时会尝试把 schema 自动归一化为 strict：
-                    // 把所有 properties 提升为 required。我们的工具依赖可选字段（例如
-                    // todo_write 用「哪些字段存在」推断动作），必须显式退出 strict，
-                    // 否则模型会被迫把每个可选参数都填上默认值。
-                    "strict": false,
-                })
+                );
+                if send_strict {
+                    // Responses 在省略 `strict` 时可能把可选字段提升为 required，默认显式退出 strict。
+                    tool.insert("strict".into(), json!(false));
+                }
+                Value::Object(tool)
             })
             .collect();
         body.insert("tools".into(), json!(t));
     }
-    Value::Object(body)
+    let mut val = Value::Object(body);
+    super::merge_extra_body(&mut val, cfg.extra_body.as_ref());
+    val
 }
 
 /// Map kernel history onto Responses `input[]`. Consecutive user items merge into ONE
 /// user message with discrete content parts, aligning with Claude & Gemini.
 #[cfg(test)]
 fn format_input(messages: &[Message], supports_vision: bool, echo_reasoning: bool) -> Vec<Value> {
-    format_input_with_plain_reasoning(messages, supports_vision, echo_reasoning, true)
+    format_input_for_responses(
+        messages,
+        supports_vision,
+        echo_reasoning,
+        "responses:default::test",
+    )
 }
 
-fn format_input_with_plain_reasoning(
+/// 判断是否为 Gemini 等协议写入的纯签名锚点块（不含真实可读推理文本，跨协议时必须跳过）。
+fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
+    block
+        .raw_item
+        .as_ref()
+        .and_then(|v| v.get("kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| matches!(k, "text_signature" | "tool_signature" | "media_signature"))
+}
+
+fn format_input_for_responses(
     messages: &[Message],
     supports_vision: bool,
     echo_reasoning: bool,
-    allow_plain_reasoning: bool,
+    target_scope: &str,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
+    let mut seen_non_system = false;
     for m in messages {
         match m.role {
             Role::System => {
                 if !m.text.is_empty() {
+                    // 首部连续 System 保留为 system；对话中途插入的 System 下沉为 developer 保序。
+                    let role = if seen_non_system {
+                        "developer"
+                    } else {
+                        "system"
+                    };
                     out.push(json!({
                         "type": "message",
-                        "role": "system",
+                        "role": role,
                         "content": m.text,
                     }));
                 }
             }
             Role::User => {
+                seen_non_system = true;
                 let user_text = crate::reminder::unwrap_strong_reminders(&m.text);
                 if m.images.is_empty() || !supports_vision {
                     out.push(json!({
@@ -522,74 +682,78 @@ fn format_input_with_plain_reasoning(
                 }
             }
             Role::Assistant => {
-                // Empty model round (failed / interrupted stream that persisted nothing
-                // replayable). Drop it before any reasoning echo: a reasoning-only item
-                // has nothing for the model to continue from, and some gateways reject
-                // an assistant turn without a message/function_call item.
                 if m.text.is_empty() && m.tool_calls.is_empty() {
                     continue;
                 }
+                seen_non_system = true;
                 if echo_reasoning {
                     let mut echoed_block = false;
                     for block in &m.reasoning_blocks {
-                        if block.provider.as_deref() != Some(RESPONSES_PROVIDER) {
+                        let same_scope = block.provider.as_deref() == Some(target_scope);
+                        // 1. 同源且存有 raw_item：100% 原样克隆透传，仅剥离输出态 `"status"`。
+                        if same_scope {
+                            if let Some(Value::Object(raw_map)) = &block.raw_item {
+                                let mut clean = raw_map.clone();
+                                clean.remove("status");
+                                out.push(Value::Object(clean));
+                                echoed_block = true;
+                                continue;
+                            }
+                        }
+                        // 2. 向后兼容旧版快照（provider == "openai-responses" 且带密文）。
+                        if block.provider.as_deref() == Some(LEGACY_RESPONSES_PROVIDER) {
+                            if let Some(enc) = block.opaque.as_deref().filter(|s| !s.is_empty()) {
+                                let mut item = Map::new();
+                                item.insert("type".into(), json!("reasoning"));
+                                if let Some(id) = block.id.as_deref().filter(|s| !s.is_empty()) {
+                                    item.insert("id".into(), json!(id));
+                                }
+                                item.insert("encrypted_content".into(), json!(enc));
+                                if !block.text.is_empty() {
+                                    item.insert(
+                                        "summary".into(),
+                                        json!([{ "type": "summary_text", "text": block.text }]),
+                                    );
+                                }
+                                out.push(Value::Object(item));
+                                echoed_block = true;
+                                continue;
+                            }
+                        }
+                        // 3. 跨来源/无 raw_item：跳过纯签名锚点；仅将真实非空明文转为通用推理项
+                        // （兼顾 DeepSeek `content: reasoning_text` 与 OpenAI/Grok `summary: summary_text`，
+                        // 绝不伪造 `id` 或 `encrypted_content`；若严格端报 400 由内核自愈剥离）。
+                        if is_pure_signature_anchor(block) || block.text.is_empty() {
                             continue;
                         }
-                        let mut item = Map::new();
-                        item.insert("type".into(), json!("reasoning"));
-                        if let Some(id) = block.id.as_deref().filter(|s| !s.is_empty()) {
-                            item.insert("id".into(), json!(id));
-                        }
-                        if let Some(enc) = block.opaque.as_deref().filter(|s| !s.is_empty()) {
-                            // OpenAI / Grok ciphertext replay flow
-                            item.insert("encrypted_content".into(), json!(enc));
-                            if !block.text.is_empty() {
-                                item.insert(
-                                    "summary".into(),
-                                    json!([{ "type": "summary_text", "text": block.text }]),
-                                );
-                            }
-                            out.push(Value::Object(item));
-                            echoed_block = true;
-                        } else if !block.text.is_empty() {
-                            // DeepSeek Responses API plain reasoning_text content parts flow
-                            item.insert(
-                                "content".into(),
-                                json!([{ "type": "reasoning_text", "text": block.text }]),
-                            );
-                            out.push(Value::Object(item));
-                            echoed_block = true;
-                        }
+                        out.push(json!({
+                            "type": "reasoning",
+                            "summary": [{ "type": "summary_text", "text": block.text }],
+                            "content": [{ "type": "reasoning_text", "text": block.text }],
+                        }));
+                        echoed_block = true;
                     }
-                    // 跨模型切换保护：标准 OpenAI/Grok Responses 端点只接受本厂商的加密密文块，
-                    // 拒绝无密文的 `reasoning_text`；且历史若携带其他厂商签名块（如 Anthropic/Gemini），
-                    // 绝不能退化拼装成 DeepSeek 明文推理块发往上游导致 400。
-                    let has_foreign_signed_blocks = !m.reasoning_blocks.is_empty() && !echoed_block;
-                    if !echoed_block && allow_plain_reasoning && !has_foreign_signed_blocks {
+                    if !echoed_block && m.reasoning_blocks.is_empty() {
                         if let Some(reasoning) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
                             out.push(json!({
                                 "type": "reasoning",
-                                "content": [{
-                                    "type": "reasoning_text",
-                                    "text": reasoning,
-                                }]
+                                "summary": [{ "type": "summary_text", "text": reasoning }],
+                                "content": [{ "type": "reasoning_text", "text": reasoning }],
                             }));
                         }
                     }
                 }
                 if !m.text.is_empty() {
+                    // 对齐 Responses 规范：assistant 历史消息采用标准 `output_text` 内容数组 + completed 状态。
                     out.push(json!({
                         "type": "message",
                         "role": "assistant",
-                        "content": m.text,
+                        "status": "completed",
+                        "content": [{ "type": "output_text", "text": m.text }],
                     }));
                 }
                 for tc in &m.tool_calls {
-                    let args = if serde_json::from_str::<Value>(&tc.arguments).is_ok() {
-                        tc.arguments.clone()
-                    } else {
-                        json!({ "input": tc.arguments }).to_string()
-                    };
+                    let args = super::repair_tool_arguments_for_wire(&tc.name, &tc.arguments);
                     out.push(json!({
                         "type": "function_call",
                         "call_id": tc.id,
@@ -599,10 +763,11 @@ fn format_input_with_plain_reasoning(
                 }
             }
             Role::Tool => {
+                seen_non_system = true;
                 let Some(id) = m.tool_call_id.as_deref().filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                let model_content = super::strip_tool_result_diff_for_model(&m.text);
+                let model_content = super::normalize_tool_result_text_for_wire(&m.text);
                 out.push(json!({
                     "type": "function_call_output",
                     "call_id": id,
@@ -650,19 +815,167 @@ fn content_to_parts(content: Value) -> Vec<Value> {
 }
 
 #[derive(Default)]
+struct PendingReasoningState {
+    id: Option<String>,
+    encrypted_content: Option<String>,
+    streamed_text: String,
+    saw_delta: bool,
+    saw_plain_delta: bool,
+}
+
+struct PendingCallState {
+    tool_index: u32,
+    call_id: String,
+    name: String,
+    arguments: String,
+}
+
 struct ResponsesSseDecoder {
     buf: Vec<u8>,
-    pending_calls: std::collections::BTreeMap<u32, (String, String, String)>,
-    /// output_index → (item id, encrypted_content), filled across added/done.
-    pending_reasoning: std::collections::BTreeMap<u32, (Option<String>, Option<String>)>,
+    /// 本端点的 `provider_scope`，用于标记产出 `StreamEvent::ReasoningItem.provider`。
+    provider_scope: String,
+    /// `output_index -> item_key` 双向路由映射，修复缺省 `output_index` 仅传 `item_id` 时并发工具互踩。
+    output_index_to_key: HashMap<u32, String>,
+    /// `item_key -> tool_index`，用于流式 `ToolCallDelta.index`。
+    key_to_tool_index: HashMap<String, u32>,
+    next_tool_index: u32,
+    pending_calls: BTreeMap<String, PendingCallState>,
+    completed_call_keys: HashSet<String>,
+    completed_call_ids: HashSet<String>,
+    pending_reasoning: BTreeMap<String, PendingReasoningState>,
+    completed_reasoning_keys: HashSet<String>,
+    completed_reasoning_ids: HashSet<String>,
     emitted_done: bool,
     /// True once a visible `TextDelta` has been emitted. Short tool-less calls
     /// (session title) often skip `response.output_text.delta` and only land the
     /// full assistant message on `output_item.done` / `response.completed`.
     emitted_output_text: bool,
+    /// 记录是否已流式输出过 refusal 增量，避免 `response.refusal.done` 重复输出。
+    emitted_refusal_text: bool,
+}
+
+impl Default for ResponsesSseDecoder {
+    fn default() -> Self {
+        Self::with_scope("responses:default::test".to_string())
+    }
 }
 
 impl ResponsesSseDecoder {
+    fn with_scope(provider_scope: String) -> Self {
+        Self {
+            buf: Vec::new(),
+            provider_scope,
+            output_index_to_key: HashMap::new(),
+            key_to_tool_index: HashMap::new(),
+            next_tool_index: 0,
+            pending_calls: BTreeMap::new(),
+            completed_call_keys: HashSet::new(),
+            completed_call_ids: HashSet::new(),
+            pending_reasoning: BTreeMap::new(),
+            completed_reasoning_keys: HashSet::new(),
+            completed_reasoning_ids: HashSet::new(),
+            emitted_done: false,
+            emitted_output_text: false,
+            emitted_refusal_text: false,
+        }
+    }
+
+    /// 结合 `item_id` / `item.id` / `item.call_id` 与 `output_index` 解析稳定 item 路由键。
+    fn resolve_item_key(
+        &mut self,
+        v: &Value,
+        item: Option<&Value>,
+        fallback_prefix: &str,
+    ) -> String {
+        let explicit_id = v
+            .get("item_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.and_then(|i| {
+                    i.get("id")
+                        .or_else(|| i.get("call_id"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+            })
+            .map(str::to_string);
+        let output_index = v
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32);
+
+        match (explicit_id, output_index) {
+            (Some(id), Some(idx)) => {
+                // 如果此前曾用占位键 `idx:{idx}` 登记过 pending，则迁移到真实 `id`。
+                if let Some(prev) = self.output_index_to_key.insert(idx, id.clone()) {
+                    if prev != id {
+                        self.migrate_key(&prev, &id);
+                    }
+                }
+                id
+            }
+            (Some(id), None) => id,
+            (None, Some(idx)) => self
+                .output_index_to_key
+                .entry(idx)
+                .or_insert_with(|| format!("idx:{idx}"))
+                .clone(),
+            (None, None) => {
+                // 两者都缺失时：若仅有一个活跃同类型 pending，复用它；否则生成唯一占位键。
+                if fallback_prefix == "fc" && self.pending_calls.len() == 1 {
+                    return self.pending_calls.keys().next().unwrap().clone();
+                }
+                if fallback_prefix == "rs" && self.pending_reasoning.len() == 1 {
+                    return self.pending_reasoning.keys().next().unwrap().clone();
+                }
+                super::generate_random_call_id(fallback_prefix)
+            }
+        }
+    }
+
+    fn migrate_key(&mut self, old_key: &str, new_key: &str) {
+        if let Some(call) = self.pending_calls.remove(old_key) {
+            let entry = self
+                .pending_calls
+                .entry(new_key.to_string())
+                .or_insert(call);
+            let _ = entry;
+        }
+        if let Some(ti) = self.key_to_tool_index.remove(old_key) {
+            self.key_to_tool_index
+                .entry(new_key.to_string())
+                .or_insert(ti);
+        }
+        if let Some(rs) = self.pending_reasoning.remove(old_key) {
+            let entry = self
+                .pending_reasoning
+                .entry(new_key.to_string())
+                .or_default();
+            if entry.id.is_none() {
+                entry.id = rs.id;
+            }
+            if entry.encrypted_content.is_none() {
+                entry.encrypted_content = rs.encrypted_content;
+            }
+            if entry.streamed_text.is_empty() {
+                entry.streamed_text = rs.streamed_text;
+            }
+            entry.saw_delta |= rs.saw_delta;
+            entry.saw_plain_delta |= rs.saw_plain_delta;
+        }
+    }
+
+    fn tool_index_for(&mut self, key: &str, hint: Option<u32>) -> u32 {
+        if let Some(&idx) = self.key_to_tool_index.get(key) {
+            return idx;
+        }
+        let idx = hint.unwrap_or(self.next_tool_index);
+        self.next_tool_index = self.next_tool_index.max(idx.saturating_add(1));
+        self.key_to_tool_index.insert(key.to_string(), idx);
+        idx
+    }
+
     fn feed(&mut self, chunk: &[u8]) -> Vec<StreamEvent> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
@@ -682,10 +995,11 @@ impl ResponsesSseDecoder {
             return Vec::new();
         }
         self.emitted_done = true;
-        self.flush_calls()
-            .into_iter()
-            .chain(std::iter::once(StreamEvent::Done { truncated: false }))
-            .collect()
+        let mut evs = Vec::new();
+        evs.extend(self.flush_pending_reasoning());
+        evs.extend(self.flush_calls());
+        evs.push(StreamEvent::Done { truncated: false });
+        evs
     }
 
     fn parse_event(&mut self, raw: &[u8]) -> Option<Vec<StreamEvent>> {
@@ -699,21 +1013,226 @@ impl ResponsesSseDecoder {
                 data.push_str(rest.trim_start());
             }
         }
-        if data.is_empty() || data == "[DONE]" {
-            if data == "[DONE]" {
-                self.emitted_done = true;
-                let mut evs = self.flush_calls();
-                evs.push(StreamEvent::Done { truncated: false });
-                return Some(evs);
+        if data.trim() == "[DONE]" {
+            if self.emitted_done {
+                return Some(Vec::new());
             }
+            self.emitted_done = true;
+            let mut evs = Vec::new();
+            evs.extend(self.flush_pending_reasoning());
+            evs.extend(self.flush_calls());
+            evs.push(StreamEvent::Done { truncated: false });
+            return Some(evs);
+        }
+        if super::is_sse_keepalive_or_null(&data) {
             return None;
         }
         let v: Value = serde_json::from_str(&data).ok()?;
         self.dispatch(&v)
     }
 
+    fn emit_reasoning_done_item(&mut self, key: &str, item: &Value, evs: &mut Vec<StreamEvent>) {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.completed_reasoning_keys.contains(key)
+            || id
+                .as_deref()
+                .is_some_and(|i| self.completed_reasoning_ids.contains(i))
+        {
+            return;
+        }
+        let state = self.pending_reasoning.remove(key).unwrap_or_default();
+        let final_id = id.or(state.id);
+        let enc = item
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(state.encrypted_content);
+        let extracted = extract_reasoning_item_text(item);
+        let full_text = if !extracted.is_empty() {
+            extracted
+        } else {
+            state.streamed_text.clone()
+        };
+
+        // 若上游未发流式 reasoning delta，只在 done/completed 给全文，先补发 Reasoning 供展示。
+        if !state.saw_delta && !full_text.is_empty() {
+            evs.push(StreamEvent::Reasoning(full_text.clone()));
+        }
+
+        // 完整克隆上游原始 `type == "reasoning"` JSON 对象，仅移除输出态 `"status"`。
+        let raw_item = if let Some(obj) = item.as_object() {
+            let mut clean = obj.clone();
+            clean.remove("status");
+            Some(Value::Object(clean))
+        } else {
+            None
+        };
+
+        if enc.is_some() || !full_text.is_empty() || raw_item.is_some() {
+            self.completed_reasoning_keys.insert(key.to_string());
+            if let Some(ref fid) = final_id {
+                self.completed_reasoning_ids.insert(fid.clone());
+            }
+            evs.push(StreamEvent::ReasoningItem {
+                text: (!full_text.is_empty()).then_some(full_text),
+                opaque: enc,
+                provider: self.provider_scope.clone(),
+                id: final_id,
+                raw_item,
+            });
+        }
+    }
+
+    fn flush_pending_reasoning(&mut self) -> Vec<StreamEvent> {
+        let keys: Vec<String> = self.pending_reasoning.keys().cloned().collect();
+        let mut evs = Vec::new();
+        for key in keys {
+            if self.completed_reasoning_keys.contains(&key) {
+                self.pending_reasoning.remove(&key);
+                continue;
+            }
+            if let Some(state) = self.pending_reasoning.remove(&key) {
+                if state.encrypted_content.is_none() && state.streamed_text.is_empty() {
+                    continue;
+                }
+                let mut raw = Map::new();
+                raw.insert("type".into(), json!("reasoning"));
+                if let Some(ref id) = state.id {
+                    raw.insert("id".into(), json!(id));
+                }
+                if let Some(ref enc) = state.encrypted_content {
+                    raw.insert("encrypted_content".into(), json!(enc));
+                }
+                if !state.streamed_text.is_empty() {
+                    if state.saw_plain_delta {
+                        raw.insert(
+                            "content".into(),
+                            json!([{ "type": "reasoning_text", "text": state.streamed_text }]),
+                        );
+                    } else {
+                        raw.insert(
+                            "summary".into(),
+                            json!([{ "type": "summary_text", "text": state.streamed_text }]),
+                        );
+                    }
+                }
+                self.completed_reasoning_keys.insert(key);
+                if let Some(ref id) = state.id {
+                    self.completed_reasoning_ids.insert(id.clone());
+                }
+                evs.push(StreamEvent::ReasoningItem {
+                    text: (!state.streamed_text.is_empty()).then_some(state.streamed_text),
+                    opaque: state.encrypted_content,
+                    provider: self.provider_scope.clone(),
+                    id: state.id,
+                    raw_item: Some(Value::Object(raw)),
+                });
+            }
+        }
+        evs
+    }
+
+    fn ingest_completed_output(&mut self, v: &Value, evs: &mut Vec<StreamEvent>) {
+        let Some(output) = v
+            .pointer("/response/output")
+            .or_else(|| v.get("output"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        for (i, item) in output.iter().enumerate() {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let key = item
+                .get("id")
+                .or_else(|| item.get("call_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("idx:{i}"));
+            match item_type {
+                "reasoning" => {
+                    self.emit_reasoning_done_item(&key, item, evs);
+                }
+                "function_call" => {
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if self.completed_call_keys.contains(&key)
+                        || (!call_id.is_empty() && self.completed_call_ids.contains(&call_id))
+                    {
+                        continue;
+                    }
+                    let pending = self.pending_calls.remove(&key);
+                    let final_id = if !call_id.is_empty() {
+                        call_id
+                    } else if let Some(ref p) = pending {
+                        p.call_id.clone()
+                    } else {
+                        super::generate_random_call_id("fc")
+                    };
+                    let final_name = if !name.is_empty() {
+                        name
+                    } else {
+                        pending.as_ref().map(|p| p.name.clone()).unwrap_or_default()
+                    };
+                    let raw_args = item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| pending.map(|p| p.arguments))
+                        .unwrap_or_default();
+                    if !final_id.is_empty() || !final_name.is_empty() {
+                        self.completed_call_keys.insert(key);
+                        self.completed_call_ids.insert(final_id.clone());
+                        let arguments = if raw_args.trim().is_empty() {
+                            "{}".to_string()
+                        } else {
+                            raw_args
+                        };
+                        evs.push(StreamEvent::ToolCall(ToolCall {
+                            id: final_id,
+                            name: final_name,
+                            arguments,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn dispatch(&mut self, v: &Value) -> Option<Vec<StreamEvent>> {
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        // 兼容未带 `"type"` 但包含顶层 `"error"` 对象的代理错误帧，绝不静默丢弃。
+        if ty.is_empty() && v.get("error").is_some() {
+            let detail = super::extract_http_error_detail(&v.to_string());
+            let code = super::extract_provider_error_code_from_value(v);
+            self.emitted_done = true;
+            return Some(vec![StreamEvent::Error(ProviderError {
+                retryable: false,
+                message: if detail.is_empty() {
+                    "responses stream error".to_string()
+                } else {
+                    detail
+                },
+                code,
+                ..Default::default()
+            })]);
+        }
         match ty {
             "response.created" => {
                 let id = v
@@ -753,33 +1272,123 @@ impl ResponsesSseDecoder {
                         vec![StreamEvent::TextDelta(s.to_string())]
                     })
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => v
+            "response.refusal.delta" => v
                 .get("delta")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(|s| vec![StreamEvent::Reasoning(s.to_string())]),
+                .map(|s| {
+                    self.emitted_output_text = true;
+                    self.emitted_refusal_text = true;
+                    vec![StreamEvent::TextDelta(s.to_string())]
+                }),
+            "response.refusal.done" => {
+                if self.emitted_refusal_text {
+                    return Some(vec![]);
+                }
+                v.get("refusal")
+                    .or_else(|| v.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        self.emitted_output_text = true;
+                        self.emitted_refusal_text = true;
+                        vec![StreamEvent::TextDelta(s.to_string())]
+                    })
+            }
+            "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning.delta" => {
+                let delta = v.get("delta").and_then(Value::as_str).unwrap_or("");
+                if delta.is_empty() {
+                    return Some(vec![]);
+                }
+                let key = self.resolve_item_key(v, None, "rs");
+                let entry = self.pending_reasoning.entry(key).or_default();
+                entry.saw_delta = true;
+                if ty == "response.reasoning_text.delta" || ty == "response.reasoning.delta" {
+                    entry.saw_plain_delta = true;
+                }
+                entry.streamed_text.push_str(delta);
+                Some(vec![StreamEvent::Reasoning(delta.to_string())])
+            }
+            "response.reasoning_summary_text.done"
+            | "response.reasoning_text.done"
+            | "response.reasoning.done" => {
+                let text = v.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() {
+                    return Some(vec![]);
+                }
+                let key = self.resolve_item_key(v, None, "rs");
+                let entry = self.pending_reasoning.entry(key).or_default();
+                if ty == "response.reasoning_text.done" || ty == "response.reasoning.done" {
+                    entry.saw_plain_delta = true;
+                }
+                if !entry.saw_delta {
+                    entry.saw_delta = true;
+                    entry.streamed_text.push_str(text);
+                    return Some(vec![StreamEvent::Reasoning(text.to_string())]);
+                }
+                Some(vec![])
+            }
             "response.function_call_arguments.delta" => {
-                let index = v.get("output_index").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let key = self.resolve_item_key(v, None, "fc");
+                let hint = v
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as u32);
+                let tool_index = self.tool_index_for(&key, hint);
                 let delta = v.get("delta").and_then(Value::as_str).unwrap_or("");
                 let entry = self
                     .pending_calls
-                    .entry(index)
-                    .or_insert_with(|| (String::new(), String::new(), String::new()));
-                entry.2.push_str(delta);
+                    .entry(key)
+                    .or_insert_with(|| PendingCallState {
+                        tool_index,
+                        call_id: String::new(),
+                        name: String::new(),
+                        arguments: String::new(),
+                    });
+                entry.arguments.push_str(delta);
                 Some(vec![StreamEvent::ToolCallDelta {
-                    index,
+                    index: entry.tool_index,
                     id: None,
                     name: None,
                     arguments: delta.to_string(),
                 }])
+            }
+            "response.function_call_arguments.done" => {
+                let key = self.resolve_item_key(v, None, "fc");
+                let hint = v
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as u32);
+                let tool_index = self.tool_index_for(&key, hint);
+                if let Some(args) = v.get("arguments").and_then(Value::as_str) {
+                    let entry = self
+                        .pending_calls
+                        .entry(key)
+                        .or_insert_with(|| PendingCallState {
+                            tool_index,
+                            call_id: String::new(),
+                            name: String::new(),
+                            arguments: String::new(),
+                        });
+                    if !args.is_empty() {
+                        entry.arguments = args.to_string();
+                    }
+                }
+                Some(vec![])
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let item = v.get("item")?;
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                 match item_type {
                     "function_call" => {
-                        let index =
-                            v.get("output_index").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        let key = self.resolve_item_key(v, Some(item), "fc");
+                        let hint = v
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as u32);
+                        let tool_index = self.tool_index_for(&key, hint);
                         let id = item
                             .get("call_id")
                             .or_else(|| item.get("id"))
@@ -796,24 +1405,40 @@ impl ResponsesSseDecoder {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        let entry = self
-                            .pending_calls
-                            .entry(index)
-                            .or_insert_with(|| (String::new(), String::new(), String::new()));
+                        let entry = self.pending_calls.entry(key.clone()).or_insert_with(|| {
+                            PendingCallState {
+                                tool_index,
+                                call_id: String::new(),
+                                name: String::new(),
+                                arguments: String::new(),
+                            }
+                        });
                         if !id.is_empty() {
-                            entry.0 = id;
+                            entry.call_id = id;
                         }
                         if !name.is_empty() {
-                            entry.1 = name;
+                            entry.name = name;
                         }
                         if !args.is_empty() {
-                            entry.2 = args;
+                            entry.arguments = args;
                         }
                         if ty == "response.output_item.done" {
-                            if let Some((id, name, arguments)) = self.pending_calls.remove(&index) {
+                            if let Some(call) = self.pending_calls.remove(&key) {
+                                let final_id = if call.call_id.is_empty() {
+                                    super::generate_random_call_id("fc")
+                                } else {
+                                    call.call_id
+                                };
+                                self.completed_call_keys.insert(key);
+                                self.completed_call_ids.insert(final_id.clone());
+                                let arguments = if call.arguments.trim().is_empty() {
+                                    "{}".to_string()
+                                } else {
+                                    call.arguments
+                                };
                                 return Some(vec![StreamEvent::ToolCall(ToolCall {
-                                    id,
-                                    name,
+                                    id: final_id,
+                                    name: call.name,
                                     arguments,
                                 })]);
                             }
@@ -833,8 +1458,7 @@ impl ResponsesSseDecoder {
                         }
                     }
                     "reasoning" => {
-                        let index =
-                            v.get("output_index").and_then(Value::as_u64).unwrap_or(0) as u32;
+                        let key = self.resolve_item_key(v, Some(item), "rs");
                         let id = item
                             .get("id")
                             .and_then(Value::as_str)
@@ -845,34 +1469,41 @@ impl ResponsesSseDecoder {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
-                        let entry = self.pending_reasoning.entry(index).or_insert((None, None));
+                        let entry = self.pending_reasoning.entry(key.clone()).or_default();
                         if id.is_some() {
-                            entry.0 = id;
+                            entry.id = id;
                         }
                         if enc.is_some() {
-                            entry.1 = enc;
+                            entry.encrypted_content = enc;
                         }
                         if ty != "response.output_item.done" {
                             return Some(vec![]);
                         }
-                        let (id, enc) = self
-                            .pending_reasoning
-                            .remove(&index)
-                            .unwrap_or((None, None));
-                        let Some(enc) = enc else {
-                            return Some(vec![]);
-                        };
-                        Some(vec![StreamEvent::ReasoningSignature {
-                            opaque: enc,
-                            provider: RESPONSES_PROVIDER.to_string(),
-                            id,
-                        }])
+                        let mut evs = Vec::new();
+                        self.emit_reasoning_done_item(&key, item, &mut evs);
+                        Some(evs)
                     }
                     _ => Some(vec![]),
                 }
             }
-            "response.completed" | "response.done" => {
-                let mut evs = self.flush_calls();
+            "response.completed" | "response.done" | "response.incomplete" => {
+                let mut evs = Vec::new();
+                let incomplete_reason = v
+                    .pointer("/response/incomplete_details/reason")
+                    .or_else(|| v.pointer("/incomplete_details/reason"))
+                    .and_then(Value::as_str);
+                if incomplete_reason == Some("content_filter") {
+                    self.emitted_done = true;
+                    return Some(vec![StreamEvent::Error(ProviderError {
+                        retryable: false,
+                        message: "responses blocked by content_filter".to_string(),
+                        code: Some("content_filter".to_string()),
+                        ..Default::default()
+                    })]);
+                }
+                self.ingest_completed_output(v, &mut evs);
+                evs.extend(self.flush_pending_reasoning());
+                evs.extend(self.flush_calls());
                 if !self.emitted_output_text {
                     if let Some(text) = completed_output_text(v) {
                         self.emitted_output_text = true;
@@ -882,17 +1513,10 @@ impl ResponsesSseDecoder {
                 if let Some(usage) = v.pointer("/response/usage").or_else(|| v.get("usage")) {
                     evs.push(StreamEvent::Usage(parse_usage(usage)));
                 }
+                let truncated =
+                    ty == "response.incomplete" || incomplete_reason == Some("max_output_tokens");
                 self.emitted_done = true;
-                evs.push(StreamEvent::Done { truncated: false });
-                Some(evs)
-            }
-            "response.incomplete" => {
-                let mut evs = self.flush_calls();
-                if let Some(usage) = v.pointer("/response/usage").or_else(|| v.get("usage")) {
-                    evs.push(StreamEvent::Usage(parse_usage(usage)));
-                }
-                self.emitted_done = true;
-                evs.push(StreamEvent::Done { truncated: true });
+                evs.push(StreamEvent::Done { truncated });
                 Some(evs)
             }
             "response.failed" | "error" => {
@@ -907,7 +1531,9 @@ impl ResponsesSseDecoder {
                     .or_else(|| v.pointer("/error/code"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| super::extract_provider_error_code_from_value(v));
+                self.emitted_done = true;
                 Some(vec![StreamEvent::Error(ProviderError {
                     retryable: false,
                     message: msg,
@@ -920,19 +1546,64 @@ impl ResponsesSseDecoder {
     }
 
     fn flush_calls(&mut self) -> Vec<StreamEvent> {
-        let keys: Vec<u32> = self.pending_calls.keys().copied().collect();
+        let keys: Vec<String> = self.pending_calls.keys().cloned().collect();
         keys.into_iter()
-            .filter_map(|k| self.pending_calls.remove(&k))
-            .filter(|(id, name, _)| !id.is_empty() || !name.is_empty())
-            .map(|(id, name, arguments)| {
-                StreamEvent::ToolCall(ToolCall {
+            .filter_map(|k| {
+                let call = self.pending_calls.remove(&k)?;
+                if call.call_id.is_empty() && call.name.is_empty() {
+                    return None;
+                }
+                let id = if call.call_id.is_empty() {
+                    super::generate_random_call_id("fc")
+                } else {
+                    call.call_id
+                };
+                self.completed_call_keys.insert(k);
+                self.completed_call_ids.insert(id.clone());
+                let arguments = if call.arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    call.arguments
+                };
+                Some(StreamEvent::ToolCall(ToolCall {
                     id,
-                    name,
+                    name: call.name,
                     arguments,
-                })
+                }))
             })
             .collect()
     }
+}
+
+/// 从 Responses `type == "reasoning"` 项中提取可读思考文本（优先 `content[].reasoning_text`，
+/// 其次 `summary[].summary_text`）。
+fn extract_reasoning_item_text(item: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(content) = item.get("content").and_then(Value::as_array) {
+        for p in content {
+            if let Some(t) = p
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(t);
+            }
+        }
+    }
+    if parts.is_empty() {
+        if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+            for p in summary {
+                if let Some(t) = p
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(t);
+                }
+            }
+        }
+    }
+    parts.join("\n")
 }
 
 fn message_item_text(item: &Value) -> Option<String> {
@@ -943,6 +1614,16 @@ fn message_item_text(item: &Value) -> Option<String> {
     let mut out = String::new();
     for part in content.as_array()? {
         let ty = part.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "refusal" {
+            if let Some(text) = part
+                .get("refusal")
+                .or_else(|| part.get("text"))
+                .and_then(Value::as_str)
+            {
+                out.push_str(text);
+            }
+            continue;
+        }
         if !matches!(ty, "output_text" | "text" | "") {
             continue;
         }
@@ -1068,15 +1749,19 @@ mod tests {
         a.reasoning_blocks = vec![ReasoningBlock {
             text: "thought".into(),
             opaque: Some("cipher".into()),
-            provider: Some(RESPONSES_PROVIDER.into()),
+            provider: Some(LEGACY_RESPONSES_PROVIDER.into()),
             id: Some("rs_6820f383d7c9a1b2".into()),
+            raw_item: None,
+            rejected_for: vec![],
         }];
         let out = format_input(&[Message::user("q"), a], false, true);
         assert_eq!(out[1]["type"], "reasoning");
         assert_eq!(out[1]["id"], "rs_6820f383d7c9a1b2");
         assert_eq!(out[1]["encrypted_content"], "cipher");
         assert_eq!(out[2]["role"], "assistant");
-        assert_eq!(out[2]["content"], "done");
+        assert_eq!(out[2]["status"], "completed");
+        assert_eq!(out[2]["content"][0]["type"], "output_text");
+        assert_eq!(out[2]["content"][0]["text"], "done");
     }
 
     #[test]
@@ -1087,8 +1772,10 @@ mod tests {
         assert_eq!(out[1]["type"], "reasoning");
         assert_eq!(out[1]["content"][0]["type"], "reasoning_text");
         assert_eq!(out[1]["content"][0]["text"], "deep thinking steps");
+        assert_eq!(out[1]["summary"][0]["type"], "summary_text");
+        assert_eq!(out[1]["summary"][0]["text"], "deep thinking steps");
         assert_eq!(out[2]["role"], "assistant");
-        assert_eq!(out[2]["content"], "done");
+        assert_eq!(out[2]["content"][0]["text"], "done");
     }
 
     #[test]
@@ -1196,8 +1883,10 @@ mod tests {
         a.reasoning_blocks = vec![ReasoningBlock {
             text: "thought".into(),
             opaque: Some("cipher".into()),
-            provider: Some(RESPONSES_PROVIDER.into()),
+            provider: Some(LEGACY_RESPONSES_PROVIDER.into()),
             id: Some("rs_1".into()),
+            raw_item: None,
+            rejected_for: vec![],
         }];
         let body = build_request_body(
             "grok-4.6",
@@ -1305,7 +1994,13 @@ mod tests {
         assert!(evs
             .iter()
             .any(|e| matches!(e, StreamEvent::ToolCall(tc) if tc.id == "c1" && tc.name == "bash")));
-        assert!(evs.iter().any(|e| matches!(e, StreamEvent::ReasoningSignature { opaque, provider, id } if opaque == "enc" && provider == RESPONSES_PROVIDER && id.as_deref() == Some("rs_stream_01"))));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            StreamEvent::ReasoningItem { opaque, id, raw_item, .. }
+                if opaque.as_deref() == Some("enc")
+                    && id.as_deref() == Some("rs_stream_01")
+                    && raw_item.as_ref().and_then(|v| v.get("encrypted_content")).and_then(Value::as_str) == Some("enc")
+        )));
         assert!(evs
             .iter()
             .any(|e| matches!(e, StreamEvent::Usage(u) if u.prompt == 10 && u.cached == 8)));
@@ -1433,40 +2128,213 @@ mod tests {
     }
 
     #[test]
-    fn openai_responses_drops_foreign_plain_and_signed_reasoning_on_model_switch() {
-        // 模拟 1M Claude/Gemini 会话切换到 272K OpenAI Responses：
-        // 外来厂商的推理文本与签名块不得拼装为无密文 `reasoning_text` 发往 OpenAI Responses。
-        let cfg = ResponsesConfig::new("k", "https://api.openai.com/v1", "gpt-5.4");
-        let mut from_claude = Message::assistant("answer", vec![]);
-        from_claude.reasoning = Some("claude thought".into());
-        from_claude.reasoning_blocks = vec![ReasoningBlock {
-            text: "claude thought".into(),
-            opaque: Some("sig_anthropic".into()),
-            provider: Some("anthropic".into()),
-            id: None,
-        }];
-        let mut from_plain = Message::assistant("answer2", vec![]);
-        from_plain.reasoning = Some("generic thought".into());
+    fn responses_passthrough_same_scope_raw_item_strips_status_and_translates_foreign_optimistically(
+    ) {
+        // 同源 raw_item（带输出态 status）必须原样克隆并仅剥离 status；
+        // 跨源非空明文思考以 summary+content 乐观转译，不伪造 id/encrypted_content；
+        // Gemini 纯签名锚点则跳过不发空推理块。
+        let mut relay_cfg =
+            ResponsesConfig::new("k", "https://custom-relay.internal/v1", "my-private-model");
+        relay_cfg.provider_identity = Some("my-relay-1".into());
+        let relay_scope = responses_provider_scope(&relay_cfg);
 
-        let body = build_request_body(
+        let mut dec = ResponsesSseDecoder::with_scope(relay_scope.clone());
+        let sse = concat!(
+            "event: response.reasoning_text.delta\n",
+            "data: {\"type\":\"response.reasoning_text.delta\",\"item_id\":\"rs_1\",\"delta\":\"step 1\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"completed\",\"encrypted_content\":\"enc_xyz\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"step 1\"}]}}\n\n",
+        );
+        let evs = dec.feed(sse.as_bytes());
+        let raw_item = evs.iter().find_map(|e| match e {
+            StreamEvent::ReasoningItem {
+                provider,
+                id,
+                raw_item,
+                ..
+            } if provider == &relay_scope && id.as_deref() == Some("rs_1") => raw_item.clone(),
+            _ => None,
+        });
+        let raw_item = raw_item.expect("must capture raw_item");
+        assert!(raw_item.get("status").is_none(), "status must be stripped");
+        assert_eq!(raw_item["encrypted_content"], "enc_xyz");
+
+        let mut assistant = Message::assistant("done", vec![]);
+        assistant.reasoning = Some("step 1".into());
+        assistant.reasoning_blocks = vec![
+            ReasoningBlock {
+                text: "step 1".into(),
+                opaque: Some("enc_xyz".into()),
+                provider: Some(relay_scope),
+                id: Some("rs_1".into()),
+                raw_item: Some(raw_item),
+                rejected_for: vec![],
+            },
+            // Gemini 纯签名锚点：不应转译为 Responses 推理块
+            ReasoningBlock {
+                text: String::new(),
+                opaque: Some("gem_sig".into()),
+                provider: Some("gemini:default::gemini-3-pro".into()),
+                id: None,
+                raw_item: Some(
+                    json!({"protocol":"gemini","kind":"tool_signature","signature":"gem_sig"}),
+                ),
+                rejected_for: vec![],
+            },
+        ];
+
+        // 1. 同端点：100% 原样还包（保留 encrypted_content 与 content，不含 status）
+        let same_body = build_request_body(
+            "my-private-model",
+            &[Message::user("q1"), assistant.clone(), Message::user("q2")],
+            &[],
+            &ChatOptions::default(),
+            &relay_cfg,
+            ReasoningPolicy::Include,
+            "sess-1",
+        );
+        let same_input = same_body["input"].as_array().unwrap();
+        assert_eq!(same_input[1]["type"], "reasoning");
+        assert_eq!(same_input[1]["id"], "rs_1");
+        assert_eq!(same_input[1]["encrypted_content"], "enc_xyz");
+        assert!(same_input[1].get("status").is_none());
+
+        // 2. 切到不同目标端（例如另一个 Responses 模型）：不泄漏源端密文与 ID，乐观转译可读明文
+        let mut other_cfg = ResponsesConfig::new("k", "https://api.openai.com/v1", "gpt-5.4");
+        other_cfg.provider_identity = Some("openai".into());
+        let switched_body = build_request_body(
             "gpt-5.4",
-            &[
-                Message::user("q1"),
-                from_claude,
-                Message::user("q2"),
-                from_plain,
-            ],
+            &[Message::user("q1"), assistant, Message::user("q2")],
+            &[],
+            &ChatOptions::default(),
+            &other_cfg,
+            ReasoningPolicy::Include,
+            "sess-1",
+        );
+        let switched_input = switched_body["input"].as_array().unwrap();
+        assert_eq!(switched_input[1]["type"], "reasoning");
+        assert!(
+            switched_input[1].get("id").is_none(),
+            "must not forward foreign id"
+        );
+        assert!(
+            switched_input[1].get("encrypted_content").is_none(),
+            "must not forward foreign ciphertext"
+        );
+        assert_eq!(switched_input[1]["content"][0]["type"], "reasoning_text");
+        assert_eq!(switched_input[1]["summary"][0]["type"], "summary_text");
+    }
+
+    #[test]
+    fn sse_concurrent_tool_calls_with_only_item_id_do_not_overwrite() {
+        let mut dec = ResponsesSseDecoder::default();
+        // 省略 output_index，仅提供 item_id：两个并行工具绝不能互相覆盖。
+        let chunk = concat!(
+            "data: null\n\n",
+            "data: : keepalive\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"read\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"grep\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"delta\":\"{\\\"path\\\":\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_b\",\"delta\":\"{\\\"q\\\":\\\"hi\\\"}\"}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_a\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"read\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"grep\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":5}}}\n\n",
+        );
+        let evs = dec.feed(chunk.as_bytes());
+        let calls: Vec<&ToolCall> = evs
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "must emit both concurrent tool calls: {calls:?}"
+        );
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].arguments, r#"{"q":"hi"}"#);
+    }
+
+    #[test]
+    fn responses_mid_conversation_system_lowers_to_developer_and_truncates_cache_key() {
+        let cfg = ResponsesConfig::new("k", "https://proxy.example/v1/responses", "gpt-5");
+        let p = ResponsesProvider::new(cfg.clone()).unwrap();
+        assert_eq!(p.url, "https://proxy.example/v1/responses");
+        assert!(
+            !p.excludes_reasoning_history(),
+            "Responses defaults to Include without name heuristics"
+        );
+
+        let msgs = vec![
+            Message::system("lead sys"),
+            Message::user("hi"),
+            Message::system("mid update"),
+            Message::assistant(
+                "ok",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: r#"{"file_path":"D:\test\foo.rs"}"#.into(),
+                }],
+            ),
+            Message::tool_result("c1", "", false),
+        ];
+        let long_session = "s".repeat(100);
+        let body = build_request_body(
+            "gpt-5",
+            &msgs,
             &[],
             &ChatOptions::default(),
             &cfg,
             ReasoningPolicy::Include,
-            "sess-1",
+            &long_session,
+        );
+        assert_eq!(
+            body["prompt_cache_key"].as_str().unwrap().chars().count(),
+            64
         );
         let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "system");
+        assert_eq!(input[2]["role"], "developer");
+        assert_eq!(input[2]["content"], "mid update");
         assert!(
-            input.iter().all(|item| item["type"] != "reasoning"),
-            "OpenAI Responses must not emit foreign/plain reasoning items: {input:?}"
+            input[4]["arguments"]
+                .as_str()
+                .unwrap()
+                .contains("\\\\test\\\\foo.rs"),
+            "Windows path must be repaired before wire send: {}",
+            input[4]["arguments"]
         );
+        assert_eq!(input[5]["output"], "(no tool output)");
+    }
+
+    #[test]
+    fn sse_handles_refusal_content_filter_and_untyped_error_frames() {
+        let mut dec1 = ResponsesSseDecoder::default();
+        let evs1 = dec1.feed(
+            b"data: {\"type\":\"response.refusal.done\",\"refusal\":\"cannot comply\"}\n\n\
+              data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n",
+        );
+        assert!(evs1
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "cannot comply")));
+        assert!(evs1.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if err.code.as_deref() == Some("content_filter")
+        )));
+
+        let mut dec2 = ResponsesSseDecoder::default();
+        let evs2 = dec2
+            .feed(b"data: {\"error\":{\"message\":\"proxy boom\",\"code\":\"upstream_err\"}}\n\n");
+        assert!(evs2.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if err.code.as_deref() == Some("upstream_err") && err.message.contains("proxy boom")
+        )));
     }
 
     #[test]

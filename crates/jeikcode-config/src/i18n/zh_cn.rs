@@ -1338,6 +1338,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("第 {round} 轮上下文溢出（第 {attempt} 次尝试）；正在压缩并重试").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "当前模型不兼容历史其他模型的思考记录，正在剥离不兼容思考块并自动重试".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "已为当前模型隔离不兼容的历史思考并恢复请求（原始思考记录仍完整保留）".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("流空闲超时 — 正在重连（{attempt}/{max}）").into(),
         Msg::AgentResponseTruncated => "响应被截断：finish_reason=length".into(),

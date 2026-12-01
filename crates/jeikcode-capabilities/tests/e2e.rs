@@ -57,8 +57,10 @@ async fn live_smoke_streams_text_and_done() {
             }
             StreamEvent::ToolCall(tc) => eprintln!("[live] unexpected ToolCall: {}", tc.name),
             StreamEvent::ToolCallDelta { .. } => {}
-            StreamEvent::ReasoningSignature { .. } => {}
+            StreamEvent::ReasoningItem { .. } => {}
             StreamEvent::ResponseId(id) => eprintln!("[live] provider response_id={id}"),
+            StreamEvent::ResponseModel(m) => eprintln!("[live] provider response_model={m}"),
+            StreamEvent::Malformed => {}
             StreamEvent::Error(e) => panic!("[live] stream error: {}", e.message),
         }
     }

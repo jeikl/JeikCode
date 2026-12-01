@@ -85,6 +85,8 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
             .user_agent
             .clone()
             .unwrap_or_else(|| self.default_user_agent.clone());
+        let provider_identity =
+            (!cfg.provider_name.trim().is_empty()).then(|| cfg.provider_name.trim().to_string());
         use jeikcode_config::config::provider_preset::ProviderType;
         let provider: Arc<dyn LlmProvider> = match ProviderType::from_alias(&cfg.provider_type) {
             Some(ProviderType::Responses) => {
@@ -110,6 +112,13 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 }
                 rc.user_agent = Some(ua.clone());
                 rc.skip_tls_verify = cfg.skip_tls_verify;
+                rc.provider_identity = provider_identity.clone();
+                if let Some(strict) = cfg.compat.supports_strict_mode {
+                    rc.supports_strict_mode = strict;
+                }
+                rc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+                rc.extra_headers = cfg.compat.extra_headers.clone();
+                rc.extra_body = cfg.compat.extra_body.clone();
                 if let Some(authenticator) = &self.authenticator {
                     rc.request_signer = authenticator.request_signer(&cfg.base_url)?;
                 }
@@ -144,6 +153,14 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                         .map_err(ProviderBuildError::Adapter)?;
                 ac.user_agent = Some(ua.clone());
                 ac.skip_tls_verify = cfg.skip_tls_verify;
+                ac.provider_identity = provider_identity.clone();
+                if let Some(send_sampling) = cfg.compat.send_sampling_params {
+                    ac.send_sampling_params = send_sampling;
+                }
+                ac.auth_mode = cfg.compat.auth_mode.clone();
+                ac.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+                ac.extra_headers = cfg.compat.extra_headers.clone();
+                ac.extra_body = cfg.compat.extra_body.clone();
                 Arc::new(
                     AnthropicProvider::new(ac)
                         .map_err(|e| ProviderBuildError::Adapter(e.message))?,
@@ -160,6 +177,9 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                     .unwrap_or_else(|| cfg.reasoning_model.unwrap_or(false));
                 oc.user_agent = Some(ua.clone());
                 oc.skip_tls_verify = cfg.skip_tls_verify;
+                oc.provider_identity = provider_identity.clone();
+                oc.extra_headers = cfg.compat.extra_headers.clone();
+                oc.extra_body = cfg.compat.extra_body.clone();
                 Arc::new(
                     OllamaProvider::new(oc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
@@ -185,6 +205,11 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 gc.supports_vision = cfg.supports_vision;
                 gc.user_agent = Some(ua.clone());
                 gc.skip_tls_verify = cfg.skip_tls_verify;
+                gc.provider_identity = provider_identity.clone();
+                gc.send_sampling_params = cfg.compat.send_sampling_params;
+                gc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+                gc.extra_headers = cfg.compat.extra_headers.clone();
+                gc.extra_body = cfg.compat.extra_body.clone();
                 Arc::new(
                     GeminiProvider::new(gc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
@@ -206,6 +231,20 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 pc.thinking_budget = cfg.thinking_budget;
                 pc.user_agent = Some(ua);
                 pc.skip_tls_verify = cfg.skip_tls_verify;
+                pc.provider_identity = provider_identity;
+                if let Some(coalesce) = cfg.compat.coalesce_system {
+                    pc.coalesce_system = coalesce;
+                }
+                if let Some(strict) = cfg.compat.supports_strict_mode {
+                    pc.supports_strict_mode = Some(strict);
+                }
+                if let Some(stream_usage) = cfg.compat.stream_usage {
+                    pc.stream_usage = stream_usage;
+                }
+                pc.max_tokens_field = cfg.compat.max_tokens_field.clone();
+                pc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+                pc.extra_headers = cfg.compat.extra_headers.clone();
+                pc.extra_body = cfg.compat.extra_body.clone();
                 if let Some(authenticator) = &self.authenticator {
                     pc.request_signer = authenticator.request_signer(&cfg.base_url)?;
                 }
@@ -254,6 +293,7 @@ pub fn derive_tier_config(
     tier.thinking_enabled = provider.thinking_enabled;
     tier.thinking_budget = provider.thinking_budget;
     tier.reasoning_model = provider.reasoning_model;
+    tier.compat = provider.compat.clone();
     tier.user_agent = provider.user_agent.clone();
     tier.skip_tls_verify = provider.skip_tls_verify;
     tier.supports_vision = provider.accepts_images();
@@ -303,6 +343,7 @@ pub fn derive_tier_config_from_resolved(
     tier.thinking_enabled = resolved.thinking_enabled;
     tier.thinking_budget = resolved.thinking_budget;
     tier.reasoning_model = resolved.reasoning_model;
+    tier.compat = resolved.compat.clone();
     tier.user_agent = resolved.user_agent.clone();
     tier.skip_tls_verify = resolved.skip_tls_verify;
     tier.supports_vision = resolved.accepts_images();

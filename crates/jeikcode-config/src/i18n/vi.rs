@@ -1294,6 +1294,10 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Tràn ngữ cảnh ở vòng {round} (lần thử {attempt}); đang thu gọn và thử lại").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "Mô hình hiện tại từ chối lịch sử suy luận từ mô hình khác; đang lược bỏ khối không tương thích và thử lại".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Đã thử lại thành công sau khi tách biệt suy luận không tương thích cho mô hình này; lịch sử gốc vẫn được giữ nguyên".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Luồng phản hồi quá thời gian chờ — đang kết nối lại ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Phản hồi bị cắt ngắn: finish_reason=length".into(),

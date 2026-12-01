@@ -152,6 +152,10 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("تجاوز السياق في الجولة {round} (المحاولة {attempt})؛ جارٍ الضغط وإعادة المحاولة").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "رفض النموذج الحالي سجل التفكير من نموذج آخر؛ جارٍ استبعاد الكتل غير المتوافقة وإعادة المحاولة".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "تمت استعادة الطلب بعد عزل سجل التفكير غير المتوافق لهذا النموذج (يبقى السجل الأصلي محفوظاً)".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("انتهت مهلة سكون البث — جارٍ إعادة الاتصال ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "تم اقتطاع الاستجابة: finish_reason=length".into(),

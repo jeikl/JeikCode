@@ -7,7 +7,7 @@ This directory serves as the progressive guide to the JeikCode global and worksp
 | No. | Module Category (`topic`) | File Path | Core Coverage |
 | :--- | :--- | :--- | :--- |
 | **01** | `prompts` | `teaches/01_prompts_and_context.md` | `prompts/init.yaml` & `rules.yaml` schema, dynamic hot-reload, active vs reference doc distinction, `user-wrap.md` |
-| **02** | `models` / `providers` | `teaches/02_models_and_providers.md` | `config.toml` top-level scalar layout, decoupled accounts & models, reasoning gears, reasoning history back-transmission, token limits |
+| **02** | `models` / `providers` | `teaches/02_models_and_providers.md` | `config.toml` top-level scalar layout, decoupled accounts & models, reasoning gears, reasoning history back-transmission, token limits, generic gateway compatibility knobs |
 | **03** | `mcp` / `skills` | `teaches/03_mcp_and_skills.md` | `jeikcode mcp add` CLI, `mcp.json`, WebUI/TUI `/mcp` & reload, `SKILL.md` authoring & `/skills`, plugin management |
 | **04** | `thesaurus` / `cilin` | `teaches/04_thesaurus_and_retrieval.md` | Cilin `thesaurus/*.txt` mappings, bilingual code search relevance, domain dictionary tuning |
 | **05** | `tools` / `timeouts` | `teaches/05_tools_and_timeouts.md` | `[tools.bash]` hard limits, `[tools.timeouts]` short budgets, `[tools.tool_output]` 64KB/24KB folding, background daemon tasks, proxy |

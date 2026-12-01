@@ -152,6 +152,10 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Desbordamiento de contexto en la ronda {round} (intento {attempt}); compactando y reintentando").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "El modelo actual rechazó el historial de razonamiento de otro modelo; omitiendo bloques incompatibles y reintentando".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Solicitud recuperada tras aislar el razonamiento incompatible para este modelo (el historial original se conserva)".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Tiempo de espera inactivo del flujo — reconectando ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Respuesta truncada: finish_reason=length".into(),

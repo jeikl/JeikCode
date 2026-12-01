@@ -9610,6 +9610,7 @@ mod external_config_tests {
                 skip_tls_verify: false,
                 ephemeral,
                 capable_model: None,
+                compat: Default::default(),
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
@@ -10031,6 +10032,7 @@ mod external_config_tests {
                     skip_tls_verify: false,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: Default::default(),
                 },
             );
             Ok("new-account".to_string())
@@ -20313,6 +20315,8 @@ mod coding_runtime_event_tests {
             opaque: Some("sig".into()),
             provider: Some("anthropic".into()),
             id: None,
+            raw_item: None,
+            rejected_for: Vec::new(),
         }];
 
         // Verify the kernel message itself carries the reasoning blocks on its

@@ -120,18 +120,35 @@ reasoning_history = "exclude"
 | `context_window` | 整数 | 上下文总窗口 Token 限制（如 64000, 128000）。压缩水位 = 窗口 − 20K 固定缓冲（**输出上限不参与计算**）；自动压缩默认在**水位的 90%**（可在 `[coding]` 中通过 `compact_threshold` / `compact_max_tokens` 或 `/compact threshold` 调整）触发——上下文在窗口内动态增长。 |
 | `max_tokens` | 整数 | **模型输出能力声明**（面板档位：32K / 64K / 128K / 256K / 384K / 自定义；未配置时默认 64K），作为各协议的 max budget 原样下发给模型，模型真实输出以实际生成为准。**完全不参与上下文统计与压缩水位计算**。 |
 | `reasoning_model` | 布尔值 | 声明是否为深度推理模型（如 DeepSeek R1、o1、GLM-Zero 等）。 |
-| **`reasoning_history`** | `"exclude"` \| `"include"` | **思考历史多轮回传控制**：<br>• `"exclude"`（默认）：多轮对话中不把前序轮次的 `<think>` 内容发回后端，大幅节省 Token 且避免多数模型 API 报错。<br>• `"include"`：保留并回传思考历史。Gemini 2.5/3、DeepSeek 官方或要求 `thoughtSignature` 校验的中转网关必须开启。 |
+| **`reasoning_history`** | `"exclude"` \| `"include"` | **思考历史多轮回传控制**：<br>• `"exclude"`（普通 Chat 模型默认）：多轮对话中不把前序轮次的 `<think>` 内容发回后端，节省 Token 并避免旧模型报错。<br>• `"include"`（Responses / Gemini 原生或 `reasoning_model = true` 默认启用）：保留并原样回传同协议同模型的思考项与签名锚点（`encrypted_content` / `signature` / `thoughtSignature` / `raw_item`）；跨模型/跨协议切换遇 400/422 时会自动瞬态剥离并记住拒绝范围，切回原模型自动无损恢复。 |
 | **`reasoning_effort`** | `"low"` \| `"medium"` \| `"high"` \| `"max"` | **推理深度档位**。用于 OpenAI、DeepSeek、Gemini 3+（自动映射为 `thinkingLevel: LOW/MEDIUM/HIGH`），以及 Claude 4.7+（adaptive + `output_config.effort`）。 |
 | `reasoning_levels` | 字符串数组 | TUI 界面中通过快捷键 `Ctrl+T` 循环切换思考强度的候选列表（如 `["low", "medium", "high", "max"]`）。 |
 | **`thinking_budget`** | 整数 | **数值型思考 Token 预算**。Claude ≤4.6 设置 `thinking.budget_tokens`；Gemini 2.5 映射为 `thinkingBudget`（设为 0 关闭思考）。预算只会向下夹取（始终保留 1024 答案空间），**绝不抬升 `max_tokens`**。Claude 4.7+、Gemini 3+、OpenAI、Responses 不使用该字段。 |
 | `thinking_enabled` | 布尔值 | 显式思考开关。Claude 未指定时跟随 budget；Gemini 2.5 与 3+ 默认开启思考。 |
-| **`coalesce_system`** | 布尔值 | **系统提示词合并开关**：<br>• `false`（默认）：向后端保留多条独立 `role: "system"` 消息，便于命中模型前缀 KV 缓存；<br>• `true`：出站前将多段合并为单条 system 消息，仅在接入不支持多 System 消息的老旧网关时使用。 |
 | **`image_input`** | 布尔值 | 别名 `supports_vision`。设为 `true` 允许模型直接输入图片。纯文本模型若设为 `false`，可配置顶层 `vision_preprocessor_provider = "xxx"` 自动调用该视觉模型 OCR 提取文本后代答。 |
 | `skip_tls_verify` | 布尔值 | 设为 `true` 在内网自建代理或自签证书网关下跳过 TLS 证书合法性检查。 |
 
 ---
 
-## 6. 配置重载与生效方式
+## 6. 通用第三方网关兼容旋钮（无内置预设时）
+
+当直接选用四种标准协议（`chat-completions` / `responses` / `anthropic` / `gemini`）对接未内置的自建代理、聚合网关或本地推理引擎时，可在 `[provider_accounts.*]`、`[models.*]` 或 `[providers.*]` 下直接平铺配置以下可选字段（模型级非空字段覆盖账号级，`extra_headers` / `extra_body` 按键合并）：
+
+| 参数名 | 类型 / 取值 | 适用协议与行为说明 |
+| :--- | :--- | :--- |
+| `coalesce_system` | 布尔值 | **系统提示词合并开关**（`chat-completions`）：`false`（默认）保留多条独立 `system` 消息以命中前缀 KV 缓存；`true` 合并连续首部 `system` 消息并折叠中间 `system` 消息，兼容不支持多 `system` 的网关。 |
+| `supports_strict_mode` | 布尔值 | **工具 `strict` 字段开关**（`chat-completions` / `responses`）：是否在工具定义上发送 `strict: false`。默认遵循协议适配并在遇到 `strict` 400 拒收时会话内自动降级重发。 |
+| `send_sampling_params` | 布尔值 | **采样参数开关**（`anthropic` / `gemini`）：控制是否在非思考模式下发送 `temperature` 等采样参数；Anthropic 默认 `false`，部分兼容网关需要显式开启或关闭。 |
+| `stream_usage` | 布尔值 | **流式用量统计开关**（`chat-completions`）：默认 `true`（发送 `stream_options.include_usage = true`）；老旧代理不识别 `stream_options` 时会自适应关闭，也可直接设为 `false`。 |
+| `max_tokens_field` | `"max_tokens"` \| `"max_completion_tokens"` | **输出上限字段名覆盖**（`chat-completions`）：未设置时对 `o1`/`o3`/`o4`/`gpt-5*` 系列自动用 `max_completion_tokens`（遇 400 会话内自动互换重试），其它模型用 `max_tokens`。 |
+| `auth_mode` | `"x-api-key"` \| `"bearer"` \| `"both"` \| `"none"` | **Anthropic 协议鉴权头格式**：默认为 `x-api-key`（OpenRouter / 部分第三方 Anthropic 网关需 `bearer` 或 `both`；本地免密代理可设 `none` 或留空 `api_key`）。 |
+| `tool_schema_sanitizer` | `"default"` \| `"gemini"` \| `"moonshot"` \| `"none"` | **工具参数 Schema 投影方言**：未设置时按协议/模型族自动选择；代理转发跨模型后端时可手动指定或设为 `"none"`（仅归一化顶层 `object`）。 |
+| `extra_headers` | TOML 内联表或子表 | 附加到每条出站 HTTP 请求的自定义 Header（如 `{ "HTTP-Referer" = "https://example.com", "X-Title" = "JeikCode" }`）。 |
+| `extra_body` | TOML 内联表或子表 | 合并到请求体顶层的自定义 JSON 对象（如 `{ provider = { order = ["anthropic"] } }`）。**注意**：若在同一配置段内同时使用表格式 `[...extra_headers]` / `[...extra_body]`，请把同段其余标量字段写在子表之前，或使用 `{ ... }` 内联表语法。 |
+
+---
+
+## 7. 配置重载与生效方式
 
 修改 `config.toml` 后**无需重启 JeikCode**：
 1. **Agent 自动重载**：修改配置后直接调用内置工具 `jeikcode_config(action="reload")`。

@@ -219,6 +219,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                         skip_tls_verify: req.skip_tls_verify,
                         enterprise_url: None,
                         ephemeral: false,
+                        compat: Default::default(),
                     },
                 );
             } else if let Some(acc) = config.provider_accounts.get_mut(&account_name) {
@@ -251,6 +252,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                 reasoning_levels: None,
                 thinking_enabled: req.thinking_enabled,
                 thinking_budget: req.thinking_budget,
+                compat: Default::default(),
                 pricing: req.pricing.clone(),
                 supports_vision: req.supports_vision,
                 reasoning_model: req.reasoning_model,
@@ -302,6 +304,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         skip_tls_verify: req.skip_tls_verify,
         ephemeral: false,
         capable_model: None,
+        compat: Default::default(),
         pricing: req.pricing,
         supports_vision: req.supports_vision,
         reasoning_model: req.reasoning_model,
@@ -647,6 +650,7 @@ pub(crate) async fn patch_provider(
                         skip_tls_verify: req.skip_tls_verify.unwrap_or(false),
                         enterprise_url: None,
                         ephemeral: false,
+                        compat: Default::default(),
                     },
                 );
             }
@@ -1001,6 +1005,7 @@ pub(crate) async fn create_or_update_provider_account(
                 skip_tls_verify: false,
                 enterprise_url: None,
                 ephemeral: false,
+                compat: Default::default(),
             };
             apply_account_fields(&mut acc, &req);
             config.provider_accounts.insert(resolved_id.clone(), acc);
@@ -1028,6 +1033,7 @@ pub(crate) async fn create_or_update_provider_account(
                     skip_tls_verify: legacy.skip_tls_verify,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: legacy.compat,
                 }
             } else {
                 missing = true;
@@ -1060,6 +1066,7 @@ pub(crate) async fn create_or_update_provider_account(
                 skip_tls_verify: false,
                 enterprise_url: None,
                 ephemeral: false,
+                compat: Default::default(),
             });
         apply_account_fields(acc, &req);
         Ok(())
@@ -1714,6 +1721,7 @@ mod upstream_tests {
                     skip_tls_verify: true,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: Default::default(),
                 },
             );
             Ok(())
@@ -1754,6 +1762,7 @@ mod upstream_tests {
                     skip_tls_verify: false,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: Default::default(),
                 },
             );
             Ok(())
@@ -1794,6 +1803,7 @@ mod upstream_tests {
                     skip_tls_verify: false,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: Default::default(),
                 },
             );
             config.models.insert(
@@ -1813,6 +1823,7 @@ mod upstream_tests {
                     reasoning_levels: None,
                     thinking_enabled: None,
                     thinking_budget: None,
+                    compat: Default::default(),
                     pricing: None,
                     supports_vision: None,
                     reasoning_model: None,
@@ -1860,6 +1871,7 @@ mod tests {
                     skip_tls_verify: false,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: Default::default(),
                 },
             );
             config.models.insert(
@@ -1879,6 +1891,7 @@ mod tests {
                     reasoning_levels: None,
                     thinking_enabled: Some(true),
                     thinking_budget: Some(2048),
+                    compat: Default::default(),
                     pricing: None,
                     supports_vision: Some(true),
                     reasoning_model: Some(true),

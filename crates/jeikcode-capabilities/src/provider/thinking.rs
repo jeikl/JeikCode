@@ -23,6 +23,9 @@ pub const DEFAULT_ANTHROPIC_BUDGET: u32 = 10_000;
 /// Gemini 2.5 default when thinking is enabled but no budget/effort is set.
 pub const DEFAULT_GEMINI_BUDGET: u32 = 8_192;
 
+/// Gemini 2.5 最小非零思考预算（Flash-Lite 要求 >= 512，Pro 要求 >= 128；取 512 统一兜底）。
+pub const MIN_GEMINI_25_BUDGET_TOKENS: u32 = 512;
+
 /// A conservative upper bound for Gemini 2.5 numeric budgets. Model-specific
 /// limits can be tightened once the catalog exposes them.
 pub const MAX_GEMINI_25_BUDGET: u32 = 32_768;
@@ -57,9 +60,9 @@ impl ThinkingFamily {
     pub fn min_budget(self) -> u32 {
         match self {
             Self::AnthropicLegacy => MIN_ANTHROPIC_BUDGET_TOKENS,
-            // Gemini 2.5 allows 0 (thinking off), but a *thinking* budget must
-            // leave at least one token.
-            Self::Gemini25 => 1,
+            // Gemini 2.5 allows 0 (thinking off); non-zero budgets must respect the
+            // 512-token Flash-Lite/Pro compatibility floor.
+            Self::Gemini25 => MIN_GEMINI_25_BUDGET_TOKENS,
             _ => 1,
         }
     }

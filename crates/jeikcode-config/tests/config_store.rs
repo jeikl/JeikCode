@@ -25,6 +25,7 @@ fn provider(model: &str) -> ProviderConfig {
         pricing: None,
         supports_vision: None,
         reasoning_model: None,
+        compat: Default::default(),
     }
 }
 

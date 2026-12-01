@@ -2491,6 +2491,8 @@ Dependencies verified.
             opaque: Some("SIGNATURE_PAYLOAD".into()),
             provider: Some("anthropic".into()),
             id: None,
+            raw_item: None,
+            rejected_for: Vec::new(),
         }];
         let span = vec![
             Message::user("please fix the build"),

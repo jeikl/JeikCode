@@ -4690,6 +4690,20 @@ fn validate_snapshot(snapshot: &SessionSnapshot) -> SessionResult<()> {
         if let Some(reasoning) = &message.reasoning {
             validate_string("message reasoning", reasoning, MAX_STORED_STRING_BYTES)?;
         }
+        if let Some(provider) = &message.reasoning_provider {
+            validate_string(
+                "message reasoning provider",
+                provider,
+                MAX_STORED_STRING_BYTES,
+            )?;
+        }
+        for scope in &message.reasoning_rejected_for {
+            validate_string(
+                "message reasoning rejected scope",
+                scope,
+                MAX_STORED_STRING_BYTES,
+            )?;
+        }
         for call in &message.tool_calls {
             validate_string("tool call id", &call.id, MAX_STORED_STRING_BYTES)?;
             validate_string("tool name", &call.name, MAX_STORED_STRING_BYTES)?;
@@ -4713,6 +4727,13 @@ fn validate_snapshot(snapshot: &SessionSnapshot) -> SessionResult<()> {
             }
             if let Some(id) = &block.id {
                 validate_string("reasoning item id", id, MAX_STORED_STRING_BYTES)?;
+            }
+            if let Some(raw_item) = &block.raw_item {
+                let raw_json = serde_json::to_string(raw_item).unwrap_or_default();
+                validate_string("reasoning raw item", &raw_json, MAX_STORED_STRING_BYTES)?;
+            }
+            for scope in &block.rejected_for {
+                validate_string("reasoning rejected scope", scope, MAX_STORED_STRING_BYTES)?;
             }
         }
     }

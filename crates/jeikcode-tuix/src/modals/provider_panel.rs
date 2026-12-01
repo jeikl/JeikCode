@@ -960,6 +960,7 @@ impl ProviderPanel {
             skip_tls_verify: false,
             enterprise_url: None,
             ephemeral: false,
+            compat: Default::default(),
         };
         update_config_and_reload(
             ctx,
@@ -1121,6 +1122,7 @@ impl ProviderPanel {
                     skip_tls_verify: false,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: Default::default(),
                 },
             );
         }
@@ -1190,6 +1192,7 @@ impl ProviderPanel {
                             skip_tls_verify: false,
                             enterprise_url: None,
                             ephemeral: false,
+                            compat: Default::default(),
                         },
                     );
                 }
@@ -1285,6 +1288,7 @@ impl ProviderPanel {
                                 .then(|| default_reasoning_levels_for(&model_name)),
                             thinking_enabled: None,
                             thinking_budget: None,
+                            compat: Default::default(),
                             pricing: None,
                             supports_vision: Some(supports_vision),
                             reasoning_model: Some(signed_thinking || reasoning_model),

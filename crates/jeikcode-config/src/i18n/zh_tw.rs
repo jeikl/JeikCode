@@ -172,6 +172,10 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("第 {round} 輪內容視窗溢位（第 {attempt} 次嘗試）；正在壓縮並重試").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "目前模型不相容先前其他模型的思考紀錄，正在略過不相容思考區塊並自動重試".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "已為目前模型隔離不相容的歷史思考並恢復請求（原始思考紀錄仍完整保留）".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("串流閒置逾時 — 正在重新連線（{attempt}/{max}）").into(),
         Msg::AgentResponseTruncated => "回應已截斷：finish_reason=length".into(),

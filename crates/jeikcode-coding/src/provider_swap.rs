@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use jeikcode_kernel::message::Message;
-use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ToolSignatureBypassMode};
 use jeikcode_kernel::stream::{ProviderError, StreamEvent};
 use jeikcode_kernel::tool::ToolDef;
 
@@ -134,6 +134,19 @@ impl SwappableProvider {
             .clone()
     }
 
+    /// 优先返回已排队待下一轮生效的目标 provider；用于发包前的 `provider_scope` 与预算过滤对齐。
+    fn effective(&self) -> Arc<dyn LlmProvider> {
+        if let Some(swap) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            return swap.provider.clone();
+        }
+        self.current()
+    }
+
     /// Apply the queued candidate (if any) and announce the exact boundary.
     fn apply_pending(&self) {
         let swap = {
@@ -186,11 +199,27 @@ impl LlmProvider for SwappableProvider {
     }
 
     fn context_window(&self) -> u32 {
-        self.current().context_window()
+        self.effective().context_window()
     }
 
     fn excludes_reasoning_history(&self) -> bool {
-        self.current().excludes_reasoning_history()
+        self.effective().excludes_reasoning_history()
+    }
+
+    fn provider_scope(&self) -> String {
+        self.effective().provider_scope()
+    }
+
+    fn supports_tool_signature_bypass_retry(&self) -> bool {
+        self.effective().supports_tool_signature_bypass_retry()
+    }
+
+    fn set_tool_signature_bypass_mode(&self, mode: ToolSignatureBypassMode) {
+        self.effective().set_tool_signature_bypass_mode(mode);
+    }
+
+    fn tool_signature_bypass_mode(&self) -> ToolSignatureBypassMode {
+        self.effective().tool_signature_bypass_mode()
     }
 
     fn bind_session_id(&self, session_id: &str) {

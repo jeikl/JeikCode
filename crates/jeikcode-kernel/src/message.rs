@@ -71,7 +71,7 @@ pub struct ImageContent {
 /// hard — so an adapter uses `provider` to echo a token back ONLY to its own backend
 /// and to leave another vendor's block untouched. A REDACTED thinking block carries an
 /// empty `text` with `opaque = Some(data)`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningBlock {
     /// Human-readable thinking (may be empty/redacted).
     pub text: String,
@@ -81,8 +81,7 @@ pub struct ReasoningBlock {
     /// plain-text reasoning unit with no signature.
     #[serde(default)]
     pub opaque: Option<String>,
-    /// Attribution — which provider produced `opaque`. INVARIANT: `opaque.is_some()` ⇒
-    /// `provider.is_some()`.
+    /// Attribution — which provider scope produced this block.
     #[serde(default)]
     pub provider: Option<String>,
     /// Provider-native item id for prefix-cache replay (OpenAI Responses `rs_…`).
@@ -90,6 +89,26 @@ pub struct ReasoningBlock {
     /// ADDITIVE: `#[serde(default)]` so older snapshots still deserialize.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// 上游原始思考项/签名锚点 JSON 黑盒，供同来源适配器 100% 原样透传；内核不解析其内部结构。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_item: Option<serde_json::Value>,
+    /// 已实测拒收过本思考块的目标 `provider_scope` 列表（仅内核发包前过滤使用，永不上网）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_for: Vec<String>,
+}
+
+impl ReasoningBlock {
+    pub fn is_rejected_for(&self, target_scope: &str) -> bool {
+        self.rejected_for.iter().any(|s| s == target_scope)
+    }
+
+    pub fn mark_rejected_for(&mut self, target_scope: &str) -> bool {
+        if target_scope.is_empty() || self.is_rejected_for(target_scope) {
+            return false;
+        }
+        self.rejected_for.push(target_scope.to_string());
+        true
+    }
 }
 
 /// Kernel-native per-message execution stats, recorded at on_model_response.
@@ -256,6 +275,12 @@ pub struct Message {
     /// signature, fully served by the flat `reasoning` below.
     #[serde(default)]
     pub reasoning: Option<String>,
+    /// 产生扁平 `reasoning` 纯文本的来源 `provider_scope`（兼容无结构化块的路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_provider: Option<String>,
+    /// 已实测拒收过扁平 `reasoning` 纯文本的目标 `provider_scope` 列表（仅内核过滤使用，永不上网）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_rejected_for: Vec<String>,
     /// Inline images attached to this message (multimodal user input). ADDITIVE:
     /// `#[serde(default)]` so an older snapshot (no `images`) still deserializes (→
     /// empty). Empty for every non-image message — so a text-only path keeps rendering
@@ -302,6 +327,8 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
@@ -321,6 +348,8 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
@@ -340,6 +369,8 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
@@ -365,6 +396,8 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
@@ -391,6 +424,8 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
@@ -421,6 +456,8 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images,
             reasoning_blocks: vec![],
             created_at_ms: 0,
@@ -445,6 +482,8 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images,
             reasoning_blocks: vec![],
             created_at_ms: 0,
@@ -546,6 +585,92 @@ impl Message {
     /// compaction turn-boundary alignment, excluding synthetic cold anchors/blocks.
     pub fn is_compaction_turn_start(&self) -> bool {
         self.role == Role::User && (!self.synthetic || self.autonomous_turn)
+    }
+
+    /// 检查本条助手消息在发往 `target_scope` 时，是否包含尚未被 `target_scope` 隔离的外来思考块或纯文本思考。
+    pub fn has_foreign_reasoning_for(&self, target_scope: &str) -> bool {
+        if self.role != Role::Assistant {
+            return false;
+        }
+        let foreign_block = self.reasoning_blocks.iter().any(|b| {
+            b.provider.as_deref() != Some(target_scope) && !b.is_rejected_for(target_scope)
+        });
+        if foreign_block {
+            return true;
+        }
+        let has_flat_reasoning = self.reasoning.as_deref().is_some_and(|s| !s.is_empty());
+        has_flat_reasoning
+            && self.reasoning_provider.as_deref() != Some(target_scope)
+            && !self
+                .reasoning_rejected_for
+                .iter()
+                .any(|s| s == target_scope)
+    }
+
+    /// 检查本条助手消息是否包含 `tool_calls` 且没有任何来自 `target_scope` 的签名/工具锚点。
+    pub fn has_unsigned_foreign_tools_for(&self, target_scope: &str) -> bool {
+        if self.role != Role::Assistant || self.tool_calls.is_empty() {
+            return false;
+        }
+        !self.reasoning_blocks.iter().any(|b| {
+            b.provider.as_deref() == Some(target_scope)
+                && (b.opaque.as_deref().is_some_and(|s| !s.is_empty())
+                    || b.raw_item.as_ref().is_some_and(|r| {
+                        r.get("kind").and_then(|k| k.as_str()) == Some("tool_signature")
+                    }))
+        })
+    }
+
+    /// 发包前在**瞬态副本**上按 `target_scope` 过滤思考内容；绝不修改持久化会话历史。
+    /// - `strip_foreign = false`：仅过滤已在 `rejected_for` 中标记拒收的块；
+    /// - `strip_foreign = true`（400 自愈重发）：额外剔除所有非 `target_scope` 来源的外来思考块与纯文本思考。
+    pub fn filter_reasoning_for_scope(&mut self, target_scope: &str, strip_foreign: bool) {
+        if self.role != Role::Assistant {
+            return;
+        }
+        self.reasoning_blocks.retain(|b| {
+            if b.is_rejected_for(target_scope) {
+                return false;
+            }
+            if strip_foreign && b.provider.as_deref() != Some(target_scope) {
+                return false;
+            }
+            true
+        });
+        let flat_rejected = self
+            .reasoning_rejected_for
+            .iter()
+            .any(|s| s == target_scope);
+        let flat_foreign =
+            strip_foreign && self.reasoning_provider.as_deref() != Some(target_scope);
+        if flat_rejected || flat_foreign {
+            self.reasoning = None;
+        }
+    }
+
+    /// 两阶段自愈提交：将本条助手消息中非 `target_scope` 来源的历史思考块与纯文本思考标记为 `rejected_for`，
+    /// 返回是否产生变更（供持久化检查点）。
+    pub fn mark_foreign_reasoning_rejected(&mut self, target_scope: &str) -> bool {
+        if self.role != Role::Assistant || target_scope.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for b in &mut self.reasoning_blocks {
+            if b.provider.as_deref() != Some(target_scope) && b.mark_rejected_for(target_scope) {
+                changed = true;
+            }
+        }
+        if self.reasoning.as_deref().is_some_and(|s| !s.is_empty())
+            && self.reasoning_provider.as_deref() != Some(target_scope)
+            && !self
+                .reasoning_rejected_for
+                .iter()
+                .any(|s| s == target_scope)
+        {
+            self.reasoning_rejected_for.push(target_scope.to_string());
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -1801,6 +1926,10 @@ mod tests {
                 opaque: Some("sig-abc".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: Some(
+                    serde_json::json!({"type": "thinking", "thinking": "let me think", "signature": "sig-abc"}),
+                ),
+                rejected_for: vec![],
             },
             // a redacted block: no readable text, opaque only.
             ReasoningBlock {
@@ -1808,18 +1937,24 @@ mod tests {
                 opaque: Some("redacted-data".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: Some(
+                    serde_json::json!({"type": "redacted_thinking", "data": "redacted-data"}),
+                ),
+                rejected_for: vec!["responses:default::gpt-5.4".into()],
             },
         ];
         let back: Message = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(back.reasoning_blocks, with.reasoning_blocks);
 
-        // Responses item id round-trips; older snapshots without `id` stay None.
+        // Responses item id round-trips; older snapshots without `id`/`raw_item`/`rejected_for` stay empty.
         with.reasoning_blocks[0].id = Some("rs_abc".into());
         let back: Message = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(back.reasoning_blocks[0].id.as_deref(), Some("rs_abc"));
         let old_block = r#"{"text":"t","opaque":"sig","provider":"anthropic"}"#;
         let b: ReasoningBlock = serde_json::from_str(old_block).unwrap();
         assert_eq!(b.id, None);
+        assert_eq!(b.raw_item, None);
+        assert!(b.rejected_for.is_empty());
     }
 
     /// 身份契约：调用方铸造的 id 必须被 `push` 原样保留（只在缺省时才自动分配）。

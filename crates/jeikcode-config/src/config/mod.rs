@@ -1236,6 +1236,7 @@ impl Config {
             pricing: model.pricing,
             supports_vision: model.supports_vision,
             reasoning_model: model.reasoning_model,
+            compat: account.compat.merged_with(&model.compat),
         })
     }
 
@@ -1509,6 +1510,7 @@ fn project_legacy_account(p: &ProviderConfig) -> ProviderAccountConfig {
         user_agent: p.user_agent.clone(),
         skip_tls_verify: p.skip_tls_verify,
         enterprise_url: None,
+        compat: Default::default(),
         ephemeral: p.ephemeral,
     }
 }
@@ -1533,9 +1535,10 @@ fn project_legacy_model(account_id: &str, p: &ProviderConfig) -> ModelProfileCon
         reasoning_levels: p.reasoning_levels.clone(),
         thinking_enabled: p.thinking_enabled,
         thinking_budget: p.thinking_budget,
-        pricing: p.pricing,
         supports_vision: p.supports_vision,
         reasoning_model: p.reasoning_model,
+        compat: p.compat.clone(),
+        pricing: p.pricing,
     }
 }
 
@@ -2805,6 +2808,7 @@ model = "missing-type"
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         cfg.save(&tmp).unwrap();
@@ -3025,6 +3029,7 @@ model = "missing-type"
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         cfg.save(&cfg_path).unwrap();
@@ -3161,6 +3166,7 @@ model = "missing-type"
                 pricing: None,
                 supports_vision,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         Config {
@@ -3262,6 +3268,7 @@ model = "missing-type"
                 pricing: None,
                 supports_vision: Some(true),
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         assert!(cfg.can_handle_attached_images());
@@ -3456,6 +3463,7 @@ capable_model = 5
                 user_agent: None,
                 skip_tls_verify: false,
                 enterprise_url: None,
+                compat: Default::default(),
                 ephemeral: true,
             },
         );
@@ -3479,6 +3487,7 @@ capable_model = 5
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         let rendered = cfg.serialize_for_disk(None).unwrap();
@@ -3507,6 +3516,7 @@ capable_model = 5
                 user_agent: None,
                 skip_tls_verify: false,
                 enterprise_url: None,
+                compat: Default::default(),
                 ephemeral: false,
             },
         );
@@ -3530,6 +3540,7 @@ capable_model = 5
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         cfg.default_model = Some("nope".into()); // unresolvable default → error
@@ -3678,6 +3689,7 @@ context_window = 131072
                 user_agent: None,
                 skip_tls_verify: false,
                 enterprise_url: None,
+                compat: Default::default(),
                 ephemeral: false,
             },
         );

@@ -152,6 +152,10 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Dépassement du contexte au tour {round} (tentative {attempt}) ; compactage et nouvelle tentative").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "Le modèle actuel a rejeté l'historique de raisonnement d'un autre modèle ; filtrage des blocs incompatibles et nouvelle tentative".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Requête rétablie après isolation du raisonnement incompatible pour ce modèle (historique d'origine conservé)".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Délai d'inactivité du flux dépassé — reconnexion ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Réponse tronquée : finish_reason=length".into(),

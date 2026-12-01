@@ -344,6 +344,16 @@ pub fn format_agent_context_overflow(round: u32, attempt: u32) -> String {
     t(Msg::AgentContextOverflow { round, attempt }).into_owned()
 }
 
+/// 跨模型/跨协议历史思考或签名被拒收时触发剥离重发的提示文案。
+pub fn format_agent_reasoning_compat_fallback() -> String {
+    t(Msg::AgentReasoningCompatFallback).into_owned()
+}
+
+/// 剥离历史思考后重试成功并收敛隔离标记的提示文案。
+pub fn format_agent_reasoning_compat_recovered() -> String {
+    t(Msg::AgentReasoningCompatRecovered).into_owned()
+}
+
 /// 恢复会话遇到不支持快照版本时的降级提示文案。
 pub fn format_agent_unsupported_snapshot(version: u32, supported: u32) -> String {
     t(Msg::AgentUnsupportedSnapshot { version, supported }).into_owned()
@@ -1202,6 +1212,8 @@ mod tests {
                 round: 3,
                 attempt: 1,
             },
+            Msg::AgentReasoningCompatFallback,
+            Msg::AgentReasoningCompatRecovered,
             Msg::AgentStreamReconnecting { attempt: 2, max: 9 },
             Msg::AgentResponseTruncated,
             Msg::AgentUnsupportedSnapshot {

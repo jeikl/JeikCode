@@ -152,6 +152,10 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Kontextüberlauf in Runde {round} (Versuch {attempt}); komprimiere und versuche es erneut").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "Das aktuelle Modell hat den Denkverlauf eines anderen Modells abgelehnt; inkompatible Blöcke werden entfernt und die Anfrage wiederholt".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Anfrage nach Isolierung inkompatibler Denkblöcke für dieses Modell wiederhergestellt (ursprünglicher Verlauf bleibt erhalten)".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Stream-Zeitüberschreitung bei Leerlauf — verbinde neu ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Antwort abgeschnitten: finish_reason=length".into(),

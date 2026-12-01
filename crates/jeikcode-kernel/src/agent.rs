@@ -537,6 +537,64 @@ fn empty_exhaustion_message(
     }
 }
 
+/// 跨协议/跨模型思考块兼容退避的两阶段提交挂起上下文。
+/// 只有在剥离退避后的重发真正产出首个内容事件时才将 `target_scope` 提交到
+/// 历史消息的 `rejected_for`；若重发仍失败则彻底回滚，绝不污染会话历史。
+#[derive(Debug)]
+struct PendingReasoningCompatCommit {
+    event_id: String,
+    target_scope: String,
+    commit_cutoff: usize,
+    stripped_reasoning: bool,
+    prev_tool_sig_bypass: crate::provider::ToolSignatureBypassMode,
+}
+
+/// 判定一次失败请求是否应触发“本轮最多一次”的外来思考/无签名历史工具兼容自愈重发。
+#[allow(clippy::too_many_arguments)]
+fn should_attempt_reasoning_compat_fallback(
+    err: &crate::stream::ProviderError,
+    in_stream: bool,
+    already_retried_this_round: bool,
+    excludes_reasoning_history: bool,
+    supports_tool_signature_bypass: bool,
+    outgoing_had_foreign_reasoning: bool,
+    outgoing_had_unsigned_foreign_tools: bool,
+) -> bool {
+    if already_retried_this_round {
+        return false;
+    }
+    let can_strip_reasoning = outgoing_had_foreign_reasoning && !excludes_reasoning_history;
+    let can_bypass_tool_sig = outgoing_had_unsigned_foreign_tools && supports_tool_signature_bypass;
+    if !can_strip_reasoning && !can_bypass_tool_sig {
+        return false;
+    }
+    if err.is_context_overflow() || err.is_auth_or_non_compat_client_error() {
+        return false;
+    }
+    if !in_stream {
+        return matches!(err.http_status, Some(400 | 422));
+    }
+    if matches!(err.http_status, Some(400 | 422)) {
+        return true;
+    }
+    if err.http_status.is_some() || err.retryable || err.resumable {
+        return false;
+    }
+    // 流内无 HTTP 状态码且不可重试的错误（如 Responses `response.failed` SSE）
+    // 排除内容安全审查类拒绝，其余均允许走一次兼容剥离自愈。
+    let code_lower = err.code.as_deref().unwrap_or_default().to_ascii_lowercase();
+    if matches!(
+        code_lower.as_str(),
+        "content_filter" | "safety" | "recitation" | "blocklist" | "prohibited_content" | "refusal"
+    ) {
+        return false;
+    }
+    let msg_lower = err.message.to_ascii_lowercase();
+    !(msg_lower.contains("content_filter")
+        || msg_lower.contains("safety filter")
+        || msg_lower.contains("prohibited_content"))
+}
+
 /// Output WATERMARK buffer — the ONLY output-derived term the pressure math reserves.
 ///
 /// A small, fixed watermark (mirroring opencode's `COMPACTION_BUFFER`), capped at a quarter
@@ -2644,6 +2702,10 @@ impl RunningAgent {
         } else {
             partial.reasoning = (!partial_reasoning.is_empty()).then_some(partial_reasoning);
             partial.reasoning_blocks = reasoning_blocks.to_vec();
+            if partial.reasoning.is_some() {
+                partial.reasoning_provider =
+                    reasoning_blocks.first().and_then(|b| b.provider.clone());
+            }
         }
         convo.push(partial);
         convo.backfill_interrupted_tool_results();
@@ -2813,6 +2875,10 @@ impl RunningAgent {
         // context-overflow triggers a compact-and-retry; reset to 0 on a successful open.
         let mut overflow_attempt: u8 = 0;
         let mut active_overflow_notice: Option<(String, u32, u32)> = None;
+        // 跨协议/跨模型思考块与无签名工具 400/422 两阶段提交自愈状态（每逻辑轮限触发 1 次）。
+        let mut reasoning_compat_retried_this_round = false;
+        let mut strip_foreign_reasoning_override = false;
+        let mut pending_reasoning_compat_commit: Option<PendingReasoningCompatCommit> = None;
         // TRANSIENT-failure retry counter for the CURRENT round: incremented on each
         // visible re-open after a retryable provider error; reset to 0 on a successful
         // open so every round gets its own fresh budget.
@@ -3142,6 +3208,23 @@ impl RunningAgent {
                     appended_only &= messages.len() >= stored_wire.len()
                         && messages[..stored_wire.len()] == stored_wire[..];
                     Conversation::repair_pairing(&mut messages);
+                }
+            }
+            // 发包前按当前目标作用域做瞬态过滤（绝不修改 `convo.messages` 原始无损历史），
+            // 并先滤后算 `over_window_advisory` 与 `wire_output_budget_for_prompt` 以保证 token 估算精确。
+            let target_scope = self.provider.provider_scope();
+            for msg in &mut messages {
+                msg.filter_reasoning_for_scope(&target_scope, false);
+            }
+            let outgoing_had_foreign_reasoning = messages
+                .iter()
+                .any(|m| m.has_foreign_reasoning_for(&target_scope));
+            let outgoing_had_unsigned_foreign_tools = messages
+                .iter()
+                .any(|m| m.has_unsigned_foreign_tools_for(&target_scope));
+            if strip_foreign_reasoning_override {
+                for msg in &mut messages {
+                    msg.filter_reasoning_for_scope(&target_scope, true);
                 }
             }
             // PRE-SEND over-window advisory (at most ONCE per turn — the
@@ -3502,6 +3585,56 @@ impl RunningAgent {
                         }
                     }
                 }
+                // 跨协议/跨模型思考块或无签名历史工具 400/422 瞬态剥离自愈（本轮最多 1 次）。
+                // 仅在重试成功收到内容后再两阶段提交 `rejected_for`；重试仍失败则绝不污染历史。
+                Err(e)
+                    if should_attempt_reasoning_compat_fallback(
+                        &e,
+                        false,
+                        reasoning_compat_retried_this_round,
+                        self.provider.excludes_reasoning_history(),
+                        self.provider.supports_tool_signature_bypass_retry(),
+                        outgoing_had_foreign_reasoning,
+                        outgoing_had_unsigned_foreign_tools,
+                    ) =>
+                {
+                    let prev_tool_sig_bypass = self.provider.tool_signature_bypass_mode();
+                    let stripped_reasoning = outgoing_had_foreign_reasoning
+                        && !self.provider.excludes_reasoning_history();
+                    if self.provider.supports_tool_signature_bypass_retry()
+                        && outgoing_had_unsigned_foreign_tools
+                    {
+                        self.provider.set_tool_signature_bypass_mode(
+                            crate::provider::ToolSignatureBypassMode::Base64Sentinel,
+                        );
+                    }
+                    reasoning_compat_retried_this_round = true;
+                    strip_foreign_reasoning_override = stripped_reasoning;
+                    let compat_event_id = format!("reasoning-compat:{}:r{round}", turn_ctx.turn_id);
+                    self.emit_system_notice(
+                        convo,
+                        &turn_ctx,
+                        &mut notice_revisions,
+                        &mut notice_anchors,
+                        compat_event_id.clone(),
+                        NoticeKind::Warning,
+                        NoticeSeverity::Warning,
+                        NoticeStatus::Active,
+                        i18n::format_agent_reasoning_compat_fallback(),
+                        None,
+                        false,
+                    )
+                    .await;
+                    pending_reasoning_compat_commit = Some(PendingReasoningCompatCommit {
+                        event_id: compat_event_id,
+                        target_scope: target_scope.clone(),
+                        commit_cutoff: convo.messages.len(),
+                        stripped_reasoning,
+                        prev_tool_sig_bypass,
+                    });
+                    round -= 1;
+                    continue;
+                }
                 // TRANSIENT failure (5xx/transport — `retryable` is set by the
                 // provider's classifier, incl. `is_retryable_reqwest_error` covering
                 // the stale keep-alive ConnectionReset class). The transport layer
@@ -3547,6 +3680,11 @@ impl RunningAgent {
                             round -= 1; // a RETRY of the same logical round, not a new one
                             continue;
                         }
+                    }
+                    // 若思考兼容重试仍失败，回滚工具哨兵状态且绝不污染历史 `rejected_for`。
+                    if let Some(pending) = pending_reasoning_compat_commit.take() {
+                        self.provider
+                            .set_tool_signature_bypass_mode(pending.prev_tool_sig_bypass);
                     }
                     let incident_id = active_overflow_notice
                         .take()
@@ -3604,7 +3742,7 @@ impl RunningAgent {
             let mut reasoning = String::new();
             // SIGNED reasoning blocks (Anthropic-style opaque thinking). `reasoning`
             // above stays the flat all-text accumulator (OpenAI path); these two track
-            // the per-block finalization driven by `StreamEvent::ReasoningSignature`:
+            // the per-block finalization driven by `StreamEvent::ReasoningItem`:
             // `reasoning_block_text` buffers the text since the last block boundary, and
             // `reasoning_blocks` collects the finalized units in order. Both stay empty
             // for a provider that never emits a signature event.
@@ -3749,7 +3887,12 @@ impl RunningAgent {
                                     retry_budget as u32,
                                     first_token_secs,
                                 );
-                                let incident_id = retry_engine
+                                // 若退避重发在零正文前仍然失败，回滚工具哨兵模式且绝不污染 `rejected_for`。
+                        if let Some(pending) = pending_reasoning_compat_commit.take() {
+                            self.provider
+                                .set_tool_signature_bypass_mode(pending.prev_tool_sig_bypass);
+                        }
+                        let incident_id = retry_engine
                                     .incident_id()
                                     .map(str::to_string)
                                     .unwrap_or_else(|| format!("err-ttft:{}:r{round}", turn_ctx.turn_id));
@@ -3804,7 +3947,12 @@ impl RunningAgent {
                                 break;
                             }
                             let msg = "stream timeout after automatic reconnects".to_string();
-                            let incident_id = retry_engine
+                            // 若退避重发在零正文前仍然失败，回滚工具哨兵模式且绝不污染 `rejected_for`。
+                        if let Some(pending) = pending_reasoning_compat_commit.take() {
+                            self.provider
+                                .set_tool_signature_bypass_mode(pending.prev_tool_sig_bypass);
+                        }
+                        let incident_id = retry_engine
                                 .incident_id()
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("err-stall:{}:r{round}", turn_ctx.turn_id));
@@ -3900,6 +4048,11 @@ impl RunningAgent {
                             None,
                         );
                         self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
+                        // 若退避重发在零正文前仍然失败，回滚工具哨兵模式且绝不污染 `rejected_for`。
+                        if let Some(pending) = pending_reasoning_compat_commit.take() {
+                            self.provider
+                                .set_tool_signature_bypass_mode(pending.prev_tool_sig_bypass);
+                        }
                         let incident_id = retry_engine
                             .incident_id()
                             .map(str::to_string)
@@ -3946,8 +4099,39 @@ impl RunningAgent {
                     phase = crate::timeouts::StreamPhase::Streaming;
                     last_content = tokio::time::Instant::now();
                 }
+                // 两阶段事务提交：一旦退避重发后的响应真实产出内容，立即把 `target_scope`
+                // 写入历史外来思考块的 `rejected_for` 并收敛 Warning 通知 + 落盘检查点。
+                if saw_stream_content {
+                    if let Some(pending) = pending_reasoning_compat_commit.take() {
+                        if pending.stripped_reasoning {
+                            let end = pending.commit_cutoff.min(convo.messages.len());
+                            for msg in &mut convo.messages[..end] {
+                                msg.mark_foreign_reasoning_rejected(&pending.target_scope);
+                            }
+                        }
+                        let notice = self
+                            .emit_system_notice(
+                                convo,
+                                &turn_ctx,
+                                &mut notice_revisions,
+                                &mut notice_anchors,
+                                pending.event_id,
+                                NoticeKind::Warning,
+                                NoticeSeverity::Info,
+                                NoticeStatus::Settled,
+                                i18n::format_agent_reasoning_compat_recovered(),
+                                None,
+                                false,
+                            )
+                            .await;
+                        Self::persist_system_notice_message(convo, &notice);
+                        self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
+                        reasoning_compat_retried_this_round = false;
+                        strip_foreign_reasoning_override = false;
+                    }
+                }
                 match &ev {
-                    StreamEvent::Reasoning(_) | StreamEvent::ReasoningSignature { .. } => {
+                    StreamEvent::Reasoning(_) | StreamEvent::ReasoningItem { .. } => {
                         if reasoning_started_at.is_none() {
                             reasoning_started_at = Some(self.clock.now_millis());
                         }
@@ -4032,31 +4216,45 @@ impl RunningAgent {
                             }
                             reasoning.push_str(&t);
                             // Also buffer for the CURRENT signed block (finalized on the
-                            // next ReasoningSignature). Uses the POST-hook bytes so a
+                            // next ReasoningItem). Uses the POST-hook bytes so a
                             // stored block is transformed consistently with the flat
                             // `reasoning` and the live channel.
                             reasoning_block_text.push_str(&t);
                             self.rt.emit(AgentEvent::Reasoning(t));
                         }
                     }
-                    // FINALIZE one signed reasoning block: the text since the last
-                    // boundary, paired with this opaque token + provider. A redacted
-                    // block (no preceding text) yields an empty-text block. Pure storage
-                    // — no live event (the text already streamed via Reasoning above).
-                    StreamEvent::ReasoningSignature {
+                    // 统一收纳结构化思考块与原始黑盒 `raw_item`（覆盖 Responses / Anthropic / Gemini / Chat）。
+                    StreamEvent::ReasoningItem {
+                        text,
                         opaque,
                         provider,
                         id,
+                        raw_item,
                     } => {
-                        saw_stream_content = true; // provider streamed a (signed) reasoning block
+                        saw_stream_content = true;
                         if suppress_internal_stream {
                             continue;
                         }
+                        let mut block_text = std::mem::take(&mut reasoning_block_text);
+                        if block_text.is_empty() {
+                            if let Some(mut item_text) = text.filter(|s| !s.is_empty()) {
+                                self.hooks.on_reasoning_delta(&mut item_text).await;
+                                let cleaned = strip_reasoning_filler(&item_text);
+                                if !cleaned.is_empty() {
+                                    block_text = cleaned.clone();
+                                    if reasoning.is_empty() {
+                                        reasoning.push_str(&cleaned);
+                                    }
+                                }
+                            }
+                        }
                         reasoning_blocks.push(crate::message::ReasoningBlock {
-                            text: std::mem::take(&mut reasoning_block_text),
-                            opaque: Some(opaque),
+                            text: block_text,
+                            opaque,
                             provider: Some(provider),
                             id,
+                            raw_item,
+                            rejected_for: Vec::new(),
                         });
                     }
                     StreamEvent::ToolCall(c) => {
@@ -4367,6 +4565,57 @@ impl RunningAgent {
                             retry_this_round = true;
                             break;
                         }
+                        // 部分上游（如 Responses SSE / 代理）在 HTTP 200 开流后、零正文前通过流内
+                        // `StreamEvent::Error` 报 400/422 思考或签名不兼容：复用同一套瞬态剥离自愈。
+                        if !saw_stream_content
+                            && should_attempt_reasoning_compat_fallback(
+                                &e,
+                                true,
+                                reasoning_compat_retried_this_round,
+                                self.provider.excludes_reasoning_history(),
+                                self.provider.supports_tool_signature_bypass_retry(),
+                                outgoing_had_foreign_reasoning,
+                                outgoing_had_unsigned_foreign_tools,
+                            )
+                        {
+                            let prev_tool_sig_bypass = self.provider.tool_signature_bypass_mode();
+                            let stripped_reasoning = outgoing_had_foreign_reasoning
+                                && !self.provider.excludes_reasoning_history();
+                            if self.provider.supports_tool_signature_bypass_retry()
+                                && outgoing_had_unsigned_foreign_tools
+                            {
+                                self.provider.set_tool_signature_bypass_mode(
+                                    crate::provider::ToolSignatureBypassMode::Base64Sentinel,
+                                );
+                            }
+                            reasoning_compat_retried_this_round = true;
+                            strip_foreign_reasoning_override = stripped_reasoning;
+                            let compat_event_id =
+                                format!("reasoning-compat:{}:r{round}", turn_ctx.turn_id);
+                            self.emit_system_notice(
+                                convo,
+                                &turn_ctx,
+                                &mut notice_revisions,
+                                &mut notice_anchors,
+                                compat_event_id.clone(),
+                                NoticeKind::Warning,
+                                NoticeSeverity::Warning,
+                                NoticeStatus::Active,
+                                i18n::format_agent_reasoning_compat_fallback(),
+                                None,
+                                false,
+                            )
+                            .await;
+                            pending_reasoning_compat_commit = Some(PendingReasoningCompatCommit {
+                                event_id: compat_event_id,
+                                target_scope: target_scope.clone(),
+                                commit_cutoff: convo.messages.len(),
+                                stripped_reasoning,
+                                prev_tool_sig_bypass,
+                            });
+                            retry_this_round = true;
+                            break;
+                        }
                         // 已开流后断流：按统一阶梯接续。已经产出的内容原样保留，
                         // 下一次请求把它作为 assistant 前缀带上（新气泡继续写）；
                         // 没拼完的工具调用从未进入 `pending_calls`，天然被丢弃。
@@ -4444,6 +4693,11 @@ impl RunningAgent {
                         );
                         if saw_stream_content {
                             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
+                        }
+                        // 若退避重发在零正文前仍然失败，回滚工具哨兵模式且绝不污染 `rejected_for`。
+                        if let Some(pending) = pending_reasoning_compat_commit.take() {
+                            self.provider
+                                .set_tool_signature_bypass_mode(pending.prev_tool_sig_bypass);
                         }
                         let incident_id = retry_engine
                             .incident_id()
@@ -4636,6 +4890,11 @@ impl RunningAgent {
                     EMPTY_RESPONSE_MAX_RETRIES,
                     over_window_warned,
                 );
+                // 若思考兼容重试退化为空完成并最终耗尽，回滚工具哨兵状态且绝不污染 `rejected_for`。
+                if let Some(pending) = pending_reasoning_compat_commit.take() {
+                    self.provider
+                        .set_tool_signature_bypass_mode(pending.prev_tool_sig_bypass);
+                }
                 let incident_id = retry_engine
                     .incident_id()
                     .map(str::to_string)
@@ -4752,10 +5011,15 @@ impl RunningAgent {
             } else {
                 Some(cleaned_reasoning)
             };
-            // STORE the signed reasoning blocks (empty unless the provider emitted
-            // ReasoningSignature events). Set BEFORE on_model_response so the hook can
+            if assistant_msg.reasoning.is_some() {
+                assistant_msg.reasoning_provider = Some(target_scope.clone());
+            }
+            // STORE the signed/structured reasoning blocks (empty unless the provider emitted
+            // ReasoningItem events). Set BEFORE on_model_response so the hook can
             // observe/transform them, mirroring `reasoning` above.
             assistant_msg.reasoning_blocks = reasoning_blocks;
+            reasoning_compat_retried_this_round = false;
+            strip_foreign_reasoning_override = false;
             self.hooks.on_model_response(&mut assistant_msg).await;
             self.rt.emit(AgentEvent::Usage(
                 assistant_msg.meta.clone().unwrap_or_default(),
@@ -8738,5 +9002,679 @@ mod synthetic_send_tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
         assert_eq!(stop_reason, Some(StopReason::Stopped));
         assert_eq!(text, "recovered after compact");
+    }
+}
+
+#[cfg(test)]
+mod reasoning_compat_tests {
+    use super::*;
+    use crate::stream::ProviderError;
+    use crate::tool::{ToolCall, ToolDef, ToolRegistry};
+    use futures::stream::BoxStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_foreign_reasoning_snapshot(scope_a: &str) -> SessionSnapshot {
+        let mut assistant = Message::assistant("answer from A", vec![]);
+        assistant.reasoning = Some("deep thought from A".into());
+        assistant.reasoning_provider = Some(scope_a.to_string());
+        assistant.reasoning_blocks = vec![crate::message::ReasoningBlock {
+            text: "deep thought from A".into(),
+            opaque: Some("enc_sig_from_a".into()),
+            provider: Some(scope_a.to_string()),
+            id: Some("rs_a_1".into()),
+            raw_item: Some(serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_a_1",
+                "encrypted_content": "enc_sig_from_a",
+                "summary": [{"type": "summary_text", "text": "deep thought from A"}]
+            })),
+            rejected_for: Vec::new(),
+        }];
+        SessionSnapshot::new(vec![
+            Message::system("sys"),
+            Message::user("hi A"),
+            assistant,
+        ])
+    }
+
+    async fn collect_snapshot(handle: &mut AgentHandle) -> SessionSnapshot {
+        handle.commands.send(AgentCommand::Snapshot).unwrap();
+        while let Some(ev) = handle.events.recv().await {
+            if let AgentEvent::Snapshot { snapshot } = ev {
+                return snapshot;
+            }
+        }
+        panic!("expected Snapshot event");
+    }
+
+    #[tokio::test]
+    async fn reasoning_compat_a_to_b_self_heals_commits_scope_and_restores_on_return_to_a() {
+        use std::sync::Mutex;
+
+        struct ScopeAwareProvider {
+            model: String,
+            scope: String,
+            reject_foreign_reasoning: bool,
+            seen_messages: Mutex<Vec<Vec<Message>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for ScopeAwareProvider {
+            fn model_name(&self) -> &str {
+                &self.model
+            }
+
+            fn provider_scope(&self) -> String {
+                self.scope.clone()
+            }
+
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                self.seen_messages.lock().unwrap().push(messages.to_vec());
+                let has_foreign = messages
+                    .iter()
+                    .any(|m| m.has_foreign_reasoning_for(&self.scope));
+                if self.reject_foreign_reasoning && has_foreign {
+                    return Err(ProviderError {
+                        retryable: false,
+                        resumable: false,
+                        message: "HTTP 400: unsupported reasoning block from foreign model".into(),
+                        http_status: Some(400),
+                        code: Some("invalid_request_error".into()),
+                        retry_after_secs: None,
+                    });
+                }
+                Ok(futures::stream::iter(vec![
+                    StreamEvent::TextDelta(format!("ok from {}", self.model)),
+                    StreamEvent::Done { truncated: false },
+                ])
+                .boxed())
+            }
+        }
+
+        let scope_a = "responses:default::gpt-5.4";
+        let scope_b = "chat:default::deepseek-reasoner";
+        let snapshot_a = make_foreign_reasoning_snapshot(scope_a);
+
+        // 1) A -> B 第一轮：首次带 A 的思考块被 B 400 拒绝，内核瞬态剥离重试成功并提交 rejected_for[B]
+        let provider_b = Arc::new(ScopeAwareProvider {
+            model: "deepseek-reasoner".into(),
+            scope: scope_b.into(),
+            reject_foreign_reasoning: true,
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let mut handle_b = Agent::builder()
+            .provider(provider_b.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot_a)
+            .build()
+            .spawn();
+
+        handle_b
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "turn 1 on B".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut turn1_text = String::new();
+        let mut turn1_compat_notices = 0usize;
+        let mut turn1_reason = None;
+        while let Some(ev) = handle_b.events.recv().await {
+            match ev {
+                AgentEvent::TextDelta(t) => turn1_text.push_str(&t),
+                AgentEvent::SystemNotice(n) if n.event_id.starts_with("reasoning-compat:") => {
+                    turn1_compat_notices += 1;
+                }
+                AgentEvent::TurnComplete { reason } => {
+                    turn1_reason = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(turn1_reason, Some(StopReason::Stopped));
+        assert_eq!(turn1_text, "ok from deepseek-reasoner");
+        assert_eq!(turn1_compat_notices, 2); // Active + Settled
+        {
+            let calls = provider_b.seen_messages.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                2,
+                "A->B first turn should fail once then succeed"
+            );
+            assert!(calls[0]
+                .iter()
+                .any(|m| m.has_foreign_reasoning_for(scope_b)));
+            assert!(
+                calls[1]
+                    .iter()
+                    .all(|m| !m.has_foreign_reasoning_for(scope_b)),
+                "retry payload must strip foreign reasoning"
+            );
+        }
+
+        // 2) 停留在 B 发第二轮：已提交 rejected_for[B]，零重复 400、零告警横幅
+        handle_b
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "turn 2 on B".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut turn2_compat_notices = 0usize;
+        let mut turn2_reason = None;
+        while let Some(ev) = handle_b.events.recv().await {
+            match ev {
+                AgentEvent::SystemNotice(n) if n.event_id.starts_with("reasoning-compat:") => {
+                    turn2_compat_notices += 1;
+                }
+                AgentEvent::TurnComplete { reason } => {
+                    turn2_reason = Some(reason);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(turn2_reason, Some(StopReason::Stopped));
+        assert_eq!(turn2_compat_notices, 0, "staying on B must not re-warn");
+        {
+            let calls = provider_b.seen_messages.lock().unwrap();
+            assert_eq!(calls.len(), 3, "turn 2 on B must succeed on first attempt");
+            assert!(calls[2]
+                .iter()
+                .all(|m| !m.has_foreign_reasoning_for(scope_b)));
+        }
+
+        let snapshot_after_b = collect_snapshot(&mut handle_b).await;
+        handle_b.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle_b.task.await;
+
+        // 快照内 A 的原始 raw_item / opaque 仍完整无损，仅追加 rejected_for[scope_b]
+        let hist_a = &snapshot_after_b.messages[2];
+        assert_eq!(hist_a.reasoning.as_deref(), Some("deep thought from A"));
+        assert!(hist_a.reasoning_rejected_for.iter().any(|s| s == scope_b));
+        assert_eq!(hist_a.reasoning_blocks.len(), 1);
+        assert_eq!(
+            hist_a.reasoning_blocks[0].opaque.as_deref(),
+            Some("enc_sig_from_a")
+        );
+        assert!(hist_a.reasoning_blocks[0].raw_item.is_some());
+        assert!(hist_a.reasoning_blocks[0].is_rejected_for(scope_b));
+        assert!(!hist_a.reasoning_blocks[0].is_rejected_for(scope_a));
+
+        // 3) 切回 A（A -> B -> A）：自动满血恢复 A 的原始 raw_item 与密文签名
+        let provider_a = Arc::new(ScopeAwareProvider {
+            model: "gpt-5.4".into(),
+            scope: scope_a.into(),
+            reject_foreign_reasoning: false,
+            seen_messages: Mutex::new(Vec::new()),
+        });
+        let mut handle_a = Agent::builder()
+            .provider(provider_a.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot_after_b)
+            .build()
+            .spawn();
+
+        handle_a
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "back to A".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut turn3_reason = None;
+        while let Some(ev) = handle_a.events.recv().await {
+            if let AgentEvent::TurnComplete { reason } = ev {
+                turn3_reason = Some(reason);
+                break;
+            }
+        }
+        handle_a.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle_a.task.await;
+
+        assert_eq!(turn3_reason, Some(StopReason::Stopped));
+        let calls_a = provider_a.seen_messages.lock().unwrap();
+        assert_eq!(calls_a.len(), 1);
+        let restored_msg = &calls_a[0][2];
+        assert_eq!(
+            restored_msg.reasoning.as_deref(),
+            Some("deep thought from A")
+        );
+        assert_eq!(restored_msg.reasoning_blocks.len(), 1);
+        assert_eq!(
+            restored_msg.reasoning_blocks[0].opaque.as_deref(),
+            Some("enc_sig_from_a")
+        );
+        assert_eq!(
+            restored_msg.reasoning_blocks[0]
+                .raw_item
+                .as_ref()
+                .and_then(|v| v.get("encrypted_content"))
+                .and_then(|v| v.as_str()),
+            Some("enc_sig_from_a")
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_compat_retry_still_fails_rolls_back_without_polluting_rejected_for() {
+        struct Always400Provider {
+            calls: AtomicUsize,
+            bypass: std::sync::atomic::AtomicU8,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for Always400Provider {
+            fn model_name(&self) -> &str {
+                "gemini-2.5-pro"
+            }
+
+            fn provider_scope(&self) -> String {
+                "gemini:default::gemini-2.5-pro".into()
+            }
+
+            fn supports_tool_signature_bypass_retry(&self) -> bool {
+                true
+            }
+
+            fn set_tool_signature_bypass_mode(
+                &self,
+                mode: crate::provider::ToolSignatureBypassMode,
+            ) {
+                let v = match mode {
+                    crate::provider::ToolSignatureBypassMode::None => 0,
+                    crate::provider::ToolSignatureBypassMode::Base64Sentinel => 1,
+                    crate::provider::ToolSignatureBypassMode::PlainSentinel => 2,
+                };
+                self.bypass.store(v, Ordering::SeqCst);
+            }
+
+            fn tool_signature_bypass_mode(&self) -> crate::provider::ToolSignatureBypassMode {
+                match self.bypass.load(Ordering::SeqCst) {
+                    1 => crate::provider::ToolSignatureBypassMode::Base64Sentinel,
+                    2 => crate::provider::ToolSignatureBypassMode::PlainSentinel,
+                    _ => crate::provider::ToolSignatureBypassMode::None,
+                }
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(ProviderError {
+                    retryable: false,
+                    resumable: false,
+                    message: "HTTP 400: unrelated schema error".into(),
+                    http_status: Some(400),
+                    code: Some("invalid_request_error".into()),
+                    retry_after_secs: None,
+                })
+            }
+        }
+
+        let mut snapshot = make_foreign_reasoning_snapshot("responses:default::gpt-5.4");
+        snapshot.messages[2].tool_calls.push(ToolCall {
+            id: "call_foreign_1".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        });
+        snapshot
+            .messages
+            .push(Message::tool_result("call_foreign_1", "ok", false));
+
+        let provider = Arc::new(Always400Provider {
+            calls: AtomicUsize::new(0),
+            bypass: std::sync::atomic::AtomicU8::new(0),
+        });
+        let mut handle = Agent::builder()
+            .provider(provider.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot)
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "next".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut reason_out = None;
+        while let Some(ev) = handle.events.recv().await {
+            if let AgentEvent::TurnComplete { reason } = ev {
+                reason_out = Some(reason);
+                break;
+            }
+        }
+        let after = collect_snapshot(&mut handle).await;
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(reason_out, Some(StopReason::ProviderError));
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            2,
+            "should try once with fallback and stop on second 400"
+        );
+        assert_eq!(
+            provider.tool_signature_bypass_mode(),
+            crate::provider::ToolSignatureBypassMode::None,
+            "must roll back tool signature bypass mode on terminal failure"
+        );
+        assert!(
+            after.messages[2].reasoning_rejected_for.is_empty(),
+            "failed retry must NOT pollute message reasoning_rejected_for"
+        );
+        assert!(
+            after.messages[2].reasoning_blocks[0]
+                .rejected_for
+                .is_empty(),
+            "failed retry must NOT pollute block rejected_for"
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_compat_ignores_auth_not_found_and_overflow_errors() {
+        struct FixedErrorProvider {
+            err: ProviderError,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for FixedErrorProvider {
+            fn model_name(&self) -> &str {
+                "target-b"
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(self.err.clone())
+            }
+        }
+
+        let cases = vec![
+            ProviderError {
+                retryable: false,
+                resumable: false,
+                message: "HTTP 401: invalid api key".into(),
+                http_status: Some(401),
+                code: Some("authentication_error".into()),
+                retry_after_secs: None,
+            },
+            ProviderError {
+                retryable: false,
+                resumable: false,
+                message: "HTTP 403: forbidden".into(),
+                http_status: Some(403),
+                code: Some("permission_denied".into()),
+                retry_after_secs: None,
+            },
+            ProviderError {
+                retryable: false,
+                resumable: false,
+                message: "HTTP 404: model_not_found".into(),
+                http_status: Some(404),
+                code: Some("model_not_found".into()),
+                retry_after_secs: None,
+            },
+            ProviderError {
+                retryable: false,
+                resumable: false,
+                message: "HTTP 400: maximum context length exceeded".into(),
+                http_status: Some(400),
+                code: Some("context_length_exceeded".into()),
+                retry_after_secs: None,
+            },
+        ];
+
+        for err in cases {
+            let snapshot = make_foreign_reasoning_snapshot("responses:default::gpt-5.4");
+            let provider = Arc::new(FixedErrorProvider {
+                err: err.clone(),
+                calls: AtomicUsize::new(0),
+            });
+            let mut handle = Agent::builder()
+                .provider(provider.clone())
+                .tools(ToolRegistry::new().mount(&[]))
+                .resume(snapshot)
+                .build()
+                .spawn();
+
+            handle
+                .commands
+                .send(AgentCommand::SendMessage {
+                    text: "ping".into(),
+                    images: vec![],
+                })
+                .unwrap();
+            while let Some(ev) = handle.events.recv().await {
+                if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                    break;
+                }
+            }
+            handle.commands.send(AgentCommand::Shutdown).unwrap();
+            let _ = handle.task.await;
+
+            assert_eq!(
+                provider.calls.load(Ordering::SeqCst),
+                1,
+                "error {:?} must NOT trigger reasoning compat fallback",
+                err.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_compat_generic_non_builtin_provider_works_out_of_box() {
+        struct GenericCustomProvider {
+            calls: AtomicUsize,
+        }
+
+        // 故意不重写 `provider_scope()` 与 `supports_tool_signature_bypass_retry()`，
+        // 验证任意第三方自定义 `LlmProvider` 默认享受 `generic:<model>` 隔离与 400 自愈。
+        #[async_trait::async_trait]
+        impl LlmProvider for GenericCustomProvider {
+            fn model_name(&self) -> &str {
+                "custom-model-b"
+            }
+
+            async fn chat_stream(
+                &self,
+                messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let has_any_reasoning = messages
+                    .iter()
+                    .any(|m| m.reasoning.is_some() || !m.reasoning_blocks.is_empty());
+                if has_any_reasoning {
+                    return Err(ProviderError {
+                        retryable: false,
+                        resumable: false,
+                        message: "HTTP 422: reasoning payload rejected".into(),
+                        http_status: Some(422),
+                        code: None,
+                        retry_after_secs: None,
+                    });
+                }
+                Ok(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("generic recovered".into()),
+                    StreamEvent::Done { truncated: false },
+                ])
+                .boxed())
+            }
+        }
+
+        let snapshot = make_foreign_reasoning_snapshot("generic:custom-model-a");
+        let provider = Arc::new(GenericCustomProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let mut handle = Agent::builder()
+            .provider(provider.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot)
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "go".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut out = String::new();
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::TextDelta(t) => out.push_str(&t),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        let after = collect_snapshot(&mut handle).await;
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(out, "generic recovered");
+        assert!(after.messages[2]
+            .reasoning_rejected_for
+            .iter()
+            .any(|s| s == "generic:custom-model-b"));
+        assert!(after.messages[2].reasoning_blocks[0].is_rejected_for("generic:custom-model-b"));
+    }
+
+    #[tokio::test]
+    async fn reasoning_compat_gemini_tool_signature_bypass_activates_on_400() {
+        struct MockGeminiBypassProvider {
+            calls: AtomicUsize,
+            bypass: std::sync::atomic::AtomicU8,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for MockGeminiBypassProvider {
+            fn model_name(&self) -> &str {
+                "gemini-2.5-pro"
+            }
+
+            fn provider_scope(&self) -> String {
+                "gemini:default::gemini-2.5-pro".into()
+            }
+
+            fn supports_tool_signature_bypass_retry(&self) -> bool {
+                true
+            }
+
+            fn set_tool_signature_bypass_mode(
+                &self,
+                mode: crate::provider::ToolSignatureBypassMode,
+            ) {
+                let v = match mode {
+                    crate::provider::ToolSignatureBypassMode::None => 0,
+                    crate::provider::ToolSignatureBypassMode::Base64Sentinel => 1,
+                    crate::provider::ToolSignatureBypassMode::PlainSentinel => 2,
+                };
+                self.bypass.store(v, Ordering::SeqCst);
+            }
+
+            fn tool_signature_bypass_mode(&self) -> crate::provider::ToolSignatureBypassMode {
+                match self.bypass.load(Ordering::SeqCst) {
+                    1 => crate::provider::ToolSignatureBypassMode::Base64Sentinel,
+                    2 => crate::provider::ToolSignatureBypassMode::PlainSentinel,
+                    _ => crate::provider::ToolSignatureBypassMode::None,
+                }
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.tool_signature_bypass_mode()
+                    == crate::provider::ToolSignatureBypassMode::None
+                {
+                    return Err(ProviderError {
+                        retryable: false,
+                        resumable: false,
+                        message: "HTTP 400: Function call is missing a thought_signature".into(),
+                        http_status: Some(400),
+                        code: Some("INVALID_ARGUMENT".into()),
+                        retry_after_secs: None,
+                    });
+                }
+                Ok(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("gemini bypassed".into()),
+                    StreamEvent::Done { truncated: false },
+                ])
+                .boxed())
+            }
+        }
+
+        // 无思考块，但有一条外来协议产生的无签名历史工具调用
+        let snapshot = SessionSnapshot::new(vec![
+            Message::system("sys"),
+            Message::user("check file"),
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: serde_json::json!({"path": "README.md"}).to_string(),
+                }],
+            ),
+            Message::tool_result("call_1", "hello", false),
+        ]);
+        let provider = Arc::new(MockGeminiBypassProvider {
+            calls: AtomicUsize::new(0),
+            bypass: std::sync::atomic::AtomicU8::new(0),
+        });
+        let mut handle = Agent::builder()
+            .provider(provider.clone())
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(snapshot)
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "summarize".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut out = String::new();
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::TextDelta(t) => out.push_str(&t),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(out, "gemini bypassed");
+        assert_eq!(
+            provider.tool_signature_bypass_mode(),
+            crate::provider::ToolSignatureBypassMode::Base64Sentinel
+        );
     }
 }

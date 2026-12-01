@@ -15,7 +15,7 @@
 //!   - `reasoning_content` round-trip is policy-driven ([`ReasoningPolicy`]); the
 //!     kernel stores reasoning, this adapter decides Include/Exclude.
 
-use super::reasoning::{ReasoningPolicy, REASONING_PLACEHOLDER};
+use super::reasoning::ReasoningPolicy;
 use super::retry::{self, RetryPolicy};
 use super::sign::{RequestSigner, RequestSigningError};
 use async_trait::async_trait;
@@ -27,6 +27,8 @@ use jeikcode_kernel::stream::{ProviderError, StreamEvent, TokenUsage};
 use jeikcode_kernel::tool::{ToolCall, ToolDef};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -101,6 +103,18 @@ pub struct OpenAiCompatConfig {
     /// silently auto-strictify optional tool properties. `Some(false)` omits the
     /// field for gateways that reject unknown keys.
     pub supports_strict_mode: Option<bool>,
+    /// 稳定的配置/端点身份标识，用于构造 `chat:<identity>::<model>` 作用域。
+    pub provider_identity: Option<String>,
+    /// 是否在流式请求中发送 `stream_options.include_usage = true`（默认 true，遇 400 可自适应关闭）。
+    pub stream_usage: bool,
+    /// 显式指定输出上限字段：`"max_tokens"` | `"max_completion_tokens"`（`None` 时自动检测 + 400 切换）。
+    pub max_tokens_field: Option<String>,
+    /// 工具参数 Schema 投影方言覆盖。
+    pub tool_schema_sanitizer: Option<String>,
+    /// 通用自定义 HTTP Header。
+    pub extra_headers: Option<BTreeMap<String, String>>,
+    /// 通用自定义请求体顶层合并字段。
+    pub extra_body: Option<Value>,
 }
 
 /// Canonical native-stack heuristic for whether a model name looks vision-capable.
@@ -161,35 +175,43 @@ impl OpenAiCompatConfig {
             supports_vision,
             coalesce_system: false,
             supports_strict_mode: None,
+            provider_identity: None,
+            stream_usage: true,
+            max_tokens_field: None,
+            tool_schema_sanitizer: None,
+            extra_headers: None,
+            extra_body: None,
         }
     }
 }
 
+/// 会话级 `max_tokens` 字段自适应覆盖：0=按配置/模型默认，1=强制 `max_tokens`，2=强制 `max_completion_tokens`。
+const MAX_TOKENS_OVERRIDE_AUTO: u8 = 0;
+const MAX_TOKENS_OVERRIDE_MAX_TOKENS: u8 = 1;
+const MAX_TOKENS_OVERRIDE_MAX_COMPLETION_TOKENS: u8 = 2;
+
 pub struct OpenAiCompatProvider {
     cfg: OpenAiCompatConfig,
     policy: ReasoningPolicy,
-    /// The HTTP client, held behind a rebuild seam. A pooled keep-alive connection
-    /// that the gateway/LB silently half-closed can be handed back out, fail on the
-    /// first request (write ok, read → ConnectionReset), and — because every retry
-    /// reuses the SAME pool — keep failing until the client is rebuilt with an empty
-    /// pool. That rebuild used to require a manual `/provider`; [`SwappableClient`] lets
-    /// the open path do it automatically on a transient-transport retry.
     client: std::sync::Arc<SwappableClient>,
     url: String,
-    /// Stable per-conversation id, bound ONCE via [`bind_session_id`] when the kernel
-    /// spawns the owning Agent. Forwarded as the `x-jeikcode-session-id` and `x-session-id` headers so a
-    /// gateway can pin the conversation to one upstream for prefix-cache affinity.
-    /// `OnceLock` (not a lock-on-read mutex) because the id is constant for the
-    /// provider's life — a `/session` switch rebuilds the provider, never re-binds.
-    /// Unset ⇒ header omitted (session-less sub-agent / summary).
     session_id: std::sync::OnceLock<String>,
-    /// Set once this provider's gateway has rejected a `reasoning_effort` value
-    /// with a 400 (e.g. SenseNova accepts low/medium/high/xhigh/none but NOT the
-    /// `max` that DeepSeek's own API takes). After that, the field is stripped
-    /// up front for the rest of the session so every subsequent turn doesn't
-    /// re-trigger the same 400. Session-scoped: a `/session` switch rebuilds the
-    /// provider and resets this.
-    effort_unsupported: std::sync::atomic::AtomicBool,
+    effort_unsupported: AtomicBool,
+    /// 会话级自适应位：当网关拒收 `max_tokens` 或 `max_completion_tokens` 时自动切换。
+    max_tokens_field_override: AtomicU8,
+    /// 会话级自适应位：当网关拒收 `stream_options` 时自动剥离。
+    stream_usage_unsupported: AtomicBool,
+    /// 会话级自适应位：当网关拒收工具上的 `strict` 字段时自动剥离。
+    strict_unsupported: AtomicBool,
+}
+
+fn chat_provider_scope(cfg: &OpenAiCompatConfig) -> String {
+    super::build_provider_scope(
+        "chat",
+        cfg.provider_identity.as_deref(),
+        &cfg.base_url,
+        &cfg.model,
+    )
 }
 
 impl OpenAiCompatProvider {
@@ -201,12 +223,10 @@ impl OpenAiCompatProvider {
                 ReasoningPolicy::derive(&cfg.model, &cfg.base_url)
             }
         });
-        // Capture only what the builder needs so the rebuild closure is `'static`
-        // and doesn't borrow `cfg` (which moves into `Self`).
         let connect_timeout = cfg.connect_timeout;
         let skip_tls_verify = cfg.skip_tls_verify;
         let user_agent = cfg.user_agent.clone();
-        let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+        let url = super::append_endpoint_path_idempotent(&cfg.base_url, "/chat/completions");
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
         let client = std::sync::Arc::new(SwappableClient::new_shared(
             connect_timeout,
@@ -220,8 +240,15 @@ impl OpenAiCompatProvider {
             client,
             url,
             session_id: std::sync::OnceLock::new(),
-            effort_unsupported: std::sync::atomic::AtomicBool::new(false),
+            effort_unsupported: AtomicBool::new(false),
+            max_tokens_field_override: AtomicU8::new(MAX_TOKENS_OVERRIDE_AUTO),
+            stream_usage_unsupported: AtomicBool::new(false),
+            strict_unsupported: AtomicBool::new(false),
         })
+    }
+
+    fn scope(&self) -> String {
+        chat_provider_scope(&self.cfg)
     }
 }
 
@@ -358,9 +385,11 @@ impl LlmProvider for OpenAiCompatProvider {
         self.policy == ReasoningPolicy::Exclude
     }
 
+    fn provider_scope(&self) -> String {
+        self.scope()
+    }
+
     fn bind_session_id(&self, session_id: &str) {
-        // One-shot: the kernel binds exactly once at spawn. Ignore a redundant
-        // re-bind (OnceLock keeps the first value) rather than panicking.
         let _ = self.session_id.set(session_id.to_string());
     }
 
@@ -370,12 +399,7 @@ impl LlmProvider for OpenAiCompatProvider {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
-        // If this provider's gateway already rejected `reasoning_effort` earlier
-        // this session, strip it up front so the same 400 isn't re-triggered on
-        // every turn (see `effort_unsupported`).
-        let effort_known_unsupported = self
-            .effort_unsupported
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let effort_known_unsupported = self.effort_unsupported.load(Ordering::Relaxed);
         let stripped_opts;
         let options = if effort_known_unsupported && options.reasoning_effort.is_some() {
             let mut o = options.clone();
@@ -385,82 +409,119 @@ impl LlmProvider for OpenAiCompatProvider {
         } else {
             options
         };
-        let body = build_request_body(
-            &self.cfg.model,
-            messages,
-            tools,
-            options,
-            &self.cfg,
-            self.policy,
-        );
-        super::wire_dump_request(&self.cfg.model, &body); // byte-level dump (JEIKCODE_WIRE_DUMP=1)
-                                                          // Serialize once and reuse the exact bytes across retries (hence `.body()`
-                                                          // with an explicit content-type rather than re-serializing via `.json()`).
-        let body_bytes = match serde_json::to_vec(&body) {
-            Ok(b) => b,
-            Err(e) => {
-                return Err(ProviderError {
-                    retryable: false,
-                    message: format!("request body serialization failed: {e}"),
-                    ..Default::default()
-                })
-            }
-        };
 
-        // Open the stream. A hard failure here returns `Err` (not a stream of one
-        // Error event) so the kernel's agent-layer open retry — which keys off the
-        // returned `ProviderError` — still applies.
         let policy = self.cfg.retry.clone();
         let client = self.client.clone();
         let url = self.url.clone();
         let signer = self.cfg.request_signer.clone();
         let api_key = self.cfg.api_key.clone();
-        // Read the bound session id (unset ⇒ empty ⇒ header omitted); reused across
-        // the initial open and any mid-stream reopen.
         let session_id = self.session_id.get().cloned().unwrap_or_default();
         let idle = self.cfg.idle_timeout;
         let open_timeout = self.cfg.open_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
-        let resp = match open_stream(
-            &client,
-            &url,
-            &body_bytes,
-            &signer,
-            &api_key,
-            &session_id,
-            &policy,
-            rate_limit_retry_owner,
-            open_timeout,
-        )
-        .await
-        {
-            Ok(r) => r,
-            // Gateway rejected `reasoning_effort`. Remember it for the session
-            // (next send strips the field up front → succeeds) and surface one
-            // actionable error instead of the raw `field ReasoningEffort invalid`.
-            // Guarded on `!effort_known_unsupported` so we never loop: once the
-            // field is stripped, any further 400 is a different problem.
-            Err(e) if !effort_known_unsupported && is_reasoning_effort_rejection(&e) => {
-                self.effort_unsupported
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                return Err(effort_unsupported_error());
+        let extra_headers = self.cfg.extra_headers.clone();
+        let scope = self.scope();
+
+        // 会话级可自适应参数降级循环（max_tokens <-> max_completion_tokens / stream_options / strict），
+        // 最多调整 3 次，绝不触碰思考块隔离标记。
+        let mut adaptive_tries = 0u8;
+        let resp = loop {
+            let overrides = AdaptiveWireOverrides {
+                max_tokens_field_override: self.max_tokens_field_override.load(Ordering::Relaxed),
+                stream_usage_unsupported: self.stream_usage_unsupported.load(Ordering::Relaxed),
+                strict_unsupported: self.strict_unsupported.load(Ordering::Relaxed),
+            };
+            let body = build_request_body_with_overrides(
+                &self.cfg.model,
+                messages,
+                tools,
+                options,
+                &self.cfg,
+                self.policy,
+                overrides,
+            );
+            super::wire_dump_request(&self.cfg.model, &body);
+            let body_bytes = match serde_json::to_vec(&body) {
+                Ok(b) => b,
+                Err(e) => {
+                    return Err(ProviderError {
+                        retryable: false,
+                        message: format!("request body serialization failed: {e}"),
+                        ..Default::default()
+                    })
+                }
+            };
+            match open_stream(
+                &client,
+                &url,
+                &body_bytes,
+                &signer,
+                &api_key,
+                &session_id,
+                extra_headers.as_ref(),
+                &policy,
+                rate_limit_retry_owner,
+                open_timeout,
+            )
+            .await
+            {
+                Ok(r) => break r,
+                Err(e) if !effort_known_unsupported && is_reasoning_effort_rejection(&e) => {
+                    self.effort_unsupported.store(true, Ordering::Relaxed);
+                    return Err(effort_unsupported_error());
+                }
+                Err(e) if adaptive_tries < 3 => {
+                    let mut adjusted = false;
+                    // 1. max_tokens <-> max_completion_tokens 自适应互切
+                    if body.get("max_tokens").is_some()
+                        && overrides.max_tokens_field_override
+                            != MAX_TOKENS_OVERRIDE_MAX_COMPLETION_TOKENS
+                        && is_max_tokens_switch_to_completion_rejection(&e)
+                    {
+                        self.max_tokens_field_override
+                            .store(MAX_TOKENS_OVERRIDE_MAX_COMPLETION_TOKENS, Ordering::Relaxed);
+                        adjusted = true;
+                    } else if body.get("max_completion_tokens").is_some()
+                        && overrides.max_tokens_field_override != MAX_TOKENS_OVERRIDE_MAX_TOKENS
+                        && is_max_completion_tokens_rejection(&e)
+                    {
+                        self.max_tokens_field_override
+                            .store(MAX_TOKENS_OVERRIDE_MAX_TOKENS, Ordering::Relaxed);
+                        adjusted = true;
+                    }
+                    // 2. stream_options 遭 400 拒绝 -> 会话内禁用
+                    if !adjusted
+                        && body.get("stream_options").is_some()
+                        && !overrides.stream_usage_unsupported
+                        && is_stream_options_rejection(&e)
+                    {
+                        self.stream_usage_unsupported.store(true, Ordering::Relaxed);
+                        adjusted = true;
+                    }
+                    // 3. tools[].function.strict 遭 400 拒绝 -> 会话内禁用
+                    if !adjusted
+                        && !tools.is_empty()
+                        && !overrides.strict_unsupported
+                        && supports_strict_mode(&self.cfg)
+                        && is_strict_field_rejection(&e)
+                    {
+                        self.strict_unsupported.store(true, Ordering::Relaxed);
+                        adjusted = true;
+                    }
+                    if adjusted {
+                        adaptive_tries += 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
 
         let s = async_stream::stream! {
-            // v1 parity (core/openai.rs ~676): a chunked body that dies BEFORE any
-            // replay-sensitive event has reached the consumer is safe to redo
-            // wholesale — metadata may repeat, but no text/tool-call/UI delta was
-            // committed. Common cause: gateways that reset the
-            // connection under load (surfaces as "error decoding response body" /
-            // "unexpected EOF during chunk size line"). Once replay-sensitive output
-            // has been emitted, retry would duplicate it, so the error is surfaced.
-            // 重试调度已统一到内核（`jeikcode_kernel::retry`）：本层只发一次流，
-            // 失败时重建连接池并把失败分类上报，不再自己 sleep / 重放。
             let resp = resp;
             {
-                let mut dec = SseDecoder::new();
+                let mut dec = SseDecoder::with_scope(scope);
                 let mut emitted_replay_sensitive = false;
                 let mut pending_metadata = Vec::new();
                 let byte_stream = resp.bytes_stream();
@@ -468,8 +529,6 @@ impl LlmProvider for OpenAiCompatProvider {
                 loop {
                     match tokio::time::timeout(idle, byte_stream.next()).await {
                         Err(_elapsed) => {
-                            // Mid-stream idle: non-recoverable (partial deltas may already
-                            // have reached the consumer), so not retryable.
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
                                 resumable: true,
@@ -495,11 +554,6 @@ impl LlmProvider for OpenAiCompatProvider {
                             return;
                         }
                         Ok(Some(Err(e))) => {
-                            // A body that died mid-read on a half-closed pooled socket is
-                            // the canonical poisoned-pool trigger: rebuild so the kernel's
-                            // next attempt gets a fresh (empty) pool instead of re-grabbing
-                            // the dead socket. TLS record corruption poisons it the same way;
-                            // a logical/decode failure isn't cured by a new pool.
                             if retry::is_stale_connection_error(&e)
                                 || retry::chain_has_tls_corruption(&e)
                             {
@@ -538,7 +592,7 @@ impl LlmProvider for OpenAiCompatProvider {
                                     for metadata in pending_metadata.drain(..) { yield metadata; }
                                 }
                                 emitted_replay_sensitive |= retry::is_replay_sensitive_event(&ev);
-                                if matches!(ev, StreamEvent::Done { .. }) {
+                                if matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_)) {
                                     saw_done = true;
                                 }
                                 yield ev;
@@ -555,8 +609,7 @@ impl LlmProvider for OpenAiCompatProvider {
 }
 
 /// The uniform "your session expired, re-run `/provider`" terminal error surfaced
-/// when auth recovery cannot refresh the rejected credential (both the "refresh
-/// rejected" and the "a second 401 after recovery" paths).
+/// when auth recovery cannot refresh the rejected credential.
 fn authentication_expired_error(code: u16) -> ProviderError {
     ProviderError {
         retryable: false,
@@ -567,11 +620,7 @@ fn authentication_expired_error(code: u16) -> ProviderError {
     }
 }
 
-/// Open one chat/completions stream, retrying the OPEN (transient status /
-/// transport) per `policy`. Builds the request fresh each attempt so a signer
-/// (if any) re-auths with a new nonce/timestamp. Returns the live `Response` on
-/// a 2xx, or a terminal `ProviderError`. Shared by the initial open and the
-/// mid-stream re-open so both paths behave identically.
+#[allow(clippy::too_many_arguments)]
 async fn open_stream(
     client: &SwappableClient,
     url: &str,
@@ -579,6 +628,7 @@ async fn open_stream(
     signer: &Option<std::sync::Arc<dyn RequestSigner>>,
     api_key: &str,
     session_id: &str,
+    extra_headers: Option<&BTreeMap<String, String>>,
     policy: &RetryPolicy,
     rate_limit_retry_owner: jeikcode_kernel::provider::RateLimitRetryOwner,
     open_timeout: Duration,
@@ -587,8 +637,6 @@ async fn open_stream(
     let mut tls12_probe = false;
     let mut auth_recovery_attempted = false;
     loop {
-        // Take the CURRENT client each attempt: a transport-error retry below
-        // rebuilds it, so the retried attempt gets a fresh (empty) pool.
         let http = client.get();
         let mut req = http
             .post(url)
@@ -602,20 +650,25 @@ async fn open_stream(
                     code: Some(error.code().to_string()),
                     ..Default::default()
                 })?;
-                req = req.bearer_auth(auth.bearer.as_deref().unwrap_or(api_key));
+                let bearer = auth.bearer.as_deref().unwrap_or(api_key).trim();
+                if !bearer.is_empty() {
+                    req = req.bearer_auth(bearer);
+                }
                 for (name, value) in &auth.headers {
                     req = req.header(name.as_str(), value.as_str());
                 }
                 Some(auth)
             }
             None => {
-                req = req.bearer_auth(api_key);
+                let trimmed = api_key.trim();
+                if !trimmed.is_empty() {
+                    req = req.bearer_auth(trimmed);
+                }
                 None
             }
         };
-        // Stable session id → lets the forwarding gateway pin this conversation to
-        // one upstream for prefix-cache affinity. Empty ⇒ omitted (sub-agent/summary).
         req = super::apply_session_affinity(req, session_id);
+        req = super::apply_extra_headers(req, extra_headers);
         let was_capped = tls12_probe || jeikcode_config::tls::should_cap_url(url);
         // TTFB watchdog for THIS attempt. `send()` resolves as soon as the response
         // HEAD arrives, so wrapping it never truncates a slow streaming body — it only
@@ -713,53 +766,17 @@ async fn open_stream(
                 return Ok(resp);
             }
             Err(e) => {
-                if retry::is_retryable_reqwest_error(&e) && attempt < policy.max_attempts {
-                    let tls_corruption = retry::chain_has_tls_corruption(&e);
-                    // A managed-endpoint TLS-1.2 probe is warranted by either a
-                    // connect failure (a TLS-1.3-hostile middlebox resetting the
-                    // handshake) OR a post-handshake record corruption
-                    // (BadRecordMac/DecryptError) — both curable by a 1.2 cap.
-                    // The corruption trigger needs no is_connect: it lands AFTER
-                    // the handshake. We escalate on the FIRST corruption rather
-                    // than a repeat — a MAC failure is active record corruption (a
-                    // stale pooled socket surfaces as ConnectionReset via
-                    // chain_has_transient_io, NOT a MAC failure), and tls.rs
-                    // already treats 1.2 as the known-good ceiling for these
-                    // managed endpoints, so there's nothing to gain by burning an
-                    // attempt on 1.3 first and escalating immediately stays robust
-                    // regardless of max_attempts. The latch is set only after the
-                    // probe gets an HTTP response; unrelated endpoints never
-                    // auto-downgrade. rebuild(true) applies BOTH a fresh pool and
-                    // the 1.2 cap, curing the stale-session and hostile-middlebox
-                    // flavors at once.
-                    let try_tls12 = jeikcode_config::tls::should_try_fallback(
-                        url,
-                        was_capped,
-                        e.is_connect() || tls_corruption,
-                    );
-                    let wait = retry::compute_backoff(attempt, policy);
-                    tokio::time::sleep(wait).await;
-                    // Rebuild the client for the classes a fresh pool actually
-                    // cures: the half-open-reuse class (a stale pooled socket
-                    // surfaces as ConnectionReset/EOF/TimedOut in the chain, or as
-                    // hyper's IncompleteMessage with no io cause) and TLS record
-                    // corruption (a desynced/mangled pooled TLS session). A plain
-                    // connect-refused / DNS / slow-gateway retry is NOT fixed by a
-                    // new pool, so rebuilding there would only churn a healthy pool
-                    // (extra TLS handshakes) and re-read proxy env on every attempt.
-                    // Safe on the OPEN path: no bytes consumed; a rebuild failure
-                    // keeps the old client and is returned explicitly.
-                    if try_tls12 || retry::is_stale_connection_error(&e) || tls_corruption {
-                        // `capped` = is the REBUILT client at a TLS-1.2 ceiling.
-                        // Carry it into `tls12_probe` (not bare `try_tls12`) so the
-                        // flag stays sticky while the client remains capped: if a
-                        // follow-up corruption retry keeps the 1.2 cap without
-                        // re-triggering `try_tls12`, a later success must still
-                        // latch the working downgrade for future clients.
-                        let capped = try_tls12 || was_capped;
-                        client.rebuild(capped)?;
-                        tls12_probe = capped;
-                    }
+                if super::handle_open_transport_retry(
+                    client,
+                    url,
+                    &e,
+                    attempt,
+                    policy,
+                    was_capped,
+                    &mut tls12_probe,
+                )
+                .await?
+                {
                     attempt += 1;
                     continue;
                 }
@@ -773,53 +790,132 @@ async fn open_stream(
 // Request building (pure, deterministic)
 // ---------------------------------------------------------------------------
 
-/// Map kernel `Message`s onto OpenAI-compatible wire `messages[]`.
-///
-/// `supports_vision` gates image content: when FALSE, a user message's images are
-/// dropped and only its caption text is sent (as a STRING). This is what keeps a
-/// resumed conversation whose history contains an image from 400ing against a
-/// text-only model (`glm-5.2 is not a multimodal model`) on every turn — v1
-/// `OpenAiProvider::format_messages` had the same degrade; the v2 port lost it.
+#[derive(Clone, Copy, Default)]
+struct AdaptiveWireOverrides {
+    max_tokens_field_override: u8,
+    stream_usage_unsupported: bool,
+    strict_unsupported: bool,
+}
+
+fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
+    block
+        .raw_item
+        .as_ref()
+        .and_then(|v| v.get("kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| matches!(k, "text_signature" | "tool_signature" | "media_signature"))
+}
+
+/// 根据目标模型/端点判断是否需要按家族清洗 `tool_call_id`（Mistral 9位 / Claude 正则 / OpenAI ≤40）。
+fn chat_tool_id_scrub_mode(
+    model: &str,
+    base_url: &str,
+    messages: &[Message],
+) -> Option<super::ToolIdScrubMode> {
+    let m = model.to_ascii_lowercase();
+    let u = base_url.to_ascii_lowercase();
+    if m.contains("mistral")
+        || m.contains("devstral")
+        || m.contains("codestral")
+        || m.contains("pixtral")
+        || m.contains("mixtral")
+        || u.contains("mistral.ai")
+    {
+        return Some(super::ToolIdScrubMode::Mistral9);
+    }
+    if m.contains("claude") || u.contains("anthropic") {
+        return Some(super::ToolIdScrubMode::Anthropic);
+    }
+    if m.contains("gpt-")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.contains("/o1")
+        || m.contains("/o3")
+        || m.contains("/o4")
+        || u.contains("openai.com")
+        || u.contains("openai.azure.com")
+    {
+        return Some(super::ToolIdScrubMode::OpenAi40);
+    }
+    let has_long_or_bad_id = messages.iter().any(|msg| {
+        msg.tool_calls.iter().any(|tc| {
+            tc.id.len() > 40
+                || tc
+                    .id
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        }) || msg.tool_call_id.as_deref().is_some_and(|id| {
+            id.len() > 40
+                || id
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        })
+    });
+    has_long_or_bad_id.then_some(super::ToolIdScrubMode::OpenAi40)
+}
+
+#[cfg(test)]
 fn format_messages(
     messages: &[Message],
     policy: ReasoningPolicy,
     supports_vision: bool,
     coalesce_system: bool,
 ) -> Vec<Value> {
+    format_messages_for_scope(
+        messages,
+        policy,
+        supports_vision,
+        coalesce_system,
+        "chat:default::test",
+        "",
+        "",
+    )
+}
+
+fn format_messages_for_scope(
+    messages: &[Message],
+    policy: ReasoningPolicy,
+    supports_vision: bool,
+    coalesce_system: bool,
+    target_scope: &str,
+    model: &str,
+    base_url: &str,
+) -> Vec<Value> {
+    let id_map = chat_tool_id_scrub_mode(model, base_url, messages)
+        .map(|mode| super::scrub_tool_call_id_map(messages, mode));
+
     let mut out = Vec::with_capacity(messages.len());
+    let mut seen_non_system = false;
     for m in messages {
         match m.role {
             Role::System => {
-                if coalesce_system {
-                    super::push_system_coalesced(&mut out, &m.text);
+                if !seen_non_system {
+                    if coalesce_system {
+                        super::push_system_coalesced(&mut out, &m.text);
+                    } else if !m.text.trim().is_empty() {
+                        out.push(json!({ "role": "system", "content": m.text }));
+                    }
                 } else if !m.text.trim().is_empty() {
-                    out.push(json!({ "role": "system", "content": m.text }));
+                    // 对话中途出现的非首部 System 原地转 `<system-update>` user，
+                    // 防止触发单首部 system 模板 400 且保持时序。
+                    out.push(json!({
+                        "role": "user",
+                        "content": super::wrap_system_update(&m.text),
+                    }));
                 }
             }
             Role::User => {
+                seen_non_system = true;
                 let user_text = crate::reminder::unwrap_strong_reminders(&m.text);
                 if m.images.is_empty() || !supports_vision {
-                    // Text-only (no images), OR a vision-incapable target: `content`
-                    // stays a STRING. Consecutive user messages stay consecutive on the
-                    // wire (Grok Build / OpenAI / Responses all accept them). Merging
-                    // would rewrite a previously cached user block and drop prefix hits.
                     out.push(json!({ "role": "user", "content": user_text }));
                 } else {
-                    // Multimodal: `content` becomes an array — text part first (if any),
-                    // then each image as an OpenAI `image_url` base64 data URL. NOTE on
-                    // compatibility: OpenAI/DeepSeek accept an image-only message (no text
-                    // part); a stricter server might require text — that's a provider
-                    // contract, not ours. `json!()` escapes any special chars in the data
-                    // URL to valid JSON; the provider unescapes on decode.
                     let mut parts: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
                     if !user_text.is_empty() {
                         parts.push(json!({ "type": "text", "text": user_text }));
                     }
                     for img in &m.images {
-                        // Harden the wire shape at this L1 boundary (the kernel only stores
-                        // + forwards): an image with no payload carries no information → skip
-                        // it rather than emit a degenerate `data:...;base64,` URL; an empty
-                        // media_type falls back to a generic type so the URL stays well-formed.
                         if img.data.is_empty() {
                             continue;
                         }
@@ -833,8 +929,6 @@ fn format_messages(
                             "image_url": { "url": format!("data:{media_type};base64,{}", img.data) },
                         }));
                     }
-                    // Degenerate input (all images had empty data AND no text) → fall back
-                    // to a STRING so we never emit an empty content array a server rejects.
                     if parts.is_empty() {
                         out.push(json!({ "role": "user", "content": m.text }));
                     } else {
@@ -843,43 +937,66 @@ fn format_messages(
                 }
             }
             Role::Assistant => {
-                // An empty model round (a failed / interrupted stream that persisted
-                // nothing replayable) must never reach the wire. Strict gateways reject
-                // `content:null` without `tool_calls` ("Invalid assistant message:
-                // content or tool_calls must be set") and the ENTIRE history 400s on
-                // every following turn. Anthropic / Gemini / Ollama already drop it;
-                // dropping keeps the surrounding user turns adjacent.
                 if m.text.is_empty() && m.tool_calls.is_empty() {
                     continue;
                 }
+                seen_non_system = true;
                 let mut obj = Map::new();
                 obj.insert("role".into(), json!("assistant"));
-                // Field must be present (DeepSeek/SiliconFlow 400 if omitted). OpenCode
-                // sends JSON `null` when there is no assistant text (tool-call-only /
-                // reasoning-only turns); an empty string `""` is treated by some Grok
-                // OpenAI-compat gateways as "keep writing content" and can stall thinking.
                 if m.text.is_empty() {
                     obj.insert("content".into(), Value::Null);
                 } else {
                     obj.insert("content".into(), json!(m.text));
                 }
+
+                // 同源 Chat 扩展推理元数据（原字段名 / reasoning_details / tool extra_content）。
+                let same_chat_raw = (policy == ReasoningPolicy::Include)
+                    .then(|| {
+                        m.reasoning_blocks.iter().find(|b| {
+                            b.provider.as_deref() == Some(target_scope)
+                                && b.raw_item
+                                    .as_ref()
+                                    .and_then(|v| v.get("protocol"))
+                                    .and_then(Value::as_str)
+                                    == Some("chat")
+                        })
+                    })
+                    .flatten();
+
+                let mut tool_extras_by_id: HashMap<String, Value> = HashMap::new();
+                let mut tool_extras_by_idx: HashMap<usize, Value> = HashMap::new();
+                if let Some(block) = same_chat_raw {
+                    if let Some(arr) = block
+                        .raw_item
+                        .as_ref()
+                        .and_then(|v| v.get("tool_extra_contents"))
+                        .and_then(Value::as_array)
+                    {
+                        for entry in arr {
+                            let Some(ec) = entry.get("extra_content") else {
+                                continue;
+                            };
+                            if let Some(cid) = entry
+                                .get("tool_call_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                tool_extras_by_id.insert(cid.to_string(), ec.clone());
+                            }
+                            if let Some(idx) = entry.get("index").and_then(Value::as_u64) {
+                                tool_extras_by_idx.insert(idx as usize, ec.clone());
+                            }
+                        }
+                    }
+                }
+
                 if !m.tool_calls.is_empty() {
                     let tcs: Vec<Value> = m
                         .tool_calls
                         .iter()
-                        .map(|tc| {
-                            // `arguments` is a RAW json string. VALID json passes through
-                            // VERBATIM (OpenAI expects a string here; no re-parse keeps the
-                            // request prefix byte-stable across turns for the prefix cache).
-                            // Only INVALID json is repaired here — e.g. a weak model's
-                            // unescaped Windows path (`C:\Users\…`, where `\U` is not a legal
-                            // JSON escape) that got stored into history. Without this, replaying
-                            // that history to a strict gateway (`json.loads(arguments)`) 400s the
-                            // ENTIRE request, every turn. Mirrors v1 core's openai.rs guard:
-                            // repair, then wrap-as-`{"input":…}` if still unsalvageable, so we
-                            // never put non-JSON on the wire.
+                        .enumerate()
+                        .map(|(idx, tc)| {
                             let args = if serde_json::from_str::<Value>(&tc.arguments).is_ok() {
-                                // 深度清洗：检测历史中残留的破坏性 _truncated 占位符入参，自动修复为合法 Schema
                                 if tc.arguments.contains("_truncated") {
                                     crate::argument_repair::repair_tool_args(
                                         &tc.name,
@@ -889,54 +1006,133 @@ fn format_messages(
                                     tc.arguments.clone()
                                 }
                             } else {
-                                let repaired = crate::argument_repair::repair_tool_args(
-                                    &tc.name,
-                                    &tc.arguments,
-                                );
-                                if serde_json::from_str::<Value>(&repaired).is_ok() {
-                                    repaired
-                                } else {
-                                    json!({ "input": tc.arguments }).to_string()
-                                }
+                                super::repair_tool_arguments_for_wire(&tc.name, &tc.arguments)
                             };
-                            json!({
-                                "id": tc.id,
-                                "type": "function",
-                                "function": { "name": tc.name, "arguments": args },
-                            })
+                            let wire_id = id_map
+                                .as_ref()
+                                .and_then(|map| map.get(&tc.id))
+                                .map(String::as_str)
+                                .unwrap_or(&tc.id);
+                            let mut tc_obj = Map::new();
+                            tc_obj.insert("id".into(), json!(wire_id));
+                            tc_obj.insert("type".into(), json!("function"));
+                            tc_obj.insert(
+                                "function".into(),
+                                json!({ "name": tc.name, "arguments": args }),
+                            );
+                            if let Some(ec) = tool_extras_by_id
+                                .get(&tc.id)
+                                .or_else(|| tool_extras_by_idx.get(&idx))
+                            {
+                                tc_obj.insert("extra_content".into(), ec.clone());
+                            }
+                            Value::Object(tc_obj)
                         })
                         .collect();
                     obj.insert("tool_calls".into(), json!(tcs));
                 }
+
                 if policy == ReasoningPolicy::Include {
-                    let echo = m
-                        .reasoning
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(REASONING_PLACEHOLDER);
-                    obj.insert("reasoning_content".into(), json!(echo));
+                    if let Some(block) = same_chat_raw {
+                        let raw = block.raw_item.as_ref().unwrap();
+                        let field_name = raw
+                            .get("field")
+                            .and_then(Value::as_str)
+                            .filter(|f| {
+                                matches!(*f, "reasoning_content" | "reasoning" | "reasoning_text")
+                            })
+                            .unwrap_or("reasoning_content");
+                        let text = (!block.text.is_empty())
+                            .then_some(block.text.as_str())
+                            .or_else(|| m.reasoning.as_deref().filter(|s| !s.is_empty()));
+                        if let Some(details) =
+                            raw.get("reasoning_details").and_then(Value::as_array)
+                        {
+                            if !details.is_empty() {
+                                // Kimi / OpenRouter 规范：回传 reasoning_details 时剥离流式 `index`，
+                                // 并在存在可读推理文本时伴随写入 `reasoning_content`。
+                                let cleaned: Vec<Value> = details
+                                    .iter()
+                                    .map(|item| {
+                                        if let Some(map) = item.as_object() {
+                                            let mut c = map.clone();
+                                            c.remove("index");
+                                            Value::Object(c)
+                                        } else {
+                                            item.clone()
+                                        }
+                                    })
+                                    .collect();
+                                obj.insert("reasoning_details".into(), Value::Array(cleaned));
+                                if let Some(t) = text {
+                                    obj.insert(field_name.into(), json!(t));
+                                }
+                            } else if let Some(t) = text {
+                                obj.insert(field_name.into(), json!(t));
+                            }
+                        } else if let Some(t) = text {
+                            obj.insert(field_name.into(), json!(t));
+                        }
+                    } else {
+                        // 跨来源或普通文本思考：提取真实非空思考（跳过 Gemini 纯签名锚点），
+                        // 绝不盲插 `REASONING_PLACEHOLDER`。
+                        let combined_blocks: Vec<&str> = m
+                            .reasoning_blocks
+                            .iter()
+                            .filter(|b| !is_pure_signature_anchor(b) && !b.text.is_empty())
+                            .map(|b| b.text.as_str())
+                            .collect();
+                        if !combined_blocks.is_empty() {
+                            obj.insert(
+                                "reasoning_content".into(),
+                                json!(combined_blocks.join("\n")),
+                            );
+                        } else if let Some(text) = m.reasoning.as_deref().filter(|s| !s.is_empty())
+                        {
+                            obj.insert("reasoning_content".into(), json!(text));
+                        }
+                    }
                 }
                 out.push(Value::Object(obj));
             }
             Role::Tool => {
-                // Tool RESULT. tool_call_id is required; skip a malformed one.
-                let Some(id) = m.tool_call_id.as_deref().filter(|s| !s.is_empty()) else {
+                seen_non_system = true;
+                let Some(raw_id) = m.tool_call_id.as_deref().filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                // NOTE: `is_error` has no OpenAI-compatible wire field; the error text
-                // is already inside `content`.
-                let model_content = super::strip_tool_result_diff_for_model(&m.text);
-                out.push(json!({ "role": "tool", "tool_call_id": id, "content": model_content }));
+                let wire_id = id_map
+                    .as_ref()
+                    .and_then(|map| map.get(raw_id))
+                    .map(String::as_str)
+                    .unwrap_or(raw_id);
+                let model_content = super::normalize_tool_result_text_for_wire(&m.text);
+                out.push(
+                    json!({ "role": "tool", "tool_call_id": wire_id, "content": model_content }),
+                );
             }
         }
     }
     out
 }
 
-/// Build the full chat/completions request body. Deterministic: keys come from a
-/// BTreeMap-backed `Map` (sorted on serialize), values are ordered literals, and the
-/// neutral defaults (Auto tool_choice, None temperature) are OMITTED so the request
-/// is byte-identical to "no opinion".
+/// 识别默认要求 `max_completion_tokens` 且拒收 `temperature` 的 OpenAI 推理系列模型：
+/// 覆盖 `o1*`、`o3*`、`o4*` 与 `gpt-5*`（排除 `gpt-5-chat*` 非推理聊天模型，兼容网关前缀如 `openai/gpt-5`）。
+fn is_openai_reasoning_series(model: &str) -> bool {
+    let raw = model.trim().to_ascii_lowercase();
+    let stem = raw.rsplit(['/', ':']).next().unwrap_or(&raw).trim();
+    if stem.starts_with("gpt-5-chat") {
+        return false;
+    }
+    stem.starts_with("o1")
+        || stem.starts_with("o3")
+        || stem.starts_with("o4")
+        || stem.contains("o1-")
+        || stem.contains("o3-")
+        || stem.contains("o4-")
+        || stem.starts_with("gpt-5")
+}
+
+#[cfg(test)]
 fn build_request_body(
     model: &str,
     messages: &[Message],
@@ -945,34 +1141,52 @@ fn build_request_body(
     cfg: &OpenAiCompatConfig,
     policy: ReasoningPolicy,
 ) -> Value {
+    build_request_body_with_overrides(
+        model,
+        messages,
+        tools,
+        options,
+        cfg,
+        policy,
+        AdaptiveWireOverrides::default(),
+    )
+}
+
+fn build_request_body_with_overrides(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolDef],
+    options: &ChatOptions,
+    cfg: &OpenAiCompatConfig,
+    policy: ReasoningPolicy,
+    overrides: AdaptiveWireOverrides,
+) -> Value {
     let mut body = Map::new();
+    let target_scope = chat_provider_scope(cfg);
     body.insert("model".into(), json!(model));
     body.insert(
         "messages".into(),
-        json!(format_messages(
+        json!(format_messages_for_scope(
             messages,
             policy,
             cfg.supports_vision,
-            cfg.coalesce_system
+            cfg.coalesce_system,
+            &target_scope,
+            model,
+            &cfg.base_url,
         )),
     );
     body.insert("stream".into(), json!(true));
-    body.insert("stream_options".into(), json!({ "include_usage": true }));
+    if cfg.stream_usage && !overrides.stream_usage_unsupported {
+        body.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
 
-    let m_lower = model.to_ascii_lowercase();
-    let is_o_series = m_lower.starts_with("o1")
-        || m_lower.starts_with("o3")
-        || m_lower.contains("o1-")
-        || m_lower.contains("o3-");
+    let is_reasoning_series = is_openai_reasoning_series(model);
 
     let is_effort_off = super::thinking::is_effort_off(options.reasoning_effort.as_ref())
         || cfg.thinking_type.as_deref() == Some("disabled");
 
     let max_tokens = options.max_tokens.or(cfg.max_tokens);
-    // A thinking budget is a DOWNSTREAM constraint on the output budget. When
-    // no per-call output cap exists, use the remaining context as the ceiling
-    // so an explicit gateway budget still leaves answer room. `max_tokens` is
-    // never inflated here.
     let budget_ceiling = max_tokens.unwrap_or_else(|| {
         cfg.context_window
             .saturating_sub(super::thinking::MIN_ANSWER_TOKENS)
@@ -991,15 +1205,27 @@ fn build_request_body(
     };
 
     if let Some(max_tokens) = max_tokens {
-        if is_o_series {
-            body.insert("max_completion_tokens".into(), json!(max_tokens));
-        } else {
-            body.insert("max_tokens".into(), json!(max_tokens));
-        }
+        let field = match overrides.max_tokens_field_override {
+            MAX_TOKENS_OVERRIDE_MAX_TOKENS => "max_tokens",
+            MAX_TOKENS_OVERRIDE_MAX_COMPLETION_TOKENS => "max_completion_tokens",
+            _ => match cfg
+                .max_tokens_field
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("max_tokens") => "max_tokens",
+                Some("max_completion_tokens") => "max_completion_tokens",
+                _ if is_reasoning_series => "max_completion_tokens",
+                _ => "max_tokens",
+            },
+        };
+        body.insert(field.into(), json!(max_tokens));
     }
     if supports_tool_choice(model) {
         match &options.tool_choice {
-            ToolChoice::Auto => {} // omit → byte-identical to "no opinion"
+            ToolChoice::Auto => {}
             ToolChoice::Required => {
                 body.insert("tool_choice".into(), json!("required"));
             }
@@ -1018,17 +1244,11 @@ fn build_request_body(
     if let Some(effort) = &wire_effort {
         body.insert("reasoning_effort".into(), json!(effort));
     }
-    // o-series and any call that carries `reasoning_effort` reject temperature.
-    // Keep sampling out of those requests so auxiliary title/summarizer calls
-    // do not 400 while Anthropic (which omits sampling by default) still works.
     if let Some(t) = options.temperature {
-        if !is_o_series && wire_effort.is_none() {
+        if !is_reasoning_series && wire_effort.is_none() {
             body.insert("temperature".into(), json!(t));
         }
     }
-    // Thinking object: Kimi-family or Claude/Gemini-backed OpenAI gateways that accept
-    // `thinking: { "type": "enabled", "budget_tokens": ... }`.
-    // Omitted otherwise so pure OpenAI gateways don't 400 on an unknown top-level key.
     let has_thinking_config = cfg.thinking_type.is_some() || cfg.thinking_budget.is_some();
     if has_thinking_config {
         let thinking_type_override = if is_effort_off {
@@ -1044,9 +1264,14 @@ fn build_request_body(
             body.insert("thinking".into(), thinking);
         }
     }
+    let has_tool_history = messages
+        .iter()
+        .any(|m| !m.tool_calls.is_empty() || m.role == Role::Tool);
     if !tools.is_empty() {
-        let family = super::tool_schema::family_for(model, None);
-        let supports_strict = supports_strict_mode(cfg);
+        let explicit_family =
+            super::tool_schema::SchemaFamily::from_config(cfg.tool_schema_sanitizer.as_deref());
+        let family = super::tool_schema::family_for(model, explicit_family);
+        let supports_strict = supports_strict_mode(cfg) && !overrides.strict_unsupported;
         let t: Vec<Value> = tools
             .iter()
             .map(|td| {
@@ -1058,10 +1283,6 @@ fn build_request_body(
                         family,
                     ),
                 });
-                // OpenCode parity: only send `strict: false` when the endpoint
-                // understands the field. Omitting it lets OpenAI's Chat default
-                // (non-strict) apply; sending it explicitly blocks gateways that
-                // would otherwise normalise optional properties into required.
                 if supports_strict {
                     function["strict"] = json!(false);
                 }
@@ -1069,8 +1290,14 @@ fn build_request_body(
             })
             .collect();
         body.insert("tools".into(), json!(t));
+    } else if has_tool_history {
+        // 对齐 OpenCode：历史消息中存在 tool_calls/tool_result 但本轮未传工具时，
+        // 显式发 `tools: []`，避免 LiteLLM / Bedrock Chat 代理 400。
+        body.insert("tools".into(), json!([]));
     }
-    Value::Object(body)
+    let mut val = Value::Object(body);
+    super::merge_extra_body(&mut val, cfg.extra_body.as_ref());
+    val
 }
 
 /// Whether the Chat Completions endpoint accepts `strict` on a function tool.
@@ -1109,10 +1336,7 @@ pub fn reason_effort_applicable(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     m.contains("deepseek-v4")
         || m.contains("deepseek-flash")
-        || m.starts_with("o1")
-        || m.starts_with("o3")
-        || m.contains("o1-")
-        || m.contains("o3-")
+        || is_openai_reasoning_series(model)
         || jeikcode_config::config::provider::gemini_defaults_thinking(model)
         || m.contains("grok")
         || m.contains("claude-3-7")
@@ -1177,6 +1401,63 @@ fn is_reasoning_effort_rejection(e: &ProviderError) -> bool {
         let m = e.message.to_ascii_lowercase();
         m.contains("reasoning_effort") || m.contains("reasoningeffort")
     }
+}
+
+fn is_max_tokens_switch_to_completion_rejection(e: &ProviderError) -> bool {
+    if e.http_status != Some(400) && e.http_status != Some(422) {
+        return false;
+    }
+    let m = e.message.to_ascii_lowercase();
+    m.contains("max_completion_tokens")
+        || (m.contains("max_tokens")
+            && (m.contains("unsupported")
+                || m.contains("not supported")
+                || m.contains("use 'max_completion_tokens'")
+                || m.contains("unknown")
+                || m.contains("invalid parameter")))
+}
+
+fn is_max_completion_tokens_rejection(e: &ProviderError) -> bool {
+    if e.http_status != Some(400) && e.http_status != Some(422) {
+        return false;
+    }
+    let m = e.message.to_ascii_lowercase();
+    m.contains("max_completion_tokens")
+        && (m.contains("unsupported")
+            || m.contains("not supported")
+            || m.contains("unknown")
+            || m.contains("unrecognized")
+            || m.contains("extra_forbidden")
+            || m.contains("unexpected"))
+}
+
+fn is_stream_options_rejection(e: &ProviderError) -> bool {
+    if e.http_status != Some(400) && e.http_status != Some(422) {
+        return false;
+    }
+    let m = e.message.to_ascii_lowercase();
+    (m.contains("stream_options") || m.contains("include_usage"))
+        && (m.contains("unsupported")
+            || m.contains("not supported")
+            || m.contains("unknown")
+            || m.contains("unrecognized")
+            || m.contains("not allowed")
+            || m.contains("extra_forbidden")
+            || m.contains("unexpected"))
+}
+
+fn is_strict_field_rejection(e: &ProviderError) -> bool {
+    if e.http_status != Some(400) && e.http_status != Some(422) {
+        return false;
+    }
+    let m = e.message.to_ascii_lowercase();
+    m.contains("strict")
+        && (m.contains("unknown")
+            || m.contains("unrecognized")
+            || m.contains("unsupported")
+            || m.contains("not allowed")
+            || m.contains("extra_forbidden")
+            || m.contains("unexpected"))
 }
 
 /// The actionable error shown once when a gateway rejects `reasoning_effort`.
@@ -1246,111 +1527,13 @@ fn open_error(e: reqwest::Error) -> ProviderError {
     }
 }
 
-fn truncate_msg(s: &str) -> String {
-    const CAP: usize = 2048;
-    if s.len() <= CAP {
-        return s.to_string();
-    }
-    let mut end = CAP;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
-
-/// Extract a human-readable error detail from a provider's JSON error body, covering
-/// the common envelope shapes so a clean message surfaces regardless of vendor:
-/// - FastAPI / JeikCode-gateway: `{"detail":{"message":…}}` or `{"detail":"…"}`
-/// - OpenAI / Anthropic: `{"error":{"message","type","code"}}` (kept as the tagged
-///   `[type/code] message` form via [`parse_error_obj`])
-/// - Top-level `{"code","message"}` (e.g. GLM `{"code":"1113","message":"余额不足…"}`)
-/// Falls back to the truncated raw body when nothing parses. Mirrors
-/// `jeikcode_core::provider::extract_error_message`'s shape list (kept LOCAL — L1 must
-/// not depend on core). Previously only the `error` object was handled, so GLM-style
-/// top-level `message` bodies dumped raw JSON into the user-facing error.
 fn extract_error_detail(text: &str) -> String {
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-        if let Some(detail) = v.get("detail") {
-            if detail.is_object() {
-                return parse_error_obj(detail);
-            }
-            if let Some(s) = detail.as_str() {
-                return truncate_msg(s.trim());
-            }
-        }
-        if let Some(err) = v.get("error") {
-            if err.is_object() {
-                return parse_error_obj(err);
-            }
-            if let Some(s) = err.as_str() {
-                return truncate_msg(s.trim());
-            }
-        }
-        if v.get("message").and_then(|m| m.as_str()).is_some() {
-            return parse_error_obj(&v);
-        }
-    }
-    truncate_msg(text)
+    super::extract_http_error_detail(text)
 }
 
-/// Format an OpenAI-compatible error OBJECT (`{"message","type","code"}`) as a readable
-/// "[type/code] message" one-liner carrying BOTH the error CODE and the REASON.
-fn parse_error_obj(err: &serde_json::Value) -> String {
-    let msg = err
-        .get("message")
-        .and_then(|m| m.as_str())
-        .unwrap_or("")
-        .trim();
-    let typ = err
-        .get("type")
-        .and_then(|t| t.as_str())
-        .filter(|s| !s.is_empty());
-    // `code` may be a string OR a number (vendors differ) — normalize to a string.
-    let code = err.get("code").and_then(|c| match c {
-        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    });
-    let tag = match (typ, code) {
-        (Some(t), Some(c)) => format!("[{t}/{c}] "),
-        (Some(t), None) => format!("[{t}] "),
-        (None, Some(c)) => format!("[{c}] "),
-        (None, None) => String::new(),
-    };
-    truncate_msg(&format!("{tag}{msg}"))
-}
-
-/// Extract the provider's STRUCTURED error code from an error object: `code` (string or
-/// number) if present, else fall back to `type`. For `ProviderError.code`.
-fn error_code_value(code: &serde_json::Value) -> Option<String> {
-    match code {
-        serde_json::Value::String(s) if !s.is_empty() => Some(s.clone()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-fn error_code(err: &serde_json::Value) -> Option<String> {
-    err.get("code").and_then(error_code_value).or_else(|| {
-        err.get("type")
-            .and_then(|t| t.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-    })
-}
-
-/// Extract a code from either the standard nested `error` envelope or vendor-style
-/// top-level `{code,message}` responses.
 fn provider_error_code(envelope: &serde_json::Value) -> Option<String> {
-    envelope
-        .get("error")
-        .and_then(error_code)
-        .or_else(|| envelope.get("detail").and_then(error_code))
-        .or_else(|| envelope.get("code").and_then(error_code_value))
+    super::extract_provider_error_code_from_value(envelope)
 }
-
-// `friendly_http_error` (was here) moved to the shared `provider` module so
-// every protocol wraps auth/billing codes identically; see `super::friendly_http_error`.
 
 // ---------------------------------------------------------------------------
 // SSE decoding (unit-testable, no network)
@@ -1359,29 +1542,43 @@ fn provider_error_code(envelope: &serde_json::Value) -> Option<String> {
 const MAX_TOOL_CALL_DELTAS: usize = 20000;
 
 /// Stateful Server-Sent-Events decoder. Feed it raw byte chunks; it returns whole
-/// kernel `StreamEvent`s. Splitting tool-call assembly + usage buffering out here (vs
-/// inline in the network loop) makes the wire→event mapping deterministic and
-/// testable from recorded bytes.
+/// kernel `StreamEvent`s.
 struct SseDecoder {
+    provider_scope: String,
     buf: Vec<u8>,
     /// Per-index `(id, name, accumulated_args)` for in-flight tool calls.
     tool_calls: Vec<(String, String, String)>,
+    /// 供无 `index` 的流式 `tool_calls` 路由，防止并发工具全覆盖 `index = 0`。
+    id_to_tool_index: HashMap<String, usize>,
+    active_tool_index: Option<usize>,
     last_usage: Option<TokenUsage>,
     truncated: bool,
     done: bool,
-    /// True once the provider's response id has been emitted (emit it exactly once).
     response_id_seen: bool,
-    /// True once the provider-reported model has been emitted.
     response_model_seen: bool,
     seen_finish: bool,
     tool_call_delta_count: usize,
+    /// 记录扩展推理字段名 / `reasoning_details` / `tool_calls[].extra_content`。
+    reasoning_field: Option<String>,
+    reasoning_text_buf: String,
+    reasoning_details: Vec<Value>,
+    tool_extra_contents: Vec<Value>,
+    emitted_reasoning_item: bool,
 }
 
 impl SseDecoder {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_scope("chat:default::test".to_string())
+    }
+
+    fn with_scope(provider_scope: String) -> Self {
         Self {
+            provider_scope,
             buf: Vec::new(),
             tool_calls: Vec::new(),
+            id_to_tool_index: HashMap::new(),
+            active_tool_index: None,
             last_usage: None,
             truncated: false,
             done: false,
@@ -1389,11 +1586,119 @@ impl SseDecoder {
             response_model_seen: false,
             seen_finish: false,
             tool_call_delta_count: 0,
+            reasoning_field: None,
+            reasoning_text_buf: String::new(),
+            reasoning_details: Vec::new(),
+            tool_extra_contents: Vec::new(),
+            emitted_reasoning_item: false,
         }
     }
 
-    /// Feed a chunk of raw bytes; return any complete `StreamEvent`s produced. Safe
-    /// across arbitrary chunk boundaries (UTF-8 is only decoded on whole lines).
+    fn flush_extended_reasoning_item(&mut self, out: &mut Vec<StreamEvent>) {
+        if self.emitted_reasoning_item {
+            return;
+        }
+        let has_non_default_field = self
+            .reasoning_field
+            .as_deref()
+            .is_some_and(|f| f != "reasoning_content");
+        let has_details = !self.reasoning_details.is_empty();
+        let has_tool_extras = !self.tool_extra_contents.is_empty();
+        if !has_non_default_field && !has_details && !has_tool_extras {
+            return;
+        }
+        self.emitted_reasoning_item = true;
+        let mut raw = Map::new();
+        raw.insert("protocol".into(), json!("chat"));
+        if let Some(ref field) = self.reasoning_field {
+            raw.insert("field".into(), json!(field));
+        }
+        if has_details {
+            raw.insert(
+                "reasoning_details".into(),
+                Value::Array(std::mem::take(&mut self.reasoning_details)),
+            );
+        }
+        if has_tool_extras {
+            raw.insert(
+                "tool_extra_contents".into(),
+                Value::Array(std::mem::take(&mut self.tool_extra_contents)),
+            );
+        }
+        let text = (!self.reasoning_text_buf.is_empty())
+            .then(|| std::mem::take(&mut self.reasoning_text_buf));
+        out.push(StreamEvent::ReasoningItem {
+            text,
+            opaque: None,
+            provider: self.provider_scope.clone(),
+            id: None,
+            raw_item: Some(Value::Object(raw)),
+        });
+    }
+
+    fn flush_tool_calls(&mut self, out: &mut Vec<StreamEvent>) {
+        for (id, name, args) in std::mem::take(&mut self.tool_calls) {
+            if !id.is_empty() || !name.is_empty() || !args.is_empty() {
+                let arguments = if args.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    args
+                };
+                out.push(StreamEvent::ToolCall(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }));
+            }
+        }
+        self.id_to_tool_index.clear();
+        self.active_tool_index = None;
+    }
+
+    fn merge_reasoning_detail(&mut self, detail: Value, out: &mut Vec<StreamEvent>) {
+        let ty = detail
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        // 提取可读文本推送流式思考展示（避免与同帧 reasoning_content 重复时由调用方去重）。
+        if let Some(text) = detail
+            .get("text")
+            .or_else(|| detail.get("summary"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.reasoning_text_buf.push_str(text);
+            out.push(StreamEvent::Reasoning(text.to_string()));
+        }
+        // 合并连续同类型的 `reasoning.text` / `reasoning.summary` 分片，完整保留 `encrypted` 等条目。
+        let mergeable_key = match ty.as_str() {
+            "reasoning.text" => Some("text"),
+            "reasoning.summary" | "summary" => Some("summary"),
+            _ => None,
+        };
+        if let Some(key) = mergeable_key {
+            let incoming_idx = detail.get("index").and_then(Value::as_u64);
+            let incoming_piece = detail.get(key).and_then(Value::as_str).unwrap_or("");
+            if let Some(last) = self.reasoning_details.last_mut() {
+                let same_type = last.get("type").and_then(Value::as_str) == Some(ty.as_str());
+                let same_idx = last.get("index").and_then(Value::as_u64) == incoming_idx;
+                if same_type && same_idx {
+                    if let Some(obj) = last.as_object_mut() {
+                        let prev = obj
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        obj.insert(key.into(), json!(format!("{prev}{incoming_piece}")));
+                        return;
+                    }
+                }
+            }
+        }
+        self.reasoning_details.push(detail);
+    }
+
     fn feed(&mut self, chunk: &[u8]) -> Vec<StreamEvent> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
@@ -1409,22 +1714,13 @@ impl SseDecoder {
         out
     }
 
-    /// Stream ended WITHOUT a `[DONE]` sentinel: flush buffered tool calls + usage,
-    /// then emit `Done`.
     fn finish(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if self.done {
             return out;
         }
-        for (id, name, args) in std::mem::take(&mut self.tool_calls) {
-            if !id.is_empty() || !name.is_empty() || !args.is_empty() {
-                out.push(StreamEvent::ToolCall(ToolCall {
-                    id,
-                    name,
-                    arguments: args,
-                }));
-            }
-        }
+        self.flush_extended_reasoning_item(&mut out);
+        self.flush_tool_calls(&mut out);
         if let Some(u) = self.last_usage.take() {
             out.push(StreamEvent::Usage(u));
         }
@@ -1437,37 +1733,24 @@ impl SseDecoder {
 
     fn process_line(&mut self, line: &str, out: &mut Vec<StreamEvent>) {
         let Some(data) = line.strip_prefix("data:") else {
-            return; // ignore `event:`/`:comment`/blank lines
+            return;
         };
         let data = data.trim();
         if data == "[DONE]" {
-            // Same finalization as a stream EOF: flush any accumulated tool
-            // calls, then usage + Done. `finish()` does exactly this (and is a
-            // no-op if already done). Calling it here — instead of emitting
-            // only usage + Done — closes the gap where a gateway that reports
-            // ONLY `finish_reason:""` (never a real non-empty reason) and ends
-            // with `[DONE]` would otherwise drop its buffered tool call, since
-            // "" is treated as non-terminal and never triggers the flush above.
             out.extend(self.finish());
             return;
         }
-        if data.is_empty() {
+        // `data: null` / `data: : keepalive` / 空负载静默跳过，绝不误报 Malformed。
+        if super::is_sse_keepalive_or_null(data) {
             return;
         }
         let chunk: ChunkResponse = match serde_json::from_str(data) {
             Ok(c) => c,
             Err(_) => {
-                // A non-empty, non-`[DONE]` `data:` payload that is not valid JSON is
-                // garbage from the gateway — comment (`:`) / blank / empty-`data:`
-                // keepalives were already filtered above. Surface it as a content-free
-                // Malformed SIGNAL so the kernel retries it with a distinct "格式异常"
-                // notice, instead of silently dropping it (which looked identical to a
-                // truly empty 200 and conflated the two faults).
                 out.push(StreamEvent::Malformed);
                 return;
             }
         };
-        // Surface the provider's own response id ONCE (cross-ref upstream logs).
         if !self.response_id_seen {
             if let Some(id) = chunk.id.as_deref().filter(|s| !s.is_empty()) {
                 self.response_id_seen = true;
@@ -1480,16 +1763,24 @@ impl SseDecoder {
                 out.push(StreamEvent::ResponseModel(model.to_string()));
             }
         }
-        // A mid-stream provider error chunk: surface it (code + reason) and TERMINATE —
-        // mid-stream is non-recoverable. (Previously such chunks were silently dropped.)
         if let Some(err) = &chunk.error {
+            let envelope = json!({ "error": err });
+            let detail = super::extract_http_error_detail(&envelope.to_string());
+            let code = super::extract_provider_error_code_from_value(&envelope);
             out.push(StreamEvent::Error(ProviderError {
                 retryable: false,
                 resumable: false,
-                message: format!("provider error: {}", parse_error_obj(err)),
+                message: format!(
+                    "provider error: {}",
+                    if detail.is_empty() {
+                        "unknown error"
+                    } else {
+                        &detail
+                    }
+                ),
                 http_status: None,
-                code: error_code(err),
-                retry_after_secs: None, // mid-stream error: no response headers
+                code,
+                retry_after_secs: None,
             }));
             self.done = true;
             return;
@@ -1497,15 +1788,12 @@ impl SseDecoder {
         if let Some(u) = chunk.usage {
             self.last_usage = Some(map_usage(u));
         }
-        // OpenAI-compatible streams carry a single choice per chunk.
         let Some(choice) = chunk.choices.into_iter().next() else {
             return;
         };
-        // Streaming chunks use `delta.content` (string or multimodal parts array).
-        // Some Chat Completions gateways — especially on tool-less auxiliary calls
-        // (session title, summarizer) — emit a single `message.content` chunk
-        // instead of deltas. Anthropic always streams `text_delta`; without this
-        // fallback the title stays stuck on the provisional first-line placeholder.
+        if let Some(u) = choice.usage {
+            self.last_usage = Some(map_usage(u));
+        }
         let delta_text = choice.delta.content.as_ref().and_then(json_to_text);
         let message_text = choice
             .message
@@ -1514,30 +1802,126 @@ impl SseDecoder {
         if let Some(c) = delta_text.or(message_text) {
             out.push(StreamEvent::TextDelta(c));
         }
-        let reasoning = choice
+        // 接收 `delta.refusal` / `message.refusal`，避免策略拒答被静默吞掉。
+        let refusal = choice
             .delta
-            .reasoning_content
+            .refusal
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
             .or_else(|| {
                 choice
                     .message
                     .as_ref()
-                    .and_then(|message| message.reasoning_content.clone())
+                    .and_then(|m| m.refusal.as_deref())
                     .filter(|s| !s.is_empty())
             });
-        if let Some(r) = reasoning {
+        if let Some(r) = refusal {
+            out.push(StreamEvent::TextDelta(r.to_string()));
+        }
+
+        // 多字段推理文本提取：`reasoning_content` / `reasoning` / `reasoning_text`。
+        let reasoning_pair: Option<(&'static str, String)> = choice
+            .delta
+            .reasoning_content
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| ("reasoning_content", s.to_string()))
+            .or_else(|| {
+                choice
+                    .delta
+                    .reasoning
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| ("reasoning", s.to_string()))
+            })
+            .or_else(|| {
+                choice
+                    .delta
+                    .reasoning_text
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| ("reasoning_text", s.to_string()))
+            })
+            .or_else(|| {
+                choice.message.as_ref().and_then(|m| {
+                    m.reasoning_content
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| ("reasoning_content", s.to_string()))
+                        .or_else(|| {
+                            m.reasoning
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| ("reasoning", s.to_string()))
+                        })
+                        .or_else(|| {
+                            m.reasoning_text
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| ("reasoning_text", s.to_string()))
+                        })
+                })
+            });
+        let had_plain_reasoning_this_chunk = reasoning_pair.is_some();
+        if let Some((field, r)) = reasoning_pair {
+            if self.reasoning_field.is_none() {
+                self.reasoning_field = Some(field.to_string());
+            }
+            self.reasoning_text_buf.push_str(&r);
             out.push(StreamEvent::Reasoning(r));
         }
-        if let Some(tcs) = choice.delta.tool_calls {
+
+        // 捕获 OpenRouter / Kimi `reasoning_details` 数组。
+        let details = choice.delta.reasoning_details.or_else(|| {
+            choice
+                .message
+                .as_ref()
+                .and_then(|m| m.reasoning_details.clone())
+        });
+        if let Some(details) = details {
+            for item in details {
+                if had_plain_reasoning_this_chunk {
+                    // 已经通过 reasoning_content/reasoning 推送过流式文本，仅保存结构不重复推送。
+                    let mut sink = Vec::new();
+                    self.merge_reasoning_detail(item, &mut sink);
+                } else {
+                    self.merge_reasoning_detail(item, out);
+                }
+            }
+        }
+
+        let tcs = choice
+            .delta
+            .tool_calls
+            .or_else(|| choice.message.and_then(|m| m.tool_calls));
+        if let Some(tcs) = tcs {
             if self.seen_finish || self.tool_call_delta_count >= MAX_TOOL_CALL_DELTAS {
                 out.extend(self.finish());
                 return;
             }
             for tc in tcs {
                 self.tool_call_delta_count += 1;
-                let idx = tc.index.unwrap_or(0);
+                let tc_id_non_empty = tc
+                    .id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                // 修复无 `tc.index` 时全部落入 `0` 互相覆盖的缺陷：
+                // 1) 优先用显式 `tc.index`；2) 按 `tc.id` 复用已有槽位；
+                // 3) 出现新 `tc.id` 时顺延分配新槽位；4) 纯参数续片归入当前活跃槽位。
+                let idx = if let Some(explicit) = tc.index {
+                    explicit
+                } else if let Some(ref id) = tc_id_non_empty {
+                    if let Some(&existing) = self.id_to_tool_index.get(id) {
+                        existing
+                    } else {
+                        self.tool_calls.len()
+                    }
+                } else {
+                    self.active_tool_index.unwrap_or(0)
+                };
+                self.active_tool_index = Some(idx);
+
                 while self.tool_calls.len() <= idx {
                     self.tool_calls
                         .push((String::new(), String::new(), String::new()));
@@ -1546,16 +1930,24 @@ impl SseDecoder {
                 let mut delta_id: Option<String> = None;
                 let mut delta_name: Option<String> = None;
                 let mut delta_args = String::new();
-                if let Some(id) = tc.id {
-                    if !id.is_empty() {
-                        entry.0 = id.clone(); // first non-empty wins (ModelScope sends "" later)
-                        delta_id = Some(id);
+                if let Some(id) = tc_id_non_empty {
+                    self.id_to_tool_index.insert(id.clone(), idx);
+                    entry.0 = id.clone();
+                    delta_id = Some(id);
+                }
+                if let Some(ec) = tc.extra_content {
+                    if !ec.is_null() {
+                        self.tool_extra_contents.push(json!({
+                            "tool_call_id": entry.0,
+                            "index": idx,
+                            "extra_content": ec,
+                        }));
                     }
                 }
                 if let Some(f) = tc.function {
                     if let Some(name) = f.name {
                         if !name.is_empty() {
-                            entry.1 = name.clone(); // guard: GPT-5 repeats name as "" after chunk 1
+                            entry.1 = name.clone();
                             delta_name = Some(name);
                         }
                     }
@@ -1564,9 +1956,6 @@ impl SseDecoder {
                         delta_args = args;
                     }
                 }
-                // Emit the STREAMING fragment for live display — the WHOLE ToolCall is
-                // still buffered + emitted at finish_reason for EXECUTION. Skip a no-op
-                // fragment that carried nothing new this chunk.
                 if delta_id.is_some() || delta_name.is_some() || !delta_args.is_empty() {
                     out.push(StreamEvent::ToolCallDelta {
                         index: idx as u32,
@@ -1577,24 +1966,21 @@ impl SseDecoder {
                 }
             }
         }
-        // Only a NON-EMPTY finish_reason is terminal. SenseNova's free
-        // `deepseek-v4-flash` sends `"finish_reason":""` (empty string, not
-        // null) on EVERY chunk — including the reasoning and tool_call-fragment
-        // chunks that precede the real `"tool_calls"`. Arming `seen_finish` on
-        // the empty string makes the `if self.seen_finish { return }` guard
-        // above discard every subsequent tool_call delta, so the whole call is
-        // dropped and the model shows "0 工具". Treat "" as non-terminal.
         if let Some(fr) = choice.finish_reason.filter(|s| !s.is_empty()) {
-            self.seen_finish = true;
-            for (id, name, args) in std::mem::take(&mut self.tool_calls) {
-                if !id.is_empty() || !name.is_empty() || !args.is_empty() {
-                    out.push(StreamEvent::ToolCall(ToolCall {
-                        id,
-                        name,
-                        arguments: args,
-                    }));
-                }
+            if fr == "error" || fr == "network_error" {
+                self.done = true;
+                out.push(StreamEvent::Error(ProviderError {
+                    retryable: true,
+                    resumable: true,
+                    message: format!("upstream stream terminated with finish_reason={fr}"),
+                    code: Some(fr),
+                    ..Default::default()
+                }));
+                return;
             }
+            self.seen_finish = true;
+            self.flush_extended_reasoning_item(out);
+            self.flush_tool_calls(out);
             if fr == "length" {
                 self.truncated = true;
             }
@@ -1606,12 +1992,14 @@ fn map_usage(u: ChunkUsage) -> TokenUsage {
     let cached = u
         .prompt_cache_hit_tokens // DeepSeek
         .or(u.cached_tokens) // GLM / Zhipu
+        .or(u.cache_read_input_tokens) // Anthropic-via-Chat / OpenRouter
         .or_else(|| u.prompt_tokens_details.and_then(|d| d.cached_tokens)) // OpenAI Chat
         .or_else(|| u.input_tokens_details.and_then(|d| d.cached_tokens)) // OpenAI Responses / Generic
         .unwrap_or(0);
+    let completion = u.completion_tokens.unwrap_or(0);
     TokenUsage {
         prompt: u.prompt_tokens.unwrap_or(0),
-        completion: u.completion_tokens.unwrap_or(0),
+        completion,
         cached,
     }
 }
@@ -1622,18 +2010,14 @@ fn map_usage(u: ChunkUsage) -> TokenUsage {
 
 #[derive(Deserialize)]
 struct ChunkResponse {
-    /// The provider's own response/completion id (same across all chunks).
     #[serde(default)]
     id: Option<String>,
-    /// Provider-reported model identity (may be an alias or the actual routed model).
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<ChunkUsage>,
-    /// A mid-stream provider error envelope: `data: {"error":{...}}`. Some
-    /// OpenAI-compatible gateways send this instead of (or before) closing the stream.
     #[serde(default)]
     error: Option<serde_json::Value>,
 }
@@ -1642,12 +2026,13 @@ struct ChunkResponse {
 struct Choice {
     #[serde(default)]
     delta: Delta,
-    /// Non-streaming-shaped chunk (`choices[0].message`) used by some gateways
-    /// when the request has no tools.
     #[serde(default)]
     message: Option<ChoiceMessage>,
     #[serde(default)]
     finish_reason: Option<String>,
+    /// Moonshot 等网关把 usage 放在 choice 内部而非顶层。
+    #[serde(default)]
+    usage: Option<ChunkUsage>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1655,7 +2040,17 @@ struct ChoiceMessage {
     #[serde(default)]
     content: Value,
     #[serde(default)]
+    refusal: Option<String>,
+    #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    reasoning_text: Option<String>,
+    #[serde(default)]
+    reasoning_details: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_calls: Option<Vec<DeltaToolCall>>,
 }
 
 fn json_to_text(value: &Value) -> Option<String> {
@@ -1690,12 +2085,18 @@ fn json_to_text(value: &Value) -> Option<String> {
 
 #[derive(Deserialize, Default)]
 struct Delta {
-    /// OpenAI streams strings; some gateways emit multimodal part arrays even
-    /// on text-only auxiliary calls. Accept either via [`json_to_text`].
     #[serde(default)]
     content: Option<Value>,
     #[serde(default)]
+    refusal: Option<String>,
+    #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    reasoning_text: Option<String>,
+    #[serde(default)]
+    reasoning_details: Option<Vec<Value>>,
     #[serde(default)]
     tool_calls: Option<Vec<DeltaToolCall>>,
 }
@@ -1708,6 +2109,9 @@ struct DeltaToolCall {
     id: Option<String>,
     #[serde(default)]
     function: Option<FuncDelta>,
+    /// Gemini-over-Chat 等网关在 tool_call 上附带的 `extra_content.google.thought_signature`。
+    #[serde(default)]
+    extra_content: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1729,15 +2133,30 @@ struct ChunkUsage {
     #[serde(default)]
     cached_tokens: Option<u32>,
     #[serde(default)]
+    cache_read_input_tokens: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    cache_creation_input_tokens: Option<u32>,
+    #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
     input_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: Option<u32>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    #[allow(dead_code)]
+    reasoning_tokens: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2404,13 +2823,16 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_include_echoes_or_placeholder() {
+    fn reasoning_include_echoes_real_reasoning_without_blind_placeholder() {
         let mut with = Message::assistant("ans", vec![]);
         with.reasoning = Some("because".into());
         let no = Message::assistant("ans2", vec![]);
         let out = format_messages(&[with, no], ReasoningPolicy::Include, true, false);
         assert_eq!(out[0]["reasoning_content"], "because");
-        assert_eq!(out[1]["reasoning_content"], REASONING_PLACEHOLDER);
+        assert!(
+            out[1].get("reasoning_content").is_none(),
+            "non-reasoning assistant turn must not receive a synthetic placeholder"
+        );
     }
 
     #[test]
@@ -2973,7 +3395,7 @@ mod tests {
         ev.iter()
             .map(|e| match e {
                 StreamEvent::Reasoning(_) => "reason",
-                StreamEvent::ReasoningSignature { .. } => "reasonsig",
+                StreamEvent::ReasoningItem { .. } => "reasonsig",
                 StreamEvent::TextDelta(_) => "text",
                 StreamEvent::ToolCall(_) => "tool",
                 StreamEvent::ToolCallDelta { .. } => "tooldelta",
@@ -3524,17 +3946,17 @@ mod tests {
             r#"{"message":"The model `x` does not exist","type":"invalid_request_error","code":"model_not_found"}"#,
         )
         .unwrap();
-        let formatted = parse_error_obj(&v);
+        let formatted = extract_error_detail(&v.to_string());
         assert!(formatted.contains("invalid_request_error"), "{formatted}");
         assert!(formatted.contains("model_not_found"), "{formatted}");
         assert!(formatted.contains("does not exist"), "{formatted}");
-        assert_eq!(error_code(&v).as_deref(), Some("model_not_found"));
+        assert_eq!(provider_error_code(&v).as_deref(), Some("model_not_found"));
         // missing `code` falls back to `type`; numeric code normalizes to a string.
         let v2: serde_json::Value =
             serde_json::from_str(r#"{"message":"x","type":"server_error"}"#).unwrap();
-        assert_eq!(error_code(&v2).as_deref(), Some("server_error"));
+        assert_eq!(provider_error_code(&v2).as_deref(), Some("server_error"));
         let v3: serde_json::Value = serde_json::from_str(r#"{"message":"x","code":429}"#).unwrap();
-        assert_eq!(error_code(&v3).as_deref(), Some("429"));
+        assert_eq!(provider_error_code(&v3).as_deref(), Some("429"));
     }
 
     #[test]
@@ -4191,5 +4613,238 @@ mod tests {
         std::env::remove_var("SSL_CERT_FILE");
         // Root loading happens before the danger_accept path.
         assert!(build_http_client(std::time::Duration::from_secs(5), true, None, false).is_ok());
+    }
+
+    #[test]
+    fn gpt5_and_o4_use_max_completion_tokens_and_omit_temperature() {
+        for model in ["gpt-5", "openai/gpt-5-mini", "o4-mini"] {
+            let mut cfg =
+                OpenAiCompatConfig::new("k", "https://proxy.example/v1/chat/completions", model);
+            cfg.max_tokens = Some(4096);
+            let p = OpenAiCompatProvider::new(cfg.clone()).unwrap();
+            assert_eq!(p.url, "https://proxy.example/v1/chat/completions");
+            let body = build_request_body(
+                model,
+                &[Message::user("hi")],
+                &[],
+                &ChatOptions {
+                    temperature: Some(0.5),
+                    ..Default::default()
+                },
+                &cfg,
+                ReasoningPolicy::Exclude,
+            );
+            assert_eq!(body["max_completion_tokens"], json!(4096), "{model}");
+            assert!(body.get("max_tokens").is_none(), "{model}");
+            assert!(body.get("temperature").is_none(), "{model}");
+        }
+        // gpt-5-chat stays a regular chat model unless overridden
+        let mut chat_cfg =
+            OpenAiCompatConfig::new("k", "https://proxy.example/v1", "gpt-5-chat-latest");
+        chat_cfg.max_tokens = Some(2048);
+        let chat_body = build_request_body(
+            "gpt-5-chat-latest",
+            &[Message::user("hi")],
+            &[],
+            &ChatOptions {
+                temperature: Some(0.5),
+                ..Default::default()
+            },
+            &chat_cfg,
+            ReasoningPolicy::Exclude,
+        );
+        assert_eq!(chat_body["max_tokens"], json!(2048));
+        assert_eq!(chat_body["temperature"], json!(0.5));
+    }
+
+    #[test]
+    fn chat_scrubs_tool_ids_emits_empty_tools_for_history_and_lowers_mid_system() {
+        let msgs = vec![
+            Message::system("lead"),
+            Message::user("q"),
+            Message::system("mid policy"),
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: "call:very.long/invalid_id_0123456789_0123456789".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            Message::tool_result("call:very.long/invalid_id_0123456789_0123456789", "", false),
+        ];
+        // Mistral -> 9-char alphanumeric
+        let m_cfg = OpenAiCompatConfig::new("k", "https://api.mistral.ai/v1", "mistral-large");
+        let m_body = build_request_body(
+            "mistral-large",
+            &msgs,
+            &[],
+            &ChatOptions::default(),
+            &m_cfg,
+            ReasoningPolicy::Exclude,
+        );
+        assert_eq!(
+            m_body["tools"],
+            json!([]),
+            "history with tools must send tools:[] when active tools empty"
+        );
+        let wire_msgs = m_body["messages"].as_array().unwrap();
+        assert_eq!(wire_msgs[0]["role"], "system");
+        assert_eq!(wire_msgs[2]["role"], "user");
+        assert!(wire_msgs[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<system-update>\nmid policy\n</system-update>"));
+        let tc_id = wire_msgs[3]["tool_calls"][0]["id"].as_str().unwrap();
+        assert_eq!(tc_id.len(), 9);
+        assert!(tc_id.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert_eq!(wire_msgs[4]["tool_call_id"], tc_id);
+        assert_eq!(wire_msgs[4]["content"], "(no tool output)");
+    }
+
+    #[test]
+    fn sse_extended_reasoning_roundtrip_indexless_tools_keepalive_and_error_finish() {
+        let scope = "chat:my-gw::kimi-k2.5".to_string();
+        let mut dec = SseDecoder::with_scope(scope.clone());
+        let sse = concat!(
+            "data: null\n",
+            "data: : keepalive\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"part1\",\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"index\":0,\"summary\":\"sum1\"}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\" part2\",\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"index\":0,\"summary\":\" sum2\"}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"tc_a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":\"}}]},\"finish_reason\":\"\"}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"a\\\"}\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"tc_b\",\"extra_content\":{\"google\":{\"thought_signature\":\"gsig\"}},\"function\":{\"name\":\"grep\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n",
+            "data: [DONE]\n"
+        );
+        let evs = dec.feed(sse.as_bytes());
+        assert!(!evs.iter().any(|e| matches!(e, StreamEvent::Malformed)));
+        let calls: Vec<&ToolCall> = evs
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "indexless concurrent tool calls must not overwrite: {calls:?}"
+        );
+        assert_eq!(calls[0].id, "tc_a");
+        assert_eq!(calls[0].arguments, r#"{"p":"a"}"#);
+        assert_eq!(calls[1].id, "tc_b");
+        assert_eq!(calls[1].arguments, "{}");
+
+        let raw_item = evs
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ReasoningItem { raw_item, .. } => raw_item.clone(),
+                _ => None,
+            })
+            .expect("must emit ReasoningItem for extended chat reasoning metadata");
+
+        // 同端还包：保留原 `reasoning` 字段、剥离 streaming `index` 的 `reasoning_details`，以及 `extra_content`！
+        let mut assistant = Message::assistant("", calls.into_iter().cloned().collect());
+        assistant.reasoning = Some("part1 part2".into());
+        assistant.reasoning_blocks = vec![jeikcode_kernel::message::ReasoningBlock {
+            text: "part1 part2".into(),
+            opaque: None,
+            provider: Some(scope.clone()),
+            id: None,
+            raw_item: Some(raw_item),
+            rejected_for: vec![],
+        }];
+        let wire = format_messages_for_scope(
+            &[Message::user("go"), assistant],
+            ReasoningPolicy::Include,
+            false,
+            false,
+            &scope,
+            "kimi-k2.5",
+            "https://my-gw.example/v1",
+        );
+        assert_eq!(wire[1]["reasoning"], json!("part1 part2"));
+        assert!(wire[1]["reasoning_details"][0].get("index").is_none());
+        assert_eq!(
+            wire[1]["reasoning_details"][0]["summary"],
+            json!("sum1 sum2")
+        );
+        assert_eq!(
+            wire[1]["tool_calls"][1]["extra_content"]["google"]["thought_signature"],
+            json!("gsig")
+        );
+
+        // finish_reason == "error" -> StreamEvent::Error
+        let mut dec2 = SseDecoder::new();
+        let evs2 = dec2.feed(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n");
+        assert!(evs2.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if err.retryable && err.code.as_deref() == Some("error")
+        )));
+    }
+
+    #[tokio::test]
+    async fn adaptive_400_switches_max_tokens_and_strips_stream_options_in_place() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_w = captured.clone();
+
+        let handle = std::thread::spawn(move || {
+            // 1) Reject max_tokens -> switch to max_completion_tokens
+            let (mut s1, _) = listener.accept().unwrap();
+            cap_w.lock().unwrap().push(read_req_full(&mut s1));
+            let err1 = r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#;
+            s1.write_all(
+                format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err1.len(), err1).as_bytes()
+            ).unwrap();
+            drop(s1);
+
+            // 2) Reject stream_options -> strip stream_options
+            let (mut s2, _) = listener.accept().unwrap();
+            cap_w.lock().unwrap().push(read_req_full(&mut s2));
+            let err2 = r#"{"error":{"message":"Unknown field stream_options is not supported"}}"#;
+            s2.write_all(
+                format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err2.len(), err2).as_bytes()
+            ).unwrap();
+            drop(s2);
+
+            // 3) Succeed!
+            let (mut s3, _) = listener.accept().unwrap();
+            cap_w.lock().unwrap().push(read_req_full(&mut s3));
+            let sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"adapted\"}}]}\n\ndata: [DONE]\n\n";
+            s3.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}").as_bytes()
+            ).unwrap();
+            drop(s3);
+        });
+
+        let mut cfg =
+            OpenAiCompatConfig::new("", format!("http://127.0.0.1:{port}"), "custom-model");
+        cfg.max_tokens = Some(1024);
+        let provider = OpenAiCompatProvider::new(cfg).unwrap();
+        let stream = provider
+            .chat_stream(&[Message::user("hi")], &[], &ChatOptions::default())
+            .await
+            .expect("adaptive 400 retries should succeed seamlessly");
+        let events: Vec<StreamEvent> = stream.collect().await;
+        let _ = handle.join();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "adapted")));
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(
+            !reqs[0].to_lowercase().contains("authorization: bearer"),
+            "empty api_key must omit Authorization header"
+        );
+        assert!(reqs[0].contains("\"max_tokens\""));
+        assert!(reqs[1].contains("\"max_completion_tokens\""));
+        assert!(!reqs[2].contains("\"stream_options\""));
     }
 }

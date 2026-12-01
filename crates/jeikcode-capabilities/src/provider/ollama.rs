@@ -13,7 +13,7 @@
 //!     decoder emits [`StreamEvent::ToolCall`] directly (no buffering).
 //!   - THINKING (`message.thinking`, for thinking models) is PLAIN TEXT with no signature
 //!     — like the OpenAI `reasoning_content` path — so it maps to
-//!     [`StreamEvent::Reasoning`] only (never `ReasoningSignature`).
+//!     [`StreamEvent::Reasoning`] only (never `ReasoningItem`).
 //!   - Usage is on the final `done:true` line (`prompt_eval_count` / `eval_count`); auth
 //!     is typically NONE (local), with an OPTIONAL bearer for a fronting proxy.
 //!   - PREFIX BYTE-STABILITY: the body is built from a BTreeMap-backed `Map` with no
@@ -61,6 +61,12 @@ pub struct OllamaConfig {
     /// Disable TLS certificate verification (self-signed / internal gateways).
     /// Mirrors core's `ProviderConfig::skip_tls_verify`. Default false.
     pub skip_tls_verify: bool,
+    /// 稳定的配置/端点身份标识，用于构造 `ollama:<identity>::<model>` 作用域。
+    pub provider_identity: Option<String>,
+    /// 通用自定义 HTTP Header。
+    pub extra_headers: Option<std::collections::BTreeMap<String, String>>,
+    /// 通用自定义请求体顶层合并字段。
+    pub extra_body: Option<Value>,
 }
 
 impl OllamaConfig {
@@ -78,6 +84,9 @@ impl OllamaConfig {
             retry: RetryPolicy::default(),
             user_agent: None,
             skip_tls_verify: false,
+            provider_identity: None,
+            extra_headers: None,
+            extra_body: None,
         }
     }
 }
@@ -125,6 +134,15 @@ impl LlmProvider for OllamaProvider {
         true
     }
 
+    fn provider_scope(&self) -> String {
+        super::build_provider_scope(
+            "ollama",
+            self.cfg.provider_identity.as_deref(),
+            &self.cfg.base_url,
+            &self.cfg.model,
+        )
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         let _ = self.session_id.set(session_id.to_string());
     }
@@ -155,6 +173,7 @@ impl LlmProvider for OllamaProvider {
             &body,
             &api_key,
             &session_id,
+            self.cfg.extra_headers.as_ref(),
             &policy,
             rate_limit_retry_owner,
             open_timeout,
@@ -244,12 +263,14 @@ impl LlmProvider for OllamaProvider {
 
 /// Open one `/api/chat` stream, retrying the OPEN (transient status / transport)
 /// per `policy`. Shared by the initial open and the mid-stream re-open.
+#[allow(clippy::too_many_arguments)]
 async fn open_stream(
     client: &reqwest::Client,
     url: &str,
     body: &Value,
     api_key: &str,
     session_id: &str,
+    extra_headers: Option<&std::collections::BTreeMap<String, String>>,
     policy: &RetryPolicy,
     rate_limit_retry_owner: jeikcode_kernel::provider::RateLimitRetryOwner,
     open_timeout: Duration,
@@ -257,11 +278,12 @@ async fn open_stream(
     let mut attempt = 1u32;
     loop {
         let mut req = client.post(url).json(body);
-        if !api_key.is_empty() {
-            req = req.bearer_auth(api_key);
+        if !api_key.trim().is_empty() {
+            req = req.bearer_auth(api_key.trim());
         }
         // Stable session id → gateway prefix-cache affinity. Empty ⇒ omitted.
         req = super::apply_session_affinity(req, session_id);
+        req = super::apply_extra_headers(req, extra_headers);
         match super::retry::send_with_ttfb(req, open_timeout).await {
             super::retry::OpenSend::Timeout => {
                 if attempt < policy.max_attempts {
@@ -461,7 +483,9 @@ fn build_request_body(
             .collect();
         body.insert("tools".into(), json!(t));
     }
-    Value::Object(body)
+    let mut val = Value::Object(body);
+    super::merge_extra_body(&mut val, cfg.extra_body.as_ref());
+    val
 }
 
 fn effort_str(e: &ReasoningEffort) -> &str {
@@ -836,7 +860,7 @@ mod tests {
         ev.iter()
             .map(|e| match e {
                 StreamEvent::Reasoning(_) => "reason",
-                StreamEvent::ReasoningSignature { .. } => "reasonsig",
+                StreamEvent::ReasoningItem { .. } => "reasonsig",
                 StreamEvent::TextDelta(_) => "text",
                 StreamEvent::ToolCall(_) => "tool",
                 StreamEvent::ToolCallDelta { .. } => "tooldelta",

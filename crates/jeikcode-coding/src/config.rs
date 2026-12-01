@@ -251,6 +251,8 @@ pub struct CodingAgentConfig {
     pub skip_tls_verify: bool,
     /// Explicit reasoning model boolean; `Some(true)` ⇒ Include, `Some(false)` ⇒ Exclude.
     pub reasoning_model: Option<bool>,
+    /// 通用协议兼容旋钮（面向无内置预设的第三方网关与自建代理）。
+    pub compat: jeikcode_config::config::provider::ProviderCompatOptions,
     /// Whether the active model should receive image bytes on the wire
     /// (OpenAI `image_url` / Anthropic base64). Resolved from config
     /// `supports_vision` + protocol defaults (see
@@ -315,6 +317,7 @@ pub struct CodingRuntimeConfig {
     pub thinking_type: Option<String>,
     pub thinking_keep: Option<String>,
     pub reasoning_model: Option<bool>,
+    pub compat: jeikcode_config::config::provider::ProviderCompatOptions,
     pub dangerously_skip_permissions: bool,
     pub interactive: bool,
     pub keep_interrupted_context: bool,
@@ -419,6 +422,7 @@ impl CodingRuntimeConfig {
             thinking_type: r.and_then(|r| r.thinking_type.clone()),
             thinking_keep: r.and_then(|r| r.thinking_keep.clone()),
             reasoning_model: r.and_then(|r| r.reasoning_model),
+            compat: r.map(|r| r.compat.clone()).unwrap_or_default(),
             dangerously_skip_permissions,
             interactive,
             keep_interrupted_context: config.keep_interrupted_context,
@@ -503,6 +507,7 @@ impl CodingRuntimeConfig {
         config.thinking_type = self.thinking_type.clone();
         config.thinking_keep = self.thinking_keep.clone();
         config.reasoning_model = self.reasoning_model;
+        config.compat = self.compat.clone();
         config.user_agent = self.user_agent.clone();
         config.skip_tls_verify = self.skip_tls_verify;
         config.supports_vision = self.supports_vision;
@@ -558,6 +563,7 @@ pub fn apply_provider_config(
     config.thinking_type = provider.thinking_type.clone();
     config.thinking_keep = provider.thinking_keep.clone();
     config.reasoning_model = provider.reasoning_model;
+    config.compat = provider.compat.clone();
     config.user_agent = provider.user_agent.clone();
     config.skip_tls_verify = provider.skip_tls_verify;
     config.supports_vision = provider.accepts_images();
@@ -874,6 +880,7 @@ impl CodingAgentConfig {
             user_agent: None,
             skip_tls_verify: false,
             reasoning_model: None,
+            compat: Default::default(),
             // Opt-in multimodal (matches resolve_supports_vision protocol default).
             // Callers that load from config overwrite this via `accepts_images()`.
             supports_vision: false,

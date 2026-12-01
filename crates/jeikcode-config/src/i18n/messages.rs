@@ -1823,6 +1823,10 @@ pub enum Msg<'a> {
         round: u32,
         attempt: u32,
     },
+    /// Upstream rejected historical cross-model reasoning/signature payload; stripping and retrying.
+    AgentReasoningCompatFallback,
+    /// Stripped retry succeeded; foreign reasoning isolated for current model without modifying history.
+    AgentReasoningCompatRecovered,
     /// Stream went byte-idle; reconnecting.
     AgentStreamReconnecting {
         attempt: u32,

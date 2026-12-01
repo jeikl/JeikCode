@@ -1135,8 +1135,8 @@ async fn no_reasoning_stream_stores_none() {
 }
 
 // SIGNED reasoning: a thinking-block provider streams text deltas PLUS a
-// `ReasoningSignature` boundary per block. The kernel finalizes one
-// `ReasoningBlock { text, opaque, provider }` per signature (text = the deltas since
+// `ReasoningItem` boundary per block. The kernel finalizes one
+// `ReasoningBlock { text, opaque, provider, ... }` per signature (text = the deltas since
 // the previous block), IN ORDER, while the flat `reasoning` still accumulates ALL
 // text (back-compat). A redacted block (signature with no preceding text) yields a
 // block with empty `text`.
@@ -1146,28 +1146,36 @@ async fn signed_reasoning_blocks_are_finalized_per_signature_in_order() {
     let reg = ToolRegistry::new();
     let provider = Arc::new(MockProvider::new(vec![vec![
         StreamEvent::Reasoning("plan A".into()),
-        StreamEvent::ReasoningSignature {
-            opaque: "sigA".into(),
+        StreamEvent::ReasoningItem {
+            text: None,
+            opaque: Some("sigA".into()),
             provider: "anthropic".into(),
             id: None,
+            raw_item: None,
         },
         StreamEvent::Reasoning("plan B".into()),
-        StreamEvent::ReasoningSignature {
-            opaque: "sigB".into(),
+        StreamEvent::ReasoningItem {
+            text: None,
+            opaque: Some("sigB".into()),
             provider: "anthropic".into(),
             id: None,
+            raw_item: None,
         },
         // a redacted block: signature with no preceding text.
-        StreamEvent::ReasoningSignature {
-            opaque: "redacted".into(),
+        StreamEvent::ReasoningItem {
+            text: None,
+            opaque: Some("redacted".into()),
             provider: "anthropic".into(),
             id: None,
+            raw_item: None,
         },
         StreamEvent::Reasoning("plan C".into()),
-        StreamEvent::ReasoningSignature {
-            opaque: "encC".into(),
+        StreamEvent::ReasoningItem {
+            text: None,
+            opaque: Some("encC".into()),
             provider: "openai-responses".into(),
             id: Some("rs_c".into()),
+            raw_item: None,
         },
         StreamEvent::TextDelta("done".into()),
         StreamEvent::Done { truncated: false },
@@ -1214,24 +1222,32 @@ async fn signed_reasoning_blocks_are_finalized_per_signature_in_order() {
                 opaque: Some("sigA".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: None,
+                rejected_for: Vec::new(),
             },
             ReasoningBlock {
                 text: "plan B".into(),
                 opaque: Some("sigB".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: None,
+                rejected_for: Vec::new(),
             },
             ReasoningBlock {
                 text: String::new(),
                 opaque: Some("redacted".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: None,
+                rejected_for: Vec::new(),
             },
             ReasoningBlock {
                 text: "plan C".into(),
                 opaque: Some("encC".into()),
                 provider: Some("openai-responses".into()),
                 id: Some("rs_c".into()),
+                raw_item: None,
+                rejected_for: Vec::new(),
             },
         ],
         "one ReasoningBlock finalized per signature, in order"

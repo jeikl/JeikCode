@@ -152,6 +152,10 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("{round}라운드에서 컨텍스트가 초과되었습니다(시도 {attempt}회). 압축 후 재시도합니다").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "현재 모델이 이전 타 모델의 추론 기록을 거부하여 호환되지 않는 블록을 제외하고 재시도합니다".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "이 모델에 대해 호환되지 않는 이전 추론 기록을 분리하고 요청을 복구했습니다(원본 기록은 유지됨)".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("스트림 유휴 시간 초과 — 다시 연결 중({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "응답이 길이 제한으로 잘렸습니다: finish_reason=length".into(),

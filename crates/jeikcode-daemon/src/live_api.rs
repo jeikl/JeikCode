@@ -988,6 +988,9 @@ pub(crate) fn chat_runtime_config(
         // WebUI/daemon projection is intentionally deferred; avoid a hidden
         // auxiliary model request until that driver renders the suggestion.
         next_prompt_suggestions: false,
+        compat: p
+            .map(|provider| provider.compat.clone())
+            .unwrap_or_default(),
         pricing: p.and_then(|provider| {
             jeikcode_coding::resolve_provider_pricing(provider_name, provider)
         }),

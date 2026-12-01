@@ -152,6 +152,10 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Переполнение контекста на раунде {round} (попытка {attempt}); выполняется сжатие и повтор").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "Текущая модель отклонила историю рассуждений от другой модели; исключаем несовместимые блоки и повторяем запрос".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Запрос восстановлен после изоляции несовместимых рассуждений для этой модели (исходная история сохранена)".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Тайм-аут простоя потока — переподключение ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Ответ обрезан по лимиту длины: finish_reason=length".into(),

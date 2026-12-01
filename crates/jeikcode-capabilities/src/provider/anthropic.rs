@@ -12,7 +12,7 @@
 //!   - THINKING is signed: each `thinking` block carries an opaque `signature` that MUST
 //!     be echoed back VERBATIM next turn. The decoder emits the thinking text as
 //!     [`StreamEvent::Reasoning`] (live + flat `Message.reasoning`) and the signature as
-//!     [`StreamEvent::ReasoningSignature`] at `content_block_stop`; the kernel stores one
+//!     [`StreamEvent::ReasoningItem`] at `content_block_stop`; the kernel stores one
 //!     [`ReasoningBlock`](jeikcode_kernel::message::ReasoningBlock) per block, which this
 //!     adapter replays as signed `thinking`/`redacted_thinking` content next request.
 //!   - `system` is a TOP-LEVEL request field (not a message role); `max_tokens` is
@@ -22,7 +22,8 @@
 //!     `Map` (sorted on serialize) with no timestamps/uuids, so the same
 //!     `(system, messages, tools)` always serialize identically.
 
-use super::reasoning::{ReasoningPolicy, REASONING_PLACEHOLDER};
+use super::openai_compat::SwappableClient;
+use super::reasoning::ReasoningPolicy;
 use super::retry::{self, RetryPolicy};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -32,7 +33,11 @@ use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolC
 use jeikcode_kernel::stream::{ProviderError, StreamEvent, TokenUsage};
 use jeikcode_kernel::tool::{ToolCall, ToolDef};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
+
+const LEGACY_ANTHROPIC_PROVIDER: &str = "anthropic";
+const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 
 // ---------------------------------------------------------------------------
 // Config + provider
@@ -94,6 +99,16 @@ pub struct AnthropicConfig {
     /// Disable TLS certificate verification (self-signed / internal gateways).
     /// Mirrors core's `ProviderConfig::skip_tls_verify`. Default false.
     pub skip_tls_verify: bool,
+    /// 稳定的配置/端点身份标识，用于构造 `anthropic:<identity>::<model>` 作用域。
+    pub provider_identity: Option<String>,
+    /// 鉴权模式：`"x-api-key"`（默认）| `"bearer"` | `"both"` | `"none"`。
+    pub auth_mode: Option<String>,
+    /// 工具参数 Schema 投影方言覆盖。
+    pub tool_schema_sanitizer: Option<String>,
+    /// 通用自定义 HTTP Header。
+    pub extra_headers: Option<BTreeMap<String, String>>,
+    /// 通用自定义请求体顶层合并字段。
+    pub extra_body: Option<Value>,
 }
 
 impl AnthropicConfig {
@@ -122,6 +137,11 @@ impl AnthropicConfig {
             retry: RetryPolicy::default(),
             user_agent: None,
             skip_tls_verify: false,
+            provider_identity: None,
+            auth_mode: None,
+            tool_schema_sanitizer: None,
+            extra_headers: None,
+            extra_body: None,
         }
     }
 }
@@ -129,7 +149,7 @@ impl AnthropicConfig {
 pub struct AnthropicProvider {
     cfg: AnthropicConfig,
     policy: ReasoningPolicy,
-    client: reqwest::Client,
+    client: std::sync::Arc<SwappableClient>,
     url: String,
     /// Stable per-conversation id bound ONCE by the kernel; see the field on
     /// `OpenAiCompatProvider`. `OnceLock` — constant for the provider's life.
@@ -137,12 +157,24 @@ pub struct AnthropicProvider {
     session_id: std::sync::OnceLock<String>,
 }
 
+fn anthropic_provider_scope(cfg: &AnthropicConfig) -> String {
+    super::build_provider_scope(
+        "anthropic",
+        cfg.provider_identity.as_deref(),
+        &cfg.base_url,
+        &cfg.model,
+    )
+}
+
 impl AnthropicProvider {
     pub fn resolve_policy(cfg: &AnthropicConfig) -> ReasoningPolicy {
         cfg.reasoning_policy.unwrap_or_else(|| {
             if cfg.reasoning_model == Some(false) {
                 ReasoningPolicy::Exclude
-            } else if cfg.thinking {
+            } else if cfg.thinking
+                || cfg.thinking_enabled == Some(true)
+                || cfg.reasoning_model == Some(true)
+            {
                 ReasoningPolicy::Include
             } else {
                 ReasoningPolicy::derive(&cfg.model, &cfg.base_url)
@@ -153,13 +185,13 @@ impl AnthropicProvider {
     pub fn new(cfg: AnthropicConfig) -> Result<Self, ProviderError> {
         let policy = Self::resolve_policy(&cfg);
         let url = messages_endpoint_url(&cfg.base_url);
-        let client = super::openai_compat::shared_provider_http_client(
+        let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
+        let client = std::sync::Arc::new(SwappableClient::new_shared(
             cfg.connect_timeout,
             cfg.skip_tls_verify,
             cfg.user_agent.clone(),
-            jeikcode_config::tls::should_cap_url(&url),
-            false,
-        )?;
+            initial_tls12,
+        )?);
         Ok(Self {
             cfg,
             policy,
@@ -167,6 +199,10 @@ impl AnthropicProvider {
             url,
             session_id: std::sync::OnceLock::new(),
         })
+    }
+
+    fn scope(&self) -> String {
+        anthropic_provider_scope(&self.cfg)
     }
 }
 
@@ -184,6 +220,10 @@ impl LlmProvider for AnthropicProvider {
         self.policy == ReasoningPolicy::Exclude
     }
 
+    fn provider_scope(&self) -> String {
+        self.scope()
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         let _ = self.session_id.set(session_id.to_string());
     }
@@ -194,6 +234,7 @@ impl LlmProvider for AnthropicProvider {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+        let scope = self.scope();
         let body = build_request_body(
             &self.cfg.model,
             messages,
@@ -204,14 +245,13 @@ impl LlmProvider for AnthropicProvider {
         );
         super::wire_dump_request(&self.cfg.model, &body); // byte-level dump (JEIKCODE_WIRE_DUMP=1)
 
-        // Open the stream. A hard failure here returns `Err` so the kernel's
-        // agent-layer open retry still applies.
         let policy = self.cfg.retry.clone();
         let client = self.client.clone();
         let url = self.url.clone();
         let api_key = self.cfg.api_key.clone();
         let anthropic_version = self.cfg.anthropic_version.clone();
-        // Snapshot the session id once; reused across the open and any mid-stream reopen.
+        let auth_mode = self.cfg.auth_mode.clone();
+        let extra_headers = self.cfg.extra_headers.clone();
         let session_id = self.session_id.get().cloned().unwrap_or_default();
         let idle = self.cfg.idle_timeout;
         let open_timeout = self.cfg.open_timeout;
@@ -222,6 +262,8 @@ impl LlmProvider for AnthropicProvider {
             &body,
             &api_key,
             &anthropic_version,
+            auth_mode.as_deref(),
+            extra_headers.as_ref(),
             &session_id,
             &policy,
             rate_limit_retry_owner,
@@ -230,12 +272,9 @@ impl LlmProvider for AnthropicProvider {
         .await?;
 
         let s = async_stream::stream! {
-            // A body that dies before replay-sensitive output reaches the consumer is
-            // safe to redo wholesale. Metadata may repeat; content and tool data may not.
-            // 重试调度已统一到内核；本层只发一次流并上报失败分类。
             let resp = resp;
             loop {
-                let mut dec = AnthropicSseDecoder::new();
+                let mut dec = AnthropicSseDecoder::with_scope(scope.clone());
                 let mut emitted_replay_sensitive = false;
                 let mut pending_metadata = Vec::new();
                 let byte_stream = resp.bytes_stream();
@@ -295,7 +334,7 @@ impl LlmProvider for AnthropicProvider {
                                     for metadata in pending_metadata.drain(..) { yield metadata; }
                                 }
                                 emitted_replay_sensitive |= retry::is_replay_sensitive_event(&ev);
-                                if matches!(ev, StreamEvent::Done { .. }) {
+                                if matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_)) {
                                     saw_done = true;
                                 }
                                 yield ev;
@@ -311,31 +350,103 @@ impl LlmProvider for AnthropicProvider {
     }
 }
 
+/// 根据请求体与自定义头构造 `anthropic-beta` 头（启用 thinking 时注入 `interleaved-thinking-2025-05-14`）。
+fn resolve_anthropic_beta_header(
+    body: &Value,
+    extra_headers: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
+    let thinking_active = body
+        .get("thinking")
+        .and_then(|t| t.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|ty| ty == "enabled" || ty == "adaptive");
+    let user_beta = extra_headers.and_then(|h| {
+        h.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
+    match (thinking_active, user_beta) {
+        (true, Some(u)) => {
+            if u.contains(INTERLEAVED_THINKING_BETA) {
+                Some(u)
+            } else {
+                Some(format!("{u},{INTERLEAVED_THINKING_BETA}"))
+            }
+        }
+        (true, None) => Some(INTERLEAVED_THINKING_BETA.to_string()),
+        (false, Some(u)) => Some(u),
+        (false, None) => None,
+    }
+}
+
+fn apply_anthropic_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    api_key: &str,
+    auth_mode: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return req;
+    }
+    let mode = auth_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("x-api-key")
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "bearer" => {
+            req = req.bearer_auth(trimmed);
+        }
+        "both" => {
+            req = req.header("x-api-key", trimmed).bearer_auth(trimmed);
+        }
+        "none" => {}
+        _ => {
+            req = req.header("x-api-key", trimmed);
+        }
+    }
+    req
+}
+
 /// Open one `/v1/messages` stream, retrying the OPEN (transient status /
-/// transport) per `policy`. Shared by the initial open and the mid-stream
-/// re-open so both paths behave identically.
+/// transport) per `policy`.
+#[allow(clippy::too_many_arguments)]
 async fn open_stream(
-    client: &reqwest::Client,
+    client: &SwappableClient,
     url: &str,
     body: &Value,
     api_key: &str,
     anthropic_version: &str,
+    auth_mode: Option<&str>,
+    extra_headers: Option<&BTreeMap<String, String>>,
     session_id: &str,
     policy: &RetryPolicy,
     rate_limit_retry_owner: jeikcode_kernel::provider::RateLimitRetryOwner,
     open_timeout: Duration,
 ) -> Result<reqwest::Response, ProviderError> {
     let mut attempt = 1u32;
+    let mut tls12_probe = false;
     loop {
-        let mut req = client
+        let http = client.get();
+        let mut req = http
             .post(url)
-            .header("x-api-key", api_key)
             .header("anthropic-version", anthropic_version)
             .json(body);
-        // Stable session id → gateway prefix-cache affinity. Empty ⇒ omitted.
+        req = apply_anthropic_auth_headers(req, api_key, auth_mode);
+        if let Some(beta) = resolve_anthropic_beta_header(body, extra_headers) {
+            req = req.header("anthropic-beta", beta);
+        }
+        if let Some(headers) = extra_headers {
+            for (k, v) in headers {
+                let key = k.trim();
+                if !key.is_empty() && !key.eq_ignore_ascii_case("anthropic-beta") {
+                    req = req.header(key, v.as_str());
+                }
+            }
+        }
         req = super::apply_session_affinity(req, session_id);
-        // TTFB watchdog for THIS attempt (mirrors openai_compat): bounds only the
-        // silent-gateway wait, never a slow streaming body.
+        let was_capped = tls12_probe || jeikcode_config::tls::should_cap_url(url);
         let send = match retry::send_with_ttfb(req, open_timeout).await {
             retry::OpenSend::Timeout => {
                 if attempt < policy.max_attempts {
@@ -350,6 +461,10 @@ async fn open_stream(
         };
         match send {
             Ok(resp) => {
+                if tls12_probe {
+                    jeikcode_config::tls::latch_managed_tls12();
+                    tls12_probe = false;
+                }
                 let code = resp.status().as_u16();
                 if !resp.status().is_success() {
                     if retry::should_retry_open_status(code, rate_limit_retry_owner)
@@ -361,17 +476,11 @@ async fn open_stream(
                         attempt += 1;
                         continue;
                     }
-                    // Capture the real `Retry-After` BEFORE `text()` consumes `resp` — the
-                    // authoritative rate-limit countdown for the self-heal (vs scraping text).
                     let retry_after_secs =
                         retry::parse_retry_after(resp.headers()).map(|d| d.as_secs());
                     let text = resp.text().await.unwrap_or_default();
-                    let envelope = serde_json::from_str::<serde_json::Value>(&text).ok();
-                    let err_obj = envelope.as_ref().and_then(|v| v.get("error"));
-                    let detail = err_obj
-                        .map(parse_error_obj)
-                        .unwrap_or_else(|| truncate_msg(&text));
-                    let provider_code = err_obj.and_then(error_type);
+                    let detail = super::extract_http_error_detail(&text);
+                    let provider_code = super::extract_provider_error_code(&text);
                     return Err(ProviderError {
                         retryable: retry::is_retryable_status(code),
                         resumable: false,
@@ -384,9 +493,17 @@ async fn open_stream(
                 return Ok(resp);
             }
             Err(e) => {
-                if retry::is_retryable_reqwest_error(&e) && attempt < policy.max_attempts {
-                    let wait = retry::compute_backoff(attempt, policy);
-                    tokio::time::sleep(wait).await;
+                if super::handle_open_transport_retry(
+                    client,
+                    url,
+                    &e,
+                    attempt,
+                    policy,
+                    was_capped,
+                    &mut tls12_probe,
+                )
+                .await?
+                {
                     attempt += 1;
                     continue;
                 }
@@ -402,14 +519,21 @@ async fn open_stream(
 /// - custom `/vN…` suffix (`/v1`, `/v2`, `/v1beta`, …) → `{base}/messages`
 /// - already ends with `/messages` → used as-is
 fn messages_endpoint_url(base_url: &str) -> String {
-    let base = base_url.trim().trim_end_matches('/');
-    if base.ends_with("/messages") {
-        return base.to_string();
-    }
-    if ends_with_api_version(base) {
+    let (path_raw, query_opt) = match base_url.trim().split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (base_url.trim(), None),
+    };
+    let base = path_raw.trim_end_matches('/');
+    let full = if base.to_ascii_lowercase().ends_with("/messages") {
+        base.to_string()
+    } else if ends_with_api_version(base) {
         format!("{base}/messages")
     } else {
         format!("{base}/v1/messages")
+    };
+    match query_opt {
+        Some(q) if !q.is_empty() => format!("{full}?{q}"),
+        _ => full,
     }
 }
 
@@ -434,11 +558,6 @@ fn ends_with_api_version(base: &str) -> bool {
 // Request building (pure, deterministic)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn is_official_anthropic(base_url: &str) -> bool {
-    let u = base_url.to_ascii_lowercase();
-    u.contains("api.anthropic.com") || u.contains("api.anthropic.test")
-}
-
 /// Build the full Messages API request body. Deterministic: keys come from a
 /// BTreeMap-backed `Map` (sorted on serialize), values are ordered literals.
 fn build_request_body(
@@ -450,40 +569,71 @@ fn build_request_body(
     policy: ReasoningPolicy,
 ) -> Value {
     let mut body = Map::new();
+    let target_scope = anthropic_provider_scope(cfg);
     body.insert("model".into(), json!(model));
     // `max_tokens` is REQUIRED. Per-call override wins; else the cfg default.
-    // This is the kernel-resolved per-request output budget; thinking may shrink
-    // to fit inside it, but must never inflate it.
     let max_tokens = options.max_tokens.unwrap_or(cfg.max_tokens);
     body.insert("max_tokens".into(), json!(max_tokens));
     body.insert("stream".into(), json!(true));
 
-    let is_official = is_official_anthropic(&cfg.base_url);
     let echo_thinking = policy == ReasoningPolicy::Include;
-    let (system_blocks, mut msgs) = format_messages(messages, echo_thinking, is_official);
+    let (system_blocks, mut msgs) =
+        format_messages_for_scope(messages, echo_thinking, &target_scope);
+
+    // 动态 4-breakpoint 缓存预算分配器（Tools -> System[最多2个] -> 末尾消息），确保总计永不超 4。
+    let mut remaining_breakpoints = 4usize;
+
+    let mut tools_payload: Option<Vec<Value>> = None;
+    if !tools.is_empty() {
+        let explicit_family =
+            super::tool_schema::SchemaFamily::from_config(cfg.tool_schema_sanitizer.as_deref());
+        let schema_family = super::tool_schema::family_for(&cfg.model, explicit_family);
+        let mut t: Vec<Value> = tools
+            .iter()
+            .map(|td| {
+                json!({
+                    "name": td.name,
+                    "description": td.description,
+                    "input_schema": super::tool_schema::project(
+                        super::sanitize_schema_for_wire(&td.parameters),
+                        schema_family,
+                    ),
+                })
+            })
+            .collect();
+        if remaining_breakpoints > 0 {
+            if let Some(last) = t.last_mut() {
+                last["cache_control"] = json!({ "type": "ephemeral" });
+                remaining_breakpoints -= 1;
+            }
+        }
+        tools_payload = Some(t);
+    }
+
     if !system_blocks.is_empty() {
-        // Prompt-cache breakpoints: Anthropic allows at most 4 breakpoints per request.
-        // We set cache_control on Block 1 (idx 0) and Block 2 (idx 1).
-        // Along with tools (last tool) and last history message, this precisely utilizes
-        // the 4-breakpoint budget: [Tools, Block 1, Block 2, Last Message].
+        let sys_cap = 2usize.min(remaining_breakpoints);
+        let mut sys_used = 0usize;
         let mut sys_values: Vec<Value> = Vec::with_capacity(system_blocks.len());
-        for (idx, text) in system_blocks.into_iter().enumerate() {
+        for text in system_blocks {
             let mut block = json!({
                 "type": "text",
                 "text": text,
             });
-            if idx == 0 || idx == 1 {
+            if sys_used < sys_cap {
                 block["cache_control"] = json!({ "type": "ephemeral" });
+                sys_used += 1;
             }
             sys_values.push(block);
         }
+        remaining_breakpoints = remaining_breakpoints.saturating_sub(sys_used);
         body.insert("system".into(), json!(sys_values));
     }
-    apply_message_cache_breakpoint(&mut msgs);
+
+    if remaining_breakpoints > 0 {
+        apply_message_cache_breakpoint(&mut msgs);
+    }
     body.insert("messages".into(), json!(msgs));
 
-    // Sampling params are OMITTED unless the embedder opts in for an older Claude.
-    // Opus 4.7+ reject `temperature` (400), and it is incompatible with thinking.
     if cfg.send_sampling_params {
         if let Some(t) = options.temperature {
             body.insert("temperature".into(), json!(t));
@@ -494,7 +644,7 @@ fn build_request_body(
         ToolChoice::Required | ToolChoice::Specific(_)
     );
     match &options.tool_choice {
-        ToolChoice::Auto => {} // omit → byte-identical to "no opinion"
+        ToolChoice::Auto => {}
         ToolChoice::Required => {
             body.insert("tool_choice".into(), json!({ "type": "any" }));
         }
@@ -508,25 +658,18 @@ fn build_request_body(
             body.insert("tool_choice".into(), json!({ "type": "none" }));
         }
     }
-    // Anthropic rejects extended/adaptive thinking combined with forced tool use.
-    // Suppress thinking for this one request; the session config remains unchanged,
-    // so the following round resumes thinking automatically.
     let is_thinking_disabled = super::thinking::is_effort_off(options.reasoning_effort.as_ref())
         || cfg.thinking_type.as_deref() == Some("disabled")
         || cfg.thinking_enabled == Some(false);
 
     let thinking_enabled = (cfg.thinking || policy == ReasoningPolicy::Include) && !forces_tool_use;
 
-    // Claude 4.7+ requires adaptive thinking; older models keep the manual
-    // `enabled + budget_tokens` shape. The model generation wins over a stale
-    // `thinking_type = "enabled"` so a 4.7+ request never 400s.
     let adaptive = matches!(
         super::thinking::anthropic_family(model),
         super::thinking::ThinkingFamily::AnthropicAdaptive
     ) || cfg.thinking_type.as_deref() == Some("adaptive");
 
     if is_thinking_disabled {
-        // Official shape: the disabled variant carries no `budget_tokens`.
         body.insert("thinking".into(), json!({ "type": "disabled" }));
     } else if thinking_enabled {
         if adaptive {
@@ -537,8 +680,6 @@ fn build_request_body(
             options.reasoning_effort.as_ref(),
             max_tokens,
         ) {
-            // The budget is a DOWNSTREAM constraint: it shrinks to leave
-            // `MIN_ANSWER_TOKENS`, but `max_tokens` is never expanded.
             body.insert(
                 "thinking".into(),
                 json!({
@@ -548,9 +689,6 @@ fn build_request_body(
             );
         }
     }
-    // Adaptive models steer depth through `output_config.effort`; legacy models
-    // use the budget itself. Keep the effort sideband even when forced tool use
-    // suppresses the `thinking` block for one request.
     if !is_thinking_disabled && adaptive {
         if let Some(effort) = super::openai_compat::resolve_wire_effort(model, options) {
             if !effort.eq_ignore_ascii_case("off") && !effort.eq_ignore_ascii_case("none") {
@@ -558,29 +696,12 @@ fn build_request_body(
             }
         }
     }
-    if !tools.is_empty() {
-        let mut t: Vec<Value> = tools
-            .iter()
-            .map(|td| {
-                json!({
-                    "name": td.name,
-                    "description": td.description,
-                    "input_schema": super::tool_schema::project(
-                        super::sanitize_schema_for_wire(&td.parameters),
-                        super::tool_schema::family_for(&cfg.model, None),
-                    ),
-                })
-            })
-            .collect();
-        // Prompt-cache breakpoint #2: frozen tool schemas (last tool). Anthropic
-        // allows 4 breakpoints; system + tools + last history message is the
-        // Claude-Code layout that keeps prefix hits across tool-loop rounds.
-        if let Some(last) = t.last_mut() {
-            last["cache_control"] = json!({ "type": "ephemeral" });
-        }
+    if let Some(t) = tools_payload {
         body.insert("tools".into(), json!(t));
     }
-    Value::Object(body)
+    let mut val = Value::Object(body);
+    super::merge_extra_body(&mut val, cfg.extra_body.as_ref());
+    val
 }
 
 /// Mark the last user/assistant content block as a cache breakpoint so the next
@@ -591,6 +712,9 @@ fn apply_message_cache_breakpoint(messages: &mut [Value]) {
     };
     match last.get_mut("content") {
         Some(Value::String(text)) => {
+            if text.is_empty() {
+                return;
+            }
             let text = text.clone();
             last["content"] = json!([{
                 "type": "text",
@@ -609,61 +733,84 @@ fn apply_message_cache_breakpoint(messages: &mut [Value]) {
     }
 }
 
-/// Split kernel messages into the Anthropic top-level `system` text blocks (all non-empty
-/// System messages) and the wire `messages[]` (User/Assistant/Tool mapped to content
-/// blocks; consecutive Tool results folded into one `user` message).
-fn format_messages(
+fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
+    block
+        .raw_item
+        .as_ref()
+        .and_then(|v| v.get("kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| matches!(k, "text_signature" | "tool_signature" | "media_signature"))
+}
+
+/// Split kernel messages into the Anthropic top-level `system` text blocks (leading
+/// System messages only; mid-conversation System lowers into `<system-update>` user blocks
+/// in chronological order) and the wire `messages[]`.
+fn format_messages_for_scope(
     messages: &[Message],
     echo_thinking: bool,
-    is_official: bool,
+    target_scope: &str,
 ) -> (Vec<String>, Vec<Value>) {
-    // Leading System messages lift to the top-level `system` block array. Anthropic has no
-    // system message ROLE on the wire.
-    let system_blocks: Vec<String> = messages
-        .iter()
-        .filter(|m| m.role == Role::System)
-        .map(|m| m.text.trim())
-        .filter(|t| !t.is_empty())
-        .map(|s| s.to_string())
-        .collect();
+    // 清洗全部 tool_use.id / tool_result.tool_use_id 至 `^[a-zA-Z0-9_-]+$` 并保持配对一致。
+    let id_map = super::scrub_tool_call_id_map(messages, super::ToolIdScrubMode::Anthropic);
 
+    let mut system_blocks: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut seen_non_system = false;
     let mut i = 0;
     while i < messages.len() {
         let m = &messages[i];
         match m.role {
-            Role::System => {} // lifted above
+            Role::System => {
+                let trimmed = m.text.trim();
+                if !trimmed.is_empty() {
+                    if !seen_non_system {
+                        system_blocks.push(trimmed.to_string());
+                    } else {
+                        // 对话中途出现的 System 保序下沉为 `<system-update>` user 消息，
+                        // 不破坏前序 system Prompt Cache。
+                        out.push(json!({
+                            "role": "user",
+                            "content": super::wrap_system_update(trimmed),
+                        }));
+                    }
+                }
+                i += 1;
+                continue;
+            }
             Role::User => {
-                out.push(format_user_message(m));
+                seen_non_system = true;
+                if let Some(user_msg) = format_user_message(m) {
+                    out.push(user_msg);
+                }
                 i += 1;
                 continue;
             }
             Role::Assistant => {
-                // An empty model round (failed / interrupted stream that persisted nothing
-                // replayable) is dropped instead of becoming `content:""` — Anthropic rejects
-                // empty content, and dropping it keeps the surrounding user turns adjacent so
-                // `merge_consecutive_user` reconstructs one user block (the lost reply never
-                // happened).
-                if let Some(msg) = format_assistant_message(m, echo_thinking, is_official) {
+                if let Some(msg) = format_assistant_message(m, echo_thinking, target_scope, &id_map)
+                {
+                    seen_non_system = true;
                     out.push(msg);
                 }
                 i += 1;
                 continue;
             }
             Role::Tool => {
-                // Fold the CONSECUTIVE run of tool results into ONE user message — the
-                // typical shape after an assistant fired N parallel tool calls.
+                seen_non_system = true;
                 let mut blocks: Vec<Value> = Vec::new();
                 while i < messages.len() && messages[i].role == Role::Tool {
                     let tr = &messages[i];
-                    if let Some(id) = tr.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
-                        let model_content = super::strip_tool_result_diff_for_model(&tr.text);
-                        blocks.push(json!({
-                            "type": "tool_result",
-                            "tool_use_id": id,
-                            "content": model_content,
-                            "is_error": tr.is_error,
-                        }));
+                    if let Some(raw_id) = tr.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
+                        let mapped_id = id_map.get(raw_id).map(String::as_str).unwrap_or(raw_id);
+                        let model_content = super::normalize_tool_result_text_for_wire(&tr.text);
+                        let mut block = Map::new();
+                        block.insert("type".into(), json!("tool_result"));
+                        block.insert("tool_use_id".into(), json!(mapped_id));
+                        block.insert("content".into(), json!(model_content));
+                        // 仅在出错时输出 `is_error: true`，成功时省略冗余字段（对齐 OpenCode）。
+                        if tr.is_error {
+                            block.insert("is_error".into(), json!(true));
+                        }
+                        blocks.push(Value::Object(block));
                     }
                     i += 1;
                 }
@@ -673,14 +820,7 @@ fn format_messages(
                 continue;
             }
         }
-        i += 1;
     }
-    // Anthropic requires STRICTLY ALTERNATING user/assistant roles. Several kernel shapes
-    // produce adjacent user messages on the wire: a tool-result run folds into a user
-    // message that an injected `<system-reminder>` tail then follows; a post-compaction
-    // history places a synthetic-summary user beside the real user; multiple tail hooks
-    // stack. Merge every consecutive `role:"user"` run into one (others — OpenAI/Ollama —
-    // tolerate adjacency, so they don't need this).
     let out = merge_consecutive_user(out);
     (system_blocks, out)
 }
@@ -711,9 +851,6 @@ fn merge_consecutive_user(messages: Vec<Value>) -> Vec<Value> {
 }
 
 /// Combine two user `content` values into ONE array of blocks.
-/// Each user message preserves its discrete block boundary (e.g. project instructions
-/// as the first block and user input as the second block), adhering to cache stability
-/// and block-level compaction protection.
 fn merge_user_content(a: Value, b: Value) -> Value {
     let mut blocks = content_to_blocks(a);
     blocks.extend(content_to_blocks(b));
@@ -723,20 +860,21 @@ fn merge_user_content(a: Value, b: Value) -> Value {
 fn content_to_blocks(content: Value) -> Vec<Value> {
     match content {
         Value::Array(arr) => arr,
-        Value::String(s) if !s.is_empty() => vec![json!({ "type": "text", "text": s })],
+        Value::String(s) if !s.trim().is_empty() => vec![json!({ "type": "text", "text": s })],
         _ => vec![],
     }
 }
 
-/// A `user` message. Text-only → `content` is a STRING (prefix-cache parity with the
-/// no-block path); with images → an array of text + base64 `image` blocks.
-fn format_user_message(m: &Message) -> Value {
+/// A `user` message. 严禁发出 `"content": ""` 空用户消息（Anthropic 必报 400）；
+/// 纯空白且无图片时返回 `None` 跳过。
+fn format_user_message(m: &Message) -> Option<Value> {
     let text = crate::reminder::unwrap_strong_reminders(&m.text);
+    let has_text = !text.trim().is_empty();
     if m.images.is_empty() {
-        return json!({ "role": "user", "content": text });
+        return has_text.then(|| json!({ "role": "user", "content": text }));
     }
     let mut parts: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
-    if !text.is_empty() {
+    if has_text {
         parts.push(json!({ "type": "text", "text": text }));
     }
     for img in &m.images {
@@ -760,105 +898,103 @@ fn format_user_message(m: &Message) -> Value {
         }));
     }
     if parts.is_empty() {
-        json!({ "role": "user", "content": text })
+        has_text.then(|| json!({ "role": "user", "content": text }))
     } else {
-        json!({ "role": "user", "content": parts })
+        Some(json!({ "role": "user", "content": parts }))
     }
 }
 
 /// An `assistant` message. Plain text (no tool calls, no echoed thinking) → `content`
-/// STRING. Otherwise an ARRAY in Anthropic's required order: signed thinking blocks
+/// STRING. Otherwise an ARRAY in Anthropic's required order: thinking blocks
 /// (only when `echo_thinking`), then the text block, then `tool_use` blocks.
-/// `None` when the message carries nothing for the wire (a lost reply).
-fn format_assistant_message(m: &Message, echo_thinking: bool, is_official: bool) -> Option<Value> {
-    // Empty model round (failed / interrupted stream that persisted nothing
-    // replayable). Drop it BEFORE thinking synthesis: on a third-party gateway
-    // `echo_thinking` would otherwise turn the stored reasoning into a
-    // thinking-only assistant turn, which strict gateways reject ("content or
-    // tool_calls must be set"). A tool-loop round always carries tool_calls, so
-    // dropping a text-less/tool-less message never breaks signature replay.
-    if m.text.is_empty() && m.tool_calls.is_empty() {
+/// 彻底移除 `is_official_anthropic` 静态豁免与盲插 `REASONING_PLACEHOLDER`：
+/// 同源按 `raw_item["type"]` 原样还包，跨源按可读文本乐观转译，由内核 400 自愈兜底。
+fn format_assistant_message(
+    m: &Message,
+    echo_thinking: bool,
+    target_scope: &str,
+    id_map: &HashMap<String, String>,
+) -> Option<Value> {
+    let has_text = !m.text.trim().is_empty();
+    if !has_text && m.tool_calls.is_empty() {
         return None;
     }
     let mut parts: Vec<Value> = Vec::new();
     let mut has_thinking_blocks = false;
 
     if echo_thinking {
-        if is_official {
-            // Echo a signed thinking block back ONLY if THIS provider produced it. An opaque
-            // token is PROVIDER-BOUND — replaying another vendor's `signature`/`data` to
-            // Anthropic fails hard (400) — so we filter on `provider`, honoring the
-            // [`ReasoningBlock`](jeikcode_kernel::message::ReasoningBlock) INVARIANT. A `None`
-            // provider is treated as foreign (never echoed).
-            for b in m
-                .reasoning_blocks
-                .iter()
-                .filter(|b| b.provider.as_deref() == Some("anthropic"))
-            {
-                has_thinking_blocks = true;
-                let opaque = b.opaque.as_deref().unwrap_or_default();
-                if b.text.is_empty() {
-                    parts.push(json!({ "type": "redacted_thinking", "data": opaque }));
-                } else {
-                    parts.push(
-                        json!({ "type": "thinking", "thinking": b.text, "signature": opaque }),
-                    );
+        for b in &m.reasoning_blocks {
+            let is_same_anthropic = b.provider.as_deref() == Some(target_scope)
+                || b.provider.as_deref() == Some(LEGACY_ANTHROPIC_PROVIDER);
+            if is_same_anthropic {
+                if let Some(raw @ Value::Object(_)) = &b.raw_item {
+                    let ty = raw.get("type").and_then(Value::as_str).unwrap_or("");
+                    if ty == "thinking" || ty == "redacted_thinking" {
+                        parts.push(raw.clone());
+                        has_thinking_blocks = true;
+                        continue;
+                    }
                 }
-            }
-        } else {
-            // Third-party gateway (Gemini, DeepSeek, New API, One API, etc.):
-            // Gateways do not enforce Anthropic's private key signature HMAC.
-            for b in &m.reasoning_blocks {
-                has_thinking_blocks = true;
+                // 向后兼容旧版无 raw_item 的 Anthropic 快照。
                 let opaque = b.opaque.as_deref().unwrap_or_default();
                 if b.text.is_empty() && !opaque.is_empty() {
                     parts.push(json!({ "type": "redacted_thinking", "data": opaque }));
-                } else {
+                    has_thinking_blocks = true;
+                } else if !b.text.is_empty() || !opaque.is_empty() {
                     parts.push(
                         json!({ "type": "thinking", "thinking": b.text, "signature": opaque }),
                     );
+                    has_thinking_blocks = true;
                 }
+            } else {
+                // 跨源块：跳过纯签名锚点（例如 Gemini text/tool/media 签名）与空正文块，
+                // 对真实可读思考乐观转译为 `thinking` 块（不伪造签名；若严格端报 400 由内核自愈剥离）。
+                if is_pure_signature_anchor(b) || b.text.trim().is_empty() {
+                    continue;
+                }
+                parts.push(json!({
+                    "type": "thinking",
+                    "thinking": b.text,
+                    "signature": "",
+                }));
+                has_thinking_blocks = true;
             }
-            // If no reasoning_blocks were present, synthesize a thinking block from m.reasoning or placeholder
-            if !has_thinking_blocks {
-                if let Some(text) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push(json!({
-                        "type": "thinking",
-                        "thinking": text,
-                        "signature": "",
-                    }));
-                    has_thinking_blocks = true;
-                } else if !m.tool_calls.is_empty() {
-                    parts.push(json!({
-                        "type": "thinking",
-                        "thinking": REASONING_PLACEHOLDER,
-                        "signature": "",
-                    }));
-                    has_thinking_blocks = true;
-                }
+        }
+        // 若无 `reasoning_blocks` 但存在真实可读扁平 `m.reasoning`，乐观转译（绝不盲插占位符）。
+        if !has_thinking_blocks && m.reasoning_blocks.is_empty() {
+            if let Some(text) = m.reasoning.as_deref().filter(|s| !s.trim().is_empty()) {
+                parts.push(json!({
+                    "type": "thinking",
+                    "thinking": text,
+                    "signature": "",
+                }));
+                has_thinking_blocks = true;
             }
         }
     }
 
     if m.tool_calls.is_empty() && !has_thinking_blocks {
-        // Pure-text assistant turn without thinking — keep it a STRING.
-        if m.text.is_empty() {
+        if !has_text {
             return None;
         }
         return Some(json!({ "role": "assistant", "content": m.text }));
     }
 
-    if !m.text.is_empty() {
+    if has_text {
         parts.push(json!({ "type": "text", "text": m.text }));
     }
     for tc in &m.tool_calls {
-        // `tool_use.input` is a JSON OBJECT. The kernel stores raw-string args; parse
-        // them (deterministic re-serialize via serde_json Map), falling back to `{}`.
         let input: Value = serde_json::from_str(tc.arguments.trim())
             .ok()
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
-        parts.push(json!({ "type": "tool_use", "id": tc.id, "name": tc.name, "input": input }));
+        let mapped_id = id_map.get(&tc.id).map(String::as_str).unwrap_or(&tc.id);
+        parts.push(json!({
+            "type": "tool_use",
+            "id": mapped_id,
+            "name": tc.name,
+            "input": input,
+        }));
     }
     if parts.is_empty() {
         return None;
@@ -882,42 +1018,6 @@ fn open_error(e: reqwest::Error) -> ProviderError {
     }
 }
 
-fn truncate_msg(s: &str) -> String {
-    const CAP: usize = 2048;
-    if s.len() <= CAP {
-        return s.to_string();
-    }
-    let mut end = CAP;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
-
-/// Format an Anthropic error OBJECT (`{"type","message"}`) as a readable
-/// "[type] message" one-liner.
-fn parse_error_obj(err: &serde_json::Value) -> String {
-    let msg = err
-        .get("message")
-        .and_then(|m| m.as_str())
-        .unwrap_or("")
-        .trim();
-    let typ = err
-        .get("type")
-        .and_then(|t| t.as_str())
-        .filter(|s| !s.is_empty());
-    let tag = typ.map(|t| format!("[{t}] ")).unwrap_or_default();
-    truncate_msg(&format!("{tag}{msg}"))
-}
-
-/// The Anthropic error `type` (e.g. `"overloaded_error"`) for `ProviderError.code`.
-fn error_type(err: &serde_json::Value) -> Option<String> {
-    err.get("type")
-        .and_then(|t| t.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-}
-
 // ---------------------------------------------------------------------------
 // SSE decoding (unit-testable, no network)
 // ---------------------------------------------------------------------------
@@ -930,15 +1030,18 @@ struct BlockState {
     id: String,
     name: String,
     input_json: String,
+    /// `content_block_start` 中已预填充非空 `input` 时置 true；若后续来了 delta 则切换为流式拼接。
+    has_prefilled_input: bool,
     // thinking / redacted_thinking:
+    thinking_text: String,
     signature: String,
     redacted_data: String,
 }
 
 /// Stateful Anthropic SSE decoder. Feed raw byte chunks; get whole kernel
-/// `StreamEvent`s. Splitting the event→event mapping out here (vs inline in the network
-/// loop) makes it deterministic and testable from recorded bytes.
+/// `StreamEvent`s.
 struct AnthropicSseDecoder {
+    provider_scope: String,
     buf: Vec<u8>,
     blocks: Vec<BlockState>,
     input_tokens: u32,
@@ -951,8 +1054,14 @@ struct AnthropicSseDecoder {
 }
 
 impl AnthropicSseDecoder {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_scope("anthropic:default::test".to_string())
+    }
+
+    fn with_scope(provider_scope: String) -> Self {
         Self {
+            provider_scope,
             buf: Vec::new(),
             blocks: Vec::new(),
             input_tokens: 0,
@@ -965,8 +1074,6 @@ impl AnthropicSseDecoder {
         }
     }
 
-    /// Feed a chunk of raw bytes; return any complete `StreamEvent`s produced. Safe
-    /// across arbitrary chunk boundaries (UTF-8 is only decoded on whole lines).
     fn feed(&mut self, chunk: &[u8]) -> Vec<StreamEvent> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
@@ -982,7 +1089,6 @@ impl AnthropicSseDecoder {
         out
     }
 
-    /// Stream ended WITHOUT a `message_stop`: flush a final usage (if any) + `Done`.
     fn finish(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if self.done {
@@ -1018,20 +1124,40 @@ impl AnthropicSseDecoder {
     }
 
     fn process_line(&mut self, line: &str, out: &mut Vec<StreamEvent>) {
-        // Only `data:` lines carry JSON (which itself names its `type`); ignore
-        // `event:` / comment / blank lines.
         let Some(data) = line.strip_prefix("data:") else {
             return;
         };
-        let data = data.trim();
-        if data.is_empty() {
+        if super::is_sse_keepalive_or_null(data) {
             return;
         }
-        let v: Value = match serde_json::from_str(data) {
+        let v: Value = match serde_json::from_str(data.trim()) {
             Ok(v) => v,
-            Err(_) => return, // ignore keepalive / unparseable
+            Err(_) => return,
         };
-        match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+        let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        // 兼容未带 `"type"` 但包含 `"error"` 对象的代理报错帧，绝不静默丢弃。
+        if ty.is_empty() && v.get("error").is_some() {
+            let detail = super::extract_http_error_detail(&v.to_string());
+            let code = super::extract_provider_error_code_from_value(&v);
+            out.push(StreamEvent::Error(ProviderError {
+                retryable: false,
+                resumable: false,
+                message: format!(
+                    "provider error: {}",
+                    if detail.is_empty() {
+                        "unknown error"
+                    } else {
+                        &detail
+                    }
+                ),
+                http_status: None,
+                code,
+                retry_after_secs: None,
+            }));
+            self.done = true;
+            return;
+        }
+        match ty {
             "message_start" => {
                 let msg = v.get("message");
                 if !self.response_id_seen {
@@ -1082,13 +1208,47 @@ impl AnthropicSseDecoder {
                     .and_then(|s| s.as_str())
                     .unwrap_or("")
                     .to_string();
+                // P0 修复：提取 `content_block_start` 中网关预填充的 text / thinking / input。
+                let initial_text = cb
+                    .and_then(|c| c.get("text"))
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let initial_thinking = cb
+                    .and_then(|c| c.get("thinking"))
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let initial_input = cb.and_then(|c| c.get("input")).and_then(|inp| match inp {
+                    Value::Object(map) if !map.is_empty() => serde_json::to_string(inp).ok(),
+                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    _ => None,
+                });
+
                 let b = self.block_mut(index);
-                b.kind = kind;
+                b.kind = kind.clone();
                 b.id = id;
                 b.name = name;
                 b.redacted_data = data;
                 if !sig.is_empty() {
                     b.signature = sig;
+                }
+                if let Some(t) = initial_text {
+                    if kind == "text" {
+                        out.push(StreamEvent::TextDelta(t));
+                    }
+                }
+                if let Some(t) = initial_thinking {
+                    if kind == "thinking" {
+                        b.thinking_text.push_str(&t);
+                        out.push(StreamEvent::Reasoning(t));
+                    }
+                }
+                if let Some(inp_str) = initial_input {
+                    if kind == "tool_use" {
+                        b.input_json = inp_str;
+                        b.has_prefilled_input = true;
+                    }
                 }
             }
             "content_block_delta" => {
@@ -1113,6 +1273,7 @@ impl AnthropicSseDecoder {
                             .and_then(|s| s.as_str())
                         {
                             if !t.is_empty() {
+                                self.block_mut(index).thinking_text.push_str(t);
                                 out.push(StreamEvent::Reasoning(t.to_string()));
                             }
                         }
@@ -1135,8 +1296,15 @@ impl AnthropicSseDecoder {
                             .and_then(|s| s.as_str())
                             .unwrap_or("")
                             .to_string();
-                        self.block_mut(index).input_json.push_str(&frag);
-                        // Live display fragment; the WHOLE call is emitted at stop.
+                        if !frag.is_empty() {
+                            let b = self.block_mut(index);
+                            if b.has_prefilled_input {
+                                // 若服务端先在 start 发了初始对象后又补流式 delta，切回以流式为准防双拼接。
+                                b.input_json.clear();
+                                b.has_prefilled_input = false;
+                            }
+                            b.input_json.push_str(&frag);
+                        }
                         out.push(StreamEvent::ToolCallDelta {
                             index: index as u32,
                             id: None,
@@ -1146,7 +1314,6 @@ impl AnthropicSseDecoder {
                     }
                     _ => {}
                 }
-                // Also handle gateways that attach signature/thought_signature directly inside delta (e.g. alongside thinking_delta)
                 if dtype != "signature_delta" {
                     if let Some(s) = delta
                         .and_then(|d| {
@@ -1172,7 +1339,6 @@ impl AnthropicSseDecoder {
                 if index >= self.blocks.len() {
                     return;
                 }
-                // Check if gateway passes signature at content_block_stop
                 if let Some(s) = v
                     .get("signature")
                     .or_else(|| v.get("thought_signature"))
@@ -1190,7 +1356,6 @@ impl AnthropicSseDecoder {
                         self.blocks[index].signature = s.to_string();
                     }
                 }
-                // take() the block so its buffers can move into the emitted events.
                 let b = std::mem::take(&mut self.blocks[index]);
                 match b.kind.as_str() {
                     "tool_use" => {
@@ -1206,32 +1371,36 @@ impl AnthropicSseDecoder {
                         }));
                     }
                     "thinking" => {
-                        out.push(StreamEvent::ReasoningSignature {
-                            opaque: b.signature,
-                            provider: "anthropic".into(),
+                        let raw_item = json!({
+                            "type": "thinking",
+                            "thinking": b.thinking_text,
+                            "signature": b.signature,
+                        });
+                        out.push(StreamEvent::ReasoningItem {
+                            text: (!b.thinking_text.is_empty()).then_some(b.thinking_text),
+                            opaque: (!b.signature.is_empty()).then_some(b.signature),
+                            provider: self.provider_scope.clone(),
                             id: None,
+                            raw_item: Some(raw_item),
                         });
                     }
                     "redacted_thinking" => {
-                        out.push(StreamEvent::ReasoningSignature {
-                            opaque: b.redacted_data,
-                            provider: "anthropic".into(),
+                        let raw_item = json!({
+                            "type": "redacted_thinking",
+                            "data": b.redacted_data,
+                        });
+                        out.push(StreamEvent::ReasoningItem {
+                            text: None,
+                            opaque: (!b.redacted_data.is_empty()).then_some(b.redacted_data),
+                            provider: self.provider_scope.clone(),
                             id: None,
+                            raw_item: Some(raw_item),
                         });
                     }
                     _ => {}
                 }
             }
             "message_delta" => {
-                if let Some(sr) = v
-                    .get("delta")
-                    .and_then(|d| d.get("stop_reason"))
-                    .and_then(|s| s.as_str())
-                {
-                    if sr == "max_tokens" {
-                        self.truncated = true;
-                    }
-                }
                 if let Some(u) = v.get("usage") {
                     let o = u32_at(u, "output_tokens");
                     if o > 0 {
@@ -1250,6 +1419,30 @@ impl AnthropicSseDecoder {
                         self.cache_creation = cc;
                     }
                 }
+                if let Some(sr) = v
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(|s| s.as_str())
+                {
+                    match sr {
+                        "max_tokens" | "model_context_window_exceeded" => {
+                            self.truncated = true;
+                        }
+                        "refusal" => {
+                            out.push(StreamEvent::Error(ProviderError {
+                                retryable: false,
+                                resumable: false,
+                                message: "anthropic refusal: response refused by safety policy"
+                                    .to_string(),
+                                http_status: None,
+                                code: Some("refusal".to_string()),
+                                retry_after_secs: None,
+                            }));
+                            self.done = true;
+                        }
+                        _ => {}
+                    }
+                }
             }
             "message_stop" => {
                 out.push(StreamEvent::Usage(self.usage()));
@@ -1259,21 +1452,26 @@ impl AnthropicSseDecoder {
                 self.done = true;
             }
             "error" => {
-                let err = v.get("error");
-                let detail = err
-                    .map(parse_error_obj)
-                    .unwrap_or_else(|| "unknown error".to_string());
+                let detail = super::extract_http_error_detail(&v.to_string());
+                let code = super::extract_provider_error_code_from_value(&v);
                 out.push(StreamEvent::Error(ProviderError {
                     retryable: false,
                     resumable: false,
-                    message: format!("provider error: {detail}"),
+                    message: format!(
+                        "provider error: {}",
+                        if detail.is_empty() {
+                            "unknown error"
+                        } else {
+                            &detail
+                        }
+                    ),
                     http_status: None,
-                    code: err.and_then(error_type),
-                    retry_after_secs: None, // mid-stream error: no response headers
+                    code,
+                    retry_after_secs: None,
                 }));
                 self.done = true;
             }
-            _ => {} // "ping" and anything else
+            _ => {}
         }
     }
 }
@@ -1296,7 +1494,11 @@ mod tests {
     use jeikcode_kernel::message::{ImageContent, ReasoningBlock};
 
     fn format_messages(messages: &[Message], echo_thinking: bool) -> (Vec<String>, Vec<Value>) {
-        super::format_messages(messages, echo_thinking, true)
+        super::format_messages_for_scope(
+            messages,
+            echo_thinking,
+            "anthropic:default::claude-opus-4-8",
+        )
     }
 
     fn build_request_body(
@@ -1523,10 +1725,10 @@ mod tests {
             out[1]["content"][1],
             json!({"type":"tool_use","id":"tc1","name":"read","input":{"p":"a"}})
         );
-        // tool result → a USER message carrying a tool_result block.
+        // tool result → a USER message carrying a tool_result block (`is_error` omitted when false).
         assert_eq!(
             out[2],
-            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"tc1","content":"file body","is_error":false}]})
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"tc1","content":"file body"}]})
         );
     }
 
@@ -1582,12 +1784,18 @@ mod tests {
                 opaque: Some("sig-1".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: Some(
+                    json!({"type":"thinking","thinking":"let me think","signature":"sig-1"}),
+                ),
+                rejected_for: vec![],
             },
             ReasoningBlock {
                 text: String::new(),
                 opaque: Some("redacted-data".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: Some(json!({"type":"redacted_thinking","data":"redacted-data"})),
+                rejected_for: vec![],
             },
         ];
         let (_s, out) = format_messages(&[Message::user("hi"), a], true);
@@ -1613,6 +1821,8 @@ mod tests {
             opaque: Some("s".into()),
             provider: Some("anthropic".into()),
             id: None,
+            raw_item: None,
+            rejected_for: vec![],
         }];
         let (_s, out) = format_messages(&[Message::user("hi"), a], false);
         // thinking disabled → no signed blocks echoed; plain text content.
@@ -1620,83 +1830,82 @@ mod tests {
     }
 
     #[test]
-    fn foreign_provider_thinking_block_is_not_echoed() {
-        // A signed block from ANOTHER vendor must NOT be replayed to Anthropic (its
-        // opaque token is provider-bound; echoing it 400s). `None` is foreign too.
+    fn foreign_thinking_translates_readable_text_without_foreign_signature_and_skips_anchors() {
+        // 跨源块绝不透传外来密文/签名，且跳过 Gemini 纯签名锚点；
+        // 对真实可读文本按 thinking(signature:"") 乐观转译，由严格端 400 + 内核自愈校准。
         let mut a = Message::assistant("answer", vec![]);
         a.reasoning_blocks = vec![
             ReasoningBlock {
                 text: "from openai".into(),
                 opaque: Some("oai-sig".into()),
-                provider: Some("openai".into()),
+                provider: Some("responses:default::gpt-5".into()),
                 id: None,
+                raw_item: None,
+                rejected_for: vec![],
             },
             ReasoningBlock {
-                text: "no provider".into(),
-                opaque: Some("x".into()),
-                provider: None,
+                text: String::new(),
+                opaque: Some("gem-sig".into()),
+                provider: Some("gemini:default::gemini-3-pro".into()),
                 id: None,
-            },
-        ];
-        // thinking ENABLED, but every block is foreign → collapses to a plain string.
-        let (_s, out) = format_messages(&[Message::user("hi"), a], true);
-        assert_eq!(
-            out[1],
-            json!({"role":"assistant","content":"answer"}),
-            "foreign / unattributed thinking blocks are never echoed"
-        );
-    }
-
-    #[test]
-    fn mixed_provider_blocks_echo_only_anthropic_ones_in_order() {
-        let mut a = Message::assistant("answer", vec![]);
-        a.reasoning_blocks = vec![
-            ReasoningBlock {
-                text: "ours".into(),
-                opaque: Some("sig-a".into()),
-                provider: Some("anthropic".into()),
-                id: None,
-            },
-            ReasoningBlock {
-                text: "theirs".into(),
-                opaque: Some("sig-b".into()),
-                provider: Some("openai".into()),
-                id: None,
+                raw_item: Some(
+                    json!({"protocol":"gemini","kind":"tool_signature","signature":"gem-sig"}),
+                ),
+                rejected_for: vec![],
             },
         ];
         let (_s, out) = format_messages(&[Message::user("hi"), a], true);
         let content = out[1]["content"].as_array().unwrap();
-        // only the Anthropic block is echoed, then the text — the foreign one is dropped.
         assert_eq!(
             content[0],
-            json!({"type":"thinking","thinking":"ours","signature":"sig-a"})
+            json!({"type":"thinking","thinking":"from openai","signature":""})
         );
         assert_eq!(content[1], json!({"type":"text","text":"answer"}));
-        assert_eq!(content.len(), 2, "the foreign block must not appear");
+        assert_eq!(
+            content.len(),
+            2,
+            "Gemini pure signature anchor must be skipped"
+        );
     }
 
     #[test]
-    fn gateway_echoes_reasoning_from_message_when_blocks_empty() {
+    fn same_scope_raw_item_distinguishes_empty_thinking_from_redacted_thinking() {
+        let scope = "anthropic:default::claude-opus-4-8";
         let mut a = Message::assistant("answer", vec![]);
-        a.reasoning = Some("synthesized reasoning from gateway".into());
-        // Non-official gateway (is_official = false) with echo_thinking = true
-        let (_s, out) = super::format_messages(&[Message::user("hi"), a], true, false);
-        let content = out[1]["content"]
-            .as_array()
-            .expect("array of content blocks");
+        a.reasoning_blocks = vec![
+            ReasoningBlock {
+                text: String::new(),
+                opaque: Some("sig-empty-thinking".into()),
+                provider: Some(scope.into()),
+                id: None,
+                raw_item: Some(
+                    json!({"type":"thinking","thinking":"","signature":"sig-empty-thinking"}),
+                ),
+                rejected_for: vec![],
+            },
+            ReasoningBlock {
+                text: String::new(),
+                opaque: Some("enc-redacted".into()),
+                provider: Some(scope.into()),
+                id: None,
+                raw_item: Some(json!({"type":"redacted_thinking","data":"enc-redacted"})),
+                rejected_for: vec![],
+            },
+        ];
+        let (_s, out) = format_messages(&[Message::user("hi"), a], true);
+        let content = out[1]["content"].as_array().unwrap();
         assert_eq!(
             content[0],
-            json!({
-                "type": "thinking",
-                "thinking": "synthesized reasoning from gateway",
-                "signature": "",
-            })
+            json!({"type":"thinking","thinking":"","signature":"sig-empty-thinking"})
         );
-        assert_eq!(content[1], json!({"type":"text","text":"answer"}));
+        assert_eq!(
+            content[1],
+            json!({"type":"redacted_thinking","data":"enc-redacted"})
+        );
     }
 
     #[test]
-    fn gateway_echoes_placeholder_on_tool_calls_when_empty() {
+    fn no_blind_reasoning_placeholder_synthesized_on_tool_calls_without_reasoning() {
         let a = Message::assistant(
             "",
             vec![ToolCall {
@@ -1705,20 +1914,16 @@ mod tests {
                 arguments: "{}".into(),
             }],
         );
-        // Non-official gateway (is_official = false) with echo_thinking = true and no reasoning
-        let (_s, out) = super::format_messages(&[Message::user("hi"), a], true, false);
+        let (_s, out) = format_messages(&[Message::user("hi"), a], true);
         let content = out[1]["content"]
             .as_array()
             .expect("array of content blocks");
         assert_eq!(
-            content[0],
-            json!({
-                "type": "thinking",
-                "thinking": REASONING_PLACEHOLDER,
-                "signature": "",
-            })
+            content.len(),
+            1,
+            "must not synthesize blind placeholder thinking block"
         );
-        assert_eq!(content[1]["type"], "tool_use");
+        assert_eq!(content[0]["type"], "tool_use");
     }
 
     #[test]
@@ -2047,7 +2252,7 @@ mod tests {
         ev.iter()
             .map(|e| match e {
                 StreamEvent::Reasoning(_) => "reason",
-                StreamEvent::ReasoningSignature { .. } => "reasonsig",
+                StreamEvent::ReasoningItem { .. } => "reasonsig",
                 StreamEvent::TextDelta(_) => "text",
                 StreamEvent::ToolCall(_) => "tool",
                 StreamEvent::ToolCallDelta { .. } => "tooldelta",
@@ -2163,9 +2368,13 @@ mod tests {
         );
         assert_eq!(kinds(&ev), vec!["reason", "reasonsig"]);
         assert!(matches!(&ev[0], StreamEvent::Reasoning(s) if s == "step 1"));
-        assert!(
-            matches!(&ev[1], StreamEvent::ReasoningSignature { opaque, provider, .. } if opaque == "sig-xyz" && provider == "anthropic")
-        );
+        assert!(matches!(
+            &ev[1],
+            StreamEvent::ReasoningItem { opaque, provider, raw_item, .. }
+                if opaque.as_deref() == Some("sig-xyz")
+                    && provider.starts_with("anthropic:")
+                    && raw_item.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str) == Some("thinking")
+        ));
     }
 
     #[test]
@@ -2200,9 +2409,10 @@ mod tests {
             ),
         );
         assert_eq!(kinds(&ev), vec!["reason", "reasonsig"]);
-        assert!(
-            matches!(&ev[1], StreamEvent::ReasoningSignature { opaque, .. } if opaque == "gemini-sig-start")
-        );
+        assert!(matches!(
+            &ev[1],
+            StreamEvent::ReasoningItem { opaque, .. } if opaque.as_deref() == Some("gemini-sig-start")
+        ));
     }
 
     #[test]
@@ -2237,9 +2447,10 @@ mod tests {
             ),
         );
         assert_eq!(kinds(&ev), vec!["reason", "reasonsig"]);
-        assert!(
-            matches!(&ev[1], StreamEvent::ReasoningSignature { opaque, .. } if opaque == "gemini-sig-delta")
-        );
+        assert!(matches!(
+            &ev[1],
+            StreamEvent::ReasoningItem { opaque, .. } if opaque.as_deref() == Some("gemini-sig-delta")
+        ));
     }
 
     #[test]
@@ -2257,9 +2468,12 @@ mod tests {
             ),
         );
         assert_eq!(kinds(&ev), vec!["reasonsig"]);
-        assert!(
-            matches!(&ev[0], StreamEvent::ReasoningSignature { opaque, .. } if opaque == "enc-data")
-        );
+        assert!(matches!(
+            &ev[0],
+            StreamEvent::ReasoningItem { opaque, raw_item, .. }
+                if opaque.as_deref() == Some("enc-data")
+                    && raw_item.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str) == Some("redacted_thinking")
+        ));
     }
 
     #[test]
@@ -2484,11 +2698,131 @@ mod tests {
         let mut lost = Message::assistant("", vec![]);
         lost.reasoning = Some("partial thinking".into());
         let msgs = vec![Message::user("first"), lost, Message::user("retry")];
-        // echo_thinking=true + non-official gateway used to synthesize a
-        // thinking-only assistant block from `reasoning`.
-        let (_sys, out) = super::format_messages(&msgs, true, false);
+        let (_sys, out) = format_messages(&msgs, true);
         assert_eq!(out.len(), 1, "thinking-only assistant must be dropped");
         assert_eq!(out[0]["role"], "user");
+    }
+
+    #[test]
+    fn sse_content_block_start_extracts_prefilled_text_thinking_and_tool_input() {
+        let mut d = AnthropicSseDecoder::new();
+        let mut sse = String::new();
+        sse.push_str(&line(
+            "content_block_start",
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"prefilled thought","signature":"sig0"}}),
+        ));
+        sse.push_str(&line(
+            "content_block_stop",
+            json!({"type":"content_block_stop","index":0}),
+        ));
+        sse.push_str(&line(
+            "content_block_start",
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"prefilled text"}}),
+        ));
+        sse.push_str(&line(
+            "content_block_stop",
+            json!({"type":"content_block_stop","index":1}),
+        ));
+        sse.push_str(&line(
+            "content_block_start",
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_pre","name":"read","input":{"path":"a.rs"}}}),
+        ));
+        sse.push_str(&line(
+            "content_block_stop",
+            json!({"type":"content_block_stop","index":2}),
+        ));
+        sse.push_str(&line("message_stop", json!({"type":"message_stop"})));
+
+        let ev = d.feed(sse.as_bytes());
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Reasoning(t) if t == "prefilled thought")));
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "prefilled text")));
+        let tc = ev
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCall(tc) => Some(tc),
+                _ => None,
+            })
+            .expect("tool call emitted");
+        assert_eq!(tc.arguments, r#"{"path":"a.rs"}"#);
+    }
+
+    #[test]
+    fn tool_ids_are_scrubbed_empty_user_dropped_and_mid_system_becomes_system_update() {
+        let msgs = vec![
+            Message::system("lead sys"),
+            Message::user("   "), // 空用户消息绝不发出 content:""
+            Message::user("hi"),
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: "bad:id.with/slashes".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            Message::tool_result("bad:id.with/slashes", "", false),
+            Message::system("mid prompt update"),
+        ];
+        let (sys, out) = format_messages(&msgs, false);
+        assert_eq!(sys, vec!["lead sys"]);
+        assert_eq!(out[0]["content"], "hi");
+        let tool_id = out[1]["content"][0]["id"].as_str().unwrap();
+        assert!(tool_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        let user_blocks = out[2]["content"].as_array().unwrap();
+        assert_eq!(user_blocks[0]["tool_use_id"], tool_id);
+        assert_eq!(user_blocks[0]["content"], "(no tool output)");
+        assert!(user_blocks[0].get("is_error").is_none());
+        assert!(user_blocks[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<system-update>\nmid prompt update\n</system-update>"));
+    }
+
+    #[test]
+    fn sse_handles_model_context_window_exceeded_refusal_and_interleaved_beta_header() {
+        let mut d1 = AnthropicSseDecoder::new();
+        let ev1 = d1.feed(
+            format!(
+                "{}{}",
+                line(
+                    "message_delta",
+                    json!({"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded"},"usage":{"output_tokens":2}})
+                ),
+                line("message_stop", json!({"type":"message_stop"}))
+            )
+            .as_bytes(),
+        );
+        assert!(matches!(
+            ev1.last(),
+            Some(StreamEvent::Done { truncated: true })
+        ));
+
+        let mut d2 = AnthropicSseDecoder::new();
+        let ev2 = d2.feed(
+            line(
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":"refusal"}}),
+            )
+            .as_bytes(),
+        );
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if err.code.as_deref() == Some("refusal")
+        )));
+
+        let body_thinking = json!({"thinking": {"type": "enabled", "budget_tokens": 2048}});
+        assert_eq!(
+            resolve_anthropic_beta_header(&body_thinking, None).as_deref(),
+            Some(INTERLEAVED_THINKING_BETA)
+        );
+        let body_off = json!({"thinking": {"type": "disabled"}});
+        assert_eq!(resolve_anthropic_beta_header(&body_off, None), None);
     }
 
     #[test]

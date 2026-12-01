@@ -8492,6 +8492,7 @@ mod tests {
             skip_tls_verify: false,
             ephemeral: false,
             capable_model: Some(rank),
+            compat: Default::default(),
             pricing: None,
             supports_vision: None,
             reasoning_model: None,

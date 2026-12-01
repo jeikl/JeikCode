@@ -29247,6 +29247,7 @@ mod tests {
             skip_tls_verify: false,
             ephemeral: false,
             capable_model: None,
+            compat: Default::default(),
             pricing: None,
             supports_vision: Some(jeikcode_config::util::model_name_suggests_vision(model)),
             reasoning_model: None,

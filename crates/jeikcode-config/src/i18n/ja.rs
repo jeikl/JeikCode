@@ -152,6 +152,10 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("第 {round} ラウンドでコンテキストが溢れました（試行 {attempt} 回目）。圧縮して再試行しています").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "現在のモデルが他モデルの思考履歴を拒否したため、非互換ブロックを除外して再試行しています".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "このモデル向けに非互換な思考履歴を分離して再試行に成功しました（元の履歴は保持されています）".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("ストリームがアイドルタイムアウトしました — 再接続中（{attempt}/{max}）").into(),
         Msg::AgentResponseTruncated => "応答が上限で打ち切られました：finish_reason=length".into(),

@@ -1364,6 +1364,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Context overflow on round {round} (attempt {attempt}); compacting and retrying").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "Current model rejected prior cross-model reasoning history; stripping incompatible blocks and retrying".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Retried without incompatible prior reasoning for this model; original history stays preserved".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Stream idle timeout — reconnecting ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Response truncated: finish_reason=length".into(),
