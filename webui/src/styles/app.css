@@ -10659,6 +10659,31 @@ html[data-keyboard-open] .chat-landing {
   max-width: 120px;
 }
 
+.model-capsule-trigger.is-missing {
+  border-color: rgba(239, 68, 68, 0.55) !important;
+  background: rgba(239, 68, 68, 0.08) !important;
+}
+
+.model-capsule-trigger.is-missing:hover {
+  border-color: rgba(239, 68, 68, 0.85) !important;
+  box-shadow: 0 0 12px rgba(239, 68, 68, 0.2);
+}
+
+.model-capsule-name-missing {
+  color: #f87171;
+}
+
+.model-capsule-provider-badge.is-missing {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.3);
+}
+
+:root[data-theme='light'] .model-capsule-name-missing,
+:root[data-theme='light'] .model-capsule-provider-badge.is-missing {
+  color: #b91c1c;
+}
+
 .model-selector-chevron.rotated {
   transform: rotate(180deg);
 }
@@ -18393,6 +18418,19 @@ select option {
   text-decoration: underline;
 }
 
+.git-text-action-btn.is-alert {
+  color: #f87171;
+  font-weight: 600;
+}
+
+.git-text-action-btn.is-alert:hover {
+  background: rgba(239, 68, 68, 0.14);
+}
+
+:root[data-theme='light'] .git-text-action-btn.is-alert {
+  color: #b91c1c;
+}
+
 .git-textarea {
   width: 100%;
   padding: 10px 12px;
@@ -19542,6 +19580,20 @@ select option {
   align-items: center;
   min-height: 34px;
   min-width: 0;
+}
+
+.schedule-model-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--app-secondary-foreground, #a1a1aa);
+}
+
+.schedule-model-hint.is-error {
+  color: #f87171;
+}
+
+:root[data-theme='light'] .schedule-model-hint.is-error {
+  color: #b91c1c;
 }
 
 .schedule-exec-grid .git-model-selector-wrapper {

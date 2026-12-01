@@ -2,10 +2,12 @@ import { useState, useEffect, useRef, useMemo } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import {
   ApprovalMode,
+  ModelInfo,
   ProjectInfo,
   ScheduleRule,
   ScheduleTask,
   ScheduleUpsertPayload,
+  getModels,
   listSchedules,
   createSchedule,
   updateSchedule,
@@ -25,6 +27,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { getPageZoom } from '../lib/pageZoom';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { isLoopbackHost, stripExtendedPathPrefix } from '../lib/displayPath';
+import { getMissingModelName } from '../lib/modelSelection';
 import {
   ScheduleAiThread,
   listScheduleAiThreads,
@@ -205,6 +208,8 @@ function createEmptyForm(defaultCwd: string, defaultModel: string | null = null)
 export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialogProps) {
   const t = useT();
   const [tasks, setTasks] = useState<ScheduleTask[]>([]);
+  const [catalogModels, setCatalogModels] = useState<ModelInfo[]>([]);
+  const [modelsLoaded, setModelsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [runningNow, setRunningNow] = useState(false);
@@ -303,12 +308,36 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
       .catch(() => {})
       .finally(() => setLoading(false));
 
+    let active = true;
+    const fetchModels = () => {
+      getModels()
+        .then((list) => {
+          if (!active) return;
+          setCatalogModels(list);
+          setModelsLoaded(true);
+        })
+        .catch(() => {});
+    };
+    fetchModels();
+
     const onUpdated = () => {
       void reloadTasks();
     };
     window.addEventListener('jeikcode:schedules_updated', onUpdated);
-    return () => window.removeEventListener('jeikcode:schedules_updated', onUpdated);
+    window.addEventListener('jeikcode:config-reloaded', fetchModels);
+    window.addEventListener('jeikcode:reload-models', fetchModels);
+    return () => {
+      active = false;
+      window.removeEventListener('jeikcode:schedules_updated', onUpdated);
+      window.removeEventListener('jeikcode:config-reloaded', fetchModels);
+      window.removeEventListener('jeikcode:reload-models', fetchModels);
+    };
   }, []);
+
+  const missingFormModel = useMemo(
+    () => getMissingModelName(catalogModels, form.model, modelsLoaded),
+    [catalogModels, form.model, modelsLoaded],
+  );
 
   useEffect(() => {
     // 空会话不自动滚到底部，否则会把空状态标题挤出可视区；仅在有消息时跟随最新回复。
@@ -500,6 +529,10 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
       showToast(t('schedules.validationTitlePrompt'), 'error');
       return;
     }
+    if (missingFormModel) {
+      showToast(t('schedules.validationModelMissing', { model: missingFormModel }), 'error');
+      return;
+    }
 
     let scheduleRule: ScheduleRule;
     if (form.mode === 'interval') {
@@ -545,7 +578,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
       one_shot: form.oneShot,
       session_mode: form.sessionMode,
       reuse_session_id: form.sessionMode === 'reuse' ? form.reuseSessionId : null,
-      model: form.model || null,
+      model: form.model?.trim() || null,
       overlap_policy: form.overlapPolicy,
     };
 
@@ -763,6 +796,14 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                           {renderStatusLabel(item.last_status)}
                         </span>
                       ) : null}
+                      {(() => {
+                        const missingTaskModel = getMissingModelName(catalogModels, item.model, modelsLoaded);
+                        return missingTaskModel ? (
+                          <span class="schedule-pill-badge err" title={missingTaskModel}>
+                            {t('schedules.modelMissingBadge')}
+                          </span>
+                        ) : null;
+                      })()}
                     </div>
                   </div>
                 );
@@ -1309,10 +1350,10 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                       <div class="schedule-exec-col">
                         <div class="schedule-exec-col-head">
                           <span class="git-form-label">{t('schedules.modelLabel')}</span>
-                          {form.model && (
+                          {form.model?.trim() && (
                             <button
                               type="button"
-                              class="git-text-action-btn"
+                              class={'git-text-action-btn' + (missingFormModel ? ' is-alert' : '')}
                               onClick={() => setForm((prev) => ({ ...prev, model: null }))}
                             >
                               {t('schedules.modelFollowDefault')}
@@ -1328,6 +1369,15 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                             />
                           </div>
                         </div>
+                        {missingFormModel ? (
+                          <span class="schedule-model-hint is-error">
+                            {t('schedules.modelMissingHint', { model: missingFormModel })}
+                          </span>
+                        ) : !form.model?.trim() ? (
+                          <span class="schedule-model-hint">
+                            {t('schedules.modelFollowingDefaultHint')}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                   </div>

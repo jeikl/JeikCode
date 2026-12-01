@@ -13,6 +13,7 @@ import {
 import { useT } from '../settings';
 import { MsgKey } from '../i18n';
 import { modelAliasLabel } from '../lib/modelLabel';
+import { resolveModelSelection } from '../lib/modelSelection';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { showToast } from './Toast';
 
@@ -118,6 +119,7 @@ export function ModelSelector({
   const t = useT();
   const narrow = useNarrowScreen();
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [modelsLoaded, setModelsLoaded] = useState(false);
   const [open, setOpen] = useState(false);
   const [effortOpen, setEffortOpen] = useState(false);
 
@@ -216,6 +218,7 @@ export function ModelSelector({
     setRefreshing(true);
     getModels()
       .then((next) => {
+        setModelsLoaded(true);
         setModels(next);
         const defaultModel = next.find((model) => model.is_default) ?? next[0];
         if (defaultModel) onDefaultChange?.(defaultModel.provider);
@@ -233,6 +236,7 @@ export function ModelSelector({
     let active = true;
     const applyModels = (next: ModelInfo[]) => {
       if (!active) return;
+      setModelsLoaded(true);
       if (!areModelsEqual(modelsRef.current, next)) {
         setModels(next);
         const defaultModel = next.find((model) => model.is_default) ?? next[0];
@@ -273,7 +277,9 @@ export function ModelSelector({
     let cancelled = false;
     getModels()
       .then((next) => {
-        if (!cancelled && !areModelsEqual(modelsRef.current, next)) {
+        if (cancelled) return;
+        setModelsLoaded(true);
+        if (!areModelsEqual(modelsRef.current, next)) {
           setModels(next);
         }
       })
@@ -348,10 +354,13 @@ export function ModelSelector({
     return () => document.removeEventListener('mousedown', h);
   }, [effortOpen, narrow]);
 
+  const selection = resolveModelSelection(models, value, modelsLoaded);
   const current =
-    models.find((m) => m.provider === value) ??
-    models.find((m) => m.is_default) ??
-    models[0];
+    selection.status === 'matched' || selection.status === 'default'
+      ? selection.model
+      : undefined;
+  const missingModelName = selection.status === 'missing' ? selection.requested : null;
+  const loadingModelName = selection.status === 'loading' ? selection.requested : null;
 
   useEffect(() => {
     setEffortOverride(undefined);
@@ -729,13 +738,23 @@ export function ModelSelector({
       {/* 模型选择器：现代胶囊触发器 */}
       <div class={`model-selector ${direction === 'down' ? 'model-selector-down' : 'model-selector-up'}`} ref={ref}>
         <button
-          class={'model-selector-trigger model-capsule-trigger' + (open ? ' is-active' : '')}
+          class={
+            'model-selector-trigger model-capsule-trigger' +
+            (open ? ' is-active' : '') +
+            (missingModelName ? ' is-missing' : '')
+          }
           onClick={() => {
             setOpen((o) => !o);
             setEffortOpen(false);
           }}
           type="button"
-          title={current ? `${modelAliasLabel(current)} (${getProviderGroup(current)})` : t('model.label')}
+          title={
+            current
+              ? `${modelAliasLabel(current)} (${getProviderGroup(current)})`
+              : missingModelName
+              ? `${missingModelName} — ${t('model.unavailable')}`
+              : loadingModelName || t('model.label')
+          }
         >
           <span class="model-trigger-icon" aria-hidden="true">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
@@ -746,6 +765,15 @@ export function ModelSelector({
             <div class="model-capsule-content">
               <span class="model-capsule-name">{modelAliasLabel(current)}</span>
               <span class="model-capsule-provider-badge">{getProviderGroup(current)}</span>
+            </div>
+          ) : missingModelName ? (
+            <div class="model-capsule-content">
+              <span class="model-capsule-name model-capsule-name-missing">{missingModelName}</span>
+              <span class="model-capsule-provider-badge is-missing">{t('model.unavailable')}</span>
+            </div>
+          ) : loadingModelName ? (
+            <div class="model-capsule-content">
+              <span class="model-capsule-name">{loadingModelName}</span>
             </div>
           ) : (
             <span class="model-selector-label">{t('model.label')}</span>
@@ -962,7 +990,12 @@ export function ModelSelector({
                 </div>
                 <div class="model-models-list">
                   {activeModels.map((m) => {
-                    const isSelected = m.provider === (value ?? current?.provider);
+                    const isSelected =
+                      selection.status === 'matched'
+                        ? m.provider === selection.model.provider
+                        : selection.status === 'default'
+                        ? m.provider === current?.provider
+                        : false;
                     const alias = modelAliasLabel(m);
                     const wireModel = m.model;
                     const probe = probeResults.get(m.provider);

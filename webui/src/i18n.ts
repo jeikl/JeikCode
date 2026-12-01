@@ -374,6 +374,7 @@ const zh = {
 
   // Model selector
   'model.label': '模型',
+  'model.unavailable': '未找到',
 
   // Approval mode selector (Build / Accept Edits / Auto / Plan)
   'mode.label': '模式',
@@ -1288,6 +1289,9 @@ const zh = {
   'schedules.permissionLabel': '运行模式',
   'schedules.modelLabel': '执行模型',
   'schedules.modelFollowDefault': '跟随默认',
+  'schedules.modelFollowingDefaultHint': '未固定模型，触发时自动跟随当前全局默认模型',
+  'schedules.modelMissingBadge': '模型失效',
+  'schedules.modelMissingHint': '原配置模型「{model}」已不存在或被删除，请重新选择或点击「跟随默认」',
   'schedules.nextRun': '下次运行',
   'schedules.lastRun': '上次运行',
   'schedules.neverRun': '尚未运行',
@@ -1327,6 +1331,7 @@ const zh = {
   'schedules.validationTimeRequired': '请至少添加一个有效时间点',
   'schedules.validationDateRequired': '指定日期模式下请至少选择一个日期',
   'schedules.validationWeekdayRequired': '按星期多选时请至少选择一天',
+  'schedules.validationModelMissing': '模型「{model}」已不存在，请先重新选择模型或点击「跟随默认」后再保存',
   'settings.terminalCheck.title': '终端安装检查',
   'settings.terminalCheck.desc': '检查终端里的 jeikcode 是否可用，并管理桌面端自带的命令行工具副本。',
   'settings.terminalCheck.detect': '重新检测',
@@ -1756,6 +1761,7 @@ export const en: Record<MsgKey, string> = {
   'time.otherYear': '{y}/{m}/{d} {hm}',
 
   'model.label': 'Model',
+  'model.unavailable': 'Unavailable',
 
   // Approval mode selector (Build / Accept Edits / Auto / Plan)
   'mode.label': 'Mode',
@@ -2661,6 +2667,9 @@ Please prioritize the user's comment intent and identity. If review is not requi
   'schedules.permissionLabel': 'Run Mode',
   'schedules.modelLabel': 'Execution Model',
   'schedules.modelFollowDefault': 'Use Default',
+  'schedules.modelFollowingDefaultHint': 'Follows the global default model automatically when triggered',
+  'schedules.modelMissingBadge': 'Model missing',
+  'schedules.modelMissingHint': 'Configured model "{model}" no longer exists. Pick an available model or click "Use Default".',
   'schedules.nextRun': 'Next run',
   'schedules.lastRun': 'Last run',
   'schedules.neverRun': 'Never',
@@ -2700,6 +2709,7 @@ Please prioritize the user's comment intent and identity. If review is not requi
   'schedules.validationTimeRequired': 'Please add at least one valid time point',
   'schedules.validationDateRequired': 'Please pick at least one date',
   'schedules.validationWeekdayRequired': 'Please select at least one weekday',
+  'schedules.validationModelMissing': 'Model "{model}" is unavailable. Select a configured model or click "Use Default" before saving.',
   'settings.terminalCheck.title': 'Terminal installation',
   'settings.terminalCheck.desc': 'Check whether jeikcode is available in your terminal and manage the CLI copy bundled with the desktop app.',
   'settings.terminalCheck.detect': 'Check again',

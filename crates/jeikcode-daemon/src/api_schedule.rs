@@ -572,6 +572,34 @@ fn resolve_target_session_id(task: &ScheduleTask, working_dir: &std::path::Path)
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Normalize and validate an optional schedule model override against the current config.
+fn validate_configured_model(
+    model: Option<String>,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let Some(trimmed) = model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let config = Config::load(&Config::default_path()).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to load config: {e}"),
+        )
+    })?;
+    let (canonical_id, _) =
+        crate::resolve_chat_provider(&config, Some(trimmed.clone())).map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Configured model '{trimmed}' was not found; select an available model or follow default"
+                ),
+            )
+        })?;
+    Ok(Some(canonical_id))
+}
+
 /// 核心触发器：将定时任务作为首轮用户提问派发执行（支持即时试跑与后台定时器调用）
 async fn dispatch_schedule_task(
     state: &AppState,
@@ -619,6 +647,32 @@ async fn dispatch_schedule_task_inner(
 
     let working_dir =
         resolve_task_working_dir(state, &task).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    // 在写入复用会话消息队列或入列 turn 前校验目标模型（含跟随全局默认时的解析），
+    // 防止因已删除/无效模型导致会话历史被污染或静默秒退。
+    let requested_model = task
+        .model
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let resolved_provider = {
+        let cfg = Config::load(&Config::default_path()).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to load config: {e}"),
+            )
+        })?;
+        let (canonical_id, _) =
+            crate::resolve_chat_provider(&cfg, requested_model.clone()).map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Scheduled task model could not be resolved ({e}); update the task to select an available model or follow default"
+                    ),
+                )
+            })?;
+        requested_model.map(|_| canonical_id)
+    };
 
     let local_now = Local::now();
     // 严格遵守：{定时任务名}-{时分秒 年-月-日}
@@ -686,7 +740,7 @@ async fn dispatch_schedule_task_inner(
     let chat_req = ChatRequest {
         message: task.prompt.clone(),
         working_dir: Some(working_dir.clone()),
-        provider: task.model.clone().filter(|s| !s.trim().is_empty()),
+        provider: resolved_provider,
         session_id: Some(session_id.clone()),
         request_id: Some(format!(
             "req_sched_{}_{}",
@@ -846,6 +900,7 @@ pub fn start_schedule_engine(state: AppState) {
                     let st = state.clone();
                     let tid = task.id.clone();
                     tokio::spawn(async move {
+                        let slot_for_err = slot.clone();
                         if let Err((code, msg)) =
                             dispatch_schedule_task(&st, &tid, Some(slot), false).await
                         {
@@ -858,6 +913,8 @@ pub fn start_schedule_engine(state: AppState) {
                                 let tid_err = tid.clone();
                                 with_schedule_store(move || {
                                     if let Ok(mut fresh) = schedule::load(&tid_err) {
+                                        fresh.last_fired_slot = Some(slot_for_err);
+                                        fresh.last_run_at = Some(now_epoch_secs());
                                         fresh.last_status = Some("error".to_string());
                                         if fresh.one_shot {
                                             fresh.enabled = false;
@@ -904,6 +961,10 @@ pub async fn create_schedule_api(
         Ok(s) => s,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err).into_response(),
     };
+    let validated_model = match validate_configured_model(req.model) {
+        Ok(m) => m,
+        Err((status, msg)) => return json_error(status, msg).into_response(),
+    };
 
     let cwd = if req.cwd.trim().is_empty() {
         state.bind_working_dir.to_string_lossy().into_owned()
@@ -924,7 +985,7 @@ pub async fn create_schedule_api(
         session_mode: sanitize_session_mode(req.session_mode.as_deref()),
         reuse_session_id: req.reuse_session_id.filter(|s| !s.trim().is_empty()),
         last_session_id: None,
-        model: req.model.filter(|s| !s.trim().is_empty()),
+        model: validated_model,
         overlap_policy: sanitize_overlap_policy(req.overlap_policy.as_deref()),
         last_fired_slot: None,
         created_at: now_epoch_secs(),
@@ -962,6 +1023,10 @@ pub async fn update_schedule_api(
         Ok(s) => s,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err).into_response(),
     };
+    let validated_model = match validate_configured_model(req.model) {
+        Ok(m) => m,
+        Err((status, msg)) => return json_error(status, msg).into_response(),
+    };
 
     let updated = match with_schedule_store(move || {
         let mut task = schedule::load(&id)
@@ -991,7 +1056,7 @@ pub async fn update_schedule_api(
             task.reuse_session_id = req.reuse_session_id.filter(|s| !s.trim().is_empty());
         }
         // model 允许显式清空恢复跟随默认模型
-        task.model = req.model.filter(|s| !s.trim().is_empty());
+        task.model = validated_model;
         if let Some(op) = req.overlap_policy.as_deref() {
             task.overlap_policy = sanitize_overlap_policy(Some(op));
         }
@@ -1133,6 +1198,10 @@ fn set_schedule_tool_def() -> ToolDef {
                     "type": "string",
                     "description": "Optional workspace path override. Omit to use the currently selected workspace."
                 },
+                "model": {
+                    "type": "string",
+                    "description": "Optional provider/model selection id override. Omit to follow the system default model (recommended), or pass 'default' to clear an existing override."
+                },
                 "enabled": {
                     "type": "boolean",
                     "description": "Whether the scheduled task should be active immediately (default true)."
@@ -1165,6 +1234,8 @@ struct SetScheduleToolArgs {
     #[serde(default)]
     cwd: Option<String>,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     enabled: Option<bool>,
 }
 
@@ -1181,6 +1252,18 @@ async fn execute_set_schedule_tool(
     if title.is_empty() || prompt.is_empty() {
         return Err("Both 'title' and 'prompt' must be non-empty".to_string());
     }
+
+    let model_override: Option<Option<String>> = match args.model {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                Some(None)
+            } else {
+                Some(validate_configured_model(Some(trimmed)).map_err(|(_, msg)| msg)?)
+            }
+        }
+    };
 
     let raw_sched = match args.mode.trim().to_ascii_lowercase().as_str() {
         "interval" => Schedule::Interval {
@@ -1230,6 +1313,9 @@ async fn execute_set_schedule_tool(
             if let Some(en) = args.enabled {
                 existing.enabled = en;
             }
+            if let Some(model_opt) = model_override {
+                existing.model = model_opt;
+            }
             existing.last_fired_slot = None;
             schedule::save(&existing).map_err(|e| format!("Failed to persist task: {e}"))?;
             Ok::<_, String>(existing)
@@ -1248,7 +1334,7 @@ async fn execute_set_schedule_tool(
                 session_mode: sanitize_session_mode(args.session_mode.as_deref()),
                 reuse_session_id: None,
                 last_session_id: None,
-                model: default_model,
+                model: model_override.unwrap_or(default_model),
                 overlap_policy: "skip".to_string(),
                 last_fired_slot: None,
                 created_at: now_epoch_secs(),
@@ -1375,7 +1461,8 @@ pub async fn ai_schedule_dialog_api(
         2. If the user's intent already includes what to run (prompt/task) and when to run it, immediately call `set_schedule` to create an independent task.\n\
         3. If critical information is missing or ambiguous (e.g., time or what the agent should actually do), briefly ask clarifying questions across multi-turn dialogue before calling `set_schedule`.\n\
         4. When interpreting relative dates like 'today' or 'tomorrow', calculate exact YYYY-MM-DD based on current local time; set `one_shot=true` if the user asks for a single one-time reminder or run.\n\
-        5. Always omit `task_id` unless the user explicitly asks to modify a task ID returned earlier in this conversation.",
+        5. Always omit `task_id` unless the user explicitly asks to modify a task ID returned earlier in this conversation.\n\
+        6. Omit `model` so tasks automatically follow the system default model unless the user explicitly asks to pin a specific model.",
         local_now.format("%Y-%m-%d %H:%M:%S"),
         weekday_num,
         default_cwd
@@ -1397,7 +1484,6 @@ pub async fn ai_schedule_dialog_api(
     let tools = [set_schedule_tool_def()];
     let mut created_tasks: Vec<ScheduleTaskView> = Vec::new();
     let mut final_reply = String::new();
-    let explicit_model = requested_model.map(str::to_string);
 
     // 最多允许 3 轮工具调用迭代，保障稳健完成创建与确认回复
     for _round in 0..3 {
@@ -1414,9 +1500,7 @@ pub async fn ai_schedule_dialog_api(
         kernel_msgs.push(Message::assistant(text, tool_calls.clone()));
         for tc in tool_calls {
             if tc.name == "set_schedule" {
-                match execute_set_schedule_tool(&tc.arguments, &default_cwd, explicit_model.clone())
-                    .await
-                {
+                match execute_set_schedule_tool(&tc.arguments, &default_cwd, None).await {
                     Ok(view) => {
                         let summary_json = json!({
                             "success": true,
@@ -1596,5 +1680,254 @@ mod tests {
             "accept_edits"
         );
         assert_eq!(sanitize_permission_mode(Some("plan")), "plan");
+    }
+
+    fn write_test_schedule_config(default_sel: &str) {
+        let cfg_toml = format!(
+            "default_provider = \"{default_sel}\"\ndefault_model = \"{default_sel}\"\n\n[provider_accounts.main]\nprovider = \"anthropic\"\n\n[models.auto-1mc-coding]\naccount = \"main\"\nmodel = \"group/auto-1mc-coding\"\n"
+        );
+        std::fs::create_dir_all(Config::config_dir()).expect("create config dir");
+        std::fs::write(Config::default_path(), cfg_toml).expect("write test config.toml");
+    }
+
+    #[tokio::test]
+    async fn create_and_update_schedule_rejects_missing_model_and_allows_clearing_to_default() {
+        let home = crate::tests::ScopedChatHome::new();
+        let state = crate::tests::chat_test_state(&home);
+        write_test_schedule_config("auto-1mc-coding");
+
+        // Creating a task with a nonexistent/deleted model must return 400 BAD_REQUEST.
+        let bad_req = ScheduleUpsertRequest {
+            title: "Daily Summary".into(),
+            prompt: "Summarize knowledge".into(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            schedule: Schedule::Calendar {
+                dates: vec![],
+                weekdays: vec![],
+                times: vec!["12:30".into(), "23:30".into()],
+            },
+            permission_mode: Some("auto".into()),
+            notify: None,
+            enabled: Some(true),
+            one_shot: Some(false),
+            session_mode: Some("reuse".into()),
+            reuse_session_id: None,
+            model: Some("auto-1mc-1M".into()),
+            overlap_policy: Some("skip".into()),
+        };
+        let bad_resp = create_schedule_api(State(state.clone()), Json(bad_req))
+            .await
+            .into_response();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        assert!(schedule::list().is_empty());
+
+        // Creating with model = None (follow default) succeeds.
+        let ok_req = ScheduleUpsertRequest {
+            title: "Daily Summary".into(),
+            prompt: "Summarize knowledge".into(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            schedule: Schedule::Calendar {
+                dates: vec![],
+                weekdays: vec![],
+                times: vec!["12:30".into(), "23:30".into()],
+            },
+            permission_mode: Some("auto".into()),
+            notify: None,
+            enabled: Some(true),
+            one_shot: Some(false),
+            session_mode: Some("reuse".into()),
+            reuse_session_id: None,
+            model: None,
+            overlap_policy: Some("skip".into()),
+        };
+        let created_resp = create_schedule_api(State(state.clone()), Json(ok_req))
+            .await
+            .into_response();
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let tasks = schedule::list();
+        assert_eq!(tasks.len(), 1);
+        let task_id = tasks[0].id.clone();
+        assert_eq!(tasks[0].model, None);
+
+        // Updating with a valid model (including whitespace/wire alias) persists canonical id.
+        let pin_req = ScheduleUpsertRequest {
+            title: "Daily Summary".into(),
+            prompt: "Summarize knowledge".into(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            schedule: Schedule::Calendar {
+                dates: vec![],
+                weekdays: vec![],
+                times: vec!["12:30".into(), "23:30".into()],
+            },
+            permission_mode: Some("auto".into()),
+            notify: None,
+            enabled: Some(true),
+            one_shot: Some(false),
+            session_mode: Some("reuse".into()),
+            reuse_session_id: None,
+            model: Some(" auto-1mc-coding ".into()),
+            overlap_policy: Some("skip".into()),
+        };
+        let pin_resp = update_schedule_api(Path(task_id.clone()), Json(pin_req))
+            .await
+            .into_response();
+        assert_eq!(pin_resp.status(), StatusCode::OK);
+        assert_eq!(
+            schedule::load(&task_id).unwrap().model.as_deref(),
+            Some("auto-1mc-coding")
+        );
+
+        // Updating with a nonexistent model rejects with 400 and leaves saved model unchanged.
+        let reject_update = ScheduleUpsertRequest {
+            title: "Daily Summary".into(),
+            prompt: "Summarize knowledge".into(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            schedule: Schedule::Calendar {
+                dates: vec![],
+                weekdays: vec![],
+                times: vec!["12:30".into(), "23:30".into()],
+            },
+            permission_mode: Some("auto".into()),
+            notify: None,
+            enabled: Some(true),
+            one_shot: Some(false),
+            session_mode: Some("reuse".into()),
+            reuse_session_id: None,
+            model: Some("auto-1mc-1M".into()),
+            overlap_policy: Some("skip".into()),
+        };
+        let reject_resp = update_schedule_api(Path(task_id.clone()), Json(reject_update))
+            .await
+            .into_response();
+        assert_eq!(reject_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            schedule::load(&task_id).unwrap().model.as_deref(),
+            Some("auto-1mc-coding")
+        );
+
+        // Passing model: None explicitly clears back to follow default.
+        let clear_req = ScheduleUpsertRequest {
+            title: "Daily Summary".into(),
+            prompt: "Summarize knowledge".into(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            schedule: Schedule::Calendar {
+                dates: vec![],
+                weekdays: vec![],
+                times: vec!["12:30".into(), "23:30".into()],
+            },
+            permission_mode: Some("auto".into()),
+            notify: None,
+            enabled: Some(true),
+            one_shot: Some(false),
+            session_mode: Some("reuse".into()),
+            reuse_session_id: None,
+            model: None,
+            overlap_policy: Some("skip".into()),
+        };
+        let clear_resp = update_schedule_api(Path(task_id.clone()), Json(clear_req))
+            .await
+            .into_response();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        assert_eq!(schedule::load(&task_id).unwrap().model, None);
+    }
+
+    #[tokio::test]
+    async fn dispatch_schedule_task_rejects_missing_model_before_admitting_turn() {
+        let home = crate::tests::ScopedChatHome::new();
+        let state = crate::tests::chat_test_state(&home);
+        write_test_schedule_config("auto-1mc-coding");
+
+        let stale_task = ScheduleTask {
+            id: "stale-model-task".into(),
+            title: "Stale Model Task".into(),
+            prompt: "Run daily check".into(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            schedule: Schedule::Calendar {
+                dates: vec![],
+                weekdays: vec![],
+                times: vec!["12:30".into()],
+            },
+            model: Some("auto-1mc-1M".into()),
+            ..Default::default()
+        };
+        schedule::save(&stale_task).unwrap();
+
+        let err = dispatch_schedule_task(&state, &stale_task.id, None, true)
+            .await
+            .expect_err("dispatching stale model task must fail preflight");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("auto-1mc-1M"), "unexpected error: {}", err.1);
+        assert_eq!(
+            state.active_chats.active_operation_count(),
+            0,
+            "preflight failure must not admit an active chat turn"
+        );
+        let sessions = NativeSessionManager::for_project(home.path()).list();
+        assert!(
+            sessions.is_empty(),
+            "preflight failure must not persist an empty/orphaned user turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_set_schedule_tool_follows_default_when_omitted_and_supports_explicit_or_clear()
+    {
+        let _home = crate::tests::ScopedChatHome::new();
+        write_test_schedule_config("auto-1mc-coding");
+
+        let create_default_args = r#"{
+            "title": "Follow Default Task",
+            "prompt": "Check repository",
+            "mode": "calendar",
+            "times": ["09:00"]
+        }"#;
+        let created = execute_set_schedule_tool(create_default_args, "/tmp/demo", None)
+            .await
+            .expect("omitted model creates follow-default task");
+        assert_eq!(created.task.model, None);
+
+        let pin_args = format!(
+            r#"{{
+                "task_id": "{}",
+                "title": "Follow Default Task",
+                "prompt": "Check repository",
+                "mode": "calendar",
+                "times": ["09:00"],
+                "model": "auto-1mc-coding"
+            }}"#,
+            created.task.id
+        );
+        let pinned = execute_set_schedule_tool(&pin_args, "/tmp/demo", None)
+            .await
+            .expect("explicit model should update task");
+        assert_eq!(pinned.task.model.as_deref(), Some("auto-1mc-coding"));
+
+        let clear_args = format!(
+            r#"{{
+                "task_id": "{}",
+                "title": "Follow Default Task",
+                "prompt": "Check repository",
+                "mode": "calendar",
+                "times": ["09:00"],
+                "model": "default"
+            }}"#,
+            created.task.id
+        );
+        let cleared = execute_set_schedule_tool(&clear_args, "/tmp/demo", None)
+            .await
+            .expect("passing 'default' clears pinned model");
+        assert_eq!(cleared.task.model, None);
+
+        let bad_args = r#"{
+            "title": "Invalid Model Task",
+            "prompt": "Check repository",
+            "mode": "calendar",
+            "times": ["09:00"],
+            "model": "auto-1mc-1M"
+        }"#;
+        let err = execute_set_schedule_tool(bad_args, "/tmp/demo", None)
+            .await
+            .expect_err("nonexistent explicit model should be rejected");
+        assert!(err.contains("auto-1mc-1M"), "unexpected err: {err}");
     }
 }
