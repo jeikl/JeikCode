@@ -29,6 +29,7 @@ mod api_config;
 mod api_git;
 pub mod api_git_webhook;
 mod api_provider;
+pub use api_provider::fetch_upstream_model_ids;
 pub mod api_schedule;
 mod api_update;
 pub mod approval_mode;

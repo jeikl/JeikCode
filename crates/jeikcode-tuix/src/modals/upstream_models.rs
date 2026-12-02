@@ -1,10 +1,9 @@
 //! Upstream model catalog for the `/provider` / `/modeladd` form.
 //!
 //! Hits the official list endpoint for the four supported protocols
-//! (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini).
+//! (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini),
+//! with multi-endpoint & cross-protocol fallback via `jeikcode_daemon::fetch_upstream_model_ids`.
 //! A failed request yields an empty list so the user can still type a model id.
-
-use std::time::Duration;
 
 /// Connection facts needed to list models on an account.
 #[derive(Clone, Debug)]
@@ -25,89 +24,23 @@ pub fn models_endpoint(protocol: &str, base_url: &str) -> String {
 
 /// Parse OpenAI / Anthropic `{data:[{id}]}` or Gemini `{models:[{name}]}`.
 pub fn parse_model_ids(body: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Vec::new();
-    };
-    let mut ids = Vec::new();
-    if let Some(arr) = value.get("data").and_then(|d| d.as_array()) {
-        for item in arr {
-            if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                if !id.is_empty() {
-                    ids.push(normalize_listed_model_id(id));
-                }
-            } else if let Some(id) = item.as_str() {
-                if !id.is_empty() {
-                    ids.push(normalize_listed_model_id(id));
-                }
-            }
-        }
-    }
-    if ids.is_empty() {
-        if let Some(arr) = value.get("models").and_then(|d| d.as_array()) {
-            for item in arr {
-                let id = item
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .or_else(|| item.get("name").and_then(|x| x.as_str()))
-                    .or_else(|| item.get("model").and_then(|x| x.as_str()));
-                if let Some(id) = id.filter(|s| !s.is_empty()) {
-                    ids.push(normalize_listed_model_id(id));
-                }
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
+    jeikcode_config::config::provider_preset::parse_upstream_model_ids(body)
 }
 
-fn normalize_listed_model_id(id: &str) -> String {
-    id.strip_prefix("models/").unwrap_or(id).to_string()
-}
-
-/// GET the catalog. Any transport/HTTP/parse failure is `Err` — callers empty the list.
+/// GET the catalog using shared multi-endpoint discovery.
 pub async fn fetch_upstream_model_ids(spec: UpstreamListSpec) -> Result<Vec<String>, String> {
-    jeikcode_config::config::provider_preset::validate_supported_protocol(&spec.protocol)
-        .map_err(str::to_string)?;
     if spec.base_url.trim().is_empty() {
+        jeikcode_config::config::provider_preset::validate_supported_protocol(&spec.protocol)
+            .map_err(str::to_string)?;
         return Err("no base_url".into());
     }
-    let url = models_endpoint(&spec.protocol, &spec.base_url);
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .connect_timeout(Duration::from_secs(5));
-    if spec.skip_tls_verify {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    let client = builder.build().map_err(|e| e.to_string())?;
-    let mut req = client.get(&url);
-    match jeikcode_config::config::provider_preset::ProviderType::from_alias(&spec.protocol) {
-        Some(jeikcode_config::config::provider_preset::ProviderType::Anthropic) => {
-            if !spec.api_key.is_empty() {
-                req = req
-                    .header("x-api-key", spec.api_key.as_str())
-                    .header("anthropic-version", "2023-06-01");
-            }
-        }
-        Some(jeikcode_config::config::provider_preset::ProviderType::Gemini) => {
-            if !spec.api_key.is_empty() {
-                req = req
-                    .header("x-goog-api-key", spec.api_key.as_str())
-                    .bearer_auth(&spec.api_key);
-            }
-        }
-        _ => {
-            if !spec.api_key.is_empty() {
-                req = req.bearer_auth(&spec.api_key);
-            }
-        }
-    }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    Ok(parse_model_ids(&text))
+    jeikcode_daemon::fetch_upstream_model_ids(
+        &spec.protocol,
+        &spec.base_url,
+        &spec.api_key,
+        spec.skip_tls_verify,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -220,5 +153,67 @@ mod tests {
     fn parse_garbage_is_empty() {
         assert!(parse_model_ids("not-json").is_empty());
         assert!(parse_model_ids("{}").is_empty());
+    }
+
+    #[tokio::test]
+    async fn tuix_fetch_shares_multi_endpoint_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw).to_string();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, reason, body) = if path == "/models" {
+                        (
+                            200,
+                            "OK",
+                            r#"{"object":"list","data":[{"id":"mimo-v2-pro"}]}"#,
+                        )
+                    } else {
+                        (404, "Not Found", r#"{"error":"not found"}"#)
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let ids = fetch_upstream_model_ids(UpstreamListSpec {
+            protocol: "anthropic".into(),
+            base_url: format!("http://{addr}/anthropic"),
+            api_key: "sk-mimo".into(),
+            skip_tls_verify: false,
+        })
+        .await
+        .expect("should succeed via /models fallback");
+        assert_eq!(ids, vec!["mimo-v2-pro".to_string()]);
     }
 }

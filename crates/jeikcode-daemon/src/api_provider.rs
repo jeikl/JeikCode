@@ -1622,93 +1622,194 @@ async fn probe_via_provider_inner(
     }
 }
 
+#[cfg(test)]
 fn models_endpoint(protocol: &str, base_url: &str) -> String {
     provider_preset::models_endpoint(protocol, base_url)
 }
 
 fn parse_model_ids(body: &str) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Vec::new();
-    };
-    let mut ids = Vec::new();
-    if let Some(arr) = value.get("data").and_then(|d| d.as_array()) {
-        for item in arr {
-            if let Some(id) = item.get("id").and_then(|x| x.as_str()) {
-                if !id.is_empty() {
-                    ids.push(normalize_listed_model_id(id));
-                }
-            } else if let Some(id) = item.as_str() {
-                if !id.is_empty() {
-                    ids.push(normalize_listed_model_id(id));
-                }
-            }
-        }
-    }
-    if ids.is_empty() {
-        if let Some(arr) = value.get("models").and_then(|d| d.as_array()) {
-            for item in arr {
-                let id = item
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .or_else(|| item.get("name").and_then(|x| x.as_str()))
-                    .or_else(|| item.get("model").and_then(|x| x.as_str()));
-                if let Some(id) = id.filter(|s| !s.is_empty()) {
-                    ids.push(normalize_listed_model_id(id));
-                }
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    ids
+    provider_preset::parse_upstream_model_ids(body)
 }
 
-fn normalize_listed_model_id(id: &str) -> String {
-    id.strip_prefix("models/").unwrap_or(id).to_string()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeAuth {
+    Anthropic,
+    Gemini,
+    Bearer,
+    None,
 }
 
-async fn fetch_upstream_model_ids(
+fn push_auth_mode(order: &mut Vec<ProbeAuth>, mode: ProbeAuth) {
+    if !order.contains(&mode) {
+        order.push(mode);
+    }
+}
+
+/// 按配置协议与当前探测路径决定鉴权头尝试顺序（如从 `/anthropic` 回落到根路径 `/models` 时优先切到 Bearer）。
+fn probe_auth_order(protocol: &str, url: &str, api_key: &str) -> Vec<ProbeAuth> {
+    if api_key.is_empty() {
+        return vec![ProbeAuth::None];
+    }
+    let lower_url = url.to_ascii_lowercase();
+    let mut order = Vec::with_capacity(3);
+    if lower_url.contains("/v1beta/models") || lower_url.contains("/v1alpha/models") {
+        push_auth_mode(&mut order, ProbeAuth::Gemini);
+        push_auth_mode(&mut order, ProbeAuth::Bearer);
+        return order;
+    }
+    match provider_preset::ProviderType::from_alias(protocol) {
+        Some(provider_preset::ProviderType::Anthropic) => {
+            if lower_url.contains("/anthropic") || lower_url.contains("/claude") {
+                push_auth_mode(&mut order, ProbeAuth::Anthropic);
+                push_auth_mode(&mut order, ProbeAuth::Bearer);
+            } else {
+                push_auth_mode(&mut order, ProbeAuth::Bearer);
+                push_auth_mode(&mut order, ProbeAuth::Anthropic);
+            }
+        }
+        Some(provider_preset::ProviderType::Gemini) => {
+            push_auth_mode(&mut order, ProbeAuth::Gemini);
+            push_auth_mode(&mut order, ProbeAuth::Bearer);
+        }
+        _ => {
+            push_auth_mode(&mut order, ProbeAuth::Bearer);
+            push_auth_mode(&mut order, ProbeAuth::Anthropic);
+        }
+    }
+    order
+}
+
+fn apply_probe_auth(
+    req: reqwest::RequestBuilder,
+    auth: ProbeAuth,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    if api_key.is_empty() {
+        return req;
+    }
+    match auth {
+        ProbeAuth::Anthropic => req
+            .header("x-api-key", api_key)
+            .header("anthropic-version", "2023-06-01"),
+        ProbeAuth::Gemini => req.header("x-goog-api-key", api_key).bearer_auth(api_key),
+        ProbeAuth::Bearer => req.bearer_auth(api_key),
+        ProbeAuth::None => req,
+    }
+}
+
+fn url_authority(url: &str) -> &str {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    after_scheme.split(['/', '?', '#']).next().unwrap_or("")
+}
+
+/// 探测上游可用模型列表：优先请求协议默认端点，失败（如 `/anthropic/v1/models` 返回 404）或返回非目录页时
+/// 自动回落探测同源/剥离子路径的 `/models`、`/v1/models`、`/api/v3/models`、`/compatible-mode/v1/models` 等端点，
+/// 并在需要时切换 Bearer / Anthropic / Gemini 鉴权头；任意端点返回非空模型列表即立即返回。
+pub async fn fetch_upstream_model_ids(
     protocol: &str,
     base_url: &str,
     api_key: &str,
     skip_tls_verify: bool,
 ) -> Result<Vec<String>, String> {
-    let url = models_endpoint(protocol, base_url);
+    provider_preset::validate_supported_protocol(protocol).map_err(str::to_string)?;
+    let candidates = provider_preset::models_endpoint_candidates(protocol, base_url);
+    if candidates.is_empty() {
+        return Err("base_url is required".into());
+    }
+
     let spec = jeikcode_capabilities::http_pool::HttpClientSpec {
-        connect_timeout: std::time::Duration::from_secs(5),
-        request_timeout: Some(std::time::Duration::from_secs(8)),
+        connect_timeout: std::time::Duration::from_secs(4),
+        request_timeout: Some(std::time::Duration::from_secs(5)),
         pool_idle_timeout: Some(std::time::Duration::from_secs(15)),
         skip_tls_verify,
         force_tls12: false,
         user_agent: None,
     };
     let client = jeikcode_capabilities::http_pool::shared_http_client(&spec)?;
-    let mut req = client.get(&url);
-    match provider_preset::ProviderType::from_alias(protocol) {
-        Some(provider_preset::ProviderType::Anthropic) => {
-            if !api_key.is_empty() {
-                req = req
-                    .header("x-api-key", api_key)
-                    .header("anthropic-version", "2023-06-01");
+
+    let probe_future = async {
+        let mut saw_ok_empty = false;
+        let mut auth_err: Option<String> = None;
+        let mut other_http_err: Option<String> = None;
+        let mut not_found_err: Option<String> = None;
+        let mut transport_err: Option<String> = None;
+        let mut unreachable_authorities: Vec<String> = Vec::new();
+
+        for url in &candidates {
+            let authority = url_authority(url);
+            if unreachable_authorities.iter().any(|a| a == authority) {
+                continue;
+            }
+
+            for auth in probe_auth_order(protocol, url, api_key) {
+                let req = apply_probe_auth(client.get(url), auth, api_key);
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if e.is_connect() || e.is_timeout() {
+                            unreachable_authorities.push(authority.to_string());
+                        }
+                        if transport_err.is_none() {
+                            transport_err = Some(e.to_string());
+                        }
+                        break;
+                    }
+                };
+
+                let status = resp.status();
+                if status.is_success() {
+                    let text = match resp.text().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if transport_err.is_none() {
+                                transport_err = Some(e.to_string());
+                            }
+                            break;
+                        }
+                    };
+                    let ids = parse_model_ids(&text);
+                    if !ids.is_empty() {
+                        return Ok(ids);
+                    }
+                    if provider_preset::is_empty_model_catalog_json(&text) {
+                        saw_ok_empty = true;
+                    }
+                    break;
+                }
+
+                let code = status.as_u16();
+                let msg = format!("HTTP {code}");
+                if matches!(code, 401 | 403) {
+                    if auth_err.is_none() {
+                        auth_err = Some(msg);
+                    }
+                    continue;
+                }
+                if matches!(code, 404 | 405) {
+                    if not_found_err.is_none() {
+                        not_found_err = Some(msg);
+                    }
+                } else if other_http_err.is_none() {
+                    other_http_err = Some(msg);
+                }
+                break;
             }
         }
-        Some(provider_preset::ProviderType::Gemini) => {
-            if !api_key.is_empty() {
-                req = req.header("x-goog-api-key", api_key).bearer_auth(api_key);
-            }
+
+        if saw_ok_empty && auth_err.is_none() {
+            return Ok(Vec::new());
         }
-        _ => {
-            if !api_key.is_empty() {
-                req = req.bearer_auth(api_key);
-            }
-        }
-    }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    Ok(parse_model_ids(&text))
+
+        Err(auth_err
+            .or(other_http_err)
+            .or(not_found_err)
+            .or(transport_err)
+            .unwrap_or_else(|| "no models returned".into()))
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(16), probe_future)
+        .await
+        .unwrap_or_else(|_| Err("upstream models probe timed out".into()))
 }
 
 #[cfg(test)]
@@ -2003,6 +2104,109 @@ mod upstream_tests {
         .expect("resolve");
 
         assert_eq!(resolved.api_key, "sk-from-model");
+    }
+
+    async fn spawn_mock_models_server<F>(handler: F) -> std::net::SocketAddr
+    where
+        F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let handler = std::sync::Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0_u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&raw).to_string();
+                    let path = req_text
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body) = handler(path, &req_text.to_ascii_lowercase());
+                    let reason = match status {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn fetch_upstream_models_falls_back_from_anthropic_subpath_to_root_models() {
+        let addr = spawn_mock_models_server(|path, headers| match path {
+            "/models" if headers.contains("authorization: bearer sk-ds") => (
+                200,
+                r#"{"object":"list","data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}]}"#
+                    .to_string(),
+            ),
+            "/models" => (401, r#"{"error":"missing bearer"}"#.to_string()),
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let ids = super::fetch_upstream_model_ids(
+            "anthropic",
+            &format!("http://{addr}/anthropic"),
+            "sk-ds",
+            false,
+        )
+        .await
+        .expect("should succeed via root /models fallback");
+
+        assert_eq!(
+            ids,
+            vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_upstream_models_reports_401_over_earlier_404() {
+        let addr = spawn_mock_models_server(|path, _| match path {
+            "/models" => (401, r#"{"error":"invalid api key"}"#.to_string()),
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let err = super::fetch_upstream_model_ids(
+            "anthropic",
+            &format!("http://{addr}/anthropic"),
+            "sk-bad",
+            false,
+        )
+        .await
+        .expect_err("should fail with HTTP 401");
+
+        assert_eq!(err, "HTTP 401");
     }
 }
 

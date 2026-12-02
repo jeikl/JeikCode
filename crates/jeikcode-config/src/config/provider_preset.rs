@@ -247,6 +247,209 @@ pub fn models_endpoint(protocol: &str, base_url: &str) -> String {
     }
 }
 
+const MAX_MODELS_CANDIDATES: usize = 20;
+
+fn push_unique_candidate(out: &mut Vec<String>, candidate: String) {
+    if out.len() < MAX_MODELS_CANDIDATES && !out.iter().any(|existing| existing == &candidate) {
+        out.push(candidate);
+    }
+}
+
+/// 从 `scheme://authority/a/b/c` 按路径深度从深到浅拆出前缀序列，直到根域名 `scheme://authority`。
+fn url_ancestor_prefixes(clean_base: &str) -> Vec<String> {
+    let Some((scheme, rest)) = clean_base.split_once("://") else {
+        return vec![clean_base.to_string()];
+    };
+    let Some((authority, raw_path)) = rest.split_once('/') else {
+        return vec![clean_base.to_string()];
+    };
+    let origin = format!("{scheme}://{authority}");
+    let segments: Vec<&str> = raw_path.split('/').filter(|seg| !seg.is_empty()).collect();
+    let mut out = Vec::with_capacity(segments.len() + 1);
+    for len in (1..=segments.len()).rev() {
+        out.push(format!("{origin}/{}", segments[..len].join("/")));
+    }
+    out.push(origin);
+    out
+}
+
+fn authority_lower(clean_base: &str) -> String {
+    let after_scheme = clean_base
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(clean_base);
+    after_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// 根据协议与 `base_url` 生成去重后的多候选 `/models` 探测端点列表。
+///
+/// 常见厂商把 Anthropic/Coding 等兼容入口挂在子路径下（如 `https://api.deepseek.com/anthropic`、
+/// `https://coding.dashscope.aliyuncs.com/apps/anthropic`、`https://ark.cn-beijing.volces.com/api/coding`），
+/// 而模型目录通常挂在根域名或相邻路径（`/models`、`/v1/models`、`/api/v3/models`、`/compatible-mode/v1/models`）。
+/// 返回列表首位始终保留最贴合配置协议的规范端点（与 [`models_endpoint`] 一致），随后逐级回落探测。
+pub fn models_endpoint_candidates(protocol: &str, base_url: &str) -> Vec<String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let (raw_path, qf_suffix) = match trimmed.find(['?', '#']) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let clean_base = raw_path.trim_end_matches('/');
+    if clean_base.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let is_gemini = matches!(
+        ProviderType::from_alias(protocol),
+        Some(ProviderType::Gemini)
+    );
+    let already_models =
+        split_last_path_segment(clean_base).is_some_and(|seg| seg.eq_ignore_ascii_case("models"));
+
+    let effective_base = if already_models {
+        push_unique_candidate(&mut out, format!("{clean_base}{qf_suffix}"));
+        let prefix = clean_base
+            .rsplit_once('/')
+            .map(|(head, _)| head)
+            .unwrap_or("");
+        if prefix.is_empty() || prefix.ends_with(":/") {
+            clean_base
+        } else {
+            prefix
+        }
+    } else {
+        push_unique_candidate(
+            &mut out,
+            format!("{}{qf_suffix}", models_endpoint(protocol, clean_base)),
+        );
+        clean_base
+    };
+
+    let ancestors = url_ancestor_prefixes(effective_base);
+    let Some(origin) = ancestors.last().cloned() else {
+        return out;
+    };
+
+    // 1. 当前 base（effective_base）的直接候选（支持根路径 `/models` 及常见版本）。
+    if !ends_with_api_version(effective_base) {
+        push_unique_candidate(&mut out, format!("{effective_base}/models{qf_suffix}"));
+        push_unique_candidate(&mut out, format!("{effective_base}/v1/models{qf_suffix}"));
+        if effective_base.ends_with("/api") {
+            push_unique_candidate(&mut out, format!("{effective_base}/v3/models{qf_suffix}"));
+        }
+    }
+
+    // 2. 逐级剥离子路径至域名根目录，覆盖 `/anthropic`、`/apps/anthropic`、`/api/coding` 等路由挂载。
+    for ancestor in ancestors.iter().skip(1) {
+        if split_last_path_segment(ancestor).is_some_and(|seg| seg.eq_ignore_ascii_case("models")) {
+            push_unique_candidate(&mut out, format!("{ancestor}{qf_suffix}"));
+            continue;
+        }
+        if ends_with_api_version(ancestor) {
+            push_unique_candidate(&mut out, format!("{ancestor}/models{qf_suffix}"));
+            continue;
+        }
+        push_unique_candidate(&mut out, format!("{ancestor}/models{qf_suffix}"));
+        push_unique_candidate(&mut out, format!("{ancestor}/v1/models{qf_suffix}"));
+        if ancestor.ends_with("/api") {
+            push_unique_candidate(&mut out, format!("{ancestor}/v3/models{qf_suffix}"));
+        }
+    }
+
+    // 3. 特定云平台常用目录路径（仅在域名命中时追加，避免对无关域名发额外探测）。
+    let host = authority_lower(clean_base);
+    if host.contains("aliyuncs") || host.contains("dashscope") || host.contains("qianwen") {
+        push_unique_candidate(
+            &mut out,
+            format!("{origin}/compatible-mode/v1/models{qf_suffix}"),
+        );
+        push_unique_candidate(&mut out, format!("{origin}/api/v1/models{qf_suffix}"));
+    }
+    if host.contains("volces") || host.contains("volcengine") {
+        push_unique_candidate(&mut out, format!("{origin}/api/v3/models{qf_suffix}"));
+        push_unique_candidate(&mut out, format!("{origin}/api/v1/models{qf_suffix}"));
+    }
+
+    // 4. 跨协议兜底（Gemini `/v1beta/models` 与 `/v1alpha/models`）。
+    push_unique_candidate(
+        &mut out,
+        format!("{effective_base}/v1beta/models{qf_suffix}"),
+    );
+    if origin != effective_base {
+        push_unique_candidate(&mut out, format!("{origin}/v1beta/models{qf_suffix}"));
+    }
+    if is_gemini {
+        push_unique_candidate(
+            &mut out,
+            format!("{effective_base}/v1alpha/models{qf_suffix}"),
+        );
+        if origin != effective_base {
+            push_unique_candidate(&mut out, format!("{origin}/v1alpha/models{qf_suffix}"));
+        }
+    }
+
+    out
+}
+
+fn normalize_listed_model_id(id: &str) -> String {
+    id.strip_prefix("models/").unwrap_or(id).to_string()
+}
+
+fn extract_ids_from_array(arr: &[serde_json::Value], out: &mut Vec<String>) {
+    for item in arr {
+        let id = item
+            .get("id")
+            .and_then(|x| x.as_str())
+            .or_else(|| item.get("name").and_then(|x| x.as_str()))
+            .or_else(|| item.get("model").and_then(|x| x.as_str()))
+            .or_else(|| item.as_str());
+        if let Some(id) = id.filter(|s| !s.is_empty()) {
+            out.push(normalize_listed_model_id(id));
+        }
+    }
+}
+
+/// 解析各协议/网关返回的上游模型目录 JSON（OpenAI/Anthropic `{data:[...]}`, Gemini `{models:[...]}`, 或顶层数组）。
+pub fn parse_upstream_model_ids(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    if let Some(arr) = value.get("data").and_then(|d| d.as_array()) {
+        extract_ids_from_array(arr, &mut ids);
+    }
+    if ids.is_empty() {
+        if let Some(arr) = value.get("models").and_then(|d| d.as_array()) {
+            extract_ids_from_array(arr, &mut ids);
+        }
+    }
+    if ids.is_empty() {
+        if let Some(arr) = value.as_array() {
+            extract_ids_from_array(arr, &mut ids);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// 判断 200 响应是否为「合法但列表为空」的模型目录 JSON，避免把 HTML/文本兜底页误判为空目录。
+pub fn is_empty_model_catalog_json(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    value.get("data").and_then(|d| d.as_array()).is_some()
+        || value.get("models").and_then(|d| d.as_array()).is_some()
+        || value.as_array().is_some()
+}
+
 /// How an account authenticates against a preset. `OAuth` is reserved for future
 /// adapters (e.g. GitHub Copilot, deferred); no current preset uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -813,5 +1016,67 @@ mod tests {
             models_endpoint("openai", "https://v2.example.com"),
             "https://v2.example.com/v1/models"
         );
+    }
+
+    #[test]
+    fn models_endpoint_candidates_cover_subpaths_and_vendor_roots() {
+        let deepseek =
+            models_endpoint_candidates("anthropic", "https://api.deepseek.com/anthropic/");
+        assert_eq!(deepseek[0], "https://api.deepseek.com/anthropic/v1/models");
+        assert!(deepseek.contains(&"https://api.deepseek.com/anthropic/models".to_string()));
+        assert!(deepseek.contains(&"https://api.deepseek.com/models".to_string()));
+        assert!(deepseek.contains(&"https://api.deepseek.com/v1/models".to_string()));
+
+        let dashscope = models_endpoint_candidates(
+            "anthropic",
+            "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+        );
+        assert!(dashscope.contains(
+            &"https://coding.dashscope.aliyuncs.com/compatible-mode/v1/models".to_string()
+        ));
+        assert!(dashscope.contains(&"https://coding.dashscope.aliyuncs.com/v1/models".to_string()));
+
+        let ark =
+            models_endpoint_candidates("anthropic", "https://ark.cn-beijing.volces.com/api/coding");
+        assert!(ark.contains(&"https://ark.cn-beijing.volces.com/api/v3/models".to_string()));
+        assert!(ark.contains(&"https://ark.cn-beijing.volces.com/v1/models".to_string()));
+
+        let opencode_go = models_endpoint_candidates("openai", "https://opencode.ai/zen/go");
+        assert_eq!(opencode_go[0], "https://opencode.ai/zen/go/v1/models");
+        assert!(opencode_go.contains(&"https://opencode.ai/zen/go/models".to_string()));
+
+        let gemini =
+            models_endpoint_candidates("gemini", "https://generativelanguage.googleapis.com");
+        assert_eq!(
+            gemini[0],
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert!(gemini.contains(&"https://generativelanguage.googleapis.com/models".to_string()));
+    }
+
+    #[test]
+    fn parse_upstream_model_ids_supports_common_shapes() {
+        assert_eq!(
+            parse_upstream_model_ids(
+                r#"{"object":"list","data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}]}"#
+            ),
+            vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()]
+        );
+        assert_eq!(
+            parse_upstream_model_ids(
+                r#"{"models":[{"name":"models/gemini-2.5-flash"},{"id":"gemini-2.5-pro"}]}"#
+            ),
+            vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()]
+        );
+        assert_eq!(
+            parse_upstream_model_ids(r#"["mimo-v2-pro",{"id":"mimo-v2-flash"}]"#),
+            vec!["mimo-v2-flash".to_string(), "mimo-v2-pro".to_string()]
+        );
+        assert!(is_empty_model_catalog_json(
+            r#"{"object":"list","data":[]}"#
+        ));
+        assert!(!is_empty_model_catalog_json(
+            "<html><body>404</body></html>"
+        ));
     }
 }
