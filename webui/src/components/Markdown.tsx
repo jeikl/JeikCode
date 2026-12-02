@@ -8,8 +8,9 @@ import { enhanceMarkdownTables } from '../lib/markdownTables';
 import { MermaidDiagram } from './MermaidDiagram';
 import { useSettings } from '../settings';
 import { showToast } from './Toast';
-import { parseFilePathAndLines } from '../lib/displayPath';
-import { revealInFileExplorer, openFileWithOs } from '../api';
+import { isLoopbackHost, parseFilePathAndLines } from '../lib/displayPath';
+import { revealInFileExplorer, revealInFileExplorerWithFallback, openFileWithOs } from '../api';
+import { morphMarkdownRoot, stampEnhancedTableSnapshots } from '../lib/markdownMorph';
 import { getPageZoom } from '../lib/pageZoom';
 import {
   isFilePathSnippet,
@@ -215,6 +216,13 @@ export function Markdown({
    * streaming" symptom. Structural changes still fall back to innerHTML.
    */
   const appliedHtmlRef = useRef<string | null>(null);
+  const pendingClickRef = useRef<{
+    x: number;
+    y: number;
+    fileUri: string | null;
+    href: string | null;
+    codeText: string | null;
+  } | null>(null);
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root) return;
@@ -224,6 +232,7 @@ export function Markdown({
     if (prev === null) {
       root.innerHTML = next;
       enhanceMarkdownTables(root, tableLabelsRef.current);
+      stampEnhancedTableSnapshots(root);
       return;
     }
     if (prev === next) return;
@@ -238,8 +247,11 @@ export function Markdown({
         }
       }
     }
-    root.innerHTML = next;
-    enhanceMarkdownTables(root, tableLabelsRef.current);
+    // 增量修补 DOM：保留未变更的链接/胶囊/段落节点，避免流式输出期间点击丢失。
+    if (morphMarkdownRoot(root, next)) {
+      enhanceMarkdownTables(root, tableLabelsRef.current);
+      stampEnhancedTableSnapshots(root);
+    }
   }, [renderedHtml]);
 
   useEffect(() => {
@@ -348,11 +360,12 @@ export function Markdown({
       }
     });
 
-    const links = rootRef.current.querySelectorAll<HTMLElement>('a[href]');
+    const links = rootRef.current.querySelectorAll<HTMLElement>('a[href], a[data-file-uri]');
     links.forEach((a) => {
       a.classList.add('markdown-link-pill');
-      const href = a.getAttribute('href') || '';
-      if (!href.startsWith('#') && !/^(https?:|mailto:|\/\/)/i.test(href)) {
+      const fileUri = a.dataset.fileUri;
+      const href = fileUri ? (fileUriToPath(fileUri) || '') : (a.getAttribute('href') || '');
+      if (fileUri ? !!href : (href && !href.startsWith('#') && !/^(https?:|mailto:|\/\/)/i.test(href))) {
         const isDir = isLikelyDirPath(href);
         if (isDir) {
           a.classList.add('dir-path-badge');
@@ -384,7 +397,8 @@ export function Markdown({
     });
   }, [renderedHtml, lang, t]);
 
-  // 监听鼠标长按拖拽划词事件：拖选文字时光标自适应切换为点击形 (text)，松开即恢复
+  // 监听鼠标长按拖拽划词事件：拖选文字时光标自适应切换为点击形 (text)，松开即恢复；
+  // 同步记录按下时的可点击目标快照，避免流式重排恰好在按下-松开间替换节点导致点击丢失。
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return;
@@ -395,7 +409,21 @@ export function Markdown({
     let activeBadge: HTMLElement | null = null;
 
     const handleMouseDown = (e: MouseEvent) => {
-      const badge = (e.target as HTMLElement)?.closest('.file-path-badge, a[href]') as HTMLElement | null;
+      const target = e.target as HTMLElement | null;
+      const clickable = target?.closest('a[data-file-uri], a[href], .file-preview-link, .file-path-badge, code') as HTMLElement | null;
+      if (e.button === 0 && clickable) {
+        pendingClickRef.current = {
+          x: e.clientX,
+          y: e.clientY,
+          fileUri: clickable.dataset.fileUri || null,
+          href: clickable.getAttribute('href') || clickable.dataset.filePath || null,
+          codeText: clickable.tagName?.toLowerCase() === 'code' ? (clickable.textContent || '').trim() : null,
+        };
+      } else {
+        pendingClickRef.current = null;
+      }
+
+      const badge = target?.closest('.file-path-badge, a[href], a[data-file-uri]') as HTMLElement | null;
       if (badge) {
         isMouseDown = true;
         downX = e.clientX;
@@ -419,6 +447,9 @@ export function Markdown({
         activeBadge.classList.remove('is-selecting');
         activeBadge = null;
       }
+      setTimeout(() => {
+        pendingClickRef.current = null;
+      }, 0);
     };
 
     root.addEventListener('mousedown', handleMouseDown);
@@ -430,29 +461,147 @@ export function Markdown({
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
     };
-  }, [renderedHtml]);
+  }, []);
+
+  function openResolvedPreview(resolved: string, fileName: string, startLine?: number, endLine?: number) {
+    if (targetContext === 'right') {
+      // 右侧预览区点击：在右侧标签区打开，绝不跳去中间主舞台，互不干扰！
+      window.dispatchEvent(new CustomEvent('jeikcode:preview:open_file', {
+        detail: { filePath: resolved, fileName, startLine, endLine }
+      }));
+    } else if (targetContext === 'main') {
+      // 中间主预览区点击：在中间主标签区打开，绝不跳去右侧，互不干扰！
+      window.dispatchEvent(new CustomEvent('jeikcode:open_file', {
+        detail: { path: resolved, startLine, endLine }
+      }));
+    } else {
+      // 聊天主画布：交给 Chat 统一按「智能路由 + 模型回答修改文件默认动作」决定
+      // 打开到右侧预览、右侧 diff、主编辑器或主舞台 working diff，并保留行定位。
+      window.dispatchEvent(new CustomEvent('jeikcode:chat_open_file', {
+        detail: { filePath: resolved, fileName, startLine, endLine }
+      }));
+    }
+  }
+
+  function handleLocalFileClick(rawHref: string, e: MouseEvent) {
+    const { filePath: cleanHref, startLine, endLine } = parseFilePathAndLines(rawHref);
+    const resolved = resolveTargetFile(cleanHref, basePath, cwd);
+    const fileName = resolved.split(/[\\/]/).pop() || resolved;
+    const isDir = isLikelyDirPath(cleanHref);
+    const isLocalEnv = typeof window !== 'undefined' && isLoopbackHost(window.location.hostname);
+    const previewFile = () => openResolvedPreview(resolved, fileName, startLine, endLine);
+
+    // Ctrl / Cmd + 左键：本机（非 SSH/无头）一律打开系统资源管理器定位，异地或不可用环境保持预览
+    if (e.ctrlKey || e.metaKey) {
+      void revealInFileExplorerWithFallback({
+        isLoopback: isLocalEnv,
+        path: resolved,
+        cwd,
+        onRevealed: () => {
+          showToast(t('preview.revealDirSuccess', { path: isDir ? cleanHref : fileName }), 'success');
+        },
+        onFallback: () => {
+          if (!isDir) previewFile();
+        },
+        onError: (error) => {
+          showToast(t('preview.revealDirFailed', { error: String(error) }), 'error');
+        },
+      });
+      return;
+    }
+
+    if (e.altKey && !isDir) {
+      window.dispatchEvent(new CustomEvent('jeikcode:open_file', {
+        detail: { path: resolved, startLine, endLine }
+      }));
+      return;
+    }
+
+    // (B.1) 目录路径点击：本机在系统资源管理器中打开，远端/SSH 环境静默跳过
+    if (isDir) {
+      void revealInFileExplorerWithFallback({
+        isLoopback: isLocalEnv,
+        path: resolved,
+        cwd,
+        onRevealed: () => {
+          showToast(t('preview.revealDirSuccess', { path: cleanHref }), 'success');
+        },
+        onFallback: () => {},
+      });
+      return;
+    }
+
+    // (B.2) 系统默认应用打开的文件 (.exe, .zip, .rar, .iso, .doc, .ppt, .xlsx 等程序/归档/办公文档/镜像)
+    if (isSystemDefaultAppFile(cleanHref)) {
+      if (!isLocalEnv) {
+        previewFile();
+        return;
+      }
+      void openFileWithOs(resolved, cwd)
+        .then(() => {
+          showToast(t('preview.openWithDefaultAppSuccess', { path: fileName }), 'success');
+        })
+        .catch((err: any) => {
+          if (err?.unavailable) previewFile();
+        });
+      return;
+    }
+
+    previewFile();
+  }
+
+  function resolveClickableHref(el: HTMLElement): string {
+    if (el.dataset.fileUri) {
+      return fileUriToPath(el.dataset.fileUri) || '';
+    }
+    let href = el.getAttribute('href') || el.dataset.filePath || '';
+    if (!href && el.tagName?.toLowerCase() === 'code') {
+      const text = (el.textContent || '').trim();
+      if (/^(https?:|\/\/)/i.test(text) || /^www\./i.test(text) || isFilePathSnippet(text)) {
+        href = text;
+      }
+    }
+    return href;
+  }
 
   function onClick(e: MouseEvent) {
     const targetEl = e.target as HTMLElement;
+    const pending = pendingClickRef.current;
+    pendingClickRef.current = null;
 
-    const fileLink = targetEl?.closest('a[data-file-uri]');
-    if (fileLink) {
+    const clickable = targetEl?.closest('a[data-file-uri], a[href], .file-preview-link, code') as HTMLElement | null;
+    let isFileUriTarget = !!clickable?.dataset.fileUri;
+    let href = clickable ? resolveClickableHref(clickable) : '';
+
+    if (!clickable && pending) {
+      const dx = Math.abs(e.clientX - pending.x);
+      const dy = Math.abs(e.clientY - pending.y);
+      if (dx <= 4 && dy <= 4) {
+        if (pending.fileUri) {
+          isFileUriTarget = true;
+          href = fileUriToPath(pending.fileUri) || '';
+        } else if (pending.href) {
+          href = pending.href;
+        } else if (pending.codeText && (/^(https?:|\/\/)/i.test(pending.codeText) || /^www\./i.test(pending.codeText) || isFilePathSnippet(pending.codeText))) {
+          href = pending.codeText;
+        }
+      }
+    }
+
+    if (isFileUriTarget) {
       if (window.getSelection()?.toString().trim()) return;
       e.preventDefault();
       e.stopPropagation();
-      const path = fileUriToPath(fileLink.getAttribute('data-file-uri') || '');
-      if (path !== null) {
-        void revealInFileExplorer(path, cwd).catch((error) => {
-          showToast(t('preview.revealDirFailed', { error: String(error) }), 'error');
-        });
+      if (href) {
+        handleLocalFileClick(href, e);
       }
       return;
     }
 
     // 1. 处理内部锚点平滑跳转（如 [中文更新日志](#-中文更新日志-chinese)）
-    const anchor = targetEl?.closest('a[href^="#"]') as HTMLAnchorElement | null;
-    if (anchor) {
-      const rawHash = anchor.getAttribute('href')?.slice(1);
+    const anchor = (clickable?.matches('a[href^="#"]') ? clickable : targetEl?.closest('a[href^="#"]')) as HTMLAnchorElement | null;
+    if (anchor || (!clickable && href.startsWith('#'))) {
+      const rawHash = (anchor?.getAttribute('href') ?? href).slice(1);
       if (rawHash) {
         e.preventDefault();
         const hash = decodeURIComponent(rawHash);
@@ -474,21 +623,9 @@ export function Markdown({
     }
 
     // 2. 拦截文件引用链接、Markdown超链接与行内代码路径/链接识别
-    const clickable = targetEl?.closest('a[href], .file-preview-link, code') as HTMLElement | null;
-    if (clickable) {
-      let href = clickable.getAttribute('href') || clickable.dataset.filePath || '';
-      // 如果点击的是行内 code 标签，智能检测其内容是否是 Web 链接或文件路径
-      if (!href && clickable.tagName?.toLowerCase() === 'code') {
-        const text = (clickable.textContent || '').trim();
-        if (/^(https?:|\/\/)/i.test(text) || /^www\./i.test(text)) {
-          href = text;
-        } else if (isFilePathSnippet(text)) {
-          href = text;
-        }
-      }
-
+    if (href) {
       // (A) 外部 Web 链接：在系统默认原始浏览器中弹出打开 (Tauri 桌面壳自动由 on_new_window 接管)
-      if (href && (/^(https?:|\/\/)/i.test(href) || /^www\./i.test(href))) {
+      if (/^(https?:|\/\/)/i.test(href) || /^www\./i.test(href)) {
         const sel = window.getSelection()?.toString().trim();
         if (sel && sel.length > 0) {
           return;
@@ -510,8 +647,8 @@ export function Markdown({
         return;
       }
 
-      // (B) 本地文件路径引用：在预览或主编辑区打开
-      if (href && !href.startsWith('#') && !/^(https?:|mailto:|\/\/)/i.test(href)) {
+      // (B) 本地文件路径引用：在预览或资源管理器打开
+      if (!href.startsWith('#') && !/^(https?:|mailto:|\/\/)/i.test(href)) {
         // 如果用户正在划词选择复制文字，或者刚刚拖选了文字，绝不触发打开文件，保护复制体验
         const sel = window.getSelection()?.toString().trim();
         if (sel && sel.length > 0) {
@@ -520,62 +657,7 @@ export function Markdown({
 
         e.preventDefault();
         e.stopPropagation();
-
-        const { filePath: cleanHref, startLine, endLine } = parseFilePathAndLines(href);
-        const resolved = resolveTargetFile(cleanHref, basePath, cwd);
-        const fileName = resolved.split(/[\\/]/).pop() || resolved;
-        const isDir = isLikelyDirPath(cleanHref);
-
-        // (B.1) 目录路径点击：无论是绝对路径还是相对路径，末尾带不带 /，直接在系统资源管理器中打开！
-        if (isDir) {
-          revealInFileExplorer(resolved, cwd)
-            .then(() => {
-              showToast(t('preview.revealDirSuccess', { path: cleanHref }), 'success');
-            })
-            .catch(() => {
-              // 系统外壳调用失败时静默忽略
-            });
-          return;
-        }
-
-        // (B.2) 系统默认应用打开的文件 (.exe, .zip, .rar, .iso, .doc, .ppt, .xlsx 等程序/归档/办公文档/镜像)
-        // 默认左键单击即以系统默认应用打开！
-        if (isSystemDefaultAppFile(cleanHref)) {
-          openFileWithOs(resolved, cwd)
-            .then(() => {
-              showToast(t('preview.openWithDefaultAppSuccess', { path: fileName }), 'success');
-            })
-            .catch(() => {
-              // 系统外壳调用失败时静默忽略
-            });
-          return;
-        }
-
-        if (e.ctrlKey || e.metaKey || e.altKey) {
-          // 按住 Ctrl / Cmd / Alt 点击：直接在中间主编辑区打开并定位行号！
-          window.dispatchEvent(new CustomEvent('jeikcode:open_file', {
-            detail: { path: resolved, startLine, endLine }
-          }));
-          return;
-        }
-
-        if (targetContext === 'right') {
-          // 右侧预览区点击：在右侧标签区打开，绝不跳去中间主舞台，互不干扰！
-          window.dispatchEvent(new CustomEvent('jeikcode:preview:open_file', {
-            detail: { filePath: resolved, fileName, startLine, endLine }
-          }));
-        } else if (targetContext === 'main') {
-          // 中间主预览区点击：在中间主标签区打开，绝不跳去右侧，互不干扰！
-          window.dispatchEvent(new CustomEvent('jeikcode:open_file', {
-            detail: { path: resolved, startLine, endLine }
-          }));
-        } else {
-          // 聊天主画布：交给 Chat 统一按「智能路由 + 模型回答修改文件默认动作」决定
-          // 打开到右侧预览、右侧 diff、主编辑器或主舞台 working diff，并保留行定位。
-          window.dispatchEvent(new CustomEvent('jeikcode:chat_open_file', {
-            detail: { filePath: resolved, fileName, startLine, endLine }
-          }));
-        }
+        handleLocalFileClick(href, e);
         return;
       }
     }

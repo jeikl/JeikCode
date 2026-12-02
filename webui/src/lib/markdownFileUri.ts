@@ -16,11 +16,14 @@ export function fileUriToPath(uri: string): string | null {
 
 /** Move file links into inert data before sanitizing; other URLs retain normal policy. */
 export function preserveFileLinks(html: string): string {
+  if (!/file:/i.test(html)) return html;
   const doc = new DOMParser().parseFromString(html, 'text/html');
   doc.querySelectorAll('a[href]').forEach((anchor) => {
     const href = anchor.getAttribute('href') || '';
     if (/^file:/i.test(href)) {
       anchor.removeAttribute('href');
+      anchor.removeAttribute('target');
+      anchor.removeAttribute('rel');
       if (fileUriToPath(href) !== null) {
         anchor.setAttribute('href', '#');
         anchor.setAttribute('data-file-uri', href);

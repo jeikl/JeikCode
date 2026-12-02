@@ -1001,3 +1001,57 @@ test('listDir throws backend error message on non-ok response', async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test('revealInFileExplorerWithFallback falls back on remote hosts and SSH unavailable responses', async () => {
+  const { revealInFileExplorerWithFallback, revealInFileExplorer } = await import('./api.ts');
+
+  // 1. 远端主机访问：不调用后端 /fs/reveal，直接走预览回退
+  let remoteFallback = 0;
+  let revealCalls = 0;
+  await revealInFileExplorerWithFallback({
+    isLoopback: false,
+    path: '/workspace/app.ts',
+    onFallback: () => { remoteFallback += 1; },
+    reveal: async () => {
+      revealCalls += 1;
+      return { success: true };
+    },
+  });
+  assert.equal(remoteFallback, 1);
+  assert.equal(revealCalls, 0);
+
+  // 2. 本机回环但后端返回 unavailable（如 SSH 隧道 / 无图形环境）：回退预览
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ success: false, unavailable: true, error: 'shell_open_unavailable' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+  let sshFallback = 0;
+  let errorCalls = 0;
+  try {
+    await revealInFileExplorerWithFallback({
+      isLoopback: true,
+      path: '/workspace/app.ts',
+      onFallback: () => { sshFallback += 1; },
+      onError: () => { errorCalls += 1; },
+      reveal: revealInFileExplorer,
+    });
+    assert.equal(sshFallback, 1);
+    assert.equal(errorCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. 本机可用时触发 onRevealed
+  let revealed = 0;
+  await revealInFileExplorerWithFallback({
+    isLoopback: true,
+    path: '/workspace/app.ts',
+    onRevealed: () => { revealed += 1; },
+    onFallback: () => { sshFallback += 1; },
+    reveal: async () => ({ success: true, is_dir: false }),
+  });
+  assert.equal(revealed, 1);
+  assert.equal(sshFallback, 1);
+});
