@@ -1,4 +1,5 @@
 import DOMPurify from 'dompurify';
+import { fileUriToPath, preserveFileLinks } from '../lib/markdownFileUri';
 import { useMemo, useRef, useEffect, useLayoutEffect, useState } from 'preact/hooks';
 import { render } from 'preact';
 import { createPortal } from 'preact/compat';
@@ -191,7 +192,7 @@ export function Markdown({
   const { renderedHtml, matchCount } = useMemo(() => {
     const raw = markdownToHtml(content ?? '', { highlight: true });
     // SECURITY: model output is untrusted — sanitize before injecting as HTML.
-    const sanitized = DOMPurify.sanitize(raw, {
+    const sanitized = DOMPurify.sanitize(preserveFileLinks(raw), {
       ADD_TAGS: ['mark', 'math', 'annotation', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'ms', 'mtext', 'mspace', 'mfrac', 'msqrt', 'mroot', 'msub', 'msup', 'msubsup', 'munder', 'mover', 'munderover', 'mtable', 'mtr', 'mtd', 'mstyle'],
       ADD_ATTR: ['data-match-idx', 'id', 'data-alt-id', 'data-copy', 'data-mermaid-code', 'class', 'checked', 'disabled', 'type', 'align', 'start', 'colspan', 'rowspan', 'style', 'aria-hidden', 'encoding', 'target', 'rel'],
     });
@@ -434,6 +435,20 @@ export function Markdown({
   function onClick(e: MouseEvent) {
     const targetEl = e.target as HTMLElement;
 
+    const fileLink = targetEl?.closest('a[data-file-uri]');
+    if (fileLink) {
+      if (window.getSelection()?.toString().trim()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const path = fileUriToPath(fileLink.getAttribute('data-file-uri') || '');
+      if (path !== null) {
+        void revealInFileExplorer(path, cwd).catch((error) => {
+          showToast(t('preview.revealDirFailed', { error: String(error) }), 'error');
+        });
+      }
+      return;
+    }
+
     // 1. 处理内部锚点平滑跳转（如 [中文更新日志](#-中文更新日志-chinese)）
     const anchor = targetEl?.closest('a[href^="#"]') as HTMLAnchorElement | null;
     if (anchor) {
@@ -663,7 +678,8 @@ export function Markdown({
     // 无论是文件/目录胶囊、文件链接、还是 Markdown 文本中的相对/绝对路径，均完整支持右键上下文菜单
     const clickable = targetEl?.closest('a[href], .file-path-badge, .file-preview-link, code') as HTMLElement | null;
     if (clickable) {
-      let href = clickable.getAttribute('href') || clickable.dataset.filePath || '';
+      const fileUri = clickable.dataset.fileUri;
+      let href = fileUri ? (fileUriToPath(fileUri) || '') : (clickable.getAttribute('href') || clickable.dataset.filePath || '');
       if (!href && clickable.tagName?.toLowerCase() === 'code') {
         const text = (clickable.textContent || '').trim();
         if (isFilePathSnippet(text)) {
