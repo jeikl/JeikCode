@@ -42,7 +42,7 @@
       "rustOs": "macos",
       "rustArch": "x86_64",
       "triple": "x86_64-apple-darwin",
-      "runner": "macos-latest",
+      "runner": "macos-15-intel",
       "ext": "",
       "unameOs": ["Darwin"],
       "unameArch": ["x86_64", "amd64"],
@@ -137,7 +137,7 @@
     {
       "name": "macos-x64 (dmg,app)",
       "key": "macos-x64",
-      "os": "macos-latest",
+      "os": "macos-15-intel",
       "artifact": "cli-macos-x64",
       "cliTarget": "darwin-x64",
       "ext": "",
