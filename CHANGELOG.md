@@ -21,6 +21,16 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.7 (2026-12-03)
+
+- **[WebUI] Fix reasoning budget checkbox flickering on click**:
+  - Eliminates double-toggle state jitter when clicking the reasoning budget label by handling checkbox state strictly via native input change events and suppressing stale input blur commits while unchecking.
+
+---
+
+- **[WebUI] 修复点击思考预算复选框时的勾选状态连续抖动问题**：
+  - 将勾选切换改为仅响应复选框原生变更事件，消除点击 Budget 文字时触发双重翻转导致的反复选中/取消闪烁，并在取消勾选时屏蔽输入框失焦误提交。
+
 ## v7.5.6-beta.6 (2026-12-03)
 
 - **[Release CI] Route macOS x86_64 builds to dedicated Intel runner pool**:
