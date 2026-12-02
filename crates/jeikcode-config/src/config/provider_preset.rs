@@ -122,6 +122,125 @@ pub fn canonical_protocol_for_persistence(raw: &str) -> String {
     }
 }
 
+fn split_last_path_segment(base_url: &str) -> Option<&str> {
+    let path_part = base_url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let after_scheme = match path_part.split_once("://") {
+        Some((_, rest)) => rest,
+        None => path_part,
+    };
+    after_scheme.rsplit_once('/').map(|(_, seg)| seg)
+}
+
+fn is_api_version_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix('v') else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digit_start {
+        return false;
+    }
+    while i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let sub_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == sub_start {
+            return false;
+        }
+    }
+    if i == bytes.len() {
+        return true;
+    }
+    let mut tail = &rest[i..];
+    if let Some(stripped) = tail.strip_prefix('-').or_else(|| tail.strip_prefix('_')) {
+        tail = stripped;
+    }
+    ["alpha", "beta", "preview", "rc"].iter().any(|tag| {
+        tail.strip_prefix(tag)
+            .is_some_and(|after_tag| after_tag.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// 判断 URL 末段路径是否为 API 版本号（如 `v1`、`v2`、`v3`、`v1beta`、`v1alpha`）。
+/// 仅校验主机名之后的真实路径末段，避免将 `https://v2.example.com` 这类域名误判为版本后缀。
+pub fn ends_with_api_version(base_url: &str) -> bool {
+    split_last_path_segment(base_url).is_some_and(is_api_version_segment)
+}
+
+/// 为 Gemini 协议规范化 `base_url`：
+/// - 空白输入返回空串；
+/// - 已包含 query/fragment、`/models/` 或 `:streamGenerateContent` / `:generateContent` 时原样保留；
+/// - 末段路径为 `/v1` 时自动替换为 `/v1beta`（如 `http://127.0.0.1:3425/v1` -> `http://127.0.0.1:3425/v1beta`）；
+/// - 末段路径已包含其他 API 版本号（如 `/v1beta`、`/v1alpha`、`/v2`、`/v3`）时原样保留并仅去尾部斜杠；
+/// - 仅填写主机名或无版本号路径前缀时自动补齐 `/v1beta`（如 `http://127.0.0.1:3425` -> `http://127.0.0.1:3425/v1beta`）。
+pub fn normalize_gemini_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("/models/")
+        || trimmed.contains(":streamGenerateContent")
+        || trimmed.contains(":generateContent")
+    {
+        return trimmed.to_string();
+    }
+    let no_trailing = trimmed.trim_end_matches('/');
+    if no_trailing.is_empty() {
+        return String::new();
+    }
+    if let Some(segment) = split_last_path_segment(no_trailing) {
+        if segment.eq_ignore_ascii_case("v1") {
+            return format!("{}/v1beta", &no_trailing[..no_trailing.len() - 3]);
+        }
+        if is_api_version_segment(segment) {
+            return no_trailing.to_string();
+        }
+    }
+    format!("{no_trailing}/v1beta")
+}
+
+/// 根据协议与 `base_url` 构造上游模型目录 `/models` 请求地址（兼容 `/v2`、`/v3`、`/v1alpha` 等自定义版本后缀）。
+pub fn models_endpoint(protocol: &str, base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    match ProviderType::from_alias(protocol) {
+        Some(ProviderType::Ollama) => {
+            let origin = base
+                .strip_suffix("/v1")
+                .unwrap_or(base)
+                .trim_end_matches('/');
+            format!("{origin}/api/tags")
+        }
+        Some(ProviderType::Gemini) => {
+            if ends_with_api_version(base) {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1beta/models")
+            }
+        }
+        _ => {
+            if ends_with_api_version(base) {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            }
+        }
+    }
+}
+
 /// How an account authenticates against a preset. `OAuth` is reserved for future
 /// adapters (e.g. GitHub Copilot, deferred); no current preset uses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,5 +737,88 @@ mod tests {
         // 内置厂商预设保持原名，避免丢失默认端点与环境变量映射。
         assert_eq!(canonical_protocol_for_persistence("deepseek"), "deepseek");
         assert_eq!(canonical_protocol_for_persistence("openai"), "openai");
+    }
+
+    #[test]
+    fn normalize_gemini_base_url_replaces_v1_and_completes_host_only() {
+        assert_eq!(normalize_gemini_base_url(""), "");
+        assert_eq!(normalize_gemini_base_url("   "), "");
+        assert_eq!(
+            normalize_gemini_base_url("http://127.0.0.1:3425/v1"),
+            "http://127.0.0.1:3425/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("http://127.0.0.1:3425/v1/"),
+            "http://127.0.0.1:3425/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("http://127.0.0.1:3425"),
+            "http://127.0.0.1:3425/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("http://127.0.0.1:3425/"),
+            "http://127.0.0.1:3425/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("https://proxy.example.com/custom"),
+            "https://proxy.example.com/custom/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/"),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        // 自定义 API 版本号（如 /v3、/v2、/v1alpha、/v10）原样保留，不追加 /v1beta 也不替换为 /v1beta
+        assert_eq!(
+            normalize_gemini_base_url("http://127.0.0.1:3425/v3"),
+            "http://127.0.0.1:3425/v3"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("http://127.0.0.1:3425/v3/"),
+            "http://127.0.0.1:3425/v3"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1alpha"),
+            "https://generativelanguage.googleapis.com/v1alpha"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("http://localhost:8080/v10"),
+            "http://localhost:8080/v10"
+        );
+        // 域名开头含 v2/v3（无路径段）或非版本号路径（如 /v2ray）仍正常补齐 /v1beta
+        assert_eq!(
+            normalize_gemini_base_url("https://v2.example.com"),
+            "https://v2.example.com/v1beta"
+        );
+        assert_eq!(
+            normalize_gemini_base_url("https://proxy.example.com/v2ray"),
+            "https://proxy.example.com/v2ray/v1beta"
+        );
+    }
+
+    #[test]
+    fn models_endpoint_preserves_custom_version_suffixes() {
+        assert_eq!(
+            models_endpoint("gemini", "http://127.0.0.1:3425/v3"),
+            "http://127.0.0.1:3425/v3/models"
+        );
+        assert_eq!(
+            models_endpoint("gemini", "http://127.0.0.1:3425"),
+            "http://127.0.0.1:3425/v1beta/models"
+        );
+        assert_eq!(
+            models_endpoint(
+                "chat-completions",
+                "https://ark.cn-beijing.volces.com/api/v3"
+            ),
+            "https://ark.cn-beijing.volces.com/api/v3/models"
+        );
+        assert_eq!(
+            models_endpoint("anthropic", "https://gateway.example/anthropic/v3"),
+            "https://gateway.example/anthropic/v3/models"
+        );
+        assert_eq!(
+            models_endpoint("openai", "https://v2.example.com"),
+            "https://v2.example.com/v1/models"
+        );
     }
 }

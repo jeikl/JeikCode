@@ -29,6 +29,7 @@ import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { providerDisplayName } from '../lib/modelLabel';
 import {
   PROVIDER_TYPE_OPTIONS,
+  normalizeGeminiBaseUrl,
   normalizeProviderType,
   toPresetProviderId,
   protocolTag,
@@ -307,11 +308,32 @@ function AccountFormDialog({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const handleTypeChange = (nextType: string) => {
+    setType(nextType);
+    if (normalizeProviderType(nextType) === 'gemini') {
+      setBaseUrl((prev) => normalizeGeminiBaseUrl(prev));
+    }
+  };
+
+  const normalizeCurrentGeminiUrl = () => {
+    if (normalizeProviderType(type) === 'gemini') {
+      setBaseUrl((prev) => normalizeGeminiBaseUrl(prev));
+    }
+  };
+
   const handleSave = async () => {
     const trimmedId = id.trim();
     if (!trimmedId) {
       setError(t('settings.nameModelRequired'));
       return;
+    }
+    const rawBaseUrl = baseUrl.trim();
+    const resolvedBaseUrl =
+      normalizeProviderType(type) === 'gemini'
+        ? normalizeGeminiBaseUrl(rawBaseUrl)
+        : rawBaseUrl;
+    if (resolvedBaseUrl !== baseUrl) {
+      setBaseUrl(resolvedBaseUrl);
     }
     setSaving(true);
     setError(null);
@@ -319,7 +341,7 @@ function AccountFormDialog({
       const payload = {
         id: trimmedId,
         type: toPresetProviderId(type),
-        base_url: baseUrl.trim() || undefined,
+        base_url: resolvedBaseUrl || undefined,
         api_key: apiKey.trim() || undefined,
         skip_tls_verify: skipTls,
       };
@@ -362,7 +384,7 @@ function AccountFormDialog({
           <Select
             value={type}
             options={PROVIDER_TYPE_OPTIONS}
-            onChange={(v) => setType(v)}
+            onChange={handleTypeChange}
           />
         </div>
 
@@ -371,9 +393,14 @@ function AccountFormDialog({
           <input
             class="menu-input"
             type="text"
-            placeholder="https://api.openai.com/v1"
+            placeholder={
+              normalizeProviderType(type) === 'gemini'
+                ? 'https://generativelanguage.googleapis.com/v1beta'
+                : 'https://api.openai.com/v1'
+            }
             value={baseUrl}
             onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
+            onBlur={normalizeCurrentGeminiUrl}
           />
         </div>
 

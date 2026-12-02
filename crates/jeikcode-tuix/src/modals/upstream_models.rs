@@ -18,36 +18,9 @@ pub struct UpstreamListSpec {
 
 /// Build the catalog URL for `protocol` at `base_url`.
 ///
-/// OpenAI / Responses: `{base}/v1/models` (or `{base}/models` when base already ends in `/v1`).
-/// Anthropic: the same path, but hosts without `/v1` get `/v1/models`.
-/// Gemini: `{base}/models` when base already has `/v1beta` or `/v1`, else `{base}/v1beta/models`.
-/// Ollama: `{origin}/api/tags`.
+/// Preserves explicit API version segments (`/v1`, `/v2`, `/v3`, `/v1beta`, `/v1alpha`).
 pub fn models_endpoint(protocol: &str, base_url: &str) -> String {
-    use jeikcode_config::config::provider_preset::ProviderType;
-    let base = base_url.trim().trim_end_matches('/');
-    match ProviderType::from_alias(protocol) {
-        Some(ProviderType::Ollama) => {
-            let origin = base
-                .strip_suffix("/v1")
-                .unwrap_or(base)
-                .trim_end_matches('/');
-            format!("{origin}/api/tags")
-        }
-        Some(ProviderType::Gemini) => {
-            if base.ends_with("/v1beta") || base.ends_with("/v1") {
-                format!("{base}/models")
-            } else {
-                format!("{base}/v1beta/models")
-            }
-        }
-        _ => {
-            if base.ends_with("/v1") {
-                format!("{base}/models")
-            } else {
-                format!("{base}/v1/models")
-            }
-        }
-    }
+    jeikcode_config::config::provider_preset::models_endpoint(protocol, base_url)
 }
 
 /// Parse OpenAI `{data:[{id}]}`, Anthropic `{data:[{id}]}`, or Ollama `{models:[{name}]}`.
@@ -191,6 +164,17 @@ mod tests {
                 "https://generativelanguage.googleapis.com"
             ),
             "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            models_endpoint("gemini", "http://127.0.0.1:3425/v3"),
+            "http://127.0.0.1:3425/v3/models"
+        );
+        assert_eq!(
+            models_endpoint(
+                "gemini",
+                "https://generativelanguage.googleapis.com/v1alpha"
+            ),
+            "https://generativelanguage.googleapis.com/v1alpha/models"
         );
     }
 

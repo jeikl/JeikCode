@@ -557,7 +557,7 @@ fn messages_endpoint_url(base_url: &str) -> String {
     let base = path_raw.trim_end_matches('/');
     let full = if base.to_ascii_lowercase().ends_with("/messages") {
         base.to_string()
-    } else if ends_with_api_version(base) {
+    } else if jeikcode_config::config::provider_preset::ends_with_api_version(base) {
         format!("{base}/messages")
     } else {
         format!("{base}/v1/messages")
@@ -565,23 +565,6 @@ fn messages_endpoint_url(base_url: &str) -> String {
     match query_opt {
         Some(q) if !q.is_empty() => format!("{full}?{q}"),
         _ => full,
-    }
-}
-
-/// Last path segment looks like an API version: `v1`, `v2`, `v3`, `v1beta`.
-fn ends_with_api_version(base: &str) -> bool {
-    let Some(segment) = base.rsplit('/').next() else {
-        return false;
-    };
-    let Some(rest) = segment.strip_prefix('v') else {
-        return false;
-    };
-    let mut chars = rest.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_digit() => {
-            chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        }
-        _ => false,
     }
 }
 
@@ -1715,6 +1698,10 @@ mod tests {
         assert_eq!(
             messages_endpoint_url("http://127.0.0.1:8046/api"),
             "http://127.0.0.1:8046/api/v1/messages"
+        );
+        assert_eq!(
+            messages_endpoint_url("https://v2.example.com"),
+            "https://v2.example.com/v1/messages"
         );
     }
 

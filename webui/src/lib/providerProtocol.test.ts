@@ -2,10 +2,64 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   PROVIDER_TYPE_OPTIONS,
+  normalizeGeminiBaseUrl,
   normalizeProviderType,
   protocolTag,
   toPresetProviderId,
 } from './providerProtocol.ts';
+
+test('normalizeGeminiBaseUrl replaces /v1 and completes host-only URLs with /v1beta', () => {
+  assert.equal(normalizeGeminiBaseUrl(''), '');
+  assert.equal(normalizeGeminiBaseUrl('   '), '');
+  assert.equal(
+    normalizeGeminiBaseUrl('http://127.0.0.1:3425/v1'),
+    'http://127.0.0.1:3425/v1beta',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('http://127.0.0.1:3425/v1/'),
+    'http://127.0.0.1:3425/v1beta',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('http://127.0.0.1:3425'),
+    'http://127.0.0.1:3425/v1beta',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('http://127.0.0.1:3425/'),
+    'http://127.0.0.1:3425/v1beta',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('https://proxy.example.com/custom'),
+    'https://proxy.example.com/custom/v1beta',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('https://generativelanguage.googleapis.com/v1beta/'),
+    'https://generativelanguage.googleapis.com/v1beta',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('http://127.0.0.1:3425/v3'),
+    'http://127.0.0.1:3425/v3',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('http://127.0.0.1:3425/v3/'),
+    'http://127.0.0.1:3425/v3',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('https://generativelanguage.googleapis.com/v1alpha'),
+    'https://generativelanguage.googleapis.com/v1alpha',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('http://localhost:8080/v10'),
+    'http://localhost:8080/v10',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('https://v2.example.com'),
+    'https://v2.example.com/v1beta',
+  );
+  assert.equal(
+    normalizeGeminiBaseUrl('https://proxy.example.com/v2ray'),
+    'https://proxy.example.com/v2ray/v1beta',
+  );
+});
 
 test('PROVIDER_TYPE_OPTIONS only lists the four protocols without parentheses or ollama', () => {
   assert.deepEqual(PROVIDER_TYPE_OPTIONS, [

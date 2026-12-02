@@ -208,13 +208,15 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
             final_name = selection_id.clone();
             is_new = !config.models.contains_key(&selection_id);
             if !config.provider_accounts.contains_key(&account_name) {
+                let normalized_url =
+                    normalize_base_url_for_protocol(&persisted_protocol, req.base_url.clone());
                 config.provider_accounts.insert(
                     account_name.clone(),
                     ProviderAccountConfig {
                         provider: persisted_protocol.clone(),
                         display_name: None,
                         api_key: req.api_key.clone(),
-                        base_url: req.base_url.clone(),
+                        base_url: normalized_url,
                         user_agent: req.user_agent.clone(),
                         skip_tls_verify: req.skip_tls_verify,
                         enterprise_url: None,
@@ -230,7 +232,8 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                     acc.api_key = req.api_key.clone();
                 }
                 if req.base_url.is_some() {
-                    acc.base_url = req.base_url.clone();
+                    acc.base_url =
+                        normalize_base_url_for_protocol(&acc.provider, req.base_url.clone());
                 }
                 if req.user_agent.is_some() {
                     acc.user_agent = req.user_agent.clone();
@@ -285,11 +288,13 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         return (status, Json(info)).into_response();
     }
 
+    let persisted_legacy_protocol =
+        provider_preset::canonical_protocol_for_persistence(&req.provider_type);
     let provider = ProviderConfig {
-        provider_type: provider_preset::canonical_protocol_for_persistence(&req.provider_type),
+        base_url: normalize_base_url_for_protocol(&persisted_legacy_protocol, req.base_url),
+        provider_type: persisted_legacy_protocol,
         api_key: req.api_key,
         model: req.model,
-        base_url: req.base_url,
         system_prompt: None,
         user_agent: req.user_agent,
         context_window,
@@ -442,6 +447,7 @@ pub(crate) async fn patch_provider(
                 }
             }
             let existing = config.providers.get_mut(&name).expect("checked above");
+            let touches_proto_or_url = req.provider_type.is_some() || req.base_url.is_some();
             if let Some(value) = req.provider_type {
                 existing.provider_type =
                     provider_preset::canonical_protocol_for_persistence(&value);
@@ -458,6 +464,12 @@ pub(crate) async fn patch_provider(
                 existing.base_url = None;
             } else if let Some(value) = req.base_url {
                 existing.base_url = value;
+            }
+            if touches_proto_or_url && !req.clear_base_url {
+                existing.base_url = normalize_base_url_for_protocol(
+                    &existing.provider_type,
+                    existing.base_url.take(),
+                );
             }
             if req.clear_user_agent {
                 existing.user_agent = None;
@@ -611,41 +623,35 @@ pub(crate) async fn patch_provider(
 
             let account_id = existing_model.account.clone();
             if let Some(acc) = config.provider_accounts.get_mut(&account_id) {
-                if let Some(value) = req.provider_type {
-                    acc.provider = provider_preset::canonical_protocol_for_persistence(&value);
-                }
-                if req.clear_api_key {
-                    acc.api_key = None;
-                } else if let Some(value) = req.api_key {
-                    acc.api_key = value;
-                }
-                if req.clear_base_url {
-                    acc.base_url = None;
-                } else if let Some(value) = req.base_url {
-                    acc.base_url = value;
-                }
-                if req.clear_user_agent {
-                    acc.user_agent = None;
-                } else if let Some(value) = req.user_agent {
-                    acc.user_agent = value;
-                }
-                if let Some(value) = req.skip_tls_verify {
-                    acc.skip_tls_verify = value;
-                }
+                apply_provider_patch_to_account(
+                    acc,
+                    AccountPatchFields {
+                        provider_type: req.provider_type,
+                        clear_api_key: req.clear_api_key,
+                        api_key: req.api_key,
+                        clear_base_url: req.clear_base_url,
+                        base_url: req.base_url,
+                        clear_user_agent: req.clear_user_agent,
+                        user_agent: req.user_agent,
+                        skip_tls_verify: req.skip_tls_verify,
+                    },
+                );
             } else if req.provider_type.is_some() || req.base_url.is_some() || req.api_key.is_some()
             {
+                let protocol = req
+                    .provider_type
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(provider_preset::canonical_protocol_for_persistence)
+                    .unwrap_or_else(|| "chat-completions".into());
+                let base_url = normalize_base_url_for_protocol(&protocol, req.base_url.flatten());
                 config.provider_accounts.insert(
                     account_id,
                     ProviderAccountConfig {
-                        provider: req
-                            .provider_type
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(provider_preset::canonical_protocol_for_persistence)
-                            .unwrap_or_else(|| "chat-completions".into()),
+                        provider: protocol,
                         display_name: None,
                         api_key: req.api_key.flatten(),
-                        base_url: req.base_url.flatten(),
+                        base_url,
                         user_agent: req.user_agent.flatten(),
                         skip_tls_verify: req.skip_tls_verify.unwrap_or(false),
                         enterprise_url: None,
@@ -676,27 +682,19 @@ pub(crate) async fn patch_provider(
                 .provider_accounts
                 .get_mut(&name)
                 .expect("checked above");
-            if let Some(value) = req.provider_type {
-                acc.provider = provider_preset::canonical_protocol_for_persistence(&value);
-            }
-            if req.clear_api_key {
-                acc.api_key = None;
-            } else if let Some(value) = req.api_key {
-                acc.api_key = value;
-            }
-            if req.clear_base_url {
-                acc.base_url = None;
-            } else if let Some(value) = req.base_url {
-                acc.base_url = value;
-            }
-            if req.clear_user_agent {
-                acc.user_agent = None;
-            } else if let Some(value) = req.user_agent {
-                acc.user_agent = value;
-            }
-            if let Some(value) = req.skip_tls_verify {
-                acc.skip_tls_verify = value;
-            }
+            apply_provider_patch_to_account(
+                acc,
+                AccountPatchFields {
+                    provider_type: req.provider_type,
+                    clear_api_key: req.clear_api_key,
+                    api_key: req.api_key,
+                    clear_base_url: req.clear_base_url,
+                    base_url: req.base_url,
+                    clear_user_agent: req.clear_user_agent,
+                    user_agent: req.user_agent,
+                    skip_tls_verify: req.skip_tls_verify,
+                },
+            );
             if final_name != name {
                 let acc = config.provider_accounts.remove(&name).unwrap();
                 config.provider_accounts.insert(final_name.clone(), acc);
@@ -923,7 +921,63 @@ pub(crate) async fn patch_thinking(
     Json(model_provider_info(&config, &name, &p, &default_selection)).into_response()
 }
 
+fn normalize_base_url_for_protocol(protocol: &str, base_url: Option<String>) -> Option<String> {
+    if provider_preset::ProviderType::from_alias(protocol)
+        == Some(provider_preset::ProviderType::Gemini)
+    {
+        return base_url.map(|url| {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                provider_preset::normalize_gemini_base_url(trimmed)
+            }
+        });
+    }
+    base_url
+}
+
+struct AccountPatchFields {
+    provider_type: Option<String>,
+    clear_api_key: bool,
+    api_key: Option<Option<String>>,
+    clear_base_url: bool,
+    base_url: Option<Option<String>>,
+    clear_user_agent: bool,
+    user_agent: Option<Option<String>>,
+    skip_tls_verify: Option<bool>,
+}
+
+fn apply_provider_patch_to_account(acc: &mut ProviderAccountConfig, req: AccountPatchFields) {
+    let touches_proto_or_url = req.provider_type.is_some() || req.base_url.is_some();
+    if let Some(value) = req.provider_type {
+        acc.provider = provider_preset::canonical_protocol_for_persistence(&value);
+    }
+    if req.clear_api_key {
+        acc.api_key = None;
+    } else if let Some(value) = req.api_key {
+        acc.api_key = value;
+    }
+    if req.clear_base_url {
+        acc.base_url = None;
+    } else if let Some(value) = req.base_url {
+        acc.base_url = value;
+    }
+    if touches_proto_or_url && !req.clear_base_url {
+        acc.base_url = normalize_base_url_for_protocol(&acc.provider, acc.base_url.take());
+    }
+    if req.clear_user_agent {
+        acc.user_agent = None;
+    } else if let Some(value) = req.user_agent {
+        acc.user_agent = value;
+    }
+    if let Some(value) = req.skip_tls_verify {
+        acc.skip_tls_verify = value;
+    }
+}
+
 fn apply_account_fields(acc: &mut ProviderAccountConfig, req: &CreateOrUpdateAccountRequest) {
+    let protocol_or_url_touched = req.provider_type.is_some() || req.base_url.is_some();
     if let Some(provider_type) = req.provider_type.clone() {
         if !provider_type.trim().is_empty() {
             let next = provider_preset::canonical_protocol_for_persistence(&provider_type);
@@ -952,6 +1006,9 @@ fn apply_account_fields(acc: &mut ProviderAccountConfig, req: &CreateOrUpdateAcc
         acc.base_url = None;
     } else if let Some(url) = req.base_url.clone() {
         acc.base_url = url;
+    }
+    if protocol_or_url_touched && !req.clear_base_url {
+        acc.base_url = normalize_base_url_for_protocol(&acc.provider, acc.base_url.take());
     }
     if let Some(skip) = req.skip_tls_verify {
         acc.skip_tls_verify = skip;
@@ -1451,30 +1508,7 @@ async fn probe_via_provider_inner(
 }
 
 fn models_endpoint(protocol: &str, base_url: &str) -> String {
-    let base = base_url.trim().trim_end_matches('/');
-    match provider_preset::ProviderType::from_alias(protocol) {
-        Some(provider_preset::ProviderType::Ollama) => {
-            let origin = base
-                .strip_suffix("/v1")
-                .unwrap_or(base)
-                .trim_end_matches('/');
-            format!("{origin}/api/tags")
-        }
-        Some(provider_preset::ProviderType::Gemini) => {
-            if base.ends_with("/v1beta") || base.ends_with("/v1") {
-                format!("{base}/models")
-            } else {
-                format!("{base}/v1beta/models")
-            }
-        }
-        _ => {
-            if base.ends_with("/v1") {
-                format!("{base}/models")
-            } else {
-                format!("{base}/v1/models")
-            }
-        }
-    }
+    provider_preset::models_endpoint(protocol, base_url)
 }
 
 fn parse_model_ids(body: &str) -> Vec<String> {
@@ -1584,6 +1618,14 @@ mod upstream_tests {
         assert_eq!(
             models_endpoint("gemini", "https://generativelanguage.googleapis.com/v1beta"),
             "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+        assert_eq!(
+            models_endpoint("gemini", "http://127.0.0.1:3425/v3"),
+            "http://127.0.0.1:3425/v3/models"
+        );
+        assert_eq!(
+            models_endpoint("openai", "https://ark.cn-beijing.volces.com/api/v3"),
+            "https://ark.cn-beijing.volces.com/api/v3/models"
         );
     }
 
@@ -2302,6 +2344,128 @@ mod tests {
         assert_eq!(
             loaded.models["newapi-2/gpt-4o-2"].display_name.as_deref(),
             Some("gpt-4o-2")
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn gemini_account_normalizes_v1_and_host_only_base_url_to_v1beta() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use axum::routing::{post, put};
+        use axum::Router;
+        use tower::ServiceExt as _;
+
+        let _cfg = jeikcode_config::test_util::isolated_config();
+        let app = Router::new()
+            .route(
+                "/provider-accounts",
+                post(create_or_update_provider_account),
+            )
+            .route(
+                "/provider-accounts/:id",
+                put(create_or_update_provider_account),
+            );
+
+        // 1. 新建 Gemini 账号且只填主机名，自动补齐 `/v1beta`。
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/provider-accounts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "gemini-host",
+                            "type": "gemini",
+                            "base_url": "http://127.0.0.1:3425"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // 2. 先建 `chat-completions` + `/v1`，随后切为 Gemini，自动替换 `/v1` 为 `/v1beta`。
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/provider-accounts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "gemini-switch",
+                            "type": "chat-completions",
+                            "base_url": "http://127.0.0.1:3425/v1"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/provider-accounts/gemini-switch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "gemini-switch",
+                            "type": "gemini"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. 新建 Gemini 账号且显式填 `/v3` 等版本后缀时，原样保留不被改写为 `/v3/v1beta` 或 `/v1beta`。
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/provider-accounts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "id": "gemini-v3",
+                            "type": "gemini",
+                            "base_url": "http://127.0.0.1:3425/v3"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let loaded = load_config().unwrap();
+        assert_eq!(
+            loaded.provider_accounts["gemini-host"].base_url.as_deref(),
+            Some("http://127.0.0.1:3425/v1beta")
+        );
+        assert_eq!(
+            loaded.provider_accounts["gemini-switch"]
+                .base_url
+                .as_deref(),
+            Some("http://127.0.0.1:3425/v1beta")
+        );
+        assert_eq!(
+            loaded.provider_accounts["gemini-v3"].base_url.as_deref(),
+            Some("http://127.0.0.1:3425/v3")
         );
     }
 }

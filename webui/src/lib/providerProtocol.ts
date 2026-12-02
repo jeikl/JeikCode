@@ -65,6 +65,49 @@ export function toPresetProviderId(type: string | undefined): string {
   return normalizeProviderType(type);
 }
 
+const API_VERSION_SEGMENT_RE = /^v\d+(?:\.\d+)*(?:[-_]?(?:alpha|beta|preview|rc)\d*)?$/i;
+
+function splitLastPathSegment(baseUrl: string): string | null {
+  const pathPart = baseUrl.trim().split(/[?#]/, 1)[0].replace(/\/+$/, '');
+  const schemeIdx = pathPart.indexOf('://');
+  const afterScheme = schemeIdx >= 0 ? pathPart.slice(schemeIdx + 3) : pathPart;
+  const slashIdx = afterScheme.lastIndexOf('/');
+  if (slashIdx < 0) return null;
+  return afterScheme.slice(slashIdx + 1);
+}
+
+/**
+ * 为 Gemini 协议规范化 Base URL：
+ * - 空白输入保持空串；
+ * - 含完整接口路径或查询参数时原样保留；
+ * - 末段路径为 `/v1` 时自动替换为 `/v1beta`（例如 `http://127.0.0.1:3425/v1` -> `http://127.0.0.1:3425/v1beta`）；
+ * - 末段路径已带其他 API 版本号（如 `/v1beta`、`/v1alpha`、`/v2`、`/v3`）时原样保留并仅去尾部斜杠；
+ * - 仅填主机名或无版本号前缀时自动补齐 `/v1beta`。
+ */
+export function normalizeGeminiBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.includes('/models/') ||
+    trimmed.includes(':streamGenerateContent') ||
+    trimmed.includes(':generateContent')
+  ) {
+    return trimmed;
+  }
+  const noTrailing = trimmed.replace(/\/+$/, '');
+  if (!noTrailing) return '';
+  const segment = splitLastPathSegment(noTrailing);
+  if (segment && segment.toLowerCase() === 'v1') {
+    return `${noTrailing.slice(0, -3)}/v1beta`;
+  }
+  if (segment && API_VERSION_SEGMENT_RE.test(segment)) {
+    return noTrailing;
+  }
+  return `${noTrailing}/v1beta`;
+}
+
 /** 分组头部展示的协议小标签（兼容历史 ollama 配置）。 */
 export function protocolTag(type: string | undefined): { label: string; tone: string } | null {
   const normalized = normalizeProviderType(type);

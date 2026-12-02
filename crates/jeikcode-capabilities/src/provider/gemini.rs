@@ -617,7 +617,11 @@ fn normalize_gemini_base(base_url: &str) -> String {
     if b.is_empty() {
         return DEFAULT_BASE.to_string();
     }
-    if b.contains("/models/") || b.ends_with("/v1beta") || b.ends_with("/v1") {
+    if b.contains("/models/")
+        || b.contains(":streamGenerateContent")
+        || b.contains(":generateContent")
+        || jeikcode_config::config::provider_preset::ends_with_api_version(b)
+    {
         return b.to_string();
     }
     format!("{b}/v1beta")
@@ -1643,6 +1647,21 @@ mod tests {
         assert_eq!(
             stream_endpoint_url("https://generativelanguage.googleapis.com", "gemini-3-flash"),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            stream_endpoint_url("http://127.0.0.1:3425/v3", "gemini-3-flash"),
+            "http://127.0.0.1:3425/v3/models/gemini-3-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            stream_endpoint_url(
+                "https://generativelanguage.googleapis.com/v1alpha",
+                "gemini-3-flash"
+            ),
+            "https://generativelanguage.googleapis.com/v1alpha/models/gemini-3-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            stream_endpoint_url("https://v2.example.com", "gemini-3-flash"),
+            "https://v2.example.com/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"
         );
     }
 

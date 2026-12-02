@@ -132,6 +132,9 @@ impl AddForm {
 
     fn cycle_preset(&mut self, forward: bool) {
         self.preset_idx = compat_preset_idx(cycle_compat_preset_id(self.preset().id, forward));
+        if self.preset().provider_type == provider_preset::ProviderType::Gemini {
+            self.base_url = provider_preset::normalize_gemini_base_url(&self.base_url);
+        }
         if !self.fields().contains(&self.focus) {
             self.focus = FormField::Name;
         }
@@ -222,6 +225,9 @@ impl EditForm {
             return; // managed/curated vendor — protocol not editable
         }
         self.preset_idx = compat_preset_idx(cycle_compat_preset_id(self.preset().id, forward));
+        if self.preset().provider_type == provider_preset::ProviderType::Gemini {
+            self.base_url = provider_preset::normalize_gemini_base_url(&self.base_url);
+        }
         if !self.fields().contains(&self.focus) {
             self.focus = FormField::Preset;
         }
@@ -942,10 +948,17 @@ impl ProviderPanel {
                     return None; // custom endpoint requires a URL
                 }
                 None
-            } else if Some(b) == preset.default_base_url {
-                None // equals the preset default — keep config clean
             } else {
-                Some(b.to_string())
+                let normalized = if preset.provider_type == provider_preset::ProviderType::Gemini {
+                    provider_preset::normalize_gemini_base_url(b)
+                } else {
+                    b.to_string()
+                };
+                if Some(normalized.as_str()) == preset.default_base_url {
+                    None // equals the preset default — keep config clean
+                } else {
+                    Some(normalized)
+                }
             }
         };
         let account = ProviderAccountConfig {
@@ -1063,6 +1076,15 @@ impl ProviderPanel {
         let api_key = form.api_key.trim();
         let base_url = form.base_url.trim();
         let preset = form.preset();
+        let normalize_for = |protocol: &str, raw: &str| -> String {
+            if provider_preset::ProviderType::from_alias(protocol)
+                == Some(provider_preset::ProviderType::Gemini)
+            {
+                provider_preset::normalize_gemini_base_url(raw)
+            } else {
+                raw.to_string()
+            }
+        };
         // Only rewrite the vendor when the user actually changed it (and the
         // account isn't gateway-locked) — a no-op edit must not normalize a
         // `deepseek`/custom provider to the fallback preset, and a CodingPlan
@@ -1085,7 +1107,7 @@ impl ProviderPanel {
                     p.api_key = Some(api_key.to_string());
                 }
                 if !base_url.is_empty() {
-                    p.base_url = Some(base_url.to_string());
+                    p.base_url = Some(normalize_for(&p.provider_type, base_url));
                 }
             }
         } else if let Some(a) = desired.provider_accounts.get_mut(&form.id) {
@@ -1099,8 +1121,9 @@ impl ProviderPanel {
                 a.api_key = Some(api_key.to_string());
             }
             if !base_url.is_empty() {
+                let normalized = normalize_for(&a.provider, base_url);
                 let default = provider_preset::preset(&a.provider).and_then(|p| p.default_base_url);
-                a.base_url = (Some(base_url) != default).then(|| base_url.to_string());
+                a.base_url = (Some(normalized.as_str()) != default).then_some(normalized);
             }
         } else if let Some(original_provider) = &form.materialize_provider {
             let provider = if vendor_changed {
@@ -1108,6 +1131,7 @@ impl ProviderPanel {
             } else {
                 original_provider.clone()
             };
+            let normalized = normalize_for(&provider, base_url);
             let provider_default =
                 provider_preset::preset(&provider).and_then(|p| p.default_base_url);
             desired.provider_accounts.insert(
@@ -1116,8 +1140,9 @@ impl ProviderPanel {
                     provider,
                     display_name: None,
                     api_key: (!api_key.is_empty()).then(|| api_key.to_string()),
-                    base_url: (!base_url.is_empty() && Some(base_url) != provider_default)
-                        .then(|| base_url.to_string()),
+                    base_url: (!normalized.is_empty()
+                        && Some(normalized.as_str()) != provider_default)
+                        .then_some(normalized),
                     user_agent: None,
                     skip_tls_verify: false,
                     enterprise_url: None,
@@ -2359,6 +2384,36 @@ mod tests {
         assert_eq!(f.preset().id, "gemini-compatible");
         f.cycle_preset(true);
         assert_eq!(f.protocol_label(), "OpenAI");
+
+        // 切换为 Gemini 时，`/v1` 自动替换为 `/v1beta`，纯主机名自动补齐 `/v1beta`。
+        f.base_url = "http://127.0.0.1:3425/v1".into();
+        f.cycle_preset(false);
+        assert_eq!(f.protocol_label(), "Gemini");
+        assert_eq!(f.base_url, "http://127.0.0.1:3425/v1beta");
+
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": {
+                "local": { "provider": "chat-completions", "base_url": "http://127.0.0.1:3425" }
+            }
+        }))
+        .unwrap();
+        let mut edit = ProviderPanel::open_edit(&cfg, "local");
+        edit.cycle_preset(false);
+        assert_eq!(edit.protocol_label(), "Gemini");
+        assert_eq!(edit.base_url, "http://127.0.0.1:3425/v1beta");
+        ProviderPanel::apply_account_edit(&edit, &mut cfg);
+        assert_eq!(
+            cfg.provider_accounts["local"].base_url.as_deref(),
+            Some("http://127.0.0.1:3425/v1beta")
+        );
+
+        // 自定义版本后缀（如 `/v3`）切换为 Gemini 时保持原样，不追加 `/v1beta`
+        f.cycle_preset(true);
+        assert_eq!(f.protocol_label(), "OpenAI");
+        f.base_url = "http://127.0.0.1:3425/v3".into();
+        f.cycle_preset(false);
+        assert_eq!(f.protocol_label(), "Gemini");
+        assert_eq!(f.base_url, "http://127.0.0.1:3425/v3");
     }
 
     #[test]
