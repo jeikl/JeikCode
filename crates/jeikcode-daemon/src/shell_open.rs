@@ -13,8 +13,15 @@ use std::path::Path;
 
 /// 外壳调用无法派发（线程创建失败 / 平台不支持）。
 pub const SHELL_OPEN_FAILED: &str = "shell_open_failed";
+/// 当前会话不具备图形桌面环境（如 SSH / 无头环境），需回退前端处理。
+pub const SHELL_OPEN_UNAVAILABLE: &str = "shell_open_unavailable";
 /// 请求路径不存在。
 pub const PATH_NOT_FOUND: &str = "path_not_found";
+
+/// 当前运行环境是否支持弹出系统文件管理器 / 默认应用。
+pub fn is_available() -> bool {
+    imp::is_available()
+}
 
 /// 在系统文件管理器中定位文件/目录。
 pub fn reveal(path: &Path) -> io::Result<()> {
@@ -48,9 +55,10 @@ mod imp {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED,
     };
@@ -58,7 +66,25 @@ mod imp {
     use windows::Win32::UI::Shell::{
         IShellFolder, SHGetDesktopFolder, SHOpenFolderAndSelectItems, ShellExecuteW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW,
+        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    };
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    pub(super) fn is_available() -> bool {
+        true
+    }
 
     /// 一次性线程保证 COM 处于 STA；线程复用的 Tokio blocking 池做不到这一点。
     struct ComApartment;
@@ -77,6 +103,134 @@ mod imp {
         }
     }
 
+    fn window_class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn window_title(hwnd: HWND) -> String {
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn list_explorer_windows() -> Vec<isize> {
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if unsafe { IsWindowVisible(hwnd).as_bool() } {
+                let cls = window_class_name(hwnd);
+                if cls == "CabinetWClass" || cls == "ExploreWClass" {
+                    let out = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
+                    out.push(hwnd.0 as isize);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut list = Vec::new();
+        let ptr = &mut list as *mut Vec<isize> as isize;
+        unsafe {
+            let _ = EnumWindows(Some(enum_proc), LPARAM(ptr));
+        }
+        list
+    }
+
+    fn folder_title_matches(title: &str, dir: &Path) -> bool {
+        let lower_title = title.to_ascii_lowercase();
+        if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
+            let lower_name = name.to_ascii_lowercase();
+            if !lower_name.is_empty() && lower_title.contains(&lower_name) {
+                return true;
+            }
+        }
+        let raw = dir.to_string_lossy();
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            let drive = format!("({}:)", (bytes[0] as char).to_ascii_lowercase());
+            if lower_title.contains(&drive) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_target_explorer_window(before: &[isize], dir: &Path) -> Option<HWND> {
+        let current = list_explorer_windows();
+        if let Some(&new_hwnd) = current.iter().find(|hwnd| !before.contains(hwnd)) {
+            return Some(HWND(new_hwnd));
+        }
+        // 已存在的文件夹窗口被复用时，优先按标题匹配目录名，其次取 Z 序最靠前且位置提前的窗口。
+        if let Some(&matched) = current
+            .iter()
+            .find(|&&hwnd| folder_title_matches(&window_title(HWND(hwnd)), dir))
+        {
+            return Some(HWND(matched));
+        }
+        if let Some(&top) = current.first() {
+            if before.first().copied() != Some(top) {
+                return Some(HWND(top));
+            }
+        }
+        None
+    }
+
+    /// 后台进程直接拉起资源管理器常被 Windows 前台锁拦截，导致任务栏黄闪或保持最小化；
+    /// 附加前台线程输入队列并恢复窗口，确保定位后直接激活到最前。
+    fn bring_window_to_foreground(hwnd: HWND) {
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if fg.0 != 0 {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, None);
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+
+            if attached_target {
+                AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+    }
+
+    fn activate_explorer_for_dir(before: &[isize], dir: &Path) {
+        let deadline = Instant::now() + Duration::from_millis(400);
+        loop {
+            if let Some(hwnd) = find_target_explorer_window(before, dir) {
+                bring_window_to_foreground(hwnd);
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     pub(super) fn reveal(path: &Path) {
         if !path.exists() {
             return;
@@ -89,6 +243,8 @@ mod imp {
             return;
         };
         unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let before_windows = list_explorer_windows();
             let desktop = match SHGetDesktopFolder() {
                 Ok(desktop) => desktop,
                 Err(err) => {
@@ -124,6 +280,8 @@ mod imp {
                         error = %err,
                         "shell_open: SHOpenFolderAndSelectItems failed for directory"
                     );
+                } else {
+                    activate_explorer_for_dir(&before_windows, dir);
                 }
                 return;
             }
@@ -151,6 +309,7 @@ mod imp {
                 // 与 Electron 一致：定位失败时退化为打开父目录（不选中文件）。
                 open_path(dir);
             }
+            activate_explorer_for_dir(&before_windows, dir);
         }
     }
 
@@ -162,6 +321,9 @@ mod imp {
             );
             return;
         };
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
         open_path(path);
     }
 
@@ -223,6 +385,10 @@ mod imp {
     use std::path::Path;
     use std::process::Command;
 
+    pub(super) fn is_available() -> bool {
+        true
+    }
+
     pub(super) fn reveal(path: &Path) {
         let mut cmd = Command::new("open");
         // -R 让 Finder 定位并选中文件；目录直接打开即可。
@@ -256,7 +422,12 @@ mod imp {
     use std::process::Command;
 
     fn has_desktop() -> bool {
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+
+    pub(super) fn is_available() -> bool {
+        has_desktop()
     }
 
     pub(super) fn reveal(path: &Path) {
@@ -294,6 +465,10 @@ mod imp {
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 mod imp {
     use std::path::Path;
+
+    pub(super) fn is_available() -> bool {
+        false
+    }
 
     pub(super) fn reveal(_path: &Path) {}
 

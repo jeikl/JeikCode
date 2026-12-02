@@ -1051,30 +1051,62 @@ export async function cancelChatSteer(
   }
 }
 
-export async function revealInFileExplorer(path: string, cwd?: string): Promise<{ success: boolean; is_dir?: boolean }> {
-  const resp = await apiFetch('/fs/reveal', {
+export interface ShellOpenError extends Error {
+  unavailable?: boolean;
+}
+
+async function postShellPath(endpoint: '/fs/reveal' | '/fs/open', path: string, cwd?: string): Promise<any> {
+  const resp = await apiFetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ path, cwd }),
   });
   if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error((err as any).error || `HTTP ${resp.status}`);
+    const body = await resp.json().catch(() => ({}));
+    const err = new Error((body as any).error || `HTTP ${resp.status}`) as ShellOpenError;
+    if ((body as any).unavailable) err.unavailable = true;
+    throw err;
   }
   return resp.json();
 }
 
-export async function openFileWithOs(path: string, cwd?: string): Promise<{ success: boolean }> {
-  const resp = await apiFetch('/fs/open', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ path, cwd }),
-  });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error((err as any).error || `HTTP ${resp.status}`);
+export async function revealInFileExplorer(path: string, cwd?: string): Promise<{ success: boolean; is_dir?: boolean }> {
+  return postShellPath('/fs/reveal', path, cwd);
+}
+
+/**
+ * 统一的资源管理器定位入口：仅在本机回环且服务端具备图形桌面环境时呼起；
+ * 异地 WebUI、SSH 隧道或无图形环境自动回退到前端预览逻辑。
+ */
+export async function revealInFileExplorerWithFallback(opts: {
+  isLoopback: boolean;
+  path: string;
+  cwd?: string;
+  onRevealed?: () => void;
+  onFallback: () => void;
+  onError?: (error: unknown) => void;
+  reveal?: (path: string, cwd?: string) => Promise<{ success: boolean; is_dir?: boolean }>;
+}): Promise<void> {
+  if (!opts.isLoopback) {
+    opts.onFallback();
+    return;
   }
-  return resp.json();
+  try {
+    await (opts.reveal ?? revealInFileExplorer)(opts.path, opts.cwd);
+    opts.onRevealed?.();
+  } catch (err: any) {
+    if (err?.unavailable) {
+      opts.onFallback();
+      return;
+    }
+    if (opts.onError) {
+      opts.onError(err);
+    }
+  }
+}
+
+export async function openFileWithOs(path: string, cwd?: string): Promise<{ success: boolean }> {
+  return postShellPath('/fs/open', path, cwd);
 }
 
 export function getFsRawUrl(filePath: string): string {

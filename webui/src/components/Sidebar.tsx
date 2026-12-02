@@ -40,6 +40,7 @@ import { collapseHomePath as collapseHomePathShared, displayPath, isLoopbackHost
 import { FileExplorer } from './FileExplorer';
 import { getPageZoom } from '../lib/pageZoom';
 import { menuPointFromEvent } from '../lib/menuPosition';
+import { shouldDismissPopoverOnScroll } from '../lib/scrollDismiss';
 
 /** 会话右键菜单的估算尺寸（用于防漂移翻转/夹取），与 CSS 宽度保持一致。 */
 const SESSION_CONTEXT_MENU_WIDTH = 200;
@@ -56,7 +57,7 @@ interface SidebarProps {
    *  用它立即展开正确的项目分组，避免空闲会话的分组一直保持折叠。 */
   activeProjectHash?: string;
   onSelect: (session: SessionMetaWithProject) => void;
-  onNew: (targetDir?: string) => void;
+  onNew: (targetDir?: string, projectHash?: string) => void;
   /** Open a specific settings dialog (theme / language / model). */
   onOpenSettings: (section: SettingsSection) => void;
   /** Mobile drawer open state */
@@ -92,7 +93,7 @@ interface SidebarProps {
   onOpenCwd?: () => void;
   /** Switch INTO another project (by its working dir): change cwd + land on a new
    *  conversation there + reflect it in the URL (survives refresh). */
-  onSwitchProject?: (workingDir: string) => void;
+  onSwitchProject?: (workingDir: string, projectHash?: string) => void;
   /** Live / `--host` 正在跑的 session，立刻转圈，不必等 5s 的 /chat/active。 */
   extraRunningIds?: string[];
   /** 刚真正完成（内核权威终态 completed）、还没被点开看过的 session：圈圈换成绿色对勾。 */
@@ -753,7 +754,9 @@ export function Sidebar({
   const [settingsSub, setSettingsSub] = useState<'theme' | 'language' | null>(null);
   const [settingsMenuPos, setSettingsMenuPos] = useState<{ left: number; bottom: number } | null>(null);
   const itemMenuRef = useRef<HTMLDivElement | null>(null);
+  const menuAnchorRef = useRef<HTMLElement | null>(null);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
+  const settingsAnchorRef = useRef<HTMLElement | null>(null);
 
   // Guards against out-of-order load responses: switching project sets
   // projectHash '' → bucket, firing two loads (the capped fallback, then the
@@ -1258,9 +1261,11 @@ export function Sidebar({
   async function adoptProjectDirectory(path: string) {
     const clean = stripExtendedPathPrefix(path);
     let dir = clean;
+    let hash: string | undefined;
     try {
       const info = await showSidebarProject(clean);
       dir = stripExtendedPathPrefix(info.working_dir || clean);
+      hash = info.hash;
       pendingRevealRef.current.add(info.hash);
       pendingHideRef.current.delete(info.hash);
       setHiddenProjectHashes((prev) => {
@@ -1275,7 +1280,7 @@ export function Sidebar({
     } catch (err) {
       console.warn('show project failed:', err);
     }
-    onSwitchProject?.(dir);
+    onSwitchProject?.(dir, hash);
   }
 
   async function handleOpenNativeDirectory() {
@@ -1463,10 +1468,15 @@ export function Sidebar({
       e.stopPropagation();
       close();
     };
+    const onScroll = (e: Event) => {
+      if (shouldDismissPopoverOnScroll(e.target, menuAnchorRef.current, itemMenuRef.current)) {
+        close();
+      }
+    };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
     // 页面缩放会整体改变 fixed 坐标的视觉比例；菜单打开期间若缩放，
     // 直接关闭而不是让锚点漂移（与资源管理器右键菜单同样的防漂移策略）。
     window.addEventListener('jeikcode:zoom_change', close);
@@ -1474,7 +1484,7 @@ export function Sidebar({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('jeikcode:zoom_change', close);
     };
   }, [menuFor]);
@@ -1486,6 +1496,7 @@ export function Sidebar({
       setMenuFor(null);
       return;
     }
+    menuAnchorRef.current = e.currentTarget as HTMLElement;
     const zoom = getPageZoom() || 1.0;
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const right = (window.innerWidth - rect.right) / zoom;
@@ -1512,6 +1523,7 @@ export function Sidebar({
   function openContextMenu(e: MouseEvent, session: SessionMetaWithProject) {
     e.preventDefault();
     e.stopPropagation();
+    menuAnchorRef.current = e.currentTarget as HTMLElement;
     const point = menuPointFromEvent(
       e.clientX,
       e.clientY,
@@ -1735,13 +1747,18 @@ export function Sidebar({
       if (el.closest?.('.sidebar-settings-btn, .rail-btn-settings')) return;
       close();
     };
+    const onScroll = (e: Event) => {
+      if (shouldDismissPopoverOnScroll(e.target, settingsAnchorRef.current, settingsMenuRef.current)) {
+        close();
+      }
+    };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [settingsMenuOpen]);
 
@@ -1752,6 +1769,7 @@ export function Sidebar({
       setSettingsMenuOpen(false);
       return;
     }
+    settingsAnchorRef.current = e.currentTarget as HTMLElement;
     const zoom = getPageZoom() || 1.0;
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     // Anchor the menu's bottom just above the button (it opens upward).
@@ -1952,8 +1970,9 @@ export function Sidebar({
       close();
     };
     const onScroll = (e: Event) => {
-      if (skillsMenuRef.current?.contains(e.target as Node)) return;
-      close();
+      if (shouldDismissPopoverOnScroll(e.target, skillsBtnRef.current, skillsMenuRef.current)) {
+        close();
+      }
     };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', close);
@@ -2051,8 +2070,9 @@ export function Sidebar({
       close();
     };
     const onScroll = (e: Event) => {
-      if (mcpMenuRef.current?.contains(e.target as Node)) return;
-      close();
+      if (shouldDismissPopoverOnScroll(e.target, mcpBtnRef.current, mcpMenuRef.current)) {
+        close();
+      }
     };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', close);
@@ -3032,7 +3052,7 @@ export function Sidebar({
                         class="project-group-action-btn"
                         onClick={() => {
                           exitSelectMode();
-                          onNew(p.working_dir);
+                          onNew(p.working_dir, p.hash);
                         }}
                         title={t('sidebar.newChat')}
                         aria-label={t('sidebar.newChat')}

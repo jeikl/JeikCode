@@ -20823,10 +20823,7 @@ struct RevealPathRequest {
     cwd: Option<String>,
 }
 
-async fn reveal_file_or_folder(
-    State(state): State<AppState>,
-    Json(req): Json<RevealPathRequest>,
-) -> impl IntoResponse {
+fn resolve_shell_path(state: &AppState, req: &RevealPathRequest) -> std::path::PathBuf {
     let raw = req.path.trim();
     let mut p = std::path::PathBuf::from(raw);
     if !p.is_absolute() {
@@ -20848,7 +20845,18 @@ async fn reveal_file_or_folder(
         }
     }
     let p = p.canonicalize().unwrap_or(p);
-    let p = jeikcode_capabilities::pathnorm::strip_verbatim_path(&p);
+    jeikcode_capabilities::pathnorm::strip_verbatim_path(&p)
+}
+
+fn native_shell_open_available() -> bool {
+    !is_ssh_session() && shell_open::is_available()
+}
+
+async fn reveal_file_or_folder(
+    State(state): State<AppState>,
+    Json(req): Json<RevealPathRequest>,
+) -> impl IntoResponse {
+    let p = resolve_shell_path(&state, &req);
 
     if !p.exists() {
         return (
@@ -20857,6 +20865,17 @@ async fn reveal_file_or_folder(
         );
     }
     let is_dir = p.is_dir();
+    if !native_shell_open_available() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "success": false,
+                "unavailable": true,
+                "is_dir": is_dir,
+                "error": shell_open::SHELL_OPEN_UNAVAILABLE,
+            })),
+        );
+    }
     // 异步派发到一次性后台线程，接口立即返回；线程内失败只记日志，由前端静默忽略。
     if let Err(err) = shell_open::reveal(&p) {
         tracing::warn!(
@@ -20879,33 +20898,22 @@ async fn open_file_with_os(
     State(state): State<AppState>,
     Json(req): Json<RevealPathRequest>,
 ) -> impl IntoResponse {
-    let raw = req.path.trim();
-    let mut p = std::path::PathBuf::from(raw);
-    if !p.is_absolute() {
-        if let Some(ref cwd_str) = req.cwd {
-            let candidate_cwd = std::path::PathBuf::from(cwd_str).join(raw);
-            if candidate_cwd.exists() {
-                p = candidate_cwd;
-            } else {
-                let candidate = state.bind_working_dir.join(raw);
-                if candidate.exists() {
-                    p = candidate;
-                }
-            }
-        } else {
-            let candidate = state.bind_working_dir.join(raw);
-            if candidate.exists() {
-                p = candidate;
-            }
-        }
-    }
-    let p = p.canonicalize().unwrap_or(p);
-    let p = jeikcode_capabilities::pathnorm::strip_verbatim_path(&p);
+    let p = resolve_shell_path(&state, &req);
 
     if !p.exists() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "success": false, "error": shell_open::PATH_NOT_FOUND })),
+        );
+    }
+    if !native_shell_open_available() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "success": false,
+                "unavailable": true,
+                "error": shell_open::SHELL_OPEN_UNAVAILABLE,
+            })),
         );
     }
     // 异步派发到一次性后台线程，接口立即返回；线程内失败只记日志，由前端静默忽略。
@@ -26741,6 +26749,25 @@ mod fs_list_tests {
         assert!(unavailable_json["path"].is_null());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn native_shell_open_is_unavailable_in_ssh_sessions() {
+        let prev_conn = std::env::var_os("SSH_CONNECTION");
+        let prev_tty = std::env::var_os("SSH_TTY");
+        std::env::set_var("SSH_CONNECTION", "10.0.0.2 51234 10.0.0.1 22");
+        assert!(is_ssh_session());
+        assert!(!native_shell_open_available());
+
+        match prev_conn {
+            Some(v) => std::env::set_var("SSH_CONNECTION", v),
+            None => std::env::remove_var("SSH_CONNECTION"),
+        }
+        match prev_tty {
+            Some(v) => std::env::set_var("SSH_TTY", v),
+            None => std::env::remove_var("SSH_TTY"),
+        }
     }
 }
 
