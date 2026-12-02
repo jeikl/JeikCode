@@ -23,37 +23,49 @@
 
 ## v7.5.6-beta.2 (2026-12-02)
 
-- **[Protocols & Model Gateway] Lossless reasoning passthrough, gateway compatibility, and protocol cleanup**:
-  - Supports lossless reasoning passthrough, 4-protocol gateway compatibility, blind field capture, and automatic 400/422 compatibility recovery across providers and sessions.
-  - Normalizes Gemini base URLs while preserving custom API version segments, supports slashes and duplicate model names with canonical protocol aliases, and removes legacy Ollama protocol support with explicit config errors.
+- **[Protocols & Multi-Model Switching] Lossless reasoning passthrough, 4-protocol gateway compatibility, and adaptive 400/422 self-healing**:
+  - Supports lossless reasoning passthrough across OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini, along with automatic blind capture of vendor-specific reasoning extensions and stripping of read-only status fields on replay.
+  - Adds tiered compatibility fallback when switching models under the same host and protocol, autonomous cross-protocol reasoning translation, and session-scoped compatibility memory so gateways never get stuck on repeated 400/422 signature or field errors.
+  - Retires legacy `deepseek-r1` / `deepseek-reasoner` special-casing and unifies DeepSeek, Claude (3.7 / 4.x / 5.x+), Gemini (1.x–3+ / `gemini-live-`), and Mistral tool-transition compatibility rules.
 
-- **[WebUI & System Settings] Streamlined settings copy, local file reveal, and UI stability (#117, #118)**:
-  - Streamlines redundant descriptions in System Settings and aligns the About JeikCode section with the official documentation portal across all 11 locales.
-  - Supports revealing local file links from Markdown (#118), synchronizes project identity for new chats (#117), prevents unrelated chat stream scrolls from closing Skills/MCP popovers, and deduplicates terminal notices.
+- **[Provider Config & Protocol Convergence] Slash/duplicate naming, Gemini Base URL normalization, and Ollama protocol removal**:
+  - Supports `/` in provider account and model names as well as duplicate account/model display names (automatically disambiguated with `-2` within the same scope).
+  - Automatically normalizes Gemini `base_url` values (converting trailing `/v1` to `/v1beta`, appending `/v1beta` for unversioned prefixes, and preserving custom API version segments such as `/v2`, `/v3`, and `/v1alpha`) across WebUI, TUI, and daemon APIs.
+  - Standardizes protocol aliases (such as `chat-completions` / `chat`) and physically removes the deprecated Ollama native protocol implementation, rejecting legacy `ollama` configs with explicit validation errors.
 
-- **[Desktop & Schedules] Windows shutdown safety, PATH preservation, and schedule validation (#119)**:
-  - Prevents restarting the backend during Windows shutdown (#119) and preserves the Windows user `PATH` and shared binary directories.
-  - Surfaces missing models on scheduled tasks, stops silent fallback to defaults, and validates task saves.
+- **[WebUI & Chat Experience] Markdown local file reveal, new-chat project sync, and popover/notice stability (#117, #118)**:
+  - Preserves local `file:` links in Markdown messages: normal click opens the in-app preview, while `Ctrl/Cmd + Click` or the context menu reveals the file in the OS file manager on local hosts (falling back gracefully on remote/SSH sessions) (#118).
+  - Synchronizes the selected working directory and project identity when starting a new chat and prevents stale startup restore results from overriding user navigation (#117).
+  - Prevents unrelated chat stream auto-scrolls from closing open Skills, MCP, settings, or session popovers, and deduplicates terminal notices by exact event IDs instead of text heuristics.
+  - Streamlines redundant descriptions in System Settings and updates the About JeikCode page across all 11 locales to match the official documentation portal.
 
-- **[Security] Dependency update**:
-  - Bumps `ws` to `8.23.1` in `webui` to resolve `GHSA-37g9-w4hg-h9qr`.
+- **[Desktop, Installer & Schedules] Windows shutdown safety, user PATH preservation, and schedule validation (#119)**:
+  - Prevents the desktop supervisor from restarting the backend process while Windows is shutting down (#119).
+  - Rewrites Windows installer/uninstaller and PowerShell `PATH` management to support arbitrary `PATH` lengths (>1023 chars), preserve `REG_EXPAND_SZ` variables, and avoid wiping other CLIs or shared bin directories.
+  - Surfaces missing models on scheduled tasks, stops silent fallback to default models, and validates task saves; upgrades `ws` to `8.23.1` in `webui` to resolve `GHSA-37g9-w4hg-h9qr`.
 
 ---
 
-- **[协议与模型网关] 无损思考透传、网关兼容与协议收敛**：
-  - 新增跨提供商与会话的无损思考内容透传、四协议网关兼容、未知字段透传捕获以及 400/422 兼容错误自动自愈能力。
-  - 规范化 Gemini Base URL 并保留自定义 API 版本路径段，支持模型名称包含斜杠与重名并统一规范协议别名；移除旧版 Ollama 协议实现并对遗留配置给出明确拒绝提示。
+- **[协议与多模型切换] 全协议无损思考透传、网关兼容与 400/422 自适应自愈**：
+  - 打通 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini 四大协议的无损思考透传，支持非 Gemini 协议扩展字段自动盲捕与回放时只读状态字段剥离。
+  - 新增同主机同协议跨模型分级回退、异协议思考链路自治转译以及会话级兼容特征记忆，切换模型或对接第三方网关时可自动绕过 400/422 签名与字段校验报错。
+  - 移除已退役的 `deepseek-r1` / `deepseek-reasoner` 特判，统一收敛 DeepSeek、Claude（3.7 / 4.x / 5.x+）、Gemini（1.x–3+ 与 `gemini-live-`）及 Mistral 工具调用衔接的兼容规则。
 
-- **[WebUI 与系统设置] 设置文案精简、本地文件定位与界面稳定性（#117、#118）**：
-  - 精简系统设置中的冗余说明，并将“关于 JeikCode”文案同步更新为与官方文档站点一致的 11 种语言版本。
-  - 支持从 Markdown 链接直接定位本地文件（#118）、同步新建对话的项目归属（#117）、修复对话流滚动误关 Skills/MCP 浮层，并按事件 ID 精确去重终端提示。
+- **[提供商配置与协议收敛] 斜杠/重名支持、Gemini Base URL 规范化与移除 Ollama 协议**：
+  - 支持在提供商账号和模型名称中使用斜杠（`/`），并支持同层级账号或同账号下模型重名自动追加 `-2` 消歧，跨账号允许保留相同模型展示名。
+  - 在 WebUI、TUI 与服务端接口统一接入 Gemini `base_url` 自动规范化：将末尾 `/v1` 替换为 `/v1beta`、为无版本前缀自动补全 `/v1beta`，同时原样保留 `/v2`、`/v3`、`/v1alpha` 等自定义 API 版本路径。
+  - 统一规范协议别名（如 `chat-completions` / `chat`），并彻底移除已废弃的 Ollama 原生协议实现与预设，对遗留 `ollama` 配置改为显式校验报错拒绝。
 
-- **[桌面端与定时任务] Windows 关机保护、PATH 保留与任务校验（#119）**：
-  - 修复 Windows 关机阶段误重启后台服务的问题（#119），并在安装与桌面端环境中完整保留 Windows 用户 `PATH` 与共享二进制目录。
-  - 在定时任务中显式提示缺失的模型配置、停止静默回退默认模型并校验保存输入。
+- **[WebUI 与交互体验] Markdown 本地文件定位、新建对话项目同步与界面稳定性（#117、#118）**：
+  - 在 Markdown 消息中保留本地 `file:` 链接：左键点击打开应用内预览，本机环境下按住 `Ctrl/Cmd + 点击` 或右键菜单可直接在系统文件管理器中定位文件，远程/SSH 环境自动回退为预览（#118）。
+  - 新建对话草稿时严格同步当前工作目录与项目标识，防止启动阶段过期的恢复请求覆盖用户最新选择的项目（#117）。
+  - 修复对话流自动滚动误关闭 Skills、MCP、设置或会话菜单的问题，并将终态系统通知去重改为基于精确事件 ID 关联。
+  - 精简系统设置中的冗余说明文案，并将“关于 JeikCode”页面同步更新为与官方文档站点一致的 11 种语言版本。
 
-- **[安全更新] 依赖升级**：
-  - 将 `webui` 中的 `ws` 升级至 `8.23.1` 以修复 `GHSA-37g9-w4hg-h9qr`。
+- **[桌面端、安装包与定时任务] Windows 关机保护、用户 PATH 保留与任务校验（#119）**：
+  - 修复 Windows 关机结束会话期间桌面端误重启后台进程的问题（#119）。
+  - 重构 Windows 安装包与安装/卸载脚本的用户 `PATH` 处理，彻底解决 `PATH` 超过 1023 字符时误清空其他 CLI 的问题，完整保留 `REG_EXPAND_SZ` 环境变量与共享二进制目录。
+  - 在定时任务中显式提示缺失的模型配置、停止静默回退默认模型并校验保存输入；将 `webui` 的 `ws` 升级至 `8.23.1` 修复高危安全公告 `GHSA-37g9-w4hg-h9qr`。
 
 ## v7.5.6-beta.1 (2026-12-01)
 
