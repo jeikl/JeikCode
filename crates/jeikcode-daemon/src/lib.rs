@@ -21826,6 +21826,9 @@ struct TerminalWsQuery {
     shell: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    protocol: Option<u8>,
+    epoch: Option<u64>,
+    since: Option<u64>,
 }
 
 async fn terminal_ws_handler(
@@ -21881,11 +21884,27 @@ async fn handle_terminal_socket(
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
-    // 先取已有输出再订阅，避免把历史再播一遍；中间没有 await，窗口极短。
-    let history = terminal_session::output_snapshot(&proc);
-    let mut rx = terminal_session::subscribe(&proc);
-    if !history.is_empty() {
-        if ws_sender.send(Message::Text(history)).await.is_err() {
+    // 在同一把锁内订阅 broadcast 并按 (epoch, since) 切出增量/快照，保证不漏不重。
+    let use_v2 = q.protocol == Some(2);
+    let (snapshot, mut rx) = terminal_session::subscribe_with_snapshot(
+        &proc,
+        if use_v2 { q.epoch } else { None },
+        if use_v2 { q.since } else { None },
+    );
+    if use_v2 {
+        let meta = serde_json::json!({
+            "type": "snapshot_meta",
+            "epoch": snapshot.epoch,
+            "reset": snapshot.reset,
+            "base_offset": snapshot.base_offset,
+        })
+        .to_string();
+        if ws_sender.send(Message::Text(meta)).await.is_err() {
+            return;
+        }
+    }
+    if !snapshot.data.is_empty() {
+        if ws_sender.send(Message::Text(snapshot.data)).await.is_err() {
             return;
         }
     }

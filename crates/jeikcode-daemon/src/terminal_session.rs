@@ -6,6 +6,7 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13,13 +14,123 @@ use portable_pty::{native_pty_system, Child, ChildKiller, CommandBuilder, Master
 
 use super::{daemon_terminals, now_unix_ms, publish_global, DaemonTerminalItem, GlobalWireEvent};
 
+const TERMINAL_BUFFER_MAX_BYTES: usize = 256 * 1024;
+const TERMINAL_BUFFER_KEEP_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Default)]
+pub(crate) struct TerminalOutputBuffer {
+    text: String,
+    /// 累计写入过的 UTF-8 总字节数（在截断 `drain(..cut)` 后仍单调递增）。
+    end_offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TerminalSnapshot {
+    pub epoch: u64,
+    pub reset: bool,
+    pub base_offset: u64,
+    pub data: String,
+}
+
+impl TerminalOutputBuffer {
+    pub(crate) fn new(initial: String) -> Self {
+        let end_offset = initial.len() as u64;
+        let mut buf = Self {
+            text: initial,
+            end_offset,
+        };
+        buf.trim_if_needed();
+        buf
+    }
+
+    pub(crate) fn push(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.text.push_str(text);
+        self.end_offset = self.end_offset.saturating_add(text.len() as u64);
+        self.trim_if_needed();
+    }
+
+    fn trim_if_needed(&mut self) {
+        if self.text.len() > TERMINAL_BUFFER_MAX_BYTES {
+            let mut cut = self.text.len() - TERMINAL_BUFFER_KEEP_BYTES;
+            while cut < self.text.len() && !self.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text.drain(..cut);
+        }
+    }
+
+    fn start_offset(&self) -> u64 {
+        self.end_offset.saturating_sub(self.text.len() as u64)
+    }
+
+    /// 根据客户端已同步的 `(epoch, since)` 计算本次连接应下发的快照/增量切片。
+    pub(crate) fn slice_since(
+        &self,
+        proc_epoch: u64,
+        client_epoch: Option<u64>,
+        client_since: Option<u64>,
+    ) -> TerminalSnapshot {
+        let start_offset = self.start_offset();
+        if client_epoch == Some(proc_epoch) {
+            if let Some(since) = client_since {
+                if since >= self.end_offset {
+                    return TerminalSnapshot {
+                        epoch: proc_epoch,
+                        reset: false,
+                        base_offset: self.end_offset,
+                        data: String::new(),
+                    };
+                }
+                if since >= start_offset {
+                    let mut rel = (since - start_offset) as usize;
+                    while rel < self.text.len() && !self.text.is_char_boundary(rel) {
+                        rel += 1;
+                    }
+                    let actual_base = start_offset + rel as u64;
+                    return TerminalSnapshot {
+                        epoch: proc_epoch,
+                        reset: false,
+                        base_offset: actual_base,
+                        data: self.text[rel..].to_string(),
+                    };
+                }
+                // 客户端断线期间缓冲区发生环回覆盖（since < start_offset），必须通知前端先 reset 再全量重绘。
+                return TerminalSnapshot {
+                    epoch: proc_epoch,
+                    reset: true,
+                    base_offset: start_offset,
+                    data: self.text.clone(),
+                };
+            }
+        }
+        TerminalSnapshot {
+            epoch: proc_epoch,
+            reset: client_epoch.is_some(),
+            base_offset: start_offset,
+            data: self.text.clone(),
+        }
+    }
+}
+
+fn next_terminal_epoch() -> u64 {
+    static NEXT_EPOCH_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_EPOCH_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF;
+    let ts_low = (now_unix_ms() as u64) & 0xFFFF_FFFF;
+    // 组合为 48 位正整数，严格小于 JS Number.MAX_SAFE_INTEGER (2^53 - 1)，跨进程重启也会变化。
+    ((ts_low << 16) | seq).max(1)
+}
+
 pub(crate) struct LiveTerminalProcess {
+    epoch: u64,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child: Mutex<Box<dyn Child + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
-    buffer: Arc<Mutex<String>>,
+    buffer: Arc<Mutex<TerminalOutputBuffer>>,
     broadcast: tokio::sync::broadcast::Sender<String>,
 }
 
@@ -237,18 +348,17 @@ fn spawn_pty_command(
     })
 }
 
-fn append_output(buffer: &Mutex<String>, text: &str) {
-    let mut guard = lock(buffer);
-    guard.push_str(text);
-    const MAX: usize = 256 * 1024;
-    const KEEP: usize = 128 * 1024;
-    if guard.len() > MAX {
-        let mut cut = guard.len() - KEEP;
-        while cut < guard.len() && !guard.is_char_boundary(cut) {
-            cut += 1;
-        }
-        guard.drain(..cut);
+fn push_and_broadcast(
+    buffer: &Mutex<TerminalOutputBuffer>,
+    broadcast: &tokio::sync::broadcast::Sender<String>,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
     }
+    let mut guard = lock(buffer);
+    guard.push(text);
+    let _ = broadcast.send(text.to_string());
 }
 
 fn utf8_prefix_len(bytes: &[u8]) -> usize {
@@ -285,7 +395,7 @@ fn process_pty_output(text: &str, writer: &Mutex<Option<Box<dyn Write + Send>>>)
 fn start_reader(
     mut reader: Box<dyn Read + Send>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
-    buffer: Arc<Mutex<String>>,
+    buffer: Arc<Mutex<TerminalOutputBuffer>>,
     broadcast: tokio::sync::broadcast::Sender<String>,
 ) {
     let _ = std::thread::Builder::new()
@@ -300,8 +410,7 @@ fn start_reader(
                             let text = String::from_utf8_lossy(&pending).into_owned();
                             let clean = process_pty_output(&text, &writer);
                             if !clean.is_empty() {
-                                append_output(&buffer, &clean);
-                                let _ = broadcast.send(clean);
+                                push_and_broadcast(&buffer, &broadcast, &clean);
                             }
                         }
                         break;
@@ -313,8 +422,7 @@ fn start_reader(
                             pending.clear();
                             let clean = process_pty_output(&text, &writer);
                             if !clean.is_empty() {
-                                append_output(&buffer, &clean);
-                                let _ = broadcast.send(clean);
+                                push_and_broadcast(&buffer, &broadcast, &clean);
                             }
                             continue;
                         }
@@ -355,8 +463,7 @@ fn start_reader(
                         pending.drain(..split);
                         let clean = process_pty_output(&text, &writer);
                         if !clean.is_empty() {
-                            append_output(&buffer, &clean);
-                            let _ = broadcast.send(clean);
+                            push_and_broadcast(&buffer, &broadcast, &clean);
                         }
                     }
                 }
@@ -420,12 +527,16 @@ fn kill_process_tree(pid: u32) {
     }
 }
 
-pub(crate) fn output_snapshot(proc: &LiveTerminalProcess) -> String {
-    lock(&proc.buffer).clone()
-}
-
-pub(crate) fn subscribe(proc: &LiveTerminalProcess) -> tokio::sync::broadcast::Receiver<String> {
-    proc.broadcast.subscribe()
+/// 在同一把互斥锁内完成 broadcast 订阅与按游标切片，确保断线重连不漏字节也不重复回放历史。
+pub(crate) fn subscribe_with_snapshot(
+    proc: &LiveTerminalProcess,
+    client_epoch: Option<u64>,
+    client_since: Option<u64>,
+) -> (TerminalSnapshot, tokio::sync::broadcast::Receiver<String>) {
+    let guard = lock(&proc.buffer);
+    let rx = proc.broadcast.subscribe();
+    let snapshot = guard.slice_since(proc.epoch, client_epoch, client_since);
+    (snapshot, rx)
 }
 
 pub(crate) fn write_terminal_bytes(proc: &LiveTerminalProcess, data: &[u8]) {
@@ -592,7 +703,8 @@ pub(crate) async fn get_or_spawn_terminal_process(
     let greeting = format!(
         "\x1b[32m[JeikCode Terminal: {term_id} ({actual_shell})]\x1b[0m\r\nActive workspace: {target_cwd}\r\nReady.\r\n\r\n"
     );
-    let buffer = Arc::new(Mutex::new(greeting));
+    let epoch = next_terminal_epoch();
+    let buffer = Arc::new(Mutex::new(TerminalOutputBuffer::new(greeting)));
     let writer = Arc::new(Mutex::new(Some(spawned.writer)));
     start_reader(
         spawned.reader,
@@ -601,6 +713,7 @@ pub(crate) async fn get_or_spawn_terminal_process(
         broadcast.clone(),
     );
     let proc = Arc::new(LiveTerminalProcess {
+        epoch,
         writer,
         master: Mutex::new(Some(spawned.master)),
         child: Mutex::new(spawned.child),
@@ -826,5 +939,46 @@ mod tests {
             output.contains(&b'\r'),
             "pty output must include CR so the next line does not staircase, got {text:?}"
         );
+    }
+
+    #[test]
+    fn terminal_output_buffer_resumes_delta_and_requests_reset_on_rollover_or_epoch_change() {
+        let mut buf = TerminalOutputBuffer::new("/root$:echo 123\r\n".to_string());
+        let epoch = 1001_u64;
+
+        // 首次连接（未带 epoch/since）：返回完整内容且不触发 reset。
+        let initial = buf.slice_since(epoch, None, None);
+        assert!(!initial.reset);
+        assert_eq!(initial.base_offset, 0);
+        assert_eq!(initial.data, "/root$:echo 123\r\n");
+
+        let client_cursor = initial.base_offset + initial.data.len() as u64;
+
+        // 断线重连但期间无新输出：下发空切片、不 reset。
+        let idle_reconnect = buf.slice_since(epoch, Some(epoch), Some(client_cursor));
+        assert!(!idle_reconnect.reset);
+        assert_eq!(idle_reconnect.base_offset, client_cursor);
+        assert!(idle_reconnect.data.is_empty());
+
+        // 断线期间服务端追加了新输出：仅增量下发新增部分。
+        buf.push("/root$:123\r\n");
+        let delta_reconnect = buf.slice_since(epoch, Some(epoch), Some(client_cursor));
+        assert!(!delta_reconnect.reset);
+        assert_eq!(delta_reconnect.base_offset, client_cursor);
+        assert_eq!(delta_reconnect.data, "/root$:123\r\n");
+
+        // 同 ID 下 PTY 重启导致 epoch 变化：标记 reset = true。
+        let restarted = buf.slice_since(epoch + 1, Some(epoch), Some(client_cursor));
+        assert!(restarted.reset);
+        assert_eq!(restarted.epoch, epoch + 1);
+        assert_eq!(restarted.data, "/root$:echo 123\r\n/root$:123\r\n");
+
+        // 长时间断线导致超过 256KiB 环形淘汰（since < start_offset）：标记 reset = true。
+        let large_chunk = "x".repeat(TERMINAL_BUFFER_MAX_BYTES + 1024);
+        buf.push(&large_chunk);
+        let rollover = buf.slice_since(epoch, Some(epoch), Some(client_cursor));
+        assert!(rollover.reset);
+        assert!(rollover.base_offset > client_cursor);
+        assert_eq!(rollover.data.len(), TERMINAL_BUFFER_KEEP_BYTES);
     }
 }
