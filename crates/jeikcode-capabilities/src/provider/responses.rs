@@ -116,6 +116,10 @@ pub struct ResponsesProvider {
     session_id: std::sync::OnceLock<String>,
     /// 会话级自适应位：当上游网关因不支持工具上的 `strict` 字段报 400 时自动置 true。
     strict_unsupported: AtomicBool,
+    /// 会话级自适应位：当去签名跨协议思维链被 400/422 拒收且补充外来 `encrypted_content` 成功时置 true。
+    foreign_sig_passthrough: AtomicBool,
+    /// 同协议同 Host 跨模型：若优先转译盲捕报文被 400/422 拒收，降级为通用字段转译。
+    same_host_raw_downgraded: AtomicBool,
 }
 
 impl ResponsesProvider {
@@ -147,6 +151,8 @@ impl ResponsesProvider {
             url,
             session_id: std::sync::OnceLock::new(),
             strict_unsupported: AtomicBool::new(false),
+            foreign_sig_passthrough: AtomicBool::new(false),
+            same_host_raw_downgraded: AtomicBool::new(false),
         })
     }
 
@@ -197,7 +203,19 @@ impl LlmProvider for ResponsesProvider {
     }
 
     fn bind_session_id(&self, session_id: &str) {
-        let _ = self.session_id.set(session_id.to_string());
+        if self.session_id.set(session_id.to_string()).is_ok() {
+            if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
+                if profile.responses_strict_unsupported {
+                    self.strict_unsupported.store(true, Ordering::Relaxed);
+                }
+                if profile.responses_foreign_sig_passthrough {
+                    self.foreign_sig_passthrough.store(true, Ordering::Relaxed);
+                }
+                if profile.same_host_raw_downgraded {
+                    self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     async fn chat_stream(
@@ -218,76 +236,93 @@ impl LlmProvider for ResponsesProvider {
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
         let extra_headers = self.cfg.extra_headers.clone();
 
-        let send_strict =
+        let mut send_strict =
             self.cfg.supports_strict_mode && !self.strict_unsupported.load(Ordering::Relaxed);
-        let mut body = build_request_body_with_strict(
-            &self.cfg.model,
+        let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed);
+        let mut foreign_sig = self.foreign_sig_passthrough.load(Ordering::Relaxed);
+        let has_same_host_raw = self.policy == ReasoningPolicy::Include
+            && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
+        let has_foreign_opaque = has_foreign_opaque_reasoning(
             messages,
-            tools,
-            options,
-            &self.cfg,
-            self.policy,
-            &session_id,
-            send_strict,
+            &scope,
+            &self.cfg.base_url,
+            self.policy == ReasoningPolicy::Include,
         );
-        super::wire_dump_request(&self.cfg.model, &body);
-        let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError {
-            retryable: false,
-            message: format!("request body serialization failed: {e}"),
-            ..Default::default()
-        })?;
+        let mut retried_foreign_sig = false;
 
-        // 先在建流前完成 HTTP OPEN，使 400 超窗、429 限流与 5xx/传输异常直接作为
-        // `Err(ProviderError)` 返回给内核 `agent.rs`，从而触发硬超窗自动压缩自愈与统一重试。
-        let resp = match open_responses_stream(
-            &client,
-            &url,
-            &body_bytes,
-            &signer,
-            &api_key,
-            &session_id,
-            extra_headers.as_ref(),
-            &retry,
-            rate_limit_retry_owner,
-            open_timeout,
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(err) if send_strict && !tools.is_empty() && is_strict_field_rejected(&err) => {
-                // 网关拒收工具上的 `strict` 字段：记会话级降级位并原地重试一次。
-                self.strict_unsupported.store(true, Ordering::Relaxed);
-                body = build_request_body_with_strict(
-                    &self.cfg.model,
-                    messages,
-                    tools,
-                    options,
-                    &self.cfg,
-                    self.policy,
-                    &session_id,
-                    false,
-                );
-                super::wire_dump_request(&self.cfg.model, &body);
-                let retry_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError {
-                    retryable: false,
-                    message: format!("request body serialization failed: {e}"),
-                    ..Default::default()
-                })?;
-                open_responses_stream(
-                    &client,
-                    &url,
-                    &retry_bytes,
-                    &signer,
-                    &api_key,
-                    &session_id,
-                    extra_headers.as_ref(),
-                    &retry,
-                    rate_limit_retry_owner,
-                    open_timeout,
-                )
-                .await?
+        // 先在建流前完成 HTTP OPEN：支持 `strict` 降级、同协议同 Host 跨模型
+        // “盲捕报文 -> 通用字段”降级，以及异协议“去签名 -> encrypted_content -> 剥离”自愈。
+        let resp = loop {
+            let body = build_request_body_full(
+                &self.cfg.model,
+                messages,
+                tools,
+                options,
+                &self.cfg,
+                self.policy,
+                &session_id,
+                send_strict,
+                foreign_sig,
+                allow_same_host_raw,
+            );
+            super::wire_dump_request(&self.cfg.model, &body);
+            let body_bytes = serde_json::to_vec(&body).map_err(|e| ProviderError {
+                retryable: false,
+                message: format!("request body serialization failed: {e}"),
+                ..Default::default()
+            })?;
+
+            match open_responses_stream(
+                &client,
+                &url,
+                &body_bytes,
+                &signer,
+                &api_key,
+                &session_id,
+                extra_headers.as_ref(),
+                &retry,
+                rate_limit_retry_owner,
+                open_timeout,
+            )
+            .await
+            {
+                Ok(resp) => {
+                    if retried_foreign_sig {
+                        self.foreign_sig_passthrough.store(true, Ordering::Relaxed);
+                        super::update_session_compat(&session_id, &scope, |p| {
+                            p.responses_foreign_sig_passthrough = true;
+                        });
+                    }
+                    break resp;
+                }
+                Err(err) if send_strict && !tools.is_empty() && is_strict_field_rejected(&err) => {
+                    self.strict_unsupported.store(true, Ordering::Relaxed);
+                    super::update_session_compat(&session_id, &scope, |p| {
+                        p.responses_strict_unsupported = true;
+                    });
+                    send_strict = false;
+                }
+                Err(err)
+                    if allow_same_host_raw
+                        && has_same_host_raw
+                        && super::should_downgrade_same_host_raw(&err) =>
+                {
+                    self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
+                    super::update_session_compat(&session_id, &scope, |p| {
+                        p.same_host_raw_downgraded = true;
+                    });
+                    allow_same_host_raw = false;
+                }
+                Err(err)
+                    if !foreign_sig
+                        && has_foreign_opaque
+                        && super::should_downgrade_same_host_raw(&err) =>
+                {
+                    foreign_sig = true;
+                    retried_foreign_sig = true;
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         };
 
         let s = async_stream::stream! {
@@ -476,6 +511,7 @@ fn build_request_body(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_request_body_with_strict(
     model: &str,
     messages: &[Message],
@@ -486,16 +522,46 @@ fn build_request_body_with_strict(
     session_id: &str,
     send_strict: bool,
 ) -> Value {
+    build_request_body_full(
+        model,
+        messages,
+        tools,
+        options,
+        cfg,
+        policy,
+        session_id,
+        send_strict,
+        false,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request_body_full(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolDef],
+    options: &ChatOptions,
+    cfg: &ResponsesConfig,
+    policy: ReasoningPolicy,
+    session_id: &str,
+    send_strict: bool,
+    include_foreign_opaque: bool,
+    allow_same_host_raw: bool,
+) -> Value {
     let mut body = Map::new();
     let target_scope = responses_provider_scope(cfg);
     body.insert("model".into(), json!(model));
     body.insert(
         "input".into(),
-        json!(format_input_for_responses(
+        json!(format_input_for_responses_full(
             messages,
             cfg.supports_vision,
             policy == ReasoningPolicy::Include,
             &target_scope,
+            Some(&cfg.base_url),
+            include_foreign_opaque,
+            allow_same_host_raw,
         )),
     );
     body.insert("stream".into(), json!(true));
@@ -612,11 +678,59 @@ fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) ->
         .is_some_and(|k| matches!(k, "text_signature" | "tool_signature" | "media_signature"))
 }
 
+fn has_foreign_opaque_reasoning(
+    messages: &[Message],
+    target_scope: &str,
+    base_url: &str,
+    echo_reasoning: bool,
+) -> bool {
+    if !echo_reasoning {
+        return false;
+    }
+    messages.iter().any(|m| {
+        m.role == Role::Assistant
+            && m.reasoning_blocks.iter().any(|block| {
+                let same_scope = block.provider.as_deref() == Some(target_scope)
+                    || block.provider.as_deref() == Some(LEGACY_RESPONSES_PROVIDER);
+                let same_host_proto = super::is_same_host_same_protocol(
+                    block.provider.as_deref(),
+                    target_scope,
+                    Some(base_url),
+                );
+                !same_scope
+                    && !same_host_proto
+                    && !is_pure_signature_anchor(block)
+                    && !block.text.is_empty()
+                    && block.opaque.as_deref().is_some_and(|s| !s.is_empty())
+            })
+    })
+}
+
 fn format_input_for_responses(
     messages: &[Message],
     supports_vision: bool,
     echo_reasoning: bool,
     target_scope: &str,
+) -> Vec<Value> {
+    format_input_for_responses_full(
+        messages,
+        supports_vision,
+        echo_reasoning,
+        target_scope,
+        None,
+        false,
+        true,
+    )
+}
+
+fn format_input_for_responses_full(
+    messages: &[Message],
+    supports_vision: bool,
+    echo_reasoning: bool,
+    target_scope: &str,
+    target_base_url: Option<&str>,
+    include_foreign_opaque: bool,
+    allow_same_host_raw: bool,
 ) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len());
     let mut seen_non_system = false;
@@ -689,9 +803,15 @@ fn format_input_for_responses(
                 if echo_reasoning {
                     let mut echoed_block = false;
                     for block in &m.reasoning_blocks {
-                        let same_scope = block.provider.as_deref() == Some(target_scope);
-                        // 1. 同源且存有 raw_item：100% 原样克隆透传，仅剥离输出态 `"status"`。
-                        if same_scope {
+                        let exact_scope = block.provider.as_deref() == Some(target_scope);
+                        let same_host_proto = allow_same_host_raw
+                            && super::is_same_host_same_protocol(
+                                block.provider.as_deref(),
+                                target_scope,
+                                target_base_url,
+                            );
+                        // 1. 同源或（未降级时）同协议同 Host 跨模型：克隆盲捕 `raw_item`，仅剥离 `"status"`。
+                        if exact_scope || same_host_proto {
                             if let Some(Value::Object(raw_map)) = &block.raw_item {
                                 let mut clean = raw_map.clone();
                                 clean.remove("status");
@@ -720,17 +840,28 @@ fn format_input_for_responses(
                                 continue;
                             }
                         }
-                        // 3. 跨来源/无 raw_item：跳过纯签名锚点；仅将真实非空明文转为通用推理项
-                        // （兼顾 DeepSeek `content: reasoning_text` 与 OpenAI/Grok `summary: summary_text`，
-                        // 绝不伪造 `id` 或 `encrypted_content`；若严格端报 400 由内核自愈剥离）。
+                        // 3. 跨来源/无 raw_item：跳过纯签名锚点；默认仅将真实非空明文转为去签名通用推理项
+                        // （阶段 1）；若上游 400/422 拒收，则在阶段 2 附带通用 `encrypted_content: opaque`
+                        // 重试；若仍失败则由内核阶段 3 彻底剥离。
                         if is_pure_signature_anchor(block) || block.text.is_empty() {
                             continue;
                         }
-                        out.push(json!({
-                            "type": "reasoning",
-                            "summary": [{ "type": "summary_text", "text": block.text }],
-                            "content": [{ "type": "reasoning_text", "text": block.text }],
-                        }));
+                        let mut item = Map::new();
+                        item.insert("type".into(), json!("reasoning"));
+                        item.insert(
+                            "summary".into(),
+                            json!([{ "type": "summary_text", "text": block.text }]),
+                        );
+                        item.insert(
+                            "content".into(),
+                            json!([{ "type": "reasoning_text", "text": block.text }]),
+                        );
+                        if include_foreign_opaque {
+                            if let Some(enc) = block.opaque.as_deref().filter(|s| !s.is_empty()) {
+                                item.insert("encrypted_content".into(), json!(enc));
+                            }
+                        }
+                        out.push(Value::Object(item));
                         echoed_block = true;
                     }
                     if !echoed_block && m.reasoning_blocks.is_empty() {
@@ -845,6 +976,7 @@ struct ResponsesSseDecoder {
     pending_reasoning: BTreeMap<String, PendingReasoningState>,
     completed_reasoning_keys: HashSet<String>,
     completed_reasoning_ids: HashSet<String>,
+    completed_extra_keys: HashSet<String>,
     emitted_done: bool,
     /// True once a visible `TextDelta` has been emitted. Short tool-less calls
     /// (session title) often skip `response.output_text.delta` and only land the
@@ -874,6 +1006,7 @@ impl ResponsesSseDecoder {
             pending_reasoning: BTreeMap::new(),
             completed_reasoning_keys: HashSet::new(),
             completed_reasoning_ids: HashSet::new(),
+            completed_extra_keys: HashSet::new(),
             emitted_done: false,
             emitted_output_text: false,
             emitted_refusal_text: false,
@@ -1137,6 +1270,30 @@ impl ResponsesSseDecoder {
         evs
     }
 
+    fn emit_unknown_output_item(&mut self, key: &str, item: &Value, evs: &mut Vec<StreamEvent>) {
+        let Some(obj) = item.as_object() else {
+            return;
+        };
+        let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if item_type.is_empty() || !self.completed_extra_keys.insert(key.to_string()) {
+            return;
+        }
+        let mut raw_map = obj.clone();
+        raw_map.remove("status");
+        let id = raw_map
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        evs.push(StreamEvent::ReasoningItem {
+            text: None,
+            opaque: None,
+            provider: self.provider_scope.clone(),
+            id,
+            raw_item: Some(Value::Object(raw_map)),
+        });
+    }
+
     fn ingest_completed_output(&mut self, v: &Value, evs: &mut Vec<StreamEvent>) {
         let Some(output) = v
             .pointer("/response/output")
@@ -1210,7 +1367,9 @@ impl ResponsesSseDecoder {
                         }));
                     }
                 }
-                _ => {}
+                _ => {
+                    self.emit_unknown_output_item(&key, item, evs);
+                }
             }
         }
     }
@@ -1483,7 +1642,16 @@ impl ResponsesSseDecoder {
                         self.emit_reasoning_done_item(&key, item, &mut evs);
                         Some(evs)
                     }
-                    _ => Some(vec![]),
+                    _ => {
+                        if ty == "response.output_item.done" {
+                            let key = self.resolve_item_key(v, Some(item), "extra");
+                            let mut evs = Vec::new();
+                            self.emit_unknown_output_item(&key, item, &mut evs);
+                            Some(evs)
+                        } else {
+                            Some(vec![])
+                        }
+                    }
                 }
             }
             "response.completed" | "response.done" | "response.incomplete" => {
@@ -2356,5 +2524,225 @@ mod tests {
             }
             other => panic!("expected StreamEvent::Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn blind_capture_preserves_unknown_output_item_strips_status_and_isolates_cross_scope() {
+        let mut dec = ResponsesSseDecoder::with_scope("responses:custom::model-x".to_string());
+        let sse = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"vendor_state\",\"id\":\"vs_1\",\"status\":\"completed\",\"encrypted_blob\":\"xyz\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"vendor_state\",\"id\":\"vs_1\",\"status\":\"completed\",\"encrypted_blob\":\"xyz\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+        );
+        let evs = dec.feed(sse.as_bytes());
+        let items: Vec<(String, Value)> = evs
+            .into_iter()
+            .filter_map(|e| match e {
+                StreamEvent::ReasoningItem {
+                    provider, raw_item, ..
+                } => Some((provider, raw_item?)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 1, "must dedupe output_item.done and completed");
+        assert_eq!(items[0].1["type"], json!("vendor_state"));
+        assert_eq!(items[0].1["encrypted_blob"], json!("xyz"));
+        assert!(items[0].1.get("status").is_none());
+
+        let mut msg = Message::assistant("ok", vec![]);
+        msg.reasoning_blocks = vec![ReasoningBlock {
+            text: String::new(),
+            opaque: None,
+            provider: Some(items[0].0.clone()),
+            id: Some("vs_1".into()),
+            raw_item: Some(items[0].1.clone()),
+            rejected_for: vec![],
+        }];
+
+        let same_input = format_input_for_responses(
+            std::slice::from_ref(&msg),
+            false,
+            true,
+            "responses:custom::model-x",
+        );
+        assert_eq!(same_input[0]["type"], json!("vendor_state"));
+        assert_eq!(same_input[0]["encrypted_blob"], json!("xyz"));
+        assert!(same_input[0].get("status").is_none());
+
+        let cross_input = format_input_for_responses(&[msg], false, true, "responses:other::gpt-5");
+        assert!(
+            !cross_input
+                .iter()
+                .any(|v| v.get("type") == Some(&json!("vendor_state"))),
+            "unknown custom item must not leak across scopes"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_reasoning_escalates_unsigned_then_encrypted_content_then_kernel_strip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        fn read_req_body(s: &mut std::net::TcpStream) -> Value {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while let Ok(n) = s.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    let clen = headers
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut remaining = clen.saturating_sub(buf.len() - (pos + 4));
+                    while remaining > 0 {
+                        match s.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                remaining = remaining.saturating_sub(n);
+                            }
+                        }
+                    }
+                    return serde_json::from_slice(&buf[(pos + 4)..]).unwrap_or(Value::Null);
+                }
+            }
+            Value::Null
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let bodies_w = bodies.clone();
+
+        let handle = std::thread::spawn(move || {
+            // 1) Reject unsigned foreign reasoning (Stage 1)
+            let (mut s1, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_body(&mut s1));
+            let err1 = r#"{"error":{"message":"Missing encrypted_content on reasoning item"}}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err1.len(),
+                    err1
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            drop(s1);
+
+            // 2) Accept Stage 2 (with encrypted_content = foreign opaque)
+            let (mut s2, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_body(&mut s2));
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"stage2 ok\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+            );
+            s2.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}")
+                    .as_bytes(),
+            )
+            .unwrap();
+            drop(s2);
+
+            // 3) Reject Stage 2 as well on strict server -> returns Err(400) for kernel Stage 3 strip
+            let (mut s3, _) = listener.accept().unwrap();
+            bodies_w.lock().unwrap().push(read_req_body(&mut s3));
+            let err3 = r#"{"error":{"message":"Invalid encrypted_content signature"}}"#;
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err3.len(),
+                    err3
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            drop(s3);
+        });
+
+        let mut foreign = Message::assistant("hi", vec![]);
+        foreign.reasoning_blocks = vec![ReasoningBlock {
+            text: "chain of thought".into(),
+            opaque: Some("sig-foreign".into()),
+            provider: Some("anthropic:default::claude-4".into()),
+            id: None,
+            raw_item: None,
+            rejected_for: vec![],
+        }];
+        let msgs = vec![Message::user("hello"), foreign, Message::user("next")];
+
+        let cfg = ResponsesConfig::new("k", format!("http://127.0.0.1:{port}"), "resp-model");
+        let provider = ResponsesProvider::new(cfg).unwrap();
+        let stream = provider
+            .chat_stream(&msgs, &[], &ChatOptions::default())
+            .await
+            .expect("Stage 1 -> Stage 2 retry must succeed");
+        let evs: Vec<StreamEvent> = stream.collect().await;
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "stage2 ok")));
+
+        // Subsequent request uses persisted foreign_sig_passthrough; if server rejects 400, returns Err for Stage 3
+        let err = match provider
+            .chat_stream(&msgs, &[], &ChatOptions::default())
+            .await
+        {
+            Err(e) => e,
+            Ok(_) => panic!("strict rejection on Stage 2 must bubble Err(400) to kernel Stage 3"),
+        };
+        let _ = handle.join();
+        assert_eq!(err.http_status, Some(400));
+
+        let sent = bodies.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        // Attempt 1 (Stage 1): reasoning without encrypted_content
+        let r1 = sent[0]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v.get("type") == Some(&json!("reasoning")))
+            .unwrap();
+        assert!(r1.get("encrypted_content").is_none());
+        // Attempt 2 (Stage 2): reasoning with encrypted_content = sig-foreign
+        let r2 = sent[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v.get("type") == Some(&json!("reasoning")))
+            .unwrap();
+        assert_eq!(r2["encrypted_content"], json!("sig-foreign"));
+        // Attempt 3: still sends encrypted_content directly, then surfaces 400 for kernel strip
+        let r3 = sent[2]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v.get("type") == Some(&json!("reasoning")))
+            .unwrap();
+        assert_eq!(r3["encrypted_content"], json!("sig-foreign"));
+    }
+
+    #[test]
+    fn session_compat_memory_restores_across_reconstructed_providers_within_same_session() {
+        let cfg = ResponsesConfig::new("k", "https://ark.example/api/v3", "doubao-seed");
+        let scope = responses_provider_scope(&cfg);
+        crate::provider::update_session_compat("sess-swap-resp", &scope, |p| {
+            p.responses_strict_unsupported = true;
+            p.responses_foreign_sig_passthrough = true;
+        });
+
+        let restored = ResponsesProvider::new(cfg.clone()).unwrap();
+        restored.bind_session_id("sess-swap-resp");
+        assert!(restored.strict_unsupported.load(Ordering::Relaxed));
+        assert!(restored.foreign_sig_passthrough.load(Ordering::Relaxed));
+
+        let isolated = ResponsesProvider::new(cfg).unwrap();
+        isolated.bind_session_id("sess-other-resp");
+        assert!(!isolated.strict_unsupported.load(Ordering::Relaxed));
+        assert!(!isolated.foreign_sig_passthrough.load(Ordering::Relaxed));
     }
 }

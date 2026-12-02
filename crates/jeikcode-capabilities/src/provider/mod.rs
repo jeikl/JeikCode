@@ -312,7 +312,153 @@ pub(crate) fn build_provider_scope(
                 trimmed
             }
         });
-    format!("{protocol}:{identity}::{model}")
+    let scope = format!("{protocol}:{identity}::{model}");
+    if let Some(host) = extract_url_host(base_url) {
+        if let Ok(mut guard) = scope_host_store().lock() {
+            if guard.len() >= MAX_SESSION_COMPAT_ENTRIES && !guard.contains_key(&scope) {
+                guard.clear();
+            }
+            guard.insert(scope.clone(), host);
+        }
+    }
+    scope
+}
+
+/// 从 URL 中提取标准化的 `host[:port]`（剥离协议前缀与 `/v1`、`/v1beta` 等路径及查询串）。
+pub(crate) fn extract_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (_, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h)
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn scope_host_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lookup_scope_host(scope: &str) -> Option<String> {
+    scope_host_store().lock().ok()?.get(scope).cloned()
+}
+
+fn parse_scope_parts(scope: &str) -> Option<(&str, &str, &str)> {
+    let (left, model) = scope.split_once("::")?;
+    let (protocol, identity) = left.split_once(':')?;
+    Some((protocol, identity, model))
+}
+
+/// 判断历史思考块与当前请求目标是否属于“同协议 + 同提供商 Host（忽略 `/v1` 等路径差异）”。
+/// 精确同模型匹配应由调用方优先判断；此函数用于识别同提供商同协议下的跨模型切换。
+pub(crate) fn is_same_host_same_protocol(
+    block_scope: Option<&str>,
+    target_scope: &str,
+    target_base_url: Option<&str>,
+) -> bool {
+    let Some(b_scope) = block_scope else {
+        return false;
+    };
+    let (Some((b_proto, b_ident, _)), Some((t_proto, t_ident, _))) =
+        (parse_scope_parts(b_scope), parse_scope_parts(target_scope))
+    else {
+        return false;
+    };
+    if b_proto != t_proto {
+        return false;
+    }
+    let host_a = extract_url_host(b_ident).or_else(|| lookup_scope_host(b_scope));
+    let host_b = target_base_url
+        .and_then(extract_url_host)
+        .or_else(|| extract_url_host(t_ident))
+        .or_else(|| lookup_scope_host(target_scope));
+    match (host_a, host_b) {
+        (Some(ha), Some(hb)) => ha == hb,
+        (None, None) => !b_ident.is_empty() && b_ident.eq_ignore_ascii_case(t_ident),
+        _ => false,
+    }
+}
+
+pub(crate) fn has_same_host_raw_reasoning(
+    messages: &[jeikcode_kernel::message::Message],
+    target_scope: &str,
+    target_base_url: Option<&str>,
+) -> bool {
+    messages.iter().any(|m| {
+        m.role == jeikcode_kernel::message::Role::Assistant
+            && m.reasoning_blocks.iter().any(|b| {
+                b.provider.as_deref() != Some(target_scope)
+                    && b.raw_item
+                        .as_ref()
+                        .is_some_and(serde_json::Value::is_object)
+                    && is_same_host_same_protocol(
+                        b.provider.as_deref(),
+                        target_scope,
+                        target_base_url,
+                    )
+            })
+    })
+}
+
+pub(crate) fn should_downgrade_same_host_raw(err: &jeikcode_kernel::stream::ProviderError) -> bool {
+    matches!(err.http_status, Some(400 | 422))
+        && !err.is_context_overflow()
+        && !err.is_auth_or_non_compat_client_error()
+}
+
+/// 会话级协议适配记忆（按 `(session_id, provider_scope)` 隔离保存）。
+/// 同一会话内来回切换模型重建 Provider 时，通过 `bind_session_id` 自动恢复已学到的
+/// 后端兼容偏好（无需跨实例广播，也不会污染其他会话）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionCompatProfile {
+    pub responses_strict_unsupported: bool,
+    pub responses_foreign_sig_passthrough: bool,
+    pub gemini_omit_call_ids: bool,
+    pub gemini_tool_sig_bypass: Option<jeikcode_kernel::provider::ToolSignatureBypassMode>,
+    pub same_host_raw_downgraded: bool,
+}
+
+fn session_compat_store(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), SessionCompatProfile>> {
+    static STORE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), SessionCompatProfile>>,
+    > = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+const MAX_SESSION_COMPAT_ENTRIES: usize = 2048;
+
+pub(crate) fn load_session_compat(session_id: &str, scope: &str) -> Option<SessionCompatProfile> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let guard = session_compat_store().lock().ok()?;
+    guard.get(&(sid.to_string(), scope.to_string())).copied()
+}
+
+pub(crate) fn update_session_compat(
+    session_id: &str,
+    scope: &str,
+    f: impl FnOnce(&mut SessionCompatProfile),
+) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let Ok(mut guard) = session_compat_store().lock() else {
+        return;
+    };
+    let key = (sid.to_string(), scope.to_string());
+    if guard.len() >= MAX_SESSION_COMPAT_ENTRIES && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    let entry = guard.entry(key).or_default();
+    f(entry);
 }
 
 /// 幂等拼接协议端点路径，避免网关 `base_url` 已自带 `/chat/completions` 或 `/responses` 时重复拼接，
@@ -1173,5 +1319,53 @@ mod l1_shared_compat_tests {
             assert!(v.bytes().all(|b| b.is_ascii_alphanumeric()));
             assert!(uniq.insert(v.clone()));
         }
+    }
+
+    #[test]
+    fn extract_url_host_and_same_host_same_protocol_ignore_paths() {
+        assert_eq!(
+            extract_url_host("https://API.OpenKodo.top/v1/chat/completions?k=1").as_deref(),
+            Some("api.openkodo.top")
+        );
+        assert_eq!(
+            extract_url_host("http://127.0.0.1:8080/v1beta").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        assert!(extract_url_host("my-alias").is_none());
+
+        let scope_a = build_provider_scope(
+            "chat",
+            Some("alias-a"),
+            "https://gateway.example.com/v1",
+            "model-a",
+        );
+        let scope_b = build_provider_scope(
+            "chat",
+            Some("alias-b"),
+            "https://gateway.example.com/v2/extra",
+            "model-b",
+        );
+        let scope_resp = build_provider_scope(
+            "responses",
+            Some("alias-r"),
+            "https://gateway.example.com/v1",
+            "model-a",
+        );
+
+        assert!(is_same_host_same_protocol(
+            Some(&scope_a),
+            &scope_b,
+            Some("https://gateway.example.com/v2/extra")
+        ));
+        assert!(!is_same_host_same_protocol(
+            Some(&scope_a),
+            &scope_resp,
+            Some("https://gateway.example.com/v1")
+        ));
+        assert!(!is_same_host_same_protocol(
+            Some(&scope_a),
+            "chat:https://other.example.com/v1::model-b",
+            Some("https://other.example.com/v1")
+        ));
     }
 }

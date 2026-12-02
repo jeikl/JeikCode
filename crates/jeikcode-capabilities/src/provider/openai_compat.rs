@@ -203,6 +203,8 @@ pub struct OpenAiCompatProvider {
     stream_usage_unsupported: AtomicBool,
     /// 会话级自适应位：当网关拒收工具上的 `strict` 字段时自动剥离。
     strict_unsupported: AtomicBool,
+    /// 同协议同 Host 跨模型：若优先转译盲捕报文被 400/422 拒收，降级为仅转译通用字段。
+    same_host_raw_downgraded: AtomicBool,
 }
 
 fn chat_provider_scope(cfg: &OpenAiCompatConfig) -> String {
@@ -244,6 +246,7 @@ impl OpenAiCompatProvider {
             max_tokens_field_override: AtomicU8::new(MAX_TOKENS_OVERRIDE_AUTO),
             stream_usage_unsupported: AtomicBool::new(false),
             strict_unsupported: AtomicBool::new(false),
+            same_host_raw_downgraded: AtomicBool::new(false),
         })
     }
 
@@ -390,7 +393,13 @@ impl LlmProvider for OpenAiCompatProvider {
     }
 
     fn bind_session_id(&self, session_id: &str) {
-        let _ = self.session_id.set(session_id.to_string());
+        if self.session_id.set(session_id.to_string()).is_ok() {
+            if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
+                if profile.same_host_raw_downgraded {
+                    self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     async fn chat_stream(
@@ -422,14 +431,17 @@ impl LlmProvider for OpenAiCompatProvider {
         let extra_headers = self.cfg.extra_headers.clone();
         let scope = self.scope();
 
-        // 会话级可自适应参数降级循环（max_tokens <-> max_completion_tokens / stream_options / strict），
+        // 会话级可自适应参数降级循环（max_tokens <-> max_completion_tokens / stream_options / strict / 同 Host 盲捕降级），
         // 最多调整 3 次，绝不触碰思考块隔离标记。
+        let has_same_host_raw = self.policy == ReasoningPolicy::Include
+            && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
         let mut adaptive_tries = 0u8;
         let resp = loop {
             let overrides = AdaptiveWireOverrides {
                 max_tokens_field_override: self.max_tokens_field_override.load(Ordering::Relaxed),
                 stream_usage_unsupported: self.stream_usage_unsupported.load(Ordering::Relaxed),
                 strict_unsupported: self.strict_unsupported.load(Ordering::Relaxed),
+                downgrade_same_host_raw: self.same_host_raw_downgraded.load(Ordering::Relaxed),
             };
             let body = build_request_body_with_overrides(
                 &self.cfg.model,
@@ -506,6 +518,18 @@ impl LlmProvider for OpenAiCompatProvider {
                         && is_strict_field_rejection(&e)
                     {
                         self.strict_unsupported.store(true, Ordering::Relaxed);
+                        adjusted = true;
+                    }
+                    // 4. 同协议同 Host 跨模型盲捕报文遭 400/422 拒绝 -> 会话内降级为通用字段转译
+                    if !adjusted
+                        && !overrides.downgrade_same_host_raw
+                        && has_same_host_raw
+                        && super::should_downgrade_same_host_raw(&e)
+                    {
+                        self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
+                        super::update_session_compat(&session_id, &scope, |p| {
+                            p.same_host_raw_downgraded = true;
+                        });
                         adjusted = true;
                     }
                     if adjusted {
@@ -795,6 +819,7 @@ struct AdaptiveWireOverrides {
     max_tokens_field_override: u8,
     stream_usage_unsupported: bool,
     strict_unsupported: bool,
+    downgrade_same_host_raw: bool,
 }
 
 fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
@@ -862,7 +887,7 @@ fn format_messages(
     supports_vision: bool,
     coalesce_system: bool,
 ) -> Vec<Value> {
-    format_messages_for_scope(
+    format_messages_for_scope_with_host(
         messages,
         policy,
         supports_vision,
@@ -870,9 +895,11 @@ fn format_messages(
         "chat:default::test",
         "",
         "",
+        true,
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn format_messages_for_scope(
     messages: &[Message],
     policy: ReasoningPolicy,
@@ -881,6 +908,29 @@ fn format_messages_for_scope(
     target_scope: &str,
     model: &str,
     base_url: &str,
+) -> Vec<Value> {
+    format_messages_for_scope_with_host(
+        messages,
+        policy,
+        supports_vision,
+        coalesce_system,
+        target_scope,
+        model,
+        base_url,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_messages_for_scope_with_host(
+    messages: &[Message],
+    policy: ReasoningPolicy,
+    supports_vision: bool,
+    coalesce_system: bool,
+    target_scope: &str,
+    model: &str,
+    base_url: &str,
+    allow_same_host_raw: bool,
 ) -> Vec<Value> {
     let id_map = chat_tool_id_scrub_mode(model, base_url, messages)
         .map(|mode| super::scrub_tool_call_id_map(messages, mode));
@@ -949,11 +999,18 @@ fn format_messages_for_scope(
                     obj.insert("content".into(), json!(m.text));
                 }
 
-                // 同源 Chat 扩展推理元数据（原字段名 / reasoning_details / tool extra_content）。
+                // 同源或同协议同 Host Chat 扩展推理元数据（原字段名 / reasoning_details / tool extra_content / extra_fields）。
                 let same_chat_raw = (policy == ReasoningPolicy::Include)
                     .then(|| {
                         m.reasoning_blocks.iter().find(|b| {
-                            b.provider.as_deref() == Some(target_scope)
+                            let same_or_host = b.provider.as_deref() == Some(target_scope)
+                                || (allow_same_host_raw
+                                    && super::is_same_host_same_protocol(
+                                        b.provider.as_deref(),
+                                        target_scope,
+                                        Some(base_url),
+                                    ));
+                            same_or_host
                                 && b.raw_item
                                     .as_ref()
                                     .and_then(|v| v.get("protocol"))
@@ -1073,6 +1130,15 @@ fn format_messages_for_scope(
                         } else if let Some(t) = text {
                             obj.insert(field_name.into(), json!(t));
                         }
+                        if let Some(extra_fields) =
+                            raw.get("extra_fields").and_then(Value::as_object)
+                        {
+                            for (k, v) in extra_fields {
+                                if !is_non_passthrough_message_key(k) && !obj.contains_key(k) {
+                                    obj.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
                     } else {
                         // 跨来源或普通文本思考：提取真实非空思考（跳过 Gemini 纯签名锚点），
                         // 绝不盲插 `REASONING_PLACEHOLDER`。
@@ -1166,7 +1232,7 @@ fn build_request_body_with_overrides(
     body.insert("model".into(), json!(model));
     body.insert(
         "messages".into(),
-        json!(format_messages_for_scope(
+        json!(format_messages_for_scope_with_host(
             messages,
             policy,
             cfg.supports_vision,
@@ -1174,6 +1240,7 @@ fn build_request_body_with_overrides(
             &target_scope,
             model,
             &cfg.base_url,
+            !overrides.downgrade_same_host_raw,
         )),
     );
     body.insert("stream".into(), json!(true));
@@ -1558,12 +1625,34 @@ struct SseDecoder {
     response_model_seen: bool,
     seen_finish: bool,
     tool_call_delta_count: usize,
-    /// 记录扩展推理字段名 / `reasoning_details` / `tool_calls[].extra_content`。
+    /// 记录扩展推理字段名 / `reasoning_details` / `tool_calls[].extra_content` / 未知扩展字段。
     reasoning_field: Option<String>,
     reasoning_text_buf: String,
     reasoning_details: Vec<Value>,
     tool_extra_contents: Vec<Value>,
+    extra_fields: Map<String, Value>,
     emitted_reasoning_item: bool,
+}
+
+fn is_non_passthrough_message_key(key: &str) -> bool {
+    matches!(
+        key,
+        "role"
+            | "content"
+            | "refusal"
+            | "tool_calls"
+            | "function_call"
+            | "annotations"
+            | "audio"
+            | "parsed"
+            | "logprobs"
+            | "index"
+            | "status"
+            | "reasoning_content"
+            | "reasoning"
+            | "reasoning_text"
+            | "reasoning_details"
+    )
 }
 
 impl SseDecoder {
@@ -1590,7 +1679,42 @@ impl SseDecoder {
             reasoning_text_buf: String::new(),
             reasoning_details: Vec::new(),
             tool_extra_contents: Vec::new(),
+            extra_fields: Map::new(),
             emitted_reasoning_item: false,
+        }
+    }
+
+    fn merge_extra_fields(&mut self, incoming: Map<String, Value>, is_snapshot: bool) {
+        for (k, v) in incoming {
+            if is_non_passthrough_message_key(&k)
+                || v.is_null()
+                || matches!(&v, Value::String(s) if s.is_empty())
+            {
+                continue;
+            }
+            if is_snapshot {
+                self.extra_fields.insert(k, v);
+                continue;
+            }
+            match (self.extra_fields.get_mut(&k), v) {
+                (Some(Value::String(existing)), Value::String(piece)) => {
+                    if k == "encrypted_content" && existing == &piece {
+                        continue;
+                    }
+                    existing.push_str(&piece);
+                }
+                (Some(Value::Array(existing)), Value::Array(items)) => {
+                    existing.extend(items);
+                }
+                (Some(Value::Object(existing)), Value::Object(map)) => {
+                    for (mk, mv) in map {
+                        existing.insert(mk, mv);
+                    }
+                }
+                (_, val) => {
+                    self.extra_fields.insert(k, val);
+                }
+            }
         }
     }
 
@@ -1604,7 +1728,8 @@ impl SseDecoder {
             .is_some_and(|f| f != "reasoning_content");
         let has_details = !self.reasoning_details.is_empty();
         let has_tool_extras = !self.tool_extra_contents.is_empty();
-        if !has_non_default_field && !has_details && !has_tool_extras {
+        let has_extra_fields = !self.extra_fields.is_empty();
+        if !has_non_default_field && !has_details && !has_tool_extras && !has_extra_fields {
             return;
         }
         self.emitted_reasoning_item = true;
@@ -1625,11 +1750,23 @@ impl SseDecoder {
                 Value::Array(std::mem::take(&mut self.tool_extra_contents)),
             );
         }
+        let opaque = self
+            .extra_fields
+            .get("encrypted_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if has_extra_fields {
+            raw.insert(
+                "extra_fields".into(),
+                Value::Object(std::mem::take(&mut self.extra_fields)),
+            );
+        }
         let text = (!self.reasoning_text_buf.is_empty())
             .then(|| std::mem::take(&mut self.reasoning_text_buf));
         out.push(StreamEvent::ReasoningItem {
             text,
-            opaque: None,
+            opaque,
             provider: self.provider_scope.clone(),
             id: None,
             raw_item: Some(Value::Object(raw)),
@@ -1788,7 +1925,7 @@ impl SseDecoder {
         if let Some(u) = chunk.usage {
             self.last_usage = Some(map_usage(u));
         }
-        let Some(choice) = chunk.choices.into_iter().next() else {
+        let Some(mut choice) = chunk.choices.into_iter().next() else {
             return;
         };
         if let Some(u) = choice.usage {
@@ -1889,6 +2026,15 @@ impl SseDecoder {
                 }
             }
         }
+
+        let delta_extra = std::mem::take(&mut choice.delta.extra);
+        let msg_extra = choice
+            .message
+            .as_mut()
+            .map(|m| std::mem::take(&mut m.extra))
+            .unwrap_or_default();
+        self.merge_extra_fields(delta_extra, false);
+        self.merge_extra_fields(msg_extra, true);
 
         let tcs = choice
             .delta
@@ -2051,6 +2197,8 @@ struct ChoiceMessage {
     reasoning_details: Option<Vec<Value>>,
     #[serde(default)]
     tool_calls: Option<Vec<DeltaToolCall>>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 fn json_to_text(value: &Value) -> Option<String> {
@@ -2099,6 +2247,8 @@ struct Delta {
     reasoning_details: Option<Vec<Value>>,
     #[serde(default)]
     tool_calls: Option<Vec<DeltaToolCall>>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -4846,5 +4996,184 @@ mod tests {
         assert!(reqs[0].contains("\"max_tokens\""));
         assert!(reqs[1].contains("\"max_completion_tokens\""));
         assert!(!reqs[2].contains("\"stream_options\""));
+    }
+
+    #[test]
+    fn flatten_captures_encrypted_content_and_isolates_across_scopes() {
+        let mut dec = SseDecoder::with_scope("chat:ark::doubao-seed".to_string());
+        let mut events = Vec::new();
+        events.extend(dec.feed(
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"step 1 \",\"encrypted_content\":\"enc-part-1\",\"annotations\":[{\"type\":\"url_citation\"}]}}]}\n\n",
+        ));
+        events.extend(dec.feed(
+            b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step 2\",\"encrypted_content\":\"enc-part-2\",\"custom_vendor_sig\":\"v-sig\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+        ));
+        events.extend(dec.feed(b"data: [DONE]\n\n"));
+
+        let item = events
+            .into_iter()
+            .find_map(|e| match e {
+                StreamEvent::ReasoningItem {
+                    text,
+                    opaque,
+                    provider,
+                    raw_item,
+                    ..
+                } => Some((text, opaque, provider, raw_item)),
+                _ => None,
+            })
+            .expect("should emit ReasoningItem when encrypted_content or extra fields exist");
+        assert_eq!(item.0.as_deref(), Some("step 1 step 2"));
+        assert_eq!(item.1.as_deref(), Some("enc-part-1enc-part-2"));
+        assert_eq!(item.2, "chat:ark::doubao-seed");
+        let raw = item.3.unwrap();
+        assert_eq!(
+            raw["extra_fields"]["encrypted_content"],
+            json!("enc-part-1enc-part-2")
+        );
+        assert_eq!(raw["extra_fields"]["custom_vendor_sig"], json!("v-sig"));
+        assert!(raw["extra_fields"].get("annotations").is_none());
+        assert!(raw["extra_fields"].get("role").is_none());
+
+        let mut msg = Message::assistant("done", vec![]);
+        msg.reasoning = Some("step 1 step 2".into());
+        msg.reasoning_blocks = vec![jeikcode_kernel::message::ReasoningBlock {
+            text: "step 1 step 2".into(),
+            opaque: item.1,
+            provider: Some(item.2),
+            id: None,
+            raw_item: Some(raw),
+            rejected_for: vec![],
+        }];
+
+        let same_out = format_messages_for_scope(
+            std::slice::from_ref(&msg),
+            ReasoningPolicy::Include,
+            false,
+            false,
+            "chat:ark::doubao-seed",
+            "doubao-seed",
+            "https://ark.cn-beijing.volces.com/api/v3",
+        );
+        assert_eq!(same_out[0]["reasoning_content"], json!("step 1 step 2"));
+        assert_eq!(
+            same_out[0]["encrypted_content"],
+            json!("enc-part-1enc-part-2")
+        );
+        assert_eq!(same_out[0]["custom_vendor_sig"], json!("v-sig"));
+
+        let cross_out = format_messages_for_scope(
+            &[msg],
+            ReasoningPolicy::Include,
+            false,
+            false,
+            "chat:other::deepseek-r1",
+            "deepseek-r1",
+            "https://api.deepseek.com/v1",
+        );
+        assert_eq!(cross_out[0]["reasoning_content"], json!("step 1 step 2"));
+        assert!(cross_out[0].get("encrypted_content").is_none());
+        assert!(cross_out[0].get("custom_vendor_sig").is_none());
+    }
+
+    #[tokio::test]
+    async fn same_host_same_protocol_cross_model_tries_blind_raw_then_generic_then_strips() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_w = reqs.clone();
+
+        let handle = std::thread::spawn(move || {
+            // Stage 1: sends blind-captured extra_fields; simulate server rejecting -> 400
+            let (mut s1, _) = listener.accept().unwrap();
+            reqs_w.lock().unwrap().push(read_req_full(&mut s1));
+            let err1 = r#"{"error":{"message":"Unknown field encrypted_content"}}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err1.len(),
+                    err1
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            drop(s1);
+
+            // Stage 2: downgrades to generic reasoning_content -> 200 OK
+            let (mut s2, _) = listener.accept().unwrap();
+            reqs_w.lock().unwrap().push(read_req_full(&mut s2));
+            let sse =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"downgraded ok\"}}]}\n\ndata: [DONE]\n\n";
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            drop(s2);
+        });
+
+        let scope_model_a = crate::provider::build_provider_scope(
+            "chat",
+            Some("preset-a"),
+            &format!("http://127.0.0.1:{port}/v1"),
+            "model-a",
+        );
+        let mut hist = Message::assistant("prev", vec![]);
+        hist.reasoning = Some("think".into());
+        hist.reasoning_blocks = vec![jeikcode_kernel::message::ReasoningBlock {
+            text: "think".into(),
+            opaque: Some("enc-a".into()),
+            provider: Some(scope_model_a),
+            id: None,
+            raw_item: Some(json!({
+                "protocol": "chat",
+                "extra_fields": { "encrypted_content": "enc-a" }
+            })),
+            rejected_for: vec![],
+        }];
+
+        let mut cfg =
+            OpenAiCompatConfig::new("k", format!("http://127.0.0.1:{port}/v2beta"), "model-b");
+        cfg.provider_identity = Some("preset-b".into());
+        cfg.reasoning_policy = Some(ReasoningPolicy::Include);
+        let provider = OpenAiCompatProvider::new(cfg.clone()).unwrap();
+        provider.bind_session_id("sess-same-host-chat");
+
+        let stream = provider
+            .chat_stream(
+                &[Message::user("hi"), hist, Message::user("go")],
+                &[],
+                &ChatOptions::default(),
+            )
+            .await
+            .expect("same-host raw -> generic downgrade should succeed");
+        let evs: Vec<StreamEvent> = stream.collect().await;
+        let _ = handle.join();
+        assert!(evs
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "downgraded ok")));
+
+        let sent = reqs.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent[0].contains("\"encrypted_content\":\"enc-a\""),
+            "Stage 1 must try blind-captured raw fields on same-host same-protocol"
+        );
+        assert!(
+            !sent[1].contains("\"encrypted_content\""),
+            "Stage 2 must drop blind-captured fields and send generic reasoning_content only"
+        );
+        assert!(sent[1].contains("\"reasoning_content\":\"think\""));
+
+        // Reconstructed provider in same session remembers downgrade!
+        let provider2 = OpenAiCompatProvider::new(cfg).unwrap();
+        provider2.bind_session_id("sess-same-host-chat");
+        assert!(provider2.same_host_raw_downgraded.load(Ordering::Relaxed));
     }
 }

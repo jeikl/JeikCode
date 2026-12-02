@@ -34,6 +34,7 @@ use jeikcode_kernel::stream::{ProviderError, StreamEvent, TokenUsage};
 use jeikcode_kernel::tool::{ToolCall, ToolDef};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const LEGACY_ANTHROPIC_PROVIDER: &str = "anthropic";
@@ -155,6 +156,8 @@ pub struct AnthropicProvider {
     /// `OpenAiCompatProvider`. `OnceLock` — constant for the provider's life.
     /// Forwarded as `x-jeikcode-session-id` and `x-session-id`. Unset ⇒ omitted.
     session_id: std::sync::OnceLock<String>,
+    /// 同协议同 Host 跨模型：若优先转译盲捕报文被 400/422 拒收，降级为通用字段转译。
+    same_host_raw_downgraded: AtomicBool,
 }
 
 fn anthropic_provider_scope(cfg: &AnthropicConfig) -> String {
@@ -198,6 +201,7 @@ impl AnthropicProvider {
             client,
             url,
             session_id: std::sync::OnceLock::new(),
+            same_host_raw_downgraded: AtomicBool::new(false),
         })
     }
 
@@ -225,7 +229,13 @@ impl LlmProvider for AnthropicProvider {
     }
 
     fn bind_session_id(&self, session_id: &str) {
-        let _ = self.session_id.set(session_id.to_string());
+        if self.session_id.set(session_id.to_string()).is_ok() {
+            if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
+                if profile.same_host_raw_downgraded {
+                    self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     async fn chat_stream(
@@ -235,16 +245,6 @@ impl LlmProvider for AnthropicProvider {
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
         let scope = self.scope();
-        let body = build_request_body(
-            &self.cfg.model,
-            messages,
-            tools,
-            options,
-            &self.cfg,
-            self.policy,
-        );
-        super::wire_dump_request(&self.cfg.model, &body); // byte-level dump (JEIKCODE_WIRE_DUMP=1)
-
         let policy = self.cfg.retry.clone();
         let client = self.client.clone();
         let url = self.url.clone();
@@ -256,20 +256,51 @@ impl LlmProvider for AnthropicProvider {
         let idle = self.cfg.idle_timeout;
         let open_timeout = self.cfg.open_timeout;
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
-        let resp = open_stream(
-            &client,
-            &url,
-            &body,
-            &api_key,
-            &anthropic_version,
-            auth_mode.as_deref(),
-            extra_headers.as_ref(),
-            &session_id,
-            &policy,
-            rate_limit_retry_owner,
-            open_timeout,
-        )
-        .await?;
+        let mut allow_same_host_raw = !self.same_host_raw_downgraded.load(Ordering::Relaxed);
+        let has_same_host_raw = self.policy == ReasoningPolicy::Include
+            && super::has_same_host_raw_reasoning(messages, &scope, Some(&self.cfg.base_url));
+
+        let resp = loop {
+            let body = build_request_body_full(
+                &self.cfg.model,
+                messages,
+                tools,
+                options,
+                &self.cfg,
+                self.policy,
+                allow_same_host_raw,
+            );
+            super::wire_dump_request(&self.cfg.model, &body); // byte-level dump (JEIKCODE_WIRE_DUMP=1)
+            match open_stream(
+                &client,
+                &url,
+                &body,
+                &api_key,
+                &anthropic_version,
+                auth_mode.as_deref(),
+                extra_headers.as_ref(),
+                &session_id,
+                &policy,
+                rate_limit_retry_owner,
+                open_timeout,
+            )
+            .await
+            {
+                Ok(resp) => break resp,
+                Err(err)
+                    if allow_same_host_raw
+                        && has_same_host_raw
+                        && super::should_downgrade_same_host_raw(&err) =>
+                {
+                    self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
+                    super::update_session_compat(&session_id, &scope, |p| {
+                        p.same_host_raw_downgraded = true;
+                    });
+                    allow_same_host_raw = false;
+                }
+                Err(err) => return Err(err),
+            }
+        };
 
         let s = async_stream::stream! {
             let resp = resp;
@@ -560,6 +591,7 @@ fn ends_with_api_version(base: &str) -> bool {
 
 /// Build the full Messages API request body. Deterministic: keys come from a
 /// BTreeMap-backed `Map` (sorted on serialize), values are ordered literals.
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_request_body(
     model: &str,
     messages: &[Message],
@@ -567,6 +599,18 @@ fn build_request_body(
     options: &ChatOptions,
     cfg: &AnthropicConfig,
     policy: ReasoningPolicy,
+) -> Value {
+    build_request_body_full(model, messages, tools, options, cfg, policy, true)
+}
+
+fn build_request_body_full(
+    model: &str,
+    messages: &[Message],
+    tools: &[ToolDef],
+    options: &ChatOptions,
+    cfg: &AnthropicConfig,
+    policy: ReasoningPolicy,
+    allow_same_host_raw: bool,
 ) -> Value {
     let mut body = Map::new();
     let target_scope = anthropic_provider_scope(cfg);
@@ -577,8 +621,13 @@ fn build_request_body(
     body.insert("stream".into(), json!(true));
 
     let echo_thinking = policy == ReasoningPolicy::Include;
-    let (system_blocks, mut msgs) =
-        format_messages_for_scope(messages, echo_thinking, &target_scope);
+    let (system_blocks, mut msgs) = format_messages_for_scope_with_host(
+        messages,
+        echo_thinking,
+        &target_scope,
+        Some(&cfg.base_url),
+        allow_same_host_raw,
+    );
 
     // 动态 4-breakpoint 缓存预算分配器（Tools -> System[最多2个] -> 末尾消息），确保总计永不超 4。
     let mut remaining_breakpoints = 4usize;
@@ -750,6 +799,16 @@ fn format_messages_for_scope(
     echo_thinking: bool,
     target_scope: &str,
 ) -> (Vec<String>, Vec<Value>) {
+    format_messages_for_scope_with_host(messages, echo_thinking, target_scope, None, true)
+}
+
+fn format_messages_for_scope_with_host(
+    messages: &[Message],
+    echo_thinking: bool,
+    target_scope: &str,
+    target_base_url: Option<&str>,
+    allow_same_host_raw: bool,
+) -> (Vec<String>, Vec<Value>) {
     // 清洗全部 tool_use.id / tool_result.tool_use_id 至 `^[a-zA-Z0-9_-]+$` 并保持配对一致。
     let id_map = super::scrub_tool_call_id_map(messages, super::ToolIdScrubMode::Anthropic);
 
@@ -786,8 +845,14 @@ fn format_messages_for_scope(
                 continue;
             }
             Role::Assistant => {
-                if let Some(msg) = format_assistant_message(m, echo_thinking, target_scope, &id_map)
-                {
+                if let Some(msg) = format_assistant_message(
+                    m,
+                    echo_thinking,
+                    target_scope,
+                    target_base_url,
+                    allow_same_host_raw,
+                    &id_map,
+                ) {
                     seen_non_system = true;
                     out.push(msg);
                 }
@@ -913,6 +978,8 @@ fn format_assistant_message(
     m: &Message,
     echo_thinking: bool,
     target_scope: &str,
+    target_base_url: Option<&str>,
+    allow_same_host_raw: bool,
     id_map: &HashMap<String, String>,
 ) -> Option<Value> {
     let has_text = !m.text.trim().is_empty();
@@ -924,14 +991,24 @@ fn format_assistant_message(
 
     if echo_thinking {
         for b in &m.reasoning_blocks {
-            let is_same_anthropic = b.provider.as_deref() == Some(target_scope)
+            let is_exact_anthropic = b.provider.as_deref() == Some(target_scope)
                 || b.provider.as_deref() == Some(LEGACY_ANTHROPIC_PROVIDER);
-            if is_same_anthropic {
-                if let Some(raw @ Value::Object(_)) = &b.raw_item {
-                    let ty = raw.get("type").and_then(Value::as_str).unwrap_or("");
-                    if ty == "thinking" || ty == "redacted_thinking" {
-                        parts.push(raw.clone());
-                        has_thinking_blocks = true;
+            let is_same_host_anthropic = allow_same_host_raw
+                && super::is_same_host_same_protocol(
+                    b.provider.as_deref(),
+                    target_scope,
+                    target_base_url,
+                );
+            if is_exact_anthropic || is_same_host_anthropic {
+                if let Some(Value::Object(raw_map)) = &b.raw_item {
+                    let ty = raw_map.get("type").and_then(Value::as_str).unwrap_or("");
+                    if !ty.is_empty() && ty != "text" && ty != "tool_use" {
+                        let mut clean = raw_map.clone();
+                        clean.remove("status");
+                        parts.push(Value::Object(clean));
+                        if ty == "thinking" || ty == "redacted_thinking" {
+                            has_thinking_blocks = true;
+                        }
                         continue;
                     }
                 }
@@ -948,14 +1025,16 @@ fn format_assistant_message(
                 }
             } else {
                 // 跨源块：跳过纯签名锚点（例如 Gemini text/tool/media 签名）与空正文块，
-                // 对真实可读思考乐观转译为 `thinking` 块（不伪造签名；若严格端报 400 由内核自愈剥离）。
+                // 对真实可读思考优先携带原块签名做乐观转译（无原签名时 fallback 为 ""）；
+                // 若严格端验签报 400/422，由内核自愈整块剥离思考内容与签名并重试。
                 if is_pure_signature_anchor(b) || b.text.trim().is_empty() {
                     continue;
                 }
+                let sig = b.opaque.as_deref().unwrap_or("");
                 parts.push(json!({
                     "type": "thinking",
                     "thinking": b.text,
-                    "signature": "",
+                    "signature": sig,
                 }));
                 has_thinking_blocks = true;
             }
@@ -1036,6 +1115,53 @@ struct BlockState {
     thinking_text: String,
     signature: String,
     redacted_data: String,
+    extra_fields: Map<String, Value>,
+}
+
+fn is_non_passthrough_anthropic_block_key(key: &str) -> bool {
+    matches!(
+        key,
+        "type"
+            | "index"
+            | "status"
+            | "text"
+            | "thinking"
+            | "signature"
+            | "thought_signature"
+            | "thoughtSignature"
+            | "data"
+            | "id"
+            | "name"
+            | "input"
+            | "partial_json"
+    )
+}
+
+fn merge_anthropic_extra_fields(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    for (k, v) in src {
+        if is_non_passthrough_anthropic_block_key(k)
+            || v.is_null()
+            || matches!(v, Value::String(s) if s.is_empty())
+        {
+            continue;
+        }
+        match (dst.get_mut(k), v) {
+            (Some(Value::String(existing)), Value::String(piece)) => {
+                existing.push_str(piece);
+            }
+            (Some(Value::Array(existing)), Value::Array(items)) => {
+                existing.extend(items.iter().cloned());
+            }
+            (Some(Value::Object(existing)), Value::Object(map)) => {
+                for (mk, mv) in map {
+                    existing.insert(mk.clone(), mv.clone());
+                }
+            }
+            (_, val) => {
+                dst.insert(k.clone(), val.clone());
+            }
+        }
+    }
 }
 
 /// Stateful Anthropic SSE decoder. Feed raw byte chunks; get whole kernel
@@ -1230,6 +1356,9 @@ impl AnthropicSseDecoder {
                 b.id = id;
                 b.name = name;
                 b.redacted_data = data;
+                if let Some(obj) = cb.and_then(Value::as_object) {
+                    merge_anthropic_extra_fields(&mut b.extra_fields, obj);
+                }
                 if !sig.is_empty() {
                     b.signature = sig;
                 }
@@ -1333,6 +1462,9 @@ impl AnthropicSseDecoder {
                         }
                     }
                 }
+                if let Some(obj) = delta.and_then(Value::as_object) {
+                    merge_anthropic_extra_fields(&mut self.block_mut(index).extra_fields, obj);
+                }
             }
             "content_block_stop" => {
                 let index = usize_at(&v, "index");
@@ -1356,6 +1488,9 @@ impl AnthropicSseDecoder {
                         self.blocks[index].signature = s.to_string();
                     }
                 }
+                if let Some(obj) = v.get("content_block").and_then(Value::as_object) {
+                    merge_anthropic_extra_fields(&mut self.blocks[index].extra_fields, obj);
+                }
                 let b = std::mem::take(&mut self.blocks[index]);
                 match b.kind.as_str() {
                     "tool_use" => {
@@ -1371,33 +1506,45 @@ impl AnthropicSseDecoder {
                         }));
                     }
                     "thinking" => {
-                        let raw_item = json!({
-                            "type": "thinking",
-                            "thinking": b.thinking_text,
-                            "signature": b.signature,
-                        });
+                        let mut raw_map = b.extra_fields;
+                        raw_map.remove("status");
+                        raw_map.insert("type".into(), json!("thinking"));
+                        raw_map.insert("thinking".into(), json!(b.thinking_text));
+                        raw_map.insert("signature".into(), json!(b.signature));
                         out.push(StreamEvent::ReasoningItem {
                             text: (!b.thinking_text.is_empty()).then_some(b.thinking_text),
                             opaque: (!b.signature.is_empty()).then_some(b.signature),
                             provider: self.provider_scope.clone(),
                             id: None,
-                            raw_item: Some(raw_item),
+                            raw_item: Some(Value::Object(raw_map)),
                         });
                     }
                     "redacted_thinking" => {
-                        let raw_item = json!({
-                            "type": "redacted_thinking",
-                            "data": b.redacted_data,
-                        });
+                        let mut raw_map = b.extra_fields;
+                        raw_map.remove("status");
+                        raw_map.insert("type".into(), json!("redacted_thinking"));
+                        raw_map.insert("data".into(), json!(b.redacted_data));
                         out.push(StreamEvent::ReasoningItem {
                             text: None,
                             opaque: (!b.redacted_data.is_empty()).then_some(b.redacted_data),
                             provider: self.provider_scope.clone(),
                             id: None,
-                            raw_item: Some(raw_item),
+                            raw_item: Some(Value::Object(raw_map)),
                         });
                     }
-                    _ => {}
+                    "text" | "" => {}
+                    other => {
+                        let mut raw_map = b.extra_fields;
+                        raw_map.remove("status");
+                        raw_map.insert("type".into(), json!(other));
+                        out.push(StreamEvent::ReasoningItem {
+                            text: None,
+                            opaque: None,
+                            provider: self.provider_scope.clone(),
+                            id: (!b.id.is_empty()).then_some(b.id),
+                            raw_item: Some(Value::Object(raw_map)),
+                        });
+                    }
                 }
             }
             "message_delta" => {
@@ -1830,15 +1977,23 @@ mod tests {
     }
 
     #[test]
-    fn foreign_thinking_translates_readable_text_without_foreign_signature_and_skips_anchors() {
-        // 跨源块绝不透传外来密文/签名，且跳过 Gemini 纯签名锚点；
-        // 对真实可读文本按 thinking(signature:"") 乐观转译，由严格端 400 + 内核自愈校准。
+    fn foreign_thinking_optimistically_forwards_foreign_signature_and_skips_anchors() {
+        // 跨源块：有真实可读思考时，优先携带原签名做乐观转译（无原签名则留 ""），
+        // 由严格端 400/422 + 内核自愈整体剥离；Gemini 纯签名锚点仍跳过。
         let mut a = Message::assistant("answer", vec![]);
         a.reasoning_blocks = vec![
             ReasoningBlock {
                 text: "from openai".into(),
                 opaque: Some("oai-sig".into()),
                 provider: Some("responses:default::gpt-5".into()),
+                id: None,
+                raw_item: None,
+                rejected_for: vec![],
+            },
+            ReasoningBlock {
+                text: "plain chat".into(),
+                opaque: None,
+                provider: Some("chat:default::deepseek-r1".into()),
                 id: None,
                 raw_item: None,
                 rejected_for: vec![],
@@ -1858,12 +2013,16 @@ mod tests {
         let content = out[1]["content"].as_array().unwrap();
         assert_eq!(
             content[0],
-            json!({"type":"thinking","thinking":"from openai","signature":""})
+            json!({"type":"thinking","thinking":"from openai","signature":"oai-sig"})
         );
-        assert_eq!(content[1], json!({"type":"text","text":"answer"}));
+        assert_eq!(
+            content[1],
+            json!({"type":"thinking","thinking":"plain chat","signature":""})
+        );
+        assert_eq!(content[2], json!({"type":"text","text":"answer"}));
         assert_eq!(
             content.len(),
-            2,
+            3,
             "Gemini pure signature anchor must be skipped"
         );
     }
@@ -2874,5 +3033,66 @@ mod tests {
             .contains("AUTHORITATIVE PROJECT INSTRUCTIONS"));
         assert_eq!(content[1]["type"], "text");
         assert_eq!(content[1]["text"], "hello world");
+    }
+
+    #[test]
+    fn blind_capture_preserves_unknown_thinking_fields_and_strips_status() {
+        let mut dec = AnthropicSseDecoder::with_scope("anthropic:custom::claude-x".to_string());
+        let sse = concat!(
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"status\":\"in_progress\",\"vendor_meta\":{\"k\":1}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"ponder\",\"custom_tag\":\"abc\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-1\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0,\"content_block\":{\"status\":\"completed\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"custom_block\",\"status\":\"completed\",\"payload\":\"z\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        );
+        let events = dec.feed(sse.as_bytes());
+        let items: Vec<(Option<String>, Option<String>, String, Value)> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                StreamEvent::ReasoningItem {
+                    text,
+                    opaque,
+                    provider,
+                    raw_item,
+                    ..
+                } => Some((text, opaque, provider, raw_item?)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].3["vendor_meta"], json!({"k": 1}));
+        assert_eq!(items[0].3["custom_tag"], json!("abc"));
+        assert!(items[0].3.get("status").is_none());
+        assert_eq!(items[1].3["type"], json!("custom_block"));
+        assert_eq!(items[1].3["payload"], json!("z"));
+        assert!(items[1].3.get("status").is_none());
+
+        let mut msg = Message::assistant("ok", vec![]);
+        msg.reasoning_blocks = items
+            .into_iter()
+            .map(|(text, opaque, provider, raw_item)| ReasoningBlock {
+                text: text.unwrap_or_default(),
+                opaque,
+                provider: Some(provider),
+                id: None,
+                raw_item: Some(raw_item),
+                rejected_for: vec![],
+            })
+            .collect();
+        let (_s, same_out) = format_messages_for_scope(&[msg], true, "anthropic:custom::claude-x");
+        let blocks = same_out[0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["vendor_meta"], json!({"k": 1}));
+        assert_eq!(blocks[0]["custom_tag"], json!("abc"));
+        assert!(blocks[0].get("status").is_none());
+        assert_eq!(blocks[1]["type"], json!("custom_block"));
+        assert_eq!(blocks[1]["payload"], json!("z"));
+        assert!(blocks[1].get("status").is_none());
     }
 }

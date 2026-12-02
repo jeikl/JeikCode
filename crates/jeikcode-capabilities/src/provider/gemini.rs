@@ -135,13 +135,14 @@ impl GeminiProvider {
             user_agent,
             initial_tls12,
         )?);
+        let initial_bypass = default_tool_signature_bypass_mode(&cfg.model);
         Ok(Self {
             cfg,
             policy,
             client,
             url,
             session_id: std::sync::OnceLock::new(),
-            tool_sig_bypass: AtomicU8::new(ToolSignatureBypassMode::None as u8),
+            tool_sig_bypass: AtomicU8::new(initial_bypass as u8),
             omit_call_ids_override: AtomicBool::new(false),
         })
     }
@@ -169,6 +170,26 @@ pub(crate) fn omits_function_call_ids(model: &str) -> bool {
             !(lower.contains("gemini-2.5") || lower.contains("gemini2.5"))
         }
         _ => false,
+    }
+}
+
+/// 明确属于强验签世代的 Gemini 模型（2.5+ / 3+）首轮即预设官方明文跳过验签哨兵，
+/// 省去跨协议切换后的首次 400 往返；若上游 Proto3 网关仅认 Base64 哨兵，会在
+/// `chat_stream` 内原地自动切换为 `Base64Sentinel` 重试。
+/// 非 `gemini-*` 命名的通用兼容模型与 Gemini 1.x/2.0 保持 `None`（按需 400 自愈）。
+pub(crate) fn default_tool_signature_bypass_mode(model: &str) -> ToolSignatureBypassMode {
+    let enforces_signature = match jeikcode_config::config::provider::gemini_major_version(model) {
+        Some(v) if v >= 3 => true,
+        Some(2) => {
+            let lower = model.to_ascii_lowercase().replace('_', "-");
+            lower.contains("gemini-2.5") || lower.contains("gemini2.5")
+        }
+        _ => false,
+    };
+    if enforces_signature {
+        ToolSignatureBypassMode::PlainSentinel
+    } else {
+        ToolSignatureBypassMode::None
     }
 }
 
@@ -216,6 +237,12 @@ impl LlmProvider for GeminiProvider {
 
     fn set_tool_signature_bypass_mode(&self, mode: ToolSignatureBypassMode) {
         self.tool_sig_bypass.store(mode as u8, Ordering::Relaxed);
+        if let Some(sid) = self.session_id.get() {
+            let scope = self.scope();
+            super::update_session_compat(sid, &scope, |p| {
+                p.gemini_tool_sig_bypass = Some(mode);
+            });
+        }
     }
 
     fn tool_signature_bypass_mode(&self) -> ToolSignatureBypassMode {
@@ -223,7 +250,16 @@ impl LlmProvider for GeminiProvider {
     }
 
     fn bind_session_id(&self, session_id: &str) {
-        let _ = self.session_id.set(session_id.to_string());
+        if self.session_id.set(session_id.to_string()).is_ok() {
+            if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
+                if profile.gemini_omit_call_ids {
+                    self.omit_call_ids_override.store(true, Ordering::Relaxed);
+                }
+                if let Some(mode) = profile.gemini_tool_sig_bypass {
+                    self.tool_sig_bypass.store(mode as u8, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     async fn chat_stream(
@@ -277,6 +313,9 @@ impl LlmProvider for GeminiProvider {
             Ok(resp) => resp,
             Err(err) if !omit_call_ids && is_unknown_function_id_error(&err) => {
                 self.omit_call_ids_override.store(true, Ordering::Relaxed);
+                super::update_session_compat(&session_id, &scope, |p| {
+                    p.gemini_omit_call_ids = true;
+                });
                 omit_call_ids = true;
                 body = build_request_body_full(
                     &self.cfg,
@@ -303,11 +342,22 @@ impl LlmProvider for GeminiProvider {
                 .await?
             }
             Err(err)
-                if bypass_mode == ToolSignatureBypassMode::Base64Sentinel
-                    && is_signature_format_error(&err) =>
+                if matches!(
+                    bypass_mode,
+                    ToolSignatureBypassMode::Base64Sentinel
+                        | ToolSignatureBypassMode::PlainSentinel
+                ) && is_signature_format_error(&err) =>
             {
-                // Proto3 Base64 哨兵若遭 AI Studio REST 拒收，原地切为官方明文哨兵再试一次。
-                bypass_mode = ToolSignatureBypassMode::PlainSentinel;
+                // Proto3 Base64 哨兵若遭 AI Studio REST 拒收则切明文哨兵；反之若明文哨兵遭 Proto3 网关拒收则切 Base64 哨兵。
+                bypass_mode = match bypass_mode {
+                    ToolSignatureBypassMode::Base64Sentinel => {
+                        ToolSignatureBypassMode::PlainSentinel
+                    }
+                    ToolSignatureBypassMode::PlainSentinel => {
+                        ToolSignatureBypassMode::Base64Sentinel
+                    }
+                    ToolSignatureBypassMode::None => ToolSignatureBypassMode::None,
+                };
                 self.set_tool_signature_bypass_mode(bypass_mode);
                 body = build_request_body_full(
                     &self.cfg,
@@ -2286,6 +2336,60 @@ mod tests {
         assert_eq!(
             body_plain["contents"][1]["parts"][0]["thoughtSignature"],
             json!(GEMINI_THOUGHT_SIG_SENTINEL_PLAIN)
+        );
+    }
+
+    #[test]
+    fn default_tool_signature_bypass_mode_targets_gemini_25_and_3_plus_only() {
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-3-flash"),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-3.5-pro-preview"),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-2.5-pro"),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-2.0-flash"),
+            ToolSignatureBypassMode::None
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-1.5-pro"),
+            ToolSignatureBypassMode::None
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("openkodo/deepseek-v4.1-flash-1017"),
+            ToolSignatureBypassMode::None
+        );
+    }
+
+    #[test]
+    fn gemini_session_compat_restores_bypass_mode_across_model_swaps() {
+        let cfg = GeminiConfig::new("k", "https://gem.example/v1beta", "gemini-3-flash");
+        let g1 = GeminiProvider::new(cfg.clone()).unwrap();
+        g1.bind_session_id("sess-swap-gem");
+        assert_eq!(
+            g1.tool_signature_bypass_mode(),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+        g1.set_tool_signature_bypass_mode(ToolSignatureBypassMode::Base64Sentinel);
+
+        let g2 = GeminiProvider::new(cfg.clone()).unwrap();
+        g2.bind_session_id("sess-swap-gem");
+        assert_eq!(
+            g2.tool_signature_bypass_mode(),
+            ToolSignatureBypassMode::Base64Sentinel
+        );
+
+        let g3 = GeminiProvider::new(cfg).unwrap();
+        g3.bind_session_id("sess-other-gem");
+        assert_eq!(
+            g3.tool_signature_bypass_mode(),
+            ToolSignatureBypassMode::PlainSentinel
         );
     }
 
