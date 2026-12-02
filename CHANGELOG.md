@@ -21,6 +21,24 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.4 (2026-12-02)
+
+- **[Daemon & Compat API] Surface raw errors and agent guidance across OpenAI/Anthropic-compatible endpoints**:
+  - Fixes empty error responses across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` in both streaming and non-streaming modes, returning the original error message followed by clear agent guidance.
+  - Captures provider errors, non-auto-resuming rate-limit pauses, terminal notices, and abnormal stream completions cleanly, closes open thinking/tool blocks properly, and emits fallback error and terminal frames on abrupt channel closures.
+
+- **[Release CI] Reuse CLI build runners for desktop installer packaging**:
+  - Builds Windows, Linux x64, and macOS desktop installers directly on the same runners right after CLI artifacts are compiled and uploaded, eliminating the redundant second wave of desktop build runners while keeping CLI releases isolated from desktop packaging failures.
+
+---
+
+- **[服务端与兼容接口] 修复 OpenAI/Anthropic 兼容端点报错返回空内容的问题**：
+  - 修复 `/v1/chat/completions`、`/v1/responses` 与 `/v1/messages` 三个兼容接口在流式与非流式模式下报错返回空响应的问题，统一返回原始报错信息与可执行的引导说明。
+  - 完整捕获上游报错、暂停态限流（保留原始服务端报错）、终态通知与异常结束原因，规范闭合未结束的 `thinking` / `tool_use` 块，并在事件流意外断开时兜底输出错误与结束帧。
+
+- **[发布流水线] 复用 CLI 构建 Runner 打包桌面端安装器**：
+  - 在 Windows、Linux x64 与 macOS 的 CLI 编译上传完成后，直接在同机复用本地编译好的 CLI 产物打包桌面安装器，省去第二波独立桌面 Runner 排队耗时，并保证桌面打包异常不会阻塞 CLI 发版。
+
 ## v7.5.6-beta.3 (2026-12-02)
 
 - **[Remote Access & TLS] Persistent HTTPS/TLS provisioning, ACME auto-renewal, and live broadcast UI**:
