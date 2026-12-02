@@ -242,9 +242,6 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
                   <div class="system-settings-box-title">
                     {t('settings.startupTitle')}
                   </div>
-                  <div class="system-settings-box-desc">
-                    {t('settings.startupDesc')}
-                  </div>
 
                   <label class="system-settings-radio-label system-settings-switch-row">
                     <input
@@ -255,9 +252,6 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
                     <span class="system-settings-switch-copy">
                       <span class="system-settings-switch-label">
                         {t('settings.autostartLabel')}
-                      </span>
-                      <span class="system-settings-inline-hint">
-                        {t('settings.autostartHint')}
                       </span>
                     </span>
                   </label>
@@ -467,9 +461,6 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
                     />
                     <span>{t('settings.escUndoLabel') || 'ESC 撤销上一条消息'}</span>
                   </label>
-                  <div class="system-settings-esc-hint">
-                    {t('settings.escUndoImmediate') || '修改后立即生效'}
-                  </div>
                 </div>
 
                 <div class="system-settings-actions-row">

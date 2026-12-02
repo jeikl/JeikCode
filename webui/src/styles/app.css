@@ -9370,6 +9370,9 @@ html[data-keyboard-open] .chat-landing {
   flex-wrap: wrap;
   row-gap: 4px;
 }
+.system-settings-switch-row + .system-settings-switch-row {
+  margin-top: 10px;
+}
 .system-settings-switch-row input[type='checkbox'] {
   margin-top: 2px;
   flex-shrink: 0;
