@@ -398,6 +398,19 @@ impl LlmProvider for OpenAiCompatProvider {
                 if profile.same_host_raw_downgraded {
                     self.same_host_raw_downgraded.store(true, Ordering::Relaxed);
                 }
+                if profile.chat_effort_unsupported {
+                    self.effort_unsupported.store(true, Ordering::Relaxed);
+                }
+                if profile.chat_max_tokens_field_override != MAX_TOKENS_OVERRIDE_AUTO {
+                    self.max_tokens_field_override
+                        .store(profile.chat_max_tokens_field_override, Ordering::Relaxed);
+                }
+                if profile.chat_stream_usage_unsupported {
+                    self.stream_usage_unsupported.store(true, Ordering::Relaxed);
+                }
+                if profile.chat_strict_unsupported {
+                    self.strict_unsupported.store(true, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -480,6 +493,9 @@ impl LlmProvider for OpenAiCompatProvider {
                 Ok(r) => break r,
                 Err(e) if !effort_known_unsupported && is_reasoning_effort_rejection(&e) => {
                     self.effort_unsupported.store(true, Ordering::Relaxed);
+                    super::update_session_compat(&session_id, &scope, |p| {
+                        p.chat_effort_unsupported = true;
+                    });
                     return Err(effort_unsupported_error());
                 }
                 Err(e) if adaptive_tries < 3 => {
@@ -492,6 +508,10 @@ impl LlmProvider for OpenAiCompatProvider {
                     {
                         self.max_tokens_field_override
                             .store(MAX_TOKENS_OVERRIDE_MAX_COMPLETION_TOKENS, Ordering::Relaxed);
+                        super::update_session_compat(&session_id, &scope, |p| {
+                            p.chat_max_tokens_field_override =
+                                MAX_TOKENS_OVERRIDE_MAX_COMPLETION_TOKENS;
+                        });
                         adjusted = true;
                     } else if body.get("max_completion_tokens").is_some()
                         && overrides.max_tokens_field_override != MAX_TOKENS_OVERRIDE_MAX_TOKENS
@@ -499,6 +519,9 @@ impl LlmProvider for OpenAiCompatProvider {
                     {
                         self.max_tokens_field_override
                             .store(MAX_TOKENS_OVERRIDE_MAX_TOKENS, Ordering::Relaxed);
+                        super::update_session_compat(&session_id, &scope, |p| {
+                            p.chat_max_tokens_field_override = MAX_TOKENS_OVERRIDE_MAX_TOKENS;
+                        });
                         adjusted = true;
                     }
                     // 2. stream_options 遭 400 拒绝 -> 会话内禁用
@@ -508,6 +531,9 @@ impl LlmProvider for OpenAiCompatProvider {
                         && is_stream_options_rejection(&e)
                     {
                         self.stream_usage_unsupported.store(true, Ordering::Relaxed);
+                        super::update_session_compat(&session_id, &scope, |p| {
+                            p.chat_stream_usage_unsupported = true;
+                        });
                         adjusted = true;
                     }
                     // 3. tools[].function.strict 遭 400 拒绝 -> 会话内禁用
@@ -518,6 +544,9 @@ impl LlmProvider for OpenAiCompatProvider {
                         && is_strict_field_rejection(&e)
                     {
                         self.strict_unsupported.store(true, Ordering::Relaxed);
+                        super::update_session_compat(&session_id, &scope, |p| {
+                            p.chat_strict_unsupported = true;
+                        });
                         adjusted = true;
                     }
                     // 4. 同协议同 Host 跨模型盲捕报文遭 400/422 拒绝 -> 会话内降级为通用字段转译
@@ -1414,7 +1443,7 @@ pub fn reason_effort_applicable(model: &str) -> bool {
 
 /// Effort string that actually rides the wire (Chat Completions
 /// `reasoning_effort`, Responses `reasoning.effort`, Anthropic
-/// `output_config.effort`, Ollama `think`).
+/// `output_config.effort`).
 ///
 /// Per-model custom levels always win (`ChatOptions.reasoning_effort`, which
 /// already carries the user's `config.toml` / Ctrl+T value as a raw string via
@@ -5175,5 +5204,121 @@ mod tests {
         let provider2 = OpenAiCompatProvider::new(cfg).unwrap();
         provider2.bind_session_id("sess-same-host-chat");
         assert!(provider2.same_host_raw_downgraded.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn chat_adaptive_flags_survive_provider_reconstruction_via_session_compat() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_w = reqs.clone();
+
+        let handle = std::thread::spawn(move || {
+            // Provider 1, req 1: server rejects `stream_options` -> 400
+            let (mut s1, _) = listener.accept().unwrap();
+            reqs_w.lock().unwrap().push(read_req_full(&mut s1));
+            let err = r#"{"error":{"message":"Unrecognized request argument: stream_options"}}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err.len(),
+                    err
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            drop(s1);
+
+            // Provider 1, req 2: retries without `stream_options` -> 200 OK
+            let (mut s2, _) = listener.accept().unwrap();
+            reqs_w.lock().unwrap().push(read_req_full(&mut s2));
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok1\"}}]}\n\ndata: [DONE]\n\n";
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            drop(s2);
+
+            // Provider 2 (after model switch & swap back): first request already omits `stream_options`!
+            let (mut s3, _) = listener.accept().unwrap();
+            reqs_w.lock().unwrap().push(read_req_full(&mut s3));
+            let sse2 =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok2\"}}]}\n\ndata: [DONE]\n\n";
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse2}"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            drop(s3);
+        });
+
+        let sid = "sess-chat-adaptive-remember";
+        let mut cfg = OpenAiCompatConfig::new("k", format!("http://127.0.0.1:{port}/v1"), "gpt-4o");
+        cfg.provider_identity = Some("preset-adaptive".into());
+
+        let provider1 = OpenAiCompatProvider::new(cfg.clone()).unwrap();
+        provider1.bind_session_id(sid);
+        let evs1: Vec<StreamEvent> = provider1
+            .chat_stream(&[Message::user("hi")], &[], &ChatOptions::default())
+            .await
+            .expect("provider1 retry without stream_options should succeed")
+            .collect()
+            .await;
+        assert!(evs1
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "ok1")));
+
+        // Seed remaining Chat flags for another scope and verify all 4 hydrate cleanly.
+        let sid2 = "sess-chat-all-flags-hydrate";
+        let mut cfg2 = cfg.clone();
+        cfg2.model = "o3-mini".into();
+        let p2_seed = OpenAiCompatProvider::new(cfg2.clone()).unwrap();
+        crate::provider::update_session_compat(sid2, &p2_seed.provider_scope(), |p| {
+            p.chat_effort_unsupported = true;
+            p.chat_max_tokens_field_override = MAX_TOKENS_OVERRIDE_MAX_COMPLETION_TOKENS;
+            p.chat_stream_usage_unsupported = true;
+            p.chat_strict_unsupported = true;
+        });
+        let p2_restored = OpenAiCompatProvider::new(cfg2).unwrap();
+        p2_restored.bind_session_id(sid2);
+        assert!(p2_restored.effort_unsupported.load(Ordering::Relaxed));
+        assert_eq!(
+            p2_restored
+                .max_tokens_field_override
+                .load(Ordering::Relaxed),
+            MAX_TOKENS_OVERRIDE_MAX_COMPLETION_TOKENS
+        );
+        assert!(p2_restored.stream_usage_unsupported.load(Ordering::Relaxed));
+        assert!(p2_restored.strict_unsupported.load(Ordering::Relaxed));
+
+        // Reconstruct Provider 1 in the same session and ensure no 400 retry is needed.
+        let provider2 = OpenAiCompatProvider::new(cfg).unwrap();
+        provider2.bind_session_id(sid);
+        assert!(provider2.stream_usage_unsupported.load(Ordering::Relaxed));
+        let evs2: Vec<StreamEvent> = provider2
+            .chat_stream(&[Message::user("next")], &[], &ChatOptions::default())
+            .await
+            .expect("provider2 should skip stream_options from turn 1")
+            .collect()
+            .await;
+        let _ = handle.join();
+        assert!(evs2
+            .iter()
+            .any(|e| matches!(e, StreamEvent::TextDelta(t) if t == "ok2")));
+
+        let sent = reqs.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0].contains("\"stream_options\""));
+        assert!(!sent[1].contains("\"stream_options\""));
+        assert!(!sent[2].contains("\"stream_options\""));
     }
 }

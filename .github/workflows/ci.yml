@@ -143,7 +143,7 @@ jobs:
       - name: Test updater distribution gates
         run: cargo test -p jeikcode-updater --lib --features distro-pm --locked
       - name: Test capabilities integration suite
-        run: cargo test -p jeikcode-capabilities --test tools_integration --test http_mock --test anthropic_mock --test ollama_mock --test compaction_cache --test session_fixture_invariants --locked
+        run: cargo test -p jeikcode-capabilities --test tools_integration --test http_mock --test anthropic_mock --test compaction_cache --test session_fixture_invariants --locked
       # 临时 example 每次都会因 mtime 变化重编译；这里只保留既有的 session 单测。
       - name: Test session catalog contract
         run: cargo test --locked -p jeikcode-capabilities --features session --lib session::manager::tests::catalog_scan_merges_physical_sources_and_keeps_diagnostics -- --exact

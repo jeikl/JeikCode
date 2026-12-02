@@ -1,4 +1,4 @@
-/** 主流四大协议下拉选项（不显示括号，也不显示 ollama）。 */
+/** 主流四大协议下拉选项。 */
 export const PROVIDER_TYPE_OPTIONS = [
   { value: 'chat-completions', label: 'OpenAI Chat Completions' },
   { value: 'responses', label: 'OpenAI Responses' },
@@ -6,7 +6,7 @@ export const PROVIDER_TYPE_OPTIONS = [
   { value: 'gemini', label: 'Gemini' },
 ];
 
-/** 将历史协议字段与大小写别名统一规范化为四大标准协议标识（保留内置预设如 deepseek/ollama）。 */
+/** 将历史协议字段与大小写别名统一规范化为四大标准协议标识（保留内置预设如 deepseek）。 */
 export function normalizeProviderType(type: string | undefined): string {
   const t = (type || '').trim().toLowerCase();
   if (!t) return 'chat-completions';
@@ -108,10 +108,9 @@ export function normalizeGeminiBaseUrl(baseUrl: string): string {
   return `${noTrailing}/v1beta`;
 }
 
-/** 分组头部展示的协议小标签（兼容历史 ollama 配置）。 */
+/** 分组头部展示的协议小标签。 */
 export function protocolTag(type: string | undefined): { label: string; tone: string } | null {
   const normalized = normalizeProviderType(type);
-  if (normalized === 'ollama') return null;
   if (normalized === 'chat-completions') return { label: 'completions', tone: 'green' };
   if (normalized === 'responses') return { label: 'responses', tone: 'green' };
   if (normalized === 'anthropic') return { label: 'anthropic', tone: 'amber' };

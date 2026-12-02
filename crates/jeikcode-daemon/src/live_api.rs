@@ -3771,7 +3771,7 @@ pub(crate) async fn live_message(
 /// user's ORIGINAL words, so the machine caption never overwrites what the user typed.
 ///
 /// NOTE: relies on the active adapter degrading images for a non-vision model. That
-/// holds for the default openai_compat providers; a non-degrading adapter (ollama with
+/// holds for the default openai_compat providers; a non-degrading adapter with a
 /// a text-only model) would need its own `supports_vision` gate — tracked separately.
 fn split_live_inputs(
     message: String,

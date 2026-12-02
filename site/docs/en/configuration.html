@@ -121,11 +121,11 @@ context_window = 64000</code></pre>
           <tr><th>Field</th><th>Type</th><th>Required</th><th>Description</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>type</code></td><td>string</td><td>yes</td><td>Provider protocol — currently <code>openai</code>, <code>claude</code>, or <code>ollama</code></td></tr>
-          <tr><td><code>api_key</code></td><td>string?</td><td>conditional</td><td>API key. Supports literal keys, env var expansion (e.g. <code>$MY_KEY</code> or <code>${MY_KEY:-default}</code>), direct env var names (e.g. <code>MY_KEY</code>), or omitted/blank fallback to standard env vars (e.g. <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code>). Optional for <code>ollama</code>. OAuth providers omit this — token read from <code>~/.jeikcode/auth.toml</code> automatically</td></tr>
+          <tr><td><code>type</code></td><td>string</td><td>yes</td><td>Provider protocol — <code>chat-completions</code>, <code>responses</code>, <code>anthropic</code>, or <code>gemini</code></td></tr>
+          <tr><td><code>api_key</code></td><td>string?</td><td>conditional</td><td>API key. Supports literal keys, env var expansion (e.g. <code>$MY_KEY</code> or <code>${MY_KEY:-default}</code>), direct env var names (e.g. <code>MY_KEY</code>), or omitted/blank fallback to standard env vars (e.g. <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code> / <code>GEMINI_API_KEY</code>). OAuth providers omit this — token read from <code>~/.jeikcode/auth.toml</code> automatically</td></tr>
           <tr><td><code>model</code></td><td>string</td><td>yes</td><td>Model name, e.g. <code>deepseek-chat</code>, <code>gpt-4o</code>, <code>claude-sonnet-4-6</code></td></tr>
-          <tr><td><code>base_url</code></td><td>string</td><td>yes</td><td>API base URL, pointing at the actual endpoint. e.g. <code>https://api.deepseek.com/v1</code>, <code>http://localhost:11434</code></td></tr>
-          <tr><td><code>context_window</code></td><td>integer</td><td>no</td><td>Model context window (tokens), default 64000. Default 8000 for <code>ollama</code></td></tr>
+          <tr><td><code>base_url</code></td><td>string</td><td>yes</td><td>API base URL, pointing at the actual endpoint. e.g. <code>https://api.deepseek.com/v1</code>, <code>http://localhost:8000/v1</code></td></tr>
+          <tr><td><code>context_window</code></td><td>integer</td><td>no</td><td>Model context window (tokens), default 128000 (1048576 for <code>gemini</code>)</td></tr>
           <tr><td><code>max_tokens</code></td><td>integer?</td><td>no</td><td>Max output tokens per response. Defaults to <code>context_window / 4</code> when unset</td></tr>
           <tr><td><code>system_prompt</code></td><td>string?</td><td>no</td><td>Override the default system prompt. Rarely needed</td></tr>
           <tr><td><code>user_agent</code></td><td>string?</td><td>no</td><td>Override the HTTP User-Agent — useful when the upstream blocks the default UA</td></tr>
@@ -153,7 +153,7 @@ api_key = "ANTHROPIC_API_KEY" # Automatically read from environment variable ANT
           <ul>
             <li><code>openai</code> / <code>openai-compat</code>: reads <code>OPENAI_API_KEY</code></li>
             <li><code>claude</code> / <code>anthropic</code>: reads <code>ANTHROPIC_API_KEY</code></li>
-            <li><code>ollama</code>: reads <code>OLLAMA_API_KEY</code></li>
+            <li><code>gemini</code>: reads <code>GEMINI_API_KEY</code></li>
             <li>Global fallback: reads <code>JEIKCODE_API_KEY</code></li>
           </ul>
         </li>
@@ -232,17 +232,6 @@ api_key = "sk-..."
 model = "Qwen/Qwen2.5-72B-Instruct"
 base_url = "https://api.siliconflow.cn/v1"</code></pre>
 
-      <h3>Ollama (local)</h3>
-      <pre><code>[providers.ollama]
-type = "ollama"
-model = "llama3.2"
-base_url = "http://localhost:11434"
-context_window = 8000</code></pre>
-      <div class="callout callout-warn">
-        <strong>Heads up</strong>
-        <p>Function-calling support varies a lot across Ollama models; weaker local models may not invoke tools reliably. Prefer the Instruct variants of Qwen2.5 / Llama3.2.</p>
-      </div>
-
       <h2>Multiple providers and quick switching</h2>
       <p>Config files can host any number of providers in parallel:</p>
       <pre><code>default_provider = "claude"
@@ -259,9 +248,9 @@ model = "deepseek-chat"
 base_url = "https://api.deepseek.com/v1"
 
 [providers.local]
-type = "ollama"
+type = "chat-completions"
 model = "qwen2.5:14b"
-base_url = "http://localhost:11434"</code></pre>
+base_url = "http://localhost:8000/v1"</code></pre>
       <p>In the TUI, use <code>/provider</code> to manage provider accounts and their models. Built-in presets fill in the protocol and base URL for vendors such as JeikCode and TaoToken; choose Custom for another endpoint. Use <code>/model</code> to switch the current session and save the selected model as the default for sessions opened later; other already-open sessions are unchanged. The CLI also accepts one-shot overrides:</p>
       <pre><code>jeikcode --provider deepseek --model deepseek-reasoner</code></pre>
 

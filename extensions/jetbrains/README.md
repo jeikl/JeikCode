@@ -175,7 +175,7 @@ JEIKCODE_DAEMON_WIN32_X64=/path/to/jeikcode-daemon.exe \
 3. 点击 `Start`，确认状态变为已连接。
 4. 确认 IDE 状态栏显示 `JeikCode` 已连接状态，点击它聚焦选中的聊天标签页。
 5. 点击 `Settings` 或运行 `JeikCode: Open Settings`，调整一个无害的设置，确认 JeikCode 设置页面已打开。
-6. 点击 `Provider`，创建一个 OpenAI/Claude/Ollama 提供商，并将其设置为默认。
+6. 点击 `Provider`，创建一个 OpenAI / Claude / Responses / Gemini 提供商，并将其设置为默认。
 7. 确认设置状态显示提供商数量，模型下拉列表列出提供商模型。
 8. 发送一条简单的聊天提示，确认流式输出出现。
 9. 输入多行提示，确认 Enter/Ctrl+Enter 行为遵循 JeikCode 设置。

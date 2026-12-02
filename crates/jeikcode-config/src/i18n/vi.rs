@@ -174,9 +174,13 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderUpdated { name } =>
             format!("Đã cập nhật \"{name}\".").into(),
         Msg::ProviderStepName => "Tên nhà cung cấp?".into(),
-        Msg::ProviderStepType => "Loại? (openai / claude / ollama)".into(),
-        Msg::ProviderStepTypeWithHint { current } =>
-            format!("Loại? [{current}] (openai / claude / ollama, để trống để giữ nguyên)").into(),
+        Msg::ProviderStepType => {
+            "Loại? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "Loại? [{current}] (chat-completions / responses / anthropic / gemini, để trống để giữ nguyên)"
+        )
+        .into(),
         Msg::ProviderStepBaseUrl =>
             "URL gốc? (ví dụ https://api.deepseek.com/v1)".into(),
         Msg::ProviderStepBaseUrlWithHint { current } =>
@@ -205,10 +209,13 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
             "Giá phải gồm ba số hữu hạn không âm: input,output,cached-input.".into(),
         Msg::ProviderNameEmpty => "Tên không được để trống.".into(),
         Msg::ProviderBaseUrlEmpty => "URL gốc không được để trống.".into(),
-        Msg::ProviderUnknownType =>
-            "Loại không xác định. Chọn openai / claude / ollama.".into(),
-        Msg::ProviderUnknownTypeEdit =>
-            "Loại không xác định. Chọn openai / claude / ollama hoặc để trống.".into(),
+        Msg::ProviderUnknownType => {
+            "Loại không xác định. Chọn chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "Loại không xác định. Chọn chat-completions / responses / anthropic / gemini hoặc để trống."
+                .into()
+        }
         Msg::ProviderModelEmpty => "Mô hình không được để trống.".into(),
         Msg::ProviderEditKeep => "(giữ nguyên)".into(),
         Msg::ProviderTypeInferred { type_name } =>

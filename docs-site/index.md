@@ -30,8 +30,8 @@ features:
     title: Git-like State Machine Safeguards
     details: Strict concurrent atomic protection prevents dirty writes. Reliable execution across frontier and smaller models with instant rollback checkpoints.
   - icon: 🔄
-    title: 5 Native Protocol Engines
-    details: Native support for OpenAI Chat/Responses, Anthropic Claude, Google Gemini, and Ollama. Completely decoupled providers and models.
+    title: 4 Native Protocol Engines
+    details: Native support for OpenAI Chat/Responses, Anthropic Claude, and Google Gemini. Completely decoupled providers and models.
   - icon: 🧩
     title: Open Ecosystem & API Endpoints
     details: Exposes standard OpenAI/Claude/Gemini compatible server endpoints. Third-party IDE extensions, translation tools, and OpenClaw connect effortlessly.

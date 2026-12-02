@@ -119,7 +119,7 @@ pub enum ToolChoice {
 }
 
 /// 跨协议切入带有历史无签名工具调用的模型时（如 Gemini 3+），工具签名校验跳过哨兵模式。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ToolSignatureBypassMode {
     /// 默认净载荷，不注入任何哨兵。
@@ -141,7 +141,7 @@ impl ToolSignatureBypassMode {
     }
 }
 
-/// LLM backend abstraction. The turn loop never names Claude/OpenAI/Ollama — it
+/// LLM backend abstraction. The turn loop never names a specific wire protocol — it
 /// only calls `chat_stream` once per turn and consumes the event stream.
 #[async_trait]
 pub trait LlmProvider: Send + Sync {

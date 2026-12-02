@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use jeikcode_capabilities::provider::{
-    AnthropicConfig, AnthropicProvider, ApplyTimeouts, GeminiConfig, GeminiProvider, OllamaConfig,
-    OllamaProvider, OpenAiCompatConfig, OpenAiCompatProvider, ReasoningPolicy, RequestSigner,
-    ResponsesConfig, ResponsesProvider,
+    AnthropicConfig, AnthropicProvider, ApplyTimeouts, GeminiConfig, GeminiProvider,
+    OpenAiCompatConfig, OpenAiCompatProvider, ReasoningPolicy, RequestSigner, ResponsesConfig,
+    ResponsesProvider,
 };
 use jeikcode_kernel::provider::LlmProvider;
 
@@ -87,7 +87,10 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
             .unwrap_or_else(|| self.default_user_agent.clone());
         let provider_identity =
             (!cfg.provider_name.trim().is_empty()).then(|| cfg.provider_name.trim().to_string());
-        use jeikcode_config::config::provider_preset::ProviderType;
+        use jeikcode_config::config::provider_preset::{validate_supported_protocol, ProviderType};
+        if let Err(msg) = validate_supported_protocol(&cfg.provider_type) {
+            return Err(ProviderBuildError::Adapter(msg.to_string()));
+        }
         let provider: Arc<dyn LlmProvider> = match ProviderType::from_alias(&cfg.provider_type) {
             Some(ProviderType::Responses) => {
                 let mut rc = ResponsesConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
@@ -164,24 +167,6 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 Arc::new(
                     AnthropicProvider::new(ac)
                         .map_err(|e| ProviderBuildError::Adapter(e.message))?,
-                )
-            }
-            Some(ProviderType::Ollama) => {
-                let mut oc = OllamaConfig::new(&cfg.base_url, &cfg.model);
-                oc.api_key = cfg.api_key.clone();
-                oc.context_window = cfg.context_window;
-                oc.apply_timeouts(&cfg.timeouts);
-                oc.max_tokens = Some(cfg.chat_options.max_tokens.unwrap_or(65536));
-                oc.think = cfg
-                    .thinking_enabled
-                    .unwrap_or_else(|| cfg.reasoning_model.unwrap_or(false));
-                oc.user_agent = Some(ua.clone());
-                oc.skip_tls_verify = cfg.skip_tls_verify;
-                oc.provider_identity = provider_identity.clone();
-                oc.extra_headers = cfg.compat.extra_headers.clone();
-                oc.extra_body = cfg.compat.extra_body.clone();
-                Arc::new(
-                    OllamaProvider::new(oc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
             }
             Some(ProviderType::Gemini) => {
@@ -426,7 +411,7 @@ mod tests {
     fn config(provider_type: &str) -> CodingAgentConfig {
         let mut cfg = CodingAgentConfig::new(
             "key",
-            "http://localhost:11434/v1",
+            "http://127.0.0.1:8000/v1",
             "model",
             PathBuf::from("."),
         );
@@ -439,12 +424,14 @@ mod tests {
     #[test]
     fn dispatches_all_supported_provider_types() {
         let factory = DefaultCodingProviderFactory::new("fallback-agent");
-        for kind in ["openai", "claude", "ollama", "responses", "gemini"] {
+        for kind in ["openai", "claude", "responses", "gemini"] {
             assert!(
                 factory.build(&config(kind), None).is_ok(),
                 "provider type {kind}"
             );
         }
+        assert!(factory.build(&config("ollama"), None).is_err());
+        assert!(factory.build(&config("OLLAMA"), None).is_err());
     }
 
     #[test]

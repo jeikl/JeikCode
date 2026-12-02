@@ -43,7 +43,6 @@ JeikCode 采用分层解耦的 Provider 体系，支持 **内置预设提供商*
 | `openai` | OpenAI 官方 | OpenAI 兼容 | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
 | `anthropic` | Anthropic Claude 官方 | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
 | `gemini` | Google Gemini 官方 | Gemini generateContent | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
-| `ollama` | 本地 Ollama | Ollama 原生 | `http://localhost:11434` | (无需密钥) |
 | `taotoken` | TaoToken | OpenAI 兼容 | `https://taotoken.net/api/v1` | - |
 | `xiaomi-mimo` | 小米 MiMo | OpenAI 兼容 | - | - |
 
@@ -55,7 +54,6 @@ JeikCode 采用分层解耦的 Provider 体系，支持 **内置预设提供商*
 2. **`responses`**（兼容 `responses-compatible` / `openai-responses`）：OpenAI 新一代 Responses 协议（`POST /v1/responses`）。
 3. **`anthropic`**（兼容 `anthropic-compatible` / `anthropic-messages` / `claude`）：Anthropic Messages 协议（`POST /v1/messages`）。
 4. **`gemini`**（兼容 `gemini-compatible` / `google-gemini` / `gemini-generatecontent`）：Google Gemini 原生协议（`POST …/models/{model}:streamGenerateContent?alt=sse`）。思考走 `generationConfig.thinkingConfig`（2.5 用 `thinkingBudget`，**Gemini 3 及以上**用 `thinkingLevel`），思考正文进 Reasoning 通道，`thoughtSignature` 多轮回传；用量把 `thoughtsTokenCount` 计入 completion，并把 `cachedContentTokenCount` 记为 cached。未设置时 Gemini 2.5 与 **3+** 默认开思考。
-5. 历史 **`ollama`** 配置仍可按旧配置解析运行，但不再在 TUI / WebUI 界面展示。
 
 ---
 
@@ -182,13 +180,6 @@ api_key = "sk-proj-xxxxxxxxxxxxxxxxxxxx"
 model = "gpt-4o"
 base_url = "https://api.openai.com/v1"
 context_window = 128000
-
-# 示例 7: 本地 Ollama (无须 API Key)
-[providers.ollama]
-type = "ollama"
-model = "qwen2.5-coder:14b"
-base_url = "http://localhost:11434"
-context_window = 32768
 ```
 
 ---

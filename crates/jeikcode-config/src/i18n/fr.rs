@@ -234,6 +234,20 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
             format!("arrêté : le modèle a répété le même motif d'appels d'outils pendant {rounds} tours consécutifs").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("Limite de tours atteinte ({cap}) ; exécution des outils arrêtée pour résumer l'avancement et les prochaines étapes.").into(),
+        Msg::ProviderStepType => {
+            "Type ? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "Type ? [{current}] (chat-completions / responses / anthropic / gemini, vide pour conserver)"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "Type inconnu. Choisissez chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "Type inconnu. Choisissez chat-completions / responses / anthropic / gemini ou laissez vide."
+                .into()
+        }
         _ => super::en::en(msg),
     }
 }

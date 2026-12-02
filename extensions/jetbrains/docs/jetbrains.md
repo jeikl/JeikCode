@@ -59,8 +59,9 @@ Open the JeikCode tool window and use the provider controls to add or edit a pro
 Supported provider types include:
 
 - OpenAI-compatible providers
+- OpenAI Responses
 - Claude
-- Ollama
+- Gemini
 - Custom compatible endpoints through provider base URLs
 
 Provider settings may include a provider name, model name, base URL, and API key. API keys entered in the JetBrains plugin are sent to the local JeikCode daemon so it can store or use them for provider requests.

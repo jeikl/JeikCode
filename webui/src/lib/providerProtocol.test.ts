@@ -61,7 +61,7 @@ test('normalizeGeminiBaseUrl replaces /v1 and completes host-only URLs with /v1b
   );
 });
 
-test('PROVIDER_TYPE_OPTIONS only lists the four protocols without parentheses or ollama', () => {
+test('PROVIDER_TYPE_OPTIONS only lists the four protocols without parentheses', () => {
   assert.deepEqual(PROVIDER_TYPE_OPTIONS, [
     { value: 'chat-completions', label: 'OpenAI Chat Completions' },
     { value: 'responses', label: 'OpenAI Responses' },
@@ -101,9 +101,7 @@ test('normalizeProviderType and toPresetProviderId accept case-insensitive and l
     assert.equal(toPresetProviderId(alias), 'gemini', `persist=${alias}`);
   }
 
-  // 历史内置厂商预设（如 deepseek / ollama）保持兼容与原值。
+  // 内置厂商预设（如 deepseek）保持原值。
   assert.equal(normalizeProviderType('deepseek'), 'deepseek');
   assert.equal(toPresetProviderId('deepseek'), 'deepseek');
-  assert.equal(normalizeProviderType('ollama'), 'ollama');
-  assert.equal(protocolTag('ollama'), null);
 });

@@ -110,13 +110,6 @@ model = "gpt-4o"
 base_url = "https://api.openai.com/v1"
 context_window = 128000
 
-# -------- Ollama（本地）----------
-[providers.ollama]
-type = "ollama"
-model = "qwen3:14b"
-base_url = "http://localhost:11434"
-context_window = 32000
-
 # -------- 通义千问 Qwen ----------
 [providers.qwen]
 type = "openai"

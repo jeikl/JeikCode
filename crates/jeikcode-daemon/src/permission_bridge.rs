@@ -366,7 +366,7 @@ mod tests {
     fn approval_id_distinguishes_reused_provider_call_ids_across_checkpoints() {
         let first = jeikcode_capabilities::session::PendingPermission {
             session_id: "sess-1".into(),
-            call_id: "ollama_call_0".into(),
+            call_id: "call_0".into(),
             tool_name: "bash".into(),
             reason: "Requires approval".into(),
             arguments: serde_json::json!({ "command": "git status" }),

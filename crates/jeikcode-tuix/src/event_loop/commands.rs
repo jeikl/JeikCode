@@ -2113,7 +2113,7 @@ fn execute_slash_command_impl(
             .into_owned();
             // Body: one minimal runnable example + pointer to the full
             // reference so users know where to get Claude / OpenAI /
-            // Ollama variants without flooding the terminal here.
+            // other protocol variants without flooding the terminal here.
             txt.push_str(
                 "  Example:\n\
                  \n\

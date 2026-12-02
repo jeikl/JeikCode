@@ -101,7 +101,6 @@ reasoning_history = "exclude"
 | `openai` | OpenAI | OpenAI Compatible | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
 | `anthropic` | Anthropic Claude | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
 | `gemini` | Google Gemini | Gemini generateContent | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
-| `ollama` | Local Ollama | Ollama Native | `http://localhost:11434` | (No key needed) |
 
 ### 4.2 Standard Protocol Types (`provider` / `type`, case-insensitive)
 New configurations default to the four standard protocol identifiers below, while legacy fields and aliases remain supported (all case-insensitive):
@@ -109,7 +108,6 @@ New configurations default to the four standard protocol identifiers below, whil
 - `responses` (legacy `responses-compatible` / `openai-responses`): Modern OpenAI Responses endpoint (`POST /v1/responses`).
 - `anthropic` (legacy `anthropic-compatible` / `anthropic-messages` / `claude`): Anthropic Messages endpoints.
 - `gemini` (legacy `gemini-compatible` / `google-gemini` / `gemini-generatecontent`): Google Gemini native streaming endpoints.
-- Legacy `ollama` configurations remain supported in backend resolution, though Ollama is no longer shown in TUI or WebUI selectors.
 
 ---
 

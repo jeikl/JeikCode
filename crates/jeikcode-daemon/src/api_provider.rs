@@ -160,6 +160,9 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         return json_error(StatusCode::BAD_REQUEST, "Provider type cannot be empty")
             .into_response();
     }
+    if let Err(error) = provider_preset::validate_supported_protocol(&req.provider_type) {
+        return json_error(StatusCode::BAD_REQUEST, error).into_response();
+    }
     if req.model.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Model cannot be empty").into_response();
     }
@@ -370,6 +373,13 @@ pub(crate) async fn patch_provider(
     {
         return json_error(StatusCode::BAD_REQUEST, "Provider type cannot be empty")
             .into_response();
+    }
+    if let Some(error) = req
+        .provider_type
+        .as_deref()
+        .and_then(|value| provider_preset::validate_supported_protocol(value).err())
+    {
+        return json_error(StatusCode::BAD_REQUEST, error).into_response();
     }
     if req
         .pricing
@@ -1025,6 +1035,13 @@ pub(crate) async fn create_or_update_provider_account(
     path_id: Option<Path<String>>,
     Json(req): Json<CreateOrUpdateAccountRequest>,
 ) -> impl IntoResponse {
+    if let Some(error) = req
+        .provider_type
+        .as_deref()
+        .and_then(|value| provider_preset::validate_supported_protocol(value).err())
+    {
+        return json_error(StatusCode::BAD_REQUEST, error).into_response();
+    }
     let is_create = path_id.is_none();
     let raw_path = path_id
         .map(|Path(id)| id)
@@ -1215,10 +1232,10 @@ pub(crate) async fn delete_provider_account(Path(id): Path<String>) -> impl Into
 
 /// POST /providers/upstream-models — list model ids from an upstream base_url.
 /// Mirrors TUI `upstream_models::fetch_upstream_model_ids` so the WebUI model-id
-/// field can offer a filterable catalog for openai / responses / anthropic / gemini / ollama.
+/// field can offer a filterable catalog for openai / responses / anthropic / gemini.
 #[derive(Debug, Deserialize)]
 pub(crate) struct UpstreamModelsRequest {
-    /// Wire protocol: `openai` / `responses` / `anthropic` / `claude` / `gemini` / `ollama`.
+    /// Wire protocol: `chat-completions` / `responses` / `anthropic` / `gemini` (plus legacy aliases).
     #[serde(default)]
     pub protocol: String,
     #[serde(default)]
@@ -1257,6 +1274,9 @@ struct UpstreamResolve {
 /// `upstream_spec_for_account`.
 fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResolve, String> {
     let mut protocol = req.protocol.trim().to_string();
+    if !protocol.is_empty() {
+        provider_preset::validate_supported_protocol(&protocol).map_err(str::to_string)?;
+    }
     let mut base_url = req.base_url.trim().to_string();
     let mut api_key = req
         .api_key
@@ -1276,6 +1296,10 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
     {
         if let Some(config) = config.as_ref() {
             if let Some(acc) = config.logical_accounts().get(account_id) {
+                if protocol.is_empty() {
+                    provider_preset::validate_supported_protocol(&acc.provider)
+                        .map_err(str::to_string)?;
+                }
                 let preset = provider_preset::preset_or_compatible(&acc.provider);
                 if base_url.is_empty() {
                     base_url = acc
@@ -1343,6 +1367,7 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
     if protocol.trim().is_empty() {
         protocol = "openai".into();
     }
+    provider_preset::validate_supported_protocol(&protocol).map_err(str::to_string)?;
     Ok(UpstreamResolve {
         protocol,
         base_url,
@@ -2352,12 +2377,14 @@ mod tests {
     async fn gemini_account_normalizes_v1_and_host_only_base_url_to_v1beta() {
         use axum::body::Body;
         use axum::http::{Method, Request};
-        use axum::routing::{post, put};
+        use axum::routing::{patch, post, put};
         use axum::Router;
         use tower::ServiceExt as _;
 
         let _cfg = jeikcode_config::test_util::isolated_config();
         let app = Router::new()
+            .route("/providers", post(create_provider))
+            .route("/providers/:name", patch(patch_provider))
             .route(
                 "/provider-accounts",
                 post(create_or_update_provider_account),
@@ -2433,6 +2460,7 @@ mod tests {
 
         // 3. 新建 Gemini 账号且显式填 `/v3` 等版本后缀时，原样保留不被改写为 `/v3/v1beta` 或 `/v1beta`。
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
@@ -2467,5 +2495,67 @@ mod tests {
             loaded.provider_accounts["gemini-v3"].base_url.as_deref(),
             Some("http://127.0.0.1:3425/v3")
         );
+
+        // 4. 显式传入已移除的 ollama 协议时，各类写接口与模型探测接口必须返回 400 / 错误。
+        for (method, uri, body) in [
+            (
+                Method::POST,
+                "/providers",
+                serde_json::json!({
+                    "name": "legacy-ol",
+                    "type": "ollama",
+                    "model": "qwen"
+                }),
+            ),
+            (
+                Method::PATCH,
+                "/providers/gemini-host",
+                serde_json::json!({
+                    "type": "ollama"
+                }),
+            ),
+            (
+                Method::POST,
+                "/provider-accounts",
+                serde_json::json!({
+                    "id": "legacy-ol-acc",
+                    "type": "ollama"
+                }),
+            ),
+            (
+                Method::PUT,
+                "/provider-accounts/gemini-host",
+                serde_json::json!({
+                    "type": "ollama"
+                }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let err = super::resolve_upstream_request(&super::UpstreamModelsRequest {
+            protocol: "ollama".into(),
+            base_url: "http://127.0.0.1:8000".into(),
+            api_key: None,
+            account: None,
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: false,
+            model: String::new(),
+        })
+        .unwrap_err();
+        assert!(err.contains("removed"));
     }
 }

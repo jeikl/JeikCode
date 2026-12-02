@@ -1438,7 +1438,6 @@ fn resolve_account_api_key(
     }
     let wire_env = match preset.provider_type {
         provider_preset::ProviderType::Anthropic => "ANTHROPIC_API_KEY",
-        provider_preset::ProviderType::Ollama => "OLLAMA_API_KEY",
         provider_preset::ProviderType::Gemini => "GEMINI_API_KEY",
         provider_preset::ProviderType::OpenAi | provider_preset::ProviderType::Responses => {
             "OPENAI_API_KEY"
@@ -1469,7 +1468,6 @@ fn legacy_provider_to_preset_id(provider_type: &str) -> &'static str {
     }
     match provider_preset::ProviderType::from_alias(&lower) {
         Some(provider_preset::ProviderType::Anthropic) => "anthropic",
-        Some(provider_preset::ProviderType::Ollama) => "ollama",
         Some(provider_preset::ProviderType::Responses) => "responses",
         Some(provider_preset::ProviderType::Gemini) => "gemini",
         Some(provider_preset::ProviderType::OpenAi) | None => "chat-completions",
@@ -2654,19 +2652,19 @@ model = "missing-type"
             model = "gpt-4o"
             base_url = "https://api.openai.com/v1"
 
-            [providers.ollama]
-            type = "ollama"
+            [providers.local]
+            type = "chat-completions"
             model = "llama3"
-            base_url = "http://localhost:11434"
+            base_url = "http://localhost:8000/v1"
         "#;
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.default_provider, "openai");
         assert_eq!(config.providers.len(), 3);
         assert_eq!(
-            config.providers["ollama"].base_url.as_deref(),
-            Some("http://localhost:11434")
+            config.providers["local"].base_url.as_deref(),
+            Some("http://localhost:8000/v1")
         );
-        assert!(config.providers["ollama"].api_key.is_none());
+        assert!(config.providers["local"].api_key.is_none());
     }
 
     #[test]

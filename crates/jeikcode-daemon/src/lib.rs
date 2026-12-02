@@ -13744,7 +13744,7 @@ pub struct ModelInfo {
     /// Parent provider-account id when this row comes from `[models.*]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// Provider type (claude, openai, ollama)
+    /// Provider type (chat-completions, responses, anthropic, gemini)
     pub provider_type: String,
     /// Whether this is the default provider
     pub is_default: bool,
@@ -27787,7 +27787,7 @@ mod tests {
 
         let old_pending = jeikcode_capabilities::session::PendingPermission {
             session_id: session_id.into(),
-            call_id: "ollama_call_0".into(),
+            call_id: "call_0".into(),
             tool_name: tool_name.into(),
             reason: "Requires approval".into(),
             arguments: serde_json::json!({ "query": "old" }),
@@ -28012,7 +28012,7 @@ mod tests {
 
         let pending = PendingPermission {
             session_id: session_id.into(),
-            call_id: "ollama_call_0".into(),
+            call_id: "call_0".into(),
             tool_name: "mcp__srv__query".into(),
             reason: "Requires approval".into(),
             arguments: serde_json::json!({ "query": "current" }),

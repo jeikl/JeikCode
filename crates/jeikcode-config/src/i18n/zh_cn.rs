@@ -176,9 +176,13 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderUpdated { name } =>
             format!("已更新 \"{name}\"。").into(),
         Msg::ProviderStepName => "Provider 名称？".into(),
-        Msg::ProviderStepType => "类型？（openai / claude / ollama）".into(),
-        Msg::ProviderStepTypeWithHint { current } =>
-            format!("类型？[{current}]（openai / claude / ollama，留空保持不变）").into(),
+        Msg::ProviderStepType => {
+            "类型？（chat-completions / responses / anthropic / gemini）".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "类型？[{current}]（chat-completions / responses / anthropic / gemini，留空保持不变）"
+        )
+        .into(),
         Msg::ProviderStepBaseUrl =>
             "Base URL？（例：https://api.deepseek.com/v1）".into(),
         Msg::ProviderStepBaseUrlWithHint { current } =>
@@ -207,10 +211,12 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             "价格必须是三个有限且非负的数字：输入,输出,缓存输入。".into(),
         Msg::ProviderNameEmpty => "名称不能为空。".into(),
         Msg::ProviderBaseUrlEmpty => "Base URL 不能为空。".into(),
-        Msg::ProviderUnknownType =>
-            "未知类型。请选择 openai / claude / ollama。".into(),
-        Msg::ProviderUnknownTypeEdit =>
-            "未知类型。请选择 openai / claude / ollama 或留空。".into(),
+        Msg::ProviderUnknownType => {
+            "未知类型。请选择 chat-completions / responses / anthropic / gemini。".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "未知类型。请选择 chat-completions / responses / anthropic / gemini 或留空。".into()
+        }
         Msg::ProviderModelEmpty => "模型不能为空。".into(),
         Msg::ProviderEditKeep => "（保持不变）".into(),
         Msg::ProviderTypeInferred { type_name } =>

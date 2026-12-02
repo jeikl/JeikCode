@@ -735,7 +735,7 @@
       <div class="pop" data-i18n-html="stats.graph.pop"><b>list_symbols · read_symbol · find_references · trace_callers · trace_callees · trace_chain · file_deps · blast_radius</b></div>
     </div>
     <div class="stat-card"><div class="v"><span data-count="8">0</span><span class="suf">+</span></div><div class="l" data-i18n="stats.providers">支持的模型</div>
-      <div class="pop" data-i18n-html="stats.providers.pop">Claude (Sonnet 4.5/4.6, Opus 4.6) · OpenAI (GPT-4o/4.1) · DeepSeek (V3/R1) · GLM (4/5) · Qwen (Plus/Max) · SiliconFlow · Ollama · 任意 <b>OpenAI 兼容 API</b></div>
+      <div class="pop" data-i18n-html="stats.providers.pop">Claude (Sonnet 4.5/4.6, Opus 4.6) · OpenAI (GPT-4o/4.1) · Gemini · DeepSeek (V3/R1) · GLM (4/5) · Qwen (Plus/Max) · SiliconFlow · 任意 <b>OpenAI 兼容 API</b></div>
     </div>
     <div class="stat-card"><div class="v"><span data-count="6">0</span></div><div class="l" data-i18n="stats.platforms">支持平台</div>
       <div class="pop" data-i18n-html="stats.platforms.pop">macOS (Apple Silicon · Intel) · Linux (x64 + arm64) · HarmonyOS PC · Windows · 共 6 个二进制变体</div>
@@ -768,11 +768,11 @@
     <article class="feat">
       <div class="icon">⊕</div>
       <h3 data-i18n="feat.prov.t">多模型支持</h3>
-      <p data-i18n="feat.prov.d">Claude、OpenAI、DeepSeek、GLM、Qwen、Ollama —— 任意 OpenAI 兼容 API 皆可接入，国产大模型一视同仁。</p>
+      <p data-i18n="feat.prov.d">Claude、OpenAI、Gemini、DeepSeek、GLM、Qwen —— 任意 OpenAI 兼容 API 皆可接入，国产大模型一视同仁。</p>
       <div class="demo" style="overflow:hidden">
         <div class="model-strip">
-          <span>Claude Sonnet 4.6</span><span>Opus 4.6</span><span>GPT-4o</span><span>GPT-4.1</span><span>DeepSeek V3</span><span>DeepSeek R1</span><span>GLM-5</span><span>Qwen-Max</span><span>SiliconFlow</span><span>Ollama</span>
-          <span>Claude Sonnet 4.6</span><span>Opus 4.6</span><span>GPT-4o</span><span>GPT-4.1</span><span>DeepSeek V3</span><span>DeepSeek R1</span><span>GLM-5</span><span>Qwen-Max</span><span>SiliconFlow</span><span>Ollama</span>
+          <span>Claude Sonnet 4.6</span><span>Opus 4.6</span><span>GPT-4o</span><span>GPT-4.1</span><span>Gemini</span><span>DeepSeek V3</span><span>DeepSeek R1</span><span>GLM-5</span><span>Qwen-Max</span><span>SiliconFlow</span>
+          <span>Claude Sonnet 4.6</span><span>Opus 4.6</span><span>GPT-4o</span><span>GPT-4.1</span><span>Gemini</span><span>DeepSeek V3</span><span>DeepSeek R1</span><span>GLM-5</span><span>Qwen-Max</span><span>SiliconFlow</span>
         </div>
       </div>
     </article>
@@ -899,7 +899,7 @@
         <article class="plugin-feat">
           <div class="icon">⚙</div>
           <h3 data-i18n="plug.model.t">多模型 + Thinking</h3>
-          <p data-i18n="plug.model.d">Claude / OpenAI / DeepSeek / GLM / Qwen / Ollama，支持 thinking 参数配置</p>
+          <p data-i18n="plug.model.d">Claude / OpenAI / Gemini / DeepSeek / GLM / Qwen，支持 thinking 参数配置</p>
         </article>
 
         <article class="plugin-feat">
@@ -1085,7 +1085,7 @@
             <div class="ch">›</div>
             <div class="n">02</div>
             <div class="t" data-i18n="step2.t">配置 API Key</div>
-            <div class="d" data-i18n="step2.d">OpenAI / Claude / Ollama 等任一 API 即可</div>
+            <div class="d" data-i18n="step2.d">OpenAI / Claude / Gemini 等任一 API 即可</div>
           </div>
           <div class="step">
             <div class="n">03</div>
@@ -1192,8 +1192,8 @@ const T={
                       en:'<b>read_file · write_file · edit_file · search_replace · bash · grep · glob · list_dir · cd · web_search · web_fetch · auto_fix · use_skill</b> + 8 code graph tools = 21 total'},
   'stats.graph.pop':{zh:'<b>list_symbols · read_symbol · find_references · trace_callers · trace_callees · trace_chain · file_deps · blast_radius</b>',
                       en:'<b>list_symbols · read_symbol · find_references · trace_callers · trace_callees · trace_chain · file_deps · blast_radius</b>'},
-  'stats.providers.pop':{zh:'Claude (Sonnet 4.5/4.6, Opus 4.6) · OpenAI (GPT-4o/4.1) · DeepSeek (V3/R1) · GLM (4/5) · Qwen (Plus/Max) · SiliconFlow · Ollama · 任意 <b>OpenAI 兼容 API</b>',
-                          en:'Claude (Sonnet 4.5/4.6, Opus 4.6) · OpenAI (GPT-4o/4.1) · DeepSeek (V3/R1) · GLM (4/5) · Qwen (Plus/Max) · SiliconFlow · Ollama · any <b>OpenAI-compatible API</b>'},
+  'stats.providers.pop':{zh:'Claude (Sonnet 4.5/4.6, Opus 4.6) · OpenAI (GPT-4o/4.1) · Gemini · DeepSeek (V3/R1) · GLM (4/5) · Qwen (Plus/Max) · SiliconFlow · 任意 <b>OpenAI 兼容 API</b>',
+                          en:'Claude (Sonnet 4.5/4.6, Opus 4.6) · OpenAI (GPT-4o/4.1) · Gemini · DeepSeek (V3/R1) · GLM (4/5) · Qwen (Plus/Max) · SiliconFlow · any <b>OpenAI-compatible API</b>'},
   'stats.platforms.pop':{zh:'macOS (Apple Silicon · Intel) · Linux (x64 + arm64) · HarmonyOS PC · Windows · 共 6 个二进制变体',
                           en:'macOS (Apple Silicon · Intel) · Linux (x64 + arm64) · HarmonyOS PC · Windows · 6 binary variants total'},
   'sec.cap.tag':{zh:'// 01 · 能力',en:'// 01 · Capabilities'},
@@ -1212,8 +1212,8 @@ const T={
   'feat.agent.d':{zh:'自主多步执行：读取、编辑、运行、网络检索、自我验证 —— 循环执行直至任务完成。',
                   en:'Autonomous multi-step execution: read, edit, run, web fetch, self-verify — loops until done.'},
   'feat.prov.t':{zh:'多模型支持',en:'Multi-Provider Support'},
-  'feat.prov.d':{zh:'Claude、OpenAI、DeepSeek、GLM、Qwen、Ollama —— 任意 OpenAI 兼容 API 皆可接入，国产大模型一视同仁。',
-                 en:'Claude, OpenAI, DeepSeek, GLM, Qwen, Ollama — any OpenAI-compatible API. Chinese LLMs first-class.'},
+  'feat.prov.d':{zh:'Claude、OpenAI、Gemini、DeepSeek、GLM、Qwen —— 任意 OpenAI 兼容 API 皆可接入，国产大模型一视同仁。',
+                 en:'Claude, OpenAI, Gemini, DeepSeek, GLM, Qwen — any OpenAI-compatible API. Chinese LLMs first-class.'},
   'feat.graph.t':{zh:'代码图谱',en:'Code Graph'},
   'feat.graph.d':{zh:'符号索引、调用链追踪、引用查找、影响面分析 —— 8 个内置工具让模型真正读懂大型代码库。',
                   en:'Symbol index, call-graph, ref-find, impact analysis — 8 built-in tools so the model really understands large codebases.'},
@@ -1242,7 +1242,7 @@ const T={
   'plug.diff.t':{zh:'Diff 代码预览',en:'Diff Preview'},
   'plug.diff.d':{zh:'所有代码变更以 IDE 原生 diff 视图展示，确认后才写入文件',en:'All code changes shown as native IDE diffs, written only after approval'},
   'plug.model.t':{zh:'多模型 + Thinking',en:'Multi-Model + Thinking'},
-  'plug.model.d':{zh:'Claude / OpenAI / DeepSeek / GLM / Qwen / Ollama，支持 thinking 参数配置',en:'Claude / OpenAI / DeepSeek / GLM / Qwen / Ollama, with thinking parameter support'},
+  'plug.model.d':{zh:'Claude / OpenAI / Gemini / DeepSeek / GLM / Qwen，支持 thinking 参数配置',en:'Claude / OpenAI / Gemini / DeepSeek / GLM / Qwen, with thinking parameter support'},
   'plug.session.t':{zh:'会话管理',en:'Session Management'},
   'plug.session.d':{zh:'按时间分组的历史会话，支持搜索、重命名、删除、恢复',en:'Time-grouped session history with search, rename, delete, and restore'},
   'plug.mcp.t':{zh:'MCP 扩展',en:'MCP Extensions'},
@@ -1281,7 +1281,7 @@ const T={
   'step1.t':{zh:'运行命令',en:'Run command'},
   'step1.d':{zh:'脚本自动下载到 /usr/local/bin 或 ~/.local/bin',en:'Script installs to /usr/local/bin or ~/.local/bin'},
   'step2.t':{zh:'配置 provider',en:'Configure provider'},
-  'step2.d':{zh:'OpenAI / Claude / Ollama 等任一 API 即可',en:'Any OpenAI-compatible API — Claude, OpenAI, Ollama, etc.'},
+  'step2.d':{zh:'OpenAI / Claude / Gemini 等任一 API 即可',en:'Any OpenAI-compatible API — Claude, OpenAI, Gemini, etc.'},
   'step3.t':{zh:'cd 进项目跑 jeikcode',en:'cd into project, run jeikcode'},
   'step3.d':{zh:'第一次会进 3 步启动向导 · 配置存 ~/.jeikcode/config.toml',en:'First run launches a 3-step wizard · config at ~/.jeikcode/config.toml'},
   'wiz.head':{zh:'jeikcode · 首次运行 — 3 步启动向导',en:'jeikcode · First run — 3-step wizard'},
@@ -1442,7 +1442,7 @@ const PERF=[
 const FEAT=[
   {cat:'license',   catL:{zh:'协议',en:'License'}, f:{zh:'开源协议',en:'License'},          a:{zh:'✓ MIT 开源',en:'✓ MIT'},                c:{zh:'闭源',en:'Closed source'},    win:'a'},
   {cat:'model',     catL:{zh:'模型',en:'Model'},   f:{zh:'模型接入',en:'Provider access'},  a:{zh:'✓ 任意 OpenAI 兼容',en:'✓ Any OpenAI-compatible'}, c:{zh:'仅 Claude',en:'Claude only'}, win:'a'},
-  {cat:'model',     catL:{zh:'模型',en:'Model'},   f:{zh:'本地模型 (Ollama)',en:'Local model (Ollama)'},  a:{zh:'✓ 已支持',en:'✓ Supported'},   c:{zh:'✗ 不支持',en:'✗ Not supported'}, win:'a'},
+  {cat:'model',     catL:{zh:'模型',en:'Model'},   f:{zh:'四大主流协议 (OpenAI/Responses/Claude/Gemini)',en:'4 native protocols (OpenAI/Responses/Claude/Gemini)'},  a:{zh:'✓ 原生支持',en:'✓ Native support'},   c:{zh:'仅 Claude / 兼容层',en:'Claude only'}, win:'a'},
   {cat:'tools',     catL:{zh:'工具',en:'Tools'},   f:{zh:'代码图谱工具',en:'Code graph tools'}, a:{zh:'✓ 8 个内置',en:'✓ 8 built-in'},   c:{zh:'基础文本检索',en:'Basic text search'}, win:'a'},
   {cat:'tools',     catL:{zh:'工具',en:'Tools'},   f:{zh:'/undo 一键回滚',en:'/undo one-click rollback'}, a:{zh:'✓ 已支持',en:'✓ Supported'}, c:{zh:'手动 git',en:'Manual git'}, win:'a'},
   {cat:'integration',catL:{zh:'集成',en:'Integration'}, f:{zh:'JeikCode 原生集成',en:'JeikCode native integration'}, a:{zh:'✓ OAuth + 内置 JeikCode 工具',en:'✓ OAuth + built-in JeikCode tools'}, c:{zh:'✗ 不支持',en:'✗ Not supported'}, win:'a'},

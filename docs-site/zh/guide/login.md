@@ -1,6 +1,6 @@
 # 模型配置
 
-JeikCode 采用「**提供商账号 (`provider_accounts`)**」与「**模型档案 (`models`)**」完全解耦的架构，支持接入各大主流大模型（LLM）厂商官方 API、中转代理网关以及本地部署端点（如 Ollama、vLLM、LM Studio）。
+JeikCode 采用「**提供商账号 (`provider_accounts`)**」与「**模型档案 (`models`)**」完全解耦的架构，支持接入各大主流大模型（LLM）厂商官方 API、中转代理网关以及兼容 OpenAI 协议的本地推理端点（如 vLLM、LM Studio）。
 
 ---
 
@@ -8,11 +8,10 @@ JeikCode 采用「**提供商账号 (`provider_accounts`)**」与「**模型档�
 
 JeikCode 底层支持对接以下主流模型通信协议：
 
-- `openai-compatible`：OpenAI Chat Completions 兼容协议与中转代理网关
+- `chat-completions`：OpenAI Chat Completions 兼容协议与中转代理网关
 - `responses`：OpenAI Responses 原生协议
 - `anthropic`：Anthropic Claude 原生 Messages 协议
 - `gemini`：Google Gemini 原生协议
-- `ollama`：本地 Ollama 原生协议
 
 ---
 
@@ -69,7 +68,7 @@ image_input = true                         # 支持图片多模态输入
 /provider
 ```
 
-在交互菜单中选择添加或编辑提供商（DeepSeek, Anthropic Claude, OpenAI, Google Gemini, SiliconFlow, 智谱 AI, 月之暗面, OpenRouter, Ollama 等），输入 API Key 即可自动写入配置文件。
+在交互菜单中选择添加或编辑提供商（DeepSeek, Anthropic Claude, OpenAI, Google Gemini, SiliconFlow, 智谱 AI, 月之暗面, OpenRouter 等），输入 API Key 即可自动写入配置文件。
 
 ---
 

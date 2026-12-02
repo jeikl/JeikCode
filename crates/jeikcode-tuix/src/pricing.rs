@@ -55,10 +55,6 @@ pub fn cost_per_million(model: &str) -> (f64, f64) {
     else if m.contains("minimax") || m.contains("m2.7") {
         (0.5, 2.0)
     }
-    // Local / Ollama — free
-    else if m.contains("ollama") {
-        (0.0, 0.0)
-    }
     // Unknown — conservative estimate
     else {
         (1.0, 3.0)

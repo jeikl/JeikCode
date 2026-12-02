@@ -204,9 +204,8 @@ pub struct CodingAgentConfig {
     ///
     /// [`ReasoningPolicy::derive`]: jeikcode_capabilities::provider::ReasoningPolicy::derive
     pub reasoning_history: Option<String>,
-    /// Provider adapter kind: `"openai"` (default, OpenAI-compatible), `"claude"`
-    /// (Anthropic Messages API), or `"ollama"`. Selects which v2 provider adapter the
-    /// builder constructs — mirrors v1's `provider_type` dispatch. Empty/unknown ⇒ openai.
+    /// Provider adapter kind (`chat-completions`, `responses`, `anthropic`, `gemini`, or
+    /// legacy aliases such as `"openai"` / `"claude"`). Empty/unknown ⇒ OpenAI-compatible.
     pub provider_type: String,
     /// Extended-thinking toggle for the Anthropic adapter (`/think on|off`). `Some(true)`
     /// ⇒ `thinking: {type:"adaptive"}` on the wire. `None`/`Some(false)` ⇒ off. (v2 uses

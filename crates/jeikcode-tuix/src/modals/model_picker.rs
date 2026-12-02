@@ -612,7 +612,7 @@ mod tests {
             vec![
                 ("charlie", "openai", "gpt-4"),
                 ("alpha", "anthropic", "claude-3"),
-                ("bravo", "ollama", "qwen"),
+                ("bravo", "gemini", "gemini-2.5-flash"),
             ],
             "bravo",
         );

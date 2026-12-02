@@ -2695,7 +2695,7 @@ export async function deleteAccount(id: string): Promise<void> {
   }
 }
 
-/** POST /providers/upstream-models — 拉取 openai/anthropic/responses/gemini/ollama 上游模型列表。 */
+/** POST /providers/upstream-models — 拉取 chat-completions/responses/anthropic/gemini 上游模型列表。 */
 export async function fetchUpstreamModels(body: {
   protocol?: string;
   base_url?: string;

@@ -1,7 +1,7 @@
 //! Upstream model catalog for the `/provider` / `/modeladd` form.
 //!
-//! Hits the official list endpoint for each of the three chat protocols
-//! (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages) plus Ollama.
+//! Hits the official list endpoint for the four supported protocols
+//! (OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini).
 //! A failed request yields an empty list so the user can still type a model id.
 
 use std::time::Duration;
@@ -9,7 +9,7 @@ use std::time::Duration;
 /// Connection facts needed to list models on an account.
 #[derive(Clone, Debug)]
 pub struct UpstreamListSpec {
-    /// Wire protocol: `openai` / `responses` / `anthropic` / `claude` / `gemini` / `ollama`.
+    /// Wire protocol: `chat-completions` / `responses` / `anthropic` / `gemini` (plus legacy aliases).
     pub protocol: String,
     pub base_url: String,
     pub api_key: String,
@@ -23,7 +23,7 @@ pub fn models_endpoint(protocol: &str, base_url: &str) -> String {
     jeikcode_config::config::provider_preset::models_endpoint(protocol, base_url)
 }
 
-/// Parse OpenAI `{data:[{id}]}`, Anthropic `{data:[{id}]}`, or Ollama `{models:[{name}]}`.
+/// Parse OpenAI / Anthropic `{data:[{id}]}` or Gemini `{models:[{name}]}`.
 pub fn parse_model_ids(body: &str) -> Vec<String> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
@@ -67,6 +67,8 @@ fn normalize_listed_model_id(id: &str) -> String {
 
 /// GET the catalog. Any transport/HTTP/parse failure is `Err` — callers empty the list.
 pub async fn fetch_upstream_model_ids(spec: UpstreamListSpec) -> Result<Vec<String>, String> {
+    jeikcode_config::config::provider_preset::validate_supported_protocol(&spec.protocol)
+        .map_err(str::to_string)?;
     if spec.base_url.trim().is_empty() {
         return Err("no base_url".into());
     }
@@ -141,18 +143,6 @@ mod tests {
     }
 
     #[test]
-    fn ollama_uses_api_tags() {
-        assert_eq!(
-            models_endpoint("ollama", "http://127.0.0.1:11434"),
-            "http://127.0.0.1:11434/api/tags"
-        );
-        assert_eq!(
-            models_endpoint("ollama", "http://127.0.0.1:11434/v1"),
-            "http://127.0.0.1:11434/api/tags"
-        );
-    }
-
-    #[test]
     fn gemini_lists_v1beta_models() {
         assert_eq!(
             models_endpoint("gemini", "https://generativelanguage.googleapis.com/v1beta"),
@@ -205,12 +195,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_ollama_names() {
+    fn parse_models_array_names() {
         let body = r#"{"models":[{"name":"llama3:8b","size":1},{"name":"qwen2:7b"}]}"#;
         assert_eq!(
             parse_model_ids(body),
             vec!["llama3:8b".to_string(), "qwen2:7b".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn removed_ollama_protocol_errors_explicitly() {
+        let err = fetch_upstream_model_ids(UpstreamListSpec {
+            protocol: "ollama".into(),
+            base_url: "http://127.0.0.1:8000".into(),
+            api_key: String::new(),
+            skip_tls_verify: false,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("removed"));
     }
 
     #[test]

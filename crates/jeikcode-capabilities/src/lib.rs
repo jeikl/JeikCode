@@ -14,8 +14,8 @@
 //! A downstream embedder pulls in only what it needs, so e.g. a build that only
 //! wants providers never compiles the (future) MCP/skills transitive deps:
 //!   - `provider` (default): real [`LlmProvider`](jeikcode_kernel::provider::LlmProvider)
-//!     adapters — OpenAI-compatible (GLM / DeepSeek / …), Anthropic Messages (Claude),
-//!     and Ollama native (`/api/chat`).
+//!     adapters — OpenAI-compatible (GLM / DeepSeek / …), OpenAI Responses,
+//!     Anthropic Messages (Claude), and Google Gemini.
 //!   - (future) `tools`, `mcp`, `skills`, `codeintel`.
 
 // Redirect `JEIKCODE_HOME` to a throwaway temp dir before libtest spawns any thread,

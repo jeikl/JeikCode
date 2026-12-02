@@ -234,6 +234,20 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
             format!("gestoppt: das Modell hat dasselbe Werkzeugaufrufmuster {rounds} Runden in Folge wiederholt").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("Rundenlimit ({cap}) erreicht; Werkzeugausführung gestoppt, um den Fortschritt und die nächsten Schritte zusammenzufassen.").into(),
+        Msg::ProviderStepType => {
+            "Typ? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "Typ? [{current}] (chat-completions / responses / anthropic / gemini, leer zum Beibehalten)"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "Unbekannter Typ. Wähle chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "Unbekannter Typ. Wähle chat-completions / responses / anthropic / gemini oder lass es leer."
+                .into()
+        }
         _ => super::en::en(msg),
     }
 }

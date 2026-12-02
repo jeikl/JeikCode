@@ -236,7 +236,7 @@ pub struct ProviderConfig {
 /// 1. Explicit `image_input` / `supports_vision` in config (`Some(true|false)`)
 /// 2. OpenAI-compatible / Anthropic Messages protocol → `false` (opt-in;
 ///    avoids pure-text gateways 400ing on accidental multimodal payloads)
-/// 3. Other provider types (e.g. ollama) → model-name heuristic
+/// 3. Gemini → `true`; other / unrecognized types → model-name heuristic
 ///
 /// When the main model accepts images, paste/send go straight to it and VL
 /// preprocessing is skipped — even if `vision_preprocessor_provider` is set.
@@ -602,7 +602,7 @@ impl ProviderConfig {
     ///    b. If it matches an existing environment variable name (e.g. `api_key = "MY_KEY_VAR"`), return its value.
     ///    c. Otherwise, return the configured string as a literal key.
     /// 2. If `api_key` is `None` or empty (or expanded to empty):
-    ///    a. Check provider-type specific environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_API_KEY`).
+    ///    a. Check provider-type specific environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`).
     ///    b. Check general environment variable `JEIKCODE_API_KEY`.
     pub fn resolved_api_key(&self) -> Option<String> {
         if let Some(key_str) = self.api_key.as_deref() {
@@ -629,7 +629,6 @@ impl ProviderConfig {
                 | super::provider_preset::ProviderType::Responses,
             ) => "OPENAI_API_KEY",
             Some(super::provider_preset::ProviderType::Anthropic) => "ANTHROPIC_API_KEY",
-            Some(super::provider_preset::ProviderType::Ollama) => "OLLAMA_API_KEY",
             Some(super::provider_preset::ProviderType::Gemini) => "GEMINI_API_KEY",
             None => "",
         };
@@ -723,7 +722,6 @@ fn default_context_window() -> usize {
 
 pub fn default_context_window_for(provider_type: &str) -> usize {
     match super::provider_preset::ProviderType::from_alias(provider_type) {
-        Some(super::provider_preset::ProviderType::Ollama) => 8000,
         Some(super::provider_preset::ProviderType::Gemini) => 1_048_576,
         _ => 128000,
     }
@@ -810,9 +808,9 @@ output_per_million = 0
 
     #[test]
     fn accepts_images_true_via_heuristic_on_known_vision_model() {
-        // Non-OpenAI/Anthropic types still use the model-name heuristic.
+        // Non-OpenAI/Anthropic types fall back to the model-name heuristic.
         let toml_str = r#"
-            type = "ollama"
+            type = "custom-vision-endpoint"
             model = "llava"
             api_key = "sk-test"
         "#;
@@ -891,9 +889,9 @@ output_per_million = 0
             "anthropic",
             "any-custom-model"
         ));
-        // Ollama falls back to the name heuristic.
-        assert!(!resolve_supports_vision(None, "ollama", "llama3"));
-        assert!(resolve_supports_vision(None, "ollama", "llava"));
+        // Unrecognized types fall back to the name heuristic.
+        assert!(!resolve_supports_vision(None, "custom-provider", "llama3"));
+        assert!(resolve_supports_vision(None, "custom-provider", "llava"));
     }
 
     #[test]
@@ -1409,6 +1407,6 @@ output_per_million = 0
         assert_eq!(default_context_window_for("GEMINI"), 1_048_576);
         assert_eq!(default_context_window_for("Gemini-Compatible"), 1_048_576);
         assert_eq!(default_context_window_for("chat-completions"), 128_000);
-        assert_eq!(default_context_window_for("OLLAMA"), 8_000);
+        assert_eq!(default_context_window_for("custom-provider"), 128_000);
     }
 }

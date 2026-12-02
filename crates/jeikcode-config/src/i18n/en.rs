@@ -179,9 +179,13 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderUpdated { name } =>
             format!("Updated \"{name}\".").into(),
         Msg::ProviderStepName => "Provider name?".into(),
-        Msg::ProviderStepType => "Type? (openai / claude / ollama)".into(),
-        Msg::ProviderStepTypeWithHint { current } =>
-            format!("Type? [{current}] (openai / claude / ollama, blank to keep)").into(),
+        Msg::ProviderStepType => {
+            "Type? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "Type? [{current}] (chat-completions / responses / anthropic / gemini, blank to keep)"
+        )
+        .into(),
         Msg::ProviderStepBaseUrl =>
             "Base URL? (e.g. https://api.deepseek.com/v1)".into(),
         Msg::ProviderStepBaseUrlWithHint { current } =>
@@ -210,10 +214,13 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "Pricing must be three finite non-negative numbers: input,output,cached-input.".into(),
         Msg::ProviderNameEmpty => "Name cannot be empty.".into(),
         Msg::ProviderBaseUrlEmpty => "Base URL cannot be empty.".into(),
-        Msg::ProviderUnknownType =>
-            "Unknown type. Choose openai / claude / ollama.".into(),
-        Msg::ProviderUnknownTypeEdit =>
-            "Unknown type. Choose openai / claude / ollama or leave blank.".into(),
+        Msg::ProviderUnknownType => {
+            "Unknown type. Choose chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "Unknown type. Choose chat-completions / responses / anthropic / gemini or leave blank."
+                .into()
+        }
         Msg::ProviderModelEmpty => "Model cannot be empty.".into(),
         Msg::ProviderEditKeep => "(keep)".into(),
         Msg::ProviderTypeInferred { type_name } =>

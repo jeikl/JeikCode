@@ -234,6 +234,20 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
             format!("تم الإيقاف: كرر النموذج نفس نمط استدعاءات الأدوات لمدة {rounds} جولات متتالية").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("تم بلوغ الحد الأقصى للجولات ({cap})؛ تم إيقاف استدعاء الأدوات لتلخيص التقدم والخطوات التالية.").into(),
+        Msg::ProviderStepType => {
+            "النوع؟ (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "النوع؟ [{current}] (chat-completions / responses / anthropic / gemini، اتركه فارغاً للإبقاء)"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "نوع غير معروف. اختر chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "نوع غير معروف. اختر chat-completions / responses / anthropic / gemini أو اتركه فارغاً."
+                .into()
+        }
         _ => super::en::en(msg),
     }
 }

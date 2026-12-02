@@ -234,6 +234,21 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
             format!("停止しました：モデルが {rounds} ラウンド連続で同じツール呼び出しパターンを繰り返しました").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("最大ラウンド上限（{cap} ラウンド）に達したため、ツール呼び出しを停止して進捗と次のステップを要約します。").into(),
+        Msg::ProviderStepType => {
+            "種類？（chat-completions / responses / anthropic / gemini）".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "種類？[{current}]（chat-completions / responses / anthropic / gemini、空欄で維持）"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "不明な種類です。chat-completions / responses / anthropic / gemini を選択してください。"
+                .into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "不明な種類です。chat-completions / responses / anthropic / gemini を選択するか空欄にしてください。"
+                .into()
+        }
         _ => super::en::en(msg),
     }
 }

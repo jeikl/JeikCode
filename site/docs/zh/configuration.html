@@ -121,11 +121,11 @@ context_window = 64000</code></pre>
           <tr><th>字段</th><th>类型</th><th>必填</th><th>说明</th></tr>
         </thead>
         <tbody>
-          <tr><td><code>type</code></td><td>string</td><td>是</td><td>provider 协议类型,目前支持 <code>openai</code>、<code>claude</code>、<code>ollama</code></td></tr>
-          <tr><td><code>api_key</code></td><td>string?</td><td>视情况</td><td>API Key。支持明文密钥、环境变量语法（如 <code>$MY_KEY</code> 或 <code>${MY_KEY:-default}</code>）、环境变量名（如 <code>MY_KEY</code>），或留空自动回退标准环境变量（如 <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code>）。<code>ollama</code> 可不填。OAuth 登录的 provider 不含此字段，token 从 <code>~/.jeikcode/auth.toml</code> 自动读取</td></tr>
+          <tr><td><code>type</code></td><td>string</td><td>是</td><td>provider 协议类型，支持 <code>chat-completions</code>、<code>responses</code>、<code>anthropic</code>、<code>gemini</code></td></tr>
+          <tr><td><code>api_key</code></td><td>string?</td><td>视情况</td><td>API Key。支持明文密钥、环境变量语法（如 <code>$MY_KEY</code> 或 <code>${MY_KEY:-default}</code>）、环境变量名（如 <code>MY_KEY</code>），或留空自动回退标准环境变量（如 <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code> / <code>GEMINI_API_KEY</code>）。OAuth 登录的 provider 不含此字段，token 从 <code>~/.jeikcode/auth.toml</code> 自动读取</td></tr>
           <tr><td><code>model</code></td><td>string</td><td>是</td><td>模型名,比如 <code>deepseek-chat</code>、<code>gpt-4o</code>、<code>claude-sonnet-4-6</code></td></tr>
-          <tr><td><code>base_url</code></td><td>string</td><td>是</td><td>API 基地址,需指向实际接口。例:<code>https://api.deepseek.com/v1</code>、<code>http://localhost:11434</code></td></tr>
-          <tr><td><code>context_window</code></td><td>integer</td><td>否</td><td>模型上下文窗口(tokens),默认 64000。<code>ollama</code> 默认 8000</td></tr>
+          <tr><td><code>base_url</code></td><td>string</td><td>是</td><td>API 基地址,需指向实际接口。例:<code>https://api.deepseek.com/v1</code>、<code>http://localhost:8000/v1</code></td></tr>
+          <tr><td><code>context_window</code></td><td>integer</td><td>否</td><td>模型上下文窗口(tokens),默认 128000（<code>gemini</code> 默认 1048576）</td></tr>
           <tr><td><code>max_tokens</code></td><td>integer?</td><td>否</td><td>单次响应的最大输出 token 数。留空则使用 <code>context_window / 4</code></td></tr>
           <tr><td><code>system_prompt</code></td><td>string?</td><td>否</td><td>覆盖默认系统提示。大多数场景不需要</td></tr>
           <tr><td><code>user_agent</code></td><td>string?</td><td>否</td><td>覆盖 HTTP 请求的 User-Agent,当上游接口屏蔽通用 UA 时使用</td></tr>
@@ -153,7 +153,7 @@ api_key = "ANTHROPIC_API_KEY" # 自动从环境变量 ANTHROPIC_API_KEY 中读�
           <ul>
             <li><code>openai</code> / <code>openai-compat</code>：读取 <code>OPENAI_API_KEY</code></li>
             <li><code>claude</code> / <code>anthropic</code>：读取 <code>ANTHROPIC_API_KEY</code></li>
-            <li><code>ollama</code>：读取 <code>OLLAMA_API_KEY</code></li>
+            <li><code>gemini</code>：读取 <code>GEMINI_API_KEY</code></li>
             <li>通用后备：读取 <code>JEIKCODE_API_KEY</code></li>
           </ul>
         </li>
@@ -232,17 +232,6 @@ api_key = "sk-..."
 model = "Qwen/Qwen2.5-72B-Instruct"
 base_url = "https://api.siliconflow.cn/v1"</code></pre>
 
-      <h3>Ollama(本地)</h3>
-      <pre><code>[providers.ollama]
-type = "ollama"
-model = "llama3.2"
-base_url = "http://localhost:11434"
-context_window = 8000</code></pre>
-      <div class="callout callout-warn">
-        <strong>注意</strong>
-        <p>Ollama 模型 function calling 的兼容性参差不齐,弱一些的本地模型可能无法稳定触发工具调用。建议优先尝试 Qwen2.5 / Llama3.2 的 Instruct 版本。</p>
-      </div>
-
       <h2>多 provider 与快速切换</h2>
       <p>配置文件允许同时存在任意数量的 provider:</p>
       <pre><code>default_provider = "claude"
@@ -259,9 +248,9 @@ model = "deepseek-chat"
 base_url = "https://api.deepseek.com/v1"
 
 [providers.local]
-type = "ollama"
+type = "chat-completions"
 model = "qwen2.5:14b"
-base_url = "http://localhost:11434"</code></pre>
+base_url = "http://localhost:8000/v1"</code></pre>
       <p>在 TUI 中用 <code>/provider</code> 管理供应商账号和账号下的模型；内置预设会自动填好协议与 Base URL，包括 JeikCode、TaoToken 等，也可以选择“自定义”。用 <code>/model</code> 切换当前会话，并把所选模型保存为后续新会话的默认值；其他已经打开的会话不变。命令行启动时也支持一次性覆盖:</p>
       <pre><code>jeikcode --provider deepseek --model deepseek-reasoner</code></pre>
 

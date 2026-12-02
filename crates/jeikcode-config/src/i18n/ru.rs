@@ -234,6 +234,20 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
             format!("остановлено: модель повторяла один и тот же шаблон вызовов инструментов {rounds} раундов подряд").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("Достигнут лимит раундов ({cap}); вызовы инструментов остановлены для подведения итогов и следующих шагов.").into(),
+        Msg::ProviderStepType => {
+            "Тип? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "Тип? [{current}] (chat-completions / responses / anthropic / gemini, пусто — без изменений)"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "Неизвестный тип. Выберите chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "Неизвестный тип. Выберите chat-completions / responses / anthropic / gemini или оставьте пустым."
+                .into()
+        }
         _ => super::en::en(msg),
     }
 }

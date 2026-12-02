@@ -1,7 +1,7 @@
 //! Real `LlmProvider` adapters (L1).
 //!
 //! The kernel's [`LlmProvider`](jeikcode_kernel::provider::LlmProvider) trait is the
-//! seam; these types implement it against real backends. Five adapters live here:
+//! seam; these types implement it against real backends. Four adapters live here:
 //!   - [`OpenAiCompatProvider`] — the **OpenAI-compatible** chat/completions surface
 //!     (GLM / DeepSeek / any OpenAI-shaped endpoint);
 //!   - [`ResponsesProvider`] — the **OpenAI Responses API** (`/v1/responses`), including
@@ -9,8 +9,7 @@
 //!   - [`AnthropicProvider`] — the **Anthropic Messages API** (`/v1/messages`, Claude),
 //!     including the signed extended-thinking round-trip;
 //!   - [`GeminiProvider`] — the **Google Gemini** `generateContent` /
-//!     `streamGenerateContent` surface (`thoughtSignature` + `thinkingConfig`);
-//!   - [`OllamaProvider`] — the **Ollama native** `/api/chat` (local models, NDJSON).
+//!     `streamGenerateContent` surface (`thoughtSignature` + `thinkingConfig`).
 //!
 //! Division of labour (mechanism vs policy):
 //!   - the kernel owns the *mechanism* — neutral `Message`/`StreamEvent`/`ChatOptions`
@@ -21,7 +20,6 @@
 
 mod anthropic;
 mod gemini;
-mod ollama;
 mod openai_compat;
 mod pricing_catalog;
 mod reasoning;
@@ -43,7 +41,7 @@ pub fn is_jeikcode_gateway(_base_url: &str) -> bool {
 /// Attach the product's OWN brand session headers to an outgoing provider request.
 ///
 /// One definition shared by EVERY transport (openai-compatible, responses,
-/// anthropic, gemini, ollama): a gateway pins/reuses a conversation by this id,
+/// anthropic, gemini): a gateway pins/reuses a conversation by this id,
 /// so a probe must send the same headers a real chat does. Keeping it in one
 /// place means a new protocol can never silently drop the session header, and
 /// only the product's own brand is advertised. Empty id ⇒ omitted (sub-agent /
@@ -88,7 +86,6 @@ pub(crate) async fn handle_open_transport_retry(
     Ok(true)
 }
 pub use gemini::{model_supports_thinking, GeminiConfig, GeminiProvider};
-pub use ollama::{OllamaConfig, OllamaProvider};
 pub use openai_compat::{
     effort_control_applicable, model_suggests_vision, reason_effort_applicable,
     resolve_wire_effort, OpenAiCompatConfig, OpenAiCompatProvider,
@@ -170,9 +167,8 @@ fn wire_dump_to(dir: &std::path::Path, model: &str, body: &Value) {
 /// The kernel's neutral history can carry SEVERAL `Role::System` messages (persona +
 /// `memory.md` + any future capability), but many OpenAI-compatible models / chat
 /// templates accept only a SINGLE system message — extra ones are rejected outright or
-/// silently honor just the first (dropping memory). Both `role:"system"`-on-the-wire
-/// adapters (OpenAI-compatible and Ollama) route their `Role::System` arm through here so
-/// a model never sees more than one. (The Anthropic adapter instead lifts+joins all System
+/// silently honor just the first (dropping memory). The OpenAI-compatible adapter
+/// routes its `Role::System` arm through here so a model never sees more than one. (The Anthropic adapter instead lifts+joins all System
 /// messages into the top-level `system` field — same guarantee, different wire shape.)
 ///
 /// Coalescing is over CONSECUTIVE system entries only; in practice every System message is
@@ -243,7 +239,7 @@ pub(crate) fn strip_tool_result_diff_for_model(text: &str) -> std::borrow::Cow<'
 /// Map an HTTP error status to a plain-language headline so the TUI shows the
 /// *cause*, not a bare `HTTP 401:` (which, when the server returns an empty
 /// body, carried no hint at all). Shared by every provider protocol
-/// (openai-compat, Anthropic/Claude, ollama, …) so the wording stays consistent
+/// (openai-compat, Responses, Anthropic/Claude, Gemini) so the wording stays consistent
 /// regardless of which wire format hit the error.
 ///
 /// 401/402 get a headline, and for those the provider's raw `detail` is
@@ -410,38 +406,163 @@ pub(crate) fn should_downgrade_same_host_raw(err: &jeikcode_kernel::stream::Prov
         && !err.is_auth_or_non_compat_client_error()
 }
 
-/// 会话级协议适配记忆（按 `(session_id, provider_scope)` 隔离保存）。
-/// 同一会话内来回切换模型重建 Provider 时，通过 `bind_session_id` 自动恢复已学到的
+/// 会话级协议适配记忆（按 `(session_id, provider_scope)` 隔离保存，并持久化到 `$JEIKCODE_HOME/session-compat/`）。
+/// 同一会话内来回切换模型重建 Provider 或重启进程后，通过 `bind_session_id` 自动恢复已学到的
 /// 后端兼容偏好（无需跨实例广播，也不会污染其他会话）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SessionCompatProfile {
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionCompatProfile {
+    #[serde(default, skip_serializing_if = "is_false")]
     pub responses_strict_unsupported: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub responses_foreign_sig_passthrough: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub gemini_omit_call_ids: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gemini_tool_sig_bypass: Option<jeikcode_kernel::provider::ToolSignatureBypassMode>,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub same_host_raw_downgraded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chat_effort_unsupported: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub chat_max_tokens_field_override: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chat_stream_usage_unsupported: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chat_strict_unsupported: bool,
+    /// 预留给新增厂商/定制适配器的通用扩展槽，按自定义键持久化任意兼容偏好。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_flags: BTreeMap<String, Value>,
 }
 
-fn session_compat_store(
-) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), SessionCompatProfile>> {
-    static STORE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(String, String), SessionCompatProfile>>,
-    > = std::sync::OnceLock::new();
-    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+impl SessionCompatProfile {
+    /// 读取自定义扩展兼容开关或配置值。
+    pub fn custom_flag(&self, key: &str) -> Option<&Value> {
+        self.custom_flags.get(key)
+    }
+
+    /// 写入自定义扩展兼容开关或配置值；传入 `Value::Null` 视为清除该键。
+    pub fn set_custom_flag(&mut self, key: impl Into<String>, value: Value) {
+        let key = key.into();
+        if value.is_null() {
+            self.custom_flags.remove(&key);
+        } else {
+            self.custom_flags.insert(key, value);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Default)]
+struct SessionCompatCache {
+    profiles: HashMap<(String, String), SessionCompatProfile>,
+    loaded_sessions: HashSet<String>,
+}
+
+fn session_compat_store() -> &'static std::sync::Mutex<SessionCompatCache> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<SessionCompatCache>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(SessionCompatCache::default()))
 }
 
 const MAX_SESSION_COMPAT_ENTRIES: usize = 2048;
 
-pub(crate) fn load_session_compat(session_id: &str, scope: &str) -> Option<SessionCompatProfile> {
+fn session_compat_dir() -> std::path::PathBuf {
+    crate::paths::config_dir().join("session-compat")
+}
+
+fn session_compat_file_path(dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    let prefix: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let label = if prefix.is_empty() {
+        "session"
+    } else {
+        prefix.as_str()
+    };
+    let hash = fnv1a_64(session_id, 0);
+    dir.join(format!("{label}-{hash:016x}.json"))
+}
+
+fn ensure_session_loaded(cache: &mut SessionCompatCache, dir: &std::path::Path, sid: &str) {
+    if cache.loaded_sessions.contains(sid) {
+        return;
+    }
+    let path = session_compat_file_path(dir, sid);
+    if let Ok(raw) = std::fs::read(&path) {
+        if let Ok(map) = serde_json::from_slice::<BTreeMap<String, SessionCompatProfile>>(&raw) {
+            if cache.profiles.len().saturating_add(map.len()) >= MAX_SESSION_COMPAT_ENTRIES {
+                cache.profiles.clear();
+                cache.loaded_sessions.clear();
+            }
+            for (scope, profile) in map {
+                if !profile.is_empty() {
+                    cache.profiles.insert((sid.to_string(), scope), profile);
+                }
+            }
+        }
+    }
+    cache.loaded_sessions.insert(sid.to_string());
+}
+
+fn persist_session_entries(cache: &SessionCompatCache, dir: &std::path::Path, sid: &str) {
+    let entries: BTreeMap<String, SessionCompatProfile> = cache
+        .profiles
+        .iter()
+        .filter(|((s, _), profile)| s == sid && !profile.is_empty())
+        .map(|((_, scope), profile)| (scope.clone(), profile.clone()))
+        .collect();
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(session_compat_file_path(dir, sid));
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(&entries) else {
+        return;
+    };
+    let path = session_compat_file_path(dir, sid);
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
+        use std::io::Write;
+        if tmp.write_all(&bytes).is_ok() && tmp.as_file_mut().sync_all().is_ok() {
+            let _ = tmp.persist(&path);
+        }
+    }
+}
+
+fn load_session_compat_in(
+    cache: &mut SessionCompatCache,
+    dir: &std::path::Path,
+    session_id: &str,
+    scope: &str,
+) -> Option<SessionCompatProfile> {
     let sid = session_id.trim();
     if sid.is_empty() {
         return None;
     }
-    let guard = session_compat_store().lock().ok()?;
-    guard.get(&(sid.to_string(), scope.to_string())).copied()
+    ensure_session_loaded(cache, dir, sid);
+    cache
+        .profiles
+        .get(&(sid.to_string(), scope.to_string()))
+        .cloned()
 }
 
-pub(crate) fn update_session_compat(
+fn update_session_compat_in(
+    cache: &mut SessionCompatCache,
+    dir: &std::path::Path,
     session_id: &str,
     scope: &str,
     f: impl FnOnce(&mut SessionCompatProfile),
@@ -450,15 +571,53 @@ pub(crate) fn update_session_compat(
     if sid.is_empty() {
         return;
     }
+    ensure_session_loaded(cache, dir, sid);
+    let key = (sid.to_string(), scope.to_string());
+    if cache.profiles.len() >= MAX_SESSION_COMPAT_ENTRIES && !cache.profiles.contains_key(&key) {
+        cache.profiles.clear();
+        cache.loaded_sessions.clear();
+        ensure_session_loaded(cache, dir, sid);
+    }
+    let mut updated = cache.profiles.get(&key).cloned().unwrap_or_default();
+    let before = updated.clone();
+    f(&mut updated);
+    if updated == before {
+        return;
+    }
+    if updated.is_empty() {
+        cache.profiles.remove(&key);
+    } else {
+        cache.profiles.insert(key, updated);
+    }
+    persist_session_entries(cache, dir, sid);
+}
+
+/// 读取指定 `(session_id, scope)` 已记忆的后端兼容画像（先查内存缓存，缺失时按需从磁盘加载）。
+pub fn load_session_compat(session_id: &str, scope: &str) -> Option<SessionCompatProfile> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let dir = session_compat_dir();
+    let mut guard = session_compat_store().lock().ok()?;
+    load_session_compat_in(&mut guard, &dir, sid, scope)
+}
+
+/// 更新指定 `(session_id, scope)` 的后端兼容画像；仅在画像实际发生变化时原子落盘。
+pub fn update_session_compat(
+    session_id: &str,
+    scope: &str,
+    f: impl FnOnce(&mut SessionCompatProfile),
+) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let dir = session_compat_dir();
     let Ok(mut guard) = session_compat_store().lock() else {
         return;
     };
-    let key = (sid.to_string(), scope.to_string());
-    if guard.len() >= MAX_SESSION_COMPAT_ENTRIES && !guard.contains_key(&key) {
-        guard.clear();
-    }
-    let entry = guard.entry(key).or_default();
-    f(entry);
+    update_session_compat_in(&mut guard, &dir, sid, scope, f);
 }
 
 /// 幂等拼接协议端点路径，避免网关 `base_url` 已自带 `/chat/completions` 或 `/responses` 时重复拼接，
@@ -1367,5 +1526,69 @@ mod l1_shared_compat_tests {
             "chat:https://other.example.com/v1::model-b",
             Some("https://other.example.com/v1")
         ));
+    }
+
+    #[test]
+    fn session_compat_profile_persists_to_disk_and_reloads_on_cold_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache1 = SessionCompatCache::default();
+
+        update_session_compat_in(&mut cache1, dir.path(), "sess-disk-1", "chat:a::m1", |p| {
+            p.same_host_raw_downgraded = true;
+            p.chat_effort_unsupported = true;
+            p.chat_max_tokens_field_override = 2;
+            p.chat_stream_usage_unsupported = true;
+            p.chat_strict_unsupported = true;
+            p.set_custom_flag("vendor_quirk", json!("no_top_p"));
+        });
+        update_session_compat_in(
+            &mut cache1,
+            dir.path(),
+            "sess-disk-1",
+            "gemini:g::m2",
+            |p| {
+                p.gemini_omit_call_ids = true;
+                p.gemini_tool_sig_bypass =
+                    Some(jeikcode_kernel::provider::ToolSignatureBypassMode::PlainSentinel);
+            },
+        );
+
+        // Simulate daemon / CLI restart with a fresh empty RAM cache reading the same directory.
+        let mut cache2 = SessionCompatCache::default();
+        let chat = load_session_compat_in(&mut cache2, dir.path(), "sess-disk-1", "chat:a::m1")
+            .expect("chat profile should reload from disk");
+        assert!(chat.same_host_raw_downgraded);
+        assert!(chat.chat_effort_unsupported);
+        assert_eq!(chat.chat_max_tokens_field_override, 2);
+        assert!(chat.chat_stream_usage_unsupported);
+        assert!(chat.chat_strict_unsupported);
+        assert_eq!(chat.custom_flag("vendor_quirk"), Some(&json!("no_top_p")));
+
+        let gem = load_session_compat_in(&mut cache2, dir.path(), "sess-disk-1", "gemini:g::m2")
+            .expect("gemini profile should reload from disk");
+        assert!(gem.gemini_omit_call_ids);
+        assert_eq!(
+            gem.gemini_tool_sig_bypass,
+            Some(jeikcode_kernel::provider::ToolSignatureBypassMode::PlainSentinel)
+        );
+        assert!(
+            load_session_compat_in(&mut cache2, dir.path(), "sess-other", "chat:a::m1").is_none()
+        );
+
+        // Clearing custom flag persists cleanly too.
+        update_session_compat_in(&mut cache2, dir.path(), "sess-disk-1", "chat:a::m1", |p| {
+            p.set_custom_flag("vendor_quirk", Value::Null);
+        });
+        let mut cache3 = SessionCompatCache::default();
+        let reloaded =
+            load_session_compat_in(&mut cache3, dir.path(), "sess-disk-1", "chat:a::m1").unwrap();
+        assert!(reloaded.custom_flag("vendor_quirk").is_none());
+
+        // Path-traversal & delimiter characters never escape dir or collide.
+        let p_colon = session_compat_file_path(dir.path(), "../evil/sess:1");
+        let p_under = session_compat_file_path(dir.path(), "../evil/sess_1");
+        assert_eq!(p_colon.parent(), Some(dir.path()));
+        assert_eq!(p_under.parent(), Some(dir.path()));
+        assert_ne!(p_colon, p_under);
     }
 }

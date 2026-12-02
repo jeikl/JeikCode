@@ -766,7 +766,6 @@ impl ProviderPanel {
                         | "anthropic-compatible"
                         | "responses-compatible"
                         | "gemini-compatible"
-                        | "ollama"
                 )
                 || ids.iter().any(|i| i == p.id)
             {
@@ -2687,8 +2686,6 @@ mod tests {
         // A preset without a default endpoint (nothing to dispatch against) is
         // not listed either.
         assert!(!ids.contains(&"xiaomi-mimo".to_string()));
-        // Ollama 不再在 TUI 展示未配置的快捷行（仅当用户已有持久化配置时保留编辑）。
-        assert!(!ids.contains(&"ollama".to_string()));
         // A keyed preset vendor prompts for a key when you add its first model.
         assert!(account_needs_key(&cfg, "deepseek"));
     }

@@ -254,6 +254,19 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             format!("已停止：模型連續 {rounds} 輪重複相同的工具呼叫模式").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("已達到最大輪次上限（{cap} 輪）；已停止呼叫工具並產生進度總結與後續建議。").into(),
+        Msg::ProviderStepType => {
+            "類型？（chat-completions / responses / anthropic / gemini）".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "類型？[{current}]（chat-completions / responses / anthropic / gemini，留空保持不變）"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "未知類型。請選擇 chat-completions / responses / anthropic / gemini。".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "未知類型。請選擇 chat-completions / responses / anthropic / gemini 或留空。".into()
+        }
         _ => super::zh_cn::zh_cn(msg),
     }
 }

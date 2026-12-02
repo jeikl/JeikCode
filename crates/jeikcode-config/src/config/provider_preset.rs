@@ -18,7 +18,6 @@
 pub enum ProviderType {
     OpenAi,
     Anthropic,
-    Ollama,
     Responses,
     Gemini,
 }
@@ -29,7 +28,6 @@ impl ProviderType {
         match self {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
-            Self::Ollama => "ollama",
             Self::Responses => "responses",
             Self::Gemini => "gemini",
         }
@@ -42,7 +40,6 @@ impl ProviderType {
             Self::Responses => "responses",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
-            Self::Ollama => "ollama",
         }
     }
 
@@ -80,13 +77,29 @@ impl ProviderType {
             | "google-gemini"
             | "google_gemini"
             | "gemini-generatecontent" => Some(Self::Gemini),
-            "ollama" => Some(Self::Ollama),
             _ => None,
         }
     }
 }
 
-/// 将请求或配置中的协议字段规范化为新配置标准写法；内置厂商预设（如 `deepseek`、`openai`、`ollama`）保持原样。
+/// 判断协议名是否为已移除的 Ollama 协议（不区分大小写）。
+pub fn is_removed_ollama_protocol(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "ollama" | "ollama-compatible" | "ollama_compatible" | "ollama-compat"
+    )
+}
+
+/// 校验协议名是否有效：若命中已移除的 Ollama 协议则显式返回错误。
+pub fn validate_supported_protocol(raw: &str) -> Result<(), &'static str> {
+    if is_removed_ollama_protocol(raw) {
+        Err("The ollama protocol has been removed; please switch to chat-completions, responses, anthropic, or gemini (e.g. OpenAI-compatible /v1).")
+    } else {
+        Ok(())
+    }
+}
+
+/// 将请求或配置中的协议字段规范化为新配置标准写法；内置厂商预设（如 `deepseek`、`openai`）保持原样。
 pub fn canonical_protocol_for_persistence(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -217,13 +230,6 @@ pub fn normalize_gemini_base_url(base_url: &str) -> String {
 pub fn models_endpoint(protocol: &str, base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     match ProviderType::from_alias(protocol) {
-        Some(ProviderType::Ollama) => {
-            let origin = base
-                .strip_suffix("/v1")
-                .unwrap_or(base)
-                .trim_end_matches('/');
-            format!("{origin}/api/tags")
-        }
         Some(ProviderType::Gemini) => {
             if ends_with_api_version(base) {
                 format!("{base}/models")
@@ -441,15 +447,6 @@ pub const PRESETS: &[ProviderPreset] = &[
         model_source: ModelSource::Manual,
     },
     GEMINI,
-    ProviderPreset {
-        id: "ollama",
-        display_name: "Ollama",
-        provider_type: ProviderType::Ollama,
-        default_base_url: Some("http://localhost:11434"),
-        auth_kind: AuthKind::None,
-        api_key_env: None,
-        model_source: ModelSource::DiscoveryApi,
-    },
     OPENAI_COMPATIBLE,
     ANTHROPIC_COMPATIBLE,
     RESPONSES_COMPATIBLE,
@@ -517,13 +514,13 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// The curated vendor set (14 vendors + 4 generic compatible presets) must
+    /// The curated vendor set (13 vendors + 4 generic compatible presets) must
     /// all be present and resolvable by id.
     #[test]
     fn registry_covers_the_curated_vendors() {
         assert!(
-            PRESETS.len() >= 18,
-            "expected the curated vendor set (>=18), got {}",
+            PRESETS.len() >= 17,
+            "expected the curated vendor set (>=17), got {}",
             PRESETS.len()
         );
         for id in [
@@ -540,7 +537,6 @@ mod tests {
             "openai",
             "anthropic",
             "gemini",
-            "ollama",
             "openai-compatible",
             "anthropic-compatible",
             "responses-compatible",
@@ -548,6 +544,7 @@ mod tests {
         ] {
             assert!(preset(id).is_some(), "missing preset: {id}");
         }
+        assert!(preset("ollama").is_none());
     }
 
     #[test]
@@ -598,12 +595,8 @@ mod tests {
                     p.id
                 );
             }
-            // Ollama is keyless local; every hosted vendor here uses an API key
-            // (OAuth presets are deferred with GitHub Copilot).
-            match p.provider_type {
-                ProviderType::Ollama => assert_eq!(p.auth_kind, AuthKind::None, "{}", p.id),
-                _ => assert_eq!(p.auth_kind, AuthKind::ApiKey, "{}", p.id),
-            }
+            // Every curated and compatible vendor uses an API key (OAuth presets are deferred).
+            assert_eq!(p.auth_kind, AuthKind::ApiKey, "{}", p.id);
         }
     }
 
@@ -710,10 +703,10 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            ProviderType::from_alias("OLLAMA"),
-            Some(ProviderType::Ollama)
-        );
+        assert_eq!(ProviderType::from_alias("OLLAMA"), None);
+        assert!(validate_supported_protocol("ollama").is_err());
+        assert!(validate_supported_protocol("OLLAMA").is_err());
+        assert!(validate_supported_protocol("chat-completions").is_ok());
         assert_eq!(
             canonical_protocol_for_persistence("CHAT"),
             "chat-completions"

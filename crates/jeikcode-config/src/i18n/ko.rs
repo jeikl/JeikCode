@@ -234,6 +234,21 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
             format!("중지됨: 모델이 {rounds}라운드 연속으로 동일한 도구 호출 패턴을 반복했습니다").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("최대 라운드 한도({cap}라운드)에 도달하여 도구 호출을 중단하고 진행 상황과 다음 단계를 요약합니다.").into(),
+        Msg::ProviderStepType => {
+            "유형? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "유형? [{current}] (chat-completions / responses / anthropic / gemini, 비워 두면 유지)"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "알 수 없는 유형입니다. chat-completions / responses / anthropic / gemini 중 선택하세요."
+                .into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "알 수 없는 유형입니다. chat-completions / responses / anthropic / gemini 중 선택하거나 비워 두세요."
+                .into()
+        }
         _ => super::en::en(msg),
     }
 }
