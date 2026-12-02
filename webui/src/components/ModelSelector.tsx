@@ -140,6 +140,9 @@ export function ModelSelector({
   const [budgetChecked, setBudgetChecked] = useState<Record<string, boolean>>({});
   // 思考强度每一项输入的自定义预算数值
   const [budgetInputs, setBudgetInputs] = useState<Record<string, number>>({});
+  // 防止切换勾选触发 number 输入框失焦提交竞态，并按序号忽略过期请求回滚
+  const suppressBudgetBlurRef = useRef(false);
+  const effortRequestSeqRef = useRef(0);
 
   // 批量并发探活状态与结果缓存
   const [probingProviders, setProbingProviders] = useState<Set<string>>(new Set());
@@ -542,6 +545,7 @@ export function ModelSelector({
   ) => {
     const prevEffort = effort;
     const prevBudget = activeBudget;
+    const reqSeq = ++effortRequestSeqRef.current;
     setEffortOverride(lvl);
     if (lvl === 'off' || lvl === null || clearBudget) {
       setBudgetOverride(null);
@@ -563,6 +567,7 @@ export function ModelSelector({
         clearBudget,
         sessionId,
       ).catch((err) => {
+        if (reqSeq !== effortRequestSeqRef.current) return;
         setEffortOverride(prevEffort);
         setBudgetOverride(prevBudget);
         onEffortChange?.(prevEffort, prevBudget);
@@ -571,9 +576,9 @@ export function ModelSelector({
     }
   };
 
-  const handleToggleBudgetCheck = (lvl: string, e: MouseEvent) => {
-    e.stopPropagation();
-    const nextChecked = !budgetChecked[lvl];
+  // 由 <input type="checkbox"> 的 onChange 唯一触发，避免放在外层 <label> onClick 时因浏览器转发点击而二次反转状态。
+  const handleToggleBudgetCheck = (lvl: string, nextChecked: boolean) => {
+    suppressBudgetBlurRef.current = false;
     if (nextChecked) {
       // 勾选预算：独占勾选当前等级，并填入计算机二进制默认值，同时支持用户在弹出框中手动输入
       const defaultVal = DEFAULT_EFFORT_BUDGETS[lvl] || 16384;
@@ -597,11 +602,15 @@ export function ModelSelector({
   };
 
   const handleBudgetInputCommit = (lvl: string, overrideVal?: number) => {
+    if (!budgetChecked[lvl]) return;
     const defaultVal = DEFAULT_EFFORT_BUDGETS[lvl] || 16384;
     const budgetVal =
       overrideVal !== undefined
         ? overrideVal
         : (budgetInputs[lvl] !== undefined ? budgetInputs[lvl] : defaultVal);
+    if (budgetVal === activeBudget && effort?.toLowerCase() === lvl.toLowerCase()) {
+      return;
+    }
     handleSelectEffort(lvl, budgetVal, false, true);
   };
 
@@ -651,13 +660,23 @@ export function ModelSelector({
                 <label
                   class={'effort-budget-checkbox-label' + (isChecked ? ' checked' : '')}
                   title={t('effort.budgetTooltip')}
-                  onClick={(e) => handleToggleBudgetCheck(o.val!, e)}
+                  onMouseDown={() => {
+                    if (isChecked) {
+                      suppressBudgetBlurRef.current = true;
+                      setTimeout(() => {
+                        suppressBudgetBlurRef.current = false;
+                      }, 0);
+                    }
+                  }}
+                  onClick={(e) => e.stopPropagation()}
                 >
                   <input
                     type="checkbox"
                     class="effort-budget-checkbox"
                     checked={isChecked}
-                    onChange={() => {}}
+                    onChange={(e) =>
+                      handleToggleBudgetCheck(o.val!, (e.target as HTMLInputElement).checked)
+                    }
                   />
                   <span class="effort-budget-tag">{t('effort.budget')}</span>
                 </label>
@@ -685,6 +704,10 @@ export function ModelSelector({
                         }
                       }}
                       onBlur={(e) => {
+                        if (suppressBudgetBlurRef.current) {
+                          suppressBudgetBlurRef.current = false;
+                          return;
+                        }
                         const raw = (e.target as HTMLInputElement).value;
                         const num = parseInt(raw, 10);
                         const val = isNaN(num) || num < 0 ? 0 : num;
