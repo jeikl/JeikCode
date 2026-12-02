@@ -12,6 +12,7 @@ import { isLoopbackHost, parseFilePathAndLines } from '../lib/displayPath';
 import { revealInFileExplorer, revealInFileExplorerWithFallback, openFileWithOs } from '../api';
 import { morphMarkdownRoot, stampEnhancedTableSnapshots } from '../lib/markdownMorph';
 import { getPageZoom } from '../lib/pageZoom';
+import { shouldDismissPopoverOnScroll } from '../lib/scrollDismiss';
 import {
   isFilePathSnippet,
   isLikelyDirPath,
@@ -739,17 +740,22 @@ export function Markdown({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setFileBadgeMenu(null);
     };
+    const onScroll = (e: Event) => {
+      if (shouldDismissPopoverOnScroll(e.target, rootRef.current)) {
+        close();
+      }
+    };
     window.addEventListener('click', close);
     window.addEventListener('contextmenu', close);
     window.addEventListener('keydown', onKey);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', close);
     window.addEventListener('jeikcode:zoom_change', close);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('contextmenu', close);
       window.removeEventListener('keydown', onKey);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', close);
       window.removeEventListener('jeikcode:zoom_change', close);
     };

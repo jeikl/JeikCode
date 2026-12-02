@@ -18,6 +18,7 @@ import { resolvePendingAfterDecision } from './lib/pendingPermission';
 import { ToastHost, showToast } from './components/Toast';
 import { ConfirmModalHost } from './components/ConfirmDialog';
 import { parseFilePathAndLines } from './lib/displayPath';
+import { shouldDismissPopoverOnScroll } from './lib/scrollDismiss';
 import { dropEditorTabSnapshot, mainEditorStateKey } from './lib/editorTabState';
 import {
   resolveNewSessionProjectHash,
@@ -840,13 +841,18 @@ export function App() {
         setHeaderMenuOpen(false);
       }
     };
+    const onScroll = (e: Event) => {
+      if (shouldDismissPopoverOnScroll(e.target, headerMenuRef.current, headerMenuRef.current)) {
+        close();
+      }
+    };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [headerMenuOpen]);
 
