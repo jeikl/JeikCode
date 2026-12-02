@@ -42,6 +42,7 @@ pub mod legacy_convert;
 pub mod live_hub;
 pub mod logging;
 pub mod native_live;
+mod provider_activity;
 pub mod remote_tls;
 mod runtime_host;
 mod shell_open;
@@ -171,6 +172,10 @@ pub(crate) struct AccountInfo {
     pub base_url: Option<String>,
     pub has_api_key: bool,
     pub skip_tls_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// Sanitized provider view (no api_key).
@@ -203,6 +208,10 @@ pub(crate) struct ProviderInfo {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// Create a structured JSON error response.
@@ -13791,6 +13800,12 @@ pub struct ModelInfo {
     /// Model's configured max output tokens cap, if set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
+    /// 最近活跃时间戳（毫秒，未记录时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    /// 最近添加时间戳（毫秒，未记录时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// Build the `/models` list from the UNIFIED model catalog (`logical_models`)
@@ -13801,13 +13816,14 @@ pub struct ModelInfo {
 fn models_from_config(config: &Config) -> Vec<ModelInfo> {
     let default_selection = config.effective_model_selection().unwrap_or_default();
     let logical_models = config.logical_models();
-    let mut ids: Vec<String> = logical_models.keys().cloned().collect();
-    ids.sort();
-    ids.iter()
+    let activity = crate::provider_activity::snapshot();
+    let mut models: Vec<ModelInfo> = logical_models
+        .keys()
         .filter_map(|id| {
             let model_entry = logical_models.get(id);
             let account = model_entry.map(|m| m.account.clone());
             let display_name = model_entry.and_then(|m| m.display_name.clone());
+            let (last_used_at, created_at) = crate::provider_activity::model_times(&activity, id);
             config.provider_config_for_selection(id).map(|p| ModelInfo {
                 provider: id.clone(),
                 display_name,
@@ -13826,9 +13842,24 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
                 context_window: Some(p.context_window).filter(|w| *w > 0),
                 thinking_budget: p.thinking_budget,
                 max_tokens: p.max_tokens,
+                last_used_at,
+                created_at,
             })
         })
-        .collect()
+        .collect();
+    models.sort_by(|a, b| {
+        crate::provider_activity::compare_activity_order(
+            a.is_default,
+            a.last_used_at,
+            a.created_at,
+            a.display_name.as_deref().unwrap_or(&a.provider),
+            b.is_default,
+            b.last_used_at,
+            b.created_at,
+            b.display_name.as_deref().unwrap_or(&b.provider),
+        )
+    });
+    models
 }
 
 /// GET /models - List all selectable models from the unified catalog.
@@ -18121,6 +18152,11 @@ pub(crate) async fn process_chat_request(
     // Determine the unified model selection. CodingPlan/new-schema selections live in
     // `[models.*]`, not the retired per-model `[providers.*]` projection.
     let (provider_name, provider_config) = resolve_chat_provider(&config, req.provider)?;
+    let chat_account = config
+        .logical_models()
+        .get(&provider_name)
+        .map(|m| m.account.clone());
+    crate::provider_activity::record_model_used(chat_account.as_deref(), &provider_name);
     // The provider config's existence is validated above; the native runtime
     // builds (and validates) its own kernel provider for the actual turn and
     // surfaces a clean error there. No core-provider preflight is needed — the

@@ -27,6 +27,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { Select } from './Select';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { providerDisplayName } from '../lib/modelLabel';
+import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
 import {
   PROVIDER_TYPE_OPTIONS,
   normalizeGeminiBaseUrl,
@@ -293,9 +294,9 @@ function AccountFormDialog({
   onClose,
   onSaved,
 }: {
-  editing?: { id: string; type: string; base_url?: string; has_api_key: boolean; skip_tls_verify?: boolean };
+  editing?: AccountInfo;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (accountId?: string) => void;
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
@@ -347,12 +348,13 @@ function AccountFormDialog({
       };
       if (isEdit) {
         // 编辑时 path 用原 id；body.id 可换成新名以触发服务端重命名（重名自动加 `-2`）。
-        await createOrUpdateAccount(originalId, { ...payload, deduplicate: true });
+        const saved = await createOrUpdateAccount(originalId, { ...payload, deduplicate: true });
+        onSaved(saved?.id || trimmedId);
       } else {
         // 新建统一走 POST，重名时由服务端自动生成 `-2`、`-3` 后缀，不覆盖已有账号。
-        await createAccount(payload);
+        const created = await createAccount(payload);
+        onSaved(created?.id || trimmedId);
       }
-      onSaved();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -453,13 +455,14 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [editModelTarget, setEditModelTarget] = useState<ProviderInfo | null>(null);
   const [deleteModelTarget, setDeleteModelTarget] = useState<ProviderInfo | null>(null);
 
-  const [editAccountTarget, setEditAccountTarget] = useState<{ id: string; type: string; base_url?: string; has_api_key: boolean; skip_tls_verify?: boolean } | null>(null);
+  const [editAccountTarget, setEditAccountTarget] = useState<AccountInfo | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [deleteAccountTarget, setDeleteAccountTarget] = useState<string | null>(null);
 
   const reload = (notify = false) => {
     setLoadError(null);
     setReloading(true);
+    invalidateConfigCache();
     return getConfig()
       .then((cfg) => {
         setConfig(cfg);
@@ -485,9 +488,9 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const refresh = () => {
+      invalidateConfigCache();
       getConfig()
         .then((cfg) => {
-          invalidateConfigCache();
           setConfig(cfg);
         })
         .catch(() => {});
@@ -513,7 +516,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     const groupMap = new Map<
       string,
       {
-        account: { id: string; type: string; base_url?: string; has_api_key: boolean; skip_tls_verify?: boolean };
+        account: AccountInfo;
         models: ProviderInfo[];
       }
     >();
@@ -534,6 +537,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
             base_url: p.base_url,
             has_api_key: p.has_api_key,
             skip_tls_verify: p.skip_tls_verify,
+            last_used_at: p.last_used_at,
+            created_at: p.created_at,
           },
           models: [],
         });
@@ -541,13 +546,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       groupMap.get(accId)!.models.push(p);
     }
 
-    // 排序：有默认模型的账号在前，其余按名称字母排
-    return Array.from(groupMap.values()).sort((a, b) => {
-      const aHasDef = a.models.some((m) => m.is_default);
-      const bHasDef = b.models.some((m) => m.is_default);
-      if (aHasDef !== bHasDef) return aHasDef ? -1 : 1;
-      return a.account.id.localeCompare(b.account.id);
-    });
+    // 排序：选中模型的提供商优先 → 最近活跃顺序 → 最近添加时间 → 名称字典序
+    return sortProviderGroups(Array.from(groupMap.values()), (m) => m.name);
   }, [config]);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -805,11 +805,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                             <span>{t('settings.noModels')}</span>
                           </div>
                         ) : (
-                          models
-                            .sort((a, b) => {
-                              if (a.is_default !== b.is_default) return a.is_default ? -1 : 1;
-                              return providerDisplayName(a).localeCompare(providerDisplayName(b));
-                            })
+                          sortModelsForDisplay(models, (m) => m.name, providerDisplayName)
                             .map((p) => {
                               const modelTitle = providerDisplayName(p);
                               return (
@@ -925,10 +921,13 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
           setShowAddModel(false);
           setAddModelDefaultAccount(undefined);
         }}
-        onSaved={() => {
+        onSaved={(savedAccountId) => {
           setShowAddModel(false);
           setAddModelDefaultAccount(undefined);
-          reload(true);
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          void reload(true);
         }}
       />
     )}
@@ -938,9 +937,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
         editing={editModelTarget}
         accounts={config?.accounts ?? []}
         onClose={() => setEditModelTarget(null)}
-        onSaved={() => {
+        onSaved={(savedAccountId) => {
           setEditModelTarget(null);
-          reload(true);
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          void reload(true);
         }}
       />
     )}
@@ -948,9 +950,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     {showAddAccount && (
       <AccountFormDialog
         onClose={() => setShowAddAccount(false)}
-        onSaved={() => {
+        onSaved={(savedAccountId) => {
           setShowAddAccount(false);
-          reload(true);
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          void reload(true);
         }}
       />
     )}
@@ -959,9 +964,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <AccountFormDialog
         editing={editAccountTarget}
         onClose={() => setEditAccountTarget(null)}
-        onSaved={() => {
+        onSaved={(savedAccountId) => {
           setEditAccountTarget(null);
-          reload(true);
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          void reload(true);
         }}
       />
     )}
@@ -1026,7 +1034,7 @@ function ProviderFormDialog({
   defaultAccount?: string;
   accounts?: AccountInfo[];
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (accountId?: string) => void;
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
@@ -1243,7 +1251,7 @@ function ProviderFormDialog({
           ...advanced,
         });
       }
-      onSaved();
+      onSaved(selectedAccount.id);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {

@@ -3458,6 +3458,18 @@ pub(crate) async fn live_message(
     let bootstrap_provider = requested_provider
         .clone()
         .unwrap_or_else(live_current_provider);
+    if !bootstrap_provider.trim().is_empty() {
+        let acc = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .ok()
+            .and_then(|snap| {
+                snap.config
+                    .logical_models()
+                    .get(&bootstrap_provider)
+                    .map(|m| m.account.clone())
+            });
+        crate::provider_activity::record_model_used(acc.as_deref(), &bootstrap_provider);
+    }
 
     // Multi-view: if this session is live in the registry but not the hub
     // binding, submit through the registry handle so TUI-owned sessions stay
@@ -4008,6 +4020,11 @@ pub(crate) async fn live_provider(
         }));
     }
     let requested_provider = req.provider.clone();
+    let switched_account = config
+        .logical_models()
+        .get(&requested_provider)
+        .map(|m| m.account.clone());
+    crate::provider_activity::record_model_used(switched_account.as_deref(), &requested_provider);
     let working_dir = { state.project.read().await.working_dir.clone() };
     let requested_session_id = parse_session_id(req.session_id);
     let established = requested_session_id

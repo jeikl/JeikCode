@@ -14,6 +14,7 @@ import { useT } from '../settings';
 import { MsgKey } from '../i18n';
 import { modelAliasLabel } from '../lib/modelLabel';
 import { resolveModelSelection } from '../lib/modelSelection';
+import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { showToast } from './Toast';
 
@@ -31,6 +32,8 @@ function areModelsEqual(a: ModelInfo[], b: ModelInfo[]): boolean {
       ma.effort_applicable !== mb.effort_applicable ||
       ma.reasoning_effort !== mb.reasoning_effort ||
       ma.thinking_budget !== mb.thinking_budget ||
+      ma.last_used_at !== mb.last_used_at ||
+      ma.created_at !== mb.created_at ||
       JSON.stringify(ma.reasoning_levels) !== JSON.stringify(mb.reasoning_levels)
     ) {
       return false;
@@ -400,7 +403,14 @@ export function ModelSelector({
         ? sessionBudget
         : (current?.thinking_budget ?? null));
 
-  // 提供商与模型按提供商分组
+  const activeSelectionKey =
+    selection.status === 'matched'
+      ? selection.model.provider
+      : selection.status === 'default'
+      ? current?.provider ?? null
+      : null;
+
+  // 提供商与模型按“当前选中模型所属提供商优先 → 最近活跃 → 最近添加 → 名称字典序”排序
   const providerGroups = useMemo(() => {
     const map = new Map<string, ModelInfo[]>();
     for (const m of models) {
@@ -409,8 +419,20 @@ export function ModelSelector({
       list.push(m);
       map.set(p, list);
     }
-    return map;
-  }, [models]);
+    const grouped = sortProviderGroups(
+      Array.from(map.entries()).map(([id, list]) => ({
+        account: { id },
+        models: sortModelsForDisplay(list, (m) => m.provider, modelAliasLabel, activeSelectionKey),
+      })),
+      (m) => m.provider,
+      activeSelectionKey,
+    );
+    const ordered = new Map<string, ModelInfo[]>();
+    for (const g of grouped) {
+      ordered.set(g.account.id, g.models);
+    }
+    return ordered;
+  }, [models, activeSelectionKey]);
 
   // 根据搜索词筛选提供商和模型
   const filteredGroups = useMemo(() => {

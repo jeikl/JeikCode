@@ -449,13 +449,29 @@ function getCacheTtlMs(input: RequestInfo | URL): number {
 }
 
 /** Invalidate cached GETs after a mutation or an authoritative event. */
-export function invalidateApiGetCache(): void {
+const CONFIG_MUTATION_PREFIXES = [
+  '/providers',
+  '/provider-accounts',
+  '/config',
+  '/live/provider',
+  '/live/reasoning_effort',
+];
+
+export function invalidateApiGetCache(mutatedPath?: string): void {
   for (const key of [...getCache.keys()]) {
     if (key.includes('/projects') || key.includes('/sessions') || key.includes('/chat')) {
       getCache.delete(key);
     }
   }
   projectSessionsEtagCache.clear();
+  if (
+    mutatedPath &&
+    CONFIG_MUTATION_PREFIXES.some(
+      (prefix) => mutatedPath === prefix || mutatedPath.startsWith(`${prefix}/`),
+    )
+  ) {
+    invalidateConfigCache();
+  }
 }
 
 function requestUrlString(input: RequestInfo | URL): string {
@@ -575,7 +591,8 @@ async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promi
     if ((init.method ?? 'GET').toUpperCase() !== 'GET' && res.ok) {
       // `seen` only clears a badge; it does not change the session list.
       // Invalidating on every session switch would defeat the short TTL cache.
-      if (!requestPathname(input).endsWith('/seen')) invalidateApiGetCache();
+      const pathname = requestPathname(input);
+      if (!pathname.endsWith('/seen')) invalidateApiGetCache(pathname);
     }
     return res;
   }
@@ -821,6 +838,10 @@ export interface ModelInfo {
   thinking_budget?: number | null;
   /** Configured max output tokens, if any. */
   max_tokens?: number | null;
+  /** Last active timestamp (ms epoch), if recorded. */
+  last_used_at?: number | null;
+  /** Added/created timestamp (ms epoch), if recorded. */
+  created_at?: number | null;
 }
 
 export async function getModels(): Promise<ModelInfo[]> {
@@ -2103,6 +2124,8 @@ export interface AccountInfo {
   base_url?: string;
   has_api_key: boolean;
   skip_tls_verify?: boolean;
+  last_used_at?: number | null;
+  created_at?: number | null;
 }
 
 export interface ProviderInfo {
@@ -2126,6 +2149,8 @@ export interface ProviderInfo {
   skip_tls_verify?: boolean;
   supports_vision?: boolean | null;
   reasoning_model?: boolean | null;
+  last_used_at?: number | null;
+  created_at?: number | null;
 }
 
 export interface ConfigInfo {
@@ -2155,7 +2180,8 @@ export function invalidateConfigCache(): void {
   configSnapshotCache = null;
   for (const key of [...getCache.keys()]) {
     const urlPart = key.split('|')[0] ?? '';
-    if (requestPathname(urlPart) === '/config') {
+    const pathname = requestPathname(urlPart);
+    if (pathname === '/config' || pathname === '/models' || pathname === '/api/bootstrap') {
       getCache.delete(key);
     }
   }

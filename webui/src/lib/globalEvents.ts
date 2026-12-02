@@ -8,7 +8,7 @@
  * 刷新后仍以同一份缓存恢复，与后端保持最终一致（对齐编辑/删除/回溯那套
  * “增量 + 回写缓存 + 刷新不丢”的既有语义）。
  */
-import type { GlobalWireEvent } from '../api';
+import { invalidateConfigCache, type GlobalWireEvent } from '../api';
 
 export type GlobalEventListener = (event: GlobalWireEvent) => void;
 
@@ -25,8 +25,10 @@ export function onGlobalEvent(listener: GlobalEventListener): () => void {
 /** 分发一条事件。单个订阅者抛错不得影响其他订阅者与连接存活。 */
 export function emitGlobalEvent(event: GlobalWireEvent): void {
   if (event.type === 'config_reloaded') {
+    invalidateConfigCache();
     try {
       window.dispatchEvent(new CustomEvent('jeikcode:config-reloaded'));
+      window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
     } catch {}
   }
   if (event.type === 'git_updated') {

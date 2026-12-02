@@ -8646,6 +8646,9 @@ export function Chat({
         if (res.queued) {
           showToast(t('cmd.model.queued'), 'info');
         }
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
+        }
         return;
       }
       if (res.activeTurn) {

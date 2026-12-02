@@ -199,6 +199,8 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         let persisted_protocol =
             provider_preset::canonical_protocol_for_persistence(&req.provider_type);
         let mut is_new = false;
+        let mut account_created = false;
+        let mut claimed_default = false;
         let mut final_name = name.clone();
         let config = match update_config(|config| {
             let (selection_id, resolved_display) = if req.allow_duplicate {
@@ -211,6 +213,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
             final_name = selection_id.clone();
             is_new = !config.models.contains_key(&selection_id);
             if !config.provider_accounts.contains_key(&account_name) {
+                account_created = true;
                 let normalized_url =
                     normalize_base_url_for_protocol(&persisted_protocol, req.base_url.clone());
                 config.provider_accounts.insert(
@@ -269,6 +272,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                 .effective_model_selection()
                 .is_some_and(|s| config.selection_exists(&s));
             if req.set_default || !has_valid_default {
+                claimed_default = true;
                 config.default_model = Some(selection_id.clone());
                 config.default_provider = selection_id;
             }
@@ -279,6 +283,16 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
                 return json_error(StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
             }
         };
+
+        if account_created {
+            crate::provider_activity::record_account_created(&account_name);
+        }
+        if is_new {
+            crate::provider_activity::record_model_created(Some(&account_name), &final_name);
+        }
+        if claimed_default {
+            crate::provider_activity::record_model_used(Some(&account_name), &final_name);
+        }
 
         let default_selection = config.effective_model_selection().unwrap_or_default();
         let p = config.provider_config_for_selection(&final_name).unwrap();
@@ -319,6 +333,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
     };
 
     let mut is_new = false;
+    let mut claimed_default = false;
     let mut final_name = name.clone();
     let config = match update_config(|config| {
         if req.allow_duplicate {
@@ -333,6 +348,7 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
             .effective_model_selection()
             .is_some_and(|s| config.selection_exists(&s));
         if req.set_default || !has_valid_default {
+            claimed_default = true;
             config.default_model = Some(final_name.clone());
             config.default_provider = final_name.clone();
         }
@@ -341,6 +357,13 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         Ok(config) => config,
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
+
+    if is_new {
+        crate::provider_activity::record_model_created(None, &final_name);
+    }
+    if claimed_default {
+        crate::provider_activity::record_model_used(None, &final_name);
+    }
 
     let default_selection = config.effective_model_selection().unwrap_or_default();
     let p = config.provider_config_for_selection(&final_name).unwrap();
@@ -738,6 +761,16 @@ pub(crate) async fn patch_provider(
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
 
+    if final_name != name {
+        if let Some(m) = config.models.get(&final_name) {
+            crate::provider_activity::rename_model(&name, &final_name, Some(&m.account));
+        } else if config.providers.contains_key(&final_name) {
+            crate::provider_activity::rename_model(&name, &final_name, None);
+        } else if config.provider_accounts.contains_key(&final_name) {
+            crate::provider_activity::rename_account(&name, &final_name);
+        }
+    }
+
     let default_provider = config.effective_model_selection().unwrap_or_default();
     if let Some(p) = config.provider_config_for_selection(&final_name) {
         Json(model_provider_info(
@@ -748,6 +781,9 @@ pub(crate) async fn patch_provider(
         ))
         .into_response()
     } else if let Some(acc) = config.logical_accounts().get(&final_name) {
+        let activity = crate::provider_activity::snapshot();
+        let (last_used_at, created_at) =
+            crate::provider_activity::effective_account_times(&activity, &final_name, &[]);
         let info = ProviderInfo {
             name: final_name.clone(),
             provider_type: acc.provider.clone(),
@@ -771,6 +807,8 @@ pub(crate) async fn patch_provider(
             reasoning_model: None,
             account: Some(final_name.clone()),
             display_name: None,
+            last_used_at,
+            created_at,
         };
         Json(info).into_response()
     } else {
@@ -785,11 +823,19 @@ pub(crate) async fn patch_provider(
 /// DELETE /providers/:name - Delete a provider.
 pub(crate) async fn delete_provider(Path(name): Path<String>) -> impl IntoResponse {
     let mut missing = false;
+    let mut deleted_account = false;
+    let mut deleted_models: Vec<String> = Vec::new();
     let config = match update_config(|config| {
         let removed_legacy = config.providers.remove(&name).is_some();
         let removed_model = config.models.remove(&name).is_some();
         let removed_account = if !removed_legacy && !removed_model {
             if config.provider_accounts.remove(&name).is_some() {
+                deleted_models = config
+                    .models
+                    .iter()
+                    .filter(|(_, m)| m.account == name)
+                    .map(|(k, _)| k.clone())
+                    .collect();
                 config.models.retain(|_, m| m.account != name);
                 true
             } else {
@@ -798,6 +844,7 @@ pub(crate) async fn delete_provider(Path(name): Path<String>) -> impl IntoRespon
         } else {
             false
         };
+        deleted_account = removed_account;
         if !removed_legacy && !removed_model && !removed_account {
             missing = true;
             anyhow::bail!("provider {name:?} not found");
@@ -824,6 +871,15 @@ pub(crate) async fn delete_provider(Path(name): Path<String>) -> impl IntoRespon
         }
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
+
+    if deleted_account {
+        crate::provider_activity::remove_account(&name);
+        for mid in &deleted_models {
+            crate::provider_activity::remove_model(mid);
+        }
+    } else {
+        crate::provider_activity::remove_model(&name);
+    }
 
     let (default_selection, providers, accounts) = catalog_providers_and_accounts(&config);
 
@@ -861,6 +917,12 @@ pub(crate) async fn set_default_provider(Path(name): Path<String>) -> impl IntoR
         }
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
+
+    let account = config
+        .logical_models()
+        .get(&requested)
+        .map(|m| m.account.clone());
+    crate::provider_activity::record_model_used(account.as_deref(), &requested);
 
     Json(config_response(&config)).into_response()
 }
@@ -1162,6 +1224,11 @@ pub(crate) async fn create_or_update_provider_account(
         }
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
+    if is_create {
+        crate::provider_activity::record_account_created(&resolved_id);
+    } else if resolved_id != path_id {
+        crate::provider_activity::rename_account(&path_id, &resolved_id);
+    }
 
     let Some(acc) = config.provider_accounts.get(&resolved_id) else {
         return json_error(
@@ -1170,6 +1237,15 @@ pub(crate) async fn create_or_update_provider_account(
         )
         .into_response();
     };
+    let activity = crate::provider_activity::snapshot();
+    let logical_models = config.logical_models();
+    let model_ids: Vec<&str> = logical_models
+        .iter()
+        .filter(|(_, m)| m.account == resolved_id)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let (last_used_at, created_at) =
+        crate::provider_activity::effective_account_times(&activity, &resolved_id, &model_ids);
     let status = if is_create {
         StatusCode::CREATED
     } else {
@@ -1183,6 +1259,8 @@ pub(crate) async fn create_or_update_provider_account(
             base_url: acc.base_url.clone(),
             has_api_key: acc.api_key.as_ref().is_some_and(|k| !k.is_empty()),
             skip_tls_verify: acc.skip_tls_verify,
+            last_used_at,
+            created_at,
         }),
     )
         .into_response()
@@ -1191,6 +1269,7 @@ pub(crate) async fn create_or_update_provider_account(
 /// DELETE /provider-accounts/:id
 pub(crate) async fn delete_provider_account(Path(id): Path<String>) -> impl IntoResponse {
     let mut missing = false;
+    let mut deleted_models: Vec<String> = Vec::new();
     let config = match update_config(|config| {
         let removed_account = config.provider_accounts.remove(&id).is_some();
         let removed_legacy = config.providers.remove(&id).is_some();
@@ -1198,6 +1277,12 @@ pub(crate) async fn delete_provider_account(Path(id): Path<String>) -> impl Into
             missing = true;
             anyhow::bail!("account {id:?} not found");
         }
+        deleted_models = config
+            .models
+            .iter()
+            .filter(|(_, m)| m.account == id)
+            .map(|(k, _)| k.clone())
+            .collect();
         config.models.retain(|_, m| m.account != id);
         if config.default_provider == id || config.default_model.as_deref() == Some(&id) {
             config.default_model = None;
@@ -1218,6 +1303,11 @@ pub(crate) async fn delete_provider_account(Path(id): Path<String>) -> impl Into
         }
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
+
+    crate::provider_activity::remove_account(&id);
+    for mid in &deleted_models {
+        crate::provider_activity::remove_model(mid);
+    }
 
     Json(serde_json::json!({
         "success": true,

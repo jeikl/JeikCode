@@ -42,38 +42,83 @@ pub(crate) fn catalog_providers_and_accounts(
 ) -> (String, Vec<ProviderInfo>, Vec<crate::AccountInfo>) {
     let default_selection = config.effective_model_selection().unwrap_or_default();
     let logical_models = config.logical_models();
-    let mut ids: Vec<String> = logical_models.keys().cloned().collect();
-    ids.sort();
-    let providers = ids
-        .iter()
+    let activity = crate::provider_activity::snapshot();
+
+    let mut providers: Vec<ProviderInfo> = logical_models
+        .keys()
         .filter_map(|id| {
             config.provider_config_for_selection(id).map(|p| {
-                model_provider_info_from_catalog(&logical_models, id, &p, &default_selection)
+                model_provider_info_from_catalog(
+                    &logical_models,
+                    &activity,
+                    id,
+                    &p,
+                    &default_selection,
+                )
             })
         })
         .collect();
+    providers.sort_by(|a, b| {
+        crate::provider_activity::compare_activity_order(
+            a.is_default,
+            a.last_used_at,
+            a.created_at,
+            a.display_name.as_deref().unwrap_or(&a.name),
+            b.is_default,
+            b.last_used_at,
+            b.created_at,
+            b.display_name.as_deref().unwrap_or(&b.name),
+        )
+    });
 
     let logical_accounts = config.logical_accounts();
-    let mut account_ids: Vec<String> = logical_accounts.keys().cloned().collect();
-    account_ids.sort();
-    let accounts = account_ids
-        .into_iter()
+    let mut accounts_with_default: Vec<(bool, crate::AccountInfo)> = logical_accounts
+        .keys()
         .map(|id| {
-            let a = &logical_accounts[&id];
-            crate::AccountInfo {
-                id: id.clone(),
-                provider_type: a.provider.clone(),
-                base_url: a.base_url.clone(),
-                has_api_key: a.api_key.as_ref().is_some_and(|k| !k.is_empty()),
-                skip_tls_verify: a.skip_tls_verify,
-            }
+            let a = &logical_accounts[id];
+            let model_ids: Vec<&str> = providers
+                .iter()
+                .filter(|p| p.account.as_deref() == Some(id.as_str()))
+                .map(|p| p.name.as_str())
+                .collect();
+            let has_default = providers
+                .iter()
+                .any(|p| p.account.as_deref() == Some(id.as_str()) && p.is_default);
+            let (last_used_at, created_at) =
+                crate::provider_activity::effective_account_times(&activity, id, &model_ids);
+            (
+                has_default,
+                crate::AccountInfo {
+                    id: id.clone(),
+                    provider_type: a.provider.clone(),
+                    base_url: a.base_url.clone(),
+                    has_api_key: a.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+                    skip_tls_verify: a.skip_tls_verify,
+                    last_used_at,
+                    created_at,
+                },
+            )
         })
         .collect();
+    accounts_with_default.sort_by(|(a_def, a), (b_def, b)| {
+        crate::provider_activity::compare_activity_order(
+            *a_def,
+            a.last_used_at,
+            a.created_at,
+            &a.id,
+            *b_def,
+            b.last_used_at,
+            b.created_at,
+            &b.id,
+        )
+    });
+    let accounts: Vec<crate::AccountInfo> =
+        accounts_with_default.into_iter().map(|(_, a)| a).collect();
 
     (default_selection, providers, accounts)
 }
 
-/// Build a `ProviderInfo` enriched with `account` and `display_name` from `config.logical_models()`.
+/// Build a `ProviderInfo` enriched with `account`, `display_name`, and activity timestamps.
 pub(crate) fn model_provider_info(
     config: &Config,
     id: &str,
@@ -81,7 +126,8 @@ pub(crate) fn model_provider_info(
     default_provider: &str,
 ) -> ProviderInfo {
     let logical_models = config.logical_models();
-    model_provider_info_from_catalog(&logical_models, id, p, default_provider)
+    let activity = crate::provider_activity::snapshot();
+    model_provider_info_from_catalog(&logical_models, &activity, id, p, default_provider)
 }
 
 fn model_provider_info_from_catalog(
@@ -89,6 +135,7 @@ fn model_provider_info_from_catalog(
         String,
         jeikcode_config::config::provider::ModelProfileConfig,
     >,
+    activity: &crate::provider_activity::ProviderActivityState,
     id: &str,
     p: &ProviderConfig,
     default_provider: &str,
@@ -98,6 +145,9 @@ fn model_provider_info_from_catalog(
         info.account = Some(m.account.clone());
         info.display_name = m.display_name.clone();
     }
+    let (last_used_at, created_at) = crate::provider_activity::model_times(activity, id);
+    info.last_used_at = last_used_at;
+    info.created_at = created_at;
     info
 }
 
@@ -155,6 +205,8 @@ pub(crate) fn provider_info(
         reasoning_model: p.reasoning_model,
         account: None,
         display_name: None,
+        last_used_at: None,
+        created_at: None,
     }
 }
 
