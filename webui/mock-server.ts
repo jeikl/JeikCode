@@ -39,16 +39,28 @@ const mockGlobalEventSubscribers = new Set<{ write: (chunk: string) => void }>()
 
 type MockTlsMode = 'self_signed' | 'acme' | 'custom';
 type MockTlsProvisioningStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+type MockTlsLogLevel = 'info' | 'ok' | 'error' | 'stop';
+
+type MockTlsTextEntry = {
+  key: string;
+  params?: Record<string, string>;
+  level?: MockTlsLogLevel;
+  detail_entry?: MockTlsTextEntry;
+  text: string;
+};
 
 type MockTlsProvisioningState = {
   job_id: string;
   mode: MockTlsMode;
   status: MockTlsProvisioningStatus;
   target?: string;
+  target_key?: string | null;
   logs: string[];
+  log_entries: MockTlsTextEntry[];
   started_at: number;
   updated_at: number;
   error?: string | null;
+  error_entry?: MockTlsTextEntry | null;
 };
 
 type MockRemoteAccessState = {
@@ -65,9 +77,24 @@ type MockRemoteAccessState = {
     key_path: string;
     hosts: string[];
     error?: string;
+    error_entry?: MockTlsTextEntry | null;
     provisioning?: MockTlsProvisioningState | null;
   };
 };
+
+function mockTlsEntry(
+  key: string,
+  text: string,
+  opts?: { params?: Record<string, string>; level?: MockTlsLogLevel; detail_entry?: MockTlsTextEntry },
+): MockTlsTextEntry {
+  return {
+    key,
+    ...(opts?.params ? { params: opts.params } : {}),
+    ...(opts?.level ? { level: opts.level } : {}),
+    ...(opts?.detail_entry ? { detail_entry: opts.detail_entry } : {}),
+    text,
+  };
+}
 
 function createDefaultMockRemoteState(): MockRemoteAccessState {
   return {
@@ -114,17 +141,33 @@ function loadMockRemoteAccessState(): MockRemoteAccessState {
         error: typeof parsed.tls?.error === 'string' ? parsed.tls.error : undefined,
         provisioning:
           parsed.tls?.provisioning && parsed.tls.provisioning.status === 'running'
-            ? {
-                ...parsed.tls.provisioning,
-                status: 'cancelled',
-                error: '服务重启导致申请中断，可点击重试继续申请。',
-                logs: [
-                  ...(Array.isArray(parsed.tls.provisioning.logs)
-                    ? parsed.tls.provisioning.logs
-                    : []),
-                  '[STOP] 检测到服务重启，上次证书申请未完成，请点击重试。',
-                ],
-              }
+            ? (() => {
+                const stopEntry = mockTlsEntry(
+                  'remote.tlsLogRestartInterrupted',
+                  '[STOP] Service restart detected; previous certificate provisioning did not finish. Click Retry.',
+                  { level: 'stop' },
+                );
+                const errEntry = mockTlsEntry(
+                  'remote.tlsErrRestartInterrupted',
+                  'Previous certificate provisioning was interrupted by service restart; click Retry to continue.',
+                );
+                const prevEntries: MockTlsTextEntry[] = Array.isArray(parsed.tls.provisioning.log_entries)
+                  ? parsed.tls.provisioning.log_entries
+                  : [];
+                return {
+                  ...parsed.tls.provisioning,
+                  status: 'cancelled',
+                  error: errEntry.text,
+                  error_entry: errEntry,
+                  logs: [
+                    ...(Array.isArray(parsed.tls.provisioning.logs)
+                      ? parsed.tls.provisioning.logs
+                      : []),
+                    stopEntry.text,
+                  ],
+                  log_entries: [...prevEntries, stopEntry],
+                };
+              })()
             : parsed.tls?.provisioning || null,
       },
     };
@@ -199,7 +242,11 @@ function buildMockRemotePayload() {
     tls: {
       ...tls,
       provisioning: tls.provisioning
-        ? { ...tls.provisioning, logs: [...tls.provisioning.logs] }
+        ? {
+            ...tls.provisioning,
+            logs: [...tls.provisioning.logs],
+            log_entries: [...(tls.provisioning.log_entries ?? [])],
+          }
         : null,
     },
   };
@@ -209,42 +256,98 @@ function getProvisioningPlan(mode: MockTlsMode, host: string, domain: string, ce
   const baseHosts = host === '0.0.0.0' ? MOCK_LAN_IPS : [host];
   if (mode === 'acme') {
     if (!domain || !domain.includes('.')) {
+      const errEntry = mockTlsEntry(
+        'remote.tlsErrInvalidDomain',
+        'Enter a valid public domain (e.g. ai.example.com); IP addresses or empty values are not allowed.',
+      );
+      const failLogEntry = mockTlsEntry('remote.tlsLogErrorLine', `[ERR] ${errEntry.text}`, {
+        level: 'error',
+        detail_entry: errEntry,
+      });
       return {
-        target: domain || '(未填写域名)',
+        target: domain || '(domain not set)',
+        targetKey: domain ? null : 'remote.tlsEmptyDomain',
         failAt: 0,
-        failLog: '[ERR] 域名格式无效，请填写完整域名（例如 ai.example.com）。',
-        failError: '请输入有效的域名（如 ai.example.com），证书申请成功后将显示访问链接。',
+        failLogEntry,
+        failErrorEntry: errEntry,
         steps: [
-          `[01/05] 开始校验域名参数: ${domain || '(空)'}`,
+          mockTlsEntry(
+            'remote.tlsLogAcmeInit',
+            "[01/05] Initializing Let's Encrypt domain certificate provisioning…",
+            { level: 'info' },
+          ),
         ],
         hosts: [] as string[],
       };
     }
     if (domain.toLowerCase().includes('fail')) {
+      const errEntry = mockTlsEntry(
+        'remote.tlsErrAcmeFailed',
+        `ACME validation failed for ${domain}; check DNS records and port 80 connectivity, then retry.`,
+        { params: { domain } },
+      );
+      const failLogEntry = mockTlsEntry('remote.tlsLogErrorLine', `[ERR] ${errEntry.text}`, {
+        level: 'error',
+        detail_entry: errEntry,
+      });
       return {
         target: domain,
+        targetKey: null,
         failAt: 2,
-        failLog: `[ERR] HTTP-01 回源校验失败：未能从公网访问 http://${domain}/.well-known/acme-challenge/…`,
-        failError: `域名 ${domain} ACME 验证失败，请检查 DNS 解析与 80 端口连通性后重试。`,
+        failLogEntry,
+        failErrorEntry: errEntry,
         steps: [
-          `[01/05] 正在校验域名解析与 ACME 账户状态: ${domain}`,
-          `[02/05] 正在连接 Let's Encrypt 目录并创建 HTTP-01 验证订单...`,
-          `[03/05] 正在等待 Let's Encrypt 服务器回源校验 ${domain}...`,
+          mockTlsEntry(
+            'remote.tlsLogAcmeInit',
+            "[01/05] Initializing Let's Encrypt domain certificate provisioning…",
+            { level: 'info' },
+          ),
+          mockTlsEntry(
+            'remote.tlsLogAcmeAccount',
+            `[02/05] Fetching Let's Encrypt ACME directory and registering email-less account (${domain})…`,
+            { params: { domain }, level: 'info' },
+          ),
+          mockTlsEntry(
+            'remote.tlsLogAcmePort80',
+            '[03/05] Started temporary HTTP-01 challenge listener on port 80; waiting for CA verification…',
+            { level: 'info' },
+          ),
         ],
         hosts: [domain],
       };
     }
     return {
       target: domain,
+      targetKey: null,
       failAt: -1,
-      failLog: '',
-      failError: '',
+      failLogEntry: null as MockTlsTextEntry | null,
+      failErrorEntry: null as MockTlsTextEntry | null,
       steps: [
-        `[01/05] 正在校验域名解析与 ACME 账户状态: ${domain}`,
-        `[02/05] 正在连接 Let's Encrypt 目录并创建 HTTP-01 验证订单...`,
-        `[03/05] 正在响应挑战令牌并完成域名所有权验证...`,
-        `[04/05] 正在下载签名证书链 (${domain}) 并持久化到安全存储`,
-        `[05/05] 证书校验通过，正在自动应用 HTTPS 配置并刷新可访问链接...`,
+        mockTlsEntry(
+          'remote.tlsLogAcmeInit',
+          "[01/05] Initializing Let's Encrypt domain certificate provisioning…",
+          { level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogAcmeAccount',
+          `[02/05] Fetching Let's Encrypt ACME directory and registering email-less account (${domain})…`,
+          { params: { domain }, level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogAcmePort80',
+          '[03/05] Started temporary HTTP-01 challenge listener on port 80; waiting for CA verification…',
+          { level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogAcmeCsr',
+          `[04/05] Domain ownership verified; submitting CSR and downloading trusted certificate (${domain})…`,
+          { params: { domain }, level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogAcmeApply',
+          '[05/05] Certificate verified and saved to ~/.jeikcode/certs/acme/; applying HTTPS listener…',
+          { level: 'info' },
+        ),
       ],
       hosts: [domain],
     };
@@ -252,13 +355,26 @@ function getProvisioningPlan(mode: MockTlsMode, host: string, domain: string, ce
 
   if (mode === 'custom') {
     if (!certPath || !keyPath) {
+      const errEntry = mockTlsEntry(
+        'remote.tlsErrCustomPathsMissing',
+        'Enter both certificate and private key file paths to parse the local certificate before showing access links.',
+      );
+      const failLogEntry = mockTlsEntry('remote.tlsLogErrorLine', `[ERR] ${errEntry.text}`, {
+        level: 'error',
+        detail_entry: errEntry,
+      });
       return {
-        target: certPath || '(未填写路径)',
+        target: certPath || '(path not set)',
+        targetKey: certPath ? null : 'remote.tlsEmptyPath',
         failAt: 0,
-        failLog: '[ERR] 证书路径或私钥路径为空，无法解析本地 PEM 文件。',
-        failError: '请填写完整的证书文件与私钥文件路径，解析本地证书后将显示访问链接。',
+        failLogEntry,
+        failErrorEntry: errEntry,
         steps: [
-          `[01/03] 准备读取本地证书与私钥文件...`,
+          mockTlsEntry(
+            'remote.tlsLogCustomInit',
+            '[01/03] Initializing custom local certificate parser…',
+            { level: 'info' },
+          ),
         ],
         hosts: [] as string[],
       };
@@ -266,28 +382,59 @@ function getProvisioningPlan(mode: MockTlsMode, host: string, domain: string, ce
     const hosts = ['custom-cert.example.com', '192.168.5.100'];
     return {
       target: certPath,
+      targetKey: null,
       failAt: -1,
-      failLog: '',
-      failError: '',
+      failLogEntry: null as MockTlsTextEntry | null,
+      failErrorEntry: null as MockTlsTextEntry | null,
       steps: [
-        `[01/03] 正在读取本地 PEM 证书文件: ${certPath}`,
-        `[02/03] 正在校验私钥匹配性 (${keyPath}) 并解析 SAN 主机清单...`,
-        `[03/03] 解析成功 (${hosts.join(', ')})，正在自动应用 HTTPS 配置并刷新可访问链接...`,
+        mockTlsEntry(
+          'remote.tlsLogCustomInit',
+          '[01/03] Initializing custom local certificate parser…',
+          { level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogCustomRead',
+          `[02/03] Reading and verifying PEM certificate (${certPath}) and private key (${keyPath})…`,
+          { params: { cert: certPath, key: keyPath }, level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogCustomApply',
+          `[03/03] Certificate verified (hosts: ${hosts.join(', ')}); hot-reloading HTTPS listener…`,
+          { params: { hosts: hosts.join(', ') }, level: 'info' },
+        ),
       ],
       hosts,
     };
   }
 
+  const ipList = baseHosts.join(', ');
   return {
-    target: baseHosts.join(', '),
+    target: ipList,
+    targetKey: null,
     failAt: -1,
-    failLog: '',
-    failError: '',
+    failLogEntry: null as MockTlsTextEntry | null,
+    failErrorEntry: null as MockTlsTextEntry | null,
     steps: [
-      `[01/04] 正在扫描本机可访问局域网 IP: ${baseHosts.join(', ')}`,
-      `[02/04] 正在生成本地 CA 与多 IP SAN 扩展配置...`,
-      `[03/04] 正在签发 ECDSA P-256 服务端证书并持久化保存`,
-      `[04/04] 证书签发完成，正在自动应用 HTTPS 配置并刷新可访问链接...`,
+      mockTlsEntry(
+        'remote.tlsLogSelfSignedInit',
+        '[01/04] Initializing LAN self-signed certificate provisioning…',
+        { level: 'info' },
+      ),
+      mockTlsEntry(
+        'remote.tlsLogSelfSignedCa',
+        `[02/04] Preparing local root CA and LAN SAN addresses (${ipList})…`,
+        { params: { ips: ipList }, level: 'info' },
+      ),
+      mockTlsEntry(
+        'remote.tlsLogSelfSignedSaved',
+        '[03/04] Issued ECDSA P-256 server certificate and saved to ~/.jeikcode/certs/self-signed/.',
+        { level: 'info' },
+      ),
+      mockTlsEntry(
+        'remote.tlsLogSelfSignedApply',
+        '[04/04] Certificate and private key verified; hot-reloading HTTPS listener…',
+        { level: 'info' },
+      ),
     ],
     hosts: baseHosts,
   };
@@ -305,53 +452,68 @@ function startMockTlsProvisioning() {
     ready: false,
     hosts: [],
     error: undefined,
+    error_entry: null,
     provisioning: {
       job_id: jobId,
       mode: tls.mode,
       status: 'running',
       target: plan.target,
-      logs: [plan.steps[0]],
+      target_key: plan.targetKey,
+      logs: [plan.steps[0].text],
+      log_entries: [plan.steps[0]],
       started_at: now,
       updated_at: now,
       error: null,
+      error_entry: null,
     },
   };
   broadcastMockRemoteUpdate();
 
-  if (plan.failAt === 0) {
+  if (plan.failAt === 0 && plan.failLogEntry && plan.failErrorEntry) {
+    const failLogEntry = plan.failLogEntry;
+    const failErrorEntry = plan.failErrorEntry;
     const timer = setTimeout(() => {
       const prov = mockRemoteAccessState.tls.provisioning;
       if (!prov || prov.job_id !== jobId || prov.status !== 'running') return;
-      prov.logs.push(plan.failLog);
+      prov.logs.push(failLogEntry.text);
+      prov.log_entries.push(failLogEntry);
       prov.status = 'failed';
-      prov.error = plan.failError;
+      prov.error = failErrorEntry.text;
+      prov.error_entry = failErrorEntry;
       prov.updated_at = Date.now();
       mockRemoteAccessState.tls.ready = false;
-      mockRemoteAccessState.tls.error = plan.failError;
+      mockRemoteAccessState.tls.error = failErrorEntry.text;
+      mockRemoteAccessState.tls.error_entry = failErrorEntry;
       broadcastMockRemoteUpdate();
     }, 350);
     mockTlsTimers.push(timer);
     return buildMockRemotePayload();
   }
 
-  plan.steps.slice(1).forEach((line, offset) => {
+  plan.steps.slice(1).forEach((entry, offset) => {
     const stepIndex = offset + 1;
     const timer = setTimeout(() => {
       const prov = mockRemoteAccessState.tls.provisioning;
       if (!prov || prov.job_id !== jobId || prov.status !== 'running') return;
-      prov.logs.push(line);
+      prov.logs.push(entry.text);
+      prov.log_entries.push(entry);
       prov.updated_at = Date.now();
 
-      if (plan.failAt === stepIndex) {
+      if (plan.failAt === stepIndex && plan.failLogEntry && plan.failErrorEntry) {
+        const failLogEntry = plan.failLogEntry;
+        const failErrorEntry = plan.failErrorEntry;
         const errTimer = setTimeout(() => {
           const cur = mockRemoteAccessState.tls.provisioning;
           if (!cur || cur.job_id !== jobId || cur.status !== 'running') return;
-          cur.logs.push(plan.failLog);
+          cur.logs.push(failLogEntry.text);
+          cur.log_entries.push(failLogEntry);
           cur.status = 'failed';
-          cur.error = plan.failError;
+          cur.error = failErrorEntry.text;
+          cur.error_entry = failErrorEntry;
           cur.updated_at = Date.now();
           mockRemoteAccessState.tls.ready = false;
-          mockRemoteAccessState.tls.error = plan.failError;
+          mockRemoteAccessState.tls.error = failErrorEntry.text;
+          mockRemoteAccessState.tls.error_entry = failErrorEntry;
           broadcastMockRemoteUpdate();
         }, 450);
         mockTlsTimers.push(errTimer);
@@ -360,11 +522,19 @@ function startMockTlsProvisioning() {
       }
 
       if (stepIndex === plan.steps.length - 1) {
-        prov.logs.push('[OK] 证书申请并校验成功，已持久化生效。');
+        const okEntry = mockTlsEntry(
+          'remote.tlsLogSucceeded',
+          '[OK] Certificate issued and verified successfully; persisted and active.',
+          { level: 'ok' },
+        );
+        prov.logs.push(okEntry.text);
+        prov.log_entries.push(okEntry);
         prov.status = 'succeeded';
         prov.error = null;
+        prov.error_entry = null;
         mockRemoteAccessState.tls.ready = true;
         mockRemoteAccessState.tls.error = undefined;
+        mockRemoteAccessState.tls.error_entry = null;
         mockRemoteAccessState.tls.hosts = plan.hosts;
       }
       broadcastMockRemoteUpdate();
@@ -379,12 +549,24 @@ function cancelMockTlsProvisioning() {
   clearMockTlsTimers();
   const prov = mockRemoteAccessState.tls.provisioning;
   if (prov && prov.status === 'running') {
-    prov.logs.push('[STOP] 用户已手动停止当前证书申请任务。');
+    const stopEntry = mockTlsEntry(
+      'remote.tlsLogStopped',
+      '[STOP] Certificate provisioning stopped by user.',
+      { level: 'stop' },
+    );
+    const errEntry = mockTlsEntry(
+      'remote.tlsErrStopped',
+      'Certificate provisioning stopped. Update settings or click Retry.',
+    );
+    prov.logs.push(stopEntry.text);
+    prov.log_entries.push(stopEntry);
     prov.status = 'cancelled';
-    prov.error = '证书申请已停止，可修改配置或点击重试。';
+    prov.error = errEntry.text;
+    prov.error_entry = errEntry;
     prov.updated_at = Date.now();
     mockRemoteAccessState.tls.ready = false;
-    mockRemoteAccessState.tls.error = prov.error;
+    mockRemoteAccessState.tls.error = errEntry.text;
+    mockRemoteAccessState.tls.error_entry = errEntry;
   }
   broadcastMockRemoteUpdate();
   return buildMockRemotePayload();
@@ -433,6 +615,7 @@ function applyMockRemoteAccessUpdate(body: Record<string, any>) {
       ...prevTls,
       ready: false,
       error: undefined,
+      error_entry: null,
     };
     broadcastMockRemoteUpdate();
     return buildMockRemotePayload();
@@ -452,6 +635,7 @@ function applyMockRemoteAccessUpdate(body: Record<string, any>) {
         : prevTls.hosts
       : [],
     error: undefined,
+    error_entry: null,
     provisioning: prevTls.provisioning || null,
   };
 

@@ -17,6 +17,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder as AutoConnBuilder,
 };
+use jeikcode_config::i18n::{t, Msg};
 use rcgen::{
     date_time_ymd, BasicConstraints, Certificate, CertificateParams, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
@@ -34,6 +35,7 @@ use rustls::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -78,6 +80,416 @@ pub enum RemoteTlsProvisioningStatus {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteTlsLogLevel {
+    Info,
+    Ok,
+    Error,
+    Stop,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoteTlsTextEntry {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<RemoteTlsLogLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_entry: Option<Box<RemoteTlsTextEntry>>,
+    pub text: String,
+}
+
+impl RemoteTlsTextEntry {
+    fn make(
+        key: &str,
+        params: &[(&str, &str)],
+        level: Option<RemoteTlsLogLevel>,
+        detail_entry: Option<&RemoteTlsTextEntry>,
+        msg: Msg<'_>,
+    ) -> Self {
+        let mut map = BTreeMap::new();
+        for (k, v) in params {
+            map.insert((*k).to_string(), (*v).to_string());
+        }
+        Self {
+            key: key.to_string(),
+            params: map,
+            level,
+            detail_entry: detail_entry.map(|d| Box::new(d.clone())),
+            text: t(msg).into_owned(),
+        }
+    }
+
+    fn log_self_signed_init() -> Self {
+        Self::make(
+            "remote.tlsLogSelfSignedInit",
+            &[],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogSelfSignedInit,
+        )
+    }
+
+    fn log_self_signed_ca(ips: &str) -> Self {
+        Self::make(
+            "remote.tlsLogSelfSignedCa",
+            &[("ips", ips)],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogSelfSignedCa { ips },
+        )
+    }
+
+    fn log_self_signed_saved() -> Self {
+        Self::make(
+            "remote.tlsLogSelfSignedSaved",
+            &[],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogSelfSignedSaved,
+        )
+    }
+
+    fn log_self_signed_apply() -> Self {
+        Self::make(
+            "remote.tlsLogSelfSignedApply",
+            &[],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogSelfSignedApply,
+        )
+    }
+
+    fn log_acme_init() -> Self {
+        Self::make(
+            "remote.tlsLogAcmeInit",
+            &[],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogAcmeInit,
+        )
+    }
+
+    fn log_acme_account(domain: &str) -> Self {
+        Self::make(
+            "remote.tlsLogAcmeAccount",
+            &[("domain", domain)],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogAcmeAccount { domain },
+        )
+    }
+
+    fn log_acme_port80() -> Self {
+        Self::make(
+            "remote.tlsLogAcmePort80",
+            &[],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogAcmePort80,
+        )
+    }
+
+    fn log_acme_port80_fallback(port: u16, err: &str) -> Self {
+        let port_str = port.to_string();
+        Self::make(
+            "remote.tlsLogAcmePort80Fallback",
+            &[("port", &port_str), ("err", err)],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogAcmePort80Fallback { port, err },
+        )
+    }
+
+    fn log_acme_trigger() -> Self {
+        Self::make(
+            "remote.tlsLogAcmeTrigger",
+            &[],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogAcmeTrigger,
+        )
+    }
+
+    fn log_acme_csr(domain: &str) -> Self {
+        Self::make(
+            "remote.tlsLogAcmeCsr",
+            &[("domain", domain)],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogAcmeCsr { domain },
+        )
+    }
+
+    fn log_acme_apply() -> Self {
+        Self::make(
+            "remote.tlsLogAcmeApply",
+            &[],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogAcmeApply,
+        )
+    }
+
+    fn log_custom_init() -> Self {
+        Self::make(
+            "remote.tlsLogCustomInit",
+            &[],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogCustomInit,
+        )
+    }
+
+    fn log_custom_read(cert: &str, key: &str) -> Self {
+        Self::make(
+            "remote.tlsLogCustomRead",
+            &[("cert", cert), ("key", key)],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogCustomRead { cert, key },
+        )
+    }
+
+    fn log_custom_apply(hosts: &str) -> Self {
+        Self::make(
+            "remote.tlsLogCustomApply",
+            &[("hosts", hosts)],
+            Some(RemoteTlsLogLevel::Info),
+            None,
+            Msg::RemoteTlsLogCustomApply { hosts },
+        )
+    }
+
+    fn log_succeeded() -> Self {
+        Self::make(
+            "remote.tlsLogSucceeded",
+            &[],
+            Some(RemoteTlsLogLevel::Ok),
+            None,
+            Msg::RemoteTlsLogSucceeded,
+        )
+    }
+
+    fn log_stopped() -> Self {
+        Self::make(
+            "remote.tlsLogStopped",
+            &[],
+            Some(RemoteTlsLogLevel::Stop),
+            None,
+            Msg::RemoteTlsLogStopped,
+        )
+    }
+
+    fn log_restart_interrupted() -> Self {
+        Self::make(
+            "remote.tlsLogRestartInterrupted",
+            &[],
+            Some(RemoteTlsLogLevel::Stop),
+            None,
+            Msg::RemoteTlsLogRestartInterrupted,
+        )
+    }
+
+    fn log_error_line(inner: &RemoteTlsTextEntry) -> Self {
+        Self::make(
+            "remote.tlsLogErrorLine",
+            &[],
+            Some(RemoteTlsLogLevel::Error),
+            Some(inner),
+            Msg::RemoteTlsLogErrorLine {
+                detail: &inner.text,
+            },
+        )
+    }
+
+    fn err_restart_interrupted() -> Self {
+        Self::make(
+            "remote.tlsErrRestartInterrupted",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrRestartInterrupted,
+        )
+    }
+
+    fn err_stopped() -> Self {
+        Self::make(
+            "remote.tlsErrStopped",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrStopped,
+        )
+    }
+
+    fn err_no_ips() -> Self {
+        Self::make(
+            "remote.tlsErrNoIps",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrNoIps,
+        )
+    }
+
+    fn err_cancelled() -> Self {
+        Self::make(
+            "remote.tlsErrCancelled",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrCancelled,
+        )
+    }
+
+    fn err_custom_paths_missing() -> Self {
+        Self::make(
+            "remote.tlsErrCustomPathsMissing",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrCustomPathsMissing,
+        )
+    }
+
+    fn err_custom_no_hosts() -> Self {
+        Self::make(
+            "remote.tlsErrCustomNoHosts",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrCustomNoHosts,
+        )
+    }
+
+    fn err_invalid_domain() -> Self {
+        Self::make(
+            "remote.tlsErrInvalidDomain",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrInvalidDomain,
+        )
+    }
+
+    fn err_acme_timeout(domain: &str) -> Self {
+        Self::make(
+            "remote.tlsErrAcmeTimeout",
+            &[("domain", domain)],
+            None,
+            None,
+            Msg::RemoteTlsErrAcmeTimeout { domain },
+        )
+    }
+
+    fn err_acme_failed(domain: &str) -> Self {
+        Self::make(
+            "remote.tlsErrAcmeFailed",
+            &[("domain", domain)],
+            None,
+            None,
+            Msg::RemoteTlsErrAcmeFailed { domain },
+        )
+    }
+
+    fn err_saved_verify_entry(inner: &RemoteTlsTextEntry) -> Self {
+        Self::make(
+            "remote.tlsErrSavedVerify",
+            &[],
+            None,
+            Some(inner),
+            Msg::RemoteTlsErrSavedVerify {
+                detail: &inner.text,
+            },
+        )
+    }
+
+    fn err_read_file(path: &str, detail: &str) -> Self {
+        Self::make(
+            "remote.tlsErrReadFile",
+            &[("path", path), ("detail", detail)],
+            None,
+            None,
+            Msg::RemoteTlsErrReadFile { path, detail },
+        )
+    }
+
+    fn err_pem_invalid(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self::make(
+            "remote.tlsErrPemInvalid",
+            &[("detail", &detail)],
+            None,
+            None,
+            Msg::RemoteTlsErrPemInvalid { detail: &detail },
+        )
+    }
+
+    fn err_acme_request(detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self::make(
+            "remote.tlsErrAcmeRequest",
+            &[("detail", &detail)],
+            None,
+            None,
+            Msg::RemoteTlsErrAcmeRequest { detail: &detail },
+        )
+    }
+
+    fn err_need_self_signed() -> Self {
+        Self::make(
+            "remote.tlsErrNeedSelfSigned",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrNeedSelfSigned,
+        )
+    }
+
+    fn err_missing_self_signed_key() -> Self {
+        Self::make(
+            "remote.tlsErrMissingSelfSignedKey",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrMissingSelfSignedKey,
+        )
+    }
+
+    fn err_no_domain_configured() -> Self {
+        Self::make(
+            "remote.tlsErrNoDomainConfigured",
+            &[],
+            None,
+            None,
+            Msg::RemoteTlsErrNoDomainConfigured,
+        )
+    }
+
+    fn err_no_acme_cert(domain: &str) -> Self {
+        Self::make(
+            "remote.tlsErrNoAcmeCert",
+            &[("domain", domain)],
+            None,
+            None,
+            Msg::RemoteTlsErrNoAcmeCert { domain },
+        )
+    }
+
+    fn err_missing_acme_key(domain: &str) -> Self {
+        Self::make(
+            "remote.tlsErrMissingAcmeKey",
+            &[("domain", domain)],
+            None,
+            None,
+            Msg::RemoteTlsErrMissingAcmeKey { domain },
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteTlsProvisioningState {
     pub job_id: String,
@@ -85,12 +497,18 @@ pub struct RemoteTlsProvisioningState {
     pub status: RemoteTlsProvisioningStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_key: Option<String>,
     #[serde(default)]
     pub logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub log_entries: Vec<RemoteTlsTextEntry>,
     pub started_at: i64,
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_entry: Option<RemoteTlsTextEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,6 +527,8 @@ pub struct RemoteTlsStatus {
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_entry: Option<RemoteTlsTextEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisioning: Option<RemoteTlsProvisioningState>,
 }
@@ -134,6 +554,8 @@ pub struct PersistedRemoteTlsState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_entry: Option<RemoteTlsTextEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisioning: Option<RemoteTlsProvisioningState>,
 }
 
@@ -148,6 +570,7 @@ impl PersistedRemoteTlsState {
             hosts: (!self.hosts.is_empty()).then(|| self.hosts.clone()),
             expires_at: self.expires_at.clone(),
             error: self.error.clone(),
+            error_entry: self.error_entry.clone(),
             provisioning: self.provisioning.clone(),
         }
     }
@@ -181,43 +604,53 @@ impl RemoteTlsManager {
         if let Some(prov) = guard.provisioning.as_mut() {
             if prov.status == RemoteTlsProvisioningStatus::Running {
                 prov.status = RemoteTlsProvisioningStatus::Cancelled;
-                let msg = "检测到服务重启，上次证书申请已中断，请点击重试。".to_string();
-                prov.logs.push(format!("[STOP] {msg}"));
-                prov.error = Some(msg.clone());
+                let log_entry = RemoteTlsTextEntry::log_restart_interrupted();
+                let err_entry = RemoteTlsTextEntry::err_restart_interrupted();
+                prov.logs.push(log_entry.text.clone());
+                prov.log_entries.push(log_entry);
+                prov.error = Some(err_entry.text.clone());
+                prov.error_entry = Some(err_entry.clone());
                 prov.updated_at = now_ms();
                 guard.ready = false;
-                guard.error = Some(msg);
+                guard.error = Some(err_entry.text.clone());
+                guard.error_entry = Some(err_entry);
                 modified = true;
             }
         }
 
         if guard.protocol == RemoteAccessProtocol::Https {
-            match load_active_cert_pair(&guard) {
-                Ok((cert_pem, key_pem)) => match build_rustls_server_config(&cert_pem, &key_pem) {
-                    Ok((cfg, meta)) => {
-                        live_tls.set_active(true, Some(cfg));
-                        guard.ready = true;
-                        guard.error = None;
-                        if !meta.hosts.is_empty() {
-                            guard.hosts = meta.hosts;
+            match load_active_cert_pair_entry(&guard) {
+                Ok((cert_pem, key_pem)) => {
+                    match build_rustls_server_config_entry(&cert_pem, &key_pem) {
+                        Ok((cfg, meta)) => {
+                            live_tls.set_active(true, Some(cfg));
+                            guard.ready = true;
+                            guard.error = None;
+                            guard.error_entry = None;
+                            if !meta.hosts.is_empty() {
+                                guard.hosts = meta.hosts;
+                            }
+                            if meta.expires_at.is_some() {
+                                guard.expires_at = meta.expires_at;
+                            }
+                            modified = true;
                         }
-                        if meta.expires_at.is_some() {
-                            guard.expires_at = meta.expires_at;
+                        Err(err) => {
+                            live_tls.set_active(false, None);
+                            guard.ready = false;
+                            let wrapped = RemoteTlsTextEntry::err_saved_verify_entry(&err);
+                            guard.error = Some(wrapped.text.clone());
+                            guard.error_entry = Some(wrapped);
+                            modified = true;
                         }
-                        modified = true;
                     }
-                    Err(err) => {
-                        live_tls.set_active(false, None);
-                        guard.ready = false;
-                        guard.error = Some(format!("已保存的证书校验失败：{err}"));
-                        modified = true;
-                    }
-                },
+                }
                 Err(err) => {
                     live_tls.set_active(false, None);
                     guard.ready = false;
                     if guard.error.is_none() {
-                        guard.error = Some(err);
+                        guard.error = Some(err.text.clone());
+                        guard.error_entry = Some(err);
                     }
                     modified = true;
                 }
@@ -253,6 +686,7 @@ impl RemoteTlsManager {
         guard.protocol = RemoteAccessProtocol::Http;
         guard.ready = false;
         guard.error = None;
+        guard.error_entry = None;
         let _ = save_persisted_state(&guard);
         guard.clone()
     }
@@ -271,11 +705,13 @@ impl RemoteTlsManager {
             return false;
         }
         match mode {
-            RemoteTlsMode::SelfSigned => !host_changed && load_active_cert_pair(&guard).is_ok(),
+            RemoteTlsMode::SelfSigned => {
+                !host_changed && load_active_cert_pair_entry(&guard).is_ok()
+            }
             RemoteTlsMode::Acme => {
                 let d1 = normalize_opt_str(domain).map(|s| s.to_ascii_lowercase());
                 let d2 = normalize_opt_str(guard.domain.as_deref()).map(|s| s.to_ascii_lowercase());
-                d1.is_some() && d1 == d2 && load_active_cert_pair(&guard).is_ok()
+                d1.is_some() && d1 == d2 && load_active_cert_pair_entry(&guard).is_ok()
             }
             RemoteTlsMode::Custom => {
                 let c1 = normalize_opt_str(cert_path);
@@ -286,7 +722,7 @@ impl RemoteTlsManager {
                     && k1.is_some()
                     && c1 == c2
                     && k1 == k2
-                    && load_active_cert_pair(&guard).is_ok()
+                    && load_active_cert_pair_entry(&guard).is_ok()
             }
         }
     }
@@ -296,12 +732,13 @@ impl RemoteTlsManager {
         live_tls: &crate::tls_server::LiveTlsState,
     ) -> Result<PersistedRemoteTlsState, String> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (cert_pem, key_pem) = load_active_cert_pair(&guard)?;
+        let (cert_pem, key_pem) = load_active_cert_pair_entry(&guard).map_err(|e| e.text)?;
         let (cfg, meta) = build_rustls_server_config(&cert_pem, &key_pem)?;
         live_tls.set_active(true, Some(cfg));
         guard.protocol = RemoteAccessProtocol::Https;
         guard.ready = true;
         guard.error = None;
+        guard.error_entry = None;
         if !meta.hosts.is_empty() {
             guard.hosts = meta.hosts;
         }
@@ -339,23 +776,34 @@ pub fn start_provisioning(
     let clean_domain = normalize_opt_str(domain.as_deref());
     let clean_cert = normalize_opt_str(cert_path.as_deref());
     let clean_key = normalize_opt_str(key_path.as_deref());
-    let target = match mode {
+    let (target, target_key) = match mode {
         RemoteTlsMode::SelfSigned => {
             let addrs = collect_san_ips(&bind_host);
-            Some(
-                addrs
-                    .iter()
-                    .map(IpAddr::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", "),
+            (
+                Some(
+                    addrs
+                        .iter()
+                        .map(IpAddr::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                None,
             )
         }
-        RemoteTlsMode::Acme => clean_domain
-            .clone()
-            .or_else(|| Some("(未填写域名)".to_string())),
-        RemoteTlsMode::Custom => clean_cert
-            .clone()
-            .or_else(|| Some("(未填写路径)".to_string())),
+        RemoteTlsMode::Acme => match clean_domain.clone() {
+            Some(dom) => (Some(dom), None),
+            None => (
+                Some(t(Msg::RemoteTlsEmptyDomain).into_owned()),
+                Some("remote.tlsEmptyDomain".to_string()),
+            ),
+        },
+        RemoteTlsMode::Custom => match clean_cert.clone() {
+            Some(path) => (Some(path), None),
+            None => (
+                Some(t(Msg::RemoteTlsEmptyPath).into_owned()),
+                Some("remote.tlsEmptyPath".to_string()),
+            ),
+        },
     };
 
     let now = now_ms();
@@ -371,10 +819,10 @@ pub fn start_provisioning(
         *active = Some((job_id.clone(), cancel.clone()));
     }
 
-    let initial_log = match mode {
-        RemoteTlsMode::SelfSigned => "[01/04] 正在初始化局域网自签证书申请任务...",
-        RemoteTlsMode::Acme => "[01/05] 正在初始化 Let's Encrypt 域名证书申请任务...",
-        RemoteTlsMode::Custom => "[01/03] 正在初始化本地自定义证书解析任务...",
+    let initial_entry = match mode {
+        RemoteTlsMode::SelfSigned => RemoteTlsTextEntry::log_self_signed_init(),
+        RemoteTlsMode::Acme => RemoteTlsTextEntry::log_acme_init(),
+        RemoteTlsMode::Custom => RemoteTlsTextEntry::log_custom_init(),
     };
 
     let snapshot = {
@@ -391,15 +839,19 @@ pub fn start_provisioning(
         guard.ready = false;
         guard.hosts.clear();
         guard.error = None;
+        guard.error_entry = None;
         guard.provisioning = Some(RemoteTlsProvisioningState {
             job_id: job_id.clone(),
             mode,
             status: RemoteTlsProvisioningStatus::Running,
             target,
-            logs: vec![initial_log.to_string()],
+            target_key,
+            logs: vec![initial_entry.text.clone()],
+            log_entries: vec![initial_entry],
             started_at: now,
             updated_at: now,
             error: None,
+            error_entry: None,
         });
         let _ = save_persisted_state(&guard);
         guard.clone()
@@ -429,7 +881,8 @@ pub fn start_provisioning(
 
 pub fn cancel_provisioning(app_state: &crate::AppState) -> PersistedRemoteTlsState {
     app_state.remote_tls.cancel_active_token_only();
-    let msg = "证书申请已停止，可修改配置或点击重试。".to_string();
+    let err_entry = RemoteTlsTextEntry::err_stopped();
+    let log_entry = RemoteTlsTextEntry::log_stopped();
     let snapshot = {
         let mut guard = app_state
             .remote_tls
@@ -439,12 +892,14 @@ pub fn cancel_provisioning(app_state: &crate::AppState) -> PersistedRemoteTlsSta
         if let Some(prov) = guard.provisioning.as_mut() {
             if prov.status == RemoteTlsProvisioningStatus::Running {
                 prov.status = RemoteTlsProvisioningStatus::Cancelled;
-                prov.logs
-                    .push("[STOP] 用户已手动停止当前证书申请任务。".to_string());
-                prov.error = Some(msg.clone());
+                prov.logs.push(log_entry.text.clone());
+                prov.log_entries.push(log_entry);
+                prov.error = Some(err_entry.text.clone());
+                prov.error_entry = Some(err_entry.clone());
                 prov.updated_at = now_ms();
                 guard.ready = false;
-                guard.error = Some(msg);
+                guard.error = Some(err_entry.text.clone());
+                guard.error_entry = Some(err_entry);
             }
         }
         let _ = save_persisted_state(&guard);
@@ -541,21 +996,24 @@ async fn run_provisioning_worker(
                 let Some(prov) = guard.provisioning.as_mut().filter(|p| p.job_id == job_id) else {
                     return;
                 };
-                prov.logs
-                    .push("[OK] 证书申请并校验成功，已持久化生效。".to_string());
+                let ok_entry = RemoteTlsTextEntry::log_succeeded();
+                prov.logs.push(ok_entry.text.clone());
+                prov.log_entries.push(ok_entry);
                 prov.status = RemoteTlsProvisioningStatus::Succeeded;
                 prov.error = None;
+                prov.error_entry = None;
                 prov.updated_at = now_ms();
                 guard.protocol = RemoteAccessProtocol::Https;
                 guard.ready = true;
                 guard.hosts = meta.hosts;
                 guard.expires_at = meta.expires_at;
                 guard.error = None;
+                guard.error_entry = None;
                 let _ = save_persisted_state(&guard);
             }
             broadcast_remote_status(&app_state);
         }
-        Err(err) => {
+        Err(err_entry) => {
             app_state.live_tls.set_active(false, None);
             {
                 let mut guard = app_state
@@ -566,13 +1024,17 @@ async fn run_provisioning_worker(
                 let Some(prov) = guard.provisioning.as_mut().filter(|p| p.job_id == job_id) else {
                     return;
                 };
-                prov.logs.push(format!("[ERR] {err}"));
+                let log_entry = RemoteTlsTextEntry::log_error_line(&err_entry);
+                prov.logs.push(log_entry.text.clone());
+                prov.log_entries.push(log_entry);
                 prov.status = RemoteTlsProvisioningStatus::Failed;
-                prov.error = Some(err.clone());
+                prov.error = Some(err_entry.text.clone());
+                prov.error_entry = Some(err_entry.clone());
                 prov.updated_at = now_ms();
                 guard.ready = false;
                 guard.hosts.clear();
-                guard.error = Some(err);
+                guard.error = Some(err_entry.text.clone());
+                guard.error_entry = Some(err_entry);
                 let _ = save_persisted_state(&guard);
             }
             broadcast_remote_status(&app_state);
@@ -580,11 +1042,10 @@ async fn run_provisioning_worker(
     }
 }
 
-fn append_job_log(app_state: &crate::AppState, job_id: &str, line: impl Into<String>) -> bool {
+fn append_job_log(app_state: &crate::AppState, job_id: &str, entry: RemoteTlsTextEntry) -> bool {
     if job_id.is_empty() {
         return false;
     }
-    let line = line.into();
     let updated = {
         let mut guard = app_state
             .remote_tls
@@ -597,7 +1058,8 @@ fn append_job_log(app_state: &crate::AppState, job_id: &str, line: impl Into<Str
         if prov.status != RemoteTlsProvisioningStatus::Running {
             return false;
         }
-        prov.logs.push(line);
+        prov.logs.push(entry.text.clone());
+        prov.log_entries.push(entry);
         prov.updated_at = now_ms();
         let _ = save_persisted_state(&guard);
         true
@@ -622,10 +1084,10 @@ async fn provision_self_signed(
     job_id: &str,
     cancel: &CancellationToken,
     bind_host: &str,
-) -> Result<(Arc<ServerConfig>, ParsedCertMeta), String> {
+) -> Result<(Arc<ServerConfig>, ParsedCertMeta), RemoteTlsTextEntry> {
     let san_ips = collect_san_ips(bind_host);
     if san_ips.is_empty() {
-        return Err("未检测到可用监听 IP 地址，无法签发局域网自签证书。".to_string());
+        return Err(RemoteTlsTextEntry::err_no_ips());
     }
     let ip_list = san_ips
         .iter()
@@ -635,10 +1097,10 @@ async fn provision_self_signed(
     append_job_log(
         app_state,
         job_id,
-        format!("[02/04] 正在准备本地根 CA 与局域网 SAN 地址 ({ip_list})..."),
+        RemoteTlsTextEntry::log_self_signed_ca(&ip_list),
     );
     if cancel.is_cancelled() {
-        return Err("已取消".to_string());
+        return Err(RemoteTlsTextEntry::err_cancelled());
     }
 
     let bind_owned = bind_host.to_string();
@@ -647,36 +1109,38 @@ async fn provision_self_signed(
         issue_self_signed_to_dir(&dir, &collect_san_ips(&bind_owned))
     })
     .await
-    .map_err(|e| format!("自签证书生成任务异常：{e}"))??;
+    .map_err(|e| RemoteTlsTextEntry::err_pem_invalid(format!("self-signed task error: {e}")))?
+    .map_err(RemoteTlsTextEntry::err_pem_invalid)?;
 
     if cancel.is_cancelled() {
-        return Err("已取消".to_string());
+        return Err(RemoteTlsTextEntry::err_cancelled());
     }
     append_job_log(
         app_state,
         job_id,
-        "[03/04] 已签发 ECDSA P-256 服务端证书并安全保存至 ~/.jeikcode/certs/self-signed/。",
+        RemoteTlsTextEntry::log_self_signed_saved(),
     );
 
-    let (cfg, mut meta) = build_rustls_server_config(cert_pem.as_bytes(), key_pem.as_bytes())?;
+    let (cfg, mut meta) =
+        build_rustls_server_config_entry(cert_pem.as_bytes(), key_pem.as_bytes())?;
     meta.hosts = crate::api_config::access_hosts_for_bind(bind_host);
     append_job_log(
         app_state,
         job_id,
-        "[04/04] 证书与私钥校验通过，正在热加载 HTTPS 监听...",
+        RemoteTlsTextEntry::log_self_signed_apply(),
     );
     Ok((cfg, meta))
 }
 
 fn issue_self_signed_to_dir(dir: &Path, ips: &[IpAddr]) -> Result<(String, String), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("创建证书目录失败：{e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create cert dir failed: {e}"))?;
     let ca_cert_path = dir.join("ca.pem");
     let ca_key_path = dir.join("ca-key.pem");
 
     let (ca_cert, ca_key, ca_pem) = load_or_create_ca(&ca_cert_path, &ca_key_path)?;
 
     let mut leaf_params = CertificateParams::new(vec!["localhost".to_string()])
-        .map_err(|e| format!("初始化自签证书参数失败：{e}"))?;
+        .map_err(|e| format!("init leaf params failed: {e}"))?;
     leaf_params
         .distinguished_name
         .push(DnType::CommonName, "JeikCode LAN Remote HTTPS");
@@ -699,10 +1163,10 @@ fn issue_self_signed_to_dir(dir: &Path, ips: &[IpAddr]) -> Result<(String, Strin
     leaf_params.not_before = date_time_ymd(start.year(), start.month() as u8, start.day() as u8);
     leaf_params.not_after = date_time_ymd(end.year(), end.month() as u8, end.day() as u8);
 
-    let leaf_key = KeyPair::generate().map_err(|e| format!("生成服务端密钥失败：{e}"))?;
+    let leaf_key = KeyPair::generate().map_err(|e| format!("generate server key failed: {e}"))?;
     let leaf_cert = leaf_params
         .signed_by(&leaf_key, &ca_cert, &ca_key)
-        .map_err(|e| format!("签发自签服务端证书失败：{e}"))?;
+        .map_err(|e| format!("sign server cert failed: {e}"))?;
 
     let cert_pem = format!("{}\n{}", leaf_cert.pem().trim_end(), ca_pem.trim_end());
     let key_pem = leaf_key.serialize_pem();
@@ -746,10 +1210,10 @@ fn load_or_create_ca(
         }
     }
 
-    let ca_key = KeyPair::generate().map_err(|e| format!("生成本地 CA 密钥失败：{e}"))?;
+    let ca_key = KeyPair::generate().map_err(|e| format!("generate local CA key failed: {e}"))?;
     let ca_cert = build_local_ca_params()
         .self_signed(&ca_key)
-        .map_err(|e| format!("签发本地根 CA 失败：{e}"))?;
+        .map_err(|e| format!("sign local root CA failed: {e}"))?;
     let cert_pem = ca_cert.pem();
     let key_pem = ca_key.serialize_pem();
     atomic_write_file(ca_cert_path, cert_pem.as_bytes(), 0o644)?;
@@ -794,39 +1258,37 @@ async fn provision_custom(
     cancel: &CancellationToken,
     cert_path: &str,
     key_path: &str,
-) -> Result<(Arc<ServerConfig>, ParsedCertMeta), String> {
+) -> Result<(Arc<ServerConfig>, ParsedCertMeta), RemoteTlsTextEntry> {
     let cert_path = cert_path.trim();
     let key_path = key_path.trim();
     if cert_path.is_empty() || key_path.is_empty() {
-        return Err(
-            "请填写完整的证书文件与私钥文件路径，解析本地证书后将显示访问链接。".to_string(),
-        );
+        return Err(RemoteTlsTextEntry::err_custom_paths_missing());
     }
 
     append_job_log(
         app_state,
         job_id,
-        format!("[02/03] 正在读取并校验 PEM 证书 ({cert_path}) 与私钥 ({key_path})..."),
+        RemoteTlsTextEntry::log_custom_read(cert_path, key_path),
     );
     if cancel.is_cancelled() {
-        return Err("已取消".to_string());
+        return Err(RemoteTlsTextEntry::err_cancelled());
     }
 
-    let cert_pem =
-        std::fs::read(cert_path).map_err(|e| format!("读取证书文件 `{cert_path}` 失败：{e}"))?;
-    let key_pem =
-        std::fs::read(key_path).map_err(|e| format!("读取私钥文件 `{key_path}` 失败：{e}"))?;
+    let cert_pem = std::fs::read(cert_path)
+        .map_err(|e| RemoteTlsTextEntry::err_read_file(cert_path, &e.to_string()))?;
+    let key_pem = std::fs::read(key_path)
+        .map_err(|e| RemoteTlsTextEntry::err_read_file(key_path, &e.to_string()))?;
 
-    let (cfg, meta) = build_rustls_server_config(&cert_pem, &key_pem)?;
+    let (cfg, meta) = build_rustls_server_config_entry(&cert_pem, &key_pem)?;
     if meta.hosts.is_empty() {
-        return Err("证书未包含任何 SAN 域名/IP 或 CN 主机名，无法确定可访问链接。".to_string());
+        return Err(RemoteTlsTextEntry::err_custom_no_hosts());
     }
 
     let host_summary = meta.hosts.join(", ");
     append_job_log(
         app_state,
         job_id,
-        format!("[03/03] 证书校验通过（包含主机：{host_summary}），正在热加载 HTTPS 监听..."),
+        RemoteTlsTextEntry::log_custom_apply(&host_summary),
     );
     Ok((cfg, meta))
 }
@@ -918,7 +1380,7 @@ async fn provision_acme(
     raw_domain: &str,
     daemon_port: u16,
     replaces: Option<&str>,
-) -> Result<(Arc<ServerConfig>, ParsedCertMeta), String> {
+) -> Result<(Arc<ServerConfig>, ParsedCertMeta), RemoteTlsTextEntry> {
     let domain = raw_domain.trim().to_ascii_lowercase();
     validate_acme_domain(&domain)?;
 
@@ -928,31 +1390,39 @@ async fn provision_acme(
         .timeout(Duration::from_secs(20))
         .user_agent("JeikCode-ACME/1.0")
         .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+        .map_err(|e| {
+            RemoteTlsTextEntry::err_acme_request(format!("HTTP client init failed: {e}"))
+        })?;
 
     append_job_log(
         app_state,
         job_id,
-        format!("[02/05] 正在获取 Let's Encrypt ACME 目录并注册免邮箱账户 ({domain})..."),
+        RemoteTlsTextEntry::log_acme_account(&domain),
     );
 
     let dir: AcmeDirectory = client
         .get(&directory_url)
         .send()
         .await
-        .map_err(|e| format!("请求 ACME 目录失败：{e}"))?
+        .map_err(|e| {
+            RemoteTlsTextEntry::err_acme_request(format!("directory request failed: {e}"))
+        })?
         .error_for_status()
-        .map_err(|e| format!("ACME 目录响应异常：{e}"))?
+        .map_err(|e| RemoteTlsTextEntry::err_acme_request(format!("directory HTTP error: {e}")))?
         .json()
         .await
-        .map_err(|e| format!("解析 ACME 目录失败：{e}"))?;
+        .map_err(|e| {
+            RemoteTlsTextEntry::err_acme_request(format!("directory JSON parse failed: {e}"))
+        })?;
 
     if cancel.is_cancelled() {
-        return Err("已取消".to_string());
+        return Err(RemoteTlsTextEntry::err_cancelled());
     }
 
-    let account = load_or_create_acme_account()?;
-    let mut nonce = fetch_acme_nonce(&client, &dir.new_nonce).await?;
+    let account = load_or_create_acme_account().map_err(RemoteTlsTextEntry::err_acme_request)?;
+    let mut nonce = fetch_acme_nonce(&client, &dir.new_nonce)
+        .await
+        .map_err(RemoteTlsTextEntry::err_acme_request)?;
 
     let kid = register_or_fetch_acme_kid(
         &client,
@@ -961,10 +1431,11 @@ async fn provision_acme(
         &account,
         &mut nonce,
     )
-    .await?;
+    .await
+    .map_err(RemoteTlsTextEntry::err_acme_request)?;
 
     if cancel.is_cancelled() {
-        return Err("已取消".to_string());
+        return Err(RemoteTlsTextEntry::err_cancelled());
     }
 
     let mut order_payload = serde_json::json!({
@@ -983,13 +1454,12 @@ async fn provision_acme(
         &mut nonce,
         Some(&order_payload),
     )
-    .await?;
+    .await
+    .map_err(RemoteTlsTextEntry::err_acme_request)?;
 
-    let authz_url = order
-        .authorizations
-        .first()
-        .cloned()
-        .ok_or_else(|| "ACME 订单未返回授权地址。".to_string())?;
+    let authz_url = order.authorizations.first().cloned().ok_or_else(|| {
+        RemoteTlsTextEntry::err_acme_request("ACME order missing authorization URL")
+    })?;
 
     let (_, authz) = acme_post_json::<AcmeAuthzResponse>(
         &client,
@@ -999,13 +1469,16 @@ async fn provision_acme(
         &mut nonce,
         None,
     )
-    .await?;
+    .await
+    .map_err(RemoteTlsTextEntry::err_acme_request)?;
 
     let http_challenge = authz
         .challenges
         .into_iter()
         .find(|c| c.challenge_type == "http-01")
-        .ok_or_else(|| "ACME 未提供 HTTP-01 验证挑战。".to_string())?;
+        .ok_or_else(|| {
+            RemoteTlsTextEntry::err_acme_request("ACME authorization missing http-01 challenge")
+        })?;
 
     let key_auth = format!("{}.{}", http_challenge.token, account.jwk_thumbprint);
     app_state
@@ -1023,32 +1496,22 @@ async fn provision_acme(
         {
             Ok(aborts) => {
                 challenge_guard.aborts = aborts;
-                append_job_log(
-                    app_state,
-                    job_id,
-                    "[03/05] 已在 80 端口启动临时 HTTP-01 验证响应，等待 CA 回源校验...",
-                );
+                append_job_log(app_state, job_id, RemoteTlsTextEntry::log_acme_port80());
             }
             Err(err) => {
                 append_job_log(
                     app_state,
                     job_id,
-                    format!(
-                        "[03/05] 提示：未能独占绑定 80 端口（{err}）；若已由反向代理转发到本机 {daemon_port} 端口仍可完成校验..."
-                    ),
+                    RemoteTlsTextEntry::log_acme_port80_fallback(daemon_port, &err),
                 );
             }
         }
     } else {
-        append_job_log(
-            app_state,
-            job_id,
-            "[03/05] 已注册 HTTP-01 验证令牌并通知 Let's Encrypt 开始校验...",
-        );
+        append_job_log(app_state, job_id, RemoteTlsTextEntry::log_acme_trigger());
     }
 
     if cancel.is_cancelled() {
-        return Err("已取消".to_string());
+        return Err(RemoteTlsTextEntry::err_cancelled());
     }
 
     if http_challenge.status != "valid" {
@@ -1061,13 +1524,14 @@ async fn provision_acme(
             &mut nonce,
             Some(&empty),
         )
-        .await?;
+        .await
+        .map_err(RemoteTlsTextEntry::err_acme_request)?;
 
         // 轮询授权结果直到 valid / invalid 或超时
         let mut validated = false;
         for _ in 0..45 {
             tokio::select! {
-                _ = cancel.cancelled() => return Err("已取消".to_string()),
+                _ = cancel.cancelled() => return Err(RemoteTlsTextEntry::err_cancelled()),
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
             let (_, cur) = acme_post_json::<AcmeAuthzResponse>(
@@ -1078,7 +1542,8 @@ async fn provision_acme(
                 &mut nonce,
                 None,
             )
-            .await?;
+            .await
+            .map_err(RemoteTlsTextEntry::err_acme_request)?;
             match cur.status.as_str() {
                 "valid" => {
                     validated = true;
@@ -1090,49 +1555,45 @@ async fn provision_acme(
                         .iter()
                         .find(|c| c.challenge_type == "http-01")
                         .and_then(|c| c.error.as_ref())
-                        .map(format_acme_problem)
-                        .unwrap_or_else(|| "域名 HTTP-01 回源校验未通过".to_string());
-                    return Err(detail);
+                        .map(format_acme_problem);
+                    return Err(match detail {
+                        Some(d) => RemoteTlsTextEntry::err_acme_request(d),
+                        None => RemoteTlsTextEntry::err_acme_failed(&domain),
+                    });
                 }
                 _ => {}
             }
         }
         if !validated {
-            return Err(format!(
-                "等待域名 {domain} HTTP-01 验证超时，请确认域名已解析到本机公网 IP 且 80 端口公网可达。"
-            ));
+            return Err(RemoteTlsTextEntry::err_acme_timeout(&domain));
         }
     }
 
     drop(challenge_guard);
 
-    append_job_log(
-        app_state,
-        job_id,
-        format!(
-            "[04/05] 域名验证通过，正在向 Let's Encrypt 提交 CSR 并下载受信任证书 ({domain})..."
-        ),
-    );
+    append_job_log(app_state, job_id, RemoteTlsTextEntry::log_acme_csr(&domain));
 
     if cancel.is_cancelled() {
-        return Err("已取消".to_string());
+        return Err(RemoteTlsTextEntry::err_cancelled());
     }
 
-    let domain_key = KeyPair::generate().map_err(|e| format!("生成域名私钥失败：{e}"))?;
-    let mut csr_params = CertificateParams::new(vec![domain.clone()])
-        .map_err(|e| format!("构造 CSR 参数失败：{e}"))?;
+    let domain_key = KeyPair::generate().map_err(|e| {
+        RemoteTlsTextEntry::err_acme_request(format!("generate domain key failed: {e}"))
+    })?;
+    let mut csr_params = CertificateParams::new(vec![domain.clone()]).map_err(|e| {
+        RemoteTlsTextEntry::err_acme_request(format!("init CSR params failed: {e}"))
+    })?;
     csr_params
         .distinguished_name
         .push(DnType::CommonName, domain.clone());
     let csr = csr_params
         .serialize_request(&domain_key)
-        .map_err(|e| format!("序列化 CSR 失败：{e}"))?;
+        .map_err(|e| RemoteTlsTextEntry::err_acme_request(format!("serialize CSR failed: {e}")))?;
 
     if order.status != "valid" {
-        let finalize_url = order
-            .finalize
-            .as_deref()
-            .ok_or_else(|| "ACME 订单缺少 finalize 地址。".to_string())?;
+        let finalize_url = order.finalize.as_deref().ok_or_else(|| {
+            RemoteTlsTextEntry::err_acme_request("ACME order missing finalize URL")
+        })?;
         let finalize_body = serde_json::json!({
             "csr": URL_SAFE_NO_PAD.encode(csr.der().as_ref())
         });
@@ -1144,22 +1605,22 @@ async fn provision_acme(
             &mut nonce,
             Some(&finalize_body),
         )
-        .await?;
+        .await
+        .map_err(RemoteTlsTextEntry::err_acme_request)?;
         order = updated;
     }
 
     if order.status != "valid" {
         for _ in 0..30 {
             if order.status == "invalid" {
-                let detail = order
-                    .error
-                    .as_ref()
-                    .map(format_acme_problem)
-                    .unwrap_or_else(|| "ACME 订单签发失败".to_string());
-                return Err(detail);
+                let detail = order.error.as_ref().map(format_acme_problem);
+                return Err(match detail {
+                    Some(d) => RemoteTlsTextEntry::err_acme_request(d),
+                    None => RemoteTlsTextEntry::err_acme_failed(&domain),
+                });
             }
             tokio::select! {
-                _ = cancel.cancelled() => return Err("已取消".to_string()),
+                _ = cancel.cancelled() => return Err(RemoteTlsTextEntry::err_cancelled()),
                 _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
             }
             let (_, polled) = acme_post_json::<AcmeOrderResponse>(
@@ -1170,7 +1631,8 @@ async fn provision_acme(
                 &mut nonce,
                 None,
             )
-            .await?;
+            .await
+            .map_err(RemoteTlsTextEntry::err_acme_request)?;
             order = polled;
             if order.status == "valid" {
                 break;
@@ -1179,24 +1641,31 @@ async fn provision_acme(
     }
 
     if order.status != "valid" {
-        return Err("ACME 证书签发超时，请稍后重试。".to_string());
+        return Err(RemoteTlsTextEntry::err_acme_timeout(&domain));
     }
 
-    let cert_url = order
-        .certificate
-        .ok_or_else(|| "ACME 订单未返回证书下载地址。".to_string())?;
-    let cert_pem = acme_post_pem(&client, &cert_url, &kid, &account, &mut nonce).await?;
+    let cert_url = order.certificate.ok_or_else(|| {
+        RemoteTlsTextEntry::err_acme_request("ACME order missing certificate download URL")
+    })?;
+    let cert_pem = acme_post_pem(&client, &cert_url, &kid, &account, &mut nonce)
+        .await
+        .map_err(RemoteTlsTextEntry::err_acme_request)?;
     let key_pem = domain_key.serialize_pem();
 
-    let (cfg, mut meta) = build_rustls_server_config(cert_pem.as_bytes(), key_pem.as_bytes())?;
+    let (cfg, mut meta) =
+        build_rustls_server_config_entry(cert_pem.as_bytes(), key_pem.as_bytes())?;
     if !meta.hosts.iter().any(|h| h.eq_ignore_ascii_case(&domain)) {
         meta.hosts.insert(0, domain.clone());
     }
 
     let dir = acme_domain_dir(&domain);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 ACME 证书目录失败：{e}"))?;
-    atomic_write_file(&dir.join("fullchain.pem"), cert_pem.as_bytes(), 0o644)?;
-    atomic_write_file(&dir.join("privkey.pem"), key_pem.as_bytes(), 0o600)?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        RemoteTlsTextEntry::err_acme_request(format!("create ACME dir failed: {e}"))
+    })?;
+    atomic_write_file(&dir.join("fullchain.pem"), cert_pem.as_bytes(), 0o644)
+        .map_err(RemoteTlsTextEntry::err_acme_request)?;
+    atomic_write_file(&dir.join("privkey.pem"), key_pem.as_bytes(), 0o600)
+        .map_err(RemoteTlsTextEntry::err_acme_request)?;
     if let Some(exp) = &meta.expires_at {
         let meta_json = serde_json::json!({
             "domain": domain,
@@ -1212,16 +1681,12 @@ async fn provision_acme(
         );
     }
 
-    append_job_log(
-        app_state,
-        job_id,
-        "[05/05] 证书校验通过并已保存至 ~/.jeikcode/certs/acme/，正在自动应用 HTTPS 监听...",
-    );
+    append_job_log(app_state, job_id, RemoteTlsTextEntry::log_acme_apply());
 
     Ok((cfg, meta))
 }
 
-fn validate_acme_domain(domain: &str) -> Result<(), String> {
+fn validate_acme_domain(domain: &str) -> Result<(), RemoteTlsTextEntry> {
     if domain.is_empty()
         || !domain.contains('.')
         || domain.contains('/')
@@ -1229,9 +1694,7 @@ fn validate_acme_domain(domain: &str) -> Result<(), String> {
         || domain.chars().any(char::is_whitespace)
         || domain.parse::<IpAddr>().is_ok()
     {
-        return Err(
-            "请输入有效的公网域名（例如 ai.example.com），不能填写 IP 地址或空值。".to_string(),
-        );
+        return Err(RemoteTlsTextEntry::err_invalid_domain());
     }
     Ok(())
 }
@@ -1300,18 +1763,19 @@ struct AcmeAccountKey {
 
 fn load_or_create_acme_account() -> Result<AcmeAccountKey, String> {
     let dir = acme_root_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 ACME 目录失败：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create ACME dir failed: {e}"))?;
     let key_path = dir.join("account.pem");
     let rng = SystemRandom::new();
 
     let pkcs8_der = if key_path.is_file() {
         let pem_text = std::fs::read_to_string(&key_path)
-            .map_err(|e| format!("读取 ACME 账户密钥失败：{e}"))?;
-        let parsed = pem::parse(&pem_text).map_err(|e| format!("解析 ACME 账户 PEM 失败：{e}"))?;
+            .map_err(|e| format!("read ACME account key failed: {e}"))?;
+        let parsed =
+            pem::parse(&pem_text).map_err(|e| format!("parse ACME account PEM failed: {e}"))?;
         parsed.into_contents()
     } else {
         let generated = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-            .map_err(|e| format!("生成 ACME 账户密钥失败：{e}"))?;
+            .map_err(|e| format!("generate ACME account key failed: {e}"))?;
         let der = generated.as_ref().to_vec();
         let encoded = pem::encode(&pem::Pem::new("PRIVATE KEY", der.clone()));
         atomic_write_file(&key_path, encoded.as_bytes(), 0o600)?;
@@ -1319,10 +1783,10 @@ fn load_or_create_acme_account() -> Result<AcmeAccountKey, String> {
     };
 
     let keypair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &pkcs8_der, &rng)
-        .map_err(|e| format!("载入 ACME ECDSA P-256 账户密钥失败：{e}"))?;
+        .map_err(|e| format!("load ACME ECDSA P-256 account key failed: {e}"))?;
     let pub_bytes = keypair.public_key().as_ref();
     if pub_bytes.len() != 65 || pub_bytes[0] != 0x04 {
-        return Err("ACME 账户公钥格式异常".to_string());
+        return Err("invalid ACME account public key format".to_string());
     }
     let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
     let y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
@@ -1348,9 +1812,9 @@ async fn fetch_acme_nonce(client: &reqwest::Client, new_nonce_url: &str) -> Resu
         .head(new_nonce_url)
         .send()
         .await
-        .map_err(|e| format!("获取 ACME Replay-Nonce 失败：{e}"))?;
+        .map_err(|e| format!("fetch ACME Replay-Nonce failed: {e}"))?;
     extract_replay_nonce(resp.headers())
-        .ok_or_else(|| "ACME 服务端未返回 Replay-Nonce 响应头。".to_string())
+        .ok_or_else(|| "ACME server did not return Replay-Nonce header".to_string())
 }
 
 fn extract_replay_nonce(headers: &reqwest::header::HeaderMap) -> Option<String> {
@@ -1406,7 +1870,7 @@ async fn register_or_fetch_acme_kid(
         return Ok(location);
     }
 
-    Err("ACME 账户注册成功但未返回 Location (kid)。".to_string())
+    Err("ACME account registered without Location (kid) header".to_string())
 }
 
 fn sign_acme_jws(
@@ -1431,11 +1895,13 @@ fn sign_acme_jws(
         }),
     };
     let protected_b64 = URL_SAFE_NO_PAD.encode(
-        serde_json::to_vec(&protected).map_err(|e| format!("序列化 JWS protected 失败：{e}"))?,
+        serde_json::to_vec(&protected)
+            .map_err(|e| format!("serialize JWS protected failed: {e}"))?,
     );
     let payload_b64 = match payload {
-        Some(val) => URL_SAFE_NO_PAD
-            .encode(serde_json::to_vec(val).map_err(|e| format!("序列化 JWS payload 失败：{e}"))?),
+        Some(val) => URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(val).map_err(|e| format!("serialize JWS payload failed: {e}"))?,
+        ),
         None => String::new(),
     };
     let signing_input = format!("{protected_b64}.{payload_b64}");
@@ -1443,14 +1909,14 @@ fn sign_acme_jws(
     let sig = account
         .keypair
         .sign(&rng, signing_input.as_bytes())
-        .map_err(|e| format!("ACME JWS 签名失败：{e}"))?;
+        .map_err(|e| format!("ACME JWS sign failed: {e}"))?;
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
     serde_json::to_vec(&serde_json::json!({
         "protected": protected_b64,
         "payload": payload_b64,
         "signature": sig_b64,
     }))
-    .map_err(|e| format!("生成 JWS 请求体失败：{e}"))
+    .map_err(|e| format!("encode JWS body failed: {e}"))
 }
 
 async fn acme_post_raw(
@@ -1470,7 +1936,7 @@ async fn acme_post_raw(
             .body(body)
             .send()
             .await
-            .map_err(|e| format!("请求 ACME 接口失败：{e}"))?;
+            .map_err(|e| format!("ACME request failed: {e}"))?;
 
         if let Some(next_nonce) = extract_replay_nonce(resp.headers()) {
             *nonce = next_nonce;
@@ -1485,7 +1951,7 @@ async fn acme_post_raw(
         let text = resp
             .text()
             .await
-            .map_err(|e| format!("读取 ACME 响应失败：{e}"))?;
+            .map_err(|e| format!("read ACME response failed: {e}"))?;
 
         if status.is_success() {
             return Ok((location, text));
@@ -1498,9 +1964,9 @@ async fn acme_post_raw(
         if let Ok(problem) = serde_json::from_str::<serde_json::Value>(&text) {
             return Err(format_acme_problem(&problem));
         }
-        return Err(format!("ACME 请求失败（HTTP {status}）：{text}"));
+        return Err(format!("HTTP {status}: {text}"));
     }
-    Err("ACME Replay-Nonce 重试失败。".to_string())
+    Err("ACME Replay-Nonce retry exhausted".to_string())
 }
 
 async fn acme_post_json<T: serde::de::DeserializeOwned>(
@@ -1513,7 +1979,7 @@ async fn acme_post_json<T: serde::de::DeserializeOwned>(
 ) -> Result<(String, T), String> {
     let (location, text) = acme_post_raw(client, url, kid, account, nonce, payload).await?;
     let parsed =
-        serde_json::from_str::<T>(&text).map_err(|e| format!("解析 ACME JSON 响应失败：{e}"))?;
+        serde_json::from_str::<T>(&text).map_err(|e| format!("parse ACME JSON failed: {e}"))?;
     Ok((location, parsed))
 }
 
@@ -1526,7 +1992,7 @@ async fn acme_post_pem(
 ) -> Result<String, String> {
     let (_, pem_body) = acme_post_raw(client, url, Some(kid), account, nonce, None).await?;
     if !pem_body.contains("BEGIN CERTIFICATE") {
-        return Err("ACME 证书接口未返回有效 PEM 证书链。".to_string());
+        return Err("ACME certificate endpoint did not return a valid PEM chain".to_string());
     }
     Ok(pem_body)
 }
@@ -1629,7 +2095,7 @@ async fn check_and_renew_if_needed(app_state: &crate::AppState) {
         return;
     }
 
-    let existing_meta = load_active_cert_pair(&cur)
+    let existing_meta = load_active_cert_pair_entry(&cur)
         .ok()
         .and_then(|(cert_pem, key_pem)| build_rustls_server_config(&cert_pem, &key_pem).ok())
         .map(|(_, meta)| meta);
@@ -1726,6 +2192,7 @@ async fn check_and_renew_if_needed(app_state: &crate::AppState) {
                             .unwrap_or_else(|e| e.into_inner());
                         guard.expires_at = meta.expires_at;
                         guard.error = None;
+                        guard.error_entry = None;
                         let _ = save_persisted_state(&guard);
                     }
                     broadcast_remote_status(app_state);
@@ -1753,38 +2220,54 @@ pub fn build_rustls_server_config(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<(Arc<ServerConfig>, ParsedCertMeta), String> {
-    let cert_text = std::str::from_utf8(cert_pem)
-        .map_err(|_| "证书文件不是有效的 UTF-8 PEM 文本。".to_string())?;
-    let key_text = std::str::from_utf8(key_pem)
-        .map_err(|_| "私钥文件不是有效的 UTF-8 PEM 文本。".to_string())?;
+    build_rustls_server_config_entry(cert_pem, key_pem).map_err(|e| e.text)
+}
 
-    let pems = pem::parse_many(cert_text).map_err(|e| format!("解析证书 PEM 失败：{e}"))?;
+fn build_rustls_server_config_entry(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<(Arc<ServerConfig>, ParsedCertMeta), RemoteTlsTextEntry> {
+    let cert_text = std::str::from_utf8(cert_pem)
+        .map_err(|_| RemoteTlsTextEntry::err_pem_invalid("certificate is not valid UTF-8 PEM"))?;
+    let key_text = std::str::from_utf8(key_pem)
+        .map_err(|_| RemoteTlsTextEntry::err_pem_invalid("private key is not valid UTF-8 PEM"))?;
+
+    let pems = pem::parse_many(cert_text).map_err(|e| {
+        RemoteTlsTextEntry::err_pem_invalid(format!("certificate PEM parse error: {e}"))
+    })?;
     let certs: Vec<CertificateDer<'static>> = pems
         .into_iter()
         .filter(|p| p.tag() == "CERTIFICATE")
         .map(|p| CertificateDer::from(p.into_contents()))
         .collect();
     if certs.is_empty() {
-        return Err("未在证书文件中找到 `BEGIN CERTIFICATE` 块。".to_string());
+        return Err(RemoteTlsTextEntry::err_pem_invalid(
+            "no BEGIN CERTIFICATE block found",
+        ));
     }
 
-    let meta = extract_cert_meta(&certs[0])?;
+    let meta = extract_cert_meta(&certs[0]).map_err(RemoteTlsTextEntry::err_pem_invalid)?;
 
-    let key_der = parse_private_key_der(key_text)?;
+    let key_der = parse_private_key_der(key_text).map_err(RemoteTlsTextEntry::err_pem_invalid)?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| format!("初始化 TLS 协议版本失败：{e}"))?
+        .map_err(|e| RemoteTlsTextEntry::err_pem_invalid(format!("TLS protocol init failed: {e}")))?
         .with_no_client_auth()
         .with_single_cert(certs, key_der)
-        .map_err(|e| format!("证书与私钥不匹配或格式无效：{e}"))?;
+        .map_err(|e| {
+            RemoteTlsTextEntry::err_pem_invalid(format!(
+                "certificate and private key mismatch or invalid: {e}"
+            ))
+        })?;
     // 使用 http/1.1 ALPN 确保浏览器 WebSocket Upgrade (/stream/ws, /terminal/ws) 与 SSE 全部兼容
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((Arc::new(cfg), meta))
 }
 
 fn parse_private_key_der(key_text: &str) -> Result<PrivateKeyDer<'static>, String> {
-    let items = pem::parse_many(key_text).map_err(|e| format!("解析私钥 PEM 失败：{e}"))?;
+    let items =
+        pem::parse_many(key_text).map_err(|e| format!("private key PEM parse error: {e}"))?;
     for item in items {
         match item.tag() {
             "PRIVATE KEY" => {
@@ -1805,12 +2288,15 @@ fn parse_private_key_der(key_text: &str) -> Result<PrivateKeyDer<'static>, Strin
             _ => {}
         }
     }
-    Err("未在私钥文件中找到有效的 PEM 私钥（需包含 PRIVATE KEY / EC PRIVATE KEY / RSA PRIVATE KEY）。".to_string())
+    Err(
+        "no valid PEM private key found (requires PRIVATE KEY / EC PRIVATE KEY / RSA PRIVATE KEY)"
+            .to_string(),
+    )
 }
 
 fn extract_cert_meta(leaf_der: &CertificateDer<'_>) -> Result<ParsedCertMeta, String> {
     let (_, cert) = X509Certificate::from_der(leaf_der.as_ref())
-        .map_err(|e| format!("解析 X.509 证书结构失败：{e}"))?;
+        .map_err(|e| format!("X.509 certificate parse error: {e}"))?;
 
     let not_before_ts = cert.validity().not_before.timestamp();
     let not_after_ts = cert.validity().not_after.timestamp();
@@ -1879,34 +2365,37 @@ fn push_unique_host(hosts: &mut Vec<String>, h: &str) {
     }
 }
 
-fn load_active_cert_pair(state: &PersistedRemoteTlsState) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn load_active_cert_pair_entry(
+    state: &PersistedRemoteTlsState,
+) -> Result<(Vec<u8>, Vec<u8>), RemoteTlsTextEntry> {
     match state.mode {
         RemoteTlsMode::SelfSigned => {
             let dir = self_signed_dir();
             let cert = std::fs::read(dir.join("server.pem"))
-                .map_err(|_| "尚未生成局域网自签证书，请点击「应用」生成。".to_string())?;
+                .map_err(|_| RemoteTlsTextEntry::err_need_self_signed())?;
             let key = std::fs::read(dir.join("server-key.pem"))
-                .map_err(|_| "未找到局域网自签私钥文件。".to_string())?;
+                .map_err(|_| RemoteTlsTextEntry::err_missing_self_signed_key())?;
             Ok((cert, key))
         }
         RemoteTlsMode::Acme => {
             let domain = normalize_opt_str(state.domain.as_deref())
-                .ok_or_else(|| "尚未配置自有域名。".to_string())?;
+                .ok_or_else(RemoteTlsTextEntry::err_no_domain_configured)?;
             let dir = acme_domain_dir(&domain);
-            let cert = std::fs::read(dir.join("fullchain.pem")).map_err(|_| {
-                format!("域名 `{domain}` 尚未签发 Let's Encrypt 证书，请点击「应用」申请。")
-            })?;
+            let cert = std::fs::read(dir.join("fullchain.pem"))
+                .map_err(|_| RemoteTlsTextEntry::err_no_acme_cert(&domain))?;
             let key = std::fs::read(dir.join("privkey.pem"))
-                .map_err(|_| format!("未找到域名 `{domain}` 的私钥文件。"))?;
+                .map_err(|_| RemoteTlsTextEntry::err_missing_acme_key(&domain))?;
             Ok((cert, key))
         }
         RemoteTlsMode::Custom => {
             let c = normalize_opt_str(state.cert_path.as_deref())
-                .ok_or_else(|| "请先填写自定义证书与私钥路径。".to_string())?;
+                .ok_or_else(RemoteTlsTextEntry::err_custom_paths_missing)?;
             let k = normalize_opt_str(state.key_path.as_deref())
-                .ok_or_else(|| "请先填写自定义证书与私钥路径。".to_string())?;
-            let cert = std::fs::read(&c).map_err(|e| format!("读取自定义证书 `{c}` 失败：{e}"))?;
-            let key = std::fs::read(&k).map_err(|e| format!("读取自定义私钥 `{k}` 失败：{e}"))?;
+                .ok_or_else(RemoteTlsTextEntry::err_custom_paths_missing)?;
+            let cert = std::fs::read(&c)
+                .map_err(|e| RemoteTlsTextEntry::err_read_file(&c, &e.to_string()))?;
+            let key = std::fs::read(&k)
+                .map_err(|e| RemoteTlsTextEntry::err_read_file(&k, &e.to_string()))?;
             Ok((cert, key))
         }
     }
@@ -1954,16 +2443,16 @@ fn load_persisted_state() -> PersistedRemoteTlsState {
 fn save_persisted_state(state: &PersistedRemoteTlsState) -> Result<(), String> {
     let path = state_file_path();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建 certs 目录失败：{e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create certs dir failed: {e}"))?;
     }
-    let body =
-        serde_json::to_string_pretty(state).map_err(|e| format!("序列化 TLS 状态失败：{e}"))?;
+    let body = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("serialize TLS state failed: {e}"))?;
     atomic_write_file(&path, body.as_bytes(), 0o600)
 }
 
 fn atomic_write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
     }
     jeikcode_capabilities::fs::atomic_write(path, data, mode).map_err(|e| e.to_string())
 }
@@ -2072,10 +2561,13 @@ mod tests {
                 mode: RemoteTlsMode::SelfSigned,
                 status: RemoteTlsProvisioningStatus::Running,
                 target: Some("127.0.0.1".into()),
+                target_key: None,
                 logs: vec!["old line 1".into(), "old line 2".into()],
+                log_entries: Vec::new(),
                 started_at: 100,
                 updated_at: 200,
                 error: None,
+                error_entry: None,
             }),
             ..Default::default()
         };
@@ -2087,12 +2579,24 @@ mod tests {
         let prov = recovered.provisioning.unwrap();
         assert_eq!(prov.status, RemoteTlsProvisioningStatus::Cancelled);
         assert!(prov.logs.last().unwrap().contains("[STOP]"));
+        assert_eq!(
+            prov.log_entries.last().map(|e| e.key.as_str()),
+            Some("remote.tlsLogRestartInterrupted")
+        );
+        assert_eq!(
+            prov.error_entry.as_ref().map(|e| e.key.as_str()),
+            Some("remote.tlsErrRestartInterrupted")
+        );
 
         // 重试应覆盖旧日志并创建全新 job_id，直到成功
         let retried = retry_provisioning(state.clone(), "127.0.0.1".into(), state.bind_port);
         let retried_prov = retried.provisioning.unwrap();
         assert_ne!(retried_prov.job_id, "old_job");
         assert!(retried_prov.logs.iter().all(|l| !l.contains("old line")));
+        assert_eq!(
+            retried_prov.log_entries.first().map(|e| e.key.as_str()),
+            Some("remote.tlsLogSelfSignedInit")
+        );
 
         // 等待异步自签签发完成
         tokio::time::timeout(Duration::from_secs(5), async {

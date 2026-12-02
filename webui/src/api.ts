@@ -2202,16 +2202,28 @@ export async function postAutoGitSync(enabled: boolean): Promise<void> {
 export type RemoteAccessProtocol = 'http' | 'https';
 export type RemoteTlsMode = 'self_signed' | 'acme' | 'custom';
 export type RemoteTlsProvisioningStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+export type RemoteTlsLogLevel = 'info' | 'ok' | 'error' | 'stop';
+
+export interface RemoteTlsTextEntry {
+  key: string;
+  params?: Record<string, string>;
+  level?: RemoteTlsLogLevel | null;
+  detail_entry?: RemoteTlsTextEntry | null;
+  text: string;
+}
 
 export interface RemoteTlsProvisioningState {
   job_id: string;
   mode: RemoteTlsMode;
   status: RemoteTlsProvisioningStatus;
   target?: string | null;
+  target_key?: string | null;
   logs: string[];
+  log_entries?: RemoteTlsTextEntry[];
   started_at: number;
   updated_at: number;
   error?: string | null;
+  error_entry?: RemoteTlsTextEntry | null;
 }
 
 export interface RemoteTlsStatus {
@@ -2223,6 +2235,7 @@ export interface RemoteTlsStatus {
   hosts?: string[] | null;
   expires_at?: string | null;
   error?: string | null;
+  error_entry?: RemoteTlsTextEntry | null;
   provisioning?: RemoteTlsProvisioningState | null;
 }
 

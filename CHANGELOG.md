@@ -30,6 +30,9 @@
 - **[Release CI] Reuse CLI build runners for desktop installer packaging**:
   - Builds Windows, Linux x64, and macOS desktop installers directly on the same runners right after CLI artifacts are compiled and uploaded, eliminating the redundant second wave of desktop build runners while keeping CLI releases isolated from desktop packaging failures.
 
+- **[Remote Access & i18n] Full 11-locale localization for remote TLS provisioning**:
+  - Localizes remote TLS provisioning progress logs, target placeholders, status messages, and ACME/custom-certificate error notices across all 11 supported locales in both the daemon backend and WebUI frontend.
+
 ---
 
 - **[服务端与兼容接口] 修复 OpenAI/Anthropic 兼容端点报错返回空内容的问题**：
@@ -38,6 +41,9 @@
 
 - **[发布流水线] 复用 CLI 构建 Runner 打包桌面端安装器**：
   - 在 Windows、Linux x64 与 macOS 的 CLI 编译上传完成后，直接在同机复用本地编译好的 CLI 产物打包桌面安装器，省去第二波独立桌面 Runner 排队耗时，并保证桌面打包异常不会阻塞 CLI 发版。
+
+- **[远程访问与多语言] 远程 HTTPS/TLS 证书签发全链路 11 语言本地化**：
+  - 为服务端和 WebUI 的远程 TLS 证书签发进度日志、占位目标、状态提示及 ACME / 自定义证书报错信息补齐全部 11 种语言支持。
 
 ## v7.5.6-beta.3 (2026-12-02)
 

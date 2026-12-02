@@ -15,10 +15,21 @@ import {
   type RemoteTlsMode,
   type RemoteTlsProvisioningStatus,
   type RemoteTlsStatus,
+  type RemoteTlsTextEntry,
 } from '../api';
+import { type MsgKey } from '../i18n';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { onGlobalEvent } from '../lib/globalEvents';
 import { useT } from '../settings';
+
+function resolveTlsTextEntry(t: ReturnType<typeof useT>, entry: RemoteTlsTextEntry): string {
+  const vars: Record<string, string | number> = { ...(entry.params ?? {}) };
+  if (entry.detail_entry) {
+    vars.detail = resolveTlsTextEntry(t, entry.detail_entry);
+  }
+  const translated = t(entry.key as MsgKey, vars);
+  return translated === entry.key && entry.text ? entry.text : translated;
+}
 
 function buildHttpsUrlForHost(hostname: string, port: string, token: string, noToken: boolean): string {
   const cleanHost = hostname.trim();
@@ -773,8 +784,10 @@ export function RemoteAccessControl() {
                 <div class={'remote-access-prov-bar is-' + provisioning.status}>
                   <div class="remote-access-prov-info">
                     {provStatusPill}
-                    {provisioning.target && (
-                      <span class="remote-access-prov-target">{provisioning.target}</span>
+                    {(provisioning.target_key || provisioning.target) && (
+                      <span class="remote-access-prov-target">
+                        {provisioning.target_key ? t(provisioning.target_key as MsgKey) : provisioning.target}
+                      </span>
                     )}
                   </div>
                   <div class="remote-access-prov-actions">
@@ -815,8 +828,10 @@ export function RemoteAccessControl() {
           )}
 
           {accessMode === 'https' && !httpsCertReady && provisioning?.status !== 'running' && (
-            <div class={'remote-access-tls-status-pending' + (appliedTls?.error ? ' is-error' : '')}>
-              {appliedTls?.error || t('remote.tlsPendingApply')}
+            <div class={'remote-access-tls-status-pending' + (appliedTls?.error_entry || appliedTls?.error ? ' is-error' : '')}>
+              {appliedTls?.error_entry
+                ? resolveTlsTextEntry(t, appliedTls.error_entry)
+                : appliedTls?.error || t('remote.tlsPendingApply')}
             </div>
           )}
 
@@ -1047,7 +1062,24 @@ export function RemoteAccessControl() {
 
         <div class="remote-access-log-body">
           <div ref={logListRef} class="remote-access-log-box">
-            {provisioning?.logs?.length ? (
+            {provisioning?.log_entries?.length ? (
+              provisioning.log_entries.map((entry, i) => {
+                const isErr = entry.level === 'error';
+                const isOk = entry.level === 'ok';
+                const isStop = entry.level === 'stop';
+                return (
+                  <div
+                    key={`${provisioning.job_id}-${i}`}
+                    class={
+                      'remote-access-log-line' +
+                      (isErr ? ' is-error' : isOk ? ' is-ok' : isStop ? ' is-stop' : '')
+                    }
+                  >
+                    {resolveTlsTextEntry(t, entry)}
+                  </div>
+                );
+              })
+            ) : provisioning?.logs?.length ? (
               provisioning.logs.map((line, i) => {
                 const isErr = line.includes('[ERR]');
                 const isOk = line.includes('[OK]');
@@ -1072,9 +1104,13 @@ export function RemoteAccessControl() {
           {provisioning?.status === 'succeeded' && (
             <div class="remote-access-log-banner is-ok">{t('remote.tlsApplyingNow')}</div>
           )}
-          {provisioning?.error &&
+          {(provisioning?.error_entry || provisioning?.error) &&
             (provisioning.status === 'failed' || provisioning.status === 'cancelled') && (
-              <div class="remote-access-log-banner is-error">{provisioning.error}</div>
+              <div class="remote-access-log-banner is-error">
+                {provisioning.error_entry
+                  ? resolveTlsTextEntry(t, provisioning.error_entry)
+                  : provisioning.error}
+              </div>
             )}
         </div>
 

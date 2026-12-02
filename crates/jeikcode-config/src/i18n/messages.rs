@@ -1933,4 +1933,77 @@ pub enum Msg<'a> {
     AgentMaxRoundsReached {
         cap: u32,
     },
+
+    // ── Remote access HTTPS / TLS provisioning ──
+    RemoteTlsEmptyDomain,
+    RemoteTlsEmptyPath,
+    RemoteTlsLogSelfSignedInit,
+    RemoteTlsLogSelfSignedCa {
+        ips: &'a str,
+    },
+    RemoteTlsLogSelfSignedSaved,
+    RemoteTlsLogSelfSignedApply,
+    RemoteTlsLogAcmeInit,
+    RemoteTlsLogAcmeAccount {
+        domain: &'a str,
+    },
+    RemoteTlsLogAcmePort80,
+    RemoteTlsLogAcmePort80Fallback {
+        port: u16,
+        err: &'a str,
+    },
+    RemoteTlsLogAcmeTrigger,
+    RemoteTlsLogAcmeCsr {
+        domain: &'a str,
+    },
+    RemoteTlsLogAcmeApply,
+    RemoteTlsLogCustomInit,
+    RemoteTlsLogCustomRead {
+        cert: &'a str,
+        key: &'a str,
+    },
+    RemoteTlsLogCustomApply {
+        hosts: &'a str,
+    },
+    RemoteTlsLogSucceeded,
+    RemoteTlsLogStopped,
+    RemoteTlsLogRestartInterrupted,
+    RemoteTlsLogErrorLine {
+        detail: &'a str,
+    },
+    RemoteTlsErrRestartInterrupted,
+    RemoteTlsErrStopped,
+    RemoteTlsErrNoIps,
+    RemoteTlsErrCancelled,
+    RemoteTlsErrCustomPathsMissing,
+    RemoteTlsErrCustomNoHosts,
+    RemoteTlsErrInvalidDomain,
+    RemoteTlsErrAcmeTimeout {
+        domain: &'a str,
+    },
+    RemoteTlsErrAcmeFailed {
+        domain: &'a str,
+    },
+    RemoteTlsErrSavedVerify {
+        detail: &'a str,
+    },
+    RemoteTlsErrReadFile {
+        path: &'a str,
+        detail: &'a str,
+    },
+    RemoteTlsErrPemInvalid {
+        detail: &'a str,
+    },
+    RemoteTlsErrAcmeRequest {
+        detail: &'a str,
+    },
+    RemoteTlsErrNeedSelfSigned,
+    RemoteTlsErrMissingSelfSignedKey,
+    RemoteTlsErrNoDomainConfigured,
+    RemoteTlsErrNoAcmeCert {
+        domain: &'a str,
+    },
+    RemoteTlsErrMissingAcmeKey {
+        domain: &'a str,
+    },
 }
