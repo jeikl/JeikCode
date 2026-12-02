@@ -1909,11 +1909,30 @@ fn assign_child_to_desktop_job(child: &std::process::Child) {
 #[cfg(not(windows))]
 fn assign_child_to_desktop_job(_child: &std::process::Child) {}
 
+#[cfg(windows)]
+fn system_session_shutting_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_SHUTTINGDOWN: i32 = 0x2000;
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+#[cfg(not(windows))]
+fn system_session_shutting_down() -> bool {
+    false
+}
+
 fn spawn_desktop_server(
     launch: &WebuiLaunch,
     exact_port: bool,
     url_timeout: Duration,
 ) -> Result<(String, std::process::Child, std::sync::mpsc::Receiver<()>), String> {
+    // Windows 结束会话时后台进程可能先于桌面壳退出，此时不能触发自动恢复
+    if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) || system_session_shutting_down() {
+        return Err("桌面程序或系统会话正在关闭".into());
+    }
     let mut cmd = Command::new(&launch.bin);
     cmd.arg("webui")
         .arg("--host")
@@ -2012,13 +2031,13 @@ fn supervise_webui(
         loop {
             // 阻塞等待当前子进程退出导致的管道 EOF 事件（0 轮询）
             let _ = eof_rx.recv();
-            if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) || system_session_shutting_down() {
                 return;
             }
             let Some(exit_code) = reap_exited_child(&app) else {
                 return;
             };
-            if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) || system_session_shutting_down() {
                 return;
             }
 
