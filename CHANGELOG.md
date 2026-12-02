@@ -21,6 +21,40 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.2 (2026-12-02)
+
+- **[Protocols & Model Gateway] Lossless reasoning passthrough, gateway compatibility, and protocol cleanup**:
+  - Supports lossless reasoning passthrough, 4-protocol gateway compatibility, blind field capture, and automatic 400/422 compatibility recovery across providers and sessions.
+  - Normalizes Gemini base URLs while preserving custom API version segments, supports slashes and duplicate model names with canonical protocol aliases, and removes legacy Ollama protocol support with explicit config errors.
+
+- **[WebUI & System Settings] Streamlined settings copy, local file reveal, and UI stability (#117, #118)**:
+  - Streamlines redundant descriptions in System Settings and aligns the About JeikCode section with the official documentation portal across all 11 locales.
+  - Supports revealing local file links from Markdown (#118), synchronizes project identity for new chats (#117), prevents unrelated chat stream scrolls from closing Skills/MCP popovers, and deduplicates terminal notices.
+
+- **[Desktop & Schedules] Windows shutdown safety, PATH preservation, and schedule validation (#119)**:
+  - Prevents restarting the backend during Windows shutdown (#119) and preserves the Windows user `PATH` and shared binary directories.
+  - Surfaces missing models on scheduled tasks, stops silent fallback to defaults, and validates task saves.
+
+- **[Security] Dependency update**:
+  - Bumps `ws` to `8.23.1` in `webui` to resolve `GHSA-37g9-w4hg-h9qr`.
+
+---
+
+- **[协议与模型网关] 无损思考透传、网关兼容与协议收敛**：
+  - 新增跨提供商与会话的无损思考内容透传、四协议网关兼容、未知字段透传捕获以及 400/422 兼容错误自动自愈能力。
+  - 规范化 Gemini Base URL 并保留自定义 API 版本路径段，支持模型名称包含斜杠与重名并统一规范协议别名；移除旧版 Ollama 协议实现并对遗留配置给出明确拒绝提示。
+
+- **[WebUI 与系统设置] 设置文案精简、本地文件定位与界面稳定性（#117、#118）**：
+  - 精简系统设置中的冗余说明，并将“关于 JeikCode”文案同步更新为与官方文档站点一致的 11 种语言版本。
+  - 支持从 Markdown 链接直接定位本地文件（#118）、同步新建对话的项目归属（#117）、修复对话流滚动误关 Skills/MCP 浮层，并按事件 ID 精确去重终端提示。
+
+- **[桌面端与定时任务] Windows 关机保护、PATH 保留与任务校验（#119）**：
+  - 修复 Windows 关机阶段误重启后台服务的问题（#119），并在安装与桌面端环境中完整保留 Windows 用户 `PATH` 与共享二进制目录。
+  - 在定时任务中显式提示缺失的模型配置、停止静默回退默认模型并校验保存输入。
+
+- **[安全更新] 依赖升级**：
+  - 将 `webui` 中的 `ws` 升级至 `8.23.1` 以修复 `GHSA-37g9-w4hg-h9qr`。
+
 ## v7.5.6-beta.1 (2026-12-01)
 
 - **[WebUI & Daemon] Headless / SSH-tunneled folder picker fallback and directory listing (#115)**:
