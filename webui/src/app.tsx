@@ -937,7 +937,7 @@ export function App() {
       .then((boot) => boot.project)
       .catch(() => getProject())
       .then((p) => {
-        if (cancelled || !p) return;
+        if (cancelled || !p || navSeqRef.current !== 0) return;
         if (p.working_dir) setCwd((c) => c || p.working_dir);
         if (p.project_hash) setProjectHash((h) => h || p.project_hash!);
       })
@@ -1155,6 +1155,7 @@ export function App() {
   useEffect(() => {
     const candidates = restoreCandidatesRef.current;
     if (candidates.length === 0) return;
+    const navSeq = navSeqRef.current;
     let cancelled = false;
     void (async () => {
       let found: SessionMetaWithProject | null = null;
@@ -1171,7 +1172,7 @@ export function App() {
         if (cancelled) return;
         if (found) break;
       }
-      if (cancelled) return;
+      if (cancelled || navSeqRef.current !== navSeq) return;
       if (found) {
         setSessionId(found.id);
         setActiveSession(found);
@@ -1265,10 +1266,11 @@ export function App() {
     }
   }
 
-  function handleNewSession(targetDir?: string) {
+  function handleNewSession(targetDir?: string, targetProjectHash?: string) {
     setSidebarOpen(false);
     setActiveMainTabId('chat');
     // Top-level 「新建对话」 stays in the current/serve workspace.
+    if (targetDir) setProjectHash(targetProjectHash ?? '');
     openNewSession(targetDir || cwd || undefined);
   }
 
@@ -1329,14 +1331,12 @@ export function App() {
 
   // 切换工作目录：侧栏按新目录过滤会话，并在该目录下新建一个会话（落地、侧栏可见）。
   // 也是「切换项目」下拉选中另一个项目时的入口（真正切进去，而非只浏览）。
-  function handlePickCwd(path: string) {
+  function handlePickCwd(path: string, targetProjectHash?: string) {
     navSeqRef.current++;
     setSidebarOpen(false);
     setCwd(path);
-    // We don't know the new dir's bucket hash until the daemon creates a session
-    // there; clear it so the sidebar falls back to filtering by `cwd` in the
-    // meantime, then openNewSession's response re-pins projectHash.
-    setProjectHash('');
+    // 目录与项目标识必须同步切换，未知标识时清空旧值
+    setProjectHash(targetProjectHash ?? '');
     openNewSession(path || undefined);
   }
 

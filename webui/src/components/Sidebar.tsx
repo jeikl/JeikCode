@@ -56,7 +56,7 @@ interface SidebarProps {
    *  用它立即展开正确的项目分组，避免空闲会话的分组一直保持折叠。 */
   activeProjectHash?: string;
   onSelect: (session: SessionMetaWithProject) => void;
-  onNew: (targetDir?: string) => void;
+  onNew: (targetDir?: string, projectHash?: string) => void;
   /** Open a specific settings dialog (theme / language / model). */
   onOpenSettings: (section: SettingsSection) => void;
   /** Mobile drawer open state */
@@ -92,7 +92,7 @@ interface SidebarProps {
   onOpenCwd?: () => void;
   /** Switch INTO another project (by its working dir): change cwd + land on a new
    *  conversation there + reflect it in the URL (survives refresh). */
-  onSwitchProject?: (workingDir: string) => void;
+  onSwitchProject?: (workingDir: string, projectHash?: string) => void;
   /** Live / `--host` 正在跑的 session，立刻转圈，不必等 5s 的 /chat/active。 */
   extraRunningIds?: string[];
   /** 刚真正完成（内核权威终态 completed）、还没被点开看过的 session：圈圈换成绿色对勾。 */
@@ -1258,9 +1258,11 @@ export function Sidebar({
   async function adoptProjectDirectory(path: string) {
     const clean = stripExtendedPathPrefix(path);
     let dir = clean;
+    let hash: string | undefined;
     try {
       const info = await showSidebarProject(clean);
       dir = stripExtendedPathPrefix(info.working_dir || clean);
+      hash = info.hash;
       pendingRevealRef.current.add(info.hash);
       pendingHideRef.current.delete(info.hash);
       setHiddenProjectHashes((prev) => {
@@ -1275,7 +1277,7 @@ export function Sidebar({
     } catch (err) {
       console.warn('show project failed:', err);
     }
-    onSwitchProject?.(dir);
+    onSwitchProject?.(dir, hash);
   }
 
   async function handleOpenNativeDirectory() {
@@ -3032,7 +3034,7 @@ export function Sidebar({
                         class="project-group-action-btn"
                         onClick={() => {
                           exitSelectMode();
-                          onNew(p.working_dir);
+                          onNew(p.working_dir, p.hash);
                         }}
                         title={t('sidebar.newChat')}
                         aria-label={t('sidebar.newChat')}
