@@ -161,16 +161,10 @@ fn gemini_provider_scope(cfg: &GeminiConfig) -> String {
     )
 }
 
-/// Gemini 1.x / 2.0 端点不接受 `functionCall.id` / `functionResponse.id`；2.5+ 与 3+ 保留 `id`。
+/// Gemini 1.x / 2.x（含 `gemini-live-2.x`）统一省略 `functionCall.id` / `functionResponse.id`；
+/// Gemini 3+ 与非 Gemini 兼容端点保留 `id`（若陌生端点拒收 `id`，运行时仍会自动退避并记忆）。
 pub(crate) fn omits_function_call_ids(model: &str) -> bool {
-    match jeikcode_config::config::provider::gemini_major_version(model) {
-        Some(1) => true,
-        Some(2) => {
-            let lower = model.to_ascii_lowercase().replace('_', "-");
-            !(lower.contains("gemini-2.5") || lower.contains("gemini2.5"))
-        }
-        _ => false,
-    }
+    jeikcode_config::config::provider::gemini_major_version(model).is_some_and(|v| v < 3)
 }
 
 /// 明确属于强验签世代的 Gemini 模型（2.5+ / 3+）首轮即预设官方明文跳过验签哨兵，
@@ -2293,8 +2287,10 @@ mod tests {
     fn bypass_sentinel_attaches_to_first_unsigned_tool_and_gemini_2_0_omits_ids() {
         let c20 = cfg("gemini-2.0-flash");
         assert!(omits_function_call_ids("gemini-2.0-flash"));
-        assert!(!omits_function_call_ids("gemini-2.5-flash"));
+        assert!(omits_function_call_ids("gemini-2.5-flash"));
+        assert!(omits_function_call_ids("gemini-live-2.5-flash"));
         assert!(!omits_function_call_ids("gemini-3-pro"));
+        assert!(!omits_function_call_ids("custom-model"));
 
         let msgs = vec![
             Message::user("q"),

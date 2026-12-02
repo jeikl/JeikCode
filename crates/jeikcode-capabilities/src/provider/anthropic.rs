@@ -1980,7 +1980,7 @@ mod tests {
             ReasoningBlock {
                 text: "plain chat".into(),
                 opaque: None,
-                provider: Some("chat:default::deepseek-r1".into()),
+                provider: Some("chat:default::deepseek-chat".into()),
                 id: None,
                 raw_item: None,
                 rejected_for: vec![],

@@ -961,8 +961,9 @@ fn format_messages_for_scope_with_host(
     base_url: &str,
     allow_same_host_raw: bool,
 ) -> Vec<Value> {
-    let id_map = chat_tool_id_scrub_mode(model, base_url, messages)
-        .map(|mode| super::scrub_tool_call_id_map(messages, mode));
+    let scrub_mode = chat_tool_id_scrub_mode(model, base_url, messages);
+    let require_assistant_after_tool = scrub_mode == Some(super::ToolIdScrubMode::Mistral9);
+    let id_map = scrub_mode.map(|mode| super::scrub_tool_call_id_map(messages, mode));
 
     let mut out = Vec::with_capacity(messages.len());
     let mut seen_non_system = false;
@@ -976,6 +977,15 @@ fn format_messages_for_scope_with_host(
                         out.push(json!({ "role": "system", "content": m.text }));
                     }
                 } else if !m.text.trim().is_empty() {
+                    if require_assistant_after_tool
+                        && out
+                            .last()
+                            .and_then(|v| v.get("role"))
+                            .and_then(Value::as_str)
+                            == Some("tool")
+                    {
+                        out.push(json!({ "role": "assistant", "content": "Done." }));
+                    }
                     // 对话中途出现的非首部 System 原地转 `<system-update>` user，
                     // 防止触发单首部 system 模板 400 且保持时序。
                     out.push(json!({
@@ -986,6 +996,15 @@ fn format_messages_for_scope_with_host(
             }
             Role::User => {
                 seen_non_system = true;
+                if require_assistant_after_tool
+                    && out
+                        .last()
+                        .and_then(|v| v.get("role"))
+                        .and_then(Value::as_str)
+                        == Some("tool")
+                {
+                    out.push(json!({ "role": "assistant", "content": "Done." }));
+                }
                 let user_text = crate::reminder::unwrap_strong_reminders(&m.text);
                 if m.images.is_empty() || !supports_vision {
                     out.push(json!({ "role": "user", "content": user_text }));
@@ -1430,14 +1449,11 @@ fn supports_tool_choice(model: &str) -> bool {
 /// [`resolve_wire_effort`] and [`effort_control_applicable`].
 pub fn reason_effort_applicable(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
-    m.contains("deepseek-v4")
-        || m.contains("deepseek-flash")
+    m.contains("deepseek")
         || is_openai_reasoning_series(model)
         || jeikcode_config::config::provider::gemini_defaults_thinking(model)
         || m.contains("grok")
-        || m.contains("claude-3-7")
-        || m.contains("claude-3.7")
-        || m.contains("claude-opus-4")
+        || super::thinking::claude_supports_reasoning(model)
         || m.contains("thinking")
 }
 
@@ -3333,6 +3349,31 @@ mod tests {
             None,
             None
         ));
+        assert!(effort_control_applicable("deepseek-chat", None, None, None));
+        assert!(effort_control_applicable(
+            "claude-sonnet-4-6",
+            None,
+            None,
+            None
+        ));
+        assert!(effort_control_applicable(
+            "claude-opus-4-7",
+            None,
+            None,
+            None
+        ));
+        assert!(effort_control_applicable(
+            "claude-5-sonnet",
+            None,
+            None,
+            None
+        ));
+        assert!(!effort_control_applicable(
+            "claude-3-5-sonnet",
+            None,
+            None,
+            None
+        ));
         assert!(effort_control_applicable(
             "gemini-3-flash",
             None,
@@ -4879,6 +4920,38 @@ mod tests {
         assert!(tc_id.bytes().all(|b| b.is_ascii_alphanumeric()));
         assert_eq!(wire_msgs[4]["tool_call_id"], tc_id);
         assert_eq!(wire_msgs[4]["content"], "(no tool output)");
+
+        // Mistral: a user message (or mid-conversation system update) following a tool
+        // result inserts an assistant "Done." bridge so tool -> user stays valid.
+        let mut msgs_with_tail_user = msgs;
+        msgs_with_tail_user.push(Message::user("continue"));
+        let bridged = build_request_body(
+            "mistral-large",
+            &msgs_with_tail_user,
+            &[],
+            &ChatOptions::default(),
+            &m_cfg,
+            ReasoningPolicy::Exclude,
+        );
+        let b_msgs = bridged["messages"].as_array().unwrap();
+        assert_eq!(b_msgs[4]["role"], "tool");
+        assert_eq!(b_msgs[5]["role"], "assistant");
+        assert_eq!(b_msgs[5]["content"], "Done.");
+        assert_eq!(b_msgs[6]["role"], "user");
+        assert_eq!(b_msgs[6]["content"], "continue");
+
+        let plain_cfg = OpenAiCompatConfig::new("k", "https://api.openai.com/v1", "gpt-4o");
+        let unbridged = build_request_body(
+            "gpt-4o",
+            &msgs_with_tail_user,
+            &[],
+            &ChatOptions::default(),
+            &plain_cfg,
+            ReasoningPolicy::Exclude,
+        );
+        let u_msgs = unbridged["messages"].as_array().unwrap();
+        assert_eq!(u_msgs[4]["role"], "tool");
+        assert_eq!(u_msgs[5]["role"], "user");
     }
 
     #[test]
@@ -5096,8 +5169,8 @@ mod tests {
             ReasoningPolicy::Include,
             false,
             false,
-            "chat:other::deepseek-r1",
-            "deepseek-r1",
+            "chat:other::deepseek-chat",
+            "deepseek-chat",
             "https://api.deepseek.com/v1",
         );
         assert_eq!(cross_out[0]["reasoning_content"], json!("step 1 step 2"));

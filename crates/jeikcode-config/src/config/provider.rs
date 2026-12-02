@@ -148,10 +148,9 @@ pub struct ProviderConfig {
     pub thinking_keep: Option<String>,
     /// Override the history-echo policy for `reasoning_content` on
     /// historical assistant tool_call messages. `"include"` = always echo
-    /// the stored reasoning back (required by Moonshot Kimi K2 thinking,
-    /// DeepSeek V4 thinking mode); `"exclude"` = never echo (required by
-    /// DeepSeek V3 R1, safe default for plain OpenAI). Unset = use the
-    /// built-in auto-detect heuristic based on model name / base_url.
+    /// the stored reasoning back (default for DeepSeek, Moonshot Kimi, MiMo, Grok);
+    /// `"exclude"` = never echo (safe default for plain OpenAI / GLM). Unset =
+    /// use the built-in auto-detect heuristic based on model name / base_url.
     /// Lets users work around new provider quirks without a code change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_history: Option<String>,
@@ -256,8 +255,8 @@ pub fn resolve_supports_vision(explicit: Option<bool>, provider_type: &str, mode
 }
 
 /// Major Gemini generation from a model id (`gemini-2.5-flash` → 2,
-/// `gemini-3.8-flash` → 3, `gemini-4-pro` → 4). `None` when the name is not a
-/// versioned Gemini id (e.g. `gemini-exp-1206`).
+/// `gemini-live-2.5-flash` → 2, `gemini-3.8-flash` → 3, `gemini-4-pro` → 4).
+/// `None` when the name is not a versioned Gemini id (e.g. `gemini-exp-1206`).
 pub fn gemini_major_version(model: &str) -> Option<u32> {
     let raw = model.trim();
     let stem = raw.rsplit(['/', ':']).next().unwrap_or(raw).trim();
@@ -267,7 +266,8 @@ pub fn gemini_major_version(model: &str) -> Option<u32> {
         .to_ascii_lowercase()
         .replace('_', "-");
     let rest = stem
-        .strip_prefix("gemini-")
+        .strip_prefix("gemini-live-")
+        .or_else(|| stem.strip_prefix("gemini-"))
         .or_else(|| stem.strip_prefix("gemini"))
         .map(|s| s.trim_start_matches('-'))?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -303,7 +303,8 @@ pub fn resolve_is_reasoning_model(explicit: Option<bool>, model: &str, base_url:
     let m = model.to_ascii_lowercase();
     let u = base_url.to_ascii_lowercase();
     m.contains("grok")
-        || m.contains("deepseek-v4")
+        || m.contains("deepseek")
+        || u.contains("deepseek.com")
         || gemini_defaults_thinking(model)
         || m.starts_with("kimi-")
         || m.starts_with("moonshot")
@@ -1068,6 +1069,11 @@ output_per_million = 0
         ));
         assert!(resolve_is_reasoning_model(
             None,
+            "deepseek-chat",
+            "https://api.deepseek.com/v1"
+        ));
+        assert!(resolve_is_reasoning_model(
+            None,
             "deepseek-v4-flash",
             "https://api.deepseek.com/v1"
         ));
@@ -1105,7 +1111,9 @@ output_per_million = 0
     #[test]
     fn gemini_major_version_reads_3_plus_and_2_5() {
         assert_eq!(gemini_major_version("gemini-2.5-flash"), Some(2));
+        assert_eq!(gemini_major_version("gemini-live-2.5-flash"), Some(2));
         assert_eq!(gemini_major_version("gemini-3"), Some(3));
+        assert_eq!(gemini_major_version("gemini-live-3.0-flash"), Some(3));
         assert_eq!(gemini_major_version("gemini-3.8-flash"), Some(3));
         assert_eq!(gemini_major_version("models/gemini-4-pro"), Some(4));
         assert_eq!(gemini_major_version("gemini-exp-1206"), None);

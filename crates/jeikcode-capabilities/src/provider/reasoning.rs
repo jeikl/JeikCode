@@ -4,17 +4,18 @@
 //! the per-model *wire* behaviour — whether the prior turn's reasoning is echoed back
 //! on the next request. (Mechanism lives in L0; policy lives here in L1.)
 //!
-//! Why per-model: OpenAI-compatible "reasoning models" disagree on the round-trip.
+//! Whether a model echoes prior-turn `reasoning_content` back on the next request:
 //!
 //! ```text
-//! deepseek-v4* / deepseek-flash
-//!                        REQUIRES reasoning_content echoed on assistant tool-call
-//!                        turns (HTTP 400 "must be passed back" otherwise); an empty
-//!                        string is rejected, so a non-empty REASONING_PLACEHOLDER is
-//!                        sent when no reasoning was captured.
-//! deepseek-r1/reasoner   FORBIDS echoing reasoning_content (HTTP 400 if sent).
-//! GLM / everything else  safe default: do not echo (GLM does not error either way;
-//!                        omitting keeps requests minimal).
+//! deepseek* / deepseek.com
+//!                        Echoes `reasoning_content` on assistant tool-call turns under
+//!                        [`ReasoningPolicy::Include`] (an empty string is rejected by
+//!                        thinking endpoints, so [`REASONING_PLACEHOLDER`] is sent when
+//!                        no reasoning was captured).
+//! Moonshot / Kimi / MiMo / Grok
+//!                        Requires/expects `reasoning_content` on assistant tool-call turns.
+//! GLM / everything else  Safe default: do not echo (`ReasoningPolicy::Exclude`); explicit
+//!                        `reasoning_history = "include" | "exclude"` always wins.
 //! ```
 //!
 //! There is NO opaque signature on this path — reasoning is plain text — so the flat
@@ -87,17 +88,13 @@ impl ReasoningPolicy {
     }
 
     /// Derive the default policy from the model name + base URL (some vendors are only
-    /// identifiable by host, e.g. Moonshot/MiMo gateways). An explicit
+    /// identifiable by host, e.g. Moonshot/MiMo/DeepSeek gateways). An explicit
     /// [`OpenAiCompatConfig::reasoning_policy`](super::OpenAiCompatConfig) override takes
-    /// precedence over this. Faithfully ports `jeikcode-core`'s `derive_reasoning_policy`.
+    /// precedence over this. Aligned with OpenCode's unified DeepSeek handling.
     pub fn derive(model: &str, base_url: &str) -> Self {
         let m = model.to_ascii_lowercase();
         let u = base_url.to_ascii_lowercase();
-        if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
-            // DeepSeek V3 family: rejects echoed reasoning_content (400).
-            ReasoningPolicy::Exclude
-        } else if m.contains("deepseek-v4") || m.contains("deepseek-flash") || m.contains("grok") {
-            // DeepSeek V4 thinking mode / Grok 4.5/4.6: REQUIRES/expects reasoning_content on tool-call turns.
+        if m.contains("deepseek") || u.contains("deepseek.com") || m.contains("grok") {
             ReasoningPolicy::Include
         } else if m.starts_with("kimi-")
             || m.starts_with("moonshot")
@@ -166,19 +163,22 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_r1_excludes() {
+    fn deepseek_all_variants_include_and_exclude_override_works() {
         assert_eq!(
-            ReasoningPolicy::derive("deepseek-r1", ""),
-            ReasoningPolicy::Exclude
+            ReasoningPolicy::derive("deepseek-chat", ""),
+            ReasoningPolicy::Include
         );
         assert_eq!(
-            ReasoningPolicy::derive("deepseek-reasoner", ""),
-            ReasoningPolicy::Exclude
+            ReasoningPolicy::derive("deepseek-v4-flash", ""),
+            ReasoningPolicy::Include
         );
-        // r1 wins even if the URL looks like a moonshot host.
         assert_eq!(
-            ReasoningPolicy::derive("deepseek-r1", "https://api.moonshot.cn/v1"),
-            ReasoningPolicy::Exclude
+            ReasoningPolicy::derive("custom-alias", "https://api.deepseek.com/v1"),
+            ReasoningPolicy::Include
+        );
+        assert_eq!(
+            ReasoningPolicy::resolve(Some(true), Some("exclude"), "deepseek-chat", ""),
+            Ok(ReasoningPolicy::Exclude)
         );
     }
 
@@ -229,7 +229,7 @@ mod tests {
     fn resolve_prioritizes_config_then_reasoning_model_then_derive() {
         // Explicit reasoning_history override wins even if reasoning_model is Some(true)
         assert_eq!(
-            ReasoningPolicy::resolve(Some(true), Some("exclude"), "deepseek-r1", ""),
+            ReasoningPolicy::resolve(Some(true), Some("exclude"), "deepseek-chat", ""),
             Ok(ReasoningPolicy::Exclude)
         );
         // Explicit reasoning_history = "include" wins even if reasoning_model is Some(false)
@@ -237,15 +237,18 @@ mod tests {
             ReasoningPolicy::resolve(Some(false), Some("include"), "grok-4.6", ""),
             Ok(ReasoningPolicy::Include)
         );
-        // Turning on reasoning_model (Some(true)) does NOT blindly force Include:
-        // DeepSeek-R1 is a reasoning model but strictly forbids echoing (HTTP 400).
+        // Explicit reasoning_history = "exclude" suppresses even DeepSeek/Grok endpoints.
         assert_eq!(
-            ReasoningPolicy::resolve(Some(true), None, "deepseek-r1", ""),
+            ReasoningPolicy::resolve(Some(true), Some("exclude"), "grok-4.6", ""),
             Ok(ReasoningPolicy::Exclude)
         );
-        // But for DeepSeek-V4/Grok, derive correctly yields Include.
+        // For DeepSeek/Grok, derive yields Include when reasoning_history is unset.
         assert_eq!(
             ReasoningPolicy::resolve(Some(true), None, "deepseek-v4-flash", ""),
+            Ok(ReasoningPolicy::Include)
+        );
+        assert_eq!(
+            ReasoningPolicy::resolve(Some(true), None, "deepseek-chat", ""),
             Ok(ReasoningPolicy::Include)
         );
         // Explicit reasoning_model = Some(false) forces Exclude when reasoning_history is None
