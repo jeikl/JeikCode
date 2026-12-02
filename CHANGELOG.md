@@ -21,6 +21,26 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.5 (2026-12-02)
+
+- **[Providers & Models] Fallback `/models` endpoint probing, smart sorting, and full output budgets**:
+  - Automatically probes fallback `/models` candidate paths and cross-protocol auth headers (Bearer, Anthropic, Gemini) when upstream endpoints such as `/anthropic` return 404 on the primary path.
+  - Sorts providers and models across Settings and Model Selector by active selection, recent usage, creation recency, and alphabetical order, and invalidates cached config/model lists on mutation so newly added models appear immediately.
+  - Removes the `window/8` soft output cap so large-context models (such as 1M-window models) can utilize their full configured or catalog max output token limits.
+
+- **[Terminal] Seamless WebSocket stream resume without duplicate replay**:
+  - Tracks per-process epoch and byte offsets on terminal output buffers so WebSocket reconnects resume missed bytes without replaying already-rendered history, and cleanly resets the terminal view on buffer rollover or process restart.
+
+---
+
+- **[提供商与模型] 上游 `/models` 回退探测、智能排序与解除输出软上限**：
+  - 拉取上游模型列表遇到 `/anthropic` 等子路径返回 404 时，自动逐级回退探测常见 `/models` 候选路径并自适应切换 Bearer、Anthropic 与 Gemini 鉴权头。
+  - 在设置面板与模型选择器中统一按「当前选中 → 最近使用 → 最近添加 → 名称排序」展示提供商与模型，并在配置变更时立即失效缓存，使新建模型无需重开弹窗即可实时显现。
+  - 移除 `window/8` 与默认输出软上限限制，确保 1M 等大上下文窗口模型能够正常发挥其配置或目录允许的最大输出长度。
+
+- **[终端] WebSocket 断线按字节游标无缝续传，消除重连重复绘制**：
+  - 为终端输出缓冲区维护进程 epoch 与字节偏移游标，断线重连时仅增量补全缺失输出、空闲重连零重放，并在缓冲区环形覆盖或进程重启时自动重置画布后再写入。
+
 ## v7.5.6-beta.4 (2026-12-02)
 
 - **[Daemon & Compat API] Surface raw errors and agent guidance across OpenAI/Anthropic-compatible endpoints**:
