@@ -42,10 +42,12 @@ pub mod legacy_convert;
 pub mod live_hub;
 pub mod logging;
 pub mod native_live;
+pub mod remote_tls;
 mod runtime_host;
 mod shell_open;
 mod sidebar_projects;
 mod steer_prompt;
+pub mod tls_server;
 mod watchdog;
 /// File-sink diagnostic trace (`ctrace!` macro), enabled via `JEIKCODE_TUIX_LOG`.
 /// Moved here from the retired `jeikcode-core` (daemon is its only consumer;
@@ -5285,6 +5287,11 @@ pub(crate) enum GlobalWireEvent {
     /// 定时任务配置、开关或执行状态变更，通知所有前端实例刷新定时任务列表
     #[serde(rename = "schedules_updated")]
     SchedulesUpdated,
+    /// 远程访问监听配置或 HTTPS 证书申请/日志状态变更（跨实例实时同步）
+    #[serde(rename = "remote_access_updated")]
+    RemoteAccessUpdated {
+        status: crate::api_config::RemoteAccessStatus,
+    },
 }
 
 /// 一次模型参数变更里携带的思考强度/预算快照（两字段都序列化，`null` 即清空）。
@@ -6811,6 +6818,10 @@ pub struct AppState {
     pub http_router: Arc<std::sync::OnceLock<axum::Router>>,
     /// The extra listener, if the WebUI opened one.
     pub extra_remote: Arc<std::sync::Mutex<Option<ExtraRemoteBind>>>,
+    /// 实时热切换 HTTPS 状态与 ACME HTTP-01 令牌表（主监听与额外监听共用）。
+    pub live_tls: Arc<tls_server::LiveTlsState>,
+    /// 远程访问证书申请、持久化状态与恢复管理器。
+    pub remote_tls: Arc<remote_tls::RemoteTlsManager>,
 }
 
 /// A second bind opened from the WebUI remote-access control.
@@ -8763,8 +8774,14 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 /// localhost/LAN, where a `Secure` cookie would never be sent.
 async fn serve_webui_index(
     State(state): State<AppState>,
-    uri: axum::http::Uri,
+    req: axum::extract::Request,
 ) -> axum::response::Response {
+    let uri = req.uri().clone();
+    let is_tls = req
+        .extensions()
+        .get::<tls_server::IsTlsConnection>()
+        .map(|flag| flag.0)
+        .unwrap_or(false);
     if state.is_token_enforced() {
         if let Some(query) = uri.query() {
             if let Some(token) = first_query_value(query, "token") {
@@ -8772,10 +8789,17 @@ async fn serve_webui_index(
                     // SameSite=Lax: set on top-level navigations (QR / shared
                     // link / chat app open) and sent on same-site fetches.
                     // Strict blocked some in-app WebView → LAN flows.
-                    let cookie = format!(
-                        "{}={}; Path=/; HttpOnly; SameSite=Lax",
-                        state.webui_cookie_name, token
-                    );
+                    let cookie = if is_tls {
+                        format!(
+                            "{}={}; Path=/; HttpOnly; SameSite=Lax; Secure",
+                            state.webui_cookie_name, token
+                        )
+                    } else {
+                        format!(
+                            "{}={}; Path=/; HttpOnly; SameSite=Lax",
+                            state.webui_cookie_name, token
+                        )
+                    };
                     let mut response = webui::serve_webui(uri).await;
                     if let Ok(value) = HeaderValue::from_str(&cookie) {
                         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -23944,7 +23968,7 @@ async fn capabilities_toggle(
 /// After the first signal, arm a **force-exit** path: a second Ctrl+C or a 10s
 /// timeout kills the process. Large monorepos / stuck tool tasks used to make
 /// graceful drain hang so Ctrl+C appeared to do nothing.
-async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
+pub(crate) async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c().await.ok();
     };
@@ -25924,7 +25948,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         token_optional: Arc::new(std::sync::atomic::AtomicBool::new(inherited_no_token)),
         http_router: Arc::new(std::sync::OnceLock::new()),
         extra_remote: Arc::new(std::sync::Mutex::new(None)),
+        live_tls: Arc::new(tls_server::LiveTlsState::new()),
+        remote_tls: Arc::new(remote_tls::RemoteTlsManager::new()),
     };
+    state.remote_tls.hydrate_on_startup(&state.live_tls);
 
     // Crash recovery before accepting traffic: no active turn survives a daemon
     // restart, so orphaned steering/steer queue cards must be reconciled here,
@@ -25952,6 +25979,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
         // fallback serves SPA routes/assets and never carries a token.
         .route("/", axum::routing::get(serve_webui_index))
+        .route(
+            "/.well-known/acme-challenge/:token",
+            get(tls_server::acme_challenge_handler),
+        )
         .route("/robots.txt", get(robots_txt))
         .fallback(serve_webui_fallback);
 
@@ -26193,6 +26224,14 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/api/remote-access",
             get(api_config::get_remote_access).post(api_config::post_remote_access),
+        )
+        .route(
+            "/api/remote-access/tls/cancel",
+            post(api_config::post_remote_tls_cancel),
+        )
+        .route(
+            "/api/remote-access/tls/retry",
+            post(api_config::post_remote_tls_retry),
         )
         .route(
             "/api/system/desktop-settings",
@@ -26504,6 +26543,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         state.active_chats.clone(),
         state.active_connections.clone(),
     );
+    let tls_renewal_abort = remote_tls::spawn_auto_renewal_task(state.clone());
 
     // Step 13: Serve with graceful shutdown (R10.1-R10.5).
     // Optional second listener for IPv6 when dual-stack was requested.
@@ -26512,29 +26552,34 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // running while the process tears down.
     let v6_task = if let Some(v6_listener) = dual_stack_v6 {
         let app_v6 = app.clone();
+        let tls_v6 = state.live_tls.clone();
         let shutdown_rx_v6 = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) = axum::serve(v6_listener, app_v6)
-                .with_graceful_shutdown(shutdown_signal(shutdown_rx_v6))
-                .await
+            if let Err(e) = tls_server::serve_listener_with_tls(
+                v6_listener,
+                app_v6,
+                tls_v6,
+                Some(shutdown_rx_v6),
+            )
+            .await
             {
-                tracing::error!(?e, "axum::serve (IPv6) error");
+                tracing::error!(?e, "tls/http serve (IPv6) error");
             }
         }))
     } else {
         None
     };
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_rx))
+    tls_server::serve_listener_with_tls(listener, app, state.live_tls.clone(), Some(shutdown_rx))
         .await
-        .unwrap_or_else(|e| tracing::error!(?e, "axum::serve error"));
+        .unwrap_or_else(|e| tracing::error!(?e, "tls/http serve error"));
 
     if let Some(handle) = v6_task {
         handle.abort();
         let _ = handle.await;
     }
 
-    // Stop background Git platform polling engine and reactor watchdog
+    // Stop background Git platform polling engine, TLS renewal loop, and reactor watchdog
+    tls_renewal_abort.abort();
     polling_task.abort();
     let _ = polling_task.await;
     watchdog_task.abort();
@@ -27371,6 +27416,8 @@ mod tests {
             token_optional: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             http_router: Arc::new(std::sync::OnceLock::new()),
             extra_remote: Arc::new(std::sync::Mutex::new(None)),
+            live_tls: Arc::new(tls_server::LiveTlsState::new()),
+            remote_tls: Arc::new(remote_tls::RemoteTlsManager::new()),
         }
     }
 

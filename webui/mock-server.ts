@@ -1,6 +1,7 @@
 import type { Plugin } from 'vite';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import os from 'node:os';
 import pathMod from 'node:path';
 
 type MockToolCall = {
@@ -31,6 +32,436 @@ type MockSession = {
   updated_at: number;
   messages: MockMsg[];
 };
+
+const MOCK_LAN_IPS = ['192.168.5.100', '10.126.126.8', '172.19.64.1', '192.168.5.60'];
+const MOCK_REMOTE_STATE_FILE = pathMod.join(os.tmpdir(), 'jeikcode-webui-mock-remote-access.json');
+const mockGlobalEventSubscribers = new Set<{ write: (chunk: string) => void }>();
+
+type MockTlsMode = 'self_signed' | 'acme' | 'custom';
+type MockTlsProvisioningStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+type MockTlsProvisioningState = {
+  job_id: string;
+  mode: MockTlsMode;
+  status: MockTlsProvisioningStatus;
+  target?: string;
+  logs: string[];
+  started_at: number;
+  updated_at: number;
+  error?: string | null;
+};
+
+type MockRemoteAccessState = {
+  host: string;
+  port: number;
+  protocol: 'http' | 'https';
+  token: string;
+  no_token: boolean;
+  tls: {
+    mode: MockTlsMode;
+    ready: boolean;
+    domain: string;
+    cert_path: string;
+    key_path: string;
+    hosts: string[];
+    error?: string;
+    provisioning?: MockTlsProvisioningState | null;
+  };
+};
+
+function createDefaultMockRemoteState(): MockRemoteAccessState {
+  return {
+    host: '0.0.0.0',
+    port: 13461,
+    protocol: 'http',
+    token: 'sk-6310-18de5b5a3e2a9050',
+    no_token: false,
+    tls: {
+      mode: 'self_signed',
+      ready: false,
+      domain: '',
+      cert_path: '',
+      key_path: '',
+      hosts: [],
+      provisioning: null,
+    },
+  };
+}
+
+function loadMockRemoteAccessState(): MockRemoteAccessState {
+  const fallback = createDefaultMockRemoteState();
+  try {
+    if (!fs.existsSync(MOCK_REMOTE_STATE_FILE)) return fallback;
+    const raw = fs.readFileSync(MOCK_REMOTE_STATE_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    return {
+      host: typeof parsed.host === 'string' && parsed.host.trim() ? parsed.host.trim() : fallback.host,
+      port: Number(parsed.port) || fallback.port,
+      protocol: parsed.protocol === 'https' ? 'https' : 'http',
+      token: typeof parsed.token === 'string' ? parsed.token : fallback.token,
+      no_token: Boolean(parsed.no_token),
+      tls: {
+        mode:
+          parsed.tls?.mode === 'acme' || parsed.tls?.mode === 'custom'
+            ? parsed.tls.mode
+            : 'self_signed',
+        ready: Boolean(parsed.tls?.ready),
+        domain: typeof parsed.tls?.domain === 'string' ? parsed.tls.domain : '',
+        cert_path: typeof parsed.tls?.cert_path === 'string' ? parsed.tls.cert_path : '',
+        key_path: typeof parsed.tls?.key_path === 'string' ? parsed.tls.key_path : '',
+        hosts: Array.isArray(parsed.tls?.hosts) ? parsed.tls.hosts : [],
+        error: typeof parsed.tls?.error === 'string' ? parsed.tls.error : undefined,
+        provisioning:
+          parsed.tls?.provisioning && parsed.tls.provisioning.status === 'running'
+            ? {
+                ...parsed.tls.provisioning,
+                status: 'cancelled',
+                error: '服务重启导致申请中断，可点击重试继续申请。',
+                logs: [
+                  ...(Array.isArray(parsed.tls.provisioning.logs)
+                    ? parsed.tls.provisioning.logs
+                    : []),
+                  '[STOP] 检测到服务重启，上次证书申请未完成，请点击重试。',
+                ],
+              }
+            : parsed.tls?.provisioning || null,
+      },
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+const mockRemoteAccessState: MockRemoteAccessState = loadMockRemoteAccessState();
+let mockTlsTimers: ReturnType<typeof setTimeout>[] = [];
+
+function clearMockTlsTimers() {
+  for (const timer of mockTlsTimers) {
+    clearTimeout(timer);
+  }
+  mockTlsTimers = [];
+}
+
+function persistMockRemoteState() {
+  try {
+    fs.writeFileSync(MOCK_REMOTE_STATE_FILE, JSON.stringify(mockRemoteAccessState, null, 2), 'utf8');
+  } catch {
+    /* ignore */
+  }
+}
+
+function broadcastMockGlobalEvent(event: Record<string, any>) {
+  const payload = `data: ${JSON.stringify(event)}\n\n`;
+  for (const sub of [...mockGlobalEventSubscribers]) {
+    try {
+      sub.write(payload);
+    } catch {
+      mockGlobalEventSubscribers.delete(sub);
+    }
+  }
+}
+
+function broadcastMockRemoteUpdate() {
+  persistMockRemoteState();
+  broadcastMockGlobalEvent({
+    type: 'remote_access_updated',
+    status: buildMockRemotePayload(),
+  });
+}
+
+function buildMockRemotePayload() {
+  const { host, port, protocol, token, no_token, tls } = mockRemoteAccessState;
+  const q = !no_token && token ? `/?token=${encodeURIComponent(token)}` : '/';
+  const baseHosts = host === '0.0.0.0' ? MOCK_LAN_IPS : [host];
+  let urls: string[] = [];
+
+  if (protocol === 'http') {
+    urls = baseHosts.map((h) => `http://${h}:${port}${q}`);
+  } else if (tls.ready) {
+    if (tls.mode === 'acme' && tls.domain) {
+      urls = [`https://${tls.domain}:${port}${q}`];
+    } else if (tls.mode === 'custom' && tls.hosts.length > 0) {
+      urls = tls.hosts.map((h) => `https://${h}:${port}${q}`);
+    } else if (tls.mode === 'self_signed') {
+      urls = baseHosts.map((h) => `https://${h}:${port}${q}`);
+    }
+  }
+
+  return {
+    active: true,
+    host,
+    port,
+    protocol,
+    token: no_token ? '' : token,
+    no_token,
+    urls,
+    tls: {
+      ...tls,
+      provisioning: tls.provisioning
+        ? { ...tls.provisioning, logs: [...tls.provisioning.logs] }
+        : null,
+    },
+  };
+}
+
+function getProvisioningPlan(mode: MockTlsMode, host: string, domain: string, certPath: string, keyPath: string) {
+  const baseHosts = host === '0.0.0.0' ? MOCK_LAN_IPS : [host];
+  if (mode === 'acme') {
+    if (!domain || !domain.includes('.')) {
+      return {
+        target: domain || '(未填写域名)',
+        failAt: 0,
+        failLog: '[ERR] 域名格式无效，请填写完整域名（例如 ai.example.com）。',
+        failError: '请输入有效的域名（如 ai.example.com），证书申请成功后将显示访问链接。',
+        steps: [
+          `[01/05] 开始校验域名参数: ${domain || '(空)'}`,
+        ],
+        hosts: [] as string[],
+      };
+    }
+    if (domain.toLowerCase().includes('fail')) {
+      return {
+        target: domain,
+        failAt: 2,
+        failLog: `[ERR] HTTP-01 回源校验失败：未能从公网访问 http://${domain}/.well-known/acme-challenge/…`,
+        failError: `域名 ${domain} ACME 验证失败，请检查 DNS 解析与 80 端口连通性后重试。`,
+        steps: [
+          `[01/05] 正在校验域名解析与 ACME 账户状态: ${domain}`,
+          `[02/05] 正在连接 Let's Encrypt 目录并创建 HTTP-01 验证订单...`,
+          `[03/05] 正在等待 Let's Encrypt 服务器回源校验 ${domain}...`,
+        ],
+        hosts: [domain],
+      };
+    }
+    return {
+      target: domain,
+      failAt: -1,
+      failLog: '',
+      failError: '',
+      steps: [
+        `[01/05] 正在校验域名解析与 ACME 账户状态: ${domain}`,
+        `[02/05] 正在连接 Let's Encrypt 目录并创建 HTTP-01 验证订单...`,
+        `[03/05] 正在响应挑战令牌并完成域名所有权验证...`,
+        `[04/05] 正在下载签名证书链 (${domain}) 并持久化到安全存储`,
+        `[05/05] 证书校验通过，正在自动应用 HTTPS 配置并刷新可访问链接...`,
+      ],
+      hosts: [domain],
+    };
+  }
+
+  if (mode === 'custom') {
+    if (!certPath || !keyPath) {
+      return {
+        target: certPath || '(未填写路径)',
+        failAt: 0,
+        failLog: '[ERR] 证书路径或私钥路径为空，无法解析本地 PEM 文件。',
+        failError: '请填写完整的证书文件与私钥文件路径，解析本地证书后将显示访问链接。',
+        steps: [
+          `[01/03] 准备读取本地证书与私钥文件...`,
+        ],
+        hosts: [] as string[],
+      };
+    }
+    const hosts = ['custom-cert.example.com', '192.168.5.100'];
+    return {
+      target: certPath,
+      failAt: -1,
+      failLog: '',
+      failError: '',
+      steps: [
+        `[01/03] 正在读取本地 PEM 证书文件: ${certPath}`,
+        `[02/03] 正在校验私钥匹配性 (${keyPath}) 并解析 SAN 主机清单...`,
+        `[03/03] 解析成功 (${hosts.join(', ')})，正在自动应用 HTTPS 配置并刷新可访问链接...`,
+      ],
+      hosts,
+    };
+  }
+
+  return {
+    target: baseHosts.join(', '),
+    failAt: -1,
+    failLog: '',
+    failError: '',
+    steps: [
+      `[01/04] 正在扫描本机可访问局域网 IP: ${baseHosts.join(', ')}`,
+      `[02/04] 正在生成本地 CA 与多 IP SAN 扩展配置...`,
+      `[03/04] 正在签发 ECDSA P-256 服务端证书并持久化保存`,
+      `[04/04] 证书签发完成，正在自动应用 HTTPS 配置并刷新可访问链接...`,
+    ],
+    hosts: baseHosts,
+  };
+}
+
+function startMockTlsProvisioning() {
+  clearMockTlsTimers();
+  const now = Date.now();
+  const { host, tls } = mockRemoteAccessState;
+  const plan = getProvisioningPlan(tls.mode, host, tls.domain, tls.cert_path, tls.key_path);
+  const jobId = `tls_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+  mockRemoteAccessState.tls = {
+    ...tls,
+    ready: false,
+    hosts: [],
+    error: undefined,
+    provisioning: {
+      job_id: jobId,
+      mode: tls.mode,
+      status: 'running',
+      target: plan.target,
+      logs: [plan.steps[0]],
+      started_at: now,
+      updated_at: now,
+      error: null,
+    },
+  };
+  broadcastMockRemoteUpdate();
+
+  if (plan.failAt === 0) {
+    const timer = setTimeout(() => {
+      const prov = mockRemoteAccessState.tls.provisioning;
+      if (!prov || prov.job_id !== jobId || prov.status !== 'running') return;
+      prov.logs.push(plan.failLog);
+      prov.status = 'failed';
+      prov.error = plan.failError;
+      prov.updated_at = Date.now();
+      mockRemoteAccessState.tls.ready = false;
+      mockRemoteAccessState.tls.error = plan.failError;
+      broadcastMockRemoteUpdate();
+    }, 350);
+    mockTlsTimers.push(timer);
+    return buildMockRemotePayload();
+  }
+
+  plan.steps.slice(1).forEach((line, offset) => {
+    const stepIndex = offset + 1;
+    const timer = setTimeout(() => {
+      const prov = mockRemoteAccessState.tls.provisioning;
+      if (!prov || prov.job_id !== jobId || prov.status !== 'running') return;
+      prov.logs.push(line);
+      prov.updated_at = Date.now();
+
+      if (plan.failAt === stepIndex) {
+        const errTimer = setTimeout(() => {
+          const cur = mockRemoteAccessState.tls.provisioning;
+          if (!cur || cur.job_id !== jobId || cur.status !== 'running') return;
+          cur.logs.push(plan.failLog);
+          cur.status = 'failed';
+          cur.error = plan.failError;
+          cur.updated_at = Date.now();
+          mockRemoteAccessState.tls.ready = false;
+          mockRemoteAccessState.tls.error = plan.failError;
+          broadcastMockRemoteUpdate();
+        }, 450);
+        mockTlsTimers.push(errTimer);
+        broadcastMockRemoteUpdate();
+        return;
+      }
+
+      if (stepIndex === plan.steps.length - 1) {
+        prov.logs.push('[OK] 证书申请并校验成功，已持久化生效。');
+        prov.status = 'succeeded';
+        prov.error = null;
+        mockRemoteAccessState.tls.ready = true;
+        mockRemoteAccessState.tls.error = undefined;
+        mockRemoteAccessState.tls.hosts = plan.hosts;
+      }
+      broadcastMockRemoteUpdate();
+    }, (offset + 1) * 650);
+    mockTlsTimers.push(timer);
+  });
+
+  return buildMockRemotePayload();
+}
+
+function cancelMockTlsProvisioning() {
+  clearMockTlsTimers();
+  const prov = mockRemoteAccessState.tls.provisioning;
+  if (prov && prov.status === 'running') {
+    prov.logs.push('[STOP] 用户已手动停止当前证书申请任务。');
+    prov.status = 'cancelled';
+    prov.error = '证书申请已停止，可修改配置或点击重试。';
+    prov.updated_at = Date.now();
+    mockRemoteAccessState.tls.ready = false;
+    mockRemoteAccessState.tls.error = prov.error;
+  }
+  broadcastMockRemoteUpdate();
+  return buildMockRemotePayload();
+}
+
+function retryMockTlsProvisioning() {
+  mockRemoteAccessState.protocol = 'https';
+  return startMockTlsProvisioning();
+}
+
+function applyMockRemoteAccessUpdate(body: Record<string, any>) {
+  const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '0.0.0.0';
+  const port = Number(body.port) || 13461;
+  const noToken = Boolean(body.no_token);
+  const token = noToken
+    ? ''
+    : typeof body.token === 'string'
+      ? body.token
+      : mockRemoteAccessState.token;
+  const protocol: 'http' | 'https' = body.protocol === 'https' ? 'https' : 'http';
+  const tlsMode: MockTlsMode =
+    body.tls_mode === 'acme' || body.tls_mode === 'custom' ? body.tls_mode : 'self_signed';
+  const domain = typeof body.tls_domain === 'string' ? body.tls_domain.trim() : '';
+  const certPath = typeof body.tls_cert_path === 'string' ? body.tls_cert_path.trim() : '';
+  const keyPath = typeof body.tls_key_path === 'string' ? body.tls_key_path.trim() : '';
+
+  const prevTls = mockRemoteAccessState.tls;
+  const hostChanged = host !== mockRemoteAccessState.host;
+  const sameCertTarget =
+    prevTls.ready &&
+    prevTls.mode === tlsMode &&
+    prevTls.domain === domain &&
+    prevTls.cert_path === certPath &&
+    prevTls.key_path === keyPath &&
+    !(tlsMode === 'self_signed' && hostChanged);
+
+  mockRemoteAccessState.host = host;
+  mockRemoteAccessState.port = port;
+  mockRemoteAccessState.no_token = noToken;
+  mockRemoteAccessState.token = noToken ? '' : token;
+  mockRemoteAccessState.protocol = protocol;
+
+  if (protocol === 'http') {
+    clearMockTlsTimers();
+    mockRemoteAccessState.tls = {
+      ...prevTls,
+      ready: false,
+      error: undefined,
+    };
+    broadcastMockRemoteUpdate();
+    return buildMockRemotePayload();
+  }
+
+  mockRemoteAccessState.tls = {
+    mode: tlsMode,
+    ready: sameCertTarget,
+    domain,
+    cert_path: certPath,
+    key_path: keyPath,
+    hosts: sameCertTarget
+      ? tlsMode === 'self_signed'
+        ? host === '0.0.0.0'
+          ? MOCK_LAN_IPS
+          : [host]
+        : prevTls.hosts
+      : [],
+    error: undefined,
+    provisioning: prevTls.provisioning || null,
+  };
+
+  if (sameCertTarget) {
+    broadcastMockRemoteUpdate();
+    return buildMockRemotePayload();
+  }
+
+  return startMockTlsProvisioning();
+}
 
 function mockNow() {
   return Date.now();
@@ -719,15 +1150,18 @@ export function mockApiPlugin(): Plugin {
           res.setHeader('Cache-Control', 'no-cache');
           res.setHeader('Connection', 'keep-alive');
           res.write(':ok\n\n');
+          mockGlobalEventSubscribers.add(res);
           const heartbeat = setInterval(() => {
             try {
               res.write(':ping\n\n');
             } catch {
               clearInterval(heartbeat);
+              mockGlobalEventSubscribers.delete(res);
             }
           }, 15000);
           req.on('close', () => {
             clearInterval(heartbeat);
+            mockGlobalEventSubscribers.delete(res);
           });
           return;
         }
@@ -1084,14 +1518,16 @@ export function mockApiPlugin(): Plugin {
 
         // Remote access
         if (pathname === '/remote-access') {
-          return sendJson({
-            active: true,
-            host: '0.0.0.0',
-            port: 13457,
-            token: 'demo-remote-token-123456',
-            no_token: false,
-            urls: ['http://127.0.0.1:13457', 'http://192.168.123.20:13457'],
-          });
+          if (req.method === 'POST') {
+            return readJsonBody(req).then((body) => sendJson(applyMockRemoteAccessUpdate(body)));
+          }
+          return sendJson(buildMockRemotePayload());
+        }
+        if (pathname === '/remote-access/tls/cancel' && req.method === 'POST') {
+          return sendJson(cancelMockTlsProvisioning());
+        }
+        if (pathname === '/remote-access/tls/retry' && req.method === 'POST') {
+          return sendJson(retryMockTlsProvisioning());
         }
 
         // Chat Queue (GET & POST)

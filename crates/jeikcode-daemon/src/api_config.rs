@@ -280,6 +280,16 @@ pub(crate) struct RemoteAccessBody {
     host: String,
     port: u16,
     #[serde(default)]
+    protocol: Option<crate::remote_tls::RemoteAccessProtocol>,
+    #[serde(default)]
+    tls_mode: Option<crate::remote_tls::RemoteTlsMode>,
+    #[serde(default)]
+    tls_domain: Option<String>,
+    #[serde(default)]
+    tls_cert_path: Option<String>,
+    #[serde(default)]
+    tls_key_path: Option<String>,
+    #[serde(default)]
     token: String,
     #[serde(default)]
     no_token: bool,
@@ -295,12 +305,14 @@ pub(crate) struct RemoteAccessBody {
     restart: bool,
 }
 
-#[derive(Debug, serde::Serialize)]
-struct RemoteAccessStatus {
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct RemoteAccessStatus {
     host: String,
     port: u16,
     no_token: bool,
     active: bool,
+    protocol: crate::remote_tls::RemoteAccessProtocol,
+    tls: crate::remote_tls::RemoteTlsStatus,
     token: Option<String>,
     url: Option<String>,
     /// Every address another device can open. `url` is the first of these.
@@ -322,6 +334,13 @@ struct RemoteAccessStatus {
     /// How this process was started: `desktop` / `systemd` / `procd` /
     /// `launchd` / `windows-logon` / `foreground`. Restarts follow this mode.
     launch_mode: &'static str,
+}
+
+pub(crate) fn build_remote_status(
+    state: &crate::AppState,
+    token: Option<String>,
+) -> RemoteAccessStatus {
+    remote_status(state, token)
 }
 
 fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccessStatus {
@@ -348,8 +367,36 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
         || !state
             .enforce_token
             .load(std::sync::atomic::Ordering::Relaxed);
+    let tls_snapshot = state.remote_tls.snapshot();
     let urls = if active {
-        access_urls(&host, port, token.as_deref(), no_token)
+        match tls_snapshot.protocol {
+            crate::remote_tls::RemoteAccessProtocol::Http => {
+                access_urls(&host, port, token.as_deref(), no_token)
+            }
+            crate::remote_tls::RemoteAccessProtocol::Https => {
+                if !tls_snapshot.ready {
+                    Vec::new()
+                } else {
+                    let target_hosts = match tls_snapshot.mode {
+                        crate::remote_tls::RemoteTlsMode::Acme => tls_snapshot
+                            .domain
+                            .as_ref()
+                            .map(|d| d.trim().to_string())
+                            .filter(|d| !d.is_empty())
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                        crate::remote_tls::RemoteTlsMode::Custom => tls_snapshot.hosts.clone(),
+                        crate::remote_tls::RemoteTlsMode::SelfSigned => {
+                            access_hosts_for_bind(&host)
+                        }
+                    };
+                    target_hosts
+                        .into_iter()
+                        .map(|h| format_scheme_url("https", &h, port, token.as_deref(), no_token))
+                        .collect()
+                }
+            }
+        }
     } else {
         Vec::new()
     };
@@ -359,6 +406,8 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
         port,
         no_token,
         active,
+        protocol: tls_snapshot.protocol,
+        tls: tls_snapshot.to_wire(),
         token,
         url,
         urls,
@@ -369,18 +418,45 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
     }
 }
 
-fn format_access_url(host: &str, port: u16, token: Option<&str>, no_token: bool) -> String {
+fn format_scheme_url(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    token: Option<&str>,
+    no_token: bool,
+) -> String {
     let display = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
+    let omit_port = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+    let authority = if omit_port {
+        display
+    } else {
+        format!("{display}:{port}")
+    };
     if !no_token {
         if let Some(tok) = token.filter(|item| !item.is_empty()) {
-            return format!("http://{display}:{port}/?token={tok}");
+            return format!("{scheme}://{authority}/?token={tok}");
         }
     }
-    format!("http://{display}:{port}/")
+    format!("{scheme}://{authority}/")
+}
+
+#[cfg(test)]
+fn format_access_url(host: &str, port: u16, token: Option<&str>, no_token: bool) -> String {
+    format_scheme_url("http", host, port, token, no_token)
+}
+
+pub(crate) fn access_hosts_for_bind(host: &str) -> Vec<String> {
+    if is_unspecified_host(host) {
+        shareable_network_addrs()
+    } else if is_loopback_host(host) {
+        vec!["127.0.0.1".to_string()]
+    } else {
+        vec![host.to_string()]
+    }
 }
 
 /// Addresses that belong on a link sent to another device.
@@ -388,16 +464,9 @@ fn format_access_url(host: &str, port: u16, token: Option<&str>, no_token: bool)
 /// A `0.0.0.0` / `::` listener is reachable on every interface, but the URL
 /// must not be `127.0.0.1`: that address only opens on this computer.
 fn access_urls(host: &str, port: u16, token: Option<&str>, no_token: bool) -> Vec<String> {
-    let hosts = if is_unspecified_host(host) {
-        shareable_network_addrs()
-    } else if is_loopback_host(host) {
-        vec!["127.0.0.1".to_string()]
-    } else {
-        vec![host.to_string()]
-    };
-    hosts
+    access_hosts_for_bind(host)
         .into_iter()
-        .map(|item| format_access_url(&item, port, token, no_token))
+        .map(|item| format_scheme_url("http", &item, port, token, no_token))
         .collect()
 }
 
@@ -1223,7 +1292,29 @@ pub(crate) async fn post_remote_access(
         let restart_port = body.port;
         let no_token = body.no_token;
         return match apply_launch_settings(&state, &body) {
-            Ok(status) => {
+            Ok(mut status) => {
+                let effective_host = if restart_host.is_empty() {
+                    state.bind_host.clone()
+                } else {
+                    restart_host.clone()
+                };
+                let host_changed = !effective_host.eq_ignore_ascii_case(&state.bind_host);
+                let handled = apply_protocol_selection(
+                    &state,
+                    &body,
+                    effective_host,
+                    state.bind_port,
+                    host_changed,
+                    !should_restart,
+                );
+                if handled {
+                    status = build_remote_status(&state, status.token.clone());
+                } else {
+                    crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated {
+                        status: status.clone(),
+                    });
+                }
+
                 if should_restart {
                     let effective_token = status.token.clone().or_else(|| {
                         let t = body.token.trim();
@@ -1257,7 +1348,11 @@ pub(crate) async fn post_remote_access(
             prev.abort_all();
         }
         restore_remote_auth(&state);
-        return Json(remote_status(&state, None)).into_response();
+        let status = remote_status(&state, None);
+        crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated {
+            status: status.clone(),
+        });
+        return Json(status).into_response();
     }
 
     let host = body.host.trim().to_string();
@@ -1378,8 +1473,16 @@ pub(crate) async fn post_remote_access(
 
     let mut aborts = Vec::new();
     let router_primary = router.clone();
+    let tls_primary = state.live_tls.clone();
     let task_primary = tokio::spawn(async move {
-        if let Err(err) = axum::serve(primary_listener, router_primary).await {
+        if let Err(err) = crate::tls_server::serve_listener_with_tls(
+            primary_listener,
+            router_primary,
+            tls_primary,
+            None,
+        )
+        .await
+        {
             tracing::error!(?err, "temporary remote listener stopped");
         }
     });
@@ -1387,8 +1490,16 @@ pub(crate) async fn post_remote_access(
 
     if let Some(secondary) = secondary_listener {
         let router_secondary = router.clone();
+        let tls_secondary = state.live_tls.clone();
         let task_secondary = tokio::spawn(async move {
-            if let Err(err) = axum::serve(secondary, router_secondary).await {
+            if let Err(err) = crate::tls_server::serve_listener_with_tls(
+                secondary,
+                router_secondary,
+                tls_secondary,
+                None,
+            )
+            .await
+            {
                 tracing::error!(?err, "temporary remote secondary listener stopped");
             }
         });
@@ -1400,13 +1511,95 @@ pub(crate) async fn post_remote_access(
         .extra_remote
         .lock()
         .unwrap_or_else(|err| err.into_inner()) = Some(crate::ExtraRemoteBind {
-        host,
+        host: host.clone(),
         port: body.port,
         aborts,
         token: minted.clone(),
     });
 
-    Json(with_firewall(remote_status(&state, minted)).await).into_response()
+    apply_protocol_selection(&state, &body, host, body.port, false, true);
+
+    let status = with_firewall(remote_status(&state, minted)).await;
+    crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated {
+        status: status.clone(),
+    });
+    Json(status).into_response()
+}
+
+/// 根据请求参数切换 HTTP / HTTPS 协议或触发证书申请/解析任务，返回是否已更新协议状态。
+fn apply_protocol_selection(
+    state: &crate::AppState,
+    body: &RemoteAccessBody,
+    effective_host: String,
+    effective_port: u16,
+    host_changed: bool,
+    allow_provision: bool,
+) -> bool {
+    let Some(protocol) = body.protocol else {
+        return false;
+    };
+    match protocol {
+        crate::remote_tls::RemoteAccessProtocol::Http => {
+            state.remote_tls.switch_to_http(&state.live_tls);
+            let status = build_remote_status(state, None);
+            crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated { status });
+        }
+        crate::remote_tls::RemoteAccessProtocol::Https => {
+            let mode = body
+                .tls_mode
+                .unwrap_or_else(|| state.remote_tls.snapshot().mode);
+            if state.remote_tls.same_ready_target(
+                mode,
+                body.tls_domain.as_deref(),
+                body.tls_cert_path.as_deref(),
+                body.tls_key_path.as_deref(),
+                host_changed,
+            ) {
+                let _ = state
+                    .remote_tls
+                    .ensure_https_active_from_disk(&state.live_tls);
+                let status = build_remote_status(state, None);
+                crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated { status });
+            } else if allow_provision {
+                crate::remote_tls::start_provisioning(
+                    state.clone(),
+                    mode,
+                    body.tls_domain.clone(),
+                    body.tls_cert_path.clone(),
+                    body.tls_key_path.clone(),
+                    effective_host,
+                    effective_port,
+                );
+            }
+        }
+    }
+    true
+}
+
+/// POST /api/remote-access/tls/cancel — 停止当前正在执行的 HTTPS 证书申请并广播状态。
+pub(crate) async fn post_remote_tls_cancel(
+    State(state): State<crate::AppState>,
+) -> impl IntoResponse {
+    crate::remote_tls::cancel_provisioning(&state);
+    let status = remote_status(&state, None);
+    Json(status).into_response()
+}
+
+/// POST /api/remote-access/tls/retry — 覆盖旧日志并重新触发当前配置的 HTTPS 证书申请。
+pub(crate) async fn post_remote_tls_retry(
+    State(state): State<crate::AppState>,
+) -> impl IntoResponse {
+    let (bind_host, bind_port) = {
+        let extra = state.extra_remote.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bind) = extra.as_ref() {
+            (bind.host.clone(), bind.port)
+        } else {
+            (state.bind_host.clone(), state.bind_port)
+        }
+    };
+    crate::remote_tls::retry_provisioning(state.clone(), bind_host, bind_port);
+    let status = remote_status(&state, None);
+    Json(status).into_response()
 }
 
 #[derive(Debug, Clone)]
@@ -2208,10 +2401,7 @@ mod tests {
                 host: "0.0.0.0".into(),
                 port: 4096,
                 token: "next-token".into(),
-                no_token: false,
-                stop: false,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), apply)
@@ -2233,11 +2423,8 @@ mod tests {
             Json(RemoteAccessBody {
                 host: "0.0.0.0".into(),
                 port: 4096,
-                token: String::new(),
-                no_token: false,
                 stop: true,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), stop)
@@ -2265,11 +2452,8 @@ mod tests {
             Json(RemoteAccessBody {
                 host: "0.0.0.0".into(),
                 port: 4096,
-                token: String::new(),
                 no_token: true,
-                stop: false,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         )
         .await
@@ -2309,10 +2493,7 @@ mod tests {
                 host: "192.0.2.1".into(),
                 port: 4097,
                 token: "next-token".into(),
-                no_token: false,
-                stop: false,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), different_port)
@@ -2332,10 +2513,7 @@ mod tests {
                 host: "192.0.2.1".into(),
                 port: 4096,
                 token: "next-token".into(),
-                no_token: false,
-                stop: false,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), same_port)
@@ -2367,10 +2545,8 @@ mod tests {
                 host: "0.0.0.0".into(),
                 port: 13457,
                 token: "user-token".into(),
-                no_token: false,
-                stop: false,
                 apply_launch: true,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), same_port)
@@ -2391,10 +2567,8 @@ mod tests {
                 host: "0.0.0.0".into(),
                 port: 4096,
                 token: "later-token".into(),
-                no_token: false,
-                stop: false,
                 apply_launch: true,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), next_port)
@@ -2411,11 +2585,9 @@ mod tests {
             Json(RemoteAccessBody {
                 host: "0.0.0.0".into(),
                 port: 13457,
-                token: String::new(),
                 no_token: true,
-                stop: false,
                 apply_launch: true,
-                restart: false,
+                ..Default::default()
             }),
         );
         let response = tokio::time::timeout(std::time::Duration::from_secs(5), open_now)

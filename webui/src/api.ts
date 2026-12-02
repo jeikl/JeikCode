@@ -2199,11 +2199,40 @@ export async function postAutoGitSync(enabled: boolean): Promise<void> {
   if (!resp.ok) throw new Error(`set auto git sync failed: ${resp.status}`);
 }
 
+export type RemoteAccessProtocol = 'http' | 'https';
+export type RemoteTlsMode = 'self_signed' | 'acme' | 'custom';
+export type RemoteTlsProvisioningStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface RemoteTlsProvisioningState {
+  job_id: string;
+  mode: RemoteTlsMode;
+  status: RemoteTlsProvisioningStatus;
+  target?: string | null;
+  logs: string[];
+  started_at: number;
+  updated_at: number;
+  error?: string | null;
+}
+
+export interface RemoteTlsStatus {
+  mode: RemoteTlsMode;
+  ready: boolean;
+  domain?: string | null;
+  cert_path?: string | null;
+  key_path?: string | null;
+  hosts?: string[] | null;
+  expires_at?: string | null;
+  error?: string | null;
+  provisioning?: RemoteTlsProvisioningState | null;
+}
+
 export interface RemoteAccessStatus {
   host: string;
   port: number;
   no_token: boolean;
   active: boolean;
+  protocol?: RemoteAccessProtocol;
+  tls?: RemoteTlsStatus | null;
   token?: string | null;
   url?: string | null;
   urls?: string[] | null;
@@ -2217,16 +2246,34 @@ export interface RemoteAccessStatus {
   launch_mode?: string;
 }
 
+async function readRemoteAccessResponse(resp: Response, fallbackLabel: string): Promise<RemoteAccessStatus> {
+  if (!resp.ok) {
+    let detail = '';
+    try {
+      const payload = await resp.json();
+      detail = payload?.error || '';
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail || `${fallbackLabel}: ${resp.status}`);
+  }
+  return resp.json();
+}
+
 export async function getRemoteAccess(): Promise<RemoteAccessStatus> {
   const resp = await apiFetch('/api/remote-access', { headers: authHeaders() });
-  if (!resp.ok) throw new Error(`remote access status failed: ${resp.status}`);
-  return resp.json();
+  return readRemoteAccessResponse(resp, 'remote access status failed');
 }
 
 export async function postRemoteAccess(
   body: {
     host: string;
     port: number;
+    protocol?: RemoteAccessProtocol;
+    tls_mode?: RemoteTlsMode;
+    tls_domain?: string;
+    tls_cert_path?: string;
+    tls_key_path?: string;
     token?: string;
     no_token?: boolean;
     stop?: boolean;
@@ -2246,17 +2293,23 @@ export async function postRemoteAccess(
     body: JSON.stringify(body),
     signal,
   });
-  if (!resp.ok) {
-    let detail = '';
-    try {
-      const payload = await resp.json();
-      detail = payload?.error || '';
-    } catch {
-      /* ignore */
-    }
-    throw new Error(detail || `remote access failed: ${resp.status}`);
-  }
-  return resp.json();
+  return readRemoteAccessResponse(resp, 'remote access failed');
+}
+
+export async function postRemoteTlsCancel(): Promise<RemoteAccessStatus> {
+  const resp = await apiFetch('/api/remote-access/tls/cancel', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  return readRemoteAccessResponse(resp, 'tls provisioning cancel failed');
+}
+
+export async function postRemoteTlsRetry(): Promise<RemoteAccessStatus> {
+  const resp = await apiFetch('/api/remote-access/tls/retry', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  return readRemoteAccessResponse(resp, 'tls provisioning retry failed');
 }
 
 export interface DesktopSettings {
@@ -3202,7 +3255,9 @@ export type GlobalWireEvent =
   /** Desktop/runtime settings changed in another instance. */
   | { type: 'desktop_settings'; settings: DesktopSettings }
   /** Scheduled task configs/status changed, notify all clients to refresh schedules. */
-  | { type: 'schedules_updated' };
+  | { type: 'schedules_updated' }
+  /** Remote access configuration or TLS provisioning state changed across instances. */
+  | { type: 'remote_access_updated'; status: RemoteAccessStatus };
 
 const GLOBAL_EVENTS_IDLE_TIMEOUT_MS = 30_000;
 
