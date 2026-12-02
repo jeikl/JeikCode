@@ -27,9 +27,10 @@
   - Adds persistent HTTPS/TLS support for remote access with three certificate modes (`self_signed` LAN CA, email-less `acme` HTTP-01 for custom domains, and `custom` PEM paths), zero-downtime certificate hot-reload, automatic `308` HTTP-to-HTTPS redirects on non-loopback traffic, and a 6-hour background renewal loop supporting RFC 9773 ARI.
   - Redesigns the Remote Access modal with compact single-line controls, mode-isolated access links with click-to-copy, a persistent status bar with an active spinner, and a cross-instance live certificate provisioning log modal supporting cancel and retry.
 
-- **[Protocols & Thinking Routing] Mutually-exclusive thinking level vs. budget routing across providers**:
+- **[Protocols & Thinking Routing] Mutually-exclusive thinking level vs. budget routing, `minimal` tier, and Gemini level passthrough**:
   - Unifies thinking level (`thinkingLevel` / `reasoning_effort` / `output_config.effort`) and numeric `thinking_budget` routing across Gemini, OpenAI-compatible, and Anthropic protocols so mutually-exclusive parameters are never sent together.
   - Defaults Gemini 3+, unversioned `gemini`, Claude 4.7+, unversioned `claude`, and unfamiliar third-party models to thinking-level / adaptive mode when `thinking_budget` is unset, while preserving numeric `thinking_budget` for legacy models or explicit overrides.
+  - Adds the `minimal` reasoning effort tier (between `off` and `low`, with a `1024` default budget for legacy budget-based models) across the kernel, provider adapters, and WebUI; passes all Gemini thinking levels through directly in uppercase without folding `Max`/`XHigh`, and sends `thinkingLevel: "LOW"` with `includeThoughts: false` when thinking is turned off on Gemini 3+ models.
 
 ---
 
@@ -37,9 +38,10 @@
   - 为远程访问完整新增持久化 HTTPS/TLS 支持，提供局域网自签（`self_signed`）、免邮箱自有域名 ACME `HTTP-01` 申请（`acme`）与自定义 PEM 证书（`custom`）三种模式，支持零停机热切换与热替换、非回环明文流量自动 `308` 重定向至 HTTPS，以及每 6 小时一次的后台自动续期（兼容 RFC 9773 ARI）。
   - 重构远程访问弹窗为紧凑单行布局，按证书模式隔离展示可点击复制的访问链接，并新增状态记忆条与跨实例同步的实时证书申请日志小窗，支持随时手动停止与重试。
 
-- **[协议与思考路由] 统一思考等级与思考预算互斥路由策略**：
+- **[协议与思考路由] 统一思考等级与思考预算互斥路由、新增 `minimal` 档位与 Gemini 档位透传**：
   - 统一规范 Gemini、OpenAI 兼容与 Anthropic 协议的思考等级（`thinkingLevel` / `reasoning_effort` / `output_config.effort`）与数值 `thinking_budget` 路由逻辑，杜绝同时发送互斥字段。
   - 在未显式配置 `thinking_budget` 时，让 Gemini 3+、无版本号 `gemini`、Claude 4.7+、无版本号 `claude` 及第三方未知模型默认走思考等级 / 自适应模式，同时为老版本模型与显式配置保留数值预算支持。
+  - 在内核、各协议适配器与 WebUI 中新增 `minimal` 思考等级（位于 `off` 与 `low` 之间，老版预算模型默认 `1024`）；移除 Gemini 对 `Max` / `XHigh` 档位的折叠以便全档位大写直接透传，并在 Gemini 3+ 关闭思考时发送 `thinkingLevel: "LOW"` 与 `includeThoughts: false`。
 
 ## v7.5.6-beta.2 (2026-12-02)
 
