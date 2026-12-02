@@ -110,6 +110,7 @@ pub fn budget_for(family: ThinkingFamily, effort: Option<&ReasoningEffort>) -> O
     match family {
         ThinkingFamily::AnthropicLegacy => Some(match effort {
             Some(ReasoningEffort::Off) => 0,
+            Some(ReasoningEffort::Minimal) => 1_024,
             Some(ReasoningEffort::Low) => 2_048,
             Some(ReasoningEffort::Medium) => 8_192,
             Some(ReasoningEffort::High) => 16_384,
@@ -122,6 +123,7 @@ pub fn budget_for(family: ThinkingFamily, effort: Option<&ReasoningEffort>) -> O
         }),
         ThinkingFamily::Gemini25 => Some(match effort {
             Some(ReasoningEffort::Off) => 0,
+            Some(ReasoningEffort::Minimal) => 1_024,
             Some(ReasoningEffort::Low) => 2_048,
             Some(ReasoningEffort::Medium) => 8_192,
             // Gemini 2.5's highest numeric tier is High; Max/XHigh collapse.

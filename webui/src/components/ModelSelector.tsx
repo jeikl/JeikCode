@@ -71,6 +71,7 @@ function HighlightText({ text, query }: { text: string; query: string }) {
 
 /** 各思考等级的默认预算数值（单位 Tokens）。 */
 const DEFAULT_EFFORT_BUDGETS: Record<string, number> = {
+  minimal: 1024,
   low: 2048,
   medium: 8192,
   high: 16384,
@@ -461,8 +462,8 @@ export function ModelSelector({
 
   const activeModels = activeProvider ? filteredGroups.get(activeProvider) ?? [] : [];
 
-  // 思考强度标准候选阶梯：默认、off、low、medium、high、xhigh、max
-  const STANDARD_LEVELS = ['off', 'low', 'medium', 'high', 'xhigh', 'max'];
+  // 思考强度标准候选阶梯：默认、off、minimal、low、medium、high、xhigh、max
+  const STANDARD_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
   const currentLevels = useMemo(() => {
     const set = new Set(STANDARD_LEVELS);
     if (current?.reasoning_levels && Array.isArray(current.reasoning_levels)) {

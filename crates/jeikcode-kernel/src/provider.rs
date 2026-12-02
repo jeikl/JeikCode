@@ -63,6 +63,7 @@ pub enum RateLimitRetryOwner {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReasoningEffort {
     Off,
+    Minimal,
     Low,
     Medium,
     High,
@@ -75,6 +76,7 @@ impl ReasoningEffort {
     pub fn as_str(&self) -> &str {
         match self {
             ReasoningEffort::Off => "off",
+            ReasoningEffort::Minimal => "minimal",
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
@@ -92,6 +94,7 @@ impl ReasoningEffort {
         }
         match val.to_ascii_lowercase().as_str() {
             "off" | "none" => Some(ReasoningEffort::Off),
+            "minimal" | "mini" => Some(ReasoningEffort::Minimal),
             "low" => Some(ReasoningEffort::Low),
             "medium" => Some(ReasoningEffort::Medium),
             "high" => Some(ReasoningEffort::High),

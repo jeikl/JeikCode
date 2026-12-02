@@ -659,16 +659,13 @@ fn thinking_is_on(cfg: &GeminiConfig, options: &ChatOptions) -> bool {
 fn thinking_level_for(effort: &ReasoningEffort) -> String {
     match effort {
         ReasoningEffort::Off => "OFF".to_string(),
+        ReasoningEffort::Minimal => "MINIMAL".to_string(),
         ReasoningEffort::Low => "LOW".to_string(),
         ReasoningEffort::Medium => "MEDIUM".to_string(),
-        ReasoningEffort::High | ReasoningEffort::Max | ReasoningEffort::XHigh => "HIGH".to_string(),
-        ReasoningEffort::Custom(s) => match s.to_ascii_uppercase().as_str() {
-            "MINIMAL" => "MINIMAL".to_string(),
-            "LOW" => "LOW".to_string(),
-            "MEDIUM" => "MEDIUM".to_string(),
-            "HIGH" | "MAX" | "XHIGH" => "HIGH".to_string(),
-            _ => s.to_ascii_uppercase(),
-        },
+        ReasoningEffort::High => "HIGH".to_string(),
+        ReasoningEffort::XHigh => "XHIGH".to_string(),
+        ReasoningEffort::Max => "MAX".to_string(),
+        ReasoningEffort::Custom(s) => s.to_ascii_uppercase(),
     }
 }
 
@@ -679,8 +676,14 @@ fn max_output_tokens(cfg: &GeminiConfig, options: &ChatOptions) -> u32 {
 pub(crate) fn thinking_config_value(cfg: &GeminiConfig, options: &ChatOptions) -> Value {
     let mut obj = Map::new();
     if !thinking_is_on(cfg, options) {
-        obj.insert("thinkingBudget".into(), json!(0));
         obj.insert("includeThoughts".into(), json!(false));
+        if jeikcode_config::config::provider::gemini_major_version(&cfg.model)
+            .is_some_and(|v| v >= 3)
+        {
+            obj.insert("thinkingLevel".into(), json!("LOW"));
+        } else {
+            obj.insert("thinkingBudget".into(), json!(0));
+        }
         return Value::Object(obj);
     }
     obj.insert("includeThoughts".into(), json!(true));
@@ -1677,19 +1680,25 @@ mod tests {
     }
 
     #[test]
-    fn thinking_off_sends_budget_zero_on_gemini_3() {
+    fn thinking_off_sends_low_on_gemini_3_plus() {
         let mut c = cfg("gemini-3.1-pro");
         c.thinking_enabled = Some(false);
         let v = thinking_config_value(&c, &ChatOptions::default());
-        assert_eq!(v["thinkingBudget"], json!(0));
+        assert_eq!(v["thinkingLevel"], json!("LOW"));
         assert_eq!(v["includeThoughts"], json!(false));
-        assert!(v.get("thinkingLevel").is_none());
+        assert!(v.get("thinkingBudget").is_none());
     }
 
     #[test]
     fn effort_maps_to_thinking_level_on_gemini_3() {
         let c = cfg("gemini-3-flash");
         let mut opts = ChatOptions::default();
+        opts.reasoning_effort = Some(ReasoningEffort::Minimal);
+        let v_min = thinking_config_value(&c, &opts);
+        assert_eq!(v_min["thinkingLevel"], json!("MINIMAL"));
+        assert_eq!(v_min["includeThoughts"], json!(true));
+        assert!(v_min.get("thinkingBudget").is_none());
+
         opts.reasoning_effort = Some(ReasoningEffort::Low);
         let v = thinking_config_value(&c, &opts);
         assert_eq!(v["thinkingLevel"], json!("LOW"));
@@ -1703,9 +1712,13 @@ mod tests {
         let mut opts = ChatOptions::default();
         opts.reasoning_effort = Some(ReasoningEffort::Max);
         let v = thinking_config_value(&c, &opts);
-        assert_eq!(v["thinkingLevel"], json!("HIGH"));
+        assert_eq!(v["thinkingLevel"], json!("MAX"));
         assert_eq!(v["includeThoughts"], json!(true));
         assert!(v.get("thinkingBudget").is_none());
+
+        opts.reasoning_effort = Some(ReasoningEffort::XHigh);
+        let v_xhigh = thinking_config_value(&c, &opts);
+        assert_eq!(v_xhigh["thinkingLevel"], json!("XHIGH"));
 
         c.thinking_budget = Some(65536);
         opts.max_tokens = Some(131072);

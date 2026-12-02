@@ -355,6 +355,7 @@ export const vi: Record<keyof typeof en, string> = {
   'effort.label': 'Mức suy luận',
   'effort.default': 'Mặc định',
   'effort.off': 'Off',
+  'effort.minimal': 'Minimal',
   'effort.low': 'Low',
   'effort.medium': 'Medium',
   'effort.high': 'High',

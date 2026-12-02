@@ -328,6 +328,7 @@ export const ja: Record<keyof typeof en, string> = {
   'effort.default': 'Default',
   'effort.high': 'High',
   'effort.label': 'Effort',
+  'effort.minimal': 'Minimal',
   'effort.low': 'Low',
   'effort.max': 'Max',
   'effort.medium': 'Medium',

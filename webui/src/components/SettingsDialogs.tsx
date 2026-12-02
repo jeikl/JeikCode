@@ -1034,6 +1034,7 @@ function ProviderFormDialog({
   const reasoningEffortOptions = [
     { value: '', label: t('settings.effortDefault') },
     { value: 'off', label: t('effort.off') },
+    { value: 'minimal', label: t('effort.minimal') },
     { value: 'low', label: t('effort.low') },
     { value: 'medium', label: t('effort.medium') },
     { value: 'high', label: t('effort.high') },
@@ -1524,6 +1525,7 @@ function ProviderFormDialog({
                           setThinkingBudget('');
                         } else if (budgetEnabled) {
                           const defaults: Record<string, number> = {
+                            minimal: 1024,
                             low: 2048,
                             medium: 8192,
                             high: 16384,
@@ -1544,6 +1546,7 @@ function ProviderFormDialog({
                         setBudgetEnabled(next);
                         if (next) {
                           const defaults: Record<string, number> = {
+                            minimal: 1024,
                             low: 2048,
                             medium: 8192,
                             high: 16384,
