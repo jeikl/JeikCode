@@ -71,7 +71,7 @@
       "rustOs": "linux",
       "rustArch": "x86_64",
       "triple": "x86_64-unknown-linux-musl",
-      "runner": "ubuntu-latest",
+      "runner": "ubuntu-22.04",
       "ext": "",
       "unameOs": ["Linux"],
       "unameArch": ["x86_64", "amd64"],
