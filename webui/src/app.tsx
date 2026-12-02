@@ -19,6 +19,11 @@ import { ToastHost, showToast } from './components/Toast';
 import { ConfirmModalHost } from './components/ConfirmDialog';
 import { parseFilePathAndLines } from './lib/displayPath';
 import { dropEditorTabSnapshot, mainEditorStateKey } from './lib/editorTabState';
+import {
+  resolveNewSessionProjectHash,
+  shouldApplyBootstrapProject,
+  shouldApplyRestoredSession,
+} from './lib/projectDraftNav';
 import { languageOptions } from './i18n';
 
 // 设置类弹窗体积小且高频直达，静态导入可彻底消除首次冷启动点击左下角齿轮时的 Suspense 骨架切换闪动。
@@ -937,7 +942,7 @@ export function App() {
       .then((boot) => boot.project)
       .catch(() => getProject())
       .then((p) => {
-        if (cancelled || !p || navSeqRef.current !== 0) return;
+        if (!shouldApplyBootstrapProject(cancelled, p, navSeqRef.current) || !p) return;
         if (p.working_dir) setCwd((c) => c || p.working_dir);
         if (p.project_hash) setProjectHash((h) => h || p.project_hash!);
       })
@@ -1169,10 +1174,10 @@ export function App() {
           transientError = true;
           found = null;
         }
-        if (cancelled) return;
+        if (!shouldApplyRestoredSession(cancelled, navSeq, navSeqRef.current)) return;
         if (found) break;
       }
-      if (cancelled || navSeqRef.current !== navSeq) return;
+      if (!shouldApplyRestoredSession(cancelled, navSeq, navSeqRef.current)) return;
       if (found) {
         setSessionId(found.id);
         setActiveSession(found);
@@ -1270,7 +1275,9 @@ export function App() {
     setSidebarOpen(false);
     setActiveMainTabId('chat');
     // Top-level 「新建对话」 stays in the current/serve workspace.
-    if (targetDir) setProjectHash(targetProjectHash ?? '');
+    if (targetDir) {
+      setProjectHash((prev) => resolveNewSessionProjectHash(prev, targetDir, targetProjectHash));
+    }
     openNewSession(targetDir || cwd || undefined);
   }
 
