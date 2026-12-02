@@ -96,6 +96,201 @@ pub(super) struct SseChunk {
     pub data: String,
 }
 
+/// 面向外部 AI 调用方的英文引导文案：避免客户端遇到空白/非重试类错误时盲目重试。
+pub(super) const COMPAT_ERROR_GUIDANCE: &str = "Please decide your next step faithfully based on the error message above. If you encounter non-retryable errors such as rate limits, usage/quota caps, or authentication/permission failures, do not retry blindly—report the exact reason to the user promptly.";
+
+fn error_separator(prior: &str) -> &'static str {
+    if prior.trim().is_empty() || prior.ends_with("\n\n") {
+        ""
+    } else if prior.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    }
+}
+
+fn normalized_raw_error(raw_error: &str) -> &str {
+    let trimmed = raw_error.trim();
+    if trimmed.is_empty() {
+        "An unknown error occurred."
+    } else {
+        trimmed
+    }
+}
+
+/// 拼装完整响应文本（已有正文 + 原始报错信息 + `\n\n` + 英文引导文案）。
+pub(super) fn format_compat_error_response(prior: &str, raw_error: &str) -> String {
+    let err = normalized_raw_error(raw_error);
+    let body = format!("{err}\n\n{COMPAT_ERROR_GUIDANCE}");
+    if prior.trim().is_empty() {
+        body
+    } else {
+        let sep = error_separator(prior);
+        format!("{prior}{sep}{body}")
+    }
+}
+
+/// 拼装流式追加增量（仅在已有正文之后补充报错块与英文引导文案，确保拼接结果与非流式一致）。
+pub(super) fn format_compat_error_delta(prior: &str, raw_error: &str) -> String {
+    let err = normalized_raw_error(raw_error);
+    let body = format!("{err}\n\n{COMPAT_ERROR_GUIDANCE}");
+    if prior.trim().is_empty() {
+        body
+    } else {
+        let sep = error_separator(prior);
+        format!("{sep}{body}")
+    }
+}
+
+fn format_rate_limit_error(
+    reset_at_display: &str,
+    reset_label: &str,
+    secs_until_reset: Option<u64>,
+    server_message: Option<&str>,
+) -> String {
+    let reset = reset_at_display.trim();
+    let label = reset_label.trim();
+    if let Some(msg) = server_message.map(str::trim).filter(|s| !s.is_empty()) {
+        if !reset.is_empty() && !msg.contains(reset) {
+            return format!("{msg}\nRate limit resets at: {reset}");
+        }
+        return msg.to_string();
+    }
+    if !reset.is_empty() && !label.is_empty() {
+        format!("HTTP 429 rate limit exceeded ({label}): resets at {reset}.")
+    } else if !reset.is_empty() {
+        format!("HTTP 429 rate limit exceeded: resets at {reset}.")
+    } else if let Some(secs) = secs_until_reset {
+        format!("HTTP 429 rate limit exceeded: retry after {secs}s.")
+    } else {
+        "HTTP 429 rate limit exceeded or usage quota exhausted.".to_string()
+    }
+}
+
+/// 统一收集兼容端点在单回合内遇到的终态错误、限流暂停与异常收尾原因，
+/// 供流式投影（`CompatProjector`）与非流式聚合（`collect_compat_response`）共用。
+#[derive(Default, Debug, Clone)]
+pub(super) struct CompatErrorTracker {
+    recorded_error: Option<String>,
+    last_terminal_notice: Option<String>,
+    last_warning: Option<String>,
+}
+
+impl CompatErrorTracker {
+    pub(super) fn observe(&mut self, event: &ChatEvent) {
+        use jeikcode_kernel::event::{NoticeKind, NoticeSeverity, NoticeStatus};
+
+        match event {
+            ChatEvent::Error { message, .. } => {
+                self.recorded_error = Some(normalized_raw_error(message).to_string());
+            }
+            ChatEvent::RateLimited {
+                reset_at_display,
+                reset_label,
+                secs_until_reset,
+                auto_resuming,
+                server_message,
+                ..
+            } => {
+                // 自动退避等待中的限流不视为终态报错；只有内核决定暂停停轮时才记录。
+                if !*auto_resuming {
+                    self.recorded_error = Some(format_rate_limit_error(
+                        reset_at_display,
+                        reset_label,
+                        *secs_until_reset,
+                        server_message.as_deref(),
+                    ));
+                }
+            }
+            ChatEvent::SystemNotice {
+                event_id,
+                kind,
+                severity,
+                status,
+                text,
+                ..
+            } => {
+                if *status != NoticeStatus::Settled {
+                    return;
+                }
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if *severity == NoticeSeverity::Error {
+                    self.recorded_error = Some(trimmed.to_string());
+                } else if *kind == NoticeKind::RateLimit {
+                    // 优先保留 `ChatEvent::RateLimited` 中的原始服务报错，这里仅作兜底。
+                    self.recorded_error
+                        .get_or_insert_with(|| trimmed.to_string());
+                } else if event_id.starts_with("err-") || event_id.starts_with("warn-max-rounds:") {
+                    self.last_terminal_notice = Some(trimmed.to_string());
+                }
+            }
+            ChatEvent::Warning { message, .. } => {
+                let trimmed = message.trim();
+                if !trimmed.is_empty() {
+                    self.last_warning = Some(trimmed.to_string());
+                }
+            }
+            ChatEvent::Done { message, .. } => {
+                if let Some(m) = message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    // 若前面已记录限流的原始 `server_message`，保留原始报文；否则采纳 `Done.message`。
+                    self.recorded_error.get_or_insert_with(|| m.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn take_recorded_error(&mut self) -> Option<String> {
+        self.recorded_error.take()
+    }
+
+    pub(super) fn resolve_on_done(
+        &mut self,
+        stop_reason: Option<&str>,
+        has_answer_text: bool,
+    ) -> Option<String> {
+        if let Some(err) = self.recorded_error.take() {
+            return Some(err);
+        }
+        let reason = stop_reason.map(str::trim).unwrap_or("");
+        match reason {
+            "" | "stopped" | "cancelled" => None,
+            "max_rounds" => {
+                if has_answer_text {
+                    None
+                } else {
+                    Some(
+                        self.last_terminal_notice
+                            .take()
+                            .or_else(|| self.last_warning.take())
+                            .unwrap_or_else(|| {
+                                "Turn stopped: maximum round limit reached before producing a response."
+                                    .to_string()
+                            }),
+                    )
+                }
+            }
+            "rate_limited" => Some(
+                self.last_terminal_notice
+                    .take()
+                    .or_else(|| self.last_warning.take())
+                    .unwrap_or_else(|| {
+                        "HTTP 429 rate limit exceeded or usage quota exhausted.".to_string()
+                    }),
+            ),
+            other => Some(
+                self.last_terminal_notice
+                    .take()
+                    .or_else(|| self.last_warning.take())
+                    .unwrap_or_else(|| format!("Turn terminated abnormally (reason: {other}).")),
+            ),
+        }
+    }
+}
+
 /// Parsed `task` subagent progress line (from `SUBAGENT_ACTIVITY_MARKER` / `\u{1e}`).
 #[derive(Debug, Clone)]
 struct SubtaskProgressPatch {
@@ -289,6 +484,9 @@ pub(super) struct CompatProjector {
     /// user-facing message and must keep markdown / fences / kjson intact.
     sealed_answers: Vec<String>,
     last_answer: String,
+    /// 回合终态错误与限流追踪器，以及终态帧是否已输出标记。
+    error_tracker: CompatErrorTracker,
+    terminal_emitted: bool,
 }
 
 impl CompatProjector {
@@ -344,6 +542,8 @@ impl CompatProjector {
             artifact_open: HashMap::new(),
             sealed_answers: Vec::new(),
             last_answer: String::new(),
+            error_tracker: CompatErrorTracker::default(),
+            terminal_emitted: false,
         }
     }
 
@@ -651,6 +851,7 @@ impl CompatProjector {
     }
 
     fn project_format(&mut self, event: ChatEvent) -> Vec<SseChunk> {
+        self.error_tracker.observe(&event);
         match event {
             ChatEvent::TextDelta { ref content, .. } => self.note_answer_text(content),
             ChatEvent::ToolBatchStarted { .. }
@@ -662,6 +863,275 @@ impl CompatProjector {
             WireFormat::OpenAiChat => self.project_openai_chat(event),
             WireFormat::OpenAiResponses => self.project_openai_responses(event),
             WireFormat::Anthropic => self.project_anthropic(event),
+        }
+    }
+
+    /// 当底层事件流未发送任何终态事件便异常关闭时，兜底输出已捕获错误（或断流错误）与协议结束帧。
+    pub(super) fn finish_if_closed_abruptly(&mut self) -> Vec<SseChunk> {
+        if self.terminal_emitted {
+            return Vec::new();
+        }
+        self.terminal_emitted = true;
+        let mut out = Vec::new();
+        if let Some(text) = self.flush_open_artifact_markdown() {
+            out.extend(self.project_format(ChatEvent::TextDelta {
+                content: text,
+                message_id: None,
+                part_id: None,
+                part_seq: None,
+                part_rev: None,
+            }));
+        }
+        let err_msg = self.error_tracker.take_recorded_error().unwrap_or_else(|| {
+            "Chat stream closed unexpectedly before completing the response.".to_string()
+        });
+        self.emit_terminal_with_error(&mut out, "", Some("stream_closed"), &err_msg);
+        out
+    }
+
+    fn ensure_responses_started(&mut self, out: &mut Vec<SseChunk>) {
+        if !self.started {
+            self.started = true;
+            out.push(self.responses_event(
+                "response.created",
+                json!({
+                    "type": "response.created",
+                    "response": {
+                        "id": self.response_id,
+                        "object": "response",
+                        "created_at": self.created,
+                        "model": self.model,
+                        "status": "in_progress"
+                    }
+                }),
+            ));
+        }
+    }
+
+    fn ensure_anthropic_started(&mut self, out: &mut Vec<SseChunk>) {
+        if !self.started {
+            self.started = true;
+            out.push(SseChunk {
+                event: Some("message_start".into()),
+                data: json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": self.id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": self.model,
+                        "content": [],
+                        "stop_reason": null,
+                        "stop_sequence": null,
+                        "usage": { "input_tokens": 0, "output_tokens": 0 }
+                    }
+                })
+                .to_string(),
+            });
+        }
+    }
+
+    fn close_open_anthropic_tool_blocks(&mut self, out: &mut Vec<SseChunk>) {
+        if self.tool_blocks.is_empty() {
+            return;
+        }
+        let mut indices: Vec<usize> = self.tool_blocks.drain().map(|(_, idx)| idx).collect();
+        indices.sort_unstable();
+        for idx in indices {
+            out.push(SseChunk {
+                event: Some("content_block_stop".into()),
+                data: json!({ "type": "content_block_stop", "index": idx }).to_string(),
+            });
+        }
+    }
+
+    fn emit_terminal_with_error(
+        &mut self,
+        out: &mut Vec<SseChunk>,
+        session_id: &str,
+        stop_reason: Option<&str>,
+        err_msg: &str,
+    ) {
+        let base_answer = self.final_answer();
+        let delta_text = format_compat_error_delta(&base_answer, err_msg);
+        let final_text = format_compat_error_response(&base_answer, err_msg);
+        match self.format {
+            WireFormat::OpenAiChat => {
+                self.ensure_openai_started(out);
+                self.reasoning_needs_nl = false;
+                out.push(self.openai_chunk(
+                    json!({
+                        "content": delta_text,
+                        "jeikcode": {
+                            "type": "error",
+                            "message": err_msg,
+                        }
+                    }),
+                    None,
+                ));
+                out.push(self.openai_chunk(
+                    json!({
+                        "jeikcode": {
+                            "type": "done",
+                            "session_id": session_id,
+                            "user": self.session_key,
+                            "stop_reason": stop_reason,
+                            "error": err_msg,
+                            "final_content": final_text,
+                        }
+                    }),
+                    None,
+                ));
+                out.push(SseChunk {
+                    event: None,
+                    data: json!({
+                        "id": self.id,
+                        "object": "chat.completion.chunk",
+                        "created": self.created,
+                        "model": self.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": final_text,
+                            }
+                        }]
+                    })
+                    .to_string(),
+                });
+                out.push(SseChunk {
+                    event: None,
+                    data: "[DONE]".into(),
+                });
+            }
+            WireFormat::OpenAiResponses => {
+                self.ensure_responses_started(out);
+                let text_item_id = format!("msg_{}", self.next_block);
+                self.next_block += 1;
+                out.push(self.responses_event(
+                    "response.output_text.delta",
+                    json!({
+                        "type": "response.output_text.delta",
+                        "delta": delta_text
+                    }),
+                ));
+                let message_item = json!({
+                    "id": text_item_id,
+                    "type": "message",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": final_text
+                    }]
+                });
+                out.push(self.responses_event(
+                    "response.output_item.done",
+                    json!({
+                        "type": "response.output_item.done",
+                        "response_id": self.response_id,
+                        "output_index": self.next_tool_index,
+                        "item": message_item.clone()
+                    }),
+                ));
+                out.push(self.responses_event(
+                    "response.completed",
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": self.response_id,
+                            "object": "response",
+                            "created_at": self.created,
+                            "model": self.model,
+                            "status": "completed",
+                            "output_text": final_text,
+                            "output": [message_item],
+                            "jeikcode": {
+                                "session_id": session_id,
+                                "user": self.session_key,
+                                "stop_reason": stop_reason,
+                                "error": err_msg,
+                                "final_content": final_text,
+                            }
+                        }
+                    }),
+                ));
+            }
+            WireFormat::Anthropic => {
+                self.ensure_anthropic_started(out);
+                if let Some(idx) = self.thinking_block.take() {
+                    out.push(SseChunk {
+                        event: Some("content_block_stop".into()),
+                        data: json!({ "type": "content_block_stop", "index": idx }).to_string(),
+                    });
+                }
+                if !self.tool_blocks.is_empty() {
+                    if let Some(idx) = self.text_block.take() {
+                        out.push(SseChunk {
+                            event: Some("content_block_stop".into()),
+                            data: json!({ "type": "content_block_stop", "index": idx }).to_string(),
+                        });
+                    }
+                    self.close_open_anthropic_tool_blocks(out);
+                }
+                let text_block_idx = if let Some(idx) = self.text_block {
+                    idx
+                } else {
+                    let idx = self.next_block;
+                    self.next_block += 1;
+                    self.text_block = Some(idx);
+                    out.push(SseChunk {
+                        event: Some("content_block_start".into()),
+                        data: json!({
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": { "type": "text", "text": "" }
+                        })
+                        .to_string(),
+                    });
+                    idx
+                };
+                out.push(SseChunk {
+                    event: Some("content_block_delta".into()),
+                    data: json!({
+                        "type": "content_block_delta",
+                        "index": text_block_idx,
+                        "delta": {
+                            "type": "text_delta",
+                            "text": delta_text
+                        }
+                    })
+                    .to_string(),
+                });
+                self.close_open_anthropic_blocks(out);
+                out.push(SseChunk {
+                    event: Some("message_delta".into()),
+                    data: json!({
+                        "type": "message_delta",
+                        "delta": {
+                            "stop_reason": "end_turn",
+                            "stop_sequence": null
+                        },
+                        "usage": {
+                            "output_tokens": 0
+                        },
+                        "jeikcode": {
+                            "session_id": session_id,
+                            "user": self.session_key,
+                            "stop_reason": stop_reason,
+                            "error": err_msg,
+                            "final_content": final_text,
+                        }
+                    })
+                    .to_string(),
+                });
+                out.push(SseChunk {
+                    event: Some("message_stop".into()),
+                    data: json!({ "type": "message_stop" }).to_string(),
+                });
+            }
         }
     }
 
@@ -896,8 +1366,24 @@ impl CompatProjector {
                 stop_reason,
                 ..
             } => {
-                self.ensure_openai_started(&mut out);
+                if self.terminal_emitted {
+                    return out;
+                }
+                self.terminal_emitted = true;
                 let final_text = self.final_answer();
+                if let Some(err_msg) = self
+                    .error_tracker
+                    .resolve_on_done(stop_reason.as_deref(), !final_text.trim().is_empty())
+                {
+                    self.emit_terminal_with_error(
+                        &mut out,
+                        &session_id,
+                        stop_reason.as_deref(),
+                        &err_msg,
+                    );
+                    return out;
+                }
+                self.ensure_openai_started(&mut out);
                 out.push(self.openai_chunk(
                     json!({
                         "jeikcode": {
@@ -937,27 +1423,32 @@ impl CompatProjector {
                     data: "[DONE]".into(),
                 });
             }
-            ChatEvent::Error { message, .. } => {
-                self.ensure_openai_started(&mut out);
-                out.push(self.openai_chunk(
-                    json!({
-                        "jeikcode": { "type": "error", "message": message },
-                        "content": format!("\n[error] {message}")
-                    }),
-                    Some("stop"),
-                ));
-                out.push(SseChunk {
-                    event: None,
-                    data: "[DONE]".into(),
-                });
+            ChatEvent::Error { .. } => {
+                if self.terminal_emitted {
+                    return out;
+                }
+                self.terminal_emitted = true;
+                let err_msg = self
+                    .error_tracker
+                    .take_recorded_error()
+                    .unwrap_or_else(|| "An unknown error occurred.".to_string());
+                self.emit_terminal_with_error(&mut out, "", Some("error"), &err_msg);
             }
             ChatEvent::Stopped => {
-                self.ensure_openai_started(&mut out);
-                out.push(self.openai_chunk(json!({}), Some("stop")));
-                out.push(SseChunk {
-                    event: None,
-                    data: "[DONE]".into(),
-                });
+                if self.terminal_emitted {
+                    return out;
+                }
+                self.terminal_emitted = true;
+                if let Some(err_msg) = self.error_tracker.take_recorded_error() {
+                    self.emit_terminal_with_error(&mut out, "", Some("stopped"), &err_msg);
+                } else {
+                    self.ensure_openai_started(&mut out);
+                    out.push(self.openai_chunk(json!({}), Some("stop")));
+                    out.push(SseChunk {
+                        event: None,
+                        data: "[DONE]".into(),
+                    });
+                }
             }
             ChatEvent::RuntimeInfo { provider, model } => {
                 self.ensure_openai_started(&mut out);
@@ -993,22 +1484,15 @@ impl CompatProjector {
 
     fn project_openai_responses(&mut self, event: ChatEvent) -> Vec<SseChunk> {
         let mut out = Vec::new();
-        if !self.started {
-            self.started = true;
-            out.push(self.responses_event(
-                "response.created",
-                json!({
-                    "type": "response.created",
-                    "response": {
-                        "id": self.response_id,
-                        "object": "response",
-                        "created_at": self.created,
-                        "model": self.model,
-                        "status": "in_progress"
-                    }
-                }),
-            ));
+        if self.terminal_emitted
+            && matches!(
+                event,
+                ChatEvent::Done { .. } | ChatEvent::Error { .. } | ChatEvent::Stopped
+            )
+        {
+            return out;
         }
+        self.ensure_responses_started(&mut out);
         match event {
             ChatEvent::ReasoningDelta { content, .. } => {
                 out.push(self.responses_event(
@@ -1134,7 +1618,20 @@ impl CompatProjector {
                 stop_reason,
                 ..
             } => {
+                self.terminal_emitted = true;
                 let final_text = self.final_answer();
+                if let Some(err_msg) = self
+                    .error_tracker
+                    .resolve_on_done(stop_reason.as_deref(), !final_text.trim().is_empty())
+                {
+                    self.emit_terminal_with_error(
+                        &mut out,
+                        &session_id,
+                        stop_reason.as_deref(),
+                        &err_msg,
+                    );
+                    return out;
+                }
                 out.push(self.responses_event(
                     "response.completed",
                     json!({
@@ -1155,46 +1652,40 @@ impl CompatProjector {
                     }),
                 ));
             }
-            ChatEvent::Error { message, .. } => {
-                let err_text = format!("\n\n[Error / Upstream Details]\n{message}");
-                let text_item_id = format!("msg_{}", self.next_block);
-                out.push(self.responses_event(
-                    "response.output_item.added",
-                    json!({
-                        "type": "response.output_item.added",
-                        "output_index": 0,
-                        "item": {
-                            "id": text_item_id,
-                            "type": "message",
-                            "status": "completed",
-                            "role": "assistant",
-                            "content": [{
-                                "type": "output_text",
-                                "text": err_text
-                            }]
-                        }
-                    }),
-                ));
-                out.push(self.responses_event(
-                    "response.completed",
-                    json!({
+            ChatEvent::Error { .. } => {
+                self.terminal_emitted = true;
+                let err_msg = self
+                    .error_tracker
+                    .take_recorded_error()
+                    .unwrap_or_else(|| "An unknown error occurred.".to_string());
+                self.emit_terminal_with_error(&mut out, "", Some("error"), &err_msg);
+            }
+            ChatEvent::Stopped => {
+                self.terminal_emitted = true;
+                if let Some(err_msg) = self.error_tracker.take_recorded_error() {
+                    self.emit_terminal_with_error(&mut out, "", Some("stopped"), &err_msg);
+                } else {
+                    let final_text = self.final_answer();
+                    out.push(self.responses_event(
+                        "response.completed",
+                        json!({
                             "type": "response.completed",
                             "response": {
                                 "id": self.response_id,
+                                "object": "response",
                                 "status": "completed",
-                                "output": [{
-                                    "id": text_item_id,
-                                    "type": "message",
-                                    "status": "completed",
-                                    "role": "assistant",
-                                    "content": [{
-                                    "type": "output_text",
-                                    "text": err_text
-                                }]
-                            }]
-                        }
-                    }),
-                ));
+                                "model": self.model,
+                                "output_text": final_text,
+                                "jeikcode": {
+                                    "session_id": "",
+                                    "user": self.session_key,
+                                    "stop_reason": "cancelled",
+                                    "final_content": final_text,
+                                }
+                            }
+                        }),
+                    ));
+                }
             }
             _ => {}
         }
@@ -1263,26 +1754,15 @@ impl CompatProjector {
 
     fn project_anthropic(&mut self, event: ChatEvent) -> Vec<SseChunk> {
         let mut out = Vec::new();
-        if !self.started {
-            self.started = true;
-            out.push(SseChunk {
-                event: Some("message_start".into()),
-                data: json!({
-                    "type": "message_start",
-                    "message": {
-                        "id": self.id,
-                        "type": "message",
-                        "role": "assistant",
-                        "model": self.model,
-                        "content": [],
-                        "stop_reason": null,
-                        "stop_sequence": null,
-                        "usage": { "input_tokens": 0, "output_tokens": 0 }
-                    }
-                })
-                .to_string(),
-            });
+        if self.terminal_emitted
+            && matches!(
+                event,
+                ChatEvent::Done { .. } | ChatEvent::Error { .. } | ChatEvent::Stopped
+            )
+        {
+            return out;
         }
+        self.ensure_anthropic_started(&mut out);
 
         match event {
             ChatEvent::ReasoningDelta { content, .. } => {
@@ -1445,13 +1925,22 @@ impl CompatProjector {
                 stop_reason,
                 ..
             } => {
-                self.close_open_anthropic_blocks(&mut out);
-                for (_, idx) in self.tool_blocks.drain() {
-                    out.push(SseChunk {
-                        event: Some("content_block_stop".into()),
-                        data: json!({ "type": "content_block_stop", "index": idx }).to_string(),
-                    });
+                self.terminal_emitted = true;
+                let final_text = self.final_answer();
+                if let Some(err_msg) = self
+                    .error_tracker
+                    .resolve_on_done(stop_reason.as_deref(), !final_text.trim().is_empty())
+                {
+                    self.emit_terminal_with_error(
+                        &mut out,
+                        &session_id,
+                        stop_reason.as_deref(),
+                        &err_msg,
+                    );
+                    return out;
                 }
+                self.close_open_anthropic_blocks(&mut out);
+                self.close_open_anthropic_tool_blocks(&mut out);
                 out.push(SseChunk {
                     event: Some("message_delta".into()),
                     data: json!({
@@ -1462,7 +1951,7 @@ impl CompatProjector {
                             "session_id": session_id,
                             "user": self.session_key,
                             "stop_reason": stop_reason,
-                            "final_content": self.final_answer(),
+                            "final_content": final_text,
                         }
                     })
                     .to_string(),
@@ -1472,61 +1961,41 @@ impl CompatProjector {
                     data: json!({ "type": "message_stop" }).to_string(),
                 });
             }
-            ChatEvent::Error { message, .. } => {
-                let err_text = format!("\n\n[Error / Upstream Details]\n{message}");
-                if self.text_block.is_none() {
-                    let idx = self.next_block;
-                    self.next_block += 1;
-                    self.text_block = Some(idx);
+            ChatEvent::Error { .. } => {
+                self.terminal_emitted = true;
+                let err_msg = self
+                    .error_tracker
+                    .take_recorded_error()
+                    .unwrap_or_else(|| "An unknown error occurred.".to_string());
+                self.emit_terminal_with_error(&mut out, "", Some("error"), &err_msg);
+            }
+            ChatEvent::Stopped => {
+                self.terminal_emitted = true;
+                if let Some(err_msg) = self.error_tracker.take_recorded_error() {
+                    self.emit_terminal_with_error(&mut out, "", Some("stopped"), &err_msg);
+                } else {
+                    self.close_open_anthropic_blocks(&mut out);
+                    self.close_open_anthropic_tool_blocks(&mut out);
                     out.push(SseChunk {
-                        event: Some("content_block_start".into()),
+                        event: Some("message_delta".into()),
                         data: json!({
-                            "type": "content_block_start",
-                            "index": idx,
-                            "content_block": { "type": "text", "text": "" }
+                            "type": "message_delta",
+                            "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                            "usage": { "output_tokens": 0 },
+                            "jeikcode": {
+                                "session_id": "",
+                                "user": self.session_key,
+                                "stop_reason": "cancelled",
+                                "final_content": self.final_answer(),
+                            }
                         })
                         .to_string(),
                     });
+                    out.push(SseChunk {
+                        event: Some("message_stop".into()),
+                        data: json!({ "type": "message_stop" }).to_string(),
+                    });
                 }
-                let text_block_idx = self.text_block.unwrap_or(0);
-                out.push(SseChunk {
-                    event: Some("content_block_delta".into()),
-                    data: json!({
-                        "type": "content_block_delta",
-                        "index": text_block_idx,
-                        "delta": {
-                            "type": "text_delta",
-                            "text": err_text
-                        }
-                    })
-                    .to_string(),
-                });
-                out.push(SseChunk {
-                    event: Some("content_block_stop".into()),
-                    data: json!({
-                        "type": "content_block_stop",
-                        "index": text_block_idx
-                    })
-                    .to_string(),
-                });
-                out.push(SseChunk {
-                    event: Some("message_delta".into()),
-                    data: json!({
-                        "type": "message_delta",
-                        "delta": {
-                            "stop_reason": "end_turn",
-                            "stop_sequence": null
-                        },
-                        "usage": {
-                            "output_tokens": 0
-                        }
-                    })
-                    .to_string(),
-                });
-                out.push(SseChunk {
-                    event: Some("message_stop".into()),
-                    data: json!({ "type": "message_stop" }).to_string(),
-                });
             }
             _ => {}
         }
@@ -1968,5 +2437,294 @@ mod tests {
             "{}",
             finish.data
         );
+    }
+
+    const SAMPLE_RATE_LIMIT_RAW: &str = r#"{"error":{"code":null,"message":"command: You've reached your weekly usage limit for your plan. Your limit resets at 2026-12-02T10:20:24.878Z. Please wait for the window to reset or upgrade your plan to continue.","param":null,"type":"rate_limit_error"}}"#;
+
+    fn sample_done(stop_reason: Option<&str>, message: Option<&str>) -> ChatEvent {
+        ChatEvent::Done {
+            tokens: 0,
+            tool_calls: 0,
+            session_id: "sess-1".into(),
+            stop_reason: stop_reason.map(str::to_string),
+            message: message.map(str::to_string),
+            message_id: None,
+            explained_by_event_id: None,
+        }
+    }
+
+    fn sample_rate_limited(auto_resuming: bool, server_message: Option<&str>) -> ChatEvent {
+        ChatEvent::RateLimited {
+            reset_at_display: String::new(),
+            reset_label: String::new(),
+            secs_until_reset: None,
+            auto_resuming,
+            server_message: server_message.map(str::to_string),
+            message_id: None,
+            event_id: None,
+        }
+    }
+
+    fn anthropic_text_deltas(chunks: &[SseChunk]) -> String {
+        let mut out = String::new();
+        for c in chunks {
+            let Ok(v) = serde_json::from_str::<Value>(&c.data) else {
+                continue;
+            };
+            if v.pointer("/delta/type").and_then(|x| x.as_str()) == Some("text_delta") {
+                if let Some(s) = v.pointer("/delta/text").and_then(|x| x.as_str()) {
+                    out.push_str(s);
+                }
+            }
+        }
+        out
+    }
+
+    fn responses_text_deltas(chunks: &[SseChunk]) -> String {
+        let mut out = String::new();
+        for c in chunks {
+            let Ok(v) = serde_json::from_str::<Value>(&c.data) else {
+                continue;
+            };
+            if v.get("type").and_then(|x| x.as_str()) == Some("response.output_text.delta") {
+                if let Some(s) = v.get("delta").and_then(|x| x.as_str()) {
+                    out.push_str(s);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn openai_stream_surfaces_rate_limit_pause_and_guidance() {
+        let mut p = CompatProjector::openai_chat("c".into(), "m".into(), 1, Some("u1".into()));
+        let mut all = Vec::new();
+        all.extend(p.project(sample_rate_limited(false, Some(SAMPLE_RATE_LIMIT_RAW))));
+        all.extend(p.project(sample_done(Some("rate_limited"), None)));
+
+        let expected = format!("{SAMPLE_RATE_LIMIT_RAW}\n\n{COMPAT_ERROR_GUIDANCE}");
+        let deltas = openai_content_deltas(&all);
+        assert_eq!(deltas, expected);
+
+        let finish = all
+            .iter()
+            .rev()
+            .find(|c| {
+                c.data.contains("finish_reason") && !c.data.contains("\"finish_reason\":null")
+            })
+            .expect("finish chunk");
+        let v: Value = serde_json::from_str(&finish.data).unwrap();
+        assert_eq!(
+            v.pointer("/choices/0/message/content")
+                .and_then(|x| x.as_str()),
+            Some(expected.as_str())
+        );
+        assert_eq!(all.last().map(|c| c.data.as_str()), Some("[DONE]"));
+        assert_eq!(
+            all.iter().filter(|c| c.data == "[DONE]").count(),
+            1,
+            "must emit [DONE] exactly once"
+        );
+    }
+
+    #[test]
+    fn responses_stream_surfaces_rate_limit_and_provider_error_with_guidance() {
+        // 限流暂停场景
+        let mut p =
+            CompatProjector::openai_responses("resp-1".into(), "m".into(), 1, Some("u1".into()));
+        let mut all = Vec::new();
+        all.extend(p.project(sample_rate_limited(false, Some(SAMPLE_RATE_LIMIT_RAW))));
+        all.extend(p.project(sample_done(Some("rate_limited"), None)));
+
+        let expected = format!("{SAMPLE_RATE_LIMIT_RAW}\n\n{COMPAT_ERROR_GUIDANCE}");
+        assert_eq!(responses_text_deltas(&all), expected);
+        let completed = all
+            .iter()
+            .find(|c| c.event.as_deref() == Some("response.completed"))
+            .expect("response.completed");
+        let v: Value = serde_json::from_str(&completed.data).unwrap();
+        assert_eq!(
+            v.pointer("/response/output_text").and_then(|x| x.as_str()),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            v.pointer("/response/output/0/content/0/text")
+                .and_then(|x| x.as_str()),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            v.pointer("/response/jeikcode/stop_reason")
+                .and_then(|x| x.as_str()),
+            Some("rate_limited")
+        );
+
+        // ProviderError（ChatRuntimeProjector 通过 SystemNotice + Done(provider_error) 投递）
+        let mut p2 = CompatProjector::openai_responses("resp-2".into(), "m".into(), 1, None);
+        let mut all2 = Vec::new();
+        all2.extend(p2.project(ChatEvent::SystemNotice {
+            session_id: "sess-1".into(),
+            event_id: "err-open:1:r1".into(),
+            part_id: "err-open:1:r1:1:notice".into(),
+            kind: jeikcode_kernel::event::NoticeKind::Error,
+            severity: jeikcode_kernel::event::NoticeSeverity::Error,
+            status: jeikcode_kernel::event::NoticeStatus::Settled,
+            revision: 1,
+            text: "HTTP 401 Unauthorized".into(),
+            anchor_message_id: None,
+            anchor_part_id: None,
+            created_at: None,
+        }));
+        all2.extend(p2.project(sample_done(
+            Some("provider_error"),
+            Some("HTTP 401 Unauthorized"),
+        )));
+        let expected2 = format!("HTTP 401 Unauthorized\n\n{COMPAT_ERROR_GUIDANCE}");
+        assert_eq!(responses_text_deltas(&all2), expected2);
+    }
+
+    #[test]
+    fn anthropic_stream_surfaces_rate_limit_and_closes_prior_blocks() {
+        let mut p = CompatProjector::anthropic("msg-1".into(), "m".into(), Some("u1".into()));
+        let mut all = Vec::new();
+        all.extend(p.project(sample_rate_limited(false, Some(SAMPLE_RATE_LIMIT_RAW))));
+        all.extend(p.project(sample_done(Some("rate_limited"), None)));
+
+        let expected = format!("{SAMPLE_RATE_LIMIT_RAW}\n\n{COMPAT_ERROR_GUIDANCE}");
+        assert_eq!(anthropic_text_deltas(&all), expected);
+        assert!(all
+            .iter()
+            .any(|c| c.event.as_deref() == Some("message_stop")));
+
+        // 思考块 + 工具调用块尚未关闭时触发报错：必须先补发 content_block_stop 再开启 text 块
+        let mut p2 = CompatProjector::anthropic("msg-2".into(), "m".into(), None);
+        let mut all2 = Vec::new();
+        all2.extend(p2.project(ChatEvent::ReasoningDelta {
+            content: "thinking".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        }));
+        all2.extend(p2.project(ChatEvent::ToolCallStarted {
+            id: "toolu_1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            message_id: None,
+        }));
+        all2.extend(p2.project(ChatEvent::Error {
+            message: "connection reset".into(),
+            message_id: None,
+            event_id: None,
+        }));
+
+        let expected2 = format!("connection reset\n\n{COMPAT_ERROR_GUIDANCE}");
+        assert_eq!(anthropic_text_deltas(&all2), expected2);
+        let starts = all2
+            .iter()
+            .filter(|c| c.event.as_deref() == Some("content_block_start"))
+            .count();
+        let stops = all2
+            .iter()
+            .filter(|c| c.event.as_deref() == Some("content_block_stop"))
+            .count();
+        assert_eq!(
+            starts, stops,
+            "every opened Anthropic block must be stopped"
+        );
+    }
+
+    #[test]
+    fn auto_resuming_rate_limit_recovery_emits_no_error() {
+        for format in [
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::Anthropic,
+        ] {
+            let mut p = CompatProjector::new(format, "id-1".into(), "m".into(), 1, None);
+            let mut all = Vec::new();
+            all.extend(p.project(sample_rate_limited(true, None)));
+            all.extend(p.project(ChatEvent::TextDelta {
+                content: "连通".into(),
+                message_id: None,
+                part_id: None,
+                part_seq: None,
+                part_rev: None,
+            }));
+            all.extend(p.project(sample_done(Some("stopped"), None)));
+
+            let joined = match format {
+                WireFormat::OpenAiChat => openai_content_deltas(&all),
+                WireFormat::OpenAiResponses => responses_text_deltas(&all),
+                WireFormat::Anthropic => anthropic_text_deltas(&all),
+            };
+            assert_eq!(joined, "连通", "format={format:?}");
+            assert!(!joined.contains(COMPAT_ERROR_GUIDANCE));
+        }
+    }
+
+    #[test]
+    fn partial_text_preserved_before_error_across_all_stream_formats() {
+        for format in [
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::Anthropic,
+        ] {
+            let mut p = CompatProjector::new(format, "id-2".into(), "m".into(), 1, None);
+            let mut all = Vec::new();
+            all.extend(p.project(ChatEvent::TextDelta {
+                content: "partial".into(),
+                message_id: None,
+                part_id: None,
+                part_seq: None,
+                part_rev: None,
+            }));
+            all.extend(p.project(sample_done(Some("provider_error"), Some("HTTP 502"))));
+
+            let joined = match format {
+                WireFormat::OpenAiChat => openai_content_deltas(&all),
+                WireFormat::OpenAiResponses => responses_text_deltas(&all),
+                WireFormat::Anthropic => anthropic_text_deltas(&all),
+            };
+            let expected = format!("partial\n\nHTTP 502\n\n{COMPAT_ERROR_GUIDANCE}");
+            assert_eq!(joined, expected, "format={format:?}");
+        }
+    }
+
+    #[test]
+    fn policy_denied_and_abrupt_stream_close_and_cancelled_dedup() {
+        // policy_denied：仅 SystemNotice(Error) 无 Done.message，仍须输出报错与引导
+        let mut p = CompatProjector::openai_chat("c-policy".into(), "m".into(), 1, None);
+        let mut all = Vec::new();
+        all.extend(p.project(ChatEvent::SystemNotice {
+            session_id: "sess-1".into(),
+            event_id: "err-policy:1".into(),
+            part_id: "err-policy:1:1:notice".into(),
+            kind: jeikcode_kernel::event::NoticeKind::Error,
+            severity: jeikcode_kernel::event::NoticeSeverity::Error,
+            status: jeikcode_kernel::event::NoticeStatus::Settled,
+            revision: 1,
+            text: "policy denied".into(),
+            anchor_message_id: None,
+            anchor_part_id: None,
+            created_at: None,
+        }));
+        all.extend(p.project(sample_done(Some("policy_denied"), None)));
+        assert_eq!(
+            openai_content_deltas(&all),
+            format!("policy denied\n\n{COMPAT_ERROR_GUIDANCE}")
+        );
+
+        // 流未收终态即意外关闭时，finish_if_closed_abruptly 必须兜底补全报错与终态帧
+        let mut abrupt = CompatProjector::openai_chat("c-abrupt".into(), "m".into(), 1, None);
+        let tail = abrupt.finish_if_closed_abruptly();
+        assert!(openai_content_deltas(&tail).contains(COMPAT_ERROR_GUIDANCE));
+        assert_eq!(tail.last().map(|c| c.data.as_str()), Some("[DONE]"));
+
+        // Done(cancelled) 后紧跟 Stopped 时，绝不重复发射 [DONE]
+        let mut cancel_p = CompatProjector::openai_chat("c-cancel".into(), "m".into(), 1, None);
+        let mut c_all = Vec::new();
+        c_all.extend(cancel_p.project(sample_done(Some("cancelled"), None)));
+        c_all.extend(cancel_p.project(ChatEvent::Stopped));
+        assert_eq!(c_all.iter().filter(|c| c.data == "[DONE]").count(), 1);
     }
 }
