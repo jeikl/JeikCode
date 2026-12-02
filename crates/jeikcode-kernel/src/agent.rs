@@ -609,25 +609,12 @@ const OUTPUT_WATERMARK_BUFFER: u32 = 20_000;
 /// tier the model editor offers (32K / 64K / 128K / 256K / 384K / custom).
 pub const DEFAULT_OUTPUT_BUDGET: u32 = 65_536;
 
-/// Soft per-request output-budget cap expressed as a fraction of the window
-/// (`window / 8`). A model's declared capability (e.g. 384K) is an upper bound,
-/// not a per-request target: reserving it on every call shrinks the usable input
-/// to `window − capability` and makes gateways reject otherwise valid requests
-/// (`prompt + max_tokens > context`). One eighth of the window is a wide ceiling —
-/// 128Ki on a 1M model, 25Ki on 200K — that still leaves ~7/8 of the window for
-/// the prompt even at the compaction trigger.
-pub const OUTPUT_SOFT_CAP_DIVISOR: u32 = 8;
-
-/// Fallback per-request cap when the context window is UNKNOWN (`window == 0`),
-/// where the window-relative cap can't be computed.
-pub const DEFAULT_REQUEST_MAX_TOKENS: u32 = 65_536;
-
 /// The model's output CAPABILITY ceiling (`max_tokens` / `max_output_tokens` per
 /// protocol), or [`DEFAULT_OUTPUT_BUDGET`] when unset. The only adjustment here is
 /// a window sanity clamp — a budget above the window is protocol-invalid on every
-/// gateway. This is an upper bound only: the per-request value is further capped
-/// by [`DEFAULT_REQUEST_MAX_TOKENS`] and by the remaining context window in
-/// [`wire_output_budget_for_prompt`]. It never feeds the context/watermark math.
+/// gateway. This is an upper bound only: [`wire_output_budget_for_prompt`] clamps
+/// it against the remaining context window on each request. It never feeds the
+/// context/watermark math.
 pub fn wire_output_budget(window: u32, declared: Option<u32>) -> u32 {
     let budget = declared.unwrap_or(DEFAULT_OUTPUT_BUDGET);
     let bounded = if window > 0 {
@@ -640,23 +627,16 @@ pub fn wire_output_budget(window: u32, declared: Option<u32>) -> u32 {
 
 /// The per-request output budget actually put on the wire.
 ///
-/// `[models.X] max_tokens` is a CAPABILITY declaration (the model's maximum
-/// output), but the REST of the window is what the prompt gets to use: gateways
-/// validate `prompt_tokens + max_tokens <= context_window` and answer HTTP 400
-/// once the declared ceiling no longer fits. Sending 384K verbatim killed a long
-/// session precisely at `window - 384K` prompt tokens even though the prompt
-/// itself was well inside the window (opencode-zen returns
-/// `{"model":"…"}` for this rejection).
+/// `[models.X] max_tokens` is the model's declared maximum output capability,
+/// while gateways validate `prompt_tokens + max_tokens <= context_window` and
+/// answer HTTP 400 once the declared ceiling no longer fits.
 ///
-/// The wire value is the capability ceiling CLAMPED by, in order:
-///   1. a wide soft cap of `window / 8` ([`OUTPUT_SOFT_CAP_DIVISOR`]), and
-///   2. what actually remains in the window: `window - prompt - 4K guard`.
-///
-/// This mirrors Pi's adaptive clamp (plus a window-relative ceiling). Small
-/// sessions send the soft cap (or the declared capability when smaller); as the
-/// context fills the budget shrinks to exactly the room left. At the compaction
-/// trigger (0.9 × watermark) a 1M window still has ~119K of output room, so the
-/// budget never collapses to a token or two before compaction fires.
+/// The wire value starts from [`wire_output_budget`] (either the declared
+/// capability or [`DEFAULT_OUTPUT_BUDGET`] = 65_536 when unset, clamped to
+/// `window`) and is adaptively clamped by what actually remains in the window:
+/// `window - prompt_tokens - 4K guard`. Small sessions therefore send the full
+/// declared capability (e.g. 384K on a 1M model), and as the context fills the
+/// budget shrinks smoothly to the room left.
 ///
 /// The 4K guard is fixed (not a fraction of the prompt) because the prompt anchor
 /// is CONSERVATIVE: it uses the provider's exact last context plus
@@ -669,18 +649,12 @@ pub fn wire_output_budget_for_prompt(
     prompt_tokens: u32,
 ) -> u32 {
     let capability = wire_output_budget(window, declared);
-    let soft_cap = if window > 0 {
-        (window / OUTPUT_SOFT_CAP_DIVISOR).max(1)
-    } else {
-        DEFAULT_REQUEST_MAX_TOKENS
-    };
-    let budget = capability.min(soft_cap).max(1);
     if window == 0 {
-        return budget;
+        return capability;
     }
     let margin = 4_096.min(window);
     let remaining = window.saturating_sub(prompt_tokens).saturating_sub(margin);
-    budget.min(remaining.max(1)).max(1)
+    capability.min(remaining.max(1)).max(1)
 }
 
 /// The input WATERMARK budget — the denominator of every pressure decision: the window
@@ -8262,7 +8236,6 @@ mod output_budget_tests {
     use super::{
         input_watermark_budget, midturn_auto_should_rearm, midturn_auto_utilization,
         wire_output_budget, wire_output_budget_for_prompt, DEFAULT_OUTPUT_BUDGET,
-        DEFAULT_REQUEST_MAX_TOKENS,
     };
 
     #[test]
@@ -8314,26 +8287,29 @@ mod output_budget_tests {
     }
 
     #[test]
-    fn soft_cap_bounds_a_large_capability_to_an_eighth_of_the_window() {
+    fn declared_capability_passes_through_until_remaining_window_clamps_it() {
         let window = 1_048_576;
-        // Capability alone (editor tiers) is preserved by the raw helper…
         for tier in [32_000, 64_000, 128_000, 256_000, 384_000] {
             assert_eq!(wire_output_budget(1_000_000, Some(tier)), tier);
         }
-        // …but the WIRE value is bounded by window/8 (128Ki on a 1M model).
+        // Small prompt: full declared capability (e.g. 384K / 393,216) goes on the wire.
         assert_eq!(
-            wire_output_budget_for_prompt(window, Some(384_000), 28_000),
-            131_072
+            wire_output_budget_for_prompt(window, Some(393_216), 28_000),
+            393_216
         );
-        // A declared capability BELOW the soft cap wins.
+        // Smaller declared capability is preserved.
         assert_eq!(
             wire_output_budget_for_prompt(window, Some(32_000), 28_000),
             32_000
         );
-        // A small window scales the soft cap down with it (200K ⇒ 25K).
+        // Medium window keeps declared / default capability when room permits (200K ⇒ 65,536 / 128K).
         assert_eq!(
-            wire_output_budget_for_prompt(200_000, Some(384_000), 28_000),
-            25_000
+            wire_output_budget_for_prompt(200_000, Some(128_000), 28_000),
+            128_000
+        );
+        assert_eq!(
+            wire_output_budget_for_prompt(200_000, None, 28_000),
+            DEFAULT_OUTPUT_BUDGET
         );
     }
 
@@ -8361,12 +8337,15 @@ mod output_budget_tests {
             wire_output_budget_for_prompt(window, Some(384_000), window - 100),
             1
         );
-        // Unknown window ⇒ the fixed 64Ki fallback cap applies.
+        // Unknown window ⇒ declared capability (or 64Ki default when unset) applies.
         assert_eq!(
             wire_output_budget_for_prompt(0, Some(384_000), 10_000),
-            DEFAULT_REQUEST_MAX_TOKENS
+            384_000
         );
-        assert_eq!(DEFAULT_REQUEST_MAX_TOKENS, 65_536);
+        assert_eq!(
+            wire_output_budget_for_prompt(0, None, 10_000),
+            DEFAULT_OUTPUT_BUDGET
+        );
     }
 
     #[test]
@@ -8809,8 +8788,12 @@ mod synthetic_send_tests {
             warnings.is_empty(),
             "excluded reasoning must not trigger over-window warning: {warnings:?}"
         );
-        // window=10_000 -> soft_cap=1_250; prompt_anchor ~2_425 leaves >3_000 room, so max_tokens stays 1_250.
-        assert_eq!(provider.max_tokens_seen.lock().unwrap()[0], Some(1_250));
+        // window=10_000; prompt_anchor ~2_442 (excluding stripped reasoning) leaves ~3_462 room after 4K guard.
+        let seen = provider.max_tokens_seen.lock().unwrap()[0].expect("max_tokens recorded");
+        assert!(
+            seen > 3_000 && seen < 4_000,
+            "expected remaining-window max_tokens without soft_cap (~3462), got {seen}"
+        );
     }
 
     #[tokio::test]
