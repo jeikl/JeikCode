@@ -696,10 +696,19 @@ fn build_request_body_full(
 
     let thinking_enabled = (cfg.thinking || policy == ReasoningPolicy::Include) && !forces_tool_use;
 
-    let adaptive = matches!(
-        super::thinking::anthropic_family(model),
-        super::thinking::ThinkingFamily::AnthropicAdaptive
-    ) || cfg.thinking_type.as_deref() == Some("adaptive");
+    let is_explicit_claude_47_plus = super::thinking::parse_claude_version(model)
+        .is_some_and(|(major, minor)| major >= 5 || (major == 4 && minor >= 7));
+    // Explicit thinking_budget switches non-Claude-4.7+ models to budget_tokens
+    // and suppresses output_config.effort so both surfaces never ride together.
+    let use_explicit_budget = cfg.thinking_budget.is_some()
+        && !is_explicit_claude_47_plus
+        && cfg.thinking_type.as_deref() != Some("adaptive");
+
+    let adaptive = !use_explicit_budget
+        && (matches!(
+            super::thinking::anthropic_family(model),
+            super::thinking::ThinkingFamily::AnthropicAdaptive
+        ) || cfg.thinking_type.as_deref() == Some("adaptive"));
 
     if is_thinking_disabled {
         body.insert("thinking".into(), json!({ "type": "disabled" }));
@@ -2290,6 +2299,54 @@ mod tests {
         assert_eq!(body["tool_choice"]["type"], "tool");
         assert_eq!(body["tool_choice"]["name"], "todowrite");
         assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn unfamiliar_model_defaults_to_adaptive_and_honors_explicit_budget() {
+        let mut c = cfg();
+        c.thinking = true;
+
+        // Default (no effort, no budget): adaptive only, no output_config.
+        let body_default = build_request_body(
+            "deepseek-v4-pro",
+            &[Message::user("hi")],
+            &[],
+            &ChatOptions::default(),
+            &c,
+        );
+        assert_eq!(body_default["thinking"], json!({ "type": "adaptive" }));
+        assert!(body_default.get("output_config").is_none());
+
+        // Effort selected, no budget: adaptive + output_config.effort.
+        let opts_effort = ChatOptions {
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..Default::default()
+        };
+        let body_effort = build_request_body(
+            "MiniMax-M3.1-Flash",
+            &[Message::user("hi")],
+            &[],
+            &opts_effort,
+            &c,
+        );
+        assert_eq!(body_effort["thinking"], json!({ "type": "adaptive" }));
+        assert_eq!(body_effort["output_config"], json!({ "effort": "high" }));
+
+        // Explicit budget: enabled + budget_tokens only, no output_config.
+        c.max_tokens = 32768;
+        c.thinking_budget = Some(16384);
+        let body_budget = build_request_body(
+            "deepseek-v4-pro",
+            &[Message::user("hi")],
+            &[],
+            &opts_effort,
+            &c,
+        );
+        assert_eq!(
+            body_budget["thinking"],
+            json!({ "type": "enabled", "budget_tokens": 16384 })
+        );
+        assert!(body_budget.get("output_config").is_none());
     }
 
     #[test]

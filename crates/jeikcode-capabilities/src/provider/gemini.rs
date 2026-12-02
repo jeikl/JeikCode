@@ -685,38 +685,45 @@ pub(crate) fn thinking_config_value(cfg: &GeminiConfig, options: &ChatOptions) -
     }
     obj.insert("includeThoughts".into(), json!(true));
 
-    if matches!(
-        super::thinking::gemini_family(&cfg.model),
-        super::thinking::ThinkingFamily::Gemini3Plus
-    ) {
-        // Gemini 3+ is level-only. A configured numeric budget is intentionally
-        // ignored so the two mutually-exclusive control surfaces never mix.
-        let level = options
-            .reasoning_effort
-            .as_ref()
-            .map(thinking_level_for)
-            .unwrap_or_else(|| "HIGH".to_string());
-        obj.insert("thinkingLevel".into(), json!(level));
+    let family = super::thinking::gemini_family(&cfg.model);
+
+    // Explicit thinking_budget always takes precedence over thinkingLevel so
+    // the two mutually-exclusive control surfaces never mix.
+    if cfg.thinking_budget.is_some() || matches!(family, super::thinking::ThinkingFamily::Gemini25)
+    {
+        let budget_family = if matches!(family, super::thinking::ThinkingFamily::Gemini25) {
+            super::thinking::ThinkingFamily::Gemini25
+        } else {
+            // Non-Gemini-2.5 models with an explicit budget: preserve answer-room
+            // clamping without imposing Gemini 2.5's 32K ceiling.
+            super::thinking::ThinkingFamily::OpenAiChat
+        };
+        match super::thinking::resolve_budget(
+            budget_family,
+            cfg.thinking_budget,
+            options.reasoning_effort.as_ref(),
+            max_output_tokens(cfg, options),
+        ) {
+            Some(plan) => {
+                obj.insert("thinkingBudget".into(), json!(plan.tokens));
+            }
+            None => {
+                // Not enough output room for a legal budget + answer: disable
+                // thinking for this request rather than emit an invalid value.
+                obj.insert("thinkingBudget".into(), json!(0));
+                obj.insert("includeThoughts".into(), json!(false));
+            }
+        }
         return Value::Object(obj);
     }
 
-    // Gemini 2.5 is budget-only.
-    match super::thinking::resolve_budget(
-        super::thinking::ThinkingFamily::Gemini25,
-        cfg.thinking_budget,
-        options.reasoning_effort.as_ref(),
-        max_output_tokens(cfg, options),
-    ) {
-        Some(plan) => {
-            obj.insert("thinkingBudget".into(), json!(plan.tokens));
-        }
-        None => {
-            // Not enough output room for a legal budget + answer: disable
-            // thinking for this request rather than emit an invalid value.
-            obj.insert("thinkingBudget".into(), json!(0));
-            obj.insert("includeThoughts".into(), json!(false));
-        }
-    }
+    // Default strategy: send thinkingLevel without thinkingBudget.
+    let level = options
+        .reasoning_effort
+        .as_ref()
+        .map(thinking_level_for)
+        .unwrap_or_else(|| "HIGH".to_string());
+    obj.insert("thinkingLevel".into(), json!(level));
     Value::Object(obj)
 }
 
@@ -1687,6 +1694,25 @@ mod tests {
         let v = thinking_config_value(&c, &opts);
         assert_eq!(v["thinkingLevel"], json!("LOW"));
         assert_eq!(v["includeThoughts"], json!(true));
+        assert!(v.get("thinkingBudget").is_none());
+    }
+
+    #[test]
+    fn non_gemini_model_defaults_to_thinking_level_and_honors_explicit_budget() {
+        let mut c = cfg("openkodo/deepseek-v4.1-flash-1017");
+        let mut opts = ChatOptions::default();
+        opts.reasoning_effort = Some(ReasoningEffort::Max);
+        let v = thinking_config_value(&c, &opts);
+        assert_eq!(v["thinkingLevel"], json!("HIGH"));
+        assert_eq!(v["includeThoughts"], json!(true));
+        assert!(v.get("thinkingBudget").is_none());
+
+        c.thinking_budget = Some(65536);
+        opts.max_tokens = Some(131072);
+        let v_budget = thinking_config_value(&c, &opts);
+        assert_eq!(v_budget["thinkingBudget"], json!(65536));
+        assert_eq!(v_budget["includeThoughts"], json!(true));
+        assert!(v_budget.get("thinkingLevel").is_none());
     }
 
     #[test]

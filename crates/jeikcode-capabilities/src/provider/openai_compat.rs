@@ -1356,11 +1356,16 @@ fn build_request_body_with_overrides(
         }
     }
     let wire_effort = resolve_wire_effort(model, options);
-    if let Some(effort) = &wire_effort {
-        body.insert("reasoning_effort".into(), json!(effort));
+    // When an explicit thinking_budget is active, send only the budget
+    // (`thinking.budget_tokens`) and omit `reasoning_effort` so the two
+    // mutually-exclusive control surfaces never ride together.
+    if effective_budget.is_none() {
+        if let Some(effort) = &wire_effort {
+            body.insert("reasoning_effort".into(), json!(effort));
+        }
     }
     if let Some(t) = options.temperature {
-        if !is_reasoning_series && wire_effort.is_none() {
+        if !is_reasoning_series && wire_effort.is_none() && effective_budget.is_none() {
             body.insert("temperature".into(), json!(t));
         }
     }
@@ -3457,7 +3462,7 @@ mod tests {
                 "budget_tokens": 16384
             })
         );
-        assert_eq!(body["reasoning_effort"], "high");
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -3482,6 +3487,34 @@ mod tests {
         );
         // The output budget stays exactly the kernel/cfg value.
         assert_eq!(body["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn explicit_thinking_budget_omits_reasoning_effort() {
+        let mut cfg = OpenAiCompatConfig::new("k", "https://x", "deepseek-chat");
+        cfg.thinking_budget = Some(16384);
+        let opts = ChatOptions {
+            reasoning_effort: Some(ReasoningEffort::High),
+            temperature: Some(0.5),
+            ..Default::default()
+        };
+        let body = build_request_body(
+            "deepseek-chat",
+            &[Message::user("hi")],
+            &[],
+            &opts,
+            &cfg,
+            ReasoningPolicy::Include,
+        );
+        assert_eq!(
+            body["thinking"],
+            json!({
+                "type": "enabled",
+                "budget_tokens": 16384
+            })
+        );
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("temperature").is_none());
     }
 
     #[test]

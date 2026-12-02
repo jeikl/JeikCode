@@ -217,14 +217,19 @@ pub fn claude_supports_reasoning(model: &str) -> bool {
         .is_some_and(|(major, minor)| major >= 4 || (major == 3 && minor >= 7))
 }
 
-/// Whether an Anthropic model requires adaptive thinking.
+/// Whether an Anthropic-protocol model uses adaptive thinking by default.
 ///
-/// Claude 4.7+ and the 5.x family reject `thinking.type = "enabled"` with
-/// `budget_tokens` (HTTP 400) and require `thinking.type = "adaptive"` plus
-/// `output_config.effort`. Claude 4.6 and earlier keep the legacy manual mode.
+/// Claude 4.7+, 5.x, unversioned Claude models, and unfamiliar/third-party
+/// models routed through the Anthropic protocol default to
+/// `thinking.type = "adaptive"` + `output_config.effort`. Claude 4.6 and
+/// earlier keep the legacy manual `budget_tokens` mode.
 pub fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
-    parse_claude_version(model)
-        .is_some_and(|(major, minor)| major >= 5 || (major == 4 && minor >= 7))
+    if model.to_ascii_lowercase().contains("claude") {
+        !parse_claude_version(model)
+            .is_some_and(|(major, minor)| major < 4 || (major == 4 && minor < 7))
+    } else {
+        true
+    }
 }
 
 /// Classify an Anthropic model into the legacy or adaptive family.
@@ -259,6 +264,9 @@ mod tests {
             "claude-sonnet-5",
             "claude-4.7-opus",
             "claude-opus-5-5",
+            "deepseek-v4-pro",
+            "MiniMax-M3.1-Flash",
+            "gpt-4o",
         ] {
             assert!(
                 anthropic_uses_adaptive_thinking(model),
@@ -270,7 +278,6 @@ mod tests {
             "claude-opus-4-6",
             "claude-3-7-sonnet",
             "claude-opus-4-20250514",
-            "gpt-4o",
         ] {
             assert!(
                 !anthropic_uses_adaptive_thinking(model),

@@ -286,9 +286,14 @@ pub fn gemini_defaults_thinking(model: &str) -> bool {
     }
 }
 
-/// Gemini 3 and newer use `thinkingConfig.thinkingLevel`. 2.5 still uses `thinkingBudget`.
+/// Gemini 2.5 uses `thinkingBudget`; Gemini 3+ and non-Gemini models routed
+/// through the Gemini protocol default to `thinkingConfig.thinkingLevel`.
 pub fn gemini_uses_thinking_level(model: &str) -> bool {
-    gemini_major_version(model).is_some_and(|v| v >= 3)
+    if model.to_ascii_lowercase().contains("gemini") {
+        !gemini_major_version(model).is_some_and(|v| v < 3)
+    } else {
+        true
+    }
 }
 
 /// Resolve whether this model is treated as a reasoning / thinking model.
@@ -1121,6 +1126,10 @@ output_per_million = 0
         assert!(gemini_defaults_thinking("gemini-4-pro"));
         assert!(gemini_uses_thinking_level("gemini-4-pro"));
         assert!(!gemini_uses_thinking_level("gemini-2.5-flash"));
+        assert!(gemini_uses_thinking_level("gemini-exp-1206"));
+        assert!(gemini_uses_thinking_level(
+            "openkodo/deepseek-v4.1-flash-1017"
+        ));
         assert!(!gemini_defaults_thinking("gemini-2.0-flash"));
     }
 
