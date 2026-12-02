@@ -21,6 +21,16 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.6 (2026-12-03)
+
+- **[Release CI] Route macOS x86_64 builds to dedicated Intel runner pool**:
+  - Switches `darwin-x64` CLI and `macos-x64` desktop packaging from `macos-latest` (ARM64) to `macos-15-intel`, eliminating runner pool contention with `darwin-arm64` during release builds.
+
+---
+
+- **[发布流水线] 将 macOS x86_64 构建分流至 Intel 专用 Runner 池**：
+  - 将 `darwin-x64` CLI 与 `macos-x64` 桌面安装包构建 Runner 从 `macos-latest`（ARM64）切换为 `macos-15-intel`，避免与 `darwin-arm64` 同时争抢拥堵的 ARM64 机器池。
+
 ## v7.5.6-beta.5 (2026-12-02)
 
 - **[Providers & Models] Fallback `/models` endpoint probing, smart sorting, and full output budgets**:
