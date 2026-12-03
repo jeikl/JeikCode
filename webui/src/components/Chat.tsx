@@ -487,8 +487,6 @@ interface ChatProps {
   setDiffTabs?: (tabs: any[] | ((prev: any[]) => any[])) => void;
   activeMainTabId?: string;
   setActiveMainTabId?: (id: string) => void;
-  /** 顶部导航栏模型选择器挂载槽 */
-  topModelSlot?: HTMLElement | null;
   /** 打开模型配置（和模型选择框绑在一起）。 */
   onOpenModelConfig?: () => void;
   /** 打开模式配置（跳转到系统设置 -> Agent 模式）。 */
@@ -539,7 +537,6 @@ export function Chat({
   setDiffTabs: externalSetDiffTabs,
   activeMainTabId: externalActiveMainTabId,
   setActiveMainTabId: externalSetActiveMainTabId,
-  topModelSlot,
   onOpenModelConfig,
   onOpenModeSettings,
   onLiveReview,
@@ -551,6 +548,7 @@ export function Chat({
   const escUndoEnabledRef = useRef(escUndoEnabled);
   escUndoEnabledRef.current = escUndoEnabled;
   const [messages, setMessagesState] = useState<Message[]>([]);
+  const [modelPickerOpenSignal, setModelPickerOpenSignal] = useState(0);
   const activeStoreRef = useRef<SessionStore<Message> | null>(null);
   if (!activeStoreRef.current) activeStoreRef.current = new SessionStore<Message>();
   /**
@@ -8681,8 +8679,8 @@ export function Chat({
       setMode: (m) => {
         switchMode(m, (confirmed) => showToast(t('cmd.mode.done', { mode: confirmed }), 'info'));
       },
-      // openModelPicker: ModelSelector 是自包含组件，无法从外部以编程方式打开。
-      openModelPicker: () => { showToast(t('cmd.model.openHint'), 'info'); },
+      // openModelPicker: 通过递增信号直接就地展开输入框上方的模型选择器。
+      openModelPicker: () => { setModelPickerOpenSignal((n) => n + 1); },
       // setProvider: 委托给 switchProvider（实时同步 + 本地状态）。
       setProvider: (name) => {
         switchProvider(name);
@@ -14233,6 +14231,24 @@ export function Chat({
               <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
             </svg>
           </button>
+          <ModelSelector
+            value={provider}
+            onChange={(p) => switchProvider(p)}
+            onDefaultChange={followDefaultProvider}
+            sessionId={sessionId ?? activeIdRef.current}
+            sessionEffort={sessionEffort}
+            sessionBudget={sessionBudget}
+            onEffortChange={(effort, budget) =>
+              rememberSessionEffort(sessionId ?? activeIdRef.current, effort, budget)
+            }
+            direction="up"
+            variant="composer"
+            openSignal={modelPickerOpenSignal}
+            onCloseReturnFocus={() => {
+              if (!isMobileComposer()) focusComposerSoon();
+            }}
+            onOpenModelConfig={onOpenModelConfig}
+          />
         </div>
 
         <div class="input-footer-actions">
@@ -14499,29 +14515,6 @@ export function Chat({
     });
   }
 
-  const topModelChrome = (() => {
-    const slot = topModelSlot || (typeof document !== 'undefined' ? document.getElementById('top-nav-model-slot') : null);
-    if (!slot) return null;
-    return createPortal(
-      <div class="top-model-row">
-        <ModelSelector
-          value={provider}
-          onChange={(p) => switchProvider(p)}
-          onDefaultChange={followDefaultProvider}
-          sessionId={sessionId ?? activeIdRef.current}
-          sessionEffort={sessionEffort}
-          sessionBudget={sessionBudget}
-          onEffortChange={(effort, budget) =>
-            rememberSessionEffort(sessionId ?? activeIdRef.current, effort, budget)
-          }
-          direction="down"
-          onOpenModelConfig={onOpenModelConfig}
-        />
-      </div>,
-      slot,
-    );
-  })();
-
   if (landing) {
     return (
       <>
@@ -14612,7 +14605,6 @@ export function Chat({
           />
         </div>
 
-        {topModelChrome}
         {globalPreviewImage && (
           <ImageLightbox
             src={globalPreviewImage}
@@ -15222,7 +15214,6 @@ export function Chat({
         </div>
       )}
       </div>
-      {topModelChrome}
       {globalPreviewImage && (
         <ImageLightbox
           src={globalPreviewImage}

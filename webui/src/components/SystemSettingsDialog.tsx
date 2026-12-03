@@ -31,7 +31,15 @@ interface ModuleTab {
 }
 
 export function SystemSettingsDialog({ onClose, initialTab, focusSection }: SystemSettingsDialogProps) {
-  const { t, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction } = useSettings();
+  const {
+    t,
+    escUndoEnabled,
+    setEscUndoEnabled,
+    chatModifiedFileAction,
+    setChatModifiedFileAction,
+    headerFoldEnabled,
+    setHeaderFoldEnabled,
+  } = useSettings();
   const [activeTab, setActiveTab] = useState<TabKey>(initialTab || 'models');
   const [closeAction, setCloseAction] = useState<'ask' | 'tray' | 'quit'>('ask');
   const [agentModePolicy, setAgentModePolicy] = useState<'memory' | 'global'>('memory');
@@ -265,16 +273,12 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
                       />
                       <span class="system-settings-switch-copy">
                         <span class="system-settings-switch-label">{t('settings.hideTaskbarIconLabel')}</span>
-                        <span class="system-settings-inline-hint">{t('settings.hideTaskbarIconHint')}</span>
                       </span>
                     </label>
                   )}
 
                   <div class="system-settings-subtitle">
                     {t('settings.shortcutTitle')}
-                  </div>
-                  <div class="system-settings-box-desc system-settings-box-desc-tight">
-                    {t('settings.shortcutDesc')}
                   </div>
                   <ShortcutRecorder value={toggleShortcut} onChange={setToggleShortcut} />
                 </div>
@@ -460,6 +464,29 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
                       }
                     />
                     <span>{t('settings.escUndoLabel') || 'ESC 撤销上一条消息'}</span>
+                  </label>
+                </div>
+
+                <div class="system-settings-card-box">
+                  <div class="system-settings-box-title">
+                    {t('settings.headerFoldTitle')}
+                  </div>
+                  <label class="system-settings-radio-label system-settings-switch-row">
+                    <input
+                      type="checkbox"
+                      checked={headerFoldEnabled}
+                      onChange={(e) =>
+                        setHeaderFoldEnabled((e.target as HTMLInputElement).checked)
+                      }
+                    />
+                    <span class="system-settings-switch-copy">
+                      <span class="system-settings-switch-label">
+                        {t('settings.headerFoldLabel')}
+                      </span>
+                      <span class="system-settings-inline-hint">
+                        {t('settings.headerFoldHint')}
+                      </span>
+                    </span>
                   </label>
                 </div>
 

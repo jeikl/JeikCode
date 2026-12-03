@@ -37,6 +37,9 @@ interface SettingsCtx {
   /** 模型回答中的已修改文件默认动作：预览或直接查看差异（默认预览）。 */
   chatModifiedFileAction: ChatModifiedFileAction;
   setChatModifiedFileAction: (v: ChatModifiedFileAction) => void;
+  /** 是否在窄屏与手机端把顶栏快捷按钮收纳进更多菜单（默认关闭：外显纯图标）。 */
+  headerFoldEnabled: boolean;
+  setHeaderFoldEnabled: (v: boolean) => void;
 }
 
 const Ctx = createContext<SettingsCtx | null>(null);
@@ -45,6 +48,7 @@ const THEME_KEY = 'jeikcode.theme';
 const LANG_KEY = 'jeikcode.lang';
 const ESC_UNDO_KEY = 'jeikcode.escUndo';
 const CHAT_MODIFIED_FILE_ACTION_KEY = 'jeikcode.chatModifiedFileAction';
+const HEADER_FOLD_KEY = 'jeikcode.headerFold';
 
 function readTheme(): Theme {
   try {
@@ -94,6 +98,17 @@ function readChatModifiedFileAction(): ChatModifiedFileAction {
   }
   // Safe default: unchanged file-opening behavior; diff is opt-in.
   return 'preview';
+}
+
+function readHeaderFold(): boolean {
+  try {
+    const v = localStorage.getItem(HEADER_FOLD_KEY);
+    if (v === '1' || v === 'true') return true;
+  } catch {
+    /* ignore */
+  }
+  // 模型选择器移至输入框后，默认外显顶栏纯图标以节省空间；需要时可切回折叠模式。
+  return false;
 }
 
 function readLang(): Lang {
@@ -146,6 +161,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
   const [autoGitSync, setAutoGitSyncState] = useState<boolean>(true);
   const [escUndoEnabled, setEscUndoEnabledState] = useState<boolean>(readEscUndo);
   const [chatModifiedFileAction, setChatModifiedFileActionState] = useState<ChatModifiedFileAction>(readChatModifiedFileAction);
+  const [headerFoldEnabled, setHeaderFoldEnabledState] = useState<boolean>(readHeaderFold);
   const [, setLocaleRevision] = useState<number>(0);
 
   // 若选用按需拆分的非默认语种，后台拉取对应分包并在到达后平滑刷新文案
@@ -246,6 +262,15 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }
 
+  function setHeaderFoldEnabled(next: boolean): void {
+    setHeaderFoldEnabledState(next);
+    try {
+      localStorage.setItem(HEADER_FOLD_KEY, next ? '1' : '0');
+    } catch {
+      /* private mode / quota */
+    }
+  }
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onStorage = (event: StorageEvent) => {
@@ -275,6 +300,10 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     const onStorage = (event: StorageEvent) => {
       if (event.key === THEME_KEY) {
         setThemeState(readTheme());
+        return;
+      }
+      if (event.key === HEADER_FOLD_KEY) {
+        setHeaderFoldEnabledState(readHeaderFold());
         return;
       }
       if (event.key === LANG_KEY) {
@@ -359,7 +388,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
 
   return (
     <Ctx.Provider
-      value={{ theme, effectiveTheme, setTheme: setThemeState, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction }}
+      value={{ theme, effectiveTheme, setTheme: setThemeState, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction, headerFoldEnabled, setHeaderFoldEnabled }}
     >
       {children}
     </Ctx.Provider>

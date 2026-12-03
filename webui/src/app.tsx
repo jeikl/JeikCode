@@ -122,7 +122,7 @@ function rememberedSessionToMeta(
 
 export function App() {
   const t = useT();
-  const { theme, setTheme, lang, setLang, updateDead } = useSettings();
+  const { theme, setTheme, lang, setLang, updateDead, headerFoldEnabled } = useSettings();
   // 刷新恢复优先级：URL 里的短 id（可分享/可直达）> 本浏览器上次选中的完整会话 id。
   // 跨设备/无痕冷启动两者都没有，才真正回到新建落地页。
   const urlSessionRef = useRef<string | null>(readSessionIdFromUrl());
@@ -545,6 +545,10 @@ export function App() {
   const isHeaderUltraCompact = headerWidth < 560;
 
   useEffect(() => {
+    if (!headerFoldEnabled) setTopNavMoreOpen(false);
+  }, [headerFoldEnabled]);
+
+  useEffect(() => {
     if (!topNavMoreOpen) return;
     const onClickOutside = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
@@ -618,9 +622,6 @@ export function App() {
       }
     }
   }, []);
-
-  // 右上角模型选择器插槽宿主 DOM 元素
-  const [topModelSlot, setTopModelSlot] = useState<HTMLElement | null>(null);
 
   const handleCloseDiffTab = (tabId: string) => {
     const closing = diffTabs.find((t) => t.id === tabId);
@@ -1469,7 +1470,8 @@ export function App() {
           class={
             'session-header' +
             (isHeaderCompact ? ' is-compact' : '') +
-            (isHeaderUltraCompact ? ' is-ultra-compact' : '')
+            (isHeaderUltraCompact ? ' is-ultra-compact' : '') +
+            (headerFoldEnabled ? ' is-collapsible' : '')
           }
           ref={headerMenuRef}
           onDragOver={(e) => {
@@ -1927,9 +1929,6 @@ export function App() {
               )}
             </div>
 
-            {/* 模型选择控件插槽（核心操作，内含思考档位与模型胶囊，齿轮已内置） */}
-            <div ref={setTopModelSlot} class="top-nav-model-slot" id="top-nav-model-slot" />
-
             {/* 更多收纳菜单（桌面宽屏隐藏；缩放窄屏或手机时动态显现并承载收纳项） */}
             <div class="top-nav-more-wrap" ref={topNavMoreRef}>
               <button
@@ -2109,7 +2108,6 @@ export function App() {
             setDiffTabs={setDiffTabs}
             activeMainTabId={activeMainTabId}
             setActiveMainTabId={setActiveMainTabId}
-            topModelSlot={topModelSlot}
             onOpenModelConfig={() => setSettingsSection('model')}
             onOpenModeSettings={() => setSettingsSection('agent_mode')}
             onLiveReview={onLiveReview}

@@ -1352,7 +1352,7 @@ function ProviderFormDialog({
                 class={'model-probe-status ' + (probeResult.ok ? 'ok' : 'bad')}
                 title={probeResult.error || ''}
               >
-                {probeResult.ok ? `OK · ${probeResult.latencyMs} ms` : 'Failed'}
+                {probeResult.ok ? `OK · ${probeResult.latencyMs} ms` : t('settings.probeFailedShort')}
               </span>
             )}
           </div>
