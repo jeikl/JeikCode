@@ -530,8 +530,12 @@ async fn reassemble_observed_provider_if_needed(
     if !config.selection_exists(&next.provider_name) {
         return Ok(());
     }
-    let requested_fp = match crate::native_live::provider_fingerprint(&config, &next.provider_name)
-    {
+    let requested_fp = match crate::native_live::session_provider_fingerprint(
+        &config,
+        &next.provider_name,
+        &next.working_dir,
+        Some(session_id),
+    ) {
         Ok(fp) => fp,
         Err(_) => return Ok(()),
     };
@@ -1042,17 +1046,51 @@ pub(crate) fn apply_session_effort_override(
     let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    // 直接读已知项目桶内的 meta：一次小块读，不做会话目录扫描。
+    // 直接读已知项目桶内的 meta：一次小块读，不做会话目录扫描；草稿会话尚无 meta.json 时回读草稿槽。
     let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
-    let Ok(meta) = manager.read_meta(sid) else {
+    if let Ok(meta) = manager.read_meta(sid) {
+        if meta.reasoning_effort.is_some() {
+            runtime.reasoning_effort = meta.reasoning_effort;
+        }
+        if meta.thinking_budget.is_some() {
+            runtime.thinking_budget = meta.thinking_budget;
+        }
         return;
-    };
-    if meta.reasoning_effort.is_some() {
-        runtime.reasoning_effort = meta.reasoning_effort;
     }
-    if meta.thinking_budget.is_some() {
-        runtime.thinking_budget = meta.thinking_budget;
+    if let Some((effort, budget)) = crate::native_live::get_session_draft_effort(sid) {
+        if effort.is_some() {
+            runtime.reasoning_effort = effort;
+        }
+        if budget.is_some() {
+            runtime.thinking_budget = budget;
+        }
     }
+}
+
+/// 统一构建“按会话隔离过思考强度/预算”的后台运行态配置。
+pub(crate) fn session_chat_runtime_config(
+    config: &Config,
+    provider_name: &str,
+    working_dir: &Path,
+    session_id: Option<&str>,
+    telemetry: Arc<Telemetry>,
+) -> jeikcode_coding::CodingRuntimeConfig {
+    let mut runtime = chat_runtime_config(config, provider_name, working_dir, telemetry);
+    apply_session_effort_override(&mut runtime, working_dir, session_id);
+    runtime
+}
+
+/// 统一构建“按会话隔离过思考强度/预算”的交互式 live 运行态配置。
+pub(crate) fn session_live_runtime_config(
+    config: &Config,
+    provider_name: &str,
+    working_dir: &Path,
+    session_id: Option<&str>,
+    telemetry: Arc<Telemetry>,
+) -> jeikcode_coding::CodingRuntimeConfig {
+    let mut runtime = live_runtime_config(config, provider_name, working_dir, telemetry);
+    apply_session_effort_override(&mut runtime, working_dir, session_id);
+    runtime
 }
 
 fn send_chat_runtime_error(
@@ -1865,6 +1903,10 @@ pub(crate) async fn run_chat_turn_v2(
                     }
                 };
                 if applied {
+                    crate::publish_session_upsert_in_bucket(
+                        &naming_project_bucket,
+                        &naming_session_id,
+                    );
                     let _ = runtime_event_tx.send(CodingRuntimeEvent::SessionNameSuggested { name });
                 }
             }
@@ -3532,7 +3574,12 @@ pub(crate) async fn live_message(
                         }));
                     }
                     let requested_fingerprint =
-                        match crate::native_live::provider_fingerprint(&reload_config, requested) {
+                        match crate::native_live::session_provider_fingerprint(
+                            &reload_config,
+                            requested,
+                            &wd,
+                            Some(&session_id),
+                        ) {
                             Ok(fp) => fp,
                             Err(error) => {
                                 return Json(serde_json::json!({
@@ -3558,10 +3605,11 @@ pub(crate) async fn live_message(
                             }
                             _ => {}
                         }
-                        let runtime_config = live_runtime_config(
+                        let runtime_config = session_live_runtime_config(
                             &reload_config,
                             requested,
                             &wd,
+                            Some(&session_id),
                             state.telemetry.clone(),
                         );
                         let next =
@@ -3676,23 +3724,28 @@ pub(crate) async fn live_message(
                 "error": format!("provider {requested_provider:?} not found"),
             }));
         }
-        let requested_fingerprint =
-            match crate::native_live::provider_fingerprint(&config, &requested_provider) {
-                Ok(fingerprint) => fingerprint,
-                Err(error) => {
-                    return Json(serde_json::json!({ "accepted": false, "error": error }));
-                }
-            };
+        let requested_fingerprint = match crate::native_live::session_provider_fingerprint(
+            &config,
+            &requested_provider,
+            &join.binding.working_dir,
+            Some(&join.binding.session_id),
+        ) {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                return Json(serde_json::json!({ "accepted": false, "error": error }));
+            }
+        };
         if provider_reload_required(
             &active_provider,
             &join.binding.provider_fingerprint,
             &requested_provider,
             &requested_fingerprint,
         ) {
-            let runtime_config = chat_runtime_config(
+            let runtime_config = session_chat_runtime_config(
                 &config,
                 &requested_provider,
                 &join.binding.working_dir,
+                Some(&join.binding.session_id),
                 state.telemetry.clone(),
             );
             let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
@@ -4027,35 +4080,46 @@ pub(crate) async fn live_provider(
     crate::provider_activity::record_model_used(switched_account.as_deref(), &requested_provider);
     let working_dir = { state.project.read().await.working_dir.clone() };
     let requested_session_id = parse_session_id(req.session_id);
-    let established = requested_session_id
+    let session_wd = requested_session_id
         .as_deref()
-        .is_some_and(|id| session_is_established(&working_dir, id));
-    if let Some(session_id) = requested_session_id.as_deref() {
-        if established {
-            persist_session_preferred_model(&working_dir, session_id, &requested_provider);
-        } else {
-            crate::native_live::set_session_draft_provider(
-                session_id.to_string(),
-                requested_provider.clone(),
-            );
-        }
-    } else {
-        let _ = jeikcode_config::ConfigStore::default_store().update(|cfg| {
-            if cfg.selection_exists(&requested_provider) {
-                cfg.default_model = Some(requested_provider.clone());
-                cfg.default_provider = requested_provider.clone();
-            }
-            Ok(())
-        });
-    }
+        .and_then(|sid| crate::resolve_session_by_id(sid).ok().flatten())
+        .map(|r| std::path::PathBuf::from(r.meta.working_dir))
+        .unwrap_or_else(|| live_current_working_dir(&working_dir));
 
-    let requested_fingerprint =
-        match crate::native_live::provider_fingerprint(&config, &req.provider) {
-            Ok(fingerprint) => fingerprint,
-            Err(error) => {
-                return Json(serde_json::json!({ "ok": false, "error": error }));
+    let requested_fingerprint = match crate::native_live::session_provider_fingerprint(
+        &config,
+        &req.provider,
+        &session_wd,
+        requested_session_id.as_deref(),
+    ) {
+        Ok(fingerprint) => fingerprint,
+        Err(error) => {
+            return Json(serde_json::json!({ "ok": false, "error": error }));
+        }
+    };
+
+    let persist_selection = || {
+        if let Some(session_id) = requested_session_id.as_deref() {
+            if session_is_established(&session_wd, session_id) {
+                persist_session_preferred_model(&session_wd, session_id, &requested_provider);
+                crate::publish_session_upsert(&session_wd, session_id);
+            } else {
+                crate::native_live::set_session_draft_provider(
+                    session_id.to_string(),
+                    requested_provider.clone(),
+                );
             }
-        };
+        } else {
+            let _ = jeikcode_config::ConfigStore::default_store().update(|cfg| {
+                if cfg.selection_exists(&requested_provider) {
+                    cfg.default_model = Some(requested_provider.clone());
+                    cfg.default_provider = requested_provider.clone();
+                }
+                Ok(())
+            });
+            crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+        }
+    };
 
     let join = match crate::native_live::join_for_provider(requested_session_id.as_deref()) {
         Ok(join) => Some(join),
@@ -4077,12 +4141,14 @@ pub(crate) async fn live_provider(
             &req.provider,
             &requested_fingerprint,
         ) {
+            persist_selection();
             return model_config_ok(requested_session_id.as_deref(), &requested_provider, false);
         }
-        let runtime_config = chat_runtime_config(
+        let runtime_config = session_chat_runtime_config(
             &config,
             &req.provider,
             &join.binding.working_dir,
+            requested_session_id.as_deref(),
             state.telemetry.clone(),
         );
         match crate::native_live::reload_provider(
@@ -4093,7 +4159,12 @@ pub(crate) async fn live_provider(
         .await
         {
             Ok(_) => {
-                return model_config_ok(requested_session_id.as_deref(), &requested_provider, false)
+                persist_selection();
+                return model_config_ok(
+                    requested_session_id.as_deref(),
+                    &requested_provider,
+                    false,
+                );
             }
             // A turn is running: reassembling the provider would hard-kill it and drop
             // the interrupted turn's context. With `runtime_model_switch` enabled the
@@ -4106,6 +4177,7 @@ pub(crate) async fn live_provider(
                         jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
                             .handle(&sid.to_string())
                     {
+                        persist_selection();
                         return try_queue_active_runtime_switch(
                             &handle,
                             &config,
@@ -4120,6 +4192,7 @@ pub(crate) async fn live_provider(
                         .await;
                     }
                 }
+                persist_selection();
                 return model_config_ok(requested_session_id.as_deref(), &requested_provider, true);
             }
             // View identity drifted from the execution session (e.g. `/webui`
@@ -4150,6 +4223,7 @@ pub(crate) async fn live_provider(
             Some(sid) => match state.active_chats.runtime_handle(sid).await {
                 Some(handle) => (handle, false),
                 None => {
+                    persist_selection();
                     return model_config_ok(
                         requested_session_id.as_deref(),
                         &requested_provider,
@@ -4158,6 +4232,7 @@ pub(crate) async fn live_provider(
                 }
             },
             None => {
+                persist_selection();
                 return model_config_ok(
                     requested_session_id.as_deref(),
                     &requested_provider,
@@ -4172,6 +4247,7 @@ pub(crate) async fn live_provider(
                 .provider_fingerprint(&id.to_string())
         });
         if cached_fp.as_deref() == Some(requested_fingerprint.as_str()) {
+            persist_selection();
             return model_config_ok(requested_session_id.as_deref(), &requested_provider, false);
         }
     }
@@ -4179,13 +4255,14 @@ pub(crate) async fn live_provider(
         jeikcode_coding::RuntimePhase::InTurn
         | jeikcode_coding::RuntimePhase::WaitingApproval
         | jeikcode_coding::RuntimePhase::Reconfiguring => {
+            persist_selection();
             return try_queue_active_runtime_switch(
                 &handle,
                 &config,
                 &req.provider,
                 &requested_provider,
                 Some(&requested_fingerprint),
-                &working_dir,
+                &session_wd,
                 requested_session_id.as_deref(),
                 state.telemetry.clone(),
                 registry_managed,
@@ -4194,16 +4271,12 @@ pub(crate) async fn live_provider(
         }
         _ => {}
     }
-    let mut runtime_config = chat_runtime_config(
+    let runtime_config = session_chat_runtime_config(
         &config,
         &req.provider,
-        &working_dir,
-        state.telemetry.clone(),
-    );
-    apply_session_effort_override(
-        &mut runtime_config,
-        &working_dir,
+        &session_wd,
         requested_session_id.as_deref(),
+        state.telemetry.clone(),
     );
     match handle
         .reassemble_provider(crate::kernel_runtime::coding_config_from_runtime(
@@ -4221,16 +4294,18 @@ pub(crate) async fn live_provider(
                         );
                 }
             }
+            persist_selection();
             model_config_ok(requested_session_id.as_deref(), &requested_provider, false)
         }
         Err(jeikcode_coding::RuntimeError::Busy) => {
+            persist_selection();
             try_queue_active_runtime_switch(
                 &handle,
                 &config,
                 &req.provider,
                 &requested_provider,
                 Some(&requested_fingerprint),
-                &working_dir,
+                &session_wd,
                 requested_session_id.as_deref(),
                 state.telemetry.clone(),
                 registry_managed,
@@ -4408,14 +4483,30 @@ async fn clear_pending_permissions_on_auto(state: &AppState, scope: Option<&str>
             state
                 .pending_permissions
                 .deliver_all(PermissionDecision::AllowOnce);
+            let mut cleared_ids = std::collections::HashSet::new();
             if let Ok(binding) = crate::native_live::binding() {
                 let sid = binding.session_id.clone();
-                let _ = crate::spawn_blocking_isolated(move || {
-                    jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
-                        &sid,
-                    );
-                })
-                .await;
+                if cleared_ids.insert(sid.clone()) {
+                    let _ = crate::spawn_blocking_isolated(move || {
+                        jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
+                            &sid,
+                        );
+                    })
+                    .await;
+                }
+            }
+            for entry in jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                .list_all()
+            {
+                let sid = entry.session_id;
+                if cleared_ids.insert(sid.clone()) {
+                    let _ = crate::spawn_blocking_isolated(move || {
+                        jeikcode_capabilities::session::SessionManager::clear_pending_permission_any_project(
+                            &sid,
+                        );
+                    })
+                    .await;
+                }
             }
         }
     }
@@ -4565,12 +4656,220 @@ pub(crate) async fn live_reasoning_effort(
     };
     let store = jeikcode_config::ConfigStore::default_store();
     let requested = req.provider;
+    let clear_budget = req.clear_thinking_budget;
+    let stored_effort = effort.clone();
+    let stored_budget = if clear_budget { None } else { budget_val };
+    let session_scope = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut deferred = false;
+
+    if let Some(sid) = session_scope.as_deref() {
+        // 会话级思考强度调整：绝不改写全局 config.toml，避免同模型的其他并发会话及新建会话被篡改。
+        let config = match store.read() {
+            Ok(snap) => snap.config,
+            Err(_) => match Config::load(&Config::default_path()) {
+                Ok(c) => c,
+                Err(error) => {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": format!("load provider config failed: {error}"),
+                        })),
+                    )
+                        .into_response();
+                }
+            },
+        };
+        let target = requested
+            .clone()
+            .or_else(|| config.effective_model_selection())
+            .unwrap_or_default();
+        if !config.selection_exists(&target) {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("provider {target:?} not found"),
+                })),
+            )
+                .into_response();
+        }
+        let working_dir = { state.project.read().await.working_dir.clone() };
+        let session_wd = crate::resolve_session_by_id(sid)
+            .ok()
+            .flatten()
+            .map(|r| std::path::PathBuf::from(r.meta.working_dir))
+            .unwrap_or_else(|| live_current_working_dir(&working_dir));
+
+        let manager = jeikcode_capabilities::session::SessionManager::for_project(&session_wd);
+        let prev_meta_state: Option<(Option<String>, Option<u32>)>;
+        let mut updated_meta = false;
+        if let Ok(before) = manager.read_meta(sid) {
+            prev_meta_state = Some((before.reasoning_effort, before.thinking_budget));
+            if manager
+                .update_meta(sid, |meta| {
+                    meta.reasoning_effort = stored_effort.clone();
+                    meta.thinking_budget = stored_budget;
+                })
+                .is_ok()
+            {
+                updated_meta = true;
+            }
+        } else {
+            prev_meta_state = crate::native_live::get_session_draft_effort(sid);
+            crate::native_live::set_session_draft_effort(
+                sid.to_string(),
+                stored_effort.clone(),
+                stored_budget,
+            );
+        }
+
+        let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+        let sid_key = sid.to_string();
+        if let Some(handle) = registry.handle(&sid_key) {
+            use jeikcode_coding::runtime::RuntimePhase;
+            let phase = handle.status().phase;
+            let runtime_config = session_live_runtime_config(
+                &config,
+                &target,
+                &session_wd,
+                Some(sid),
+                state.telemetry.clone(),
+            );
+            let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
+            if matches!(
+                phase,
+                RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring
+            ) {
+                if crate::api_config::runtime_model_switch_enabled() {
+                    let pname = next.provider_name.clone();
+                    let mname = next.model.clone();
+                    match handle
+                        .swap_provider_for_next_round(next, pname.clone(), mname.clone())
+                        .await
+                    {
+                        Ok(requested_at) => {
+                            log_model_switch_queued_async(
+                                session_wd.clone(),
+                                sid.to_string(),
+                                pname,
+                                mname,
+                                requested_at,
+                            )
+                            .await;
+                            if let Ok(fp) = crate::native_live::session_provider_fingerprint(
+                                &config,
+                                &target,
+                                &session_wd,
+                                Some(sid),
+                            ) {
+                                registry.set_provider_fingerprint(&sid_key, Some(fp));
+                            }
+                        }
+                        Err(_) => deferred = true,
+                    }
+                } else {
+                    deferred = true;
+                }
+            } else {
+                match handle.reassemble_provider(next).await {
+                    Ok(_) => {
+                        if let Ok(fp) = crate::native_live::session_provider_fingerprint(
+                            &config,
+                            &target,
+                            &session_wd,
+                            Some(sid),
+                        ) {
+                            registry.set_provider_fingerprint(&sid_key, Some(fp));
+                        }
+                    }
+                    Err(jeikcode_coding::runtime::RuntimeError::Busy) => {
+                        deferred = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        } else if let Ok(join) = crate::native_live::join_for_provider(Some(sid)) {
+            if join.binding.session_id == sid {
+                let runtime_config = session_chat_runtime_config(
+                    &config,
+                    &target,
+                    &join.binding.working_dir,
+                    Some(sid),
+                    state.telemetry.clone(),
+                );
+                let reload_result = match crate::native_live::session_provider_fingerprint(
+                    &config,
+                    &target,
+                    &join.binding.working_dir,
+                    Some(sid),
+                ) {
+                    Ok(fingerprint) => {
+                        crate::native_live::reload_provider(
+                            &join.binding,
+                            crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
+                            fingerprint,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(crate::live_hub::HubError::RuntimeRejected(error)),
+                };
+                if let Err(error) = reload_result {
+                    match error {
+                        crate::live_hub::HubError::ActiveTurn => deferred = true,
+                        other => {
+                            if updated_meta {
+                                if let Some((prev_eff, prev_bud)) = prev_meta_state {
+                                    let _ = manager.update_meta(sid, |meta| {
+                                        meta.reasoning_effort = prev_eff;
+                                        meta.thinking_budget = prev_bud;
+                                    });
+                                }
+                            } else if let Some((prev_eff, prev_bud)) = prev_meta_state {
+                                crate::native_live::set_session_draft_effort(
+                                    sid.to_string(),
+                                    prev_eff,
+                                    prev_bud,
+                                );
+                            } else {
+                                let _ = crate::native_live::take_session_draft_effort(sid);
+                            }
+                            return Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!("provider reload rejected: {other:?}"),
+                            }))
+                            .into_response();
+                        }
+                    }
+                }
+            }
+        }
+
+        crate::publish_model_config(
+            Some(sid),
+            Some(&target),
+            Some(crate::ModelEffortWire {
+                reasoning_effort: stored_effort,
+                thinking_budget: stored_budget,
+            }),
+            deferred,
+        );
+        crate::publish_session_upsert(&session_wd, sid);
+        return Json(serde_json::json!({ "ok": true, "deferred": deferred })).into_response();
+    }
+
+    // 无会话作用域时调整的是 provider 默认思考参数：持久化到 config.toml 并广播 ConfigReloaded。
     let mut target = String::new();
     let mut previous_effort = None;
+    let mut previous_thinking_enabled = None;
+    let mut previous_thinking_type = None;
+    let mut previous_thinking_budget = None;
     let mut provider_missing = false;
-    let clear_budget = req.clear_thinking_budget;
-    // 本轮仍在跑时的“已接受、下一轮生效”标记（见下方 reload 的 ActiveTurn 分支）。
-    let mut deferred = false;
     let commit = match store.update(|config| {
         target = requested
             .clone()
@@ -4580,6 +4879,9 @@ pub(crate) async fn live_reasoning_effort(
         // `[providers.*]`.
         let found = config.update_selection_reasoning(&target, |r| {
             previous_effort = r.reasoning_effort.clone();
+            previous_thinking_enabled = *r.thinking_enabled;
+            previous_thinking_type = r.thinking_type.clone();
+            previous_thinking_budget = *r.thinking_budget;
             *r.reasoning_effort = effort.clone();
             if thinking_enabled.is_some() {
                 *r.thinking_enabled = thinking_enabled;
@@ -4633,51 +4935,20 @@ pub(crate) async fn live_reasoning_effort(
     };
     let config = commit.snapshot.config.clone();
 
-    // Session-scoped intensity: remember this session's own choice so a sibling
-    // session on the same provider cannot silently inherit it.
-    let stored_effort = effort.clone();
-    let stored_budget = if clear_budget { None } else { budget_val };
-    let session_scope = req
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let Some(sid) = session_scope.as_deref() {
-        if let Ok(Some(resolved)) = crate::resolve_session_by_id(sid) {
-            let _ = jeikcode_capabilities::session::SessionManager::for_project(
-                &resolved.meta.working_dir,
-            )
-            .update_meta(sid, |meta| {
-                meta.reasoning_effort = stored_effort.clone();
-                meta.thinking_budget = stored_budget;
-            });
-        }
-    }
-    let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-    if let Some(ref sid) = req.session_id {
-        if let Some(handle) = registry.handle(sid) {
-            let working_dir = { state.project.read().await.working_dir.clone() };
-            let wd = live_current_working_dir(&working_dir);
-            let mut runtime_config =
-                live_runtime_config(&config, &target, &wd, state.telemetry.clone());
-            apply_session_effort_override(&mut runtime_config, &wd, Some(sid));
-            let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
-            let _ = handle.reassemble_provider(next).await;
-            if let Ok(fp) = crate::native_live::provider_fingerprint(&config, &target) {
-                registry.set_provider_fingerprint(sid, Some(fp));
-            }
-        }
-    }
-
     if let Ok(binding) = crate::native_live::binding() {
-        let runtime_config = chat_runtime_config(
+        let runtime_config = session_chat_runtime_config(
             &config,
             &target,
             &binding.working_dir,
+            Some(&binding.session_id),
             state.telemetry.clone(),
         );
-        let reload_result = match crate::native_live::provider_fingerprint(&config, &target) {
+        let reload_result = match crate::native_live::session_provider_fingerprint(
+            &config,
+            &target,
+            &binding.working_dir,
+            Some(&binding.session_id),
+        ) {
             Ok(fingerprint) => {
                 crate::native_live::reload_provider(
                     &binding,
@@ -4690,15 +4961,16 @@ pub(crate) async fn live_reasoning_effort(
         };
         if let Err(error) = reload_result {
             match error {
-                // 本轮仍在跑：重组 runtime 会把当前回合硬杀。强度已经落盘（provider 配置
-                // + 本会话元数据），用户停止后的下一轮重读即生效，因此按 deferred 接受。
                 crate::live_hub::HubError::ActiveTurn => deferred = true,
                 other => {
-                    // 真正的拒绝（无法稍后生效）：回滚已持久化的强度，如实报错。
+                    // 真正的拒绝：完整回滚所有被改写的 provider 思考配置字段。
                     let rollback_error =
                         match store.update_if_revision(&commit.snapshot.revision, |config| {
                             config.update_selection_reasoning(&target, |r| {
                                 *r.reasoning_effort = previous_effort.clone();
+                                *r.thinking_enabled = previous_thinking_enabled;
+                                *r.thinking_type = previous_thinking_type.clone();
+                                *r.thinking_budget = previous_thinking_budget;
                             });
                             Ok(())
                         }) {
@@ -4722,7 +4994,7 @@ pub(crate) async fn live_reasoning_effort(
 
     // 思考强度/预算是“模型参数”：所有实例的下拉框与会话缓存必须跟着变。
     crate::publish_model_config(
-        session_scope.as_deref(),
+        None,
         Some(&target),
         Some(crate::ModelEffortWire {
             reasoning_effort: stored_effort,
@@ -6605,5 +6877,53 @@ mod tests {
         let prepared = res2.unwrap();
         assert_eq!(prepared.project_bucket, bucket2);
         assert_eq!(prepared.view.meta.working_dir, proj2_dir.to_string_lossy());
+    }
+
+    #[test]
+    fn session_draft_effort_override_is_isolated_from_other_sessions() {
+        let config = jeikcode_config::config::Config::default();
+        let dir = tempfile::tempdir().unwrap();
+        crate::native_live::set_session_draft_effort(
+            "draft-s1".to_string(),
+            Some("high".into()),
+            Some(16384),
+        );
+
+        let mut rt_s1 = jeikcode_coding::CodingRuntimeConfig::from_config(
+            &config,
+            dir.path(),
+            None,
+            None,
+            false,
+            false,
+        );
+        apply_session_effort_override(&mut rt_s1, dir.path(), Some("draft-s1"));
+        assert_eq!(rt_s1.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(rt_s1.thinking_budget, Some(16384));
+
+        let baseline = jeikcode_coding::CodingRuntimeConfig::from_config(
+            &config,
+            dir.path(),
+            None,
+            None,
+            false,
+            false,
+        );
+        let mut rt_s2 = jeikcode_coding::CodingRuntimeConfig::from_config(
+            &config,
+            dir.path(),
+            None,
+            None,
+            false,
+            false,
+        );
+        apply_session_effort_override(&mut rt_s2, dir.path(), Some("draft-s2"));
+        assert_eq!(rt_s2.reasoning_effort, baseline.reasoning_effort);
+        assert_eq!(rt_s2.thinking_budget, baseline.thinking_budget);
+
+        assert_eq!(
+            crate::native_live::take_session_draft_effort("draft-s1"),
+            Some((Some("high".into()), Some(16384)))
+        );
     }
 }

@@ -28,6 +28,7 @@ struct PendingSwap {
     provider: Arc<dyn LlmProvider>,
     provider_name: String,
     model: String,
+    chat_options: Option<ChatOptions>,
     requested_at_ms: u64,
     on_applied: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -38,6 +39,8 @@ pub struct SwappableProvider {
     /// contract cannot borrow through a lock. A swap is a rare user action, so
     /// leaking one tiny `model` id per switch is bounded and safe.
     model_name: RwLock<&'static str>,
+    /// 与当前生效或已入队切换保持同步的请求参数，确保运行中热切换时新轮次同时取得新参数。
+    chat_options: RwLock<Option<ChatOptions>>,
     pending: Mutex<Option<PendingSwap>>,
     session_id: OnceLock<String>,
     event_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<CodingRuntimeEvent>>>,
@@ -60,6 +63,23 @@ impl SwappableProvider {
         Self {
             inner: RwLock::new(provider),
             model_name: RwLock::new(leak_model(model)),
+            chat_options: RwLock::new(None),
+            pending: Mutex::new(None),
+            session_id: OnceLock::new(),
+            event_tx: Mutex::new(None),
+        }
+    }
+
+    /// 创建绑定初始请求选项的热切换槽位，使 `RunningAgent` 始终按当前生效模型获取参数。
+    pub fn new_with_options(
+        provider: Arc<dyn LlmProvider>,
+        model: &str,
+        options: Option<ChatOptions>,
+    ) -> Self {
+        Self {
+            inner: RwLock::new(provider),
+            model_name: RwLock::new(leak_model(model)),
+            chat_options: RwLock::new(options),
             pending: Mutex::new(None),
             session_id: OnceLock::new(),
             event_tx: Mutex::new(None),
@@ -82,7 +102,7 @@ impl SwappableProvider {
         provider_name: impl Into<String>,
         model: impl Into<String>,
     ) -> u64 {
-        self.swap_pending_with_hook(provider, provider_name, model, None)
+        self.swap_pending_with_options_and_hook(provider, provider_name, model, None, None)
     }
 
     /// 排队登记下一轮切换的目标 provider，并附带切换真正生效时才触发的归属回调。
@@ -93,6 +113,18 @@ impl SwappableProvider {
         model: impl Into<String>,
         on_applied: Option<Box<dyn FnOnce() + Send>>,
     ) -> u64 {
+        self.swap_pending_with_options_and_hook(provider, provider_name, model, None, on_applied)
+    }
+
+    /// 排队登记下一轮切换的目标 provider、新模型 `ChatOptions` 与生效回调，确保参数与模型同步切换。
+    pub fn swap_pending_with_options_and_hook(
+        &self,
+        provider: Arc<dyn LlmProvider>,
+        provider_name: impl Into<String>,
+        model: impl Into<String>,
+        chat_options: Option<ChatOptions>,
+        on_applied: Option<Box<dyn FnOnce() + Send>>,
+    ) -> u64 {
         let requested_at_ms = now_ms();
         *self
             .pending
@@ -101,6 +133,7 @@ impl SwappableProvider {
             provider,
             provider_name: provider_name.into(),
             model: model.into(),
+            chat_options,
             requested_at_ms,
             on_applied,
         });
@@ -110,6 +143,16 @@ impl SwappableProvider {
     /// Replace immediately (normal idle `/model` reassembly). Clears any queued
     /// swap so a stale pending candidate cannot overwrite the explicit choice.
     pub fn replace_now(&self, provider: Arc<dyn LlmProvider>, model: &str) {
+        self.replace_now_with_options(provider, model, None);
+    }
+
+    /// 立即替换当前生效 provider 与其 `ChatOptions` 并清空排队候选。
+    pub fn replace_now_with_options(
+        &self,
+        provider: Arc<dyn LlmProvider>,
+        model: &str,
+        chat_options: Option<ChatOptions>,
+    ) {
         if let Some(sid) = self.session_id.get() {
             provider.bind_session_id(sid);
         }
@@ -121,6 +164,10 @@ impl SwappableProvider {
             .model_name
             .write()
             .unwrap_or_else(|error| error.into_inner()) = leak_model(model);
+        *self
+            .chat_options
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = chat_options;
         *self
             .pending
             .lock()
@@ -168,6 +215,12 @@ impl SwappableProvider {
             .model_name
             .write()
             .unwrap_or_else(|error| error.into_inner()) = leak_model(&swap.model);
+        if swap.chat_options.is_some() {
+            *self
+                .chat_options
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) = swap.chat_options;
+        }
         if let Some(on_applied) = swap.on_applied {
             on_applied();
         }
@@ -204,6 +257,23 @@ impl LlmProvider for SwappableProvider {
 
     fn excludes_reasoning_history(&self) -> bool {
         self.effective().excludes_reasoning_history()
+    }
+
+    fn effective_chat_options(&self) -> Option<ChatOptions> {
+        if let Some(swap) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            if let Some(options) = &swap.chat_options {
+                return Some(options.clone());
+            }
+        }
+        self.chat_options
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn provider_scope(&self) -> String {
@@ -321,5 +391,70 @@ mod tests {
             .expect("stream");
         assert_eq!(second_calls.load(Ordering::Relaxed), 2);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_switch_updates_chat_options_and_hook_at_next_round() {
+        use std::sync::atomic::AtomicBool;
+
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let vision = Arc::new(AtomicBool::new(false));
+        let vision_on_swap = Arc::clone(&vision);
+
+        let initial_opts = ChatOptions {
+            max_tokens: Some(4096),
+            reasoning_effort: Some(jeikcode_kernel::provider::ReasoningEffort::Low),
+            ..Default::default()
+        };
+        let next_opts = ChatOptions {
+            max_tokens: Some(32768),
+            reasoning_effort: Some(jeikcode_kernel::provider::ReasoningEffort::High),
+            ..Default::default()
+        };
+        let wrapper = SwappableProvider::new_with_options(
+            Arc::new(NamedProvider {
+                name: "model-a",
+                calls: first_calls,
+            }),
+            "model-a",
+            Some(initial_opts),
+        );
+        assert_eq!(
+            wrapper.effective_chat_options().and_then(|o| o.max_tokens),
+            Some(4096)
+        );
+
+        let _ = wrapper.swap_pending_with_options_and_hook(
+            Arc::new(NamedProvider {
+                name: "model-b",
+                calls: second_calls.clone(),
+            }),
+            "provider-b",
+            "model-b",
+            Some(next_opts),
+            Some(Box::new(move || {
+                vision_on_swap.store(true, Ordering::Release);
+            })),
+        );
+
+        assert_eq!(wrapper.model_name(), "model-a");
+        assert!(!vision.load(Ordering::Acquire));
+        assert_eq!(
+            wrapper.effective_chat_options().and_then(|o| o.max_tokens),
+            Some(32768)
+        );
+
+        let _ = wrapper
+            .chat_stream(&[], &[], &ChatOptions::default())
+            .await
+            .expect("stream");
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(wrapper.model_name(), "model-b");
+        assert!(vision.load(Ordering::Acquire));
+        assert_eq!(
+            wrapper.effective_chat_options().and_then(|o| o.max_tokens),
+            Some(32768)
+        );
     }
 }

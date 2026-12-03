@@ -1566,10 +1566,22 @@ impl SessionManager {
         let Ok(Some(checkpoint)) = self.load_inflight_snapshot(id) else {
             return;
         };
-        if !snapshot_extends_display_prefix(&loaded.snapshot, &checkpoint.snapshot) {
+        // 回合内触发压缩后，inflight 快照消息数会短于 canonical 且不再是前缀扩展，
+        // 若不按单调 cache_epoch/计数器 + 压缩锚点放行，停止或崩溃重进后会退回旧快照并丢失压缩后尾巴。
+        let post_compaction = checkpoint.snapshot.cache_epoch > loaded.snapshot.cache_epoch
+            && checkpoint.snapshot.turn_counter >= loaded.snapshot.turn_counter
+            && checkpoint.snapshot.request_counter >= loaded.snapshot.request_counter
+            && checkpoint.snapshot.messages.iter().any(|m| {
+                m.role == Role::User
+                    && m.synthetic
+                    && crate::compaction::is_compaction_anchor_text(&m.text)
+            });
+        if !post_compaction
+            && !snapshot_extends_display_prefix(&loaded.snapshot, &checkpoint.snapshot)
+        {
             return;
         }
-        if checkpoint.snapshot.messages.len() > loaded.snapshot.messages.len() {
+        if post_compaction || checkpoint.snapshot.messages.len() > loaded.snapshot.messages.len() {
             loaded.snapshot = checkpoint.snapshot;
         }
     }
@@ -8846,5 +8858,50 @@ mod tests {
         // 非法路径穿越 id 必须被安全拒绝返回空结果
         let rejected = SessionManager::scan_session_in_bucket(dir.path(), &bucket, "../escape");
         assert!(rejected.entries.is_empty());
+    }
+
+    #[test]
+    fn overlay_inflight_accepts_post_compaction_checkpoint_and_rejects_unbumped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let id = "compacted-inflight";
+        let lease = mgr.acquire_lease(id).unwrap();
+
+        let mut canonical = snap(&["u0", "a0", "u1", "a1"]);
+        canonical.cache_epoch = 0;
+        canonical.turn_counter = 2;
+        canonical.request_counter = 2;
+        let mut meta = SessionMeta::new(id, "/project", 1);
+        meta.owner = StorageOwner::Native;
+        mgr.commit_native_import(
+            &lease,
+            Some(&canonical),
+            Some(&PresentationFile::default()),
+            &meta,
+        )
+        .unwrap();
+
+        // 回合内触发压缩后消息条数短于 canonical、且不再是前缀扩展，但带有递增的 cache_epoch 和压缩锚点。
+        let mut post_compact = SessionSnapshot::new(vec![
+            Message::synthetic_user("<!-- jeikcode:anchor v1 -->\nsummary"),
+            Message::assistant("continued after compact", Vec::new()),
+        ]);
+        post_compact.cache_epoch = 1;
+        post_compact.turn_counter = 2;
+        post_compact.request_counter = 2;
+        mgr.save_inflight_snapshot(id, &post_compact, false)
+            .unwrap();
+
+        let mut displayed = mgr.load_native_session(id).unwrap();
+        mgr.overlay_inflight_for_display(id, &mut displayed);
+        assert_eq!(displayed.snapshot, post_compact);
+
+        // 若未递增 cache_epoch 或缺少压缩锚点，短快照仍应按分歧检查点被拒绝。
+        let mut stale = post_compact.clone();
+        stale.cache_epoch = 0;
+        mgr.save_inflight_snapshot(id, &stale, false).unwrap();
+        let mut displayed_stale = mgr.load_native_session(id).unwrap();
+        mgr.overlay_inflight_for_display(id, &mut displayed_stale);
+        assert_eq!(displayed_stale.snapshot, canonical);
     }
 }

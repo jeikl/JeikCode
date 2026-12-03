@@ -788,7 +788,7 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
     }
     case 'tool_start':
       next = upsertToolRow(rows, action.tool, action.messageId, action.recordSeq);
-      next = moveAssistantRowBefore(next, action.messageId, action.beforeMessageId);
+      next = moveAssistantRowBefore(next, action.messageId, action.beforeMessageId, action.tool.id);
       break;
     case 'tool_update':
       next = updateToolRow(rows, action.id, action.update, action.derive);

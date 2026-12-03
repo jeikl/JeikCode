@@ -302,6 +302,10 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
         } else {
             StatusCode::OK
         };
+        if claimed_default && !default_selection.is_empty() {
+            crate::publish_model_config(None, Some(&default_selection), None, false);
+        }
+        crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
         return (status, Json(info)).into_response();
     }
 
@@ -372,6 +376,10 @@ pub(crate) async fn create_provider(Json(req): Json<CreateProviderRequest>) -> i
     } else {
         StatusCode::OK
     };
+    if claimed_default && !default_selection.is_empty() {
+        crate::publish_model_config(None, Some(&default_selection), None, false);
+    }
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
     (
         status,
         Json(model_provider_info(
@@ -772,6 +780,10 @@ pub(crate) async fn patch_provider(
     }
 
     let default_provider = config.effective_model_selection().unwrap_or_default();
+    if final_name != name && final_name == default_provider && !default_provider.is_empty() {
+        crate::publish_model_config(None, Some(&default_provider), None, false);
+    }
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
     if let Some(p) = config.provider_config_for_selection(&final_name) {
         Json(model_provider_info(
             &config,
@@ -882,6 +894,10 @@ pub(crate) async fn delete_provider(Path(name): Path<String>) -> impl IntoRespon
     }
 
     let (default_selection, providers, accounts) = catalog_providers_and_accounts(&config);
+    if !default_selection.is_empty() {
+        crate::publish_model_config(None, Some(&default_selection), None, false);
+    }
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
 
     Json(serde_json::json!({
         "default_provider": default_selection,
@@ -923,6 +939,8 @@ pub(crate) async fn set_default_provider(Path(name): Path<String>) -> impl IntoR
         .get(&requested)
         .map(|m| m.account.clone());
     crate::provider_activity::record_model_used(account.as_deref(), &requested);
+    crate::publish_model_config(None, Some(&requested), None, false);
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
 
     Json(config_response(&config)).into_response()
 }
@@ -990,6 +1008,18 @@ pub(crate) async fn patch_thinking(
         )
         .into_response();
     };
+    if name == default_selection && !default_selection.is_empty() {
+        crate::publish_model_config(
+            None,
+            Some(&name),
+            Some(crate::ModelEffortWire {
+                reasoning_effort: p.reasoning_effort.clone(),
+                thinking_budget: p.thinking_budget,
+            }),
+            false,
+        );
+    }
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
     Json(model_provider_info(&config, &name, &p, &default_selection)).into_response()
 }
 
@@ -1251,6 +1281,7 @@ pub(crate) async fn create_or_update_provider_account(
     } else {
         StatusCode::OK
     };
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
     (
         status,
         Json(crate::AccountInfo {
@@ -1308,10 +1339,15 @@ pub(crate) async fn delete_provider_account(Path(id): Path<String>) -> impl Into
     for mid in &deleted_models {
         crate::provider_activity::remove_model(mid);
     }
+    let default_selection = config.effective_model_selection().unwrap_or_default();
+    if !default_selection.is_empty() {
+        crate::publish_model_config(None, Some(&default_selection), None, false);
+    }
+    crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
 
     Json(serde_json::json!({
         "success": true,
-        "default_provider": config.effective_model_selection().unwrap_or_default(),
+        "default_provider": default_selection,
     }))
     .into_response()
 }

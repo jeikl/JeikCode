@@ -158,6 +158,12 @@ pub trait LlmProvider: Send + Sync {
     fn excludes_reasoning_history(&self) -> bool {
         false
     }
+    /// 返回当前已生效 provider 绑定的请求选项快照；静态 provider 返回 `None`，
+    /// 由 `RunningAgent::chat_options` 兜底；支持运行中热切换的包装器返回 `Some`
+    /// 以确保下一小轮同时拿到新模型的 `max_tokens`、思考档位与采样参数。
+    fn effective_chat_options(&self) -> Option<ChatOptions> {
+        None
+    }
     /// 当前 provider 实例的稳定作用域标识（区分协议、端点身份与模型），
     /// 用于内核按目标作用域隔离不兼容的历史思考块并在切回原端时自动恢复。
     /// 非内置自定义提供商无需覆写即可直接使用默认 `generic:<model>` 兜底。

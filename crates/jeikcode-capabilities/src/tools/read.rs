@@ -11,6 +11,7 @@ use jeikcode_kernel::message::ImageContent;
 use jeikcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Hard safety ceiling for the current in-memory decoder. Default pagination
@@ -61,16 +62,22 @@ const MAX_LINE_LEN: usize = 2000;
 /// Default `false` (text-only).
 #[derive(Default, Clone)]
 pub struct ReadFileTool {
-    vision: bool,
+    vision: Arc<AtomicBool>,
     artifact_store: Option<Arc<ArtifactStore>>,
 }
 
 impl ReadFileTool {
     pub fn new(vision: bool) -> Self {
         Self {
-            vision,
+            vision: Arc::new(AtomicBool::new(vision)),
             artifact_store: None,
         }
+    }
+
+    /// 绑定由 runtime 共享的动态视觉能力标记，使运行中热切换模型时工具立即感知新能力。
+    pub fn with_shared_vision(mut self, vision: Arc<AtomicBool>) -> Self {
+        self.vision = vision;
+        self
     }
 
     pub fn with_artifact_store(mut self, store: Arc<ArtifactStore>) -> Self {
@@ -686,7 +693,7 @@ impl Tool for ReadFileTool {
             // message, instead of the "cannot display" text dead-end. Gated on
             // `self.vision` (model capability) AND a recognized image type AND a sane
             // size; anything else keeps the existing binary-text + recovery hint.
-            if self.vision && meta.len() <= MAX_IMAGE_BYTES {
+            if self.vision.load(Ordering::Acquire) && meta.len() <= MAX_IMAGE_BYTES {
                 if let Some(media_type) = image_media_type(&path) {
                     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     return ok_with_images(

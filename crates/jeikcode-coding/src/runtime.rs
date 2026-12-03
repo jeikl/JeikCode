@@ -4670,14 +4670,22 @@ fn spawn_runtime_owner_with_optional_agent(
                             swap.set_event_sender(tx.clone());
                         }
                         let (snapshot_hook, trace_hook) = runtime.parts.clone_attribution_hooks();
+                        let supports_vision = Arc::clone(&runtime.parts.supports_vision);
+                        let next_supports_vision = next.supports_vision;
+                        let next_chat_options = next.chat_options.clone();
                         let attr_provider = provider_name.clone();
                         let attr_model = model.clone();
                         let attr_pricing = next.pricing;
-                        let requested_at = swap.swap_pending_with_hook(
+                        let requested_at = swap.swap_pending_with_options_and_hook(
                             candidate,
                             provider_name,
                             model,
+                            Some(next_chat_options),
                             Some(Box::new(move || {
+                                supports_vision.store(
+                                    next_supports_vision,
+                                    std::sync::atomic::Ordering::Release,
+                                );
                                 if let Some(hook) = snapshot_hook {
                                     hook.set_model_attribution(
                                         &attr_provider,

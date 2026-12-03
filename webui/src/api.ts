@@ -3563,7 +3563,7 @@ export async function postLiveReasoningEffort(
   thinkingBudget?: number | null,
   clearThinkingBudget?: boolean,
   sessionId?: string | null,
-): Promise<void> {
+): Promise<{ deferred?: boolean }> {
   const resp = await apiFetch('/live/reasoning_effort', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -3576,8 +3576,9 @@ export async function postLiveReasoningEffort(
     }),
   });
   if (!resp.ok) throw new Error(`set live reasoning effort failed: ${resp.status}`);
-  const body = await resp.json() as { ok?: boolean; error?: string };
+  const body = await resp.json() as { ok?: boolean; error?: string; deferred?: boolean };
   if (!body.ok) throw new Error(body.error ?? 'live runtime rejected reasoning effort');
+  return { deferred: body.deferred };
 }
 
 export interface UserInputQuestion {

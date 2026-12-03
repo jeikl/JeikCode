@@ -214,6 +214,40 @@ pub fn take_session_draft_provider(session_id: &str) -> Option<String> {
         .remove(session_id)
 }
 
+static SESSION_DRAFT_EFFORTS: OnceLock<StdMutex<HashMap<String, (Option<String>, Option<u32>)>>> =
+    OnceLock::new();
+
+fn session_draft_efforts() -> &'static StdMutex<HashMap<String, (Option<String>, Option<u32>)>> {
+    SESSION_DRAFT_EFFORTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// 暂存尚未首发落盘的草稿会话思考强度，避免落盘前被后续建模/重装冲回默认。
+pub fn set_session_draft_effort(
+    session_id: String,
+    effort: Option<String>,
+    thinking_budget: Option<u32>,
+) {
+    session_draft_efforts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id, (effort, thinking_budget));
+}
+
+pub fn get_session_draft_effort(session_id: &str) -> Option<(Option<String>, Option<u32>)> {
+    session_draft_efforts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .cloned()
+}
+
+pub fn take_session_draft_effort(session_id: &str) -> Option<(Option<String>, Option<u32>)> {
+    session_draft_efforts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id)
+}
+
 pub(crate) fn runtime_start_is_session_in_use(error: &jeikcode_coding::RuntimeStartError) -> bool {
     matches!(
         error,
@@ -377,17 +411,20 @@ pub async fn ensure_registry_runner(
     if !config.selection_exists(&provider_name) {
         return Err(format!("provider {provider_name:?} not found"));
     }
-    let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
-    let mut runtime_config: CodingRuntimeConfig =
-        crate::live_api::live_runtime_config(&config, &provider_name, &working_dir, telemetry);
-    crate::live_api::apply_session_effort_override(
-        &mut runtime_config,
+    let provider_fingerprint =
+        session_provider_fingerprint(&config, &provider_name, &working_dir, Some(&session_id))?;
+    let runtime_config: CodingRuntimeConfig = crate::live_api::session_live_runtime_config(
+        &config,
+        &provider_name,
         &working_dir,
         Some(&session_id),
+        telemetry,
     );
 
     let session_mode = if let Ok(snapshot) = load_snapshot(&working_dir, &session_id) {
         let _ = take_session_draft(&session_id);
+        let _ = take_session_draft_provider(&session_id);
+        let _ = take_session_draft_effort(&session_id);
         jeikcode_coding::SessionMode::ExternalSnapshot {
             id: session_id.clone(),
             snapshot,
@@ -453,11 +490,15 @@ pub async fn ensure_registry_runner(
             {
                 let bucket =
                     jeikcode_capabilities::session::SessionManager::project_hash(&forward_dir);
-                let _ = crate::legacy_convert::apply_ai_catalog_name_in_project(
+                if crate::legacy_convert::apply_ai_catalog_name_in_project(
                     &bucket,
                     &forward_id,
                     name,
-                );
+                )
+                .is_ok_and(|applied| applied)
+                {
+                    crate::publish_session_upsert_in_bucket(&bucket, &forward_id);
+                }
             }
             let _ = reg.push_runtime_event_for_runtime(
                 &forward_id,
@@ -884,6 +925,95 @@ pub fn provider_fingerprint(
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+/// 在全局模型配置指纹的基础上纳入会话级 `reasoning_effort` 与 `thinking_budget` 覆写，
+/// 防止同一模型下不同会话（或只改单会话档位时）发生指纹碰撞或误跳过重装。
+pub(crate) fn session_provider_fingerprint(
+    config: &jeikcode_config::config::Config,
+    provider_name: &str,
+    working_dir: &Path,
+    session_id: Option<&str>,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let base = provider_fingerprint(config, provider_name)?;
+    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(base);
+    };
+    let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
+    let (effort, budget) = match manager.read_meta(sid) {
+        Ok(meta) => (meta.reasoning_effort, meta.thinking_budget),
+        Err(_) => get_session_draft_effort(sid).unwrap_or((None, None)),
+    };
+    if effort.is_none() && budget.is_none() {
+        return Ok(base);
+    }
+    let payload = serde_json::json!({
+        "base": base,
+        "effort": effort,
+        "thinking_budget": budget,
+    });
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|error| format!("serialize session provider fingerprint failed: {error}"))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+/// 在 `/undo` 或 `/compact` 直接读盘改写前，安全释放未在跑回合的非 Hub 空闲 Registry 运行时，
+/// 避免文件租约冲突及旧内存快照残留。若有活跃回合正在运行，则返回 `Err(HubError::ActiveTurn)`。
+pub(crate) async fn release_idle_registry_runtime_for_mutation(
+    session_id: &str,
+) -> Result<(), HubError> {
+    let key = session_id.to_string();
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let activity = reg.handle(&key).and_then(|_| reg.activity(&key));
+    if activity.as_ref().is_some_and(|a| a.is_busy()) {
+        return Err(HubError::ActiveTurn);
+    }
+    let hub_owns = hub().execution_session_id().as_deref() == Some(session_id);
+    if hub_owns && hub().turn_in_progress() {
+        return Err(HubError::ActiveTurn);
+    }
+    if !hub_owns {
+        if let Some(handle) = reg.handle(&key) {
+            let _ = handle.shutdown().await;
+            let _ = reg.force_remove(&key);
+        }
+    }
+    Ok(())
+}
+
+/// 在磁盘快照已被外部改写（编辑/删除/截断/回溯/压缩）后，刷新空闲的 Hub/Registry 运行时：
+/// 若由 Hub 持有，则重装能力并替换 Hub 快照；若仅存在于 Registry，则安全停机驱逐，使下一轮从盘重载。
+pub(crate) async fn refresh_hub_snapshot_after_mutation(session_id: &str) -> Result<(), HubError> {
+    let hub_owns = hub().execution_session_id().as_deref() == Some(session_id);
+    if hub_owns {
+        if hub().turn_in_progress() {
+            return Err(HubError::ActiveTurn);
+        }
+        let _ = reload_capabilities().await;
+        if let Ok(binding) = hub().binding() {
+            if let Ok(snap) = load_snapshot(&binding.working_dir, session_id) {
+                let _ = replace_snapshot(
+                    &binding,
+                    session_id.to_string(),
+                    binding.working_dir.clone(),
+                    snap,
+                );
+            }
+        }
+        return Ok(());
+    }
+    let key = session_id.to_string();
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    if let Some(handle) = reg.handle(&key) {
+        if reg.activity(&key).as_ref().is_some_and(|a| a.is_busy()) {
+            return Err(HubError::ActiveTurn);
+        }
+        let _ = handle.shutdown().await;
+        let _ = reg.force_remove(&key);
+    }
+    Ok(())
+}
+
 pub async fn resume_session(
     session_id: String,
 ) -> Result<jeikcode_coding::SessionChanged, HubError> {
@@ -1158,13 +1288,18 @@ pub async fn ensure_headless_runtime(
     if !config.selection_exists(&provider_name) {
         return Err(format!("provider {provider_name:?} not found"));
     }
-    let provider_fingerprint = provider_fingerprint(&config, &provider_name)?;
-    let mut runtime_config: CodingRuntimeConfig =
-        crate::live_api::live_runtime_config(&config, &provider_name, &working_dir, telemetry);
-    crate::live_api::apply_session_effort_override(
-        &mut runtime_config,
+    let provider_fingerprint = session_provider_fingerprint(
+        &config,
+        &provider_name,
         &working_dir,
         requested_session_id.as_deref(),
+    )?;
+    let runtime_config: CodingRuntimeConfig = crate::live_api::session_live_runtime_config(
+        &config,
+        &provider_name,
+        &working_dir,
+        requested_session_id.as_deref(),
+        telemetry,
     );
     let (session_mode, initial_snapshot) = match requested_session_id {
         Some(id) => {
@@ -1234,11 +1369,15 @@ pub async fn ensure_headless_runtime(
                 let bucket = jeikcode_capabilities::session::SessionManager::project_hash(
                     &event_binding.working_dir,
                 );
-                let _ = crate::legacy_convert::apply_ai_catalog_name_in_project(
+                if crate::legacy_convert::apply_ai_catalog_name_in_project(
                     &bucket,
                     &event_binding.session_id,
                     name,
-                );
+                )
+                .is_ok_and(|applied| applied)
+                {
+                    crate::publish_session_upsert_in_bucket(&bucket, &event_binding.session_id);
+                }
             }
             match publish(&event_binding, event) {
                 Ok(()) => {}

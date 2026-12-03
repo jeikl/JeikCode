@@ -155,16 +155,36 @@ export function moveAssistantRowBefore<T extends ProjectionMessage>(
   messages: T[],
   messageId?: string,
   beforeId?: string,
+  fallbackToolId?: string,
 ): T[] {
-  if (!messageId || !beforeId) return messages;
-  const assistant = identifiedAssistantIndex(messages, messageId);
+  if ((!messageId && !fallbackToolId) || !beforeId) return messages;
+  const findMovingIndex = (rows: T[]): number => {
+    if (messageId) {
+      const idx = identifiedAssistantIndex(rows, messageId);
+      if (idx >= 0) return idx;
+    }
+    if (fallbackToolId) {
+      return rows.findIndex(
+        (m) => m.role === 'assistant' && m.parts?.some((p) => p.kind === 'tool' && p.tool?.id === fallbackToolId),
+      );
+    }
+    return -1;
+  };
+  const assistant = findMovingIndex(messages);
   if (assistant < 0) return messages;
+  const prefix = `${beforeId}:`;
   const isAnchor = (message: T): boolean => (
-    message.role === 'user'
-    && (message.id === beforeId || message.clientInputId === beforeId)
+    (message.role === 'user' && (message.id === beforeId || message.clientInputId === beforeId))
+    || (message.role === 'assistant' && (
+      message.id === beforeId
+      || (message.parts?.some((p) =>
+        ('id' in p && typeof p.id === 'string' && (p.id === beforeId || p.id.startsWith(prefix)))
+        || (p.kind === 'tool' && p.tool?.id === beforeId)
+      ) ?? false)
+    ))
   );
   const anchorBefore = messages.findIndex(isAnchor);
-  if (anchorBefore < 0 || assistant < anchorBefore) return messages;
+  if (anchorBefore < 0 || assistant <= anchorBefore) return messages;
   const next = messages.slice();
   const [row] = next.splice(assistant, 1);
   const anchor = next.findIndex(isAnchor);

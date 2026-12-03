@@ -280,6 +280,8 @@ pub struct CodingParts {
     /// [`CodingAgentConfig`].
     /// `None` when the `JEIKCODE_SUBAGENT` env gate is off.
     pub subagent_provider: Option<SharedReviewProvider>,
+    /// 热切换兼容：与运行中 `ReadFileTool` 共享的实时视觉能力标记。
+    pub(crate) supports_vision: Arc<std::sync::atomic::AtomicBool>,
     /// Hot-swap slot for the PRIMARY provider. Reused across `assemble`/respawn so
     /// the runtime can queue a provider change for the next kernel round without
     /// stopping the in-flight turn (`runtime model switch` setting).
@@ -889,6 +891,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         review_provider,
         subagent_provider,
         primary_provider_swap: None,
+        supports_vision: Arc::new(std::sync::atomic::AtomicBool::new(cfg.supports_vision)),
         cc_external_hooks: cc_external,
         rate_limit_source: opts.rate_limit_source,
     })
@@ -1351,8 +1354,12 @@ pub fn assemble(
     // tool whose behavior depends on the model. Same model-swap-refresh pattern as the
     // `review_provider` slot below.
     parts
-        .registry
-        .register(Arc::new(ReadFileTool::new(cfg.supports_vision)));
+        .supports_vision
+        .store(cfg.supports_vision, std::sync::atomic::Ordering::Release);
+    parts.registry.register(Arc::new(
+        ReadFileTool::new(cfg.supports_vision)
+            .with_shared_vision(Arc::clone(&parts.supports_vision)),
+    ));
 
     // Runtime model switch: the primary provider lives in a stable hot-swap slot.
     // A normal `/model` reassembly replaces the inner provider immediately; a
@@ -1363,12 +1370,14 @@ pub fn assemble(
         Some(swap) => {
             // A full reassembly is an explicit authority: it clears any stale
             // queued next-round switch and installs this provider immediately.
-            swap.replace_now(provider, &cfg.model);
+            swap.replace_now_with_options(provider, &cfg.model, Some(cfg.chat_options.clone()));
             swap
         }
         None => {
-            let swap = Arc::new(crate::provider_swap::SwappableProvider::new(
-                provider, &cfg.model,
+            let swap = Arc::new(crate::provider_swap::SwappableProvider::new_with_options(
+                provider,
+                &cfg.model,
+                Some(cfg.chat_options.clone()),
             ));
             parts.primary_provider_swap = Some(swap.clone());
             swap
@@ -1496,7 +1505,9 @@ pub fn assemble(
             .map(|dir| Arc::new(ArtifactStore::new(dir)))
     });
     parts.registry.register(Arc::new(
-        ReadFileTool::new(cfg.supports_vision).with_optional_artifact_store(artifact_store.clone()),
+        ReadFileTool::new(cfg.supports_vision)
+            .with_shared_vision(Arc::clone(&parts.supports_vision))
+            .with_optional_artifact_store(artifact_store.clone()),
     ));
 
     // Must pass cfg.working_dir: the live/WebUI path never std::env::set_current_dir,

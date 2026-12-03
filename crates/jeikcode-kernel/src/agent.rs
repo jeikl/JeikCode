@@ -1467,6 +1467,42 @@ impl RunningAgent {
     /// 2. 当存在同窗口且有效的上游 `last_context_tokens()` 时，以 `上游实测基线 + 尾部新增消息` 为锚点
     ///    （并用无思考的字节估算兜底），避免中文 1:1 保守估算虚高导致误触发；
     /// 3. 无上游实测基线或刚切换不同窗口模型时，退回带发包策略过滤的保守估算。
+    /// 返回未因压缩或跨窗口切模型而失真的上游实测上下文基线（`prompt + completion`，
+    /// 缺省回退 `used_tokens`）加上最后一轮之后新增消息的保守估算。
+    fn valid_upstream_prompt_anchor(
+        &self,
+        convo: &Conversation,
+        messages: &[Message],
+        window: u32,
+        include_reasoning: bool,
+    ) -> Option<u64> {
+        if self.anchor_stale.load(Ordering::Relaxed) {
+            return None;
+        }
+        let meta = convo.last_measured_meta()?;
+        if meta.anchor_stale {
+            return None;
+        }
+        if window > 0 && meta.ctx_window > 0 && meta.ctx_window != window {
+            return None;
+        }
+        let base = if meta.tokens.prompt > 0 {
+            meta.tokens.prompt.saturating_add(meta.tokens.completion)
+        } else {
+            meta.used_tokens
+        };
+        if base == 0 {
+            return None;
+        }
+        let tail: u64 = messages
+            .iter()
+            .rev()
+            .take_while(|m| m.role != crate::message::Role::Assistant)
+            .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning) as u64)
+            .sum();
+        Some((base as u64).saturating_add(tail))
+    }
+
     fn estimate_wire_prompt_tokens(
         &self,
         convo: &Conversation,
@@ -1480,34 +1516,9 @@ impl RunningAgent {
             .map(|m| m.estimate_tokens_for_wire(include_reasoning) as u64)
             .sum::<u64>()
             .saturating_add(tool_defs_est);
-        let anchored = if !self.anchor_stale.load(Ordering::Relaxed) {
-            convo
-                .messages
-                .iter()
-                .rev()
-                .find(|m| m.role == crate::message::Role::Assistant)
-                .and_then(|m| m.meta.as_ref())
-                .and_then(|meta| {
-                    let base = if meta.tokens.prompt > 0 {
-                        meta.tokens.prompt.saturating_add(meta.tokens.completion)
-                    } else {
-                        meta.used_tokens
-                    };
-                    if base == 0 || (window > 0 && meta.ctx_window > 0 && meta.ctx_window != window)
-                    {
-                        return None;
-                    }
-                    let tail: u64 = messages
-                        .iter()
-                        .rev()
-                        .take_while(|m| m.role != crate::message::Role::Assistant)
-                        .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning) as u64)
-                        .sum();
-                    Some((base as u64).saturating_add(tail).max(full_bytes))
-                })
-        } else {
-            None
-        };
+        let anchored = self
+            .valid_upstream_prompt_anchor(convo, messages, window, include_reasoning)
+            .map(|v| v.max(full_bytes));
         let est = anchored.unwrap_or_else(|| {
             messages
                 .iter()
@@ -1526,26 +1537,21 @@ impl RunningAgent {
         // history). `meta.used_tokens` alone is the prompt side, so a 20K response
         // used to arrive "20K under" the real pressure. Fall back to the
         // conservative estimator when the provider reported no usage.
-        let (recorded_window, used) = convo
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == crate::message::Role::Assistant)
-            .and_then(|m| m.meta.as_ref())
-            .map(|meta| {
-                let used = if meta.used_tokens > 0 {
-                    meta.used_tokens
-                } else if meta.tokens.prompt > 0 {
-                    meta.tokens.prompt.saturating_add(meta.tokens.completion)
-                } else {
-                    convo
-                        .messages
-                        .iter()
-                        .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
-                        .sum()
-                };
-                (meta.ctx_window, used)
-            })?;
+        // 跳过没有统计元数据的诊断行（如 503/限流/截断通知），防止上一轮异常收尾屏蔽自动压缩。
+        let (recorded_window, used) = convo.last_measured_meta().map(|meta| {
+            let used = if meta.used_tokens > 0 {
+                meta.used_tokens
+            } else if meta.tokens.prompt > 0 {
+                meta.tokens.prompt.saturating_add(meta.tokens.completion)
+            } else {
+                convo
+                    .messages
+                    .iter()
+                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                    .sum()
+            };
+            (meta.ctx_window, used)
+        })?;
         // Prefer the live window; fall back to the recorded one only when the live
         // window is unknown (0) — mirrors `run_compaction`, and reproduces the old
         // stored-ratio behavior for the unknown-window case (no regression there).
@@ -1572,11 +1578,7 @@ impl RunningAgent {
         trigger: &CompactTrigger,
     ) -> (u32, u32, f32) {
         let (recorded_window, mut used_tokens) = convo
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == crate::message::Role::Assistant)
-            .and_then(|m| m.meta.as_ref())
+            .last_measured_meta()
             .map(|meta| (meta.ctx_window, meta.used_tokens))
             .unwrap_or((0, 0));
         let live_window = self.provider.context_window();
@@ -3264,7 +3266,11 @@ impl RunningAgent {
             // pre_request projection, pre chat_stream): telemetry/datalog/cache-RCA
             // sees the exact bytes about to hit the provider. It gets `&` — it
             // cannot mutate the wire (mutation is pre_request's job above).
-            let mut request_options = self.chat_options.clone();
+            let mut request_options = self
+                .provider
+                .effective_chat_options()
+                .unwrap_or_else(|| self.chat_options.clone());
+            let declared_budget = request_options.max_tokens;
             // OUTPUT BUDGET (capability ceiling → per-request budget): `[models.X]
             // max_tokens` declares how much the model CAN emit, but it must not
             // reserve that much of the window on every call — gateways validate
@@ -3283,26 +3289,23 @@ impl RunningAgent {
                 // (`prompt + completion` — the response is now part of the next
                 // prompt) plus a CONSERVATIVE estimate of the messages appended
                 // after it. Exclude reasoning when the provider drops it on the wire.
+                // 当已发生压缩（`anchor_stale`）或跨窗口切模型时，直接按压缩/切换后的真实消息+工具定义重估，
+                // 避免沿用前代模型的高额实测基线把新模型输出预算压成 `max_tokens: 1`。
                 let include_reasoning = !self.provider.excludes_reasoning_history();
                 let full_estimate: u32 = messages
                     .iter()
-                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
-                    .sum();
-                let provider_context = convo.last_context_tokens();
-                let prompt_anchor = if provider_context > 0 {
-                    let tail: u32 = messages
-                        .iter()
-                        .rev()
-                        .take_while(|m| m.role != crate::message::Role::Assistant)
-                        .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
-                        .sum();
-                    provider_context.saturating_add(tail).max(full_estimate)
-                } else {
-                    full_estimate
-                };
+                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning) as u64)
+                    .sum::<u64>()
+                    .saturating_add(tool_defs_est)
+                    .min(u32::MAX as u64) as u32;
+                let prompt_anchor = self
+                    .valid_upstream_prompt_anchor(convo, &messages, wire_window, include_reasoning)
+                    .map_or(full_estimate, |v| {
+                        (v.min(u32::MAX as u64) as u32).max(full_estimate)
+                    });
                 request_options.max_tokens = Some(wire_output_budget_for_prompt(
                     wire_window,
-                    self.chat_options.max_tokens,
+                    declared_budget,
                     prompt_anchor,
                 ));
             }
@@ -4963,6 +4966,7 @@ impl RunningAgent {
                 session_id: self.session_id.as_deref().map(str::to_string),
                 finish_reason,
                 ttft_ms,
+                anchor_stale: false,
             };
             let current_internal_continuation = active_internal_continuation.take();
             let mut assistant_msg =
@@ -8371,6 +8375,181 @@ mod output_budget_tests {
         assert_eq!(input_watermark_budget(100), 75);
         // Unknown window ⇒ 0 (callers treat 0 as "can't gauge").
         assert_eq!(input_watermark_budget(0), 0);
+    }
+
+    #[tokio::test]
+    async fn compacted_and_cross_window_trailing_diagnostic_never_clamps_max_tokens() {
+        use std::sync::{Arc, Mutex};
+
+        use async_trait::async_trait;
+        use futures::stream::BoxStream;
+        use futures::StreamExt;
+
+        use crate::agent::Agent;
+        use crate::event::{AgentCommand, AgentEvent};
+        use crate::message::{CompactionPlan, Conversation, Message, MessageMeta, SessionSnapshot};
+        use crate::provider::{ChatOptions, LlmProvider};
+        use crate::stream::{ProviderError, StreamEvent, TokenUsage};
+        use crate::tool::{ToolDef, ToolRegistry};
+
+        struct CapturingBudgetProvider {
+            ctx_window: u32,
+            effective_max_tokens: u32,
+            seen_max_tokens: Arc<Mutex<Vec<Option<u32>>>>,
+        }
+
+        #[async_trait]
+        impl LlmProvider for CapturingBudgetProvider {
+            fn model_name(&self) -> &str {
+                "capturing"
+            }
+
+            fn context_window(&self) -> u32 {
+                self.ctx_window
+            }
+
+            fn effective_chat_options(&self) -> Option<ChatOptions> {
+                Some(ChatOptions {
+                    max_tokens: Some(self.effective_max_tokens),
+                    ..Default::default()
+                })
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[Message],
+                _tools: &[ToolDef],
+                options: &ChatOptions,
+            ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+                self.seen_max_tokens
+                    .lock()
+                    .unwrap()
+                    .push(options.max_tokens);
+                Ok(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("ok".into()),
+                    StreamEvent::Done { truncated: false },
+                ])
+                .boxed())
+            }
+        }
+
+        let mut convo = Conversation::new();
+        convo.push(Message::system("sys"));
+        convo.push(Message::user("first question"));
+
+        let mut older_assistant = Message::assistant("big answer ".repeat(40), Vec::new());
+        older_assistant.meta = Some(MessageMeta {
+            tokens: TokenUsage {
+                prompt: 700_000,
+                completion: 20_000,
+                cached: 0,
+            },
+            ctx_window: 1_000_000,
+            used_tokens: 720_000,
+            utilization: 0.72,
+            ..Default::default()
+        });
+        convo.push(older_assistant);
+        convo.push(Message::user("follow up"));
+
+        let mut kept_assistant = Message::assistant("keep answer", Vec::new());
+        kept_assistant.meta = Some(MessageMeta {
+            tokens: TokenUsage {
+                prompt: 750_000,
+                completion: 10_000,
+                cached: 0,
+            },
+            ctx_window: 1_000_000,
+            used_tokens: 760_000,
+            utilization: 0.76,
+            ..Default::default()
+        });
+        convo.push(kept_assistant);
+        // 模拟末尾 turn_diagnostic 无 meta 场景：绝不能遮蔽前序压缩压力信号。
+        convo.push(Message::assistant("rate limited diagnostic", Vec::new()));
+
+        assert_eq!(
+            convo.last_measured_meta().map(|m| m.used_tokens),
+            Some(760_000)
+        );
+
+        // 1. 跨窗口切换（1M -> 524K）+ 末尾诊断无 meta + 热替换 effective_chat_options：
+        // 不得沿用旧 760K 上游实测基线把新模型输出预算压成 1，也不能沿用旧 8192 配置。
+        let seen_524k = Arc::new(Mutex::new(Vec::new()));
+        let mut handle_524k = Agent::builder()
+            .provider(Arc::new(CapturingBudgetProvider {
+                ctx_window: 524_288,
+                effective_max_tokens: 65_536,
+                seen_max_tokens: seen_524k.clone(),
+            }))
+            .tools(ToolRegistry::new().mount(&[]))
+            .chat_options(ChatOptions {
+                max_tokens: Some(8_192),
+                ..Default::default()
+            })
+            .resume(SessionSnapshot::from_conversation(&convo))
+            .build()
+            .spawn();
+        handle_524k
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "next question".into(),
+                images: vec![],
+            })
+            .unwrap();
+        while let Some(ev) = handle_524k.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+        handle_524k.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle_524k.task.await;
+        assert_eq!(*seen_524k.lock().unwrap(), vec![Some(65_536)]);
+
+        // 2. 已提交压缩（即使仍在同 1M 窗口）也必须置 anchor_stale 并失效旧 760K 基线。
+        let floor = convo.sacred_floor();
+        let report = convo.apply_plan(
+            CompactionPlan {
+                drain_from: 2,
+                drain_to: 4,
+                summary: Some("compacted summary".into()),
+                rewrites: Vec::new(),
+                resume_note: None,
+            },
+            floor,
+        );
+        assert!(report.committed);
+        assert!(
+            convo.last_measured_meta().is_some_and(|m| m.anchor_stale),
+            "已提交压缩必须将保留下来的最近实测 meta 标为 anchor_stale"
+        );
+
+        let seen_1m = Arc::new(Mutex::new(Vec::new()));
+        let mut handle_1m = Agent::builder()
+            .provider(Arc::new(CapturingBudgetProvider {
+                ctx_window: 1_000_000,
+                effective_max_tokens: 65_536,
+                seen_max_tokens: seen_1m.clone(),
+            }))
+            .tools(ToolRegistry::new().mount(&[]))
+            .resume(SessionSnapshot::from_conversation(&convo))
+            .build()
+            .spawn();
+        handle_1m
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "after compact".into(),
+                images: vec![],
+            })
+            .unwrap();
+        while let Some(ev) = handle_1m.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+        handle_1m.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle_1m.task.await;
+        assert_eq!(*seen_1m.lock().unwrap(), vec![Some(65_536)]);
     }
 }
 

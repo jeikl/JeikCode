@@ -1935,6 +1935,8 @@ export function Chat({
   // 正在拉取某会话历史：用于抑制落地页，避免切到「有内容的会话」时先闪一下落地页。
   const [loading, setLoading] = useState(false);
   const [provider, setProvider] = useState<string | null>(null);
+  const providerRef = useRef<string | null>(provider);
+  providerRef.current = provider;
   const providerPinnedRef = useRef(false);
   const NEW_SESSION_PROVIDER_KEY = '__new__';
   const providerCacheRef = useRef(new Map<string, string>());
@@ -2790,7 +2792,7 @@ export function Chat({
         serverCapsRef.current.includes('explicit_replay'),
       );
       placeReplayUsers(params.loadId, accepted);
-      const insertBeforeMessageId = accepted.before?.messageId;
+      const insertBeforeMessageId = accepted.before?.messageId ?? accepted.before?.toolId;
       for (const frame of accepted.paint) {
         const anchoredFrame = insertBeforeMessageId
           && frame.type !== 'user'
@@ -3264,6 +3266,9 @@ export function Chat({
       token_usage?: SessionTokenUsage | null;
       revision?: number;
       message_count?: number;
+      preferred_model?: string | null;
+      reasoning_effort?: string | null;
+      thinking_budget?: number | null;
     },
     todoEpochAtPull?: number,
   ): { messages: Message[]; keptUnpersistedTail: boolean } {
@@ -3361,8 +3366,21 @@ export function Chat({
         turnOutlineBySessionRef.current.set(sid, mergedTurnsForCatchUp);
         setTurnOutline(mergedTurnsForCatchUp);
       }
-      if (meta.token_usage) {
-        applySessionTokens(sid, clean, meta.token_usage);
+      if (revisionAdvanced) {
+        tokenUsageCacheRef.current.delete(sid);
+      }
+      if (meta.token_usage || revisionAdvanced) {
+        applySessionTokens(sid, clean, meta.token_usage ?? null);
+      }
+      // 对账同步会话级模型与思考参数；绝不碰审批模式，以免全局 Auto 覆盖被单会话元数据覆盖。
+      if (meta.preferred_model) {
+        providerCacheRef.current.set(sid, meta.preferred_model);
+        if (hash) updateSessionCacheMeta(hash, sid, { preferredModel: meta.preferred_model });
+        setProvider(meta.preferred_model);
+        providerPinnedRef.current = true;
+      }
+      if (meta.reasoning_effort !== undefined || meta.thinking_budget !== undefined) {
+        rememberSessionEffort(sid, meta.reasoning_effort ?? null, meta.thinking_budget ?? null);
       }
       // 服务端 board 是清单唯一真值（工具每次执行同步提交），不是滞后的磁盘快照：
       // 运行中同样整表覆盖，空表 = 权威清空（全部完成已关闭 / 已回溯）。
@@ -4096,6 +4114,7 @@ export function Chat({
               localTurnSessionsRef.current.has(sid);
             if (!bgRunning) {
               messageCacheRef.current.delete(sid);
+              tokenUsageCacheRef.current.delete(sid);
               // A deleted/rewritten branch must not survive in the rail cache:
               // its indices point at rows that no longer exist.
               turnOutlineBySessionRef.current.delete(sid);
@@ -4215,10 +4234,15 @@ export function Chat({
                 setSessionBudget(budget);
               }
             } else {
-              // 无会话作用域 = 模型默认强度变了：当前会话自己没有显式覆盖时才跟随，
-              // 否则它的会话级选择优先（下一轮仍按会话元数据生效）。
+              // 无会话作用域 = 某模型默认强度变了：只有当前会话正在使用该模型且无会话覆盖时才跟随，
+              // 避免修改其它模型的默认思考强度时误改当前对话的下拉显示。
               const activeSid = activeIdRef.current;
-              if (!activeSid || !effortCacheRef.current.has(activeSid)) {
+              const activeProvider = activeSid
+                ? (providerCacheRef.current.get(activeSid) ?? providerRef.current)
+                : providerRef.current;
+              const matchesProvider =
+                !event.provider || !activeProvider || activeProvider === event.provider;
+              if (matchesProvider && (!activeSid || !effortCacheRef.current.has(activeSid))) {
                 setSessionEffort(effort);
                 setSessionBudget(budget);
               }
@@ -5171,15 +5195,28 @@ export function Chat({
             }
           }
           if (
-            !effortCacheRef.current.has(loadId) &&
-            (sessionResult.value.reasoning_effort !== undefined ||
-              sessionResult.value.thinking_budget !== undefined)
+            sessionResult.value.reasoning_effort !== undefined ||
+            sessionResult.value.thinking_budget !== undefined
           ) {
             rememberSessionEffort(
               loadId,
               sessionResult.value.reasoning_effort ?? null,
               sessionResult.value.thinking_budget ?? null,
             );
+          } else {
+            // 服务端未配置单会话覆盖，清掉本地 IDB/内存残留锁，恢复跟随模型默认强度。
+            effortCacheRef.current.delete(loadId);
+            const syncHash = projectHashBySessionRef.current.get(loadId) || viewedProjectHashRef.current;
+            if (syncHash) {
+              updateSessionCacheMeta(syncHash, loadId, {
+                reasoningEffort: undefined,
+                thinkingBudget: undefined,
+              });
+            }
+            if (activeIdRef.current === loadId) {
+              setSessionEffort(undefined);
+              setSessionBudget(undefined);
+            }
           }
           // 无论当前会话是否处于实时推流（serverActive），服务端的全局元数据（大纲、总数、偏移）
           // 始终具有权威完整性，必须立刻更新！不能锁在 canvasEmpty / serverActive 门禁内部，
@@ -8493,6 +8530,8 @@ export function Chat({
         }
         messagesRef.current = loaded;
         messageCacheRef.current.set(id, loaded);
+        tokenUsageCacheRef.current.delete(id);
+        applySessionTokens(id, loaded, detail.token_usage ?? null);
         setMessages({ type: 'replace', rows: loaded });
         noteCacheRevision(id, detail.revision);
         setHistoryHint(null);

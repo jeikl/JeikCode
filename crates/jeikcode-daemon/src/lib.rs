@@ -5434,6 +5434,13 @@ pub(crate) fn publish_session_upsert(working_dir: &std::path::Path, session_id: 
     }
 }
 
+/// 按项目桶推送会话行增量快照（编辑/删除/截断/自动命名等已有 bucket 的场景复用）。
+pub(crate) fn publish_session_upsert_in_bucket(project_bucket: &str, session_id: &str) {
+    if let Some(session) = session_row_wire_in_bucket(project_bucket, session_id) {
+        publish_global(GlobalWireEvent::SessionUpsert { session });
+    }
+}
+
 const GLOBAL_EVENTS_CAP: usize = 256;
 
 /// Pre-serialized global event payloads shared (`Arc<str>`) across all SSE `/events`
@@ -10430,6 +10437,30 @@ impl DisplayLogCache {
             }
         }
     }
+
+    fn invalidate_session(&mut self, session_id: &str) {
+        let keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| k.contains(session_id))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(removed.log_len.saturating_add(removed.meta_len));
+            }
+            self.order.retain(|item| item != &key);
+        }
+    }
+}
+
+/// 主动失效指定会话的后端 display 缓存，避免同秒覆写且字节数巧合相同时命中旧记录。
+pub(crate) fn invalidate_display_log_cache(session_id: &str) {
+    if let Ok(mut guard) = display_log_cache_shard(session_id).lock() {
+        guard.invalidate_session(session_id);
+    }
 }
 
 const DISPLAY_CACHE_SHARDS: usize = 16;
@@ -12105,6 +12136,12 @@ async fn append_session_messages(
     // The manager writes UI-only presentation rows into the v4 display log at
     // the anchor turn (or invalidates it itself when the anchor is legacy).
 
+    crate::invalidate_display_log_cache(&session_id);
+    publish_global(GlobalWireEvent::DisplayAppended {
+        session_id: session_id.clone(),
+    });
+    publish_session_upsert_in_bucket(&project_hash, &session_id);
+
     let response = AppendSessionMessagesResponse {
         success: true,
         session_id,
@@ -12268,10 +12305,25 @@ fn repair_session_file(
 ) -> Result<RepairSessionResponse, RepairSessionFailure> {
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(project_hash));
-    repair_session_with_manager(&manager, session_id, apply).map_err(|error| RepairSessionFailure {
-        transcript: transcript_state(&manager, session_id),
-        error,
-    })
+    let response = repair_session_with_manager(&manager, session_id, apply).map_err(|error| {
+        RepairSessionFailure {
+            transcript: transcript_state(&manager, session_id),
+            error,
+        }
+    })?;
+    if response.applied {
+        invalidate_display_log_cache(session_id);
+        if let Ok(snap) = manager.load_snapshot(session_id) {
+            publish_global(GlobalWireEvent::SessionMutated {
+                session_id: session_id.to_string(),
+                revision: snap.cache_epoch,
+            });
+        }
+        publish_global(GlobalWireEvent::DisplayAppended {
+            session_id: session_id.to_string(),
+        });
+    }
+    Ok(response)
 }
 
 #[derive(Debug)]
@@ -13164,6 +13216,8 @@ async fn patch_session_message(
         if !rewritten {
             let _ = manager.invalidate_display(&id);
         }
+        invalidate_display_log_cache(&id);
+        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -13191,6 +13245,7 @@ async fn patch_session_message(
             session_id: id.clone(),
             revision: snapshot.cache_epoch,
         });
+        publish_session_upsert_in_bucket(&bucket, &id);
 
         (
             StatusCode::OK,
@@ -13378,6 +13433,8 @@ async fn delete_session_message(
         if !rewritten {
             let _ = manager.invalidate_display(&id);
         }
+        invalidate_display_log_cache(&id);
+        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -13403,6 +13460,7 @@ async fn delete_session_message(
             session_id: id.clone(),
             revision: snapshot.cache_epoch,
         });
+        publish_session_upsert_in_bucket(&bucket, &id);
 
         (
             StatusCode::OK,
@@ -13575,6 +13633,8 @@ async fn truncate_session(
         if !rewritten {
             let _ = manager.invalidate_display(&id);
         }
+        invalidate_display_log_cache(&id);
+        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -13600,6 +13660,7 @@ async fn truncate_session(
             session_id: id.clone(),
             revision: snapshot.cache_epoch,
         });
+        publish_session_upsert_in_bucket(&bucket, &id);
 
         (
             StatusCode::OK,
@@ -16380,23 +16441,32 @@ pub(crate) fn ensure_v4_display_for_session(
         .map(|stat| stat.turn_id)
         .max()
         .unwrap_or(0);
-    let already_valid = manager
-        .read_display(&loaded.meta.id)
-        .ok()
-        .flatten()
-        .is_some_and(|(meta, records)| {
-            matches!(meta.v, 4 | jeikcode_capabilities::session::DISPLAY_VERSION)
-                && meta.complete
-                && v4_display_covers_completed_user_turns(
+    if let Some((meta, records)) = manager.read_display(&loaded.meta.id).ok().flatten() {
+        let covered = meta.complete
+            && if matches!(meta.v, 4 | jeikcode_capabilities::session::DISPLAY_VERSION) {
+                v4_display_covers_completed_user_turns(
                     &meta,
                     &display_record_ids(&records),
                     &loaded.snapshot.messages,
                     &loaded.meta.turn_stats,
                     snapshot_last_turn,
                 )
-        });
-    if already_valid {
-        return;
+            } else {
+                meta.last_turn_id >= snapshot_last_turn
+                    && display_covers_completed_user_rows(
+                        &records,
+                        &loaded.snapshot.messages,
+                        &loaded.meta.turn_stats,
+                        snapshot_last_turn,
+                    )
+            };
+        if covered {
+            // 若盘面仍是 v2/v3/v4，先就地升版至 v5 并重建索引，避免后续通知被拒或压缩重建丢历史。
+            if meta.v != jeikcode_capabilities::session::DISPLAY_VERSION {
+                let _ = manager.ensure_display_index(&loaded.meta.id);
+            }
+            return;
+        }
     }
     let view = crate::legacy_convert::CatalogSessionView {
         snapshot: loaded.snapshot.clone(),
@@ -16410,6 +16480,24 @@ pub(crate) fn ensure_v4_display_for_session(
         return;
     }
     mint_legacy_message_ids(&mut messages);
+    if let Some(anchor) = messages.iter().position(is_compaction_anchor_message) {
+        if let Ok(turns) = manager.read_transcript_turns(&loaded.meta.id) {
+            let boundary = messages[anchor + 1..]
+                .iter()
+                .find(|message| message.role.eq_ignore_ascii_case("user") && !message.synthetic);
+            let inputs = jeikcode_capabilities::session::inputs::list_global(&loaded.meta.id);
+            let prefix = display_prefix_from_transcript_with_inputs(
+                &turns,
+                &inputs,
+                std::path::Path::new(&loaded.meta.working_dir),
+                boundary.and_then(|message| message.created_at),
+                boundary.map(|message| message.content.as_str()),
+            );
+            messages = splice_compacted_display(messages, prefix);
+            propagate_contiguous_turn_ids(&mut messages);
+            stamp_turn_elapsed_on_last_assistants(&mut messages, &loaded.meta.turn_stats);
+        }
+    }
     let records: Vec<_> = messages
         .iter()
         .enumerate()

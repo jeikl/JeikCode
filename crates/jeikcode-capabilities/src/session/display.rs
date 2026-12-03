@@ -1254,17 +1254,35 @@ impl SessionManager {
         let Some(meta) = read_display_meta_file(&meta_path)? else {
             return Ok(());
         };
-        if meta.v != 4 || !meta.complete {
+        if !meta.complete || !matches!(meta.v, 2 | 3 | 4) {
             return Ok(());
         }
-        let Some((_, records)) = self.read_display(id)? else {
+        let Some((_, mut records)) = self.read_display(id)? else {
             return Ok(());
         };
+        let completed_turns = if meta.completed_turns.is_empty() && meta.v < 4 {
+            let mut turns: Vec<u64> = records
+                .iter()
+                .filter(|record| record.turn_id != 0 && record.turn_id <= meta.last_turn_id)
+                .map(|record| record.turn_id)
+                .collect();
+            turns.sort_unstable();
+            turns.dedup();
+            turns
+        } else {
+            meta.completed_turns.clone()
+        };
+        if meta.v < 4 {
+            for record in &mut records {
+                normalize_v4_record(record);
+            }
+            records = normalize_v4_unanchored_notices(records);
+        }
         self.rewrite_display_rows_with_slices_unlocked(
             id,
             &records,
             meta.last_turn_id,
-            &meta.completed_turns,
+            &completed_turns,
             meta.backfilled,
             &meta.flushed_slice_keys,
         )
@@ -1878,7 +1896,7 @@ impl SessionManager {
         let Some((meta, records)) = self.read_display(id).ok().flatten() else {
             return false;
         };
-        if !matches!(meta.v, 4 | DISPLAY_VERSION) {
+        if !matches!(meta.v, 2 | 3 | 4 | DISPLAY_VERSION) {
             return false;
         }
         let prefix = format!("presentation-{anchor_turn_id}-{request_id}-");
@@ -2103,7 +2121,7 @@ impl SessionManager {
         // An old/future display projection must be rebuilt from the canonical
         // state rather than interpreted with the current coordinate system. v3/v4
         // remain readable for migration/lazy-upgrade.
-        if !meta.complete || !matches!(meta.v, 3 | 4 | DISPLAY_VERSION) {
+        if !meta.complete || !matches!(meta.v, 2 | 3 | 4 | DISPLAY_VERSION) {
             return Ok(None);
         }
         let path = self.display_path(id)?;
@@ -2128,7 +2146,7 @@ impl SessionManager {
                 });
             }
             match serde_json::from_slice::<DisplayRecord>(line) {
-                Ok(mut record) if matches!(record.v, 3 | 4 | DISPLAY_VERSION) => {
+                Ok(mut record) if matches!(record.v, 2 | 3 | 4 | DISPLAY_VERSION) => {
                     if matches!(record.v, 4 | DISPLAY_VERSION) {
                         // v4/v5 seq is the ordering contract: strictly increasing and
                         // mirrored by meta.last_seq.
@@ -3061,5 +3079,69 @@ mod tests {
                 .all(|key| !key.starts_with("t1:")),
             "settled turn slice keys must be pruned"
         );
+    }
+
+    #[test]
+    fn legacy_v2_log_upgrades_lazily_to_v5_without_dropping_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        mgr.write_display_meta(
+            "s-v2",
+            &DisplayMeta {
+                v: 2,
+                complete: true,
+                last_turn_id: 1,
+                ..DisplayMeta::default()
+            },
+        )
+        .unwrap();
+        let mut r1 = record(1, 0, "legacy Q1");
+        r1.v = 2;
+        let mut r2 = record(1, 1, "legacy A1");
+        r2.v = 2;
+        r2.role = "assistant".into();
+        let mut bytes = Vec::new();
+        for row in [&r1, &r2] {
+            serde_json::to_writer(&mut bytes, row).unwrap();
+            bytes.push(b'\n');
+        }
+        mgr.append_jsonl_line_at(
+            "s-v2",
+            &mgr.display_path("s-v2").unwrap(),
+            "display transcript",
+            &bytes,
+        )
+        .unwrap();
+
+        let (meta, rows) = mgr.read_display("s-v2").unwrap().unwrap();
+        assert_eq!(meta.v, 2);
+        assert_eq!(rows.len(), 2);
+
+        let notice = SystemNotice {
+            event_id: "compact-1".into(),
+            part_id: "compact-1:1:notice".into(),
+            kind: NoticeKind::Compaction,
+            severity: NoticeSeverity::Info,
+            status: NoticeStatus::Settled,
+            revision: 1,
+            text: "context compacted".into(),
+            anchor_message_id: None,
+            anchor_part_id: None,
+            turn_id: Some(1),
+            persist: true,
+        };
+        let written = mgr
+            .upsert_display_notice_record(
+                "s-v2",
+                DisplayRecord::from_system_notice("s-v2", 1, &notice),
+            )
+            .unwrap();
+        assert!(written.is_some(), "v2 日志原地升版后不能静默丢弃通知");
+
+        let (upgraded_meta, upgraded_rows) = mgr.read_display("s-v2").unwrap().unwrap();
+        assert_eq!(upgraded_meta.v, DISPLAY_VERSION);
+        assert_eq!(upgraded_rows.len(), 3);
+        assert_eq!(upgraded_meta.last_seq, 3);
+        assert_eq!(upgraded_rows[2].content, "context compacted");
     }
 }

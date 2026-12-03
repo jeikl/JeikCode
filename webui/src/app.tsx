@@ -193,9 +193,14 @@ export function App() {
           event.type === 'session_mutated' ||
           event.type === 'session_deleted' ||
           event.type === 'session_upsert' ||
-          event.type === 'display_appended'
+          event.type === 'display_appended' ||
+          event.type === 'config_reloaded' ||
+          event.type === 'model_config'
         ) {
           invalidateApiGetCache();
+          if (event.type !== 'display_appended') {
+            invalidateBootstrapCache();
+          }
         }
         if (event.type === 'sync') {
           const reconnect = ++globalSyncCountRef.current > 1;
@@ -250,6 +255,39 @@ export function App() {
                 );
               })
               .catch(() => {});
+          }
+          return;
+        }
+        // 跨实例更新/删除：任意端变更会话元数据（标题/模型/思考强度等）或删除会话时同步更新，
+        // 全局覆盖开启时绝不让 session_upsert 里的磁盘 approval_mode 误覆盖全局模式。
+        if (event.type === 'session_upsert') {
+          if (sessionId && event.session.id === sessionId) {
+            setActiveSession((prev) =>
+              prev && prev.id === event.session.id
+                ? { ...event.session, approval_mode: prev.approval_mode }
+                : prev,
+            );
+          }
+          return;
+        }
+        if (event.type === 'model_config') {
+          if (!event.session_id) {
+            window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
+          }
+          if (event.session_id && event.session_id === sessionId) {
+            setActiveSession((prev) => {
+              if (!prev || prev.id !== event.session_id) return prev;
+              return {
+                ...prev,
+                ...(event.provider ? { preferred_model: event.provider } : {}),
+                ...(event.effort
+                  ? {
+                      reasoning_effort: event.effort.reasoning_effort ?? null,
+                      thinking_budget: event.effort.thinking_budget ?? null,
+                    }
+                  : {}),
+              };
+            });
           }
           return;
         }

@@ -735,7 +735,12 @@ export function ModelSelector({
         budgetVal ?? null,
         clearBudget,
         sessionId,
-      ).catch((err) => {
+      ).then((res) => {
+        if (reqSeq !== effortRequestSeqRef.current) return;
+        if (res?.deferred) {
+          showToast(t('cmd.model.deferred'), 'warning');
+        }
+      }).catch((err) => {
         if (reqSeq !== effortRequestSeqRef.current) return;
         setEffortOverride(prevEffort);
         setBudgetOverride(prevBudget);

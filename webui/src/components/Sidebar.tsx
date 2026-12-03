@@ -944,6 +944,39 @@ export function Sidebar({
         });
         return;
       }
+      if (event.type === 'model_config') {
+        if (!event.session_id) return;
+        const applyModelPatch = (s: SessionMetaWithProject): SessionMetaWithProject => {
+          if (s.id !== event.session_id) return s;
+          return {
+            ...s,
+            ...(event.provider ? { preferred_model: event.provider } : {}),
+            ...(event.effort
+              ? {
+                  reasoning_effort: event.effort.reasoning_effort ?? null,
+                  thinking_budget: event.effort.thinking_budget ?? null,
+                }
+              : {}),
+          };
+        };
+        setSessions((cur) => cur.map(applyModelPatch));
+        setProjectSessionsMap((prev) => {
+          let changed = false;
+          const next: typeof prev = {};
+          for (const [hash, list] of Object.entries(prev)) {
+            let listChanged = false;
+            const updated = list.map((s) => {
+              const patched = applyModelPatch(s);
+              if (patched !== s) listChanged = true;
+              return patched;
+            });
+            if (listChanged) changed = true;
+            next[hash] = updated;
+          }
+          return changed ? next : prev;
+        });
+        return;
+      }
       if (event.type === 'session_deleted') {
         const removed = new Set([event.session_id]);
         setSessions((cur) => removeSessionRows(cur, removed));

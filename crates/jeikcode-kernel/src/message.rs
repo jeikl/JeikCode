@@ -158,6 +158,10 @@ pub struct MessageMeta {
     /// `None` if unavailable or from an older snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
+    /// 该条助手元数据的 `tokens.prompt` / `used_tokens` 是否已因压缩而按比例缩放，
+    /// 不再代表当前发送前缀的真实上游计数；直到下一轮收到新回复为止。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anchor_stale: bool,
 }
 
 /// 持久化到会话消息上的结构化系统通知元数据，使快照回放、`DisplayHook` 与实时事件
@@ -1188,17 +1192,22 @@ impl Conversation {
         }
     }
 
+    /// 返回最近一条携带有效统计元数据 `meta` 的助手消息引用（自动跳过仅有文本、无统计的诊断行）。
+    pub fn last_measured_meta(&self) -> Option<&MessageMeta> {
+        self.messages
+            .iter()
+            .rev()
+            .filter(|m| m.role == Role::Assistant)
+            .find_map(|m| m.meta.as_ref())
+    }
+
     /// `(context_window, used_tokens, utilization)` from the MOST RECENT assistant
     /// message's recorded `meta` — the provider's last usage report. `(0, 0, 0.0)` when no
     /// assistant turn has been recorded yet (e.g. the first request). The same source the
     /// compaction trigger reads; exposed so a `pre_request` hook can project live context
     /// pressure to the model (e.g. a status reminder) via [`TurnCtx`](crate::hook::TurnCtx).
     pub fn last_pressure(&self) -> (u32, u32, f32) {
-        self.messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Assistant)
-            .and_then(|m| m.meta.as_ref())
+        self.last_measured_meta()
             .map(|meta| (meta.ctx_window, meta.used_tokens, meta.utilization))
             .unwrap_or((0, 0, 0.0))
     }
@@ -1213,11 +1222,7 @@ impl Conversation {
     /// clamp wants THIS figure: `max_tokens` must leave room for the whole next
     /// prompt, including that already-generated assistant text.
     pub fn last_context_tokens(&self) -> u32 {
-        self.messages
-            .iter()
-            .rev()
-            .filter(|m| m.role == Role::Assistant)
-            .find_map(|m| m.meta.as_ref())
+        self.last_measured_meta()
             .map(|meta| meta.tokens.prompt.saturating_add(meta.tokens.completion))
             .unwrap_or(0)
     }
@@ -1368,12 +1373,13 @@ impl Conversation {
                 if let Some(meta) = candidate
                     .iter_mut()
                     .rev()
-                    .find(|m| m.role == Role::Assistant)
-                    .and_then(|m| m.meta.as_mut())
+                    .filter(|m| m.role == Role::Assistant)
+                    .find_map(|m| m.meta.as_mut())
                 {
                     meta.utilization = (meta.utilization as f64 * ratio) as f32;
                     meta.used_tokens = (meta.used_tokens as f64 * ratio).round() as u32;
                     meta.tokens.prompt = (meta.tokens.prompt as f64 * ratio).round() as u32;
+                    meta.anchor_stale = true;
                 }
             }
             let epoch_after = epoch_before + 1;
@@ -2154,6 +2160,7 @@ mod tests {
             session_id: Some("sess-1".into()),
             finish_reason: "stop".into(),
             ttft_ms: Some(42),
+            anchor_stale: false,
         });
         with_meta.reasoning = Some("thinking…".to_string());
         c.push(with_meta);

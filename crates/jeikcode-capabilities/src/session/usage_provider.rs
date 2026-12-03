@@ -37,6 +37,10 @@ impl LlmProvider for UsageRecordingProvider {
         self.inner.excludes_reasoning_history()
     }
 
+    fn effective_chat_options(&self) -> Option<ChatOptions> {
+        self.inner.effective_chat_options()
+    }
+
     fn provider_scope(&self) -> String {
         self.inner.provider_scope()
     }
