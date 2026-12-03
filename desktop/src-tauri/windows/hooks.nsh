@@ -103,11 +103,19 @@
   !insertmacro KILL_INSTDIR_CHILDREN
 !macroend
 
-!macro NSIS_HOOK_UNINSTALL
-  ; 仅精确移出 $INSTDIR 与 $INSTDIR\resources，不触碰其他用户 PATH 条目
-  !insertmacro UPDATE_USER_PATH "remove"
-  ; Clean up desktop shortcut
-  Delete "$DESKTOP\${PRODUCTNAME}.lnk"
-  ; Refresh shell icon cache
-  System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+!macro NSIS_HOOK_POSTUNINSTALL
+  ; Tauri v2 仅调用 PREUNINSTALL/POSTUNINSTALL（不调用 NSIS_HOOK_UNINSTALL），
+  ; 且其内置 Section Uninstall 已在 $UpdateMode <> 1 时清理 HKCU\...\Run\${PRODUCTNAME}。
+  ; 这里跳过 /UPDATE 升级路径，避免覆盖安装期间误删用户 PATH、桌面快捷方式或启动项状态。
+  ${If} $UpdateMode <> 1
+    ; 仅精确移出 $INSTDIR 与 $INSTDIR\resources，不触碰其他用户 PATH 条目
+    !insertmacro UPDATE_USER_PATH "remove"
+    ; 清理旧版 auto-launch 0.6.0 或任务管理器留下的启动项覆盖记录
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "${PRODUCTNAME}"
+    ClearErrors
+    ; Clean up desktop shortcut
+    Delete "$DESKTOP\${PRODUCTNAME}.lnk"
+    ; Refresh shell icon cache
+    System::Call 'shell32.dll::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  ${EndIf}
 !macroend
