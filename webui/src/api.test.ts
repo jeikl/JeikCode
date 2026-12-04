@@ -1055,3 +1055,27 @@ test('revealInFileExplorerWithFallback falls back on remote hosts and SSH unavai
   assert.equal(revealed, 1);
   assert.equal(sshFallback, 1);
 });
+
+
+test('user input transports images in flat and batch responses', async () => {
+  const bodies: any[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response('{"accepted":true}', { status: 200 });
+  }) as typeof fetch;
+  try {
+    const { postChatUserInput, postLiveUserInput } = await import('./api.ts');
+    const image = { media_type: 'image/png', data: 'QUJD' };
+    await postChatUserInput('session-1', { request_id: 1, declined: false, selected: [], text: 'look', images: [image] });
+    await postLiveUserInput({ request_id: 2, responses: [
+      { declined: false, selected: [], text: null, images: [image] },
+      { declined: false, selected: [], text: 'text only' },
+    ] });
+    assert.deepEqual(bodies[0].images, [image]);
+    assert.deepEqual(bodies[1].responses[0].images, [image]);
+    assert.equal(bodies[1].responses[1].images, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

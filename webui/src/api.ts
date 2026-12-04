@@ -3593,6 +3593,7 @@ export interface UserInputResponseBody {
   declined: boolean;
   selected: string[];
   text: string | null;
+  images?: ImageData[];
 }
 
 export interface UserInputRequestEvent {

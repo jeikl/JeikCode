@@ -5783,6 +5783,23 @@ impl RunningAgent {
                 loop_calls.sort();
                 ToolLoopFingerprint { calls: loop_calls }
             });
+            // VISION: surface any images this batch's tools produced to the model via a
+            // SINGLE follow-up user message (collected above). Pushed AFTER all
+            // tool_results so the assistant's tool_calls stay contiguous (API-valid),
+            // BEFORE `on_turn_progress` / `on_turn_checkpoint` so mid-turn inflight
+            // snapshots retain the images alongside the tool outputs, and ONLY when
+            // the batch is not terminating via cancel or policy denial (so
+            // `backfill_cancelled_tool_results` never appends `(cancelled)` after
+            // this user message). `synthetic_user_with_images` marks it synthetic
+            // so `sacred_floor` never mistakes it for the real task prompt.
+            let batch_terminating =
+                cancelled_during_batch || cancel.is_cancelled() || policy_denied;
+            if !turn_images.is_empty() && !batch_terminating {
+                convo.push(Message::synthetic_user_with_images(
+                    "[Images returned by the tool calls above are attached for you to view.]",
+                    std::mem::take(&mut turn_images),
+                ));
+            }
             self.hooks.on_turn_progress(convo).await;
             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
             // ── Cancel during the batch: close batch + roll back the turn ──
@@ -5832,18 +5849,6 @@ impl RunningAgent {
                 self.finish_turn(convo, StopReason::PolicyDenied, &turn_ctx)
                     .await;
                 return;
-            }
-            // VISION: surface any images this batch's tools produced to the model via a
-            // SINGLE follow-up user message (collected above). Pushed AFTER all
-            // tool_results so the assistant's tool_calls stay contiguous (API-valid),
-            // and BEFORE the next round's model call so the model sees the pictures.
-            // `synthetic_user_with_images` marks it synthetic so `sacred_floor` never
-            // mistakes it for the real task prompt.
-            if !turn_images.is_empty() {
-                convo.push(Message::synthetic_user_with_images(
-                    "[Images returned by the tool calls above are attached for you to view.]",
-                    std::mem::take(&mut turn_images),
-                ));
             }
             // Enforce only after every ToolResult has been emitted/stored and any
             // batch has been closed. This preserves provider pairing and UI event

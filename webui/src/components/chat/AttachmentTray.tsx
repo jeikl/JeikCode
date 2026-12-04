@@ -5,9 +5,11 @@ import { MsgImage } from './ImageLightbox';
 export function AttachmentTray({
   attach,
   onRemove,
+  disabled = false,
 }: {
   attach: PendingAttach[];
   onRemove: (id: string) => void;
+  disabled?: boolean;
 }) {
   const t = useT();
   if (attach.length === 0) return null;
@@ -24,7 +26,9 @@ export function AttachmentTray({
             </>
           )}
           <button
+            type="button"
             class="input-thumb-remove"
+            disabled={disabled}
             onClick={() => onRemove(item.id)}
             title={item.kind === 'image' ? t('attach.removeImage') : t('attach.removeFile')}
             aria-label={item.kind === 'image' ? t('attach.removeImage') : t('attach.removeFile')}
