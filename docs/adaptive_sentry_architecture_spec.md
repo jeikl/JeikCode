@@ -1,6 +1,6 @@
 # 《Adaptive-Sentry 2.0：基于现代操作系统中断模型、代际封盘与双重状态投射的 Coding Agent 长程调度与并发仲裁架构方案》
 
-> **基线对齐**：已对齐最新 `origin/beta`（`dee2eadd4`，含 `v7.5.5` 全量改动），文中全部源码行号锚点均已在 `dee2eadd4` 上实查校验。
+> **基线对齐**：分支基线已对齐最新 `origin/beta`（`60db5f24d`，含 `v7.5.6-beta.7` 及 `ollama.rs` 移除清理）；文中源码行号主锚点核校于 `dee2eadd4`（对齐最新 `beta` 后个别高频改动文件如 `agent.rs`、`daemon/lib.rs` 存在约几十行顺延偏移，编码定位请以符号名为准）。
 
 ---
 
@@ -130,8 +130,8 @@ flowchart TD
 
 #### 右侧任务管理看板的双分类视图与交互：
 看板右侧明确区分两种语义与生命周期截然不同的任务标签，避免用户心智混淆：
-1. **`前台任务(最多60分钟)：`**（由命令运行满 20 秒被动升级的可控前台命令）：隶属当前 Turn 承诺，受 4 分钟巡检脉冲与 60 分钟硬上限约束；若触发整轮对话停止或连接中断，将随当前 Turn 一并终止清理。
-2. **`后台任务（主动停止）：`**（显式传入 `background: true` 主动启动的常驻任务，如开发服务器）：脱离当前 Turn 长期存活于会话（含匿名无 `user` 会话），无 60 分钟硬强杀与 4 分钟唤醒脉冲，直到用户/模型手动停止或 Daemon 进程退出。
+1. **`前台任务(最多60分钟)：`**（由命令运行满 20 秒被动升级的可控前台命令；标签上限随配置 `max_timeout_secs` 动态插值，默认 60 分钟）：隶属当前 Turn 承诺，受 `2m→4m` 梯度巡检脉冲（延迟期随时可被结果中断）与可配置硬上限约束；若触发整轮对话停止或连接中断，将随当前 Turn 一并终止清理。
+2. **`后台任务（主动停止）：`**（显式传入 `background: true` 主动启动的常驻任务，如开发服务器）：脱离当前 Turn 长期存活于会话（含匿名无 `user` 会话），无 60 分钟硬强杀与阶段唤醒脉冲，直到用户/模型手动停止或 Daemon 进程退出。
 
 每个任务胶囊均提供两项零 Token 物理交互：
 1. **[👁 实时日志 (View Log)] 按钮**：
@@ -284,9 +284,13 @@ if (isSystemEvent) {
 
 #### 4. 🔵 蓝色系：阶段健康巡检卡（Progress Pulse Card）
 * **视觉色彩**：科技靛青蓝（`border-sky-500/30`, `bg-sky-950/20`）
-* 仅显示一条极细的高级折叠条：`🔵 后台任务进度同步: cargo build [410/520] (已运行 11m)`，点击可展开 5 行最新进度，低调不抢占主视觉。
+* 仅显示一条极细的高级折叠条：`🔵 后台任务进度同步: cargo build [410/520] (已运行 6m20s)`，点击可展开 5 行最新进度，低调不抢占主视觉。
 
-#### 5. 卡片与日志抽屉深度联动（零 Token 消耗）
+#### 5. ⚡ 警示紫红系：外部强制中止卡（External Kill Card）
+* **视觉色彩**：琥珀紫红边框（`border-fuchsia-500/30`, `bg-fuchsia-950/20`）
+* 命中无内部取消标记但进程被 OS/杀毒软件/任务管理器强杀的场景时渲染：`⚡ 系统事件 · 任务疑似被外部强制中止 (Signal / Exit 0xC000013A)`，区别于业务报错和用户手停，引导核对日志后再决定是否恢复。
+
+#### 6. 卡片与日志抽屉深度联动（零 Token 消耗）
 在各色事件卡片底部均标配 **`[👁 查看完整日志]`** 动作按钮。用户点击后直接在 WebUI 侧边滑出日志抽屉流式调阅，**完全不打扰大模型，不消耗任何 API Token**！
 
 ---
@@ -313,9 +317,21 @@ if (isSystemEvent) {
 * **磁盘截断与内存单调逻辑游标解耦**：
   * **复用现成滚动截断**：沿用 [bash_log.rs:L105](../crates/jeikcode-capabilities/src/tools/bash_log.rs#L105) 单文件 `10 MB` / `2000 行` 截断规则（前 `50` 行启动头 + 最新 `1950` 行）；
   * **增量计算结构（微改造）**：在现成 `BackgroundLogWriter` 中补 `total_lines_emitted: u64`，并直接复用 `LiveBash` 现成内存环形日志缓冲（[bash_runtime.rs:L62-L70](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L62-L70) `push_log_line` / `tail_logs`）配合消费游标 `last_reported_line: u64`。每次巡检/停机直接取 `delta = total_lines_emitted - last_reported_line` 并切片最新 `5` 行或尾窗（单周期超 `2000` 行则标注溢出提示），彻底免疫磁盘重写导致的物理行号错乱；
-* **直接抽出复用现成 `drain_pipes` + 流式解码**：从 [bash.rs:L1016-L1054](../crates/jeikcode-capabilities/src/tools/bash.rs#L1016-L1054) 抽出现成 **`2 秒超时 drain_pipes` + [bash.rs:L3016](../crates/jeikcode-capabilities/src/tools/bash.rs#L3016) `decode_stream_chunk(..., &[], true)` 尾刷** 为共享 helper；后台任务在 `child.wait()` 退出或被 `kill` 后**必须直接调用同一函数**完成排空落盘，再调 `BackgroundLogWriter` 新增盖戳方法追加 `[⏹ 已停止]` / `[⏰ 已超时]` 并固化最终 `incremental_tail`。
+* **直接抽出复用现成 `drain_pipes` + 流式解码**：从 [bash.rs:L1016-L1054](../crates/jeikcode-capabilities/src/tools/bash.rs#L1016-L1054) 抽出现成 **`2 秒超时 drain_pipes` + [bash.rs:L3016](../crates/jeikcode-capabilities/src/tools/bash.rs#L3016) `decode_stream_chunk(..., &[], true)` 尾刷** 为共享 helper；后台任务在 `child.wait()` 退出或被 `kill` 后**必须直接调用同一函数**完成排空落盘，再调 `BackgroundLogWriter` 新增盖戳方法追加 `[⏹ 已停止]` / `[⏰ 已超时]` / `[⚡ 外部中止]` 并固化最终 `incremental_tail`。
 
-#### 3. 异步看门清洁工与三级防误杀免疫机制
+#### 3. OS 级进程树事件监听、外部强杀精准归因与防脱管补强
+针对“后台任务被任务管理器/杀毒软件/其他进程外部强杀，或异常退出码退出”的场景，系统确立**“内核实时等待 + 进程树活体补强 + 发送瞬间对账”**三层防护：
+1. **底层默认具备毫秒级 OS 退出监听（无需轮询）**：无论是 `PromotedForeground` 还是 `DetachedService`，现行代码已为每个任务在独立 `tokio::spawn` 中持有 `child.wait()`（[bash.rs:L694](../crates/jeikcode-capabilities/src/tools/bash.rs#L694)、[L1250](../crates/jeikcode-capabilities/src/tools/bash.rs#L1250)，Windows 对应 `WaitForSingleObject`，Unix 对应 `waitpid`）。一旦任务在外部被 `taskkill` / 任务管理器 / 杀软 / `kill -9` / OOM 强杀，或自身以非 `0` 错误码退出，内核都会毫秒级唤醒 `wait()` 返回 `ExitStatus`，立刻执行 2 秒排空盖戳并向 `TaskCoordinator` 投递中断（同时修复现行 `background: true` 仅 `!st.success()` 才建警报的缺口，让正常 `Exit 0` 与异常退出全量纳入中断闭环）。
+2. **退出归因四象限判定（杜绝外部强杀误判为代码崩溃重跑）**：后台监控协程退出时按内部控制标志与 OS `ExitStatus` 精确分类归因：
+   - `InternalUserStop`（内部 `task_ctl` / UI 点停触发取消令牌） $\rightarrow$ 按 3.3 推送**用户手动终止**中断，尊重意图不重试；
+   - `HardTimeout`（命中 `max_timeout_secs` 强杀） $\rightarrow$ 推送**硬超时强杀**中断；
+   - `ExternalKillOrSignal`（无内部取消标记，且命中 Unix `signal()` 或 Windows NTSTATUS 异常终止码如 `0xC000013A` / `>= 0xC000_0000`） $\rightarrow$ 明确标注 **`疑似被外部进程/系统信号强杀`**，提醒模型查核日志现场并先确认原因，禁止无脑原地自动重跑；而 Windows 下常见的歧义退出码 `1` 默认保守归入 `CommandErrorExit(1)`（详见第 9.1 节裁定 1）；
+   - `CommandErrorExit(code)` / `NormalExit(0)` $\rightarrow$ 常规报错失败卡或成功完成卡。
+3. **进程树（Job Object / PGID）活体探针补强 & `state_mutex` 单一状态迁移除重**：
+   - 针对“外层 Wrapper Shell 侥幸未退但内部工作载荷已被其他软件杀掉”或极端管道脱管，在复用 [JobHandle::cpu_and_io()](../crates/jeikcode-capabilities/src/process_utils.rs#L191) 同源 Win32 查询上顺带增加 **`JobHandle::active_processes()`**（Unix 侧执行 `killpg(pgid, 0)`），在阶段巡检与发送瞬间 `<back_process>` 两处校验进程树是否真实存活；
+   - **0 新锁、0 散落标志位防重复发卡**：直接在 `TaskCoordinator.state_mutex` 内维护任务生命周期态 `LiveState { Running, DrainingExit }` 并提供唯一原子入口 `claim_task_exit(task_id) -> bool`。无论 `child.wait()` 正常唤醒，还是发送探针提前发现树归零，**谁先抢到 `Running -> DrainingExit` 迁移，谁才是该任务终止中断卡的唯一合法签发者**（彻底杜绝在 2 秒 `drain_pipes` 排空窗口内监控协程与探针并发撞车连发两张卡）；同时 `<back_process>` 只枚举仍处于 `Running` 的任务，已被探针或退出协程接管的任务瞬间从存活清单中消失。
+
+#### 4. 异步看门清洁工与三级防误杀免疫机制
 清洁工执行低优先级异步清理时遵守三级活体判定（全过才可按 LRU 淘汰）：
 1. **OS PID 活体探测**：Windows 调用 `OpenProcess` / Unix 调用 `kill(pid, 0)`，进程树存活则 100% 豁免；
 2. **会话租约校验**：任务仍注册于活跃 `AppState` 会话状态表中则豁免；
@@ -323,7 +339,7 @@ if (isSystemEvent) {
 
 ---
 
-### 支柱 2：初审防死循环 + 4分钟缓存保活阶梯 + 60分钟硬上限
+### 支柱 2：初审防死循环 + 梯度缓存保活（20s→2m→4m 封顶）+ 60分钟硬上限
 
 ```mermaid
 stateDiagram-v2
@@ -349,18 +365,14 @@ stateDiagram-v2
     Parallel_Work --> Interruption_Catch: 后台任务任意时刻跑完 -> 任意前台工具交卷时刻代际合并返回
     
     state Deep_Sleep_Timeline {
-        [*] --> Stage_3m: 3 分钟 (Δ2m40s)
-        Stage_3m --> Stage_7m: 7 分钟 (Δ4m00s)
-        Stage_7m --> Stage_11m: 11 分钟 (Δ4m00s)
-        Stage_11m --> Stage_15m: 15 分钟 (Δ4m00s)
-        Stage_15m --> Stage_19m: 19 分钟 (Δ4m00s)
-        Stage_19m --> Stage_23m: 23 分钟 (Δ4m00s)
-        Stage_23m --> Stage_27m: 27 分钟 (Δ4m00s)
-        Stage_27m --> Stage_Subsequent: ... 每 4m 脉冲 (Δt <= 240s < 5m TTL，留足 60s 安全冗余)
+        [*] --> Stage_2m20s: 首检 +2 分钟 (累计约 2m20s)
+        Stage_2m20s --> Stage_6m20s: 二检 +4 分钟 (Δ4m00s 封顶)
+        Stage_6m20s --> Stage_10m20s: 三检 +4 分钟 (Δ4m00s)
+        Stage_10m20s --> Stage_Subsequent: ... 后续恒定每 4m 脉冲 (Δt <= 240s < 5m TTL，留足 60s 冗余)
         Stage_Subsequent --> Stage_58m: 58 分钟 (临界预警)
     }
 
-    Held_Turn_Wait --> Deep_Sleep_Timeline
+    Held_Turn_Wait --> Deep_Sleep_Timeline: 巡检间隔仅作保底（延迟期内随时可被结果打断通知）
     Deep_Sleep_Timeline --> Evidence_Review: 阶梯保活检查点到达
     
     state Evidence_Review {
@@ -382,19 +394,27 @@ stateDiagram-v2
   - **一旦模型决定停止工具调用并输出阶段性回复（触发 `StopReason::Stopped`），无论其之前是否显式调用过 `task_ctl(action="confirm_promote")`，只要本 Turn 仍有活跃的 `PromotedForeground` 任务，调度框架即在 Turn 收尾检查点自动透明拦截并转入 `held_turn` 挂起（与现有拦截 Stop 注入 Todo 提醒同源）**；
   - **核心协议铁律——绝不系统伪造 `tool_call_id`**：框架的自动拦截提升**完全对模型透明、纯状态机挂起**，绝不私自向对话历史插入系统捏造的工具调用 ID（避免上游 Provider 不承认伪造 ID 导致协议报错或签名失效）；因此任务完成或中断唤醒时，会话中只出现纯净的 `Role::User` `<system-event>` 中断卡，紧接在模型的上一轮回复之后！
 
-#### 2. 4 分钟保活阶梯与上游 Prompt Cache 续期（60s 安全冗余）
+#### 2. 梯度上升缓存保活阶梯（`20s → 2m → 4m` 封顶）与可随时抢占机制
 * 主流大模型服务商（Anthropic Claude、DeepSeek）的 Prompt Cache TTL 严格为 **5 分钟（300 秒）**；
-* 设定步长上限为 **4 分钟（240 秒）**：留出整整 **60 秒安全冗余裕量**，彻底免疫网络重传与排队延迟；
-* 检查点阵列（纯整数分钟）：`[ 20s, 3m, 7m, 11m, 15m, 19m, 23m, 27m, 31m, 35m, 39m, 43m, 47m, 51m, 55m, 58m ]`；
+* **梯度上升、最大步长 4 分钟（`240s`）封顶**：命令在 `20s` 退让转入后台后，阶段巡检采用**`2 分钟（120s） → 4 分钟（240s） → 4 分钟 → ...`**的梯度间隔设计：
+  - **首轮 2 分钟快检**：从 `20s` 退让（或无新交互起算）经过 `2 分钟` 触发第 1 次健康巡检（累计约 `2m20s`），兼顾更快发现前 2 分钟暴露的报错/阻塞，同时远早于 5m TTL；
+  - **次轮起锁定 4 分钟（`240s`）上限**：首检之后步长升至封顶值 `4 分钟` 并恒定保持每 `4 分钟` 一次（即约 `20s → 2m20s → 6m20s → 10m20s → 14m20s → ... → 54m20s → 58m 预警`），相对 `300s` TTL 始终留出 **60 秒安全冗余裕量**，彻底免疫网络重传与排队延迟；
+* **延迟期非阻塞、可随时被结果立即中断通知**：`2 分钟` / `4 分钟` **仅仅是无事件时的保底巡检间隔，绝非强等计时**。在这 2 分钟或 4 分钟倒计时窗口内的任意 1 毫秒，只要任意后台任务跑完/失败退出、外部强杀，或有其它工具结果落定并进入中断邮箱，`GlobalPulseScheduler` 会立刻被打断：任务结果秒级触发 `<system-event>` 中断通知（不空等到巡检周期结束），且真实 API 交互会立即刷新计时器；
 * 检查点到达时注入**脱水增量快照（Delta Snapshot）**（包含规模统计 `+420行` 与末尾 5 行进度条），单次仅消耗 ~50 Tokens（约 $0.03），避免了 100K 上下文重新 Prefill 的 $0.375 惩罚与 10 秒卡顿。
 * *体征约束声明*：对于 `sleep 300` 或网络阻塞类命令，后台期出现 `0 IO / 0 吞吐` 属于完全正常的状态；内核只负责如实上报真实体征给模型判断，**绝不因“0 吞吐”擅自绕过模型直接强杀**。
 
-#### 3. 可配置硬上限（默认 60 分钟）与动态 120 秒临界预警
-* **配置复用与默认值升级**：`PromotedForeground` 硬超时直接复用 `~/.jeikcode/config.toml` 中现有的 **`[tools.bash] max_timeout_secs`**（[config/mod.rs:L139](../crates/jeikcode-config/src/config/mod.rs#L141)、[bash.rs:L56-58](../crates/jeikcode-capabilities/src/tools/bash.rs#L56-L58)），默认值由 `1800` 调整为 **`3600` 秒（60 分钟）**，支持用户在配置文件自由调大或调小（`hard_limit = bash_cfg.max_timeout_secs.max(1)`）；
-* **动态预警联动公式**：绝不写死 `3480s`，统一按配置动态计算：
-  - 若 `hard_limit > 180`：设定 **`warning_at = hard_limit.saturating_sub(120)`**（例如默认 `3600s` 时为 58 分钟；配 `7200s` 时自动在第 118 分钟预警），距强杀剩余 `120` 秒时推送高优先级预警；
+#### 3. 配置文件可配硬上限（默认 `3600s` = 60 分钟）与动态 120 秒临界预警
+* **原生配置热生效 + 默认值升级**：完全可配置！`PromotedForeground` 硬上限直接复用 `~/.jeikcode/config.toml` 中现有的 **`[tools.bash] max_timeout_secs`**（[config/mod.rs:L141-L180](../crates/jeikcode-config/src/config/mod.rs#L141-L180)、[bash.rs:L43-L58](../crates/jeikcode-capabilities/src/tools/bash.rs#L43-L58) `resolve_bash_timeout_config()`），默认由 `1800` 升至 **`3600` 秒（60 分钟）**：
+  ```toml
+  # ~/.jeikcode/config.toml
+  [tools.bash]
+  max_timeout_secs = 3600 # 默认 60 分钟，可自由改大/改小（如 1800=30分钟、7200=120分钟）；每次启动命令实时读取生效
+  ```
+* **单任务创建时锁定 + 调度与 UI 全链路动态插值**：
+  - 每次执行命令通过 `command_max_timeout_secs()` 实时读取当前配置，并将 `hard_limit_secs = max_timeout_secs.max(1)` 随任务记录绑定进 `TrackedTask` 与 `TaskView`（改配置立即对后续新命令生效，且已跑中的任务进度条不会中途跳变）；
+  - 若 `hard_limit > 180`：自动设定 **`warning_at = hard_limit.saturating_sub(120)`**（默认 `3600s` 时第 58 分钟预警；配 `7200s` 时自动在第 118 分钟预警），距强杀剩余 `120` 秒时推送高优先级预警；
   - 若用户在测试或特殊场景下将 `max_timeout_secs` 设为 `< 20` 秒，硬超时将自然先于 20 秒升后台门禁触发退出；
-  - 看板分区标题、20s 小尾巴与 6.4 预警文案中的分钟/小时上限**全部根据实际配置 `max_timeout_secs` 动态插值渲染**（默认呈现 `60分钟` / `58分钟`）。
+  - 看板分区标题（如“前台任务(最多N分钟)：”）、任务胶囊 `/Nm` 分母、20s 小尾巴与 6.4 预警文案**全部依据配置或任务自身的 `hard_limit_secs` 动态插值渲染**，绝不写死 `60分钟` / `3480s`。
 
 #### 4. 统一子进程调度模型与软延迟支持
 * 底层调度对一切命令行（常规构建、`sleep 300` 延时、脚本轮询等）采用统一 OS 子进程语义，无需区分命令类型的额外开关参数；
@@ -402,13 +422,13 @@ stateDiagram-v2
 
 #### 5. 非交互管道契约与阻塞处置策略（Kill & Rerun）
 * **纯非交互单向管道契约**：`bash` 启动的子进程采用纯非交互输入管道与单向落盘日志流模型，`task_ctl` 专注运行期 `kill` / `confirm_promote` / `list` 控制，不向无 PTY 提示符同步的普通后台子进程写入任意 `stdin` 字符串；
-* **交互阻塞实时判定与止损**：`bash` 工具提示词引导模型默认附带非交互参数（如 `-y` / `--yes` / `--non-interactive` / `CI=true` / 输入重定向）。在 0~20s 窗口内若命中 `detect_interactive_prompt_or_tui`（全屏 TUI 或末尾交互询问 + 0 CPU）直接强杀树报错；若进入后台后在 20s 初审或 4m 巡检快照中看到停留在 `[y/N]` / 密码询问 / TUI 菜单，模型应立刻调用 `task_ctl(action="kill", task_id=..., reason="Blocked on interactive prompt")` 止损并改用非交互参数重新执行。
+* **交互阻塞实时判定与止损**：`bash` 工具提示词引导模型默认附带非交互参数（如 `-y` / `--yes` / `--non-interactive` / `CI=true` / 输入重定向）。在 0~20s 窗口内若命中 `detect_interactive_prompt_or_tui`（全屏 TUI 或末尾交互询问 + 0 CPU）直接强杀树报错；若进入后台后在 20s 初审或阶段巡检快照中看到停留在 `[y/N]` / 密码询问 / TUI 菜单，模型应立刻调用 `task_ctl(action="kill", task_id=..., reason="Blocked on interactive prompt")` 止损并改用非交互参数重新执行。
 
 #### 6. 上线后运行判定思路：`bash` 分流、`task_ctl` 契约与体征升级复用
 为确保编码实现改动量最小且上线后运行行为完全确定，各关键分支执行以下显式判定逻辑：
 
 1. **`bash` 工具上线执行分流判定（`bash.rs`）**：
-   * **`background == true`（主动常驻分流）**：先观察 `settle_secs`（默认 3s）。若 settle 期内早退则复用共享 2s `drain_pipes` 即时返回；若到期仍存活，则调用 `BackgroundLogWriter::create`，以 `TaskKind::DetachedService` 注册到升级后的 `BashRuntimeState`（挂载于 Daemon `AppState`），返回带 `PID / 端口探活 / Log Path` 的启动成功消息（**不写入 `TaskCoordinator.active_promoted`，豁免 4m/动态预警/`hard_limit`、整轮 Stop 与 Daemon 看门狗**）。任务后续任何时候退出均产出完结事件（有客户端在线且处于活跃态/下轮前入队通知；无活跃客户端则仅写 `pending_stop_closure` 落盘，不触发大模型调用）。
+   * **`background == true`（主动常驻分流）**：先观察 `settle_secs`（默认 3s）。若 settle 期内早退则复用共享 2s `drain_pipes` 即时返回；若到期仍存活，则调用 `BackgroundLogWriter::create`，以 `TaskKind::DetachedService` 注册到升级后的 `BashRuntimeState`（挂载于 Daemon `AppState`），返回带 `PID / 端口探活 / Log Path` 的启动成功消息（**不写入 `TaskCoordinator.active_promoted`，豁免阶段巡检/动态预警/`hard_limit`、整轮 Stop 与 Daemon 看门狗**）。任务后续任何时候退出均产出完结事件（有客户端在线且处于活跃态/下轮前入队通知；无活跃客户端则仅写 `pending_stop_closure` 落盘，不触发大模型调用）。
    * **`background == false`（可控前台门禁）**：进入 `0..20s` 前台窗口：
      - 任一时刻退出 $\rightarrow$ 走现有 2s `drain_pipes` + 尾刷，零磁盘日志直接返回；
      - 直接调用现成 `detect_interactive_prompt_or_tui`（[bash.rs:L4675](../crates/jeikcode-capabilities/src/tools/bash.rs#L4675)，全屏 TUI 或末尾交互询问）$\rightarrow$ 立刻 tree-kill 并报错提醒使用非交互标志；
@@ -462,22 +482,23 @@ stateDiagram-v2
    任何 1 个后台任务完结退出立即进入 `TaskCoordinator` 成为有效唤醒事件，杜绝慢任务掩盖快报错。
 2. **代际瞬时防抖（Epoch Drain）**：
    唤醒瞬间或 `agent.rs:L3009` 边界调用 `drain()` 一次清空当时全部已入池事件，同步窗口内并发完成的多任务自动合并为单张通知卡。
-3. **全局唯一 4 分钟保活时钟与硬超时调度判定（`GlobalPulseScheduler`）**：
-   * **单一闹钟约束**：按会话维护唯一 `next_pulse_deadline = last_api_activity_at + 240s`；仅当 `active_promoted` 非空时激活；
-   * **重置规则**：只要发生任意一次真实大模型 API 交互（普通工具轮回复、任务退出中断唤醒、用户 `Submit`/`Steer`、或 4m 心跳发送完毕），`last_api_activity_at` 当场刷新，时钟顺延 `+240s`；
+3. **全局唯一可抢占梯度巡检时钟与硬超时调度（`GlobalPulseScheduler`）**：
+   * **唯一梯度闹钟约束（`120s → 240s` 封顶）**：按会话维护当前梯度步长 `pulse_step`（任务 20s 升后台开启新一轮等待窗口时起步 **`120s`（2 分钟）**；首次巡检发送完毕后立即升至封顶 **`240s`（4 分钟）**；当活跃 `active_promoted` 全部清空归零时复位回 `120s`）与单一到期时间 `next_pulse_deadline = last_api_activity_at + pulse_step`；仅当 `active_promoted` 非空时激活；
+   * **延迟期内随时可被结果立马中断唤醒**：`2m` / `4m` 间隔在事件循环中只是 `tokio::select!` 的超时保底分支——**延迟等待期间的任意时刻，只要任意后台任务退出、被强杀或其它并行工具/用户消息产生就绪结果，立即打断当前等待倒计时、秒级投递并优先唤醒，绝不空等到周期结束**；
+   * **重置规则**：只要发生任意一次真实大模型 API 交互（普通工具轮回复、任务退出中断唤醒、用户 `Submit`/`Steer`、或本次巡检发送完毕），`last_api_activity_at` 当场刷新并按当前 `pulse_step`（首检后已锁定 `240s`）重新顺延 `next_pulse_deadline`；
    * **到钟执行**：到点仅扫描 `active_promoted`（严格过滤 `DetachedService`），批量调用升级后的 `sample_process_vitals` 与 `BackgroundLogWriter` 增量行并聚合为 **1 条** `<system-event type="background_task_progress">` 经 `TaskCoordinator` 投递；
-   * **动态临界与硬上限判定**：每个 `PromotedForeground` 单独按 `started_at.elapsed()` 判定——当 `hard_limit > 180` 且满 **`hard_limit.saturating_sub(120)`**（默认 `3480s`）触发一次性 `hard_timeout_warning`（同步顺延 4m 时钟）；满 **`hard_limit`**（默认 `3600s`）执行 2s `drain_pipes` + 盖 `[⏰ 超时强杀]` 印章 + `tree-kill`，投递超时终止中断。
+   * **动态临界与硬上限判定**：每个 `PromotedForeground` 单独按 `started_at.elapsed()` 判定——当 `hard_limit > 180` 且满 **`hard_limit.saturating_sub(120)`**（默认 `3480s`）触发一次性 `hard_timeout_warning`（同步顺延巡检时钟）；满 **`hard_limit`**（默认 `3600s`）执行 2s `drain_pipes` + 盖 `[⏰ 超时强杀]` 印章 + `tree-kill`，投递超时终止中断。
 4. **优先举手门闸 + 共享顺序锁的零竞态唤醒协议（Ordered-Lock Wakeup）**：
    为确保“① 平时执行绝不卡在提升后面、② 并发撞车时提升优先于中断落定、③ 极微小时间窗内也不发生漏接或死锁”，系统在内核与外层调度之间设立单一 `TaskCoordinator`，由“**1 把共享主锁 + 1 块入口优先灯 + 1 根门铃线**”协同约束：
 
    | 核心部件 | 底层实现 | 守卫状态 / 职责边界 | 并发约束铁律 |
    | :--- | :--- | :--- | :--- |
-   | **`state_mutex`**<br/>（唯一顺序主锁） | 短同步互斥锁<br/>（`std::sync::Mutex<CoordState>`） | 统一锁住 3 本共享账本：<br/>• `active_promoted`：活跃 `PromotedForeground` 蓝卡任务集；<br/>• `events`：已触发但未交付的中断信箱；<br/>• `waiting_in_held_turn`：是否正处于 `held_turn` 挂起等待。 | **唯一修改入口**：仅被 20s 提升登记、主动 `confirm_promote`、被动 `held_turn`、中断到达（成功/失败/4m 闹钟/手动停止）以及 `Submit`/`Cancel` 解除挂起时短暂持有（微秒级纯内存操作，**严禁跨任何 `.await` 持锁**）。 |
+   | **`state_mutex`**<br/>（唯一顺序主锁） | 短同步互斥锁<br/>（`std::sync::Mutex<CoordState>`） | 统一锁住共享账本：<br/>• `tasks: HashMap<TaskId, TrackedTask>`（含 `PromotedForeground` / `DetachedService` 与 `LiveState::{Running, DrainingExit}`）；<br/>• `events`：已触发但未交付的中断信箱；<br/>• `waiting_in_held_turn`：是否正处于 `held_turn` 挂起等待。 | **唯一修改与去重入口**：20s 提升、`claim_task_exit` 退出抢占、梯度巡检脉冲、`Submit`/`Cancel` 解除挂起及 `<back_process>` 探活摘除全部过此同一把锁（微秒级纯内存操作，**严禁跨任何 `.await` 持锁**）。 |
    | **`promoting_active` + `barrier_notify`**<br/>（门外优先举手灯） | 原子计数器 `AtomicUsize` + `tokio::sync::Notify` | 仅在进入“主动提升 `confirm_promote`”或“被动 `held_turn`”状态变更窗口时亮灯（`fetch_add(1)`），放锁后立即熄灯（`fetch_sub(1)` + `notify_waiters()`）。 | **平时恒为 `0`**，模型正常执行其他工具时不阻塞中断；只有正在触发提升瞬间才亮灯，迫使并发到达的中断线程礼让到本次提升改完账本之后再执行。 |
    | **`task_wakeup_tx / rx`**<br/>（跨层唤醒门铃线） | 异步单向通知通道<br/>（比照 [runtime.rs:L3263](../crates/jeikcode-coding/src/runtime.rs#L3263) 的 `loop_fire_rx`） | 负责把在 `runtime.rs` 现成事件循环与 `held_turn` 挂起态睡眠中的调度器拉醒，复用现成 [AgentCommand::SendSyntheticMessage](../crates/jeikcode-kernel/src/event.rs#L119)（扩展 `#[serde(default)] visible_event: bool`）唤醒推理。 | 仅当在 `state_mutex` 内确认 `waiting_in_held_turn == true` 并由本次调用将其翻回 `false` 后，于**放锁之后**按响门铃。 |
 
    **五大极限与日常冲突场景下的锁约束推演**：
-   * **场景 1（日常非提升期：模型正在正常调用 `read`/`edit`/`bash` 等工具）**：无任何提升动作，`promoting_active == 0`、`waiting_in_held_turn == false`。任务完成或 4m 脉冲到来时检查灯为 `0`，**零等待直接进 `state_mutex`** 划掉已完成任务、写入 `events` 后放锁，模型在手头工具结束后的 [agent.rs:L3009](../crates/jeikcode-kernel/src/agent.rs#L3009) 边界顺手抽干带入，绝不会卡在“提升动作”之后。
+   * **场景 1（日常非提升期：模型正在正常调用 `read`/`edit`/`bash` 等工具）**：无任何提升动作，`promoting_active == 0`、`waiting_in_held_turn == false`。任务完成或梯度巡检脉冲到来时检查灯为 `0`，**零等待直接进 `state_mutex`** 划掉已完成任务、写入 `events` 后放锁，模型在手头工具结束后的 [agent.rs:L3009](../crates/jeikcode-kernel/src/agent.rs#L3009) 边界顺手抽干带入，绝不会卡在“提升动作”之后。
    * **场景 2（极限撞车 A：主动提升 / `held_turn` 正在执行，同一毫秒中断到来）**：提升函数入口第一时间原子亮灯（`promoting_active += 1`）。并发到达的中断见灯亮即在 `barrier_notify.notified().await` 等待（哪怕刚进 `state_mutex` 前一瞬灯亮，二次复检发现 `> 0` 亦主动 `drop` 放锁礼让）。于是严格形成 **`[提升先锁内写定 waiting_in_held_turn = true] → [撤灯放行] → [中断紧随其后进锁看见 true 并按响唤醒门铃]`** 的确定全序。
    * **场景 3（极限撞车 B：1 纳秒窗口内中断比亮灯更早判为 `0` 并提前跑完）**：先走的中断线程必已在同一个 `state_mutex` 中留下不可逆的物理痕迹（写入 `events` 信箱，若退出则一并从 `active_promoted` 移除）。晚 1 纳秒才亮灯进锁的提升函数执行**双向复查首条铁律**：一旦发现 `!g.events.is_empty()` 或 `g.active_promoted.is_empty()`，**当场撤销挂起动作**，保持 `waiting_in_held_turn = false`，直接抽出 `events` 推回模型继续处理，彻底消灭“刚结束却被推入死等”的竞态盲区。
    * **场景 4（极限撞车 C：多任务同秒结束 / `held_turn` 期间用户突然插话 `Submit`）**：① 多个任务同毫秒完成时，抢到锁并看到 `waiting_in_held_turn == true` 的第一号任务将其翻回 `false` 后按响唯一门铃，后续同时进锁的任务见标已是 `false` 只入箱不再重复敲门，唤醒瞬间一口气 `drain()` 打包全部事件；② 若等待期间撞上用户 `Submit`，`Submit` 直接进同一把 `state_mutex` 将等待标翻为 `false` 并顺手抽走此刻已在箱内的 `events`，放锁后清 `held_turn = None` 并借助 [agent.rs:L2075](../crates/jeikcode-kernel/src/agent.rs#L2075) 原生 `AgentCommand::SendMessageWithContext` 保证 `[Block 1 系统事件, Block 2 用户消息]` 有序开跑；若用户先拿到锁，晚 1 微秒进箱的任务中断会在后续工具轮次交界被接住。
@@ -533,10 +554,24 @@ stateDiagram-v2
 | **低功耗休眠挂起 (Halt/WFI)** | `held_turn` + `task_wakeup_rx` | 模型无事时停发 API 等待外设信号，一旦事件入箱立刻唤醒续跑；遇 `Cancel`（NMI）最高级直停。 |
 
 * **场景 A：中断到达 + 用户点了多张 Steer 卡片**：
-  $$\text{Messages} = \Big[ \text{纯粹系统中断信号}, \text{steer包装}[\text{steer1}], \text{steer包装}[\text{steer2}] \dots \Big]$$
-  时序因果自然顺畅：模型先感知客观物理事实（任务谁跑完了、报错是什么），紧接着接收人类转向指令，单次推理完成因果闭环。
+  $$\text{Messages} = \Big[ \text{纯粹系统中断信号}, \text{steer包装}[\text{steer1}], \text{steer包装}[\text{steer2}] + \text{发送瞬间小尾巴}[\langle\text{system-reminder}\rangle + \langle\text{back\_process}\rangle] \Big]$$
+  时序因果自然顺畅：模型先感知客观物理事实（任务谁跑完了、报错是什么），紧接着接收人类转向指令，并在本批最后一条真实转向尾部拿到**中断结算之后**的剩余活跃进程清单，单次推理完成因果闭环。
 * **场景 B：中断到达，用户未干预（纯机器自治）**：
   $$\text{Messages} = \Big[ \text{纯粹系统中断信号} \Big]$$
+  仅送出纯粹 `<system-event>` 中断卡，**绝不**附加 `<system-reminder>` 日期或 `<back_process>`，也不回头改写已有历史用户消息。
+* **场景 C：用户平常时刻发送消息 / `Steer`（无中断到达，或中断刚结算完毕）**：
+  $$\text{Messages}_{\text{tail}} = \text{user\_text} + \langle\text{system-reminder}\rangle\text{日期}\langle/\text{system-reminder}\rangle + \big[\text{若有活跃前/后台任务：}\langle\text{back\_process}\rangle\dots\langle/\text{back\_process}\rangle\big]$$
+
+### 5.0.1 发送瞬间 `<back_process>` 注入点、现有机制复用链与零缓存失效边界
+
+为实现**“仅在真实用户消息 / `Steer` 发出给模型那一刻采样 1 次、天然位于中断之后、零多余机制、不毁 Prompt Cache”**，最直接的做法是完全沿用并微调两条现有路径（禁用前端预先拼接，也禁用 `round 2+` 会重复触发且受 `appended_only` 限制的 `pre_request`）：
+1. **双入口合流同源复用（覆盖常规消息与 `Steer`）**：
+   * **普通提问 / 状态 B·C `Submit` / 迟到 `Steer` 回落**：[agent.rs:L2075-L2087](../crates/jeikcode-kernel/src/agent.rs#L2075-L2087) 将 `coord.drain_pending_interrupts()` 压入 `Block 1` 并压入 `Block 2` 用户消息后，沿用 [agent.rs:L2782](../crates/jeikcode-kernel/src/agent.rs#L2782) 的 `StatusReminderHook::turn_start` 执行一次尾巴注入（在 [status_reminder.rs:L277-L314](../crates/jeikcode-capabilities/src/session/status_reminder.rs#L277-L314) 内补一行 `convo.messages.last()` 为非合成用户消息的守卫，确保纯 `<system-event>` 唤醒 Turn 绝不触发）；
+   * **中轮 `Steer`**：现行代码 [agent.rs:L2963-L3027](../crates/jeikcode-kernel/src/agent.rs#L2963-L3027) 直接 `convo.push` 不经 `turn_start`（连日期都没附）。仅在 `LifecycleHooks` 增加默认空实现 **`after_steered_pushed(convo)`**，紧接在 **抽干压入 `Block 1: interrupts` 并压入 `steered` 之后、`L3028 convo.model_history()` 之前** 触发同一个尾巴渲染器，仅附在当批末条真实转向消息尾部。
+2. **数据来源与 UI 剥离 100% 复用现有结构**：
+   * **数据来源复用**：不另建独立进程列表接口，直接扩展 [bash_runtime.rs:L264, L585](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L264) 现成的 **`ActiveBackgroundTask` 与 `BashRuntimeState::active_background_tasks()`**，覆盖全部 `LiveState::Running` 的 `PromotedForeground` + `DetachedService` 并做轻量探活；无活跃任务时整段省略 `<back_process>`；
+   * **展示剥离复用**：直接复用 [user_wrap.rs:L158-L183](../crates/jeikcode-capabilities/src/session/user_wrap.rs#L158-L183) 现成 `strip_reminder_suffixes` 的**尾部循环配对剥离模式**（在 [reminder.rs](../crates/jeikcode-capabilities/src/reminder.rs) 抽出共享 `strip_trailing_tag_block` 并同步于 [legacy.ts:L58-L81](../webui/src/lib/wire/legacy.ts#L58-L81) 实现），**仅从尾部剥除 `<back_process>` 块，防止用户正文贴入 `<back_process>` 调试文本时被误吞**。
+3. **Cancel 回滚保真（复用既有 `rollback_len`）**：将 [agent.rs:L2074](../crates/jeikcode-kernel/src/agent.rs#L2074) `let rollback_len = convo.messages.len();` 下移 3 行到 `L2077`（`synthetic_context` / `Block 1` 压入之后），使 `finish_cancelled` 在撤销未完成提问 `Block 2` 时**绝不连带擦除已抽箱消费的 `Block 1` 物理中断**。
 
 ---
 
@@ -548,7 +583,7 @@ stateDiagram-v2
 | :--- | :--- | :--- |
 | **触发来源** | 原前台命令运行满 20 秒被动升级 | 显式传入 `background: true` 主动脱离启动 |
 | **Turn 生命周期** | **隶属当前 Turn 承诺**：模型停下输出工具或阶段文本触发 `Stop` 时，框架**自动透明拦截并转入 [runtime.rs](../crates/jeikcode-coding/src/runtime.rs#L6373) `held_turn` 挂起**，**不发 `TurnFinished` / `Done`**，也不伪造虚构 `tool_call_id` | **脱离当前 Turn 常驻**：启动并确认就绪后当前 Turn 可正常完结交卷，进程留存在会话后台 |
-| **超时与巡检** | 执行 4 分钟缓存保活脉冲、58 分钟预警、60 分钟硬上限（`3600` 秒） | **无 60 分钟强杀、无 4 分钟巡检脉冲**，直至手动 `kill` 或 Daemon 进程退出 |
+| **超时与巡检** | 执行 `2m→4m` 梯度缓存保活脉冲（延迟期随时可被结果打断）、58 分钟预警、60 分钟硬上限（`3600` 秒） | **无 60 分钟强杀、无梯度巡检脉冲**，直至手动 `kill` 或 Daemon 进程退出 |
 | **整轮 Stop / 断网行为** | **语义严格随 Turn 终止**：回收进程树、强刷日志加印章，提取所有中断任务卡的**当前增量输出**记入持久化 `pending_stop_closure`（不立即烧大模型） | **完全豁免整轮 Turn 取消与 Daemon 30m 空闲看门狗**，继续在 Daemon 所属 `session_id` 下常驻存活 |
 | **退出现场处理** | 挂起期内仅以纯净 `Role::User` `<system-event>` 中断卡唤醒当前 Turn 继续收尾；若已因整轮 Stop 中断，则留待下一轮闭合 | 无论 `Exit 0` 或异常退出均产出事件：客户端在线时即时推送；**客户端不在线时仅落盘不调大模型** |
 | **匿名无 `user` `/v1/*` 会话** | 同上（严格跟随该轮 HTTP Turn 与断线 `Cancel` 生命周期） | 允许创建并在 Daemon 退出前持续保留（开发者可从 WebUI 回到该 `api-<uuid>` 会话查看日志或手动停止） |
@@ -558,7 +593,7 @@ stateDiagram-v2
 | 运行状态分支 | 内层 `agent`（推理脑） | 外层 `runtime` 状态机 | 输入框旁主按钮 | 右侧任务看板与事件归宿 |
 | :--- | :--- | :--- | :--- | :--- |
 | **状态 A：边等后台边推进其他工作** | 正常执行其他工具（`read`/`edit`/`bash` 等） | `active_turn` 存活，处于 `RuntimePhase::InTurn` | **`busy`（⏹ 停止按钮）** | 蓝卡 `前台任务` 运行中；中断就绪时在 [agent.rs:L3009](../crates/jeikcode-kernel/src/agent.rs#L3009) 轮次边界自动并入上下文 |
-| **状态 B：模型停下进 `held_turn` 等待通知** | **空闲休眠**（停发大模型请求，0 Token 空转） | 透明维持外层 `active_turn` 与 **`RuntimePhase::InTurn`** | **保持 `busy`（⏹ 停止按钮）**<br/>不触发停止态切换 | 蓝卡长跑 + 全局 4m 心跳；通过 `TaskCoordinator` + `task_wakeup_rx` 零竞态唤醒并派发 `SendSyntheticMessage { visible_event: true }` |
+| **状态 B：模型停下进 `held_turn` 等待通知** | **空闲休眠**（停发大模型请求，0 Token 空转） | 透明维持外层 `active_turn` 与 **`RuntimePhase::InTurn`** | **保持 `busy`（⏹ 停止按钮）**<br/>不触发停止态切换 | 蓝卡长跑 + 全局 `2m→4m` 可抢占心跳；通过 `TaskCoordinator` + `task_wakeup_rx` 零竞态唤醒并派发 `SendSyntheticMessage { visible_event: true }` |
 | **状态 C：状态 B 等任务期间用户新发消息 (`Submit`)** | 立即被新消息拉起继续推理 | 先锁内清除 `waiting_in_held_turn` 与 `held_turn = None`，**外层 `active_turn` 不断档**（现行逻辑按 Steer 包裹 `<user-query>` 送入） | **全程保持 `busy`（⏹）**<br/>零 `busy→stop→busy` 抖动 | 蓝卡继续独立运行不受打断；仅当锁内恰好已有待交付事件时由 `SendMessageWithContext` 顺手抽干置顶注入，否则投递纯净用户消息，后续通知仍由底层中断通道驱动 |
 | **状态 D：仅剩紫色 `DetachedService` 常驻服务 (`background: true`)** | 本轮回复完成并退出 | 正式发送 `TurnFinished`，切回 `RuntimePhase::Ready` | **恢复空闲 `Idle`**（可开启下一轮新对话） | 紫卡 `后台任务（主动停止）` 留存常驻看板（豁免 Daemon 30m 看门狗与整轮 `Cancel`） |
 | **状态 E：用户点击红色 ⏹ 总停止（或客户端断网 `Cancel`）** | 若正在推理则触发 Cancel | 清空 `held_turn` 与 `active_turn`，切回 `RuntimePhase::Ready` | **立即恢复空闲 `Idle`** | 仅回收本轮全部蓝卡（先 2 秒排空管道、解码尾刷、物理盖戳），摘要写入 `pending_stop_closure`；**紫卡豁免存活** |
@@ -639,8 +674,9 @@ stateDiagram-v2
 </system-event>
 ````
 
-#### 用户手动终止报文：
+#### 用户手动终止报文 / 外部强杀异常中止报文：
 ````text
+<!-- 场景 2A：用户主动通过 UI 看板或 task_ctl 手动终止 -->
 <system-event type="background_tasks_interrupt" priority="immediate">
 
 🔔 【系统级中断：后台任务已被用户手动终止】
@@ -656,16 +692,32 @@ stateDiagram-v2
 尊重意图：此事件是人类用户干预主动中止的，请尊重用户的终止意图，不擅自重试，停下来向用户确认下一步意图！
 
 </system-event>
+
+<!-- 场景 2B：未收到内部停止指令，但进程树被外部软件强杀 / 信号中止（taskkill / 杀软 / SIGKILL / OOM） -->
+<system-event type="background_tasks_interrupt" priority="immediate">
+
+⚡ 【系统级中断：后台任务疑似被外部强制中止】
+
+以下正在后台运行的任务未收到 JeikCode 内部停止指令，但已被操作系统或外部软件终止：
+
+• ⚡ 任务 [job_02DEV] `npm run dev`：被外部信号/系统强制结束 (Signal: SIGKILL / Exit Code: 0xC000013A)
+  ├─ 运行总耗时: 14分32秒
+  ├─ 终止前最新输出: Local: http://localhost:5173/ ready in 412 ms
+  └─ 日志留存路径: C:\Users\Administrator\AppData\Local\Temp\jeikcode-back-<session_id>-20410.log
+
+【指令】：进程已被外部终止，请勿盲目立即重跑；请结合日志尾行与上下文判断原因或向用户确认是否需要重启。
+
+</system-event>
 ````
 
-### 6.3 4 分钟阶段巡检与工具增量快照报文
+### 6.3 阶段巡检与工具增量快照报文（`2m → 4m` 梯度触发，最大步长 4 分钟）
 ````text
 <system-event type="background_task_progress">
 
 🔔 【系统级通知：后台长任务阶段健康巡检】
 
 • 任务标识: job_01HXYZ89 (`cargo build --release`)
-• 运行总耗时: 已持续运行 11 分钟 (当前周期增量: 4 分钟)
+• 运行总耗时: 已持续运行 6 分钟 20 秒 (当前周期增量: 4 分钟)
 • 物理体征: 过去 4m 写入磁盘 185MB，CPU 占有率 88%，活动编译器: rustc (PID 18924)
 
 【本周期增量输出快照 (区间: 日志 L320 ~ L740，共增量 +420 行)】:
@@ -701,6 +753,25 @@ stateDiagram-v2
 </system-event>
 ````
 
+### 6.5 用户发送瞬间活体进程小尾巴（`<system-reminder>` + `<back_process>`）
+仅在真实用户消息 / 中轮 `Steer` **经过中断抽排后准备发给模型的那一刻**检测一次（纯 `<system-event>` 中断唤醒与 `round 2+` 工具续轮绝不附带）。
+* **无活跃前/后台任务时**：仅追加 `<system-reminder>` 日期块，彻底省略 `<back_process>`，零额外 Token 消耗。
+* **存在任意活跃 `PromotedForeground` 或 `DetachedService` 时**（经 OS 活体探针复核仍在运行）：紧接日期块之后追加统一格式的 `<back_process>`（若存在 `<strong-reminder>`，保持 `user正文 -> <strong-reminder> -> <system-reminder> -> <back_process>` 顺序）：
+
+````text
+user query
+
+<system-reminder>
+Current date: 2026-12-04 (Fri)
+</system-reminder>
+
+<back_process>
+- command 1：`cargo test --workspace`，status：running，stop_id：task_id=job_01HXYZ89 / WinPID=18924（Unix 为 pgid=-14280），log_path：C:\Users\Administrator\AppData\Local\Temp\jeikcode-back-<session_id>-14280.log
+- command 2：`npm run dev`，status：running，stop_id：task_id=job_02DEV / WinPID=20410（Unix 为 pgid=-20410），log_path：C:\Users\Administrator\AppData\Local\Temp\jeikcode-back-<session_id>-20410.log
+notice：如果后面上述所述的某一进程项消失，则证明其已经停止了
+</back_process>
+````
+
 ---
 
 ## 七、 最小改动工程策略、缺陷清理与架构落地清单
@@ -712,9 +783,9 @@ stateDiagram-v2
 | 分级策略 | 纳入模块与现有符号（禁止另起平行轮子） | 改动性质与约束说明 |
 | :--- | :--- | :--- |
 | **A. 现成优秀机制：100% 直接复用（零重写）** | • 交互阻塞探针：[detect_interactive_prompt_or_tui](../crates/jeikcode-capabilities/src/tools/bash.rs#L4675)<br/>• 常驻服务识别提示：[looks_like_resident_service](../crates/jeikcode-capabilities/src/tools/bash.rs#L5557)<br/>• 编码与终端防乱码：[decode_stream_chunk](../crates/jeikcode-capabilities/src/tools/bash.rs#L3016)、`apply_utf8_locale_env`、`JobHandle::taskkill_tree`（[process_utils.rs:L228](../crates/jeikcode-capabilities/src/process_utils.rs#L228)）<br/>• Steer 全流水线：`compose_steer_text`（[runtime.rs:3601](../crates/jeikcode-coding/src/runtime.rs#L3601)）、`steer` 双击合并窗与 `CancelSteer`（[agent.rs:L2159-2186](../crates/jeikcode-kernel/src/agent.rs#L2159-L2186)、[L2963-3027](../crates/jeikcode-kernel/src/agent.rs#L2963-L3027)）<br/>• 挂起与恢复基座：`held_turn` 挂起元组（[runtime.rs:L2837](../crates/jeikcode-coding/src/runtime.rs#L2837)、[L6373](../crates/jeikcode-coding/src/runtime.rs#L6373)）、[cancel_controllers_and_finish_held](../crates/jeikcode-coding/src/runtime.rs#L7797)、`SendMessageWithContext`（[agent.rs:L1957](../crates/jeikcode-kernel/src/agent.rs#L1957)）<br/>• 正文脱水、活跃轮免疫与 UI 只读投影：[output_sanitizer.rs](../crates/jeikcode-capabilities/src/tools/output_sanitizer.rs)、[output_artifact.rs](../crates/jeikcode-capabilities/src/tools/output_artifact.rs)、[compaction.rs](../crates/jeikcode-capabilities/src/compaction.rs#L959-L1044)、[legacy.ts](../webui/src/lib/wire/legacy.ts#L168-L188) | 原封不动直接调用现成函数/方法，保留既有单元测试，不新增包装层或重复实现。 |
-| **B. 现成有 BUG / 缺口：原位修复升级后复用** | • [BackgroundLogWriter](../crates/jeikcode-capabilities/src/tools/bash_log.rs#L39)：补 `total_lines_emitted` 逻辑游标、OS 活体/会话 LRU 免疫、物理盖戳与批量刷盘（并复用 [LiveBash::tail_logs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L62-L70) 内存环）；<br/>• [BashRuntimeState](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L140) & `LiveBash`：上提至 Daemon `AppState` 长驻、`is_background` 升为 `TaskKind`；<br/>• [bash.rs:L1016-1054](../crates/jeikcode-capabilities/src/tools/bash.rs#L1016-L1054) `drain_pipes`：抽为共享 helper 供后台退出/`kill` 复用；<br/>• [bash_runtime.rs:L769](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L769) `tree_is_busy`：就地升为 `sample_process_vitals`（保留 [JobHandle::cpu_and_io()](../crates/jeikcode-capabilities/src/process_utils.rs#L191) 原先丢弃的 IO 计数器与现成 `parse_linux_proc_io`）；<br/>• [AgentCommand::SendSyntheticMessage](../crates/jeikcode-kernel/src/event.rs#L119)：增量扩展 `#[serde(default)] visible_event: bool` 复走现有分发通道（无需新增平行枚举变体）；<br/>• [bash_ctl.rs](../crates/jeikcode-capabilities/src/tools/bash_ctl.rs)：沿用现成工具注册骨架就地重实现为 `task_ctl`。 | **最小侵入原则**：修补既有源码的单一缺陷后直接作为新系统构件，绝不“旧类不动 + 新写第二套”。 |
-| **C. 真正不可替代部分：核心自研（半复用结构）** | • **`TaskCoordinator`**：自研 `state_mutex` + `promoting_active` 优先举手门闸（挂靠或嵌入 `BashRuntimeState`），复刻 [runtime.rs:L3263](../crates/jeikcode-coding/src/runtime.rs#L3263) `loop_fire_rx` 模式新增 `task_wakeup_rx`；<br/>• **`GlobalPulseScheduler`**：会话单一 4m 脉冲 + 动态 `warning_at` / `hard_limit` 硬顶调度；<br/>• **跨 Turn 闭环持久化 & 实时控制端点**：`ClosedTaskRecord` / `pending_stop_closure`、`GET /sessions/:id/tasks`、`POST /tasks/:id/kill`、`GET /tasks/:id/log` 与前端 `Chat.tsx` 双区任务看板。 | 核心并发安全边界与新交互能力独立自研并配完整单测，同时接口直接衔接 Class A/B。 |
-| **D. 过期冲突旧逻辑：彻底废除清理** | `BusyKind` / `IdleAction` / `classify_idle` / 15s 0-CPU 静默强杀（[bash.rs:L985-1006](../crates/jeikcode-capabilities/src/tools/bash.rs#L985-L1006)）；`silent_kill_secs` / `second_levell_secs` / `decision_prompt` / `AWAIT_DECISION_MARK`；`long_bash_keyword_actions` / `long_bash_command_keyword` / `looks_like_long_job` / `<id>.bashkw.json` 侧存与配置；`legacy_bash_runtime_state()` 及进程级全局静态封装；`BackgroundAlert` 旧提醒通道与 [status_reminder.rs:L140-L227](../crates/jeikcode-capabilities/src/session/status_reminder.rs#L140-L227)；`LiveBash::is_background: AtomicBool`。 | **全量删除**，不保留兼容垫片或开关回退（详细符号边界见 7.2 节）。 |
+| **B. 现成有 BUG / 缺口：原位修复升级后复用** | • [BackgroundLogWriter](../crates/jeikcode-capabilities/src/tools/bash_log.rs#L39)：补 `total_lines_emitted` 逻辑游标、OS 活体/会话 LRU 免疫、物理盖戳与批量刷盘（并复用 [LiveBash::tail_logs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L62-L70) 内存环）；<br/>• [BashRuntimeState](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L140)、`LiveBash` 与 [ActiveBackgroundTask](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L585)：上提至 Daemon `AppState` 长驻、`LiveBash` 三旧布尔拆掉并统一携带 `task_id` + `TaskKind` + `log_path`，复用扩展后的 `ActiveBackgroundTask` / `active_background_tasks()`（`L264`）同时产出 `<back_process>` 与看板数据；<br/>• [bash.rs:L1016-1054](../crates/jeikcode-capabilities/src/tools/bash.rs#L1016-L1054) `drain_pipes`：抽为共享 helper 供后台退出/`kill` 复用；<br/>• [bash_runtime.rs:L769](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L769) `tree_is_busy` & [process_utils.rs:L167-L191](../crates/jeikcode-capabilities/src/process_utils.rs#L167-L191)：就地升为 `sample_process_vitals`（保留 `JobHandle::cpu_and_io()` 原先丢弃的 IO 计数器、顺带暴露 `active_processes()` 并对 Unix 补 `killpg(pgid, 0)` 进程树活体校对，配合现成 `parse_linux_proc_io`）；<br/>• [StatusReminderHook](../crates/jeikcode-capabilities/src/session/status_reminder.rs#L150-L314)、[reminder.rs:L112-L116](../crates/jeikcode-capabilities/src/reminder.rs#L112-L116)、[user_wrap.rs:L158-L183](../crates/jeikcode-capabilities/src/session/user_wrap.rs#L158-L183) 与 [legacy.ts:L58-L81](../webui/src/lib/wire/legacy.ts#L58-L81)：将旧 `append_background_task_lines` 升级为发送瞬间 `<back_process>` 活体快照（覆盖前/后台双类任务且加 `!synthetic` 末条守卫），复用 `strip_reminder_suffixes` 尾部剥离模式同步脱敏 `<back_process>`；<br/>• [AgentCommand::SendSyntheticMessage](../crates/jeikcode-kernel/src/event.rs#L119) & [agent.rs:L2074-L2077](../crates/jeikcode-kernel/src/agent.rs#L2074-L2077)：增量扩展 `#[serde(default)] visible_event: bool` 复走现有分发通道，并将 `rollback_len` 挪至 `Block 1` 入栈后复用现有 `finish_cancelled`；<br/>• [bash_ctl.rs](../crates/jeikcode-capabilities/src/tools/bash_ctl.rs)：沿用现成工具注册骨架就地重实现为 `task_ctl`。 | **最小侵入原则**：修补既有源码的单一缺陷后直接作为新系统构件，绝不“旧类不动 + 新写第二套”。 |
+| **C. 真正不可替代部分：核心自研（半复用结构）** | • **`TaskCoordinator`**（纯内存原语，置于 L0 `jeikcode-kernel` 供 L0/L1/L2 零环依赖共用）：自研 `state_mutex`（统一容纳 `tasks` + `LiveState::{Running, DrainingExit}` `claim_task_exit` 单发去重）+ `promoting_active` 优先举手门闸，复刻 [runtime.rs:L3263](../crates/jeikcode-coding/src/runtime.rs#L3263) `loop_fire_rx` 模式新增 `task_wakeup_rx`；<br/>• **`GlobalPulseScheduler`**：会话单一可抢占梯度保活时钟（`20s→2m→4m` 封顶、延迟期随时可被任务结果中断打断）+ 动态 `warning_at` / `hard_limit` 硬顶调度；<br/>• **`LifecycleHooks::after_steered_pushed` & 外部强杀归因**：补通 `Steer` 入队后、`model_history()` 前的实时尾巴钩子及监控退出四象限归因；<br/>• **跨 Turn 闭环持久化 & 实时控制端点**：`ClosedTaskRecord` / `pending_stop_closure`、`GET /sessions/:id/tasks`、`POST /tasks/:id/kill`、`GET /tasks/:id/log` 与前端 `Chat.tsx` 双区任务看板。 | 核心并发安全边界与新交互能力独立自研并配完整单测，同时接口直接衔接 Class A/B。 |
+| **D. 过期冲突旧逻辑：彻底废除清理** | `BusyKind` / `IdleAction` / `classify_idle` / 15s 0-CPU 静默强杀（[bash.rs:L985-1006](../crates/jeikcode-capabilities/src/tools/bash.rs#L985-L1006)）；`silent_kill_secs` / `second_levell_secs` / `decision_prompt` / `AWAIT_DECISION_MARK` / `PROMOTED_MARK` / `KILLED_BY_TOOL_MARK`；`long_bash_keyword_actions` / `long_bash_command_keyword` / `looks_like_long_job` / `is_generic_long_keyword` / `<id>.bashkw.json`；`legacy_bash_runtime_state()`、12 个静态包装及 `cancel_foreground_live_bash()` 死调用；`BackgroundAlert` 旧队列、`append_session_long_keyword_lines`、`render_with_runtime` 死分支；`LiveBash` 三旧布尔（`promoted`/`second_level`/`is_background`）。 | **全量删除**，不保留兼容垫片或开关回退（详细符号边界见 7.2 节）。 |
 
 ---
 
@@ -724,13 +795,14 @@ stateDiagram-v2
 | :---: | :--- | :--- | :--- |
 | **1** | [live_api.rs](../crates/jeikcode-daemon/src/live_api.rs#L575-L608)、[L1893-L1896](../crates/jeikcode-daemon/src/live_api.rs#L1893-L1896)、[lib.rs](../crates/jeikcode-daemon/src/lib.rs#L12276-L12288)、[parts.rs](../crates/jeikcode-coding/src/parts.rs#L329-L333)、[bash_runtime.rs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L193-L203)、[L533-L581](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L533-L581) | **跨 Turn 状态失联与遗留单例泄漏**：无 TUI/`/live` 托管的 `/chat` 与 `/v1/*` 回合在每轮结束调用 `handle.shutdown()` 销毁 `CodingRuntime`；下轮新建空 `BashRuntimeState` 并覆写 `session_state_index[session_id]`，导致上轮后台任务失联；同时仍保留 `legacy_bash_runtime_state()` 进程级兜底回退，且删除会话时缺乏对挂靠常驻后台的连带清理。 | 将 `BashRuntimeState` 与 `TaskCoordinator` 上提至 Daemon `AppState`（`DashMap<SessionId, Arc<...>>`）长期驻留，`PrepareOptions` 优先复用；收口下线 `legacy_bash_runtime_state()`；`DELETE /projects/:hash/sessions/:id`（`delete_session`）时连带清理关联 `DetachedService` 与状态索引条目。 |
 | **2** | [daemon/main.rs](../crates/jeikcode-daemon/src/main.rs#L17-L19)、[lib.rs](../crates/jeikcode-daemon/src/lib.rs#L23654-L23691) | **Daemon 30m 看门狗误杀风险**：`daemon` 模式下默认 `idle_timeout = 1800s`，`spawn_idle_timeout_task` 仅检查活跃连接与 `active_chats`，会在无活跃 Turn 时直接关停仍在运行的 `DetachedService`。 | 看门狗循环新增显式 `DetachedService` 存活检查；存在任意常驻后台任务时豁免空闲关机，直到主动停止或显式关闭 Daemon。 |
-| **3** | [bash.rs](../crates/jeikcode-capabilities/src/tools/bash.rs#L668-L714)、[L1008-L1054](../crates/jeikcode-capabilities/src/tools/bash.rs#L1008-L1054)、[L1250-L1262](../crates/jeikcode-capabilities/src/tools/bash.rs#L1250-L1262)、[bash_runtime.rs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs) | **后台能力双缺口 & 退出丢尾输出 BUG**：<br/>① 后台状态仅用单一 `is_background: bool`，无法区分 `PromotedForeground` 与 `DetachedService`；显式 `background: true` 仅在 `!st.success()` 发告警（遗漏正常 `Exit 0` 完结通知），且后台分支缺少 `60m` 硬超时强杀与 `58m` 预警；<br/>② 现有后台读循环（`L694-713`、`L1250-1262`）在 `child.wait()` 返回后直接 `break`/`return`，未排空管道残留字节与尾刷多字节解码器，导致快退/报错尾行丢失。 | 将 `is_background` 升级为 `TaskKind` 二元枚举（`PromotedForeground` / `DetachedService`）：前者受 `held_turn`、4m 脉冲、`58m` 预警、`60m` 硬上限并随整轮 Stop 终止；后者补全 `Exit 0` 通知且豁免 60m 与 4m 脉冲。所有后台读取器在 `wait()` 退出及被 `kill` 后**必须统一执行前台同款 2 秒超时 `drain_pipes` + UTF-8 解码器尾刷**再落盘、盖戳并截尾通知。 |
-| **4** | [bash_log.rs](../crates/jeikcode-capabilities/src/tools/bash_log.rs#L6-L140)、[bash.rs](../crates/jeikcode-capabilities/src/tools/bash.rs#L662) | **日志池误删与截断游标失真**：<br/>① `enforce_global_lru_pool`（50 文件池）仅按 `mtime` 淘汰，静默长任务日志会被短命令误删；<br/>② 日志超过 `10MB` / `2000` 行后会触发截断保留前 50 + 后 1950 行，若按磁盘物理行号记游标会导致 4m/停机增量算错；<br/>③ 终止任务时未追加物理终止印章；<br/>④ 每次 `append` 触发一次系统 `flush`，高频日志存在 I/O 放大。 | 补齐 4 项能力：OS 存活 PID + 活跃 `session_id` 免疫校验；基于只增不减的**单调递增逻辑总行数 `total_lines_emitted: u64`（配合内存增量环）**追踪游标，免疫文件截断重写影响；停机排空后物理盖戳 `[⏹ 已停止]`；批量/定时刷盘优化；日志文件名统一对齐 `jeikcode-back-{session_id}-{pid}.log`。 |
+| **3** | [bash.rs](../crates/jeikcode-capabilities/src/tools/bash.rs#L668-L714)、[L1008-L1054](../crates/jeikcode-capabilities/src/tools/bash.rs#L1008-L1054)、[L1250-L1262](../crates/jeikcode-capabilities/src/tools/bash.rs#L1250-L1262)、[bash_runtime.rs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs) | **后台能力双缺口 & 退出丢尾输出 BUG**：<br/>① 后台状态仅用单一 `is_background: bool`，无法区分 `PromotedForeground` 与 `DetachedService`；显式 `background: true` 仅在 `!st.success()` 发告警（遗漏正常 `Exit 0` 完结通知），且后台分支缺少 `60m` 硬超时强杀与 `58m` 预警；<br/>② 现有后台读循环（`L694-713`、`L1250-1262`）在 `child.wait()` 返回后直接 `break`/`return`，未排空管道残留字节与尾刷多字节解码器，导致快退/报错尾行丢失。 | 将 `is_background` 升级为 `TaskKind` 二元枚举（`PromotedForeground` / `DetachedService`）：前者受 `held_turn`、`2m→4m` 梯度脉冲、`58m` 预警、`60m` 硬上限并随整轮 Stop 终止；后者补全 `Exit 0` 通知且豁免 60m 与巡检脉冲。所有后台读取器在 `wait()` 退出及被 `kill` 后**必须统一执行前台同款 2 秒超时 `drain_pipes` + UTF-8 解码器尾刷**再落盘、盖戳并截尾通知。 |
+| **4** | [bash_log.rs](../crates/jeikcode-capabilities/src/tools/bash_log.rs#L6-L140)、[bash.rs](../crates/jeikcode-capabilities/src/tools/bash.rs#L662) | **日志池误删与截断游标失真**：<br/>① `enforce_global_lru_pool`（50 文件池）仅按 `mtime` 淘汰，静默长任务日志会被短命令误删；<br/>② 日志超过 `10MB` / `2000` 行后会触发截断保留前 50 + 后 1950 行，若按磁盘物理行号记游标会导致巡检/停机增量算错；<br/>③ 终止任务时未追加物理终止印章；<br/>④ 每次 `append` 触发一次系统 `flush`，高频日志存在 I/O 放大。 | 补齐 4 项能力：OS 存活 PID + 活跃 `session_id` 免疫校验；基于只增不减的**单调递增逻辑总行数 `total_lines_emitted: u64`（配合内存增量环）**追踪游标，免疫文件截断重写影响；停机排空后物理盖戳 `[⏹ 已停止]`；批量/定时刷盘优化；日志文件名统一对齐 `jeikcode-back-{session_id}-{pid}.log`。 |
 | **5** | [lib.rs](../crates/jeikcode-daemon/src/lib.rs#L605-L615)、[L11097-L11140](../crates/jeikcode-daemon/src/lib.rs#L11097-L11140)、[message.rs](../crates/jeikcode-kernel/src/message.rs#L186-L206)、[display.rs](../crates/jeikcode-capabilities/src/session/display.rs#L57-L77) | **事件可见性与重放断层**：当前 `internal = msg.synthetic \|\| ...` 过滤会整条隐藏 `synthetic` 消息，且 `turn_input_is_real_user_message`（`L17643`）拦截纯合成唤醒；`Message` 与 `display.jsonl`（`DisplayRecord`）均缺乏 `visible_event` 标识，且缺乏 `pending_stop_closure` 与离线 `DetachedService` 退出记录的磁盘持久化结构。 | 在 `Message` 与 `DisplayRecord` 中新增 `#[serde(default)] pub visible_event: bool`（保持 `synthetic: true` 确保 `sacred_floor` 与 `active_turn_start` 不受干扰），投影层下发 `internal: false, editable: false`；`pending_stop_closure` 与离线事件持久化至会话元数据；放行合法 `<system-event>` 唤醒入口。 |
 | **6** | [lib.rs](../crates/jeikcode-daemon/src/lib.rs#L20938-L20960)、[L25420-L25615](../crates/jeikcode-daemon/src/lib.rs#L25420-L25615)、[Chat.tsx](../webui/src/components/Chat.tsx#L14454) | **控制/流式日志/基线恢复接口缺口 & 空待办 UI 遮蔽**：Daemon 目前仅有全量读文件接口 `fs_read`（`L20938`，路由 `L25496`），缺少单任务停机路由、按偏移分页的增量日志读取接口与首屏恢复接口；`Chat.tsx` 仅在 `activeTodos` 非空时挂载底部看板（`stickyTodoPanel`），导致刷新页面或无 Todo 会话看不到任务监控区。 | 新增 `GET /sessions/:id/tasks`（网页首次打开 / `F5` 刷新 / 断线重连基线拉取）、`POST /tasks/:id/kill`、`GET /tasks/:id/log`（支持逻辑游标/尾部读取）及 `/events` 任务状态增量推送；前端看板挂载条件改为 `activeTodos.length > 0 \|\| runningTasks.length > 0`，右侧拆分为 `前台任务(最多60分钟)：` 与 `后台任务（主动停止）：` 双分区。 |
 | **7** | [output_artifact.rs](../crates/jeikcode-capabilities/src/tools/output_artifact.rs#L205-L210)、[config/mod.rs](../crates/jeikcode-config/src/config/mod.rs#L141-L180)、[L3830](../crates/jeikcode-config/src/config/mod.rs#L3830)、[mcp/config.rs](../crates/jeikcode-capabilities/src/mcp/config.rs#L121-L123) | **`24 KiB` 尾截冲突 & 硬上限 `1800` 过低**：`ArtifactMiddleware` 在 `bash.rs` 返回后运行且对终端工具仅保留末尾 `2200B`，大输出连同中文小尾巴超过 `24 KiB` 时会被截断尾注关键字段；配置与 MCP 默认上限为 `1800` 秒（30m）且单测 `L3830` 断言默认 `1800`。 | 采用“正文 $\le 14\text{ KiB}$ + 模板 $\le 2.2\text{ KiB}$”两段式组装，确保总长 $< 24\text{ KiB}$；将 `config/mod.rs`（含单测 `L3830`）与 `mcp/config.rs`（`L121, L123`）的默认 `1800` 升至 **`3600`**，保持 `max_timeout_secs` 配置动态生效并由 `warning_at = hard_limit.saturating_sub(120)` 动态计算预警阈值。 |
-| **8** | [event.rs](../crates/jeikcode-kernel/src/event.rs#L119)、[agent.rs](../crates/jeikcode-kernel/src/agent.rs#L2074)、[L2741-L2755](../crates/jeikcode-kernel/src/agent.rs#L2741-L2755)、[L2996-L3006](../crates/jeikcode-kernel/src/agent.rs#L2996-L3006)、[L4768](../crates/jeikcode-kernel/src/agent.rs#L4768) | **唤醒续航轮次错清 & Cancel 误吞客观事件风险**：<br/>① `L3003-3004` 当前将“熔断计数重置”与 `round = 1; round_cap = self.max_rounds;` 耦合在同一块内；<br/>② 当 `keep_interrupted_context = false` 时，现成 `SendSyntheticMessage` 推进的续轮在 `L2074` 先记录 `rollback_len`，遇 Cancel 会用 `truncate(rollback_len)` 连带擦除刚注入的系统中断卡；<br/>③ 无工具收尾处 `L4768`/`L4843` 仅检查 `steer` 队列未采样中断邮箱。 | ① 状态变更中断仅重置防死循环计数器（`repeat_rounds`、`identical_output_rounds`、`echo_rounds`、`tool_loop_state.reset()`），**严禁顺手重置 `round = 1`**（防止 4m 心跳无限续杯 `max_rounds`）；<br/>② 直接给现成 `AgentCommand::SendSyntheticMessage` 增加 `#[serde(default)] visible_event: bool` 复走原有分发通路；当 `visible_event == true` 时将 `rollback_len` 记在压入系统事件**之后**，保证 Cancel 不吞物理事件；<br/>③ `L4768`/`L4843`/`L5573` 统一非嵌套短查 `!steer.is_empty() \|\| coord.has_pending_interrupts()`。 |
+| **8** | [event.rs](../crates/jeikcode-kernel/src/event.rs#L119)、[agent.rs](../crates/jeikcode-kernel/src/agent.rs#L2074-L2087)、[L2741-L2755](../crates/jeikcode-kernel/src/agent.rs#L2741-L2755)、[L2996-L3006](../crates/jeikcode-kernel/src/agent.rs#L2996-L3006)、[L4768](../crates/jeikcode-kernel/src/agent.rs#L4768) | **唤醒续航轮次错清 & Cancel 误吞客观事件风险**：<br/>① `L3003-3004` 当前将“熔断计数重置”与 `round = 1; round_cap = self.max_rounds;` 耦合在同一块内；<br/>② `L2074` 当前将 `let rollback_len = convo.messages.len();` 记在 `L2075-2077`（`synthetic_context` / `Block 1` 压入）**之前**——无论 `SendSyntheticMessage`（`visible_event == true`）还是状态 C 用户 `Submit`（`SendMessageWithContext` 顺手带出的 `Block 1` 中断卡），遇 `Cancel`（`keep_interrupted_context = false`）`truncate(rollback_len)` 会连带擦除已抽箱消费的物理事件；<br/>③ 无工具收尾处 `L4768`/`L4843` 仅检查 `steer` 队列未采样中断邮箱。 | ① 状态变更中断仅重置防死循环计数器（`repeat_rounds`、`identical_output_rounds`、`echo_rounds`、`tool_loop_state.reset()`），**严禁顺手重置 `round = 1`**（防止 `2m/4m` 巡检心跳无限续杯 `max_rounds`）；<br/>② 直接给现成 `AgentCommand::SendSyntheticMessage` 增加 `#[serde(default)] visible_event: bool` 复走原有分发通路，并将 `L2074` `rollback_len` 下移 3 行到 `L2077` `synthetic_context`（`Block 1`）压入**之后**、`Block 2` 之前——复用现有 `finish_cancelled` 做到只撤未完提问、绝不吞物理中断；<br/>③ `L4768`/`L4843`/`L5573` 统一非嵌套短查 `!steer.is_empty() \|\| coord.has_pending_interrupts()`。 |
 | **9** | [task.rs](../crates/jeikcode-capabilities/src/tools/task.rs#L749-L893)、[tools/mod.rs](../crates/jeikcode-capabilities/src/tools/mod.rs#L160-L173) | **子 Agent（`worker`）跨父级作用域污染风险**：`task` 工具直接通过 `Agent::builder()` 启动子 Agent 并沿注册表挂载父会话 `BashTool`，外层没有 `CodingRuntime` 与 `held_turn` 循环；若子 Agent 跑命令超 20 秒并写入父 `TaskCoordinator.active_promoted`，会错乱父会话挂起状态且子 Agent 自身 `Stopped` 后无人唤醒。 | 挂载子 Agent 工具集时为 `BashTool` 绑定子级独立作用域（与父 `TaskCoordinator.active_promoted` / `held_turn` 彻底隔离：子任务内采用独立子级状态等待或内部子调度闭环，退出 `task` 前收口完毕，绝不污染父会话状态机）。 |
+| **10** | [agent.rs:L2963-L3028](../crates/jeikcode-kernel/src/agent.rs#L2963-L3028)、[status_reminder.rs:L190-L314](../crates/jeikcode-capabilities/src/session/status_reminder.rs#L190-L314)、[reminder.rs:L112-L116](../crates/jeikcode-capabilities/src/reminder.rs#L112-L116)、[user_wrap.rs:L158-L183](../crates/jeikcode-capabilities/src/session/user_wrap.rs#L158-L183)、[legacy.ts:L58-L81](../webui/src/lib/wire/legacy.ts#L58-L81) | **`Steer` 缺口、外部强杀双发撞车与 `<back_process>` UI 剥离防误伤**：<br/>① `StatusReminderHook::turn_start` 仅在整轮首入口执行，中轮 `Steer`（`agent.rs:L2963-3027`）完全跳过它，既无日期也无 `<back_process>`；<br/>② `ActiveBackgroundTask` / `append_background_task_lines` 仅读 `is_background == true`；且监控协程在 2s `drain_pipes` 期间若撞上发送前探针发现进程树归零，缺乏单发抢占机制会导致连发两张中断；<br/>③ 三端展示剥离均未覆盖 `<back_process>`，且若全局扫 `<back_process>` 会误删用户在正文里贴入的调试示例；<br/>④ `bash.rs:L700-711` 未区分 `ExternalKillOrSignal`、缺树活体探针。 | ① `LifecycleHooks` 新增 `after_steered_pushed` 于 `agent.rs:L3026` 后、`model_history()` 前复用同一渲染器注入当批末条 `Steer`；`turn_start` 补 `!synthetic` 末消息守卫；<br/>② 就地扩展 [bash_runtime.rs:L264, L585](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L264) 现有 `ActiveBackgroundTask` 与 `active_background_tasks()` 供 `<back_process>` 与看板共用，并在 `TaskCoordinator.state_mutex` 中用 `claim_task_exit`（`Running -> DrainingExit`）做到 0 新锁单发去重；<br/>③ 复用 `user_wrap.rs:L158` 尾部配对逻辑（抽出 `strip_trailing_tag_block` + `legacy.ts` 尾部同步）仅剥末端附着 `<back_process>`；<br/>④ 监控协程落盘四象限归因。 |
 
 ---
 
@@ -741,8 +813,8 @@ stateDiagram-v2
 | 现行代码位置 / 符号 | 冲突表现 | 目标改造动作 |
 | :--- | :--- | :--- |
 | **`BusyKind` 自动升级分支、`tree_is_busy` & 15s 0-CPU 静默收网器** ([bash.rs](../crates/jeikcode-capabilities/src/tools/bash.rs#L985-L1006)、[L1092-L1147](../crates/jeikcode-capabilities/src/tools/bash.rs#L1092-L1147)、[bash_runtime.rs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L84-L129)) | `BusyKind` / `IdleAction` 仅凭 CPU 忙碌度自动挂起制造死循环盲区；`bash.rs:L985-1006` 在第 15 秒对 0 CPU 静默任务直接按 Exit 0 强杀，阻碍 `sleep 300` 等合法命令进入 20s 门禁；`KillResident` 提示仍含旧工具名。 | **废除并删除 `BusyKind`、`IdleAction`、`classify_idle` 与 `bash.rs:L985-1006` 15s 静默强杀分支**；将 `tree_is_busy`（`L769`）就地改造成体征采样器 `sample_process_vitals`；**直接复用** `detect_interactive_prompt_or_tui` 与 `looks_like_resident_service`（仅提示 `background: true`，不强杀）。 |
-| **进程级全局单例与 `BackgroundAlert` 遗留封装** ([bash_runtime.rs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L497-L670)、[status_reminder.rs](../crates/jeikcode-capabilities/src/session/status_reminder.rs#L140-L227)) | `legacy_bash_runtime_state()` 及其 12 个全球态包装函数破坏多会话隔离；`BackgroundAlert` + `append_background_task_lines` 与 `append_session_long_keyword_lines` 抢消费中断或注入旧关键字。 | **彻底删除 `legacy_bash_runtime_state()` 全套全局函数、`BackgroundAlert` 结构体/队列、`append_background_task_lines` 与 `append_session_long_keyword_lines`**；保留 `status_reminder.rs` 内 `Current date` 与 `Turn round` 逻辑，由挂载于 `AppState` 的 `BashRuntimeState` + `TaskCoordinator` 统一收口。 |
-| **旧静默超时与关键字白名单体系** ([config/mod.rs](../crates/jeikcode-config/src/config/mod.rs#L148-L180)、[bash.rs:L5444](../crates/jeikcode-capabilities/src/tools/bash.rs#L5444)、[manager.rs:L1280](../crates/jeikcode-capabilities/src/session/manager.rs#L1280)、[parts.rs:L660](../crates/jeikcode-coding/src/parts.rs#L660)) | `silent_kill_secs = 60`、`second_levell_secs = 120`、`decision_prompt`、`looks_like_long_job`、`<id>.bashkw.json` 侧存与 `long_bash_command_keyword` 对应旧的“关键字白名单免杀”策略，与统一 20s 门禁冲突。 | **彻底删除该体系全部代码、侧存文件读写与配置字段**（移除 `long_bash_keyword_actions`、`long_bash_command_keyword`、`looks_like_long_job`、`decision_prompt`、`AWAIT_DECISION_MARK`、`<id>.bashkw.json` 读写及 `BashRuntimeState` 中的 `session_long_keywords` 全套方法；`silent_kill_secs` / `second_levell_secs` 下线移除）。 |
+| **进程级全局单例、`BackgroundAlert` 与旧状态字段残留** ([bash_runtime.rs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L18-L60)、[L497-L670](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L497-L670)、[daemon/lib.rs:L4512](../crates/jeikcode-daemon/src/lib.rs#L4512)、[status_reminder.rs](../crates/jeikcode-capabilities/src/session/status_reminder.rs#L113-L243)) | `legacy_bash_runtime_state()` 及其 12 个全球态包装、`cancel_foreground_live_bash()`（`daemon/lib.rs:L4512` 死调用）、`AWAIT_DECISION_MARK` / `PROMOTED_MARK` / `KILLED_BY_TOOL_MARK`、`LiveBash` 三旧布尔（`promoted` / `second_level` / `is_background`）；`BackgroundAlert` 遗留队列与 `render_with_runtime` / `append_session_long_keyword_lines` 旧渲染路径。 | **彻底删除** `legacy_bash_runtime_state()` 全套全局函数、`cancel_foreground_live_bash()` 死调用（含 `daemon/lib.rs:L4512` 调用点）、三旧哨兵常量、`LiveBash` 三旧原子布尔、`BackgroundAlert`、`render_with_runtime`（仅单测用）与 `append_session_long_keyword_lines`；就地升级 `ActiveBackgroundTask` / `active_background_tasks()` 与 `append_background_task_lines` 为 `<back_process>` 渲染器。 |
+| **旧静默超时与关键字白名单体系** ([config/mod.rs](../crates/jeikcode-config/src/config/mod.rs#L148-L180)、[bash.rs:L5444](../crates/jeikcode-capabilities/src/tools/bash.rs#L5444)、[manager.rs:L1280](../crates/jeikcode-capabilities/src/session/manager.rs#L1280)、[parts.rs:L660](../crates/jeikcode-coding/src/parts.rs#L660)、[tools/mod.rs](../crates/jeikcode-capabilities/src/tools/mod.rs#L85)) | `silent_kill_secs = 60`、`second_levell_secs = 120`、`decision_prompt`、`looks_like_long_job`、`is_generic_long_keyword`（`L504`）、`<id>.bashkw.json` 侧存、`long_bash_command_keyword` 及 `tools/mod.rs`（`L85/126/151/1043`）对 `long_bash_keyword_actions` 的挂载与导出。 | **彻底删除该体系全部代码、侧存文件读写与配置字段**（移除 `long_bash_keyword_actions`、`long_bash_command_keyword`、`looks_like_long_job`、`is_generic_long_keyword`、`decision_prompt`、`<id>.bashkw.json` 读写、`session_long_keywords` 全套方法及 `tools/mod.rs` 旧挂载导出；下线 `silent_kill_secs` / `second_levell_secs`）。 |
 | **无豁免的工具循环熔断器** ([agent.rs](../crates/jeikcode-kernel/src/agent.rs#L5420-L5431)、[L5573-L5590](../crates/jeikcode-kernel/src/agent.rs#L5573-L5590)、[L5719-L5744](../crates/jeikcode-kernel/src/agent.rs#L5719-L5744)) | `repeat_rounds`（上限 `7`）仅比对参数签名且除 `real_steer_pending` 外不重置计数，长任务中反复调用 `task_ctl` / `read` 易误熔断。 | 对 `task_ctl` 显式豁免；保留对 `read` 的真死循环防守，并将熔断计数重置绑定到**任意状态变更中断**（仅清 `repeat_rounds` / `identical_output_rounds` / `echo_rounds` / `tool_loop_state`，不归零 `round`）。 |
 | **`StopReason::Stopped` 无条件终结 Turn** ([runtime.rs](../crates/jeikcode-coding/src/runtime.rs#L3263)、[L6079-L6388](../crates/jeikcode-coding/src/runtime.rs#L6079-L6388)) | 非 `/loop`/Goal 模式下收到 `StopReason::Stopped` 直接发 `TurnFinished` 并结束无托管 `CodingRuntime`；`held_turn` 缺用户 `Submit` 清理逻辑与任务唤醒通道。 | ① 直接复用现成 `held_turn` 机制（`L6373` / `L7797`），新增与 `loop_fire_rx`（`L3263`）并列的 `task_wakeup_rx` 配合 `TaskCoordinator` 在 `active_promoted` 非空时透明挂起；<br/>② 锁内若 `!events.is_empty()` 或 `active_promoted.is_empty()` 则当场撤销挂起直接交付；<br/>③ 收到用户 `Submit` 仅在锁内清除 `waiting_in_held_turn` 与 `held_turn = None` 后直通转发（若锁内恰有事件走现成 `SendMessageWithContext`）；<br/>④ 事件唤醒复用扩展后的 `AgentCommand::SendSyntheticMessage { text, visible_event: true }`。 |
 | **`bash_ctl.rs` 重构为 `task_ctl`** ([bash_ctl.rs](../crates/jeikcode-capabilities/src/tools/bash_ctl.rs)) | 当前仅承载即将废除的 `long_bash_keyword_actions`。 | **原位删除旧工具实现并替换为 `task_ctl`**（沿用现成 `Tool` 注册与运行时注入骨架，实现 4.2 第 6 节 `kill` / `confirm_promote` / `list` 契约），并将日志检视提示参数严格对齐 [read.rs](../crates/jeikcode-capabilities/src/tools/read.rs)（`offset` / `limit` / `keyword` / `upward` / `downward`）。 |
@@ -752,36 +824,44 @@ stateDiagram-v2
 ### 7.3 核心接入实现片段与互补基础设施复用
 
 ```rust
-// 1. TaskCoordinator：优先举手门闸 + 共享顺序锁双向防漏协议（短同步锁，绝不跨 await）
+// 1. TaskCoordinator：单一 state_mutex 统筹调度 + Running -> DrainingExit 单发去重（绝不跨 await）
+enum LiveState { Running, DrainingExit }
 struct CoordState {
     events: Vec<InterruptEvent>,
-    active_promoted: HashSet<TaskId>,
+    tasks: HashMap<TaskId, (TaskKind, LiveState)>, // PromotedForeground | DetachedService
     waiting_in_held_turn: bool,
+}
+
+// 【单发退出认领：监控协程 child.wait() 唤醒 & 发送瞬间活体探针均通过同一入口抢占】
+// 返回 true 才允许排空盖戳并投递该任务终止中断，彻底杜绝 2s drain 窗内重复发卡
+fn claim_task_exit(&self, id: &TaskId) -> bool {
+    let mut g = self.state_mutex.lock().unwrap();
+    matches!(g.tasks.get_mut(id), Some((_, st @ LiveState::Running)) if { *st = LiveState::DrainingExit; true })
 }
 
 // 【提升入口：confirm_promote / held_turn 进入态变更前调用】
 let _gate = coord.enter_promotion_gate(); // promoting_active.fetch_add(1, Release); Drop 时减 1 并 notify_waiters()
 {
     let mut g = coord.state_mutex.lock().unwrap();
-    if !g.events.is_empty() || g.active_promoted.is_empty() {
-        // 双向保底：哪怕中断先于举手 1ns 进锁并结束，此时邮箱已非空或任务已结束 -> 撤销挂起直接交付
+    let has_running_promoted = g.tasks.values().any(|(k, s)| *k == TaskKind::PromotedForeground && matches!(s, LiveState::Running));
+    if !g.events.is_empty() || !has_running_promoted {
         let ready = std::mem::take(&mut g.events);
         g.waiting_in_held_turn = false;
         drop(g);
         dispatch_or_finish(ready);
     } else {
-        g.waiting_in_held_turn = true; // 锁内确认邮箱空且任务存活 -> 安全进入 held_turn
+        g.waiting_in_held_turn = true;
         held_turn = Some(turn_snapshot);
     }
 }
 
-// 【中断到达入口：任务完成 / 失败 / 4m 脉冲 / 手动停止】
+// 【中断到达入口：先完成 2s drain + 盖戳，仅在终结时从 tasks 摘除（claim_task_exit 在 drain 前已切换 DrainingExit）】
 loop {
-    let notified = coord.barrier_notify.notified(); // 先注册，防错过撤牌唤醒
+    let notified = coord.barrier_notify.notified();
     if coord.promoting_active.load(Ordering::Acquire) == 0 {
         let mut g = coord.state_mutex.lock().unwrap();
         if coord.promoting_active.load(Ordering::Acquire) == 0 {
-            if event.is_terminal() { g.active_promoted.remove(&event.task_id); }
+            if event.is_terminal() { g.tasks.remove(&event.task_id); }
             g.events.push(event);
             let should_wake = std::mem::replace(&mut g.waiting_in_held_turn, false);
             drop(g);
@@ -795,30 +875,41 @@ loop {
 ```
 
 ```rust
-// 2. 内核采样检查点与边界顺序抽排（agent.rs:L4768 / L4843 / L5573 + L2963-3027，无需新加联合锁，绝不嵌套持锁）
-// Checkpoints (L4768, L4843, L5573): 非嵌套短查 `!steer.is_empty() || coord.has_pending_interrupts()` 提前拦截进入下一小轮
-// Step A (L2963): 先短锁抽干 `steer`（含现有 10ms×2 连击防抖窗口）并立即释放 steer 锁
-// Step B (L2987前): 紧接在 convo.push 前一刻独立短锁抽干 `coord.state_mutex.events`
+// 2. 内核采样检查点与边界顺序抽排（agent.rs:L2074-2087 + L4768 / L4843 / L5573 + L2963-3028，绝不嵌套持锁）
+// ── 路径一：常规 Turn / 状态 C Submit (agent.rs:L2074-2077 调序复用 finish_cancelled) ──
+if let Some(context) = synthetic_context.filter(|c| !c.trim().is_empty()) {
+    let mut ctx_msg = Message::synthetic_user(context);
+    ctx_msg.visible_event = true; // 系统中断 Block 1 对 UI 可见，且位于 rollback_len 之前不被 Cancel 误删
+    convo.push(ctx_msg);
+}
+let rollback_len = convo.messages.len(); // 在 Block 1 之后记录：Cancel 绝不误删已交付物理事件！
+convo.push(user_message);                // 再压 Block 2 -> turn_start 追加 1 次日期 + <back_process>
+
+// ── 路径二：中轮 Steer (agent.rs:L2963-3028) ──
+// Checkpoints (L4768, L4843, L5573): `!steer.is_empty() || coord.has_pending_interrupts()` 提前拦截
+// Step A (L2963): 先短锁抽干 `steer`（含 10ms×2 合并窗）并释放 steer 锁
+// Step B (L2987前): 贴着 convo.push 前抽干 `coord.state_mutex.events` 并先压 Block 1
 let interrupts = coord.drain_pending_interrupts();
 if !interrupts.is_empty() {
     reset_loop_fuses_only(&mut tool_loop_state, &mut repeat_rounds, &mut echo_rounds); // 不修改 round
     let mut event_msg = Message::synthetic_user(format_interrupt_summary(&interrupts));
-    event_msg.visible_event = true; // 穿透至 display.jsonl & WebUI (internal:false, editable:false)
-    convo.push(event_msg); // 必排在 Steer 前面 (Block 1)
+    event_msg.visible_event = true;
+    convo.push(event_msg); // Block 1
 }
-
 for input in steered {
     let mut message = Message::user_with_images(input.text.clone(), input.images.clone());
     message.id = input.message_id.clone();
-    convo.push(message); // 紧跟在后 (Block 2)
+    convo.push(message); // Block 2
 }
-
-// 注：对于 L2248 迟到 Steer 落入 pending 或 held_turn 接 Submit（SendMessageWithContext），
-// 同样在 agent.rs:L2075 push 用户消息前抽取一次 `coord` 事件并置 `visible_event = true` 写入 Block 1。
+// Step C: 在 Steer 与中断全落定后、`model_history()` 前复用同一渲染器往末条 Steer 追加日期 + <back_process>
+self.hooks.after_steered_pushed(convo).await;
+self.rt.emit(AgentEvent::Steered { count: n, inputs });
+let messages = convo.model_history();
 ```
 
 **可直接复用的现成基础设施（含原位小改升级）**：
-* [process_utils.rs](../crates/jeikcode-capabilities/src/process_utils.rs#L191) + [bash_runtime.rs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L675-L813)：无需新开文件，直接将 `tree_is_busy` 原位升级为 `sample_process_vitals`——Windows 复用 `JobHandle::cpu_and_io()` 现成返回的 `(cpu_100ns, io_bytes)`，Linux 放开 `parse_linux_proc_stat` / `parse_linux_proc_io`，其他 Unix 优雅降级为 `kill(pid, 0)` + [BackgroundLogWriter](../crates/jeikcode-capabilities/src/tools/bash_log.rs#L39) 增量行。
+* [process_utils.rs](../crates/jeikcode-capabilities/src/process_utils.rs#L167-L218) + [bash_runtime.rs](../crates/jeikcode-capabilities/src/tools/bash_runtime.rs#L264)：无需新开文件，直接将 `tree_is_busy` 原位升为 `sample_process_vitals`——Windows 复用 `JobHandle::cpu_and_io()` 现成返回的 `(cpu_100ns, io_bytes)` 并从同源 `QueryInformationJobObject` 读 `active_processes()`，Linux 放开 `parse_linux_proc_stat` / `parse_linux_proc_io`，其他 Unix 优雅降级为 `kill(pid, 0)`；同步扩展现有 `ActiveBackgroundTask`（`L585`）与 `active_background_tasks()`（`L264`）一并支撑 `<back_process>` 与看板查询。
+* [reminder.rs:L112-L151](../crates/jeikcode-capabilities/src/reminder.rs#L112-L151) + [user_wrap.rs:L158-L183](../crates/jeikcode-capabilities/src/session/user_wrap.rs#L158-L183) + [legacy.ts:L58-L81](../webui/src/lib/wire/legacy.ts#L58-L81)：在三端现有剥离工具中抽出并复用**尾部循环匹配**模式剥离 `<back_process>`，确保正文示例文本 0 误伤。
 * [compaction.rs](../crates/jeikcode-capabilities/src/compaction.rs#L959-L1044)：`sacred_floor` 与 `active_turn_start` 已跳过 `synthetic: true` 消息，零改动天然保护活跃轮次。
 * [output_sanitizer.rs](../crates/jeikcode-capabilities/src/tools/output_sanitizer.rs) & [output_artifact.rs](../crates/jeikcode-capabilities/src/tools/output_artifact.rs)：作为先导正文压缩与全局兜底管线继续复用。
 * [legacy.ts](../webui/src/lib/wire/legacy.ts#L168-L188)：直接复用 `resolveInternal` / `resolveEditable` 服务端权威字段控制事件卡渲染与只读保护。
@@ -832,6 +923,52 @@ for input in steered {
 | **算法死循环 Bug 识别时间** | 持续空转至 `max_timeout` (通常 10~60 分钟) | **15~20 秒内**通过初审门禁秒杀 | **时效提升 95%+，彻底解决死循环盲区** |
 | **正常重型编译误杀率** | 约 30%~40% (因长时间无输出被 Agent 急躁强杀) | **趋近于 0%** (强制休眠 + I/O 生理体征压制) | **大型项目交付成功率极大跃升** |
 | **并发任务与插话崩溃率** | 易引发 ToolCall 孤儿配对失败 (HTTP 400) | **0%** (前台工具合法交卷 + 离散 User 消息) | **会话健壮性达到工业级水准** |
-| **Prompt Cache 显存保活率** | 超过 5 分钟静默直接被集群驱逐 | **100% 锁死在 4m (240s) 阶梯内** | **单次节省 92% 成本，首字响应提速 15 倍** |
+| **Prompt Cache 显存保活率** | 超过 5 分钟静默直接被集群驱逐 | **100% 锁死在 `2m→4m` (`<=240s`) 可抢占阶梯内** | **单次节省 92% 成本，首字响应提速 15 倍** |
 | **人类主动干预可控性** | 缺乏手段，杀任务常导致模型误判重跑 | **50/50 看板 + 日志抽屉 + 物理盖戳明确归因** | **人类最高干预权，0 误判、0 盲目重试** |
 | **架构代码侵入度** | 逻辑分散在多处启发式规则 | **充分复用 Steer / `held_turn` / `output_sanitizer` 等现有设施** | **边界清晰、模块低耦合、易逐步合入与验证** |
+
+---
+
+## 九、 工程落地策略、关键边界裁定与分期实施路线
+
+前述一至八章已确立协议、并发与交互的完整目标态；本章聚焦“进入代码实施后如何用最低复杂度、零过度设计的方式一次性做对”，将所有容易在编码阶段反复拉扯的工程细节锁定为明确裁定与分期验收清单。
+
+### 9.1 五大关键工程边界的最合理裁定策略
+
+| 边界难题 | 实查现状与冲突根源 | 最合理的直接落地策略（禁止过度设计） |
+| :--- | :--- | :--- |
+| **1. Windows `Exit Code 1` 与外部强杀的消歧** | Unix 通过 `ExitStatusExt::signal()` 可 100% 区分 `SIGKILL`/`SIGTERM` 与普通 `exit(1)`；而 Windows `GetExitCodeProcess` 无独立 signal 字段，[process_utils.rs:L80-L89](../crates/jeikcode-capabilities/src/process_utils.rs#L80-L89) 中的 `TerminateJobObject` 与 `taskkill /F` / 任务管理器终止都可能返回 `Exit Code 1`，与正常业务失败（单测、`grep`、`eslint`、`exit 1`）完全重码。 | **保守归因 + 零 ETW/WMI 侵入**：<br/>① Unix 命中 `signal().is_some()`、Windows 命中 NTSTATUS 强终止/崩溃码（`code as u32 >= 0xC000_0000`，如 `0xC000013A`、`0x40010004`）$\rightarrow$ 直接归入 **`ExternalKillOrSignal`**（紫红卡，禁自动重跑）；<br/>② Windows 裸 `Exit Code 1` **统一保守归入 `CommandErrorExit(1)`**（绝不误把常规脚本报错发成外部强杀）；仅当“此前处于运行态、退出前最后窗口 0 错误输出且无报错堆栈”时，在红卡末尾附加中性提示：`"(注: Exit Code 1 且无任何日志输出，若非预期早退，请核查是否被任务管理器或安全软件结束)"`。 |
+| **2. 子 Agent（`worker` / `explore`）工具作用域隔离** | 当前 [parts.rs:L411-L449](../crates/jeikcode-coding/src/parts.rs#L411-L449) 将父会话 `Arc::clone(&bash_runtime)` 注入 `child_reg`，[task.rs:L887-L935](../crates/jeikcode-capabilities/src/tools/task.rs#L887-L935) 子 `Agent` 外层没有 `CodingRuntime` 与 `held_turn` 循环。若沿用父态并触发 20s 升后台，子 Agent 无 `held_turn` 可挂起且会污染父 Turn。 | **同步受限子域（不在 `task.rs` 复制第二套 `held_turn`）**：<br/>① 为 `child_reg` 装配独立构造的 **`BashRuntimeState::child_isolated()`**（不绑定父级 `TaskCoordinator`、关闭 20s 后台提升与 `background: true` 脱离），`worker` 的 `run_command`（[bash.rs:L147-L152](../crates/jeikcode-capabilities/src/tools/bash.rs#L147-L152)）沿当前批次流式透传进度至 `SubtaskProgressHook` 并受 `[tools.bash] max_timeout_secs` 约束同步跑完交卷；<br/>② 绑定 [task.rs:L760](../crates/jeikcode-capabilities/src/tools/task.rs#L760) 既有 `child_cancel = ctx.cancel.child_token()`，父 Turn `Cancel` 时同步 tree-kill 全部子进程。 |
+| **3. Daemon 新接口与 `/events` 轻量化契约** | Daemon 现有 [with_global_events_route](../crates/jeikcode-daemon/src/lib.rs#L5992-L6045)（`/events` SSE）仅推 `{"type":"sync"}` 等轻帧，避免长日志阻塞广播通道（满 `256` 帧直接断流重同步）。 | **“轻信令广播 + REST 快照/分页日志”分离**：<br/>① `/events` 仅增量广播微小失效帧 `{"type":"tasks_changed","session_id":"..."}`，**严禁在 `/events` 里推大段日志或体征文本**；<br/>② WebUI 在首屏、`F5`、`{"type":"sync"}` 或 `tasks_changed` 时拉 **`GET /sessions/:id/tasks`**（返回 `{ tasks: Vec<TaskView>, configured_max_timeout_secs: u64, server_now_ms: u64 }`，每个 `TaskView` 附带创建时锁定的 `hard_limit_secs` 驱动分区标题与 `/Nm` 动态渲染）；<br/>③ 停卡走 **`POST /tasks/:id/kill`**；抽屉日志抽 **`GET /tasks/:id/log?after_line=...&limit=...`**（直接读扩展后的 `BackgroundLogWriter` / `LiveBash::tail_logs` 逻辑游标）。 |
+| **4. TUI 客户端对等适配（复用共享剥离 + 增量 1 个分支）** | 实查 TUI 已在 [session.rs:L187-L194](../crates/jeikcode-tuix/src/session.rs#L187-L194) 与 [mod.rs:L22695-L22700](../crates/jeikcode-tuix/src/event_loop/mod.rs#L22695-L22700) 调用 `user_text_for_display` 与 `!m.synthetic` 过滤标题，并在 [session_picker.rs:L768-L789](../crates/jeikcode-tuix/src/modals/session_picker.rs#L768-L789) 用 `is_real_user_message` 控制 `/resume` 回放分隔线与气泡。 | **TUI 零重写**：<br/>① `reminder::strip_injected_reminders_for_display`（`strip_trailing_tag_block`）补入 `<back_process>` 后，TUI 气泡、`/resume` 摘要与标题生成**自动免费脱敏**；<br/>② 保留 `session_picker.rs:L768`（`!m.synthetic` 不误画 Turn 分隔线），在 `L780-789` 下增 1 条 **`Role::User if m.visible_event`** 分支渲染简洁系统事件卡（运行期同步复用该样式）；<br/>③ TUI 底部状态栏沿 [mod.rs:L25075](../crates/jeikcode-tuix/src/event_loop/mod.rs#L25075) `sync_todo_panel_from_board` 同级挂载 `active_background_tasks()` 摘要计数，不搞复杂富文本抽屉。 |
+| **5. `state_mutex` 微秒持锁与落盘有界保护** | `<back_process>` 每次发送都要复核活体并生成快照；`pending_stop_closure` 可能经历多次离线启停积累。 | ① **锁外执行一切 OS syscall**：发送探活与阶段体征采集时，先短锁拷贝 `{task_id, pid, handle}` 并立刻 `drop(guard)`，在锁外调用 `JobHandle::active_processes()` / `killpg`；仅发现进程已死时才进 `claim_task_exit` 抢占签发权；<br/>② **`pending_stop_closure` 落盘上界**：消费时原子取出清空落盘，单条 `incremental_tail <= 2 KiB`、单会话最多保留最近 `16` 条记录，超额按 FIFO 折叠最早项计数，防止首轮注入爆仓。 |
+
+---
+
+### 9.2 四阶段独立可编译、可验收的渐进合入路线
+
+为防止超大 PR 一次性改动 4 个 crate 导致排错困难，推荐按由底向上的 **4 个严格边界 Phase** 合入（每个 Phase 独立 `cargo test -p ...` 全绿）：
+
+| 阶段 | 涉及 Crate | 核心交付项（最小 Diff 边界） | 本阶段完成标志（Gate） |
+| :--- | :--- | :--- | :--- |
+| **Phase 1：Capabilities 底座清理与升级** | `jeikcode-config`<br/>`jeikcode-capabilities` | ① **清理 D 类遗留**：删 `BusyKind`/`IdleAction`/`classify_idle`/15s 0-CPU 静默强杀、`legacy_bash_runtime_state()` 及 12 个包装、三旧哨兵常量、`LiveBash` 三旧布尔、`BackgroundAlert`、关键字白名单整套与 `silent_kill_secs`/`second_levell_secs`；<br/>② **升级基座**：`max_timeout_secs` 默认升 `3600`；抽出共享 `drain_pipes` helper；补 `BackgroundLogWriter`（`total_lines_emitted` + OS/会话 LRU 免疫 + 物理盖戳）；就地升级 `sample_process_vitals` + `JobHandle::active_processes()`；<br/>③ **工具改造**：`bash_ctl.rs` 重构为 `task_ctl`；`bash.rs` 20s 两段式预算（`<=14 KiB` + `<=2.2 KiB`）与四象限退出归因；`ActiveBackgroundTask` 扩展统一支撑 `<back_process>`。 | `cargo test -p jeikcode-config -p jeikcode-capabilities` 全绿（含新增 `2s drain`、`ArtifactMiddleware <24KiB`、`ExternalKill` NTSTATUS 归因及 LRU 免疫单测）。 |
+| **Phase 2：Kernel + Coding 调度核心** | `jeikcode-kernel`<br/>`jeikcode-coding` | ① **内核断点修复**：`AgentCommand::SendSyntheticMessage` / `Message` / `DisplayRecord` 补 `#[serde(default)] visible_event: bool`；`agent.rs:L2074-L2077` `rollback_len` 下移至 `Block 1` 之后；状态中断只清熔断计数不归零 `round`；<br/>② **调度双核与检查点**：在 L0 `jeikcode-kernel` 新增纯并发原语 `TaskCoordinator`（`state_mutex` + `promoting_active` + `claim_task_exit`，供 L0/L1/L2 零环依赖共用）与 `GlobalPulseScheduler`（单一 `120s→240s` 封顶梯度可抢占时钟 + 动态 `warning_at`/`hard_limit`）；打通 `L4768`/`L4843`/`L5573` 采样、`Steer` 与 `after_steered_pushed`；<br/>③ **挂起与子域隔离**：`runtime.rs` 接入 `held_turn` + `task_wakeup_rx` + 状态 B/C/E；`parts.rs:L411-L449` 为子 `Agent` 注入 `child_isolated()`，清理 `cancel_foreground_live_bash()` 死调用点。 | `cargo test -p jeikcode-kernel -p jeikcode-coding` 全绿（含五大撞车并发测试、`Cancel` 不删 `Block 1`、梯度脉冲不重置 `round` 且延迟期可秒级抢占、`child_isolated` 不触父态测试）。 |
+| **Phase 3：尾注脱敏与 Daemon 持久化** | `jeikcode-capabilities`<br/>`jeikcode-daemon` | ① **尾注注入与剥离**：升级 `StatusReminderHook` 输出 `<back_process>`（`!synthetic` 守卫 + 中轮末条 `Steer` 复走）；`reminder.rs`、`user_wrap.rs`、`legacy.ts` 同步尾部循环剥离 `<back_process>`；<br/>② **Daemon 上提与持久化**：`BashRuntimeState` / `TaskCoordinator` 上提 `AppState`（`delete_session` 连带清理）；`spawn_idle_timeout_task` 豁免 `DetachedService`；落盘 `pending_stop_closure`；<br/>③ **接口收口**：挂载 `GET /sessions/:id/tasks`、`POST /tasks/:id/kill`、`GET /tasks/:id/log` 与 `/events` `tasks_changed` 轻广播。 | `cargo test -p jeikcode-daemon` 全绿（含 `/v1/*` `HttpDisconnectGuard` 停机保存 + 下轮 `[Block 1 + Block 2]` 闭合、看门狗豁免 `DetachedService`、`Cancel` 死调用清理验证）。 |
+| **Phase 4：WebUI / TUI 与端到端验证** | `webui`<br/>`jeikcode-tuix`<br/>`jeikcode-cli` | ① **WebUI**：`Chat.tsx` 挂载 50/50 双区看板（`activeTodos > 0 \|\| runningTasks > 0`）、实现 `SystemEventCard` 五色卡、日志抽屉增量拉取与六态工具卡片脉冲联动；<br/>② **TUI**：[session_picker.rs:L781](../crates/jeikcode-tuix/src/modals/session_picker.rs#L781) 加 `visible_event` 渲染臂、事件循环同步系统卡与底栏任务计数。 | 前后端联调与 CLI `-p` / ACP / `/v1/*` 多端闭环回归全部通过。 |
+
+---
+
+### 9.3 上线前必过回归测试矩阵（防退化红线）
+
+1. **并发全序与去重红线**：
+   - `promoting_active > 0` 期间毫秒级到达退出事件 $\rightarrow$ 强制排在 `waiting_in_held_turn = true` 之后按响唯一 `task_wakeup_tx`，`events` 100% 不丢失；
+   - `child.wait()` 的 `2s drain_pipes` 窗内并发触发发送瞬间探针归零 $\rightarrow$ `claim_task_exit` 保证只产出 **1 张** 终止中断卡。
+2. **协议与回滚红线**：
+   - 20s 升后台输出 `100 KiB` 刷屏日志 $\rightarrow$ 先压正文至 `<= 14 KiB` 再焊固定尾巴，总长 `< 24 KiB`，不被 `ArtifactMiddleware` 二次折叠；
+   - 状态 C（`held_turn` 挂起中刚好有一条已完结任务事件）用户发 `Submit` 随即点 `Cancel` $\rightarrow$ `Block 2` 用户问题撤回，**`Block 1` 系统中断事件留存不被 `rollback_len` 擦除**；
+   - 首轮 `2m` + 次轮 `4m`（封顶）保活脉冲后，模型当前 `round` 不被重置为 `1`，`repeat_rounds` 等误熔断计数正确清零；且在 `2m` / `4m` 巡检延迟期内任意时刻（如第 `45s`）后台任务完成退出时，必须在第 `45s` 当场秒级打断并唤醒通知，绝不空等到巡检周期结束；
+   - 将 `~/.jeikcode/config.toml` `[tools.bash] max_timeout_secs` 设为非默认值（如 `1200` 秒 / 20 分钟）后新启命令无需重启立即按新上限生效，自动在 `warning_at = 1080s` 触发预警并在 `1200s` 硬上限树杀，UI 看板与 6.4 预警文案同步插值显示 `20 分钟 / 18 分钟`。
+3. **`<back_process>` 与多端一致性红线**：
+   - 用户消息正文含 `<back_process>fake</back_process>` 示例文本，真尾巴在末尾 $\rightarrow$ `strip_injected_reminders_for_display` 与前端 `legacy.ts` 仅剥末端真尾巴，**正文示例 100% 原样保留**；
+   - 中轮连击 2 张 `Steer`（同时存在 1 个后台任务）$\rightarrow$ `[Block 1 中断卡, Steer1, Steer2 + <system-reminder> + <back_process>]`，前一条 `Steer1` 与纯 `<system-event>` 均不重复挂尾巴；
+   - 子 Agent `worker` 执行耗时命令超 25s $\rightarrow$ 父会话 `TaskCoordinator.tasks` 保持为空，父 Turn 不误入 `held_turn`；取消父 Turn 时子进程树同步被清理。
