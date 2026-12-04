@@ -104,6 +104,8 @@ import {
 import { ImageLightbox, MsgImage, imageDataUrl } from './chat/ImageLightbox';
 import { UserMessageView } from './chat/UserMessageView';
 import { AssistantMessageView } from './chat/AssistantMessageView';
+import { TurnKeyDetailsView } from './chat/TurnProcessCard';
+import { projectTimelineForKeyDetails } from '../lib/processDisplay';
 import { QueuedMessageCard } from './chat/QueuedMessageCard';
 import { StatusRow } from './chat/StatusRow';
 import { NoticeCard } from './chat/NoticeCard';
@@ -546,7 +548,7 @@ export function Chat({
   onLiveReview,
   onBindReviewDismiss,
 }: ChatProps) {
-  const { t, escUndoEnabled, chatModifiedFileAction } = useSettings();
+  const { t, escUndoEnabled, chatModifiedFileAction, processDisplayMode } = useSettings();
   // Read by window-level keydown handlers that intentionally keep a stable
   // listener instead of re-subscribing on every settings change.
   const escUndoEnabledRef = useRef(escUndoEnabled);
@@ -14778,6 +14780,18 @@ export function Chat({
     };
   }, [messages]);
 
+  const projectedTimeline = useMemo(
+    () =>
+      processDisplayMode === 'key_details'
+        ? projectTimelineForKeyDetails(visibleMessages, {
+            busy,
+            lastNonSystemIdx,
+            searchTrim: searchOpen ? searchTrim : '',
+          })
+        : null,
+    [processDisplayMode, visibleMessages, busy, lastNonSystemIdx, searchOpen, searchTrim],
+  );
+
   return (
     <>
       <div
@@ -14847,129 +14861,118 @@ export function Chat({
         })()}
 
         {(() => {
-          return visibleMessages.map(({ msg, origIdx }, idx) => {
-            const isLast = idx === lastVisibleIdx;
+          const currentSidForRow = sessionId ?? activeIdRef.current ?? '';
+          const isCompactingRow =
+            isCompacting || (!!currentSidForRow && compactingSessionsRef.current.has(currentSidForRow));
+
+          const renderUserEntry = (msg: Message, origIdx: number) => {
             const setMatchRef = (el: HTMLElement | null) => { matchRefs.current[origIdx] = el; };
             const timeLabel = formatMsgTime(msg.ts, t);
             const timeFull = formatMsgTimeFull(msg.ts);
             const isActiveSearchMatch = searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false;
+            const turnIndex = msg.sourceIndex ?? historyOffsetRef.current + origIdx;
+            const anchorId = turnNavId(msg.id ?? msg.clientInputId, turnIndex);
+            const readOnlyBubble = msg.readOnly === true || busy;
+            const isEditing = !readOnlyBubble && editingSourceIndex === turnIndex;
+            const hasActiveDraft = isEditing && bubbleEditDraft?.sourceIndex === turnIndex;
+            return (
+              <UserMessageView
+                key={anchorId ?? turnIndex}
+                msg={msg}
+                anchorId={anchorId}
+                turnNavIdx={turnIndex}
+                searchRef={setMatchRef}
+                timeLabel={timeLabel}
+                timeFull={timeFull}
+                search={search}
+                isActiveSearchMatch={isActiveSearchMatch}
+                isEditing={isEditing}
+                escCancelEdit={escUndoEnabled}
+                draftText={hasActiveDraft ? bubbleEditDraft.text : undefined}
+                draftImages={hasActiveDraft ? bubbleEditDraft.images : undefined}
+                draftModel={hasActiveDraft ? bubbleEditDraft.selectedModel : undefined}
+                onDraftChange={(draftText, draftImages, draftModel) => {
+                  handleBubbleDraftChange(turnIndex, draftText, draftImages, draftModel);
+                }}
+                onStartEdit={readOnlyBubble ? undefined : () => {
+                  const initDraft: BubbleEditDraft = {
+                    sourceIndex: turnIndex,
+                    messageId: msg.id,
+                    text: messageText(msg),
+                    images: msg.images || [],
+                    selectedModel: provider || defaultProviderName() || undefined,
+                  };
+                  setEditingSourceIndex(turnIndex);
+                  setBubbleEditDraft(initDraft);
+                  const sid = activeIdRef.current || sessionId || activeSession?.id;
+                  if (sid) saveBubbleEditDraft(sid, initDraft);
+                }}
+                onCancelEdit={() => {
+                  setEditingSourceIndex(null);
+                  setBubbleEditDraft(null);
+                  const sid = activeIdRef.current || sessionId || activeSession?.id;
+                  if (sid) clearBubbleEditDraft(sid);
+                }}
+                onSaveRewrite={readOnlyBubble ? undefined : (newText, newImages) => void handleSaveRewrite(turnIndex, newText, newImages, msg.id)}
+                onRollbackSubmit={readOnlyBubble ? undefined : (newText, newImages, tempModel) => void handleRollbackSubmit(turnIndex, newText, newImages, tempModel, msg.id)}
+                onDelete={readOnlyBubble ? undefined : () => void handleDeleteUserMessage(turnIndex, messageText(msg), msg.id)}
+                models={modelCatalog}
+                currentModel={provider || defaultProviderName() || ''}
+                disabled={busy}
+                cwd={effectiveWorkingDir || cwd}
+              />
+            );
+          };
 
-            if (msg.role === 'user') {
-              // 锚点身份 = 绝对转录下标（与右栏大纲同一口径）。
-              // 序号在多页加载后会漂移，绝不能拿来拼 DOM id。
-              const turnIndex = msg.sourceIndex ?? historyOffsetRef.current + origIdx;
-              // The DOM anchor MUST use this row's own absolute index. Looking up
-              // a nav item by index and borrowing its id made a one-off outline
-              // index rewrite the bubble's data-turn-nav to the previous turn.
-              const anchorId = turnNavId(msg.id ?? msg.clientInputId, turnIndex);
-              const readOnlyBubble = msg.readOnly === true || busy;
-              const isEditing = !readOnlyBubble && editingSourceIndex === turnIndex;
-              const hasActiveDraft = isEditing && bubbleEditDraft?.sourceIndex === turnIndex;
+          const renderSystemEntry = (msg: Message, origIdx: number) => {
+            const setMatchRef = (el: HTMLElement | null) => { matchRefs.current[origIdx] = el; };
+            const isActiveSearchMatch = searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false;
+            const noticePart = msg.parts.find(
+              (p): p is Extract<MsgPart, { kind: 'notice' }> => p.kind === 'notice',
+            );
+            const fullText = msg.parts.map((p) => (p.kind === 'notice' ? p.text : '')).join('');
+            const isCompactMarker =
+              noticePart?.noticeKind === 'compaction' ||
+              (typeof msg.id === 'string' && msg.id.startsWith('compact:'));
+            if (isCompactMarker) {
               return (
-                <UserMessageView
-                  key={anchorId ?? turnIndex}
-                  msg={msg}
-                  anchorId={anchorId}
-                  turnNavIdx={turnIndex}
-                  searchRef={setMatchRef}
-                  timeLabel={timeLabel}
-                  timeFull={timeFull}
-                  search={search}
-                  isActiveSearchMatch={isActiveSearchMatch}
-                  isEditing={isEditing}
-                  escCancelEdit={escUndoEnabled}
-                  draftText={hasActiveDraft ? bubbleEditDraft.text : undefined}
-                  draftImages={hasActiveDraft ? bubbleEditDraft.images : undefined}
-                  draftModel={hasActiveDraft ? bubbleEditDraft.selectedModel : undefined}
-                  onDraftChange={(draftText, draftImages, draftModel) => {
-                    handleBubbleDraftChange(turnIndex, draftText, draftImages, draftModel);
-                  }}
-                  onStartEdit={readOnlyBubble ? undefined : () => {
-                    const initDraft: BubbleEditDraft = {
-                      sourceIndex: turnIndex,
-                      messageId: msg.id,
-                      text: messageText(msg),
-                      images: msg.images || [],
-                      selectedModel: provider || defaultProviderName() || undefined,
-                    };
-                    setEditingSourceIndex(turnIndex);
-                    setBubbleEditDraft(initDraft);
-                    const sid = activeIdRef.current || sessionId || activeSession?.id;
-                    if (sid) saveBubbleEditDraft(sid, initDraft);
-                  }}
-                  onCancelEdit={() => {
-                    setEditingSourceIndex(null);
-                    setBubbleEditDraft(null);
-                    const sid = activeIdRef.current || sessionId || activeSession?.id;
-                    if (sid) clearBubbleEditDraft(sid);
-                  }}
-                  onSaveRewrite={readOnlyBubble ? undefined : (newText, newImages) => void handleSaveRewrite(turnIndex, newText, newImages, msg.id)}
-                  onRollbackSubmit={readOnlyBubble ? undefined : (newText, newImages, tempModel) => void handleRollbackSubmit(turnIndex, newText, newImages, tempModel, msg.id)}
-                  onDelete={readOnlyBubble ? undefined : () => void handleDeleteUserMessage(turnIndex, messageText(msg), msg.id)}
-                  models={modelCatalog}
-                  currentModel={provider || defaultProviderName() || ''}
-                  disabled={busy}
-                  cwd={effectiveWorkingDir || cwd}
-                />
-              );
-            }
-
-            // system messages render as a standalone notice row (no copy button,
-            // no turn grouping, no streaming cursor). Compaction completion is a
-            // transcript BOUNDARY, not a message: render it as a slim divider marker
-            // so it cannot look like part of the assistant answer above it.
-            if (msg.role === 'system') {
-              const noticePart = msg.parts.find(
-                (p): p is Extract<MsgPart, { kind: 'notice' }> => p.kind === 'notice',
-              );
-              const fullText = msg.parts.map((p) => (p.kind === 'notice' ? p.text : '')).join('');
-              const isCompactMarker =
-                noticePart?.noticeKind === 'compaction' ||
-                (typeof msg.id === 'string' && msg.id.startsWith('compact:'));
-              if (isCompactMarker) {
-                return (
-                  <div
-                    key={msg.id ?? origIdx}
-                    id={msg.id}
-                    ref={setMatchRef}
-                    role="note"
-                    class={
-                      'compaction-marker-row' +
-                      (isActiveSearchMatch ? ' is-active-search-match' : '')
-                    }
-                  >
-                    <span class="compaction-marker-line" aria-hidden="true" />
-                    <span class="compaction-marker-text">{highlightText(fullText, search)}</span>
-                    <span class="compaction-marker-line" aria-hidden="true" />
-                  </div>
-                );
-              }
-              return (
-                <NoticeCard
+                <div
                   key={msg.id ?? origIdx}
-                  text={fullText}
-                  kind={noticePart?.noticeKind}
-                  severity={noticePart?.severity}
-                  status={noticePart?.status}
-                  search={search}
-                  className={`command-output ${isActiveSearchMatch ? 'is-active-search-match' : ''}`}
-                  searchRef={setMatchRef}
-                />
+                  id={msg.id}
+                  ref={setMatchRef}
+                  role="note"
+                  class={
+                    'compaction-marker-row' +
+                    (isActiveSearchMatch ? ' is-active-search-match' : '')
+                  }
+                >
+                  <span class="compaction-marker-line" aria-hidden="true" />
+                  <span class="compaction-marker-text">{highlightText(fullText, search)}</span>
+                  <span class="compaction-marker-line" aria-hidden="true" />
+                </div>
               );
             }
+            return (
+              <NoticeCard
+                key={msg.id ?? origIdx}
+                text={fullText}
+                kind={noticePart?.noticeKind}
+                severity={noticePart?.severity}
+                status={noticePart?.status}
+                search={search}
+                className={`command-output ${isActiveSearchMatch ? 'is-active-search-match' : ''}`}
+                searchRef={setMatchRef}
+              />
+            );
+          };
 
-            // Determine if this assistant message is the last one in the current
-            // turn (i.e. the next NON-SYSTEM message is a user message, or there
-            // are no more non-system messages). Only the last assistant message in
-            // a turn gets the copy button, so one user turn → one copy button.
-            // 用 origIdx(原数组索引)查 turnTexts 与判断 isLastInTurn,
-            // 因为这两者是基于完整 messages 序列算的。
+          const renderStandaloneAssistant = (msg: Message, origIdx: number, isLast: boolean) => {
+            const setMatchRef = (el: HTMLElement | null) => { matchRefs.current[origIdx] = el; };
+            const timeLabel = formatMsgTime(msg.ts, t);
+            const timeFull = formatMsgTimeFull(msg.ts);
+            const isActiveSearchMatch = searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false;
             const isLastInTurn = lastInTurnSet.has(origIdx);
             const userTs = precedingUserTs(messages, origIdx);
-            // Live bubble: anchor passed down to leaf timer component.
-            const currentSidForRow = sessionId ?? activeIdRef.current ?? '';
-            const isCompactingRow =
-              isCompacting || (!!currentSidForRow && compactingSessionsRef.current.has(currentSidForRow));
             const liveAnchor =
               isLastInTurn && busy && isLast
                 ? resolveLiveElapsedAnchor({
@@ -14987,7 +14990,6 @@ export function Chat({
               endTs: msg.ts,
               elapsedMs: msg.elapsedMs,
             });
-
             return (
               <AssistantMessageView
                 key={msg.id ?? origIdx}
@@ -15011,6 +15013,76 @@ export function Chat({
                 cwd={effectiveWorkingDir || cwd}
               />
             );
+          };
+
+          if (projectedTimeline) {
+            const lastProjIdx = projectedTimeline.length - 1;
+            return projectedTimeline.map((item, idx) => {
+              if (item.kind === 'user') return renderUserEntry(item.entry.msg, item.entry.origIdx);
+              if (item.kind === 'system') return renderSystemEntry(item.entry.msg, item.entry.origIdx);
+              if (item.kind === 'assistant_standalone') {
+                return renderStandaloneAssistant(item.entry.msg, item.entry.origIdx, idx === lastProjIdx);
+              }
+              const footerMsg = item.footerEntry.msg;
+              const footerOrigIdx = item.footerEntry.origIdx;
+              const isLastInTurn = lastInTurnSet.has(footerOrigIdx);
+              const userTs = precedingUserTs(messages, footerOrigIdx);
+              const timeLabel = formatMsgTime(footerMsg.ts, t);
+              const timeFull = formatMsgTimeFull(footerMsg.ts);
+              const liveAnchor =
+                isLastInTurn && item.isLive && busy
+                  ? resolveLiveElapsedAnchor({
+                      compacting: isCompactingRow,
+                      compactionStartedAt,
+                      turnStartedAt,
+                      userTs,
+                    })
+                  : undefined;
+              const doneTotal = resolveDoneTurnElapsedMs({
+                isLastInTurn,
+                isTailNonSystem: footerOrigIdx === lastNonSystemIdx,
+                busy,
+                userTs,
+                endTs: footerMsg.ts,
+                elapsedMs: footerMsg.elapsedMs,
+              });
+              return (
+                <TurnKeyDetailsView
+                  key={item.key}
+                  segment={item}
+                  isLastVisibleTurn={idx === lastProjIdx}
+                  busy={busy}
+                  timeLabel={isLastInTurn ? timeLabel : undefined}
+                  timeFull={isLastInTurn ? timeFull : undefined}
+                  liveAnchorMs={liveAnchor}
+                  turnTotalMs={doneTotal}
+                  turnLastText={turnLastTexts.get(footerOrigIdx) ?? ''}
+                  turnAllText={turnAllTexts.get(footerOrigIdx) ?? ''}
+                  isCompacting={isCompactingRow}
+                  search={search}
+                  onRegisterMatchRef={(origIdx, el) => {
+                    matchRefs.current[origIdx] = el;
+                  }}
+                  onRegenerate={
+                    footerMsg.readOnly !== true && isLastInTurn && !busy
+                      ? () => void handleRegenerateAssistant(footerMsg.sourceIndex ?? footerOrigIdx, footerOrigIdx, footerMsg.id)
+                      : undefined
+                  }
+                  onDelete={
+                    footerMsg.readOnly !== true && isLastInTurn && !busy
+                      ? () => void handleDeleteAssistantMessage(footerMsg.sourceIndex ?? footerOrigIdx, footerOrigIdx, footerMsg.id)
+                      : undefined
+                  }
+                  cwd={effectiveWorkingDir || cwd}
+                />
+              );
+            });
+          }
+
+          return visibleMessages.map(({ msg, origIdx }, idx) => {
+            if (msg.role === 'user') return renderUserEntry(msg, origIdx);
+            if (msg.role === 'system') return renderSystemEntry(msg, origIdx);
+            return renderStandaloneAssistant(msg, origIdx, idx === lastVisibleIdx);
           });
         })()}
 

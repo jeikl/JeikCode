@@ -307,6 +307,7 @@ export class MockSettingsStore {
     close_action: 'ask' as 'ask' | 'tray' | 'quit',
     agent_mode_policy: 'memory' as 'memory' | 'global',
     agent_global_mode: 'build' as 'build' | 'plan' | 'accept_edits' | 'bypass',
+    process_display_mode: 'key_details' as 'key_details' | 'full',
     runtime_model_switch: true,
     autostart: false,
     hide_taskbar_icon: false,

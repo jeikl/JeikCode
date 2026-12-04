@@ -8,12 +8,13 @@ import {
   invalidateBootstrapCache,
   type ApprovalMode,
   type DesktopSettings,
+  type ProcessDisplayMode,
   type ProjectInfo,
 } from '../api';
 import { bakedAppVersion, normalizeAppVersion } from '../lib/appVersion';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { loadSettingsUiState, patchSettingsUiState, type SystemSettingsTabKey } from '../lib/settingsUiState';
-import { useSettings } from '../settings';
+import { normalizeProcessDisplayMode, useSettings } from '../settings';
 import { ModelConfigView } from './SettingsDialogs';
 import { McpSkillsSettingsPane } from './McpSkillsSettingsPane';
 import { PromptsSettingsPane } from './PromptsSettingsPane';
@@ -52,6 +53,7 @@ export function SystemSettingsDialog({
     setChatModifiedFileAction,
     headerFoldEnabled,
     setHeaderFoldEnabled,
+    processDisplayMode: globalProcessDisplayMode,
   } = useSettings();
   const [activeTab, setActiveTab] = useState<TabKey>(
     () => initialTab || loadSettingsUiState().activeTab || 'models',
@@ -64,6 +66,9 @@ export function SystemSettingsDialog({
   const [closeAction, setCloseAction] = useState<'ask' | 'tray' | 'quit'>('ask');
   const [agentModePolicy, setAgentModePolicy] = useState<'memory' | 'global'>('memory');
   const [agentGlobalMode, setAgentGlobalMode] = useState<ApprovalMode>('build');
+  const [processDisplayMode, setProcessDisplayMode] = useState<ProcessDisplayMode>(
+    () => globalProcessDisplayMode,
+  );
   const [runtimeModelSwitch, setRuntimeModelSwitch] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [hideTaskbarIcon, setHideTaskbarIcon] = useState(false);
@@ -116,6 +121,8 @@ export function SystemSettingsDialog({
           if (res.close_action) setCloseAction(res.close_action);
           if (res.agent_mode_policy) setAgentModePolicy(res.agent_mode_policy);
           if (res.agent_global_mode) setAgentGlobalMode(res.agent_global_mode);
+          const nextProcessMode = normalizeProcessDisplayMode(res.process_display_mode);
+          if (nextProcessMode) setProcessDisplayMode(nextProcessMode);
           if (typeof res.runtime_model_switch === 'boolean') setRuntimeModelSwitch(res.runtime_model_switch);
           if (typeof res.autostart === 'boolean') setAutostart(res.autostart);
           if (typeof res.hide_taskbar_icon === 'boolean') setHideTaskbarIcon(res.hide_taskbar_icon);
@@ -162,16 +169,33 @@ export function SystemSettingsDialog({
     setSaving(true);
     setSavedSuccess(false);
     try {
-      await postDesktopSettings({
+      const saved = await postDesktopSettings({
         close_action: closeAction,
         agent_mode_policy: agentModePolicy,
         agent_global_mode: agentGlobalMode,
+        process_display_mode: processDisplayMode,
         runtime_model_switch: runtimeModelSwitch,
         autostart,
         hide_taskbar_icon: hideTaskbarIcon,
         toggle_shortcut: toggleShortcut,
       });
       invalidateBootstrapCache();
+      window.dispatchEvent(
+        new CustomEvent('jeikcode:desktop_settings_changed', {
+          detail: {
+            settings: saved ?? {
+              close_action: closeAction,
+              agent_mode_policy: agentModePolicy,
+              agent_global_mode: agentGlobalMode,
+              process_display_mode: processDisplayMode,
+              runtime_model_switch: runtimeModelSwitch,
+              autostart,
+              hide_taskbar_icon: hideTaskbarIcon,
+              toggle_shortcut: toggleShortcut,
+            },
+          },
+        }),
+      );
       window.dispatchEvent(
         new CustomEvent('jeikcode:mode_global_changed', {
           detail: {
@@ -201,6 +225,8 @@ export function SystemSettingsDialog({
       if (settings.close_action) setCloseAction(settings.close_action);
       if (settings.agent_mode_policy) setAgentModePolicy(settings.agent_mode_policy);
       if (settings.agent_global_mode) setAgentGlobalMode(settings.agent_global_mode);
+      const nextProcessMode = normalizeProcessDisplayMode(settings.process_display_mode);
+      if (nextProcessMode) setProcessDisplayMode(nextProcessMode);
       if (typeof settings.runtime_model_switch === 'boolean') {
         setRuntimeModelSwitch(settings.runtime_model_switch);
       }
@@ -442,6 +468,53 @@ export function SystemSettingsDialog({
 
                 <div class="system-settings-card-box">
                   <div class="system-settings-box-title">
+                    {t('settings.processDisplayTitle')}
+                  </div>
+                  <div class="system-settings-box-desc">
+                    {t('settings.processDisplayDesc')}
+                  </div>
+
+                  <div class="system-settings-radio-group">
+                    <label class="system-settings-radio-label system-settings-switch-row">
+                      <input
+                        type="radio"
+                        name="process_display_mode"
+                        value="key_details"
+                        checked={processDisplayMode === 'key_details'}
+                        onChange={() => setProcessDisplayMode('key_details')}
+                      />
+                      <span class="system-settings-switch-copy">
+                        <span class="system-settings-switch-label">
+                          {t('settings.processDisplayKeyDetails')}
+                        </span>
+                        <span class="system-settings-inline-hint">
+                          {t('settings.processDisplayKeyDetailsHint')}
+                        </span>
+                      </span>
+                    </label>
+
+                    <label class="system-settings-radio-label system-settings-switch-row">
+                      <input
+                        type="radio"
+                        name="process_display_mode"
+                        value="full"
+                        checked={processDisplayMode === 'full'}
+                        onChange={() => setProcessDisplayMode('full')}
+                      />
+                      <span class="system-settings-switch-copy">
+                        <span class="system-settings-switch-label">
+                          {t('settings.processDisplayFull')}
+                        </span>
+                        <span class="system-settings-inline-hint">
+                          {t('settings.processDisplayFullHint')}
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="system-settings-card-box">
+                  <div class="system-settings-box-title">
                     {t('settings.chatModifiedFileTitle')}
                   </div>
                   <div class="system-settings-box-desc">
@@ -469,6 +542,53 @@ export function SystemSettingsDialog({
                         onChange={() => setChatModifiedFileAction('diff')}
                       />
                       <span>{t('settings.chatModifiedFileDiff')}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="system-settings-card-box">
+                  <div class="system-settings-box-title">
+                    {t('settings.processDisplayTitle')}
+                  </div>
+                  <div class="system-settings-box-desc">
+                    {t('settings.processDisplayDesc')}
+                  </div>
+
+                  <div class="system-settings-radio-group">
+                    <label class="system-settings-radio-label system-settings-switch-row">
+                      <input
+                        type="radio"
+                        name="process_display_mode"
+                        value="key_details"
+                        checked={processDisplayMode === 'key_details'}
+                        onChange={() => setProcessDisplayMode('key_details')}
+                      />
+                      <span class="system-settings-switch-copy">
+                        <span class="system-settings-switch-label">
+                          {t('settings.processDisplayKeyDetails')}
+                        </span>
+                        <span class="system-settings-inline-hint">
+                          {t('settings.processDisplayKeyDetailsHint')}
+                        </span>
+                      </span>
+                    </label>
+
+                    <label class="system-settings-radio-label system-settings-switch-row">
+                      <input
+                        type="radio"
+                        name="process_display_mode"
+                        value="full"
+                        checked={processDisplayMode === 'full'}
+                        onChange={() => setProcessDisplayMode('full')}
+                      />
+                      <span class="system-settings-switch-copy">
+                        <span class="system-settings-switch-label">
+                          {t('settings.processDisplayFull')}
+                        </span>
+                        <span class="system-settings-inline-hint">
+                          {t('settings.processDisplayFullHint')}
+                        </span>
+                      </span>
                     </label>
                   </div>
                 </div>

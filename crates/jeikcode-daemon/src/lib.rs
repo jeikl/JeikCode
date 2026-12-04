@@ -11913,6 +11913,7 @@ struct BootstrapResponse {
     active_chat_ids: Vec<String>,
     runtime_sessions: Vec<RuntimeSessionRow>,
     approval_mode: live_api::ApprovalModeResp,
+    desktop_settings: crate::api_config::DesktopSettingsPayload,
     models: Vec<ModelInfo>,
     health: HealthResponse,
 }
@@ -11992,7 +11993,8 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
             .unwrap_or_default();
         let runtime_rows = collect_runtime_session_rows();
         let binary_hash = executable_sha256();
-        (sidebar, models, runtime_rows, binary_hash)
+        let desktop_settings = crate::api_config::load_desktop_settings_payload();
+        (sidebar, models, runtime_rows, binary_hash, desktop_settings)
     });
 
     let project_fut = async {
@@ -12026,17 +12028,19 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
     );
 
     let (projects, sessions) = catalog_res.unwrap_or_default();
-    let (sidebar, models, runtime_sessions, binary_hash) = cfg_res.unwrap_or_else(|_| {
-        (
-            sidebar_projects::SidebarView {
-                hidden: Vec::new(),
-                pinned: Vec::new(),
-            },
-            Vec::new(),
-            Vec::new(),
-            "unknown",
-        )
-    });
+    let (sidebar, models, runtime_sessions, binary_hash, desktop_settings) = cfg_res
+        .unwrap_or_else(|_| {
+            (
+                sidebar_projects::SidebarView {
+                    hidden: Vec::new(),
+                    pinned: Vec::new(),
+                },
+                Vec::new(),
+                Vec::new(),
+                "unknown",
+                crate::api_config::DesktopSettingsPayload::default(),
+            )
+        });
 
     Json(BootstrapResponse {
         project,
@@ -12050,6 +12054,7 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
             mode: live_api::live_session_approval_mode(None),
             global: live_api::live_global_mode_enabled(),
         },
+        desktop_settings,
         models,
         health: HealthResponse {
             status: "ok",

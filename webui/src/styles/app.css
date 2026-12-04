@@ -4847,6 +4847,287 @@ body {
   font-size: 10px;
 }
 
+/* === Key Details Process Group Folding (DeepSeek Harness–inspired minimal row) === */
+.process-group-card {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+}
+
+.process-group-card.is-open {
+  margin-bottom: 2px;
+}
+
+.turn-reply-segment {
+  min-width: 0;
+  width: 100%;
+}
+
+.turn-reply-segment .markdown-root > :first-child {
+  margin-top: 0;
+}
+
+.turn-reply-segment .markdown-root > :last-child {
+  margin-bottom: 0;
+}
+
+.turn-key-details-turn > .turn-reply-segment + .turn-reply-segment {
+  margin-top: 6px;
+}
+
+.turn-key-details-turn > .turn-reply-segment + .process-group-card {
+  margin-top: 5px;
+}
+
+.turn-key-details-turn > .process-group-card + .turn-reply-segment {
+  margin-top: 4px;
+}
+
+.turn-key-details-turn > .process-group-card + .process-group-card {
+  margin-top: 2px;
+}
+
+/* Full-width clickable row matching .reasoning-toggle / .tool-header hit area,
+   with borderless modern tertiary typography and unified 13px / 20px baseline. */
+.process-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 6px 2px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font-family: var(--app-sans-font-family);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.process-group-toggle:hover,
+.process-group-toggle:focus-visible {
+  background: var(--app-list-hover-background);
+  color: var(--app-primary-foreground);
+}
+
+.process-group-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 20px;
+  color: var(--app-secondary-foreground);
+  opacity: 0.78;
+  transition: color 120ms ease, opacity 120ms ease;
+}
+
+.process-group-toggle:hover .process-group-icon,
+.process-group-card.is-open > .process-group-toggle .process-group-icon {
+  color: var(--app-primary-foreground);
+  opacity: 0.95;
+}
+
+.process-group-card.is-running > .process-group-toggle .process-group-icon {
+  color: var(--app-link-color);
+  opacity: 1;
+}
+
+.process-group-card.has-attention > .process-group-toggle .process-group-icon {
+  color: var(--app-warning-accent);
+  opacity: 1;
+}
+
+.process-group-headline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 20px;
+  overflow: hidden;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.process-group-label,
+.process-group-sep,
+.process-group-detail,
+.process-step-count,
+.process-summary-meta,
+.process-live-tool-desc,
+.process-live-tool-param,
+.process-live-reasoning-preview,
+.process-group-toggle .diff-stat-badge,
+.process-group-toggle .diff-stat-add,
+.process-group-toggle .diff-stat-del,
+.process-group-toggle .tool-status-time,
+.process-group-toggle .tool-status-time-value,
+.process-group-toggle .tool-status-mark {
+  font-family: inherit !important;
+  font-size: 13px !important;
+  line-height: 20px !important;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+
+.process-group-label {
+  flex-shrink: 0;
+  font-weight: 400;
+  color: var(--app-secondary-foreground);
+  white-space: nowrap;
+  padding: 0;
+  transition: color 120ms ease;
+}
+
+.process-group-toggle:hover .process-group-label,
+.process-group-card.is-open > .process-group-toggle .process-group-label,
+.process-group-card.is-running .process-group-label {
+  color: var(--app-primary-foreground);
+}
+
+.process-group-card.is-running .process-group-label {
+  font-weight: 500;
+}
+
+.process-live-tool-desc {
+  display: block;
+  flex: 0 1 auto;
+  max-width: 42%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  align-self: baseline;
+}
+
+.process-live-tool-param,
+.process-live-reasoning-preview {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+  align-self: baseline;
+  color: var(--app-secondary-foreground);
+  opacity: 0.85;
+}
+
+.process-group-toggle .tool-status-time {
+  margin-left: 0;
+  flex: 0 0 auto;
+  gap: 3px;
+  font-size: 12.5px !important;
+}
+
+.process-group-toggle .tool-status-time-value,
+.process-group-toggle .tool-status-mark {
+  font-size: 12.5px !important;
+}
+
+.process-group-sep {
+  flex-shrink: 0;
+  opacity: 0.45;
+}
+
+.process-group-detail {
+  min-width: 0;
+  flex: 0 1 auto;
+  display: inline-block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--app-secondary-foreground);
+  opacity: 0.85;
+}
+
+.process-summary-meta {
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: 0;
+}
+
+.process-step-count {
+  color: var(--app-secondary-foreground);
+  opacity: 0.72;
+  white-space: nowrap;
+}
+
+.process-group-toggle .diff-stat-badge {
+  margin: 0 0 0 2px;
+  font-weight: 500;
+}
+
+.process-group-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 20px;
+  margin-left: 1px;
+  color: var(--app-secondary-foreground);
+  opacity: 0.55;
+  transition: transform 150ms ease, opacity 120ms ease;
+}
+
+.process-group-toggle:hover .process-group-chevron,
+.process-group-card.is-open > .process-group-toggle .process-group-chevron {
+  opacity: 0.95;
+  color: var(--app-primary-foreground);
+}
+
+.process-group-chevron.expanded {
+  transform: rotate(90deg);
+}
+
+.process-group-body {
+  margin: 2px 0 4px 9px;
+  padding: 2px 0 2px 12px;
+  border-left: 1.5px solid color-mix(in srgb, var(--app-border-color, rgba(255, 255, 255, 0.14)), transparent 25%);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: min(400px, 50vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.process-entry-anchor {
+  min-width: 0;
+}
+
+.process-entry-anchor > .tool-list {
+  margin: 0;
+}
+
+.process-group-body > .process-entry-anchor + .process-entry-anchor {
+  margin-top: 4px;
+}
+
+:root[data-theme='light'] .process-group-toggle:hover,
+:root[data-theme='light'] .process-group-toggle:focus-visible {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+:root[data-theme='light'] .process-group-body {
+  border-left-color: rgba(15, 23, 42, 0.14);
+}
+
 .diff-stat-badge {
   display: inline-flex;
   align-items: center;

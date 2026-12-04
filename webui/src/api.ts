@@ -2364,10 +2364,13 @@ export async function postRemoteTlsRetry(): Promise<RemoteAccessStatus> {
   return readRemoteAccessResponse(resp, 'tls provisioning retry failed');
 }
 
+export type ProcessDisplayMode = 'key_details' | 'full';
+
 export interface DesktopSettings {
   close_action: 'ask' | 'tray' | 'quit';
   agent_mode_policy?: 'memory' | 'global';
   agent_global_mode?: ApprovalMode;
+  process_display_mode?: ProcessDisplayMode;
   runtime_model_switch?: boolean;
   autostart?: boolean;
   hide_taskbar_icon?: boolean;
@@ -2385,6 +2388,7 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       close_action: 'ask',
       agent_mode_policy: 'memory',
       agent_global_mode: 'build',
+      process_display_mode: 'key_details',
       runtime_model_switch: false,
       autostart: false,
       hide_taskbar_icon: false,
@@ -4346,6 +4350,7 @@ export interface BootstrapResponse {
   active_chat_ids: string[];
   runtime_sessions: RuntimeSessionInfo[];
   approval_mode: ApprovalModeResponse;
+  desktop_settings?: DesktopSettings;
   models: ModelInfo[];
   health: HealthInfo;
 }

@@ -1865,6 +1865,10 @@ fn default_agent_global_mode() -> String {
     "build".to_string()
 }
 
+fn default_process_display_mode() -> String {
+    "key_details".to_string()
+}
+
 fn default_toggle_shortcut() -> String {
     "Ctrl+Alt+J".to_string()
 }
@@ -1879,6 +1883,9 @@ pub struct DesktopSettingsPayload {
     /// 选择 `"global"` 策略时生效的全局模式：`"build"` | `"plan"` | `"accept_edits"` | `"bypass"`。
     #[serde(default = "default_agent_global_mode")]
     pub agent_global_mode: String,
+    /// 工作过程展示模式：`"key_details"`（关键细节，默认）或 `"full"`（完整过程）。
+    #[serde(default = "default_process_display_mode")]
+    pub process_display_mode: String,
     /// 运行时切换模型：开启后，运行中的回合在下一个模型小轮自动换 provider，
     /// 保留当前上下文；关闭时沿用“下一轮生效/延后”的旧行为。
     #[serde(default)]
@@ -1904,6 +1911,7 @@ impl Default for DesktopSettingsPayload {
             close_action: default_close_action(),
             agent_mode_policy: default_agent_mode_policy(),
             agent_global_mode: default_agent_global_mode(),
+            process_display_mode: default_process_display_mode(),
             runtime_model_switch: false,
             autostart: false,
             hide_taskbar_icon: false,
@@ -1921,6 +1929,8 @@ pub struct DesktopSettingsUpdate {
     pub agent_mode_policy: Option<String>,
     #[serde(default)]
     pub agent_global_mode: Option<String>,
+    #[serde(default)]
+    pub process_display_mode: Option<String>,
     #[serde(default)]
     pub runtime_model_switch: Option<bool>,
     #[serde(default)]
@@ -1960,6 +1970,15 @@ pub(crate) fn normalize_desktop_settings(
             .unwrap_or(crate::approval_mode::ApprovalMode::Build)
             .wire()
             .to_string();
+    payload.process_display_mode = if payload
+        .process_display_mode
+        .trim()
+        .eq_ignore_ascii_case("full")
+    {
+        "full".to_string()
+    } else {
+        default_process_display_mode()
+    };
     payload.toggle_shortcut = payload.toggle_shortcut.trim().to_string();
     payload
 }
@@ -2020,6 +2039,11 @@ fn desktop_settings_from_object(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("build")
             .to_string(),
+        process_display_mode: root
+            .get("process_display_mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("key_details")
+            .to_string(),
         runtime_model_switch: root
             .get("runtime_model_switch")
             .and_then(serde_json::Value::as_bool)
@@ -2078,6 +2102,9 @@ pub(crate) fn merge_desktop_settings_at(
     if let Some(mode) = &update.agent_global_mode {
         current.agent_global_mode = mode.clone();
     }
+    if let Some(display_mode) = &update.process_display_mode {
+        current.process_display_mode = display_mode.clone();
+    }
     if let Some(enabled) = update.runtime_model_switch {
         current.runtime_model_switch = enabled;
     }
@@ -2102,6 +2129,10 @@ pub(crate) fn merge_desktop_settings_at(
     root.insert(
         "agent_global_mode".to_string(),
         serde_json::Value::String(normalized.agent_global_mode.clone()),
+    );
+    root.insert(
+        "process_display_mode".to_string(),
+        serde_json::Value::String(normalized.process_display_mode.clone()),
     );
     root.insert(
         "runtime_model_switch".to_string(),
@@ -2861,6 +2892,46 @@ mod tests {
             },
         );
         assert!(!super::load_desktop_settings_payload_at(&path).hide_taskbar_icon);
+    }
+
+    #[test]
+    fn desktop_settings_process_display_mode_round_trip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+
+        assert_eq!(
+            super::load_desktop_settings_payload_at(&path).process_display_mode,
+            "key_details"
+        );
+
+        let full = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                process_display_mode: Some("FULL".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(full.process_display_mode, "full");
+        assert_eq!(
+            super::load_desktop_settings_payload_at(&path).process_display_mode,
+            "full"
+        );
+
+        // Unrelated updates must preserve the persisted display mode.
+        let after_other = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                close_action: Some("tray".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_other.process_display_mode, "full");
+
+        let normalized = super::normalize_desktop_settings(super::DesktopSettingsPayload {
+            process_display_mode: "unexpected".into(),
+            ..Default::default()
+        });
+        assert_eq!(normalized.process_display_mode, "key_details");
     }
 
     #[test]

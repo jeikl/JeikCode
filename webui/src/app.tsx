@@ -260,6 +260,10 @@ export function App() {
           }
           return;
         }
+        if (event.type === 'desktop_settings') {
+          invalidateBootstrapCache();
+          return;
+        }
         // 跨实例更新/删除：任意端变更会话元数据（标题/模型/思考强度等）或删除会话时同步更新，
         // 全局覆盖开启时绝不让 session_upsert 里的磁盘 approval_mode 误覆盖全局模式。
         if (event.type === 'session_upsert') {
