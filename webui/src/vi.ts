@@ -443,6 +443,8 @@ export const vi: Record<keyof typeof en, string> = {
   'attach.removeFile': 'Bỏ tệp',
   'attach.tooLarge': 'Ảnh phải nhỏ hơn {mb}M; ảnh quá lớn đã được bỏ qua.',
   'attach.undecodable': 'Không thể giải mã “{name}” trên trình duyệt này. Vui lòng chuyển sang JPG/PNG rồi tải lại.',
+  'attach.maxImages': 'Chỉ có thể đính kèm tối đa {limit} ảnh.',
+  'attach.pasteDecodeFailed': 'Không thể đọc ảnh từ bảng nhớ tạm. Vui lòng lưu thành JPG/PNG rồi thử lại.',
   'attach.dropHint': 'Thả tệp để tải lên',
   'attach.uploading': 'Đang tải lên {name} ({current}/{total}) {percent}%',
   'attach.uploadFailed': 'Không thể tải tệp đính kèm: {msg}',

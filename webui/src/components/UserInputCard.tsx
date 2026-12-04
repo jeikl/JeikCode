@@ -10,7 +10,15 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Dispatch, StateUpdater } from 'preact/hooks';
 import type { ImageData } from '../api';
 import { collectClipboardFiles } from '../lib/clipboard';
-import { fileToImageData, isImageFile, MAX_IMAGES, MAX_IMAGE_BYTES, MAX_IMAGE_MB } from '../lib/attachments';
+import {
+  ACCEPTED_IMAGE_INPUT_ACCEPT,
+  fileToImageData,
+  isImageFile,
+  MAX_IMAGES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_MB,
+} from '../lib/attachments';
+import { AttachmentTray } from './chat/AttachmentTray';
 import { convertPastedImages, pasteText } from './userInputImages';
 import { showToast } from './Toast';
 import { isUserInputBatch, UserInputAnswer, UserInputQuestion, UserInputRequestEvent, UserInputResponseBody } from '../api';
@@ -127,7 +135,9 @@ function QuestionBody({
 }) {
   const t = useT();
   const freeTextRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const processingRef = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
   // Offer the "type your own answer" row unless the question opts out (custom === false).
   const showOther = q.custom !== false;
   const singleOtherActive = q.mode === 'single' && state.singleSelected === OTHER_SENTINEL;
@@ -137,39 +147,35 @@ function QuestionBody({
   }, [singleOtherActive, multiOtherActive]);
 
   const set = (patch: Partial<AnswerState>) => setState((prev) => ({ ...prev, ...patch }));
-  const handlePaste = (e: ClipboardEvent) => {
-    const dt = e.clipboardData;
-    if (!dt) return;
-    let allFiles: File[];
-    try {
-      allFiles = collectClipboardFiles(dt).filter(isImageFile);
-    } catch {
-      e.preventDefault();
-      showToast(t('attach.undecodable', { name: '' }), 'error');
-      return;
-    }
-    if (!allFiles.length) return;
-    e.preventDefault();
-    if (processingRef.current || state.processing) return;
+  const addImageFiles = (
+    allFiles: File[],
+    textInsert?: { text: string; start: number; end: number },
+  ) => {
+    if (disabled || processingRef.current || state.processing) return;
     const available = Math.max(0, MAX_IMAGES - state.images.length);
     if (allFiles.length > available) {
-      showToast(`${t('attach.image')}: ${t('tokens.totalLimitTooltip', { total: String(state.images.length + allFiles.length), limit: String(MAX_IMAGES), pct: String(Math.round((state.images.length + allFiles.length) / MAX_IMAGES * 100)) })}`, 'error');
+      showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
     }
     const files = allFiles.slice(0, available);
-    const input = e.target as HTMLInputElement | HTMLTextAreaElement;
-    const text = dt.getData('text/plain');
-    const start = input.selectionStart ?? input.value.length;
-    const end = input.selectionEnd ?? start;
+    const nextTextPatch = (prev: AnswerState) =>
+      textInsert && textInsert.text
+        ? { freeText: pasteText(prev.freeText, textInsert.text, textInsert.start, textInsert.end) }
+        : {};
     if (!files.length) {
-      if (text) setState((prev) => ({ ...prev, freeText: pasteText(prev.freeText, text, start, end) }));
+      if (textInsert?.text) setState((prev) => ({ ...prev, ...nextTextPatch(prev) }));
       return;
     }
     processingRef.current = true;
-    setState((prev) => ({ ...prev, freeText: pasteText(prev.freeText, text, start, end), processing: true }));
+    setState((prev) => ({ ...prev, ...nextTextPatch(prev), processing: true }));
     void (async () => {
       try {
         const images = await convertPastedImages(files, MAX_IMAGE_BYTES, fileToImageData, (kind, file) => {
-          showToast(kind === 'large' ? t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) }) : t('attach.undecodable', { name: file.name }), 'error');
+          const message = kind === 'large'
+            ? t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) })
+            : file.name
+              ? t('attach.undecodable', { name: file.name })
+              : t('attach.pasteDecodeFailed');
+          showToast(message, 'error');
         });
         setState((prev) => ({ ...prev, images: [...prev.images, ...images].slice(0, MAX_IMAGES) }));
       } finally {
@@ -177,6 +183,50 @@ function QuestionBody({
         setState((prev) => ({ ...prev, processing: false }));
       }
     })();
+  };
+
+  const handlePaste = (e: ClipboardEvent) => {
+    if (disabled) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+    let allFiles: File[];
+    try {
+      allFiles = collectClipboardFiles(dt).filter(isImageFile);
+    } catch {
+      e.preventDefault();
+      showToast(t('attach.pasteDecodeFailed'), 'error');
+      return;
+    }
+    if (!allFiles.length) return;
+    e.preventDefault();
+    const target = e.target;
+    const isTextTarget = target instanceof HTMLTextAreaElement
+      || (target instanceof HTMLInputElement && (target.type === 'text' || !target.type));
+    const textInsert = isTextTarget
+      ? {
+          text: dt.getData('text/plain'),
+          start: target.selectionStart ?? target.value.length,
+          end: target.selectionEnd ?? target.value.length,
+        }
+      : undefined;
+    addImageFiles(allFiles, textInsert);
+  };
+
+  const handleDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (disabled || !e.dataTransfer?.files?.length) return;
+    const imageFiles = Array.from(e.dataTransfer.files).filter(isImageFile);
+    if (imageFiles.length) addImageFiles(imageFiles);
+  };
+
+  const handleFileChange = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    if (input.files?.length) {
+      const imageFiles = Array.from(input.files).filter(isImageFile);
+      if (imageFiles.length) addImageFiles(imageFiles);
+    }
+    input.value = '';
   };
   const toggleMulti = (label: string) => {
     const next = new Set(state.multiSelected);
@@ -186,7 +236,17 @@ function QuestionBody({
   };
 
   return (
-    <>
+    <div
+      class={`user-input-body${isDragging ? ' is-dragging' : ''}`}
+      onPaste={handlePaste}
+      onDragOver={(e) => {
+        if (disabled) return;
+        e.preventDefault();
+        setIsDragging(true);
+      }}
+      onDragLeave={() => setIsDragging(false)}
+      onDrop={handleDrop}
+    >
       <p class="permission-lead">{q.question}</p>
 
       {q.mode === 'single' && q.options.length > 0 && (
@@ -229,7 +289,6 @@ function QuestionBody({
               class="user-input-text"
               value={state.freeText}
               onInput={(e) => set({ freeText: (e.target as HTMLInputElement).value })}
-              onPaste={handlePaste}
               disabled={disabled}
               placeholder={t('userInput.placeholder')}
             />
@@ -274,7 +333,6 @@ function QuestionBody({
               class="user-input-text"
               value={state.freeText}
               onInput={(e) => set({ freeText: (e.target as HTMLInputElement).value })}
-              onPaste={handlePaste}
               disabled={disabled}
               placeholder={t('userInput.placeholder')}
             />
@@ -289,23 +347,58 @@ function QuestionBody({
             rows={4}
             value={state.freeText}
             onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}
-            onPaste={handlePaste}
             disabled={disabled}
             placeholder=""
           />
         </div>
       )}
-      <div class="input-thumbs">
-        {state.images.map((image, index) => (
-          <div class="input-thumb" key={index}>
-            <img src={`data:${image.media_type};base64,${image.data}`} alt="" />
-            <button type="button" class="input-thumb-remove" disabled={disabled || state.processing}
-              title={t('attach.removeImage')} aria-label={t('attach.removeImage')}
-              onClick={() => set({ images: state.images.filter((_, i) => i !== index) })}>×</button>
-          </div>
-        ))}
+      <div class="user-input-attachments">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ACCEPTED_IMAGE_INPUT_ACCEPT}
+          multiple
+          style={{ display: 'none' }}
+          onChange={handleFileChange}
+        />
+        <button
+          type="button"
+          class="user-input-attach-btn"
+          disabled={disabled || state.processing || state.images.length >= MAX_IMAGES}
+          onClick={() => fileInputRef.current?.click()}
+          title={t('attach.image')}
+          aria-label={t('attach.image')}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l7.88-7.88" />
+          </svg>
+          <span>{t('attach.image')}</span>
+        </button>
       </div>
-    </>
+      <AttachmentTray
+        attach={state.images.map((image, index) => ({
+          id: String(index),
+          kind: 'image' as const,
+          image,
+        }))}
+        disabled={disabled || state.processing}
+        onRemove={(id) => {
+          if (disabled || state.processing) return;
+          const idx = Number(id);
+          set({ images: state.images.filter((_, i) => i !== idx) });
+        }}
+      />
+    </div>
   );
 }
 

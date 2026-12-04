@@ -606,6 +606,10 @@ impl DisplayHook {
             .filter(|message| {
                 !(skip_turn_diagnostics && message.is_display_only())
                     && !(prompt_flushed_to_ledger && message.synthetic)
+                    // Kernel-injected `synthetic_user_with_images` messages carry tool images
+                    // solely for the model & inflight recovery; UI filters synthetic rows, and
+                    // writing base64 here would duplicate storage and hit MAX_JSONL_LINE_BYTES.
+                    && !(message.synthetic && !message.images.is_empty())
             })
             .enumerate()
             .map(|(index, message)| {
@@ -3060,6 +3064,55 @@ mod tests {
                 .iter()
                 .all(|key| !key.starts_with("t1:")),
             "settled turn slice keys must be pruned"
+        );
+    }
+
+    #[tokio::test]
+    async fn synthetic_image_messages_are_excluded_from_display_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = std::sync::Arc::new(SessionManager::with_root(dir.path()));
+        let hook = DisplayHook::new(mgr.clone(), "s-img", dir.path());
+        let mut convo = Conversation::new();
+        let mut user = Message::user_with_images(
+            "check screenshot",
+            vec![jeikcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: "USERIMG".into(),
+            }],
+        );
+        user.id = Some("u-1".into());
+        convo.push(user);
+        hook.turn_start(&mut convo).await;
+
+        let mut assistant = Message::assistant("calling tool", Vec::new());
+        assistant.id = Some("a-1".into());
+        convo.push(assistant);
+        convo.push(Message::tool_result("call-1", "ok", false));
+        convo.push(Message::synthetic_user_with_images(
+            "[Images returned by the tool calls above are attached for you to view.]",
+            vec![jeikcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: "SYNTHIMG".into(),
+            }],
+        ));
+
+        let ctx = TurnCtx {
+            turn_id: 1,
+            ..Default::default()
+        };
+        // First checkpoint runs with prompt_flushed_to_ledger == false; the synthetic
+        // image note must still stay out of display.jsonl while the real user image remains.
+        hook.on_turn_checkpoint(&convo, &ctx).await;
+
+        let (_, rows) = mgr.read_display("s-img").unwrap().unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row.role == "user" && !row.synthetic && row.images.len() == 1));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.synthetic && !row.images.is_empty()),
+            "synthetic_user_with_images must never be written into display.jsonl"
         );
     }
 }

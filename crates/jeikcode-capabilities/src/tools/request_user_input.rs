@@ -199,7 +199,9 @@ pub fn format_batch_result(reqs: &[UserInputRequest], resps: &[UserInputResponse
                             .map(|n| n.to_string())
                             .collect::<Vec<_>>()
                             .join(", ");
-                        clause.push_str(&format!(" [images in this tool response: {indices}]"));
+                        clause.push_str(&format!(
+                            " [attached below in order from this response: {indices}]"
+                        ));
                         image_offset += resp.images.len();
                     }
                     clause
@@ -342,36 +344,44 @@ impl Tool for RequestUserInputTool {
         // Batch path.
         let payload = serde_json::json!({ "questions": reqs });
         let resp_val = ctx.request(REQUEST_USER_INPUT_KIND, payload).await;
-        if resp_val.is_null() {
-            return null_result();
-        }
-        let Some(items) = resp_val.get("responses").and_then(|r| r.as_array()) else {
-            return err_result(
-                "request_user_input: invalid batch response: expected a responses array",
-            );
-        };
-        let mut invalid = Vec::new();
-        let resps: Vec<UserInputResponse> = items
-            .iter()
-            .take(reqs.len())
-            .enumerate()
-            .map(|(i, item)| {
-                serde_json::from_value(item.clone()).unwrap_or_else(|_| {
-                    invalid.push(i + 1);
-                    UserInputResponse::declined()
-                })
+        interpret_batch_response(&reqs, &resp_val)
+    }
+}
+
+fn interpret_batch_response(reqs: &[UserInputRequest], resp_val: &serde_json::Value) -> ToolResult {
+    if resp_val.is_null() {
+        return null_result();
+    }
+    let Some(items) = resp_val.get("responses").and_then(|r| r.as_array()) else {
+        return err_result(
+            "request_user_input: invalid batch response: expected a responses array",
+        );
+    };
+    let mut invalid = Vec::new();
+    let resps: Vec<UserInputResponse> = items
+        .iter()
+        .take(reqs.len())
+        .enumerate()
+        .map(|(i, item)| {
+            serde_json::from_value(item.clone()).unwrap_or_else(|_| {
+                invalid.push(i + 1);
+                UserInputResponse::declined()
             })
-            .collect();
-        let mut result = format_batch_result(&reqs, &resps);
-        if items.len() != reqs.len() || !invalid.is_empty() {
-            result.content.push_str(&format!(
-                "\nWarning: invalid batch response (expected {} answers, received {}; malformed question positions: {:?}). Missing or malformed answers were not provided.",
-                reqs.len(), items.len(), invalid
-            ));
+        })
+        .collect();
+    let checked = items.len().min(reqs.len());
+    let mut result = format_batch_result(reqs, &resps);
+    if items.len() != reqs.len() || !invalid.is_empty() {
+        result.content.push_str(&format!(
+            "\nWarning: invalid batch response (expected {} answers, received {}; malformed question positions: {:?}). Missing or malformed answers were not provided.",
+            reqs.len(), items.len(), invalid
+        ));
+        // Only flag tool error when nothing usable arrived; partial answers still proceed.
+        if checked == 0 || invalid.len() >= checked {
             result.is_error = true;
         }
-        result
     }
+    result
 }
 
 #[cfg(test)]
@@ -451,10 +461,49 @@ mod tests {
         let result = format_batch_result(&[req.clone(), req.clone(), req.clone(), req], &responses);
         assert_eq!(result.images, vec![image("a"), image("b"), image("c")]);
         let lines: Vec<_> = result.content.lines().collect();
-        assert!(lines[0].contains("images in this tool response: 1, 2"));
-        assert!(!lines[1].contains("images in this tool response"));
-        assert!(!lines[2].contains("images in this tool response"));
-        assert!(lines[3].contains("images in this tool response: 3"));
+        assert!(lines[0].contains("attached below in order from this response: 1, 2"));
+        assert!(!lines[1].contains("attached below in order from this response"));
+        assert!(!lines[2].contains("attached below in order from this response"));
+        assert!(lines[3].contains("attached below in order from this response: 3"));
+    }
+
+    #[test]
+    fn partial_malformed_batch_warns_without_setting_is_error() {
+        let reqs = vec![
+            UserInputRequest {
+                header: "Q1".into(),
+                question: "One?".into(),
+                mode: UserInputMode::Text,
+                options: vec![],
+                custom: true,
+            },
+            UserInputRequest {
+                header: "Q2".into(),
+                question: "Two?".into(),
+                mode: UserInputMode::Text,
+                options: vec![],
+                custom: true,
+            },
+        ];
+        let res = interpret_batch_response(
+            &reqs,
+            &serde_json::json!({
+                "responses": [
+                    { "declined": false, "text": "ok" },
+                    "not-an-object"
+                ]
+            }),
+        );
+        assert!(!res.is_error, "partial valid batch must not set is_error");
+        assert!(res.content.contains("Warning: invalid batch response"));
+
+        let res_bad = interpret_batch_response(
+            &reqs,
+            &serde_json::json!({
+                "responses": ["bad1", "bad2"]
+            }),
+        );
+        assert!(res_bad.is_error, "all-malformed batch must set is_error");
     }
 
     #[test]
