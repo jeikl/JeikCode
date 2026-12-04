@@ -1,6 +1,7 @@
 import type { SessionMessage } from '../api';
 import {
-  isInternalHistoryUserMessage,
+  resolveInternal,
+  resolveUserDisplayText,
   stripInjectedRemindersForDisplay,
   stripSteerEnvelopeForDisplay,
 } from './wire/legacy.ts';
@@ -26,8 +27,8 @@ export function sessionMessagesToMarkdownLines(
   for (const msg of messages) {
     if (msg.role === 'system') continue;
     if (msg.role === 'user') {
-      if (isInternalHistoryUserMessage(msg.content || '', msg.synthetic)) continue;
-      const visible = stripSteerEnvelopeForDisplay(stripInjectedRemindersForDisplay(msg.content || ''));
+      if (resolveInternal(msg)) continue;
+      const visible = resolveUserDisplayText(msg);
       if (!visible) continue;
       lines.push('## User', '', visible, '');
     } else if (msg.role === 'assistant') {

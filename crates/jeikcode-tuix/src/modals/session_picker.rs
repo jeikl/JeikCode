@@ -779,10 +779,12 @@ pub(crate) fn replay_session(
         }
         match m.role {
             Role::User if is_real_user_message(m) => {
-                let shown = jeikcode_capabilities::session::user_text_for_display(
-                    &session.working_dir,
-                    &m.text,
-                );
+                let shown = m.display_text.clone().unwrap_or_else(|| {
+                    jeikcode_capabilities::session::user_text_for_display(
+                        &session.working_dir,
+                        &m.text,
+                    )
+                });
                 if !shown.is_empty() {
                     renderer.render(UiLine::User(shown));
                 }

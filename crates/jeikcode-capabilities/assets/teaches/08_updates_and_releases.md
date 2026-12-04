@@ -42,14 +42,14 @@ auto_update_mins = 30
 
 ## 3. 升级命令与模式差异 (`/update` / `/upgrade`)
 
-在 TUI / WebUI 中输入斜杠命令 `/update` 或 `/upgrade`，与终端 CLI 命令完全等价；`jeikcode list` / `up` / `down` / `rollback` 管理通道与版本：
+在 TUI 中输入 `/update` 或 `/upgrade` 与终端 CLI 等价（WebUI 通过顶部更新弹窗与配置同步向导完成）；终端另支持 `jeikcode list` / `up` / `down` / `rollback` 管理通道与版本：
 
 ```bash
-# 交互式升级：下载新版并弹出配置文件差异列表，由用户手动勾选是否覆盖（在终端或聊天框输入 /update 或 /upgrade）
+# 交互式升级：下载新版并弹出配置差异列表（含 Unified Diff 与敏感字段脱敏），由用户逐项选择是否应用；用户 legacy rules/init 归档至 .legacy/，root 偏好移至 preferences/，已废弃种子文件直接清理（TUI 可输入 /update 或 /upgrade）
 jeikcode update
 jeikcode upgrade
 
-# 全自动静默升级：自动应用官方默认更新（提示词/规则/teaches/词林），严格保护用户 mcp.json 和 skills 绝不覆盖
+# 全自动静默升级：应用默认推荐更新（提示词/规则/teaches/词林），跳过 prompts/order.json、mcp.json、skills 与已自定义的 user-wrap.md
 jeikcode update -y
 jeikcode upgrade --yes
 

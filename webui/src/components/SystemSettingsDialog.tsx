@@ -4,14 +4,19 @@ import {
   getDesktopSettings,
   postDesktopSettings,
   getHealth,
+  getProjects,
   invalidateBootstrapCache,
   type ApprovalMode,
   type DesktopSettings,
+  type ProjectInfo,
 } from '../api';
 import { bakedAppVersion, normalizeAppVersion } from '../lib/appVersion';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
+import { loadSettingsUiState, patchSettingsUiState, type SystemSettingsTabKey } from '../lib/settingsUiState';
 import { useSettings } from '../settings';
 import { ModelConfigView } from './SettingsDialogs';
+import { McpSkillsSettingsPane } from './McpSkillsSettingsPane';
+import { PromptsSettingsPane } from './PromptsSettingsPane';
 import { ShortcutRecorder } from './ShortcutRecorder';
 import { TerminalCheckCard } from './TerminalCheckCard';
 
@@ -19,9 +24,11 @@ interface SystemSettingsDialogProps {
   onClose: () => void;
   initialTab?: TabKey;
   focusSection?: 'agent_mode';
+  projects?: ProjectInfo[];
+  currentCwd?: string;
 }
 
-type TabKey = 'models' | 'desktop' | 'about';
+type TabKey = 'models' | 'mcp_skills' | 'prompts' | 'desktop' | 'about';
 
 interface ModuleTab {
   key: TabKey;
@@ -30,7 +37,13 @@ interface ModuleTab {
   icon: string;
 }
 
-export function SystemSettingsDialog({ onClose, initialTab, focusSection }: SystemSettingsDialogProps) {
+export function SystemSettingsDialog({
+  onClose,
+  initialTab,
+  focusSection,
+  projects: propProjects,
+  currentCwd = '',
+}: SystemSettingsDialogProps) {
   const {
     t,
     escUndoEnabled,
@@ -40,7 +53,14 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
     headerFoldEnabled,
     setHeaderFoldEnabled,
   } = useSettings();
-  const [activeTab, setActiveTab] = useState<TabKey>(initialTab || 'models');
+  const [activeTab, setActiveTab] = useState<TabKey>(
+    () => initialTab || loadSettingsUiState().activeTab || 'models',
+  );
+  const selectTab = (tab: SystemSettingsTabKey) => {
+    setActiveTab(tab);
+    patchSettingsUiState({ activeTab: tab });
+  };
+  const [fallbackProjects, setFallbackProjects] = useState<ProjectInfo[]>([]);
   const [closeAction, setCloseAction] = useState<'ask' | 'tray' | 'quit'>('ask');
   const [agentModePolicy, setAgentModePolicy] = useState<'memory' | 'global'>('memory');
   const [agentGlobalMode, setAgentGlobalMode] = useState<ApprovalMode>('build');
@@ -60,8 +80,27 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
   // 遮罩空白处点击关闭：避免弹窗内拖拽划词时被误判为外部点击而秒关。
   const backdropDismiss = useBackdropDismiss(onClose);
 
+  const projects = propProjects && propProjects.length > 0 ? propProjects : fallbackProjects;
+
+  useEffect(() => {
+    if ((activeTab !== 'mcp_skills' && activeTab !== 'prompts') || (propProjects && propProjects.length > 0)) {
+      return;
+    }
+    let cancelled = false;
+    getProjects()
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setFallbackProjects(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, propProjects]);
+
   const tabs: ModuleTab[] = [
     { key: 'models', labelKey: 'settings.tabModels', defaultLabel: '提供商与模型', icon: '⚡' },
+    { key: 'mcp_skills', labelKey: 'settings.tabMcpSkills', defaultLabel: 'MCP & Skills', icon: '🔌' },
+    { key: 'prompts', labelKey: 'settings.tabPrompts', defaultLabel: '提示词', icon: '📝' },
     { key: 'desktop', labelKey: 'settings.tabDesktop', defaultLabel: '系统设置', icon: '⌨️' },
     { key: 'about', labelKey: 'settings.tabAbout', defaultLabel: '关于与版本', icon: 'ℹ️' },
   ];
@@ -221,7 +260,7 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
                   role="tab"
                   aria-selected={active}
                   class={'system-settings-tab-btn' + (active ? ' active' : '')}
-                  onClick={() => setActiveTab(tab.key)}
+                  onClick={() => selectTab(tab.key)}
                 >
                   <span class="tab-icon" aria-hidden="true">{tab.icon}</span>
                   <span class="tab-label">{t(tab.labelKey as any) || tab.defaultLabel}</span>
@@ -236,7 +275,17 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
             role="tabpanel"
           >
             {activeTab === 'models' && (
-              <ModelConfigView onDone={onClose} />
+              <ModelConfigView key="models" onDone={onClose} />
+            )}
+            {activeTab === 'mcp_skills' && (
+              <McpSkillsSettingsPane key="mcp_skills" projects={projects} currentCwd={currentCwd} />
+            )}
+            {activeTab === 'prompts' && (
+              <PromptsSettingsPane
+                key="prompts"
+                projects={projects}
+                currentCwd={currentCwd}
+              />
             )}
             {activeTab === 'desktop' && (
               <div class="system-settings-pane">

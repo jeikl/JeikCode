@@ -15,18 +15,16 @@ import {
   toggleSchedule,
   runScheduleNow,
   sendScheduleAiDialog,
-  pickDirectoryWithFallback,
 } from '../api';
 import { useT } from '../settings';
 import { Select, SelectOption } from './Select';
 import { ModeSelector } from './ModeSelector';
 import { ModelSelector } from './ModelSelector';
 import { Markdown } from './Markdown';
-import { CwdPicker } from './CwdPicker';
 import { ConfirmDialog } from './ConfirmDialog';
+import { WorkspaceSelector } from './WorkspaceSelector';
 import { getPageZoom } from '../lib/pageZoom';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
-import { isLoopbackHost, stripExtendedPathPrefix } from '../lib/displayPath';
 import { getMissingModelName } from '../lib/modelSelection';
 import {
   ScheduleAiThread,
@@ -79,23 +77,10 @@ function fromApprovalMode(mode: ApprovalMode): SchedulePermissionMode {
   return mode === 'bypass' ? 'auto' : mode;
 }
 
-/** 复用侧栏项目文件夹（资源管理器）图标，代表独立选择任务工作区。 */
-function ScheduleFolderIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-    </svg>
-  );
-}
-
 interface ScheduleDialogProps {
   projects: ProjectInfo[];
   currentCwd: string;
   onClose: () => void;
-}
-
-function normalizeDir(p: string): string {
-  return stripExtendedPathPrefix(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
 function formatEpoch(ts: number | null | undefined, emptyLabel: string): string {
@@ -215,7 +200,6 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
   const [runningNow, setRunningNow] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<ScheduleTask | null>(null);
   const [cwdPickerOpen, setCwdPickerOpen] = useState(false);
-  const nativePickPendingRef = useRef(false);
 
   const defaultWorkspace = useMemo(() => {
     if (currentCwd && currentCwd.trim()) return currentCwd.trim();
@@ -386,62 +370,6 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
     return times;
   };
 
-  // 工作区下拉选项：包含现有侧边栏项目 + 如果当前任务绑定了一个独立工作区路径则额外回显但不进入侧栏
-  const workspaceOptions: SelectOption<string>[] = useMemo(() => {
-    const opts: SelectOption<string>[] = [];
-    const seen = new Set<string>();
-    for (const p of projects) {
-      if (!p.working_dir) continue;
-      seen.add(normalizeDir(p.working_dir));
-      opts.push({
-        value: p.working_dir,
-        selectedLabel: (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, width: '100%' }}>
-            <strong style={{ color: 'var(--app-primary-foreground)', whiteSpace: 'nowrap', flexShrink: 0 }}>
-              {p.name || p.working_dir}
-            </strong>
-            <span class="git-input-hint" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
-              {p.working_dir}
-            </span>
-          </div>
-        ),
-        label: (
-          <div class="git-select-rich-option">
-            <div class="git-select-rich-top">
-              <span class="git-select-rich-title">{p.name || p.working_dir}</span>
-            </div>
-            <span class="git-select-rich-desc" style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
-              {p.working_dir}
-            </span>
-          </div>
-        ),
-      });
-    }
-    if (form.cwd && !seen.has(normalizeDir(form.cwd))) {
-      opts.unshift({
-        value: form.cwd,
-        selectedLabel: (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
-            <span class="git-channel-status-badge active">{t('schedules.workspaceIsolatedTag')}</span>
-            <span style={{ fontFamily: 'monospace', fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {form.cwd}
-            </span>
-          </div>
-        ),
-        label: (
-          <div class="git-select-rich-option">
-            <div class="git-select-rich-top">
-              <span class="git-select-rich-title">{form.cwd}</span>
-              <span class="git-channel-status-badge active">{t('schedules.workspaceIsolatedTag')}</span>
-            </div>
-            <span class="git-select-rich-desc">{t('schedules.workspaceIsolatedHint')}</span>
-          </div>
-        ),
-      });
-    }
-    return opts;
-  }, [projects, form.cwd, t]);
-
   const modeTabs: Array<{ value: ScheduleEditorMode; label: string; desc: string; badge?: string }> = useMemo(() => [
     { value: 'ai', label: t('schedules.modeAi'), desc: t('schedules.modeAiDesc'), badge: 'AI' },
     { value: 'calendar', label: t('schedules.modeCalendar'), desc: t('schedules.modeCalendarDesc') },
@@ -463,17 +391,6 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
     { val: 6, label: t('schedules.sat') },
     { val: 7, label: t('schedules.sun') },
   ], [t]);
-
-  // 弹出工作区选择器：本地回环直接呼起原生目录选择器，异地/失败时呼起 CwdPicker (仅赋值给任务本身，绝不写入侧栏)
-  const handlePickIsolatedWorkspace = () =>
-    pickDirectoryWithFallback({
-      isLoopback: isLoopbackHost(window.location.hostname),
-      inFlightRef: nativePickPendingRef,
-      onPicked: (path) => {
-        setForm((prev) => ({ ...prev, cwd: stripExtendedPathPrefix(path) }));
-      },
-      onFallback: () => setCwdPickerOpen(true),
-    });
 
   const handleAddTimePoint = () => {
     const clean = newTimeInput.trim();
@@ -958,22 +875,15 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                   <div class="schedule-ai-workspace-row">
                     <span class="schedule-ai-workspace-label">{t('schedules.workspaceLabel')}</span>
                     <div class="schedule-ai-workspace-select">
-                      <Select
-                        class="git-adapter-select schedule-workspace-select"
+                      <WorkspaceSelector
+                        projects={projects}
                         value={form.cwd}
-                        options={workspaceOptions}
+                        defaultFallback={defaultWorkspace}
+                        isolatedHint={t('schedules.workspaceIsolatedHint')}
                         onChange={(v) => setForm((prev) => ({ ...prev, cwd: v }))}
+                        onPickerOpenChange={setCwdPickerOpen}
                       />
                     </div>
-                    <button
-                      type="button"
-                      class="schedule-folder-picker-btn"
-                      onClick={handlePickIsolatedWorkspace}
-                      title={t('schedules.addWorkspaceBtn')}
-                      aria-label={t('schedules.addWorkspaceBtn')}
-                    >
-                      <ScheduleFolderIcon />
-                    </button>
                   </div>
 
                   {/* 输入框 */}
@@ -1251,25 +1161,15 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                   {/* 目标工作区（隔离不污染左侧栏） */}
                   <div class="git-form-item">
                     <label class="git-form-label">{t('schedules.workspaceLabel')}</label>
-                    <div class="git-input-with-actions">
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <Select
-                          class="git-adapter-select schedule-workspace-select"
-                          value={form.cwd}
-                          options={workspaceOptions}
-                          onChange={(v) => setForm((prev) => ({ ...prev, cwd: v }))}
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        class="schedule-folder-picker-btn is-form"
-                        onClick={handlePickIsolatedWorkspace}
-                        title={t('schedules.addWorkspaceBtn')}
-                        aria-label={t('schedules.addWorkspaceBtn')}
-                      >
-                        <ScheduleFolderIcon />
-                      </button>
-                    </div>
+                    <WorkspaceSelector
+                      projects={projects}
+                      value={form.cwd}
+                      defaultFallback={defaultWorkspace}
+                      isolatedHint={t('schedules.workspaceIsolatedHint')}
+                      isFormButton={true}
+                      onChange={(v) => setForm((prev) => ({ ...prev, cwd: v }))}
+                      onPickerOpenChange={setCwdPickerOpen}
+                    />
                     <span class="git-input-hint">{t('schedules.workspaceIsolatedHint')}</span>
                   </div>
 
@@ -1439,23 +1339,6 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
           </div>
         </div>
       </div>
-
-      {/* 异地独立工作区选择弹窗（skipChangeDir=true，绝不修改侧栏或当前全局工作区） */}
-      {cwdPickerOpen &&
-        createPortal(
-          <CwdPicker
-            current={form.cwd || defaultWorkspace || '~'}
-            title={t('schedules.workspaceLabel')}
-            subtitle={t('schedules.workspaceIsolatedHint')}
-            skipChangeDir={true}
-            overlayClass="confirm-modal-overlay"
-            onPick={(picked) => {
-              setForm((prev) => ({ ...prev, cwd: picked }));
-            }}
-            onClose={() => setCwdPickerOpen(false)}
-          />,
-          document.body,
-        )}
 
       {/* 删除任务二次确认框 */}
       {confirmDelete &&

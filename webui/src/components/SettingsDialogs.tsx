@@ -27,6 +27,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { Select } from './Select';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { providerDisplayName } from '../lib/modelLabel';
+import { loadSettingsUiState, patchSettingsUiState } from '../lib/settingsUiState';
 import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
 import {
   PROVIDER_TYPE_OPTIONS,
@@ -446,8 +447,10 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloading, setReloading] = useState(false);
 
-  // 折叠状态（按 accountId 控制，默认全部展开）
-  const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>({});
+  // 折叠状态（按 accountId 控制，默认全部展开；持久化至 localStorage 跨打开记忆）
+  const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>(
+    () => loadSettingsUiState().models?.collapsedAccounts || {},
+  );
 
   // 弹窗状态
   const [showAddModel, setShowAddModel] = useState(false);
@@ -502,6 +505,10 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const toggleCollapse = (accId: string) => {
     setCollapsedAccounts((prev) => ({ ...prev, [accId]: !prev[accId] }));
   };
+
+  useEffect(() => {
+    patchSettingsUiState({ models: { collapsedAccounts } });
+  }, [collapsedAccounts]);
 
   // 按提供商账号归类模型
   const accountGroups = useMemo(() => {

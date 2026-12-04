@@ -4,7 +4,7 @@
 //! running process to remount `config.toml`, MCP, and skills after this turn.
 //!
 //! Exposes modular, on-demand configuration teachings for:
-//! - Prompts hot reloading (`init.yaml`, `rules.yaml` vs seed `root_docs_*`)
+//! - Pure Markdown prompt blocks (`prompts/*.md`, `order.json`) and `preferences/user-wrap.md` hot reloading
 //! - Models, providers, thinking gears, reasoning trace back-transmission, token limits
 //! - MCP servers, skills structure, plugins ecosystem
 //! - Cilin thesaurus (`thesaurus/*.txt`), bilingual code search relevance
@@ -409,13 +409,13 @@ impl Tool for JeikcodeConfigTool {
                     format!(
                         "Unknown topic `{topic_req}`. Available topics:\n\
                          - `overview`: Navigation index and topic taxonomy\n\
-                         - `prompts`: `init.yaml` & `rules.yaml` hot reloading and seed doc distinction\n\
+                         - `prompts`: Pure Markdown blocks (`prompts/*.md`, `order.json`), built-in `Environment`, and `preferences/user-wrap.md`\n\
                          - `models`: `config.toml` accounts, models, reasoning effort/history, tokens\n\
                          - `mcp` / `skills`: MCP servers, Skills structure, plugin market\n\
                          - `thesaurus`: Cilin bilingual code search dictionaries and accuracy tuning\n\
                          - `tools`: Bash timeouts, output fold preview, coding round caps\n\
                          - `directories`: Full directory and file layout of `~/.jeikcode`\n\
-                         - `project`: Project constraints (AGENTS.md, JEIKCODE.md, rules.md, glossary.md, dbwords.md)\n\
+                         - `project`: Project constraints (`preferences/AGENTS.md`, AGENTS.md, rules.md, glossary.md, dbwords.md)\n\
                          - `updates` / `upgrade`: Default update endpoints, manifest schema, self-update and cross-compilation release workflow\n\
                          - `all`: Complete comprehensive guide."
                     )
@@ -423,13 +423,13 @@ impl Tool for JeikcodeConfigTool {
                     format!(
                         "未知主题 `{topic_req}`。可选主题：\n\
                          - `overview`: 导航索引与各模块速查\n\
-                         - `prompts`: `init.yaml` 与 `rules.yaml` 热重载及种子文档区别\n\
+                         - `prompts`: 纯 Markdown 提示词块（`prompts/*.md`、`order.json`）、内置 `Environment` 与 `preferences/user-wrap.md`\n\
                          - `models`: `config.toml` 账号、模型、思考强度与历史回传、Token 限制\n\
                          - `mcp` / `skills`: MCP 外部工具、Skills 规范、插件市场\n\
                          - `thesaurus`: 词林中英双语代码检索词库与准确度调优\n\
                          - `tools`: Bash 超时、工具输出折叠、编码轮次上限\n\
                          - `directories`: `~/.jeikcode` 完整目录结构与文件清单\n\
-                         - `project`: 项目约束（AGENTS.md、JEIKCODE.md、rules.md、glossary.md、dbwords.md）\n\
+                         - `project`: 项目约束（`preferences/AGENTS.md`、AGENTS.md、rules.md、glossary.md、dbwords.md）\n\
                          - `updates` / `upgrade`: 默认更新源、清单格式、自升级与发版流程\n\
                          - `all`: 完整配置指南汇总。"
                     )
@@ -486,8 +486,8 @@ mod tests {
         };
         let res = tool.execute(r#"{"topic":"prompts"}"#, &ctx).await;
         assert!(!res.is_error);
-        assert!(res.content.contains("init.yaml"));
-        assert!(res.content.contains("rules.yaml"));
+        assert!(res.content.contains("System Rules.md"));
+        assert!(res.content.contains("user-wrap.md"));
         assert!(
             res.content.contains("动态热重载")
                 || res.content.contains("Dynamic Hot-Reload")
@@ -598,6 +598,19 @@ mod tests {
         assert!(DOC_MCP_SKILLS_EN.contains("/skills"));
         assert!(DOC_OVERVIEW_EN.contains("jeikcode_config"));
         assert!(DOC_OVERVIEW_EN.contains("jeikcode mcp add"));
+    }
+
+    #[test]
+    fn embedded_prompts_guide_documents_sacred_floor_and_ui_visibility() {
+        for doc in [DOC_PROMPTS, DOC_PROMPTS_EN] {
+            assert!(doc.contains("sacred_floor"));
+            assert!(doc.contains("{{user_input_wrap}}"));
+            assert!(doc.contains("{{current_date}}"));
+            assert!(doc.contains("{{current_session_id}}"));
+            assert!(doc.contains("Message.display_text"));
+            assert!(!doc.contains("insert_mode"));
+            assert!(!doc.contains("project_instructions >> memory"));
+        }
     }
 
     #[tokio::test]

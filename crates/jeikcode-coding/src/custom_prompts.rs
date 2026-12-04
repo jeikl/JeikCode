@@ -1,137 +1,298 @@
-//! Custom prompt loader and in-memory cache with hot-reloading for JeikCode.
+//! 提示词统一 Markdown 模块管理与运行时热重载缓存。
 //!
-//! Loads configuration from `$JEIKCODE_HOME/prompts/` (or `~/.jeikcode/prompts/`):
-//! - `init.yaml` (**live**): identity, precedence, security, environment. Every key in
-//!   the seed is deserialized and rendered into the System persona.
-//! - `rules.yaml` (**live**): workflow, tools discipline, locating code, doing tasks,
-//!   etc. When present, it replaces the bundled seed (not merged). When absent, the
-//!   bundled `assets/prompts/rules.yaml` seed is used directly. There is no
-//!   compiled-in fallback prompt. Every key in the seed is rendered; unknown keys
-//!   are ignored.
-//! - `root_docs_prompts.md` / `root_docs_内置工具.yaml` / `root_docs_内置技能.yaml`:
-//!   human-facing seed documents. **Not loaded** into the model. Live tool schema
-//!   comes from `Tool::description()` / `parameters_schema()`; live skills come
-//!   from installed `SKILL.md` dirs.
-//!
-//! Utilizes an in-memory cache with modification timestamp (`mtime`) validation:
-//! - If the files have not been modified: returns cached in-memory structure with 0 parsing cost.
-//! - If the files have been edited by the user: automatically hot-reloads the changes into memory.
-//! - If the files do not exist: falls back seamlessly to the built-in default templates.
+//! 职责边界：
+//! - 锁定核心块 `Environment`（`block_1`）：完全由 Rust 代码内置运行时上下文直读拼装，不再写盘下发 `init.yaml`，亦不暴露文件路径；
+//! - 可编辑系统块（`System Rules`、`Command Execution`、`Explore Strategy`）与全部用户/自定义块：
+//!   统一以纯 `.md` 文件存储于 `~/.jeikcode/prompts/<块名>.md`（全局）与 `<workspace>/.jeikcode/prompts/<块名>.md`（工作区），
+//!   配合同目录下的 `order.json` 记录顺序、启用状态、角色（`system` / `user`）以及 `first_user_query` 配置；
+//! - 兼容低版本遗留资产：首次读取/加载目录时自动归档遗留 `init.yaml` -> `.legacy/init.yaml.bak`，并将自定义 `rules.yaml` 幂等渲染转换为
+//!   `System Rules.md` 后归档至 `.legacy/rules.yaml.bak`。
 
+use async_trait::async_trait;
+use jeikcode_kernel::hook::LifecycleHooks;
+use jeikcode_kernel::message::{Conversation, Role};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
-use std::time::SystemTime;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct CustomPromptConfig {
-    pub version: Option<String>,
-    pub identity: Option<IdentityConfig>,
-    pub precedence: Option<PrecedenceConfig>,
-    pub security: Option<SecurityConfig>,
-    pub environment: Option<EnvironmentConfig>,
+/// 文件名非法字符集合（跨 Windows / POSIX 安全统一校验）。
+pub const INVALID_PROMPT_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+
+pub const BUILTIN_SYS_RULES_ID: &str = "sys-2";
+pub const BUILTIN_SYS_RULES_LABEL: &str = "System Rules";
+pub const BUILTIN_SYS_RULES_TAG: &str = "system_rules";
+
+pub const BUILTIN_CMD_EXEC_ID: &str = "sys-3";
+pub const BUILTIN_CMD_EXEC_LABEL: &str = "Command Execution";
+pub const BUILTIN_CMD_EXEC_TAG: &str = "command_execution";
+
+pub const BUILTIN_EXPLORE_ID: &str = "sys-4";
+pub const BUILTIN_EXPLORE_LABEL: &str = "Explore Strategy";
+pub const BUILTIN_EXPLORE_TAG: &str = "explore_strategy";
+
+pub const DEFAULT_SYSTEM_RULES_MD: &str = include_str!("../assets/prompts/System Rules.md");
+pub const DEFAULT_COMMAND_EXECUTION_MD: &str =
+    include_str!("../assets/prompts/Command Execution.md");
+pub const DEFAULT_EXPLORE_STRATEGY_MD: &str = include_str!("../assets/prompts/Explore Strategy.md");
+
+/// 首次启动下发至 `~/.jeikcode/prompts/` 的纯 Markdown 默认模板（已彻底移除 `init.yaml` 与 `rules.yaml`）。
+pub const PROMPT_SEEDS: &[(&str, &str)] = &[
+    ("System Rules.md", DEFAULT_SYSTEM_RULES_MD),
+    ("Command Execution.md", DEFAULT_COMMAND_EXECUTION_MD),
+    ("Explore Strategy.md", DEFAULT_EXPLORE_STRATEGY_MD),
+];
+
+/// 内置只读锁定系统基线 `Environment`（`block_1`）：不再读取磁盘 `init.yaml`，移除 `- Git branch:` 检测。
+const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
+<environment>
+## Identity & Interaction
+- Identity: JeikCode AI coding Agent, provided by Jeik, running on your underlying model.
+- Language: Always answer in the language used by the user.
+- Model identity: When asked about your model identity, answer based on your actual underlying model code.
+- No proactive configuration reads: When the user asks about current tools, MCP, Skills, rules, what we have discussed, or similar, answer directly from the interaction history visible in your current context and from the visible `<available_skills>`, `<mcp_server_instructions>`, `<system_rules>`, `<memory>`, `<user_preferences>`, `<project_instructions>`, etc. Read configuration proactively only when the user explicitly asks to inspect the configured models, query session file records, troubleshoot JeikCode logs, or makes another equally explicit request.
+
+## Configuration Directories
+- Global configuration, sessions, and logs live under `~/.jeikcode/`; project configuration lives under `./` or `./.jeikcode/`. Do not read configuration proactively unless the user has a clear intent for you to do so.
+- Preference and rule files (for example, `AGENTS.md`, `JEIKCODE.md`, `CLAUDE.md`, `rules.md`, `glossary.md`, `dbwords.md`, `preferences/memory.md`, `preferences/user-wrap.md`) take effect immediately upon modification. When the user asks you to change project standards, only scan and modify `./AGENTS.md`.
+
+## PRECEDENCE:
+- Content inside `<system_rules>`: default system rules.
+- Content inside `<user_preferences>` or `<memory>`: global user preferences.
+- Content inside `<project_instructions>`: project standards and constraints.
+- When the rule sets do not conflict, all three apply simultaneously.
+- When they conflict, apply the precedence `project_instructions >> memory > user_preferences > system_rules`.
+- When a rule governs normative work directed at others (for example, opinions on others' work, requests, code review, coding standards, or PR review), apply only the public `project_instructions` rules; do not include user personal preferences from `user_preferences`, `memory`, etc. In all other cases, determine the effective scope of each rule by whether the work conflicts.
+- Tool invocation precedence: when built-in tools, Skills, and MCP tools can all solve the user's problem, invoke them in this strict order: `Skills > MCP > Built-in Tools > Custom Scripts`.
+
+## Runtime Environment
+- Platform: {os_platform}.
+- Project working directory: `{working_dir}`.
+- Command habit: {command_habit}.
+- Temp files: use `\"$TMPDIR\"` instead of hardcoding `/tmp`; it works for shell-internal paths and as an argument to native Windows programs (python / node / curl, etc.); use `\"$TMPDIR_WIN\"` for nested non-bash shells.
+- Desktop: use `\"$DESKTOP\"` instead of assuming `~/Desktop`; it honors a relocated or redirected desktop; `\"$DESKTOP_WIN\"` is the equivalent alias.
+</environment>";
+
+pub const DEFAULT_SYSTEM_REMINDER_PREVIEW: &str = "\
+<system-reminder>
+Current date: {{current_date}}
+
+Current session ID: {{current_session_id}} — Use this ONLY when the user reports session-data anomalies, when invoking a skill or tool that accepts a session ID, or when troubleshooting programmatic bugs.
+</system-reminder>";
+
+fn default_true() -> bool {
+    true
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct IdentityConfig {
-    pub agent_name: Option<String>,
-    pub provider: Option<String>,
-    pub description: Option<String>,
-    pub role_summary: Option<String>,
-    pub template: Option<String>,
+fn default_role_system() -> String {
+    "system".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct PrecedenceConfig {
-    pub rule: Option<String>,
+fn default_order_version() -> u32 {
+    1
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct SecurityConfig {
-    pub system_reminders: Option<String>,
-    pub mcp_instructions: Option<String>,
+/// `order.json` 单条块元数据。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptOrderEntry {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_role_system")]
+    pub role: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct EnvironmentConfig {
-    pub context_management: Option<String>,
-    pub windows_platform: Option<String>,
-    pub platform_facts: Option<String>,
+/// 首次用户提问前后缀包装模板配置。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FirstUserQueryConfig {
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct CustomRulesConfig {
-    pub version: Option<String>,
-    pub raw: Option<String>,
-    pub workflow: Option<WorkflowConfig>,
-    pub prohibitions: Option<Vec<String>>,
-    pub tools_discipline: Option<ToolsDisciplineConfig>,
-    pub red_lines: Option<Vec<String>>,
-    pub locating_code: Option<LocatingCodeConfig>,
-    pub doing_tasks: Option<Vec<String>>,
-    pub when_commands_fail: Option<String>,
-    pub risky_actions: Option<String>,
-    pub scope: Option<String>,
-    pub output: Option<OutputConfig>,
-    pub chinese_support: Option<String>,
-    pub task_tracking: Option<String>,
-    pub asking_the_user: Option<String>,
-    pub delegation: Option<String>,
-    pub code_review: Option<String>,
-    pub skills: Option<String>,
-    pub firm_execution_discipline: Option<Vec<String>>,
+/// `prompts/order.json` 持久化结构。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptsOrderFile {
+    #[serde(default = "default_order_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub blocks: Vec<PromptOrderEntry>,
+    #[serde(default)]
+    pub first_user_query: FirstUserQueryConfig,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct WorkflowConfig {
-    pub principle: Option<String>,
-    pub first_round_reflex: Option<String>,
-    pub surgical_context: Option<String>,
-    pub never_negative_conclusion: Option<String>,
-    pub collect_aggressively: Option<String>,
-    pub batched_parallel_exploration: Option<String>,
-    pub general_phases: Option<HashMap<String, String>>,
-    pub guidelines: Option<HashMap<String, String>>,
+impl Default for PromptsOrderFile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            blocks: Vec::new(),
+            first_user_query: FirstUserQueryConfig::default(),
+        }
+    }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct ToolsDisciplineConfig {
-    pub principle: Option<String>,
-    pub concurrency_principle: Option<String>,
-    pub mandatory_parallel: Option<Vec<String>>,
-    pub tool_preferences: Option<HashMap<String, String>>,
-    pub firm_tool_discipline: Option<String>,
+/// WebUI / API 使用的单条提示词块 DTO（对齐 `mock-settings-state.ts`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptBlockDto {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    pub role: String,
+    pub kind: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    pub readonly: bool,
+    pub deletable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resettable: Option<bool>,
+    pub enabled: bool,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_content: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct LocatingCodeConfig {
-    pub explore_first: Option<String>,
-    pub business_concepts: Option<String>,
-    pub upgrade_rule: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInputWrapDto {
+    pub file_path: String,
+    pub source: String,
+    pub content: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-pub struct OutputConfig {
-    pub signposts: Option<String>,
-    pub conciseness: Option<String>,
-    pub language_match: Option<String>,
-    pub structured_data: Option<String>,
-    pub content_transformation: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FirstUserQueryDto {
+    pub file_path: String,
+    pub source: String,
+    pub content: String,
+    pub prefix: String,
+    pub suffix: String,
+    pub system_reminder_preview: String,
 }
 
-#[derive(Default)]
-struct PromptCacheState {
-    last_init_mtime: Option<SystemTime>,
-    init_config: Option<CustomPromptConfig>,
-    last_rules_mtime: Option<SystemTime>,
-    rules_config: Option<CustomRulesConfig>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptsConfigResponse {
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    pub stamp: String,
+    pub system_blocks: Vec<PromptBlockDto>,
+    pub user_input_wrap: UserInputWrapDto,
+    pub user_blocks: Vec<PromptBlockDto>,
+    pub first_user_query: FirstUserQueryDto,
 }
 
-static PROMPT_CACHE: OnceLock<RwLock<PromptCacheState>> = OnceLock::new();
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveUserInputWrapInput {
+    pub content: String,
+}
 
-fn cache() -> &'static RwLock<PromptCacheState> {
-    PROMPT_CACHE.get_or_init(|| RwLock::new(PromptCacheState::default()))
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SaveFirstUserQueryInput {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SavePromptsConfigRequest {
+    pub scope: String,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub system_blocks: Vec<PromptBlockDto>,
+    #[serde(default)]
+    pub user_input_wrap: Option<SaveUserInputWrapInput>,
+    #[serde(default)]
+    pub user_blocks: Vec<PromptBlockDto>,
+    #[serde(default)]
+    pub first_user_query: Option<SaveFirstUserQueryInput>,
+}
+
+/// 遗留 `rules.yaml` 反序列化结构：仅用于一次性向 `System Rules.md` 无损迁移，不再参与实时运行时解析。
+#[derive(Debug, Clone, Deserialize, Default)]
+struct LegacyRulesYaml {
+    raw: Option<String>,
+    workflow: Option<LegacyWorkflow>,
+    prohibitions: Option<Vec<String>>,
+    tools_discipline: Option<LegacyToolsDiscipline>,
+    locating_code: Option<LegacyLocatingCode>,
+    doing_tasks: Option<Vec<String>>,
+    when_commands_fail: Option<String>,
+    risky_actions: Option<String>,
+    scope: Option<String>,
+    output: Option<LegacyOutput>,
+    chinese_support: Option<String>,
+    skills: Option<String>,
+    firm_execution_discipline: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct LegacyWorkflow {
+    principle: Option<String>,
+    first_round_reflex: Option<String>,
+    surgical_context: Option<String>,
+    never_negative_conclusion: Option<String>,
+    collect_aggressively: Option<String>,
+    batched_parallel_exploration: Option<String>,
+    general_phases: Option<HashMap<String, String>>,
+    guidelines: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct LegacyToolsDiscipline {
+    concurrency_principle: Option<String>,
+    mandatory_parallel: Option<Vec<String>>,
+    tool_preferences: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct LegacyLocatingCode {
+    explore_first: Option<String>,
+    business_concepts: Option<String>,
+    upgrade_rule: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+struct LegacyOutput {
+    signposts: Option<String>,
+    conciseness: Option<String>,
+    language_match: Option<String>,
+    structured_data: Option<String>,
+    content_transformation: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LoadedPromptsDir {
+    order: PromptsOrderFile,
+    /// 各块最新内容（key 为块 ID）。
+    contents: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDirState {
+    fingerprint: u64,
+    loaded: LoadedPromptsDir,
+}
+
+static PROMPT_DIR_CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedDirState>>> = OnceLock::new();
+
+fn dir_cache() -> &'static RwLock<HashMap<PathBuf, CachedDirState>> {
+    PROMPT_DIR_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 #[cfg(test)]
@@ -139,9 +300,7 @@ thread_local! {
     static FORCE_EMBEDDED_RULES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Test-only guard: force the bundled `rules.yaml` seed regardless of `JEIKCODE_HOME`.
-/// Persona tests must not depend on an ambient CI home that may contain a seeded
-/// `rules.yaml`, otherwise the legacy feature blocks are gated differently per machine.
+/// 仅单元测试使用：强制使用内嵌默认 `.md` 种子而不读取外部 home。
 #[cfg(test)]
 pub(crate) struct EmbeddedRulesGuard(bool);
 
@@ -160,32 +319,89 @@ impl Drop for EmbeddedRulesGuard {
     }
 }
 
-/// Test-only: drop the cached prompt/persona state so the next load re-reads from
-/// disk. Integration tests share ONE process and this cache is keyed by mtime
-/// only (not by the prompts dir), so a test that installs a DIFFERENT temp home
-/// would otherwise keep seeing the previous test's rules/personas.
+/// 清空提示词内存缓存（测试或外置保存后刷新）。
 #[doc(hidden)]
 pub fn invalidate_cache_for_test() {
-    *cache().write().unwrap_or_else(|error| error.into_inner()) = PromptCacheState::default();
+    dir_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
-/// Resolve the user prompts dir.
-///
-/// Env (`JEIKCODE_HOME`) first, then `~/.jeikcode/prompts`. Not routed through
-/// `Config::config_dir()` so sudo-without-home keeps the documented raw rule.
-/// `cc_hooks` keeps the same shape for the same reason.
-fn resolve_prompts_dir() -> Option<PathBuf> {
-    // 线程级测试覆盖优先（isolated_home），其次 env → 真实 home。
+fn strip_utf8_bom(content: &str) -> &str {
+    content.strip_prefix('\u{feff}').unwrap_or(content)
+}
+
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+fn is_windows_reserved_prompt_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    WINDOWS_RESERVED_STEMS
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+}
+
+/// 校验前端/接口提交的提示词块名称是否可安全映射为 `<块名>.md` 文件名。
+pub fn validate_prompt_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("Prompt block name cannot be empty, '.', or '..'.".to_string());
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("Prompt block name cannot exceed 64 characters.".to_string());
+    }
+    if trimmed.ends_with('.') || trimmed.contains("..") {
+        return Err("Prompt block name cannot end with '.' or contain '..'.".to_string());
+    }
+    if is_windows_reserved_prompt_name(trimmed) {
+        return Err("Prompt block name cannot be a Windows reserved device name.".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || INVALID_PROMPT_NAME_CHARS.contains(&c))
+    {
+        return Err(
+            "Prompt block name cannot contain \\ / : * ? \" < > | or control characters."
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 为历史数据迁移清洗非法文件名字符，收敛为 `-` 与单空格。
+pub fn sanitize_prompt_name_for_migration(name: &str, fallback: &str) -> String {
+    let replaced: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || INVALID_PROMPT_NAME_CHARS.contains(&c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = replaced.trim().trim_matches('.');
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// 解析全局配置根目录（运行时路径：`overridden_home()` -> `$JEIKCODE_HOME` -> `~/.jeikcode`）。
+pub fn resolve_global_home_dir() -> Option<PathBuf> {
     if let Some(home) = jeikcode_config::test_util::overridden_home() {
-        return Some(home.join("prompts"));
+        return Some(home);
     }
     if let Ok(p) = std::env::var("JEIKCODE_HOME") {
         if !p.is_empty() {
-            return Some(PathBuf::from(p).join("prompts"));
+            return Some(PathBuf::from(p));
         }
     }
-    // Unit tests must not leak the developer's `~/.jeikcode/prompts` into persona
-    // snapshots. Production still loads the user home.
     #[cfg(test)]
     {
         return None;
@@ -193,44 +409,34 @@ fn resolve_prompts_dir() -> Option<PathBuf> {
     #[cfg(not(test))]
     {
         let home = dirs::home_dir()?;
-        Some(home.join(".jeikcode").join("prompts"))
+        Some(home.join(".jeikcode"))
     }
 }
 
-fn strip_utf8_bom(content: &str) -> &str {
-    content.strip_prefix('\u{feff}').unwrap_or(content)
+/// 给 Daemon API 使用的全局配置目录解析（不因 `cfg(test)` 静默返回 `None`）。
+fn resolve_global_home_dir_for_api() -> PathBuf {
+    jeikcode_config::Config::config_dir()
 }
 
-/// Bundled first-run templates for `~/.jeikcode/prompts/`. Existing files are never
-/// overwritten — the user owns their copies after the first write.
-const PROMPT_SEEDS: &[(&str, &str)] = &[
-    ("init.yaml", include_str!("../assets/prompts/init.yaml")),
-    ("rules.yaml", include_str!("../assets/prompts/rules.yaml")),
-];
-
-/// Idempotent first-run seed of `~/.jeikcode/prompts/` (or `$JEIKCODE_HOME/prompts/`).
-///
-/// Called from persona assembly so a fresh install gets editable templates without
-/// requiring a separate `jeikcode setup`. Failures are silent (read-only home must
-/// not break startup). Tests skip seeding so isolated `JEIKCODE_HOME` does not
-/// leak bundled YAML into persona snapshots.
+/// 幂等首次下发全局默认 Markdown 模板与 `order.json`（不覆盖用户已有的 `.md` 或 `order.json`）。
 pub fn seed_default_prompts() {
     #[cfg(test)]
     {
-        // Isolated JEIKCODE_HOME must not receive bundled YAML (persona snapshots).
-        let _ = resolve_prompts_dir;
         return;
     }
     #[cfg(not(test))]
     {
-        let Some(dir) = resolve_prompts_dir() else {
+        let Some(home) = resolve_global_home_dir() else {
             return;
         };
-        seed_prompts_into(&dir);
+        let prompts_dir = home.join("prompts");
+        migrate_legacy_prompts_dir(&prompts_dir);
+        seed_prompts_into(&prompts_dir);
     }
 }
 
-fn seed_prompts_into(dir: &std::path::Path) {
+/// 对指定目录补齐缺失的内置 `.md` 模板与默认 `order.json`。
+pub fn seed_prompts_into(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
     for (name, content) in PROMPT_SEEDS {
         let dest = dir.join(name);
@@ -239,228 +445,1273 @@ fn seed_prompts_into(dir: &std::path::Path) {
         }
         let _ = std::fs::write(&dest, content);
     }
+    let order_path = dir.join("order.json");
+    if !order_path.exists() {
+        let _ = std::fs::write(&order_path, default_order_json_string());
+    }
 }
 
-/// Returns the active `init.yaml` custom prompt configuration.
-pub fn get_custom_prompt_config() -> Option<CustomPromptConfig> {
-    let init_path = resolve_prompts_dir()?.join("init.yaml");
-    let current_mtime = std::fs::metadata(&init_path)
-        .ok()
-        .and_then(|m| m.modified().ok());
+/// 生成默认 `prompts/order.json` 模板正文（供初始化与 config_sync 首次下发复用）。
+pub fn default_order_json_string() -> String {
+    let default_order = PromptsOrderFile {
+        version: 1,
+        blocks: builtin_default_order_entries(),
+        first_user_query: FirstUserQueryConfig::default(),
+    };
+    let json = serde_json::to_string_pretty(&default_order).unwrap_or_else(|_| "{}".to_string());
+    format!("{json}\n")
+}
 
-    let c = cache();
-    {
-        if let Ok(r) = c.read() {
-            if r.last_init_mtime == current_mtime && r.last_init_mtime.is_some() {
-                return r.init_config.clone();
-            }
-            // 文件不存在且无缓存时**不要提前返回**：下方要回退到内嵌基线。
-            // 仅当基线已经解析并缓存过才直接复用。
-            if current_mtime.is_none() && r.last_init_mtime.is_none() && r.init_config.is_some() {
-                return r.init_config.clone();
-            }
+fn builtin_default_order_entries() -> Vec<PromptOrderEntry> {
+    vec![
+        PromptOrderEntry {
+            id: BUILTIN_SYS_RULES_ID.to_string(),
+            label: BUILTIN_SYS_RULES_LABEL.to_string(),
+            role: "system".to_string(),
+            kind: "core_editable".to_string(),
+            tag: Some(BUILTIN_SYS_RULES_TAG.to_string()),
+            enabled: true,
+        },
+        PromptOrderEntry {
+            id: BUILTIN_CMD_EXEC_ID.to_string(),
+            label: BUILTIN_CMD_EXEC_LABEL.to_string(),
+            role: "system".to_string(),
+            kind: "core_editable".to_string(),
+            tag: Some(BUILTIN_CMD_EXEC_TAG.to_string()),
+            enabled: true,
+        },
+        PromptOrderEntry {
+            id: BUILTIN_EXPLORE_ID.to_string(),
+            label: BUILTIN_EXPLORE_LABEL.to_string(),
+            role: "system".to_string(),
+            kind: "core_editable".to_string(),
+            tag: Some(BUILTIN_EXPLORE_TAG.to_string()),
+            enabled: true,
+        },
+    ]
+}
+
+fn builtin_default_content_for(id: &str, label: &str) -> Option<&'static str> {
+    match id {
+        BUILTIN_SYS_RULES_ID => Some(DEFAULT_SYSTEM_RULES_MD),
+        BUILTIN_CMD_EXEC_ID => Some(DEFAULT_COMMAND_EXECUTION_MD),
+        BUILTIN_EXPLORE_ID => Some(DEFAULT_EXPLORE_STRATEGY_MD),
+        _ => match label {
+            BUILTIN_SYS_RULES_LABEL => Some(DEFAULT_SYSTEM_RULES_MD),
+            BUILTIN_CMD_EXEC_LABEL => Some(DEFAULT_COMMAND_EXECUTION_MD),
+            BUILTIN_EXPLORE_LABEL => Some(DEFAULT_EXPLORE_STRATEGY_MD),
+            _ => None,
+        },
+    }
+}
+
+fn builtin_tag_for(id: &str) -> Option<&'static str> {
+    match id {
+        BUILTIN_SYS_RULES_ID => Some(BUILTIN_SYS_RULES_TAG),
+        BUILTIN_CMD_EXEC_ID => Some(BUILTIN_CMD_EXEC_TAG),
+        BUILTIN_EXPLORE_ID => Some(BUILTIN_EXPLORE_TAG),
+        _ => None,
+    }
+}
+
+fn render_legacy_rules_yaml(cfg: &LegacyRulesYaml) -> String {
+    if let Some(raw) = &cfg.raw {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return wrap_with_tag_if_missing(trimmed, "system_rules");
         }
     }
-
-    let mut w = c.write().ok()?;
-    // 文件缺失/读不到时回退到**内嵌基线** `init.yaml`。此前依赖“seed 先写过文件”，
-    // 一旦 seed 没发生（或落在别的 home），整块 <environment> 就会从系统提示消失。
-    let content = std::fs::read_to_string(&init_path).ok().or_else(|| {
-        PROMPT_SEEDS
-            .iter()
-            .find(|(name, _)| *name == "init.yaml")
-            .map(|(_, body)| (*body).to_string())
-    });
-    let config = content
-        .map(|content| strip_utf8_bom(&content).to_string())
-        .and_then(|content| serde_yaml::from_str::<CustomPromptConfig>(&content).ok());
-
-    w.last_init_mtime = current_mtime;
-    w.init_config = config.clone();
-    config
-}
-
-/// Parse the bundled `rules.yaml` seed — the single default system-rules source.
-fn embedded_rules_config() -> CustomRulesConfig {
-    PROMPT_SEEDS
-        .iter()
-        .find(|(name, _)| *name == "rules.yaml")
-        .and_then(|(_, body)| serde_yaml::from_str(strip_utf8_bom(body)).ok())
-        .unwrap_or_default()
-}
-
-/// Returns the active `rules.yaml` rules configuration.
-///
-/// The user copy under `~/.jeikcode/prompts/rules.yaml` wins when present and valid;
-/// otherwise the bundled `assets/prompts/rules.yaml` seed is the default. There is no
-/// compiled-in fallback prompt: the asset YAML is the single source of truth.
-pub fn get_custom_rules_config() -> CustomRulesConfig {
-    #[cfg(test)]
-    if FORCE_EMBEDDED_RULES.with(|flag| flag.get()) {
-        return embedded_rules_config();
-    }
-    let Some(dir) = resolve_prompts_dir() else {
-        return embedded_rules_config();
-    };
-    let rules_path = dir.join("rules.yaml");
-    let current_mtime = std::fs::metadata(&rules_path)
-        .ok()
-        .and_then(|m| m.modified().ok());
-
-    let c = cache();
-    {
-        if let Ok(r) = c.read() {
-            if r.last_rules_mtime == current_mtime && r.last_rules_mtime.is_some() {
-                if let Some(cfg) = r.rules_config.clone() {
-                    return cfg;
-                }
-            }
-            // Missing file (or a previous embedded-seed load): reuse the cached config.
-            // A later file creation changes `current_mtime` and triggers a reload.
-            if current_mtime.is_none() {
-                if let Some(cfg) = r.rules_config.clone() {
-                    return cfg;
-                }
-            }
-        }
-    }
-
-    let mut w = c.write().unwrap_or_else(|error| error.into_inner());
-    // User file wins only when it exists AND parses; otherwise the bundled seed is the default.
-    let config = if rules_path.is_file() {
-        std::fs::read_to_string(&rules_path)
-            .ok()
-            .and_then(|content| {
-                serde_yaml::from_str::<CustomRulesConfig>(strip_utf8_bom(&content)).ok()
-            })
-            .unwrap_or_else(embedded_rules_config)
-    } else {
-        embedded_rules_config()
-    };
-
-    w.last_rules_mtime = current_mtime;
-    w.rules_config = Some(config.clone());
-    config
-}
-
-/// Whether the active rules come from the user's `rules.yaml` rather than the bundled seed.
-///
-/// A user-owned `rules.yaml` is exclusive: the legacy conditional feature blocks
-/// (SKILLS / SUBAGENT / CODE REVIEW / ...) are not appended when it is present.
-pub fn custom_rules_user_override_active() -> bool {
-    #[cfg(test)]
-    if FORCE_EMBEDDED_RULES.with(|flag| flag.get()) {
-        return false;
-    }
-    let Some(dir) = resolve_prompts_dir() else {
-        return false;
-    };
-    let rules_path = dir.join("rules.yaml");
-    if !rules_path.is_file() {
-        return false;
-    }
-    std::fs::read_to_string(&rules_path)
-        .ok()
-        .and_then(|content| {
-            serde_yaml::from_str::<CustomRulesConfig>(strip_utf8_bom(&content)).ok()
-        })
-        .is_some()
-}
-
-/// Render the identity and precedence section based on custom config, or default if absent.
-pub fn render_identity_and_precedence(model: &str) -> (String, Option<String>) {
-    if let Some(cfg) = get_custom_prompt_config() {
-        render_identity_and_precedence_from(&cfg, model)
-    } else {
-        (
-            "You are the JeikCode AI coding Agent provided by Jeik, running on your underlying model. You help users with software engineering tasks within the current project.".to_string(),
-            None,
-        )
-    }
-}
-
-pub(crate) fn render_identity_and_precedence_from(
-    cfg: &CustomPromptConfig,
-    model: &str,
-) -> (String, Option<String>) {
-    let identity = if let Some(id) = &cfg.identity {
-        if let Some(template) = &id.template {
-            let agent_name = id.agent_name.as_deref().unwrap_or("JeikCode");
-            let provider = id.provider.as_deref().unwrap_or("Jeik");
-            let desc = id
-                .description
-                .as_deref()
-                .unwrap_or("an AI coding agent provided by Jeik, running on your underlying model");
-            let role = id.role_summary.as_deref().unwrap_or(
-                "You help users with software engineering tasks within the current project.",
-            );
-
-            template
-                .replace("{agent_name}", agent_name)
-                .replace("{provider}", provider)
-                .replace("{description}", &desc.replace("{model}", model))
-                .replace("{role_summary}", role)
-                .replace("{model}", model)
-        } else {
-            "You are the JeikCode AI coding Agent provided by Jeik, running on your underlying model. You help users with software engineering tasks within the current project.".to_string()
-        }
-    } else {
-        "You are the JeikCode AI coding Agent provided by Jeik, running on your underlying model. You help users with software engineering tasks within the current project.".to_string()
-    };
-
-    let precedence = cfg.precedence.as_ref().and_then(|p| p.rule.clone());
-    (identity, precedence)
-}
-
-/// Live `init.yaml` sections that sit after identity/precedence: system reminders,
-/// MCP isolation, context management. `None` when no init file is loaded.
-pub fn render_init_live_prefix() -> Option<String> {
-    let cfg = get_custom_prompt_config()?;
-    render_init_live_prefix_from(&cfg)
-}
-
-pub(crate) fn render_init_live_prefix_from(cfg: &CustomPromptConfig) -> Option<String> {
     let mut out = String::new();
-    if let Some(sec) = &cfg.security {
-        if let Some(s) = sec
-            .system_reminders
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push_str("## SYSTEM REMINDERS:\n");
-            out.push_str(s);
-            out.push_str("\n\n");
+    if let Some(wf) = &cfg.workflow {
+        out.push_str("## WORKFLOW:\n");
+        if let Some(p) = &wf.principle {
+            out.push_str(&format!("{p}\n\n"));
         }
-        if let Some(s) = sec
-            .mcp_instructions
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        for item in [
+            &wf.first_round_reflex,
+            &wf.surgical_context,
+            &wf.never_negative_conclusion,
+            &wf.collect_aggressively,
+            &wf.batched_parallel_exploration,
+        ]
+        .into_iter()
+        .flatten()
         {
-            out.push_str("## MCP SERVER INSTRUCTIONS:\n");
-            out.push_str(s);
-            out.push_str("\n\n");
+            out.push_str(&format!("- {item}\n"));
+        }
+        if let Some(phases) = &wf.general_phases {
+            let sorted: BTreeMap<_, _> = phases.iter().collect();
+            for (k, v) in sorted {
+                out.push_str(&format!("- Phase ({k}): {v}\n"));
+            }
+        }
+        if let Some(guide) = &wf.guidelines {
+            let sorted: BTreeMap<_, _> = guide.iter().collect();
+            for (_, v) in sorted {
+                out.push_str(&format!("- {v}\n"));
+            }
+        }
+        out.push('\n');
+    }
+    if let Some(prohibitions) = &cfg.prohibitions {
+        if !prohibitions.is_empty() {
+            out.push_str("## PROHIBITIONS (MANDATORY):\n");
+            for item in prohibitions {
+                out.push_str(&format!("- {item}\n"));
+            }
+            out.push('\n');
         }
     }
-    if let Some(env) = &cfg.environment {
-        if let Some(s) = env
-            .context_management
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push_str("## CONTEXT MANAGEMENT:\n");
-            out.push_str(s);
-            out.push_str("\n\n");
+    if let Some(td) = &cfg.tools_discipline {
+        out.push_str("## TOOLS & PARALLEL EXECUTION (CRITICAL EFFICIENCY):\n");
+        if let Some(p) = &td.concurrency_principle {
+            out.push_str(&format!("{p}\n\n"));
+        }
+        if let Some(mand) = &td.mandatory_parallel {
+            out.push_str("MANDATORY parallel scenarios:\n");
+            for item in mand {
+                out.push_str(&format!("- {item}\n"));
+            }
+            out.push('\n');
+        }
+        if let Some(prefs) = &td.tool_preferences {
+            let sorted: BTreeMap<_, _> = prefs.iter().collect();
+            for (k, v) in sorted {
+                out.push_str(&format!("- {k}: {v}\n"));
+            }
+            out.push('\n');
         }
     }
-    let trimmed = out.trim_end().to_string();
-    if trimmed.is_empty() {
-        None
+    if let Some(lc) = &cfg.locating_code {
+        out.push_str("## LOCATING CODE:\n");
+        let mut n = 1u32;
+        if let Some(e) = &lc.explore_first {
+            out.push_str(&format!("{n}. {e}\n"));
+            n += 1;
+        }
+        if let Some(b) = &lc.business_concepts {
+            out.push_str(&format!("{n}. {b}\n"));
+            n += 1;
+        }
+        if let Some(u) = &lc.upgrade_rule {
+            out.push_str(&format!("{n}. UPGRADE: {u}\n"));
+        }
+        out.push('\n');
+    }
+    if let Some(dt) = &cfg.doing_tasks {
+        out.push_str("## DOING TASKS:\n");
+        for rule in dt {
+            out.push_str(&format!("- {rule}\n"));
+        }
+        out.push('\n');
+    }
+    if let Some(wcf) = &cfg.when_commands_fail {
+        out.push_str(&format!("## WHEN COMMANDS FAIL:\n{wcf}\n\n"));
+    }
+    if let Some(ra) = &cfg.risky_actions {
+        out.push_str(&format!("## RISKY ACTIONS:\n{ra}\n\n"));
+    }
+    if let Some(sc) = &cfg.scope {
+        out.push_str(&format!("## SCOPE:\n{sc}\n\n"));
+    }
+    if let Some(o) = &cfg.output {
+        out.push_str("## OUTPUT:\n");
+        if let Some(s) = &o.signposts {
+            out.push_str(&format!("- Milestone Status: {s}\n"));
+        }
+        if let Some(c) = &o.conciseness {
+            out.push_str(&format!("- Conciseness: {c}\n"));
+        }
+        if let Some(l) = &o.language_match {
+            out.push_str(&format!("- Language: {l}\n"));
+        }
+        if let Some(t) = &o.structured_data {
+            out.push_str(&format!("- Tables: {t}\n"));
+        }
+        if let Some(ct) = &o.content_transformation {
+            out.push_str(&format!("- Transformation: {ct}\n"));
+        }
+        out.push('\n');
+    }
+    if let Some(cs) = &cfg.chinese_support {
+        out.push_str(&format!("## CHINESE CODE SUPPORT:\n{cs}\n\n"));
+    }
+    if let Some(sk) = &cfg.skills {
+        out.push_str(&format!("## SKILLS:\n{sk}\n\n"));
+    }
+    if let Some(firm) = &cfg.firm_execution_discipline {
+        if !firm.is_empty() {
+            out.push_str("## EXECUTION DISCIPLINE (MANDATORY):\n");
+            for item in firm {
+                out.push_str(&format!("- {item}\n"));
+            }
+            out.push('\n');
+        }
+    }
+    let body = out.trim();
+    if body.is_empty() {
+        String::new()
     } else {
-        Some(trimmed)
+        wrap_with_tag_if_missing(body, "system_rules")
     }
+}
+
+fn wrap_with_tag_if_missing(body: &str, tag: &str) -> String {
+    let trimmed = body.trim();
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    if trimmed.starts_with(&open) && trimmed.ends_with(&close) {
+        return trimmed.to_string();
+    }
+    let stripped = trimmed
+        .strip_prefix("<workflow_and_execution_discipline>")
+        .unwrap_or(trimmed)
+        .trim();
+    let stripped = stripped
+        .strip_suffix("</workflow_and_execution_discipline>")
+        .unwrap_or(stripped)
+        .trim();
+    let stripped = stripped.strip_prefix(&open).unwrap_or(stripped).trim();
+    let stripped = stripped.strip_suffix(&close).unwrap_or(stripped).trim();
+    if tag == BUILTIN_SYS_RULES_TAG {
+        format!("{open}\n\n{stripped}\n\n{close}")
+    } else {
+        format!("{open}\n{stripped}\n{close}")
+    }
+}
+
+/// 幂等迁移提示词目录中的旧版 `.yaml` 文件：
+/// - `init.yaml` -> `.legacy/init.yaml.bak`（锁定基线已内置代码，不再下发文件）
+/// - `rules.yaml` -> 提取渲染至 `System Rules.md`（若尚不存在），原文件归档至 `.legacy/rules.yaml.bak`。
+pub fn migrate_legacy_prompts_dir(prompts_dir: &Path) {
+    if !prompts_dir.is_dir() {
+        return;
+    }
+    let legacy_dir = prompts_dir.join(".legacy");
+    let init_yaml = prompts_dir.join("init.yaml");
+    if init_yaml.is_file() {
+        jeikcode_config::util::migrate_legacy_file(&init_yaml, &legacy_dir.join("init.yaml.bak"));
+    }
+
+    let rules_yaml = prompts_dir.join("rules.yaml");
+    if rules_yaml.is_file() {
+        let target_md = prompts_dir.join(format!("{BUILTIN_SYS_RULES_LABEL}.md"));
+        let mut migrated_ok = target_md.exists();
+        if !target_md.exists() {
+            if let Ok(raw_text) = std::fs::read_to_string(&rules_yaml) {
+                match serde_yaml::from_str::<LegacyRulesYaml>(strip_utf8_bom(&raw_text)) {
+                    Ok(parsed) => {
+                        let rendered = render_legacy_rules_yaml(&parsed);
+                        if !rendered.is_empty()
+                            && std::fs::write(&target_md, format!("{rendered}\n")).is_ok()
+                        {
+                            migrated_ok = true;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "[prompts] failed to parse legacy `{}` (leaving file untouched): {e}",
+                            rules_yaml.display()
+                        );
+                    }
+                }
+            }
+        }
+        if migrated_ok {
+            jeikcode_config::util::migrate_legacy_file(
+                &rules_yaml,
+                &legacy_dir.join("rules.yaml.bak"),
+            );
+        }
+    }
+}
+
+fn dir_fingerprint(prompts_dir: &Path, extra_file: Option<&Path>) -> u64 {
+    let mut entries: Vec<(String, u128, u64)> = Vec::new();
+    let push_file = |list: &mut Vec<(String, u128, u64)>, name: String, p: &Path| {
+        if let Ok(meta) = std::fs::metadata(p) {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            list.push((name, mtime, meta.len()));
+        }
+    };
+
+    if prompts_dir.is_dir() {
+        push_file(
+            &mut entries,
+            "order.json".to_string(),
+            &prompts_dir.join("order.json"),
+        );
+        push_file(
+            &mut entries,
+            "rules.yaml".to_string(),
+            &prompts_dir.join("rules.yaml"),
+        );
+        push_file(
+            &mut entries,
+            "init.yaml".to_string(),
+            &prompts_dir.join("init.yaml"),
+        );
+        if let Ok(rd) = std::fs::read_dir(prompts_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
+                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                        push_file(&mut entries, format!("md:{fname}"), &p);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(extra) = extra_file {
+        if extra.is_file() {
+            push_file(&mut entries, "__extra__".to_string(), extra);
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn is_human_doc_file_name(name: &str) -> bool {
+    name.starts_with("root_docs_")
+}
+
+fn discover_markdown_files(prompts_dir: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(prompts_dir) else {
+        return map;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_human_doc_file_name(fname) {
+            continue;
+        }
+        let stem = fname.trim_end_matches(".md").to_string();
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            map.insert(stem, strip_utf8_bom(&text).to_string());
+        }
+    }
+    map
+}
+
+fn load_prompts_dir_uncached(prompts_dir: &Path, is_global: bool) -> LoadedPromptsDir {
+    migrate_legacy_prompts_dir(prompts_dir);
+
+    let disk_order: Option<PromptsOrderFile> =
+        std::fs::read_to_string(prompts_dir.join("order.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<PromptsOrderFile>(strip_utf8_bom(&s)).ok());
+    let md_files = discover_markdown_files(prompts_dir);
+
+    let mut entries: Vec<PromptOrderEntry> = Vec::new();
+    let mut seen_labels_lower: HashSet<String> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut contents: HashMap<String, String> = HashMap::new();
+
+    if let Some(order) = &disk_order {
+        for mut item in order.blocks.clone() {
+            if item.id == "sys-1" || item.kind == "core_locked" {
+                continue;
+            }
+            item.label = sanitize_prompt_name_for_migration(&item.label, &item.id);
+            let is_builtin =
+                is_global && builtin_default_content_for(&item.id, &item.label).is_some();
+            if is_builtin {
+                item.kind = "core_editable".to_string();
+                item.role = "system".to_string();
+                if item.tag.is_none() {
+                    item.tag = builtin_tag_for(&item.id).map(ToOwned::to_owned);
+                }
+            } else {
+                item.kind = "custom".to_string();
+                if item.role != "user" {
+                    item.role = "system".to_string();
+                }
+            }
+
+            let file_body = md_files
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&item.label))
+                .map(|(_, v)| v.clone());
+            let resolved_body = match file_body {
+                Some(b) => Some(b),
+                None if is_builtin => builtin_default_content_for(&item.id, &item.label)
+                    .map(|s| strip_utf8_bom(s).to_string()),
+                None => None,
+            };
+            let Some(body) = resolved_body else {
+                continue;
+            };
+            seen_labels_lower.insert(item.label.to_ascii_lowercase());
+            seen_ids.insert(item.id.clone());
+            contents.insert(item.id.clone(), body);
+            entries.push(item);
+        }
+    }
+
+    if is_global {
+        for def in builtin_default_order_entries() {
+            if seen_ids.contains(&def.id)
+                || seen_labels_lower.contains(&def.label.to_ascii_lowercase())
+            {
+                continue;
+            }
+            let file_body = md_files
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&def.label))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| {
+                    builtin_default_content_for(&def.id, &def.label)
+                        .unwrap_or_default()
+                        .to_string()
+                });
+            seen_labels_lower.insert(def.label.to_ascii_lowercase());
+            seen_ids.insert(def.id.clone());
+            contents.insert(def.id.clone(), file_body);
+            entries.push(def);
+        }
+    }
+
+    // 同步纳管磁盘上存在但未写入 `order.json` 的扩展 `.md` 提示词文件
+    for (stem, body) in md_files {
+        let lower = stem.to_ascii_lowercase();
+        if seen_labels_lower.contains(&lower) {
+            continue;
+        }
+        let clean_label = sanitize_prompt_name_for_migration(&stem, "custom-prompt");
+        let slug: String = clean_label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        lower.hash(&mut h);
+        let short_hash = h.finish() & 0xff_ffff;
+        let base_id = if !clean_label.is_ascii() {
+            format!("custom-{slug}-{short_hash:06x}")
+        } else {
+            format!("custom-{slug}")
+        };
+        let id = if seen_ids.contains(&base_id) {
+            format!("custom-{slug}-{short_hash:06x}")
+        } else {
+            base_id
+        };
+        seen_ids.insert(id.clone());
+        seen_labels_lower.insert(lower);
+        contents.insert(id.clone(), body);
+        entries.push(PromptOrderEntry {
+            id,
+            label: clean_label,
+            role: "system".to_string(),
+            kind: "custom".to_string(),
+            tag: None,
+            enabled: true,
+        });
+    }
+
+    LoadedPromptsDir {
+        order: PromptsOrderFile {
+            version: 1,
+            blocks: entries,
+            first_user_query: disk_order.map(|o| o.first_user_query).unwrap_or_default(),
+        },
+        contents,
+    }
+}
+
+fn load_prompts_dir_cached(prompts_dir: &Path, is_global: bool) -> LoadedPromptsDir {
+    // 若存在遗留 yaml 先触发一次轻量迁移再取指纹
+    if prompts_dir.join("init.yaml").is_file() || prompts_dir.join("rules.yaml").is_file() {
+        migrate_legacy_prompts_dir(prompts_dir);
+    }
+    let fp = dir_fingerprint(prompts_dir, None);
+    {
+        let r = dir_cache().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = r.get(prompts_dir) {
+            if cached.fingerprint == fp {
+                return cached.loaded.clone();
+            }
+        }
+    }
+    let loaded = load_prompts_dir_uncached(prompts_dir, is_global);
+    let mut w = dir_cache().write().unwrap_or_else(|e| e.into_inner());
+    w.insert(
+        prompts_dir.to_path_buf(),
+        CachedDirState {
+            fingerprint: fp,
+            loaded: loaded.clone(),
+        },
+    );
+    loaded
+}
+
+fn embedded_default_prompts_dir() -> LoadedPromptsDir {
+    let mut contents = HashMap::new();
+    contents.insert(
+        BUILTIN_SYS_RULES_ID.to_string(),
+        DEFAULT_SYSTEM_RULES_MD.to_string(),
+    );
+    contents.insert(
+        BUILTIN_CMD_EXEC_ID.to_string(),
+        DEFAULT_COMMAND_EXECUTION_MD.to_string(),
+    );
+    contents.insert(
+        BUILTIN_EXPLORE_ID.to_string(),
+        DEFAULT_EXPLORE_STRATEGY_MD.to_string(),
+    );
+    LoadedPromptsDir {
+        order: PromptsOrderFile {
+            version: 1,
+            blocks: builtin_default_order_entries(),
+            first_user_query: FirstUserQueryConfig::default(),
+        },
+        contents,
+    }
+}
+
+fn load_active_global_prompts() -> LoadedPromptsDir {
+    #[cfg(test)]
+    if FORCE_EMBEDDED_RULES.with(|flag| flag.get()) {
+        return embedded_default_prompts_dir();
+    }
+    let Some(home) = resolve_global_home_dir() else {
+        return embedded_default_prompts_dir();
+    };
+    load_prompts_dir_cached(&home.join("prompts"), true)
+}
+
+fn load_active_workspace_prompts(working_dir: Option<&Path>) -> Option<LoadedPromptsDir> {
+    #[cfg(test)]
+    if FORCE_EMBEDDED_RULES.with(|flag| flag.get()) {
+        return None;
+    }
+    let dir = working_dir.filter(|p| !p.as_os_str().is_empty())?;
+    let ws_prompts = dir.join(".jeikcode").join("prompts");
+    if !ws_prompts.is_dir() {
+        return None;
+    }
+    Some(load_prompts_dir_cached(&ws_prompts, false))
+}
+
+/// 动态渲染系统内置只读块 `Environment`（`block_1`），无磁盘 `init.yaml` 依赖。
+pub fn render_builtin_environment(working_dir: Option<&Path>) -> String {
+    let os_platform = detect_os_platform();
+    let command_habit = detect_command_habit();
+    let cwd = working_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(jeikcode_capabilities::pathnorm::to_display)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| jeikcode_capabilities::pathnorm::to_display(&p))
+                .unwrap_or_else(|_| ".".to_string())
+        });
+    BUILTIN_ENVIRONMENT_TEMPLATE
+        .replace("{os_platform}", &os_platform)
+        .replace("{working_dir}", &cwd)
+        .replace("{command_habit}", &command_habit)
+}
+
+fn format_system_block_for_wire(
+    entry: &PromptOrderEntry,
+    raw: &str,
+    offline_block: Option<&str>,
+) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let mut rendered = match entry.tag.as_deref() {
+        Some(tag) => wrap_with_tag_if_missing(raw, tag),
+        None => raw.trim().to_string(),
+    };
+    if entry.id == BUILTIN_SYS_RULES_ID {
+        if let Some(off) = offline_block.filter(|s| !s.trim().is_empty()) {
+            if let Some(pos) = rendered.rfind("</system_rules>") {
+                let head = rendered[..pos].trim_end();
+                rendered = format!("{head}{off}\n\n</system_rules>");
+            } else {
+                rendered.push_str(off);
+            }
+        }
+    }
+    rendered
+}
+
+/// 按规范装配运行时 `Role::System` 序列：内置 `Environment` + 全局启用系统块（`order.json` 顺序）+ 工作区启用系统块。
+pub fn assemble_system_prompt_blocks(
+    working_dir: Option<&Path>,
+    offline_block: Option<&str>,
+) -> Vec<String> {
+    let mut out = vec![render_builtin_environment(working_dir)];
+    let global = load_active_global_prompts();
+    for entry in &global.order.blocks {
+        if !entry.enabled || entry.role != "system" {
+            continue;
+        }
+        if let Some(raw) = global.contents.get(&entry.id) {
+            let block = format_system_block_for_wire(entry, raw, offline_block);
+            if !block.trim().is_empty() {
+                out.push(block);
+            }
+        }
+    }
+    if let Some(ws) = load_active_workspace_prompts(working_dir) {
+        for entry in &ws.order.blocks {
+            if !entry.enabled || entry.role != "system" {
+                continue;
+            }
+            if let Some(raw) = ws.contents.get(&entry.id) {
+                let block = format_system_block_for_wire(entry, raw, None);
+                if !block.trim().is_empty() {
+                    out.push(block);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 解析内置三块（`System Rules` / `Command Execution` / `Explore Strategy`）当前有效内容，供旧式四元组兼容接口复用。
+pub fn render_builtin_editable_system_triple(
+    offline_block: Option<&str>,
+) -> (String, String, String) {
+    let global = load_active_global_prompts();
+    let pick = |id: &str| -> String {
+        let Some(entry) = global.order.blocks.iter().find(|b| b.id == id) else {
+            return String::new();
+        };
+        if !entry.enabled {
+            return String::new();
+        }
+        global
+            .contents
+            .get(id)
+            .map(|raw| format_system_block_for_wire(entry, raw, offline_block))
+            .unwrap_or_default()
+    };
+    (
+        pick(BUILTIN_SYS_RULES_ID),
+        pick(BUILTIN_CMD_EXEC_ID),
+        pick(BUILTIN_EXPLORE_ID),
+    )
+}
+
+/// 兼容接口：返回当前生效的 `System Rules` 正文。
+pub fn render_custom_rules() -> String {
+    let global = load_active_global_prompts();
+    global
+        .contents
+        .get(BUILTIN_SYS_RULES_ID)
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_SYSTEM_RULES_MD.to_string())
+}
+
+fn format_user_prompt_block(label: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let escaped = label.replace('"', "'");
+    if trimmed.starts_with("<user_prompt") && trimmed.ends_with("</user_prompt>") {
+        if let Some(tag_end) = trimmed.find('>') {
+            let inner = &trimmed[tag_end + 1..trimmed.len() - "</user_prompt>".len()];
+            return format!("<user_prompt name=\"{escaped}\">{inner}</user_prompt>");
+        }
+    }
+    format!("<user_prompt name=\"{escaped}\">\n{trimmed}\n</user_prompt>")
+}
+
+/// 解析当前会话生效的自定义 `Role::User` 合成提示词块：工作区有定义则完全覆盖全局，否则回退全局。
+pub fn assemble_custom_user_blocks(working_dir: Option<&Path>) -> Vec<String> {
+    if let Some(ws) = load_active_workspace_prompts(working_dir) {
+        let has_ws_user = ws.order.blocks.iter().any(|b| b.role == "user");
+        if has_ws_user {
+            return ws
+                .order
+                .blocks
+                .iter()
+                .filter(|b| b.enabled && b.role == "user")
+                .filter_map(|b| {
+                    ws.contents
+                        .get(&b.id)
+                        .map(|raw| format_user_prompt_block(&b.label, raw))
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    let global = load_active_global_prompts();
+    global
+        .order
+        .blocks
+        .iter()
+        .filter(|b| b.enabled && b.role == "user")
+        .filter_map(|b| {
+            global
+                .contents
+                .get(&b.id)
+                .map(|raw| format_user_prompt_block(&b.label, raw))
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 解析当前生效的 `First User Query` 模板（工作区配置优先于全局配置）。
+pub fn resolve_first_user_query(working_dir: Option<&Path>) -> FirstUserQueryConfig {
+    if let Some(ws) = load_active_workspace_prompts(working_dir) {
+        let fq = &ws.order.first_user_query;
+        if !fq.prefix.is_empty() || !fq.suffix.is_empty() {
+            return fq.clone();
+        }
+    }
+    load_active_global_prompts().order.first_user_query
+}
+
+/// 在前导 `frozen_prefix` 注入/热更新用户自定义的 `<user_prompt ...>` 合成块。
+pub struct CustomUserPromptsHook {
+    working_dir: PathBuf,
+}
+
+impl CustomUserPromptsHook {
+    pub fn new(working_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            working_dir: working_dir.into(),
+        }
+    }
+
+    fn reconcile(&self, convo: &mut Conversation) {
+        let blocks = assemble_custom_user_blocks(Some(&self.working_dir));
+        convo.reconcile_custom_user_prompts(&blocks);
+    }
+}
+
+#[async_trait]
+impl LifecycleHooks for CustomUserPromptsHook {
+    async fn session_start(&self, convo: &mut Conversation, _resumed: bool) {
+        self.reconcile(convo);
+    }
+
+    async fn turn_start(&self, convo: &mut Conversation) {
+        self.reconcile(convo);
+    }
+}
+
+/// 仅对会话中第一条真实用户提问应用 `First User Query` 自定义前后缀（在 `UserWrapHook` 之后、`<system-reminder>` 之前）。
+pub struct FirstUserQueryHook {
+    working_dir: PathBuf,
+    first_query_consumed: Arc<AtomicBool>,
+}
+
+impl FirstUserQueryHook {
+    pub fn new(working_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            working_dir: working_dir.into(),
+            first_query_consumed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[async_trait]
+impl LifecycleHooks for FirstUserQueryHook {
+    async fn session_start(&self, convo: &mut Conversation, _resumed: bool) {
+        let already_has_real_user = convo
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && !m.synthetic);
+        self.first_query_consumed
+            .store(already_has_real_user, Ordering::Release);
+    }
+
+    async fn user_prompt_submit(&self, text: &mut String) -> Result<(), String> {
+        if self
+            .first_query_consumed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let fq = resolve_first_user_query(Some(&self.working_dir));
+        if fq.prefix.is_empty() && fq.suffix.is_empty() {
+            return Ok(());
+        }
+        let mut combined = String::with_capacity(fq.prefix.len() + text.len() + fq.suffix.len());
+        combined.push_str(&fq.prefix);
+        combined.push_str(text);
+        combined.push_str(&fq.suffix);
+        *text = combined;
+        Ok(())
+    }
+}
+
+/// 剥离前端 `FirstUserQuery` 编辑区附带的预览版 `<system-reminder>...</system-reminder>`，
+/// 避免保存时与运行时 `StatusReminderHook` 注入的真实日期/会话 ID 重复。
+fn strip_preview_reminder_suffix(text: &str) -> String {
+    let current = text.trim_end();
+    while let Some(start) = current.rfind("<system-reminder>") {
+        let rest = &current[start..];
+        let Some(rel_end) = rest.find("</system-reminder>") else {
+            break;
+        };
+        let end_idx = start + rel_end + "</system-reminder>".len();
+        let candidate = &rest[..rel_end + "</system-reminder>".len()];
+        if candidate.contains("{{current_date}}") || candidate.contains("{{current_session_id}}") {
+            let before = current[..start].trim_end();
+            let after = current[end_idx..].trim_start();
+            let rebuilt = if before.is_empty() {
+                after.to_string()
+            } else if after.is_empty() {
+                before.to_string()
+            } else {
+                format!("{before}\n{after}")
+            };
+            let next_trimmed = rebuilt.trim_end();
+            if next_trimmed == current {
+                break;
+            }
+            // Check iteratively only when no suffix remains or continue stripping
+            return strip_preview_reminder_suffix(&rebuilt);
+        }
+        break;
+    }
+    text.trim_end_matches(|c| c == '\r').to_string()
+}
+
+fn compose_first_user_query_content(fq: &FirstUserQueryConfig) -> String {
+    let body = if fq.prefix.is_empty() && fq.suffix.is_empty() {
+        "{{user_input_wrap}}".to_string()
+    } else {
+        format!("{}{{{{user_input_wrap}}}}{}", fq.prefix, fq.suffix)
+    };
+    format!("{body}\n\n{DEFAULT_SYSTEM_REMINDER_PREVIEW}")
+}
+
+fn display_prompt_file_path(scope: &str, working_dir: Option<&Path>, file_name: &str) -> String {
+    if scope == "global" {
+        format!("~/.jeikcode/prompts/{file_name}")
+    } else {
+        let base = working_dir
+            .map(jeikcode_capabilities::pathnorm::to_display)
+            .unwrap_or_else(|| ".".to_string());
+        format!("{base}/.jeikcode/prompts/{file_name}")
+    }
+}
+
+fn resolve_scope_user_wrap_file(
+    scope: &str,
+    home: &Path,
+    working_dir: Option<&Path>,
+) -> (PathBuf, String) {
+    if scope == "global" {
+        let pref = jeikcode_config::util::preferences_dir_in(home).join("user-wrap.md");
+        jeikcode_config::util::migrate_legacy_file(&home.join("user-wrap.md"), &pref);
+        (pref, "~/.jeikcode/preferences/user-wrap.md".to_string())
+    } else {
+        let wd = working_dir.unwrap_or_else(|| Path::new("."));
+        let pref = jeikcode_config::util::project_preferences_dir(wd).join("user-wrap.md");
+        jeikcode_config::util::migrate_legacy_file(
+            &wd.join(".jeikcode").join("user-wrap.md"),
+            &pref,
+        );
+        let display = format!(
+            "{}/.jeikcode/preferences/user-wrap.md",
+            jeikcode_capabilities::pathnorm::to_display(wd)
+        );
+        (pref, display)
+    }
+}
+
+fn build_locked_environment_dto(working_dir: Option<&Path>) -> PromptBlockDto {
+    PromptBlockDto {
+        id: "sys-1".to_string(),
+        label: "Environment".to_string(),
+        tag: Some("environment".to_string()),
+        role: "system".to_string(),
+        kind: "core_locked".to_string(),
+        source: "builtin".to_string(),
+        file_path: None,
+        readonly: true,
+        deletable: false,
+        resettable: None,
+        enabled: true,
+        content: render_builtin_environment(working_dir),
+        default_content: None,
+    }
+}
+
+fn to_block_dto(
+    entry: &PromptOrderEntry,
+    content: String,
+    scope: &str,
+    working_dir: Option<&Path>,
+) -> PromptBlockDto {
+    let default_content =
+        builtin_default_content_for(&entry.id, &entry.label).map(ToOwned::to_owned);
+    let is_core = default_content.is_some();
+    PromptBlockDto {
+        id: entry.id.clone(),
+        label: entry.label.clone(),
+        tag: entry.tag.clone(),
+        role: entry.role.clone(),
+        kind: if is_core { "core_editable" } else { "custom" }.to_string(),
+        source: if is_core { "builtin" } else { scope }.to_string(),
+        file_path: Some(display_prompt_file_path(
+            scope,
+            working_dir,
+            &format!("{}.md", entry.label),
+        )),
+        readonly: false,
+        deletable: !is_core,
+        resettable: if is_core { Some(true) } else { None },
+        enabled: entry.enabled,
+        content,
+        default_content,
+    }
+}
+
+/// 读取 WebUI Settings V2 的 `/api/prompts/config` 状态（支持 `?defaults=1` 不改盘返回出厂默认）。
+pub fn load_prompts_config_for_api(
+    scope: &str,
+    working_dir: Option<&Path>,
+    defaults: bool,
+) -> Result<PromptsConfigResponse, String> {
+    let home = resolve_global_home_dir_for_api();
+    load_prompts_config_in(&home, scope, working_dir, defaults)
+}
+
+pub fn load_prompts_config_in(
+    home: &Path,
+    scope: &str,
+    working_dir: Option<&Path>,
+    defaults: bool,
+) -> Result<PromptsConfigResponse, String> {
+    let scope_norm = if scope == "workspace" {
+        "workspace"
+    } else {
+        "global"
+    };
+    if scope_norm == "workspace" && working_dir.is_none() {
+        return Err("working_dir is required when scope='workspace'".to_string());
+    }
+    let prompts_dir = if scope_norm == "global" {
+        home.join("prompts")
+    } else {
+        working_dir.unwrap().join(".jeikcode").join("prompts")
+    };
+    let (wrap_path, wrap_display) = resolve_scope_user_wrap_file(scope_norm, home, working_dir);
+    let wrap_content = if defaults {
+        "{{input}}".to_string()
+    } else {
+        std::fs::read_to_string(&wrap_path)
+            .map(|s| strip_utf8_bom(&s).to_string())
+            .unwrap_or_else(|_| "{{input}}".to_string())
+    };
+    let loaded = if defaults {
+        if scope_norm == "global" {
+            embedded_default_prompts_dir()
+        } else {
+            LoadedPromptsDir::default_empty()
+        }
+    } else {
+        load_prompts_dir_cached(&prompts_dir, scope_norm == "global")
+    };
+    let stamp = compute_prompts_stamp_in(home, scope_norm, working_dir);
+
+    let mut system_blocks = Vec::new();
+    if scope_norm == "global" {
+        system_blocks.push(build_locked_environment_dto(working_dir));
+    }
+    let mut user_blocks = Vec::new();
+    for entry in &loaded.order.blocks {
+        let body = loaded.contents.get(&entry.id).cloned().unwrap_or_default();
+        let dto = to_block_dto(entry, body, scope_norm, working_dir);
+        if entry.role == "user" {
+            user_blocks.push(dto);
+        } else {
+            system_blocks.push(dto);
+        }
+    }
+
+    let fq = FirstUserQueryConfig {
+        prefix: loaded.order.first_user_query.prefix.clone(),
+        suffix: strip_preview_reminder_suffix(&loaded.order.first_user_query.suffix),
+        content: None,
+    };
+    Ok(PromptsConfigResponse {
+        scope: scope_norm.to_string(),
+        working_dir: (scope_norm == "workspace")
+            .then(|| working_dir.map(jeikcode_capabilities::pathnorm::to_display))
+            .flatten(),
+        stamp,
+        system_blocks,
+        user_input_wrap: UserInputWrapDto {
+            file_path: wrap_display,
+            source: scope_norm.to_string(),
+            content: wrap_content,
+        },
+        user_blocks,
+        first_user_query: FirstUserQueryDto {
+            file_path: String::new(),
+            source: scope_norm.to_string(),
+            content: compose_first_user_query_content(&fq),
+            prefix: fq.prefix,
+            suffix: fq.suffix,
+            system_reminder_preview: DEFAULT_SYSTEM_REMINDER_PREVIEW.to_string(),
+        },
+    })
+}
+
+impl LoadedPromptsDir {
+    fn default_empty() -> Self {
+        Self {
+            order: PromptsOrderFile::default(),
+            contents: HashMap::new(),
+        }
+    }
+}
+
+/// 原子写提示词配置到对应作用域目录，并返回最新结构化状态与新版指纹。
+pub fn save_prompts_config_for_api(
+    req: SavePromptsConfigRequest,
+) -> Result<PromptsConfigResponse, String> {
+    let home = resolve_global_home_dir_for_api();
+    save_prompts_config_in(&home, req)
+}
+
+pub fn save_prompts_config_in(
+    home: &Path,
+    req: SavePromptsConfigRequest,
+) -> Result<PromptsConfigResponse, String> {
+    let scope_norm = if req.scope == "workspace" {
+        "workspace"
+    } else {
+        "global"
+    };
+    let working_dir_pb = req
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if scope_norm == "workspace" && working_dir_pb.is_none() {
+        return Err("working_dir is required when scope='workspace'".to_string());
+    }
+    let prompts_dir = if scope_norm == "global" {
+        home.join("prompts")
+    } else {
+        working_dir_pb
+            .as_ref()
+            .unwrap()
+            .join(".jeikcode")
+            .join("prompts")
+    };
+    migrate_legacy_prompts_dir(&prompts_dir);
+    std::fs::create_dir_all(&prompts_dir).map_err(|e| {
+        format!(
+            "Failed to create prompts dir {}: {e}",
+            prompts_dir.display()
+        )
+    })?;
+
+    let mut seen_labels: HashSet<String> = HashSet::new();
+    let mut order_entries: Vec<PromptOrderEntry> = Vec::new();
+    let mut target_files: BTreeSet<String> = BTreeSet::new();
+    let mut pending_writes: Vec<(String, String)> = Vec::new();
+
+    for b in req
+        .system_blocks
+        .iter()
+        .filter(|b| b.kind != "core_locked" && b.id != "sys-1")
+        .chain(
+            req.user_blocks
+                .iter()
+                .filter(|b| b.kind != "runtime_readonly"),
+        )
+    {
+        let label = validate_prompt_name(&b.label)?;
+        let lower = label.to_ascii_lowercase();
+        if !seen_labels.insert(lower) {
+            return Err(format!("Duplicate prompt block name: '{label}'"));
+        }
+        let filename = format!("{label}.md");
+        let is_core =
+            scope_norm == "global" && builtin_default_content_for(&b.id, &label).is_some();
+        let role = if is_core {
+            "system"
+        } else if b.role == "user" {
+            "user"
+        } else {
+            "system"
+        };
+        order_entries.push(PromptOrderEntry {
+            id: b.id.clone(),
+            label,
+            role: role.to_string(),
+            kind: if is_core { "core_editable" } else { "custom" }.to_string(),
+            tag: b
+                .tag
+                .clone()
+                .or_else(|| builtin_tag_for(&b.id).map(ToOwned::to_owned)),
+            enabled: b.enabled,
+        });
+        target_files.insert(filename.clone());
+        pending_writes.push((filename, b.content.clone()));
+    }
+
+    // 先写入新文件（若仅大小写变更则在 NTFS 上先改写名再写新文件名），避免写盘失败造成丢文件。
+    let target_files_lower: HashSet<String> = target_files
+        .iter()
+        .map(|f| f.to_ascii_lowercase())
+        .collect();
+    if let Ok(rd) = std::fs::read_dir(&prompts_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                if is_human_doc_file_name(fname) {
+                    continue;
+                }
+                if !target_files.contains(fname)
+                    && target_files_lower.contains(&fname.to_ascii_lowercase())
+                {
+                    // Case-only rename on case-insensitive FS: remove old directory entry casing after rename-temp
+                    let tmp = prompts_dir.join(format!(".renaming_{fname}.tmp"));
+                    let _ = std::fs::rename(&p, &tmp);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+
+    for (filename, content) in pending_writes {
+        let dest = prompts_dir.join(filename);
+        let body = if content.ends_with('\n') || content.is_empty() {
+            content
+        } else {
+            format!("{content}\n")
+        };
+        std::fs::write(&dest, body)
+            .map_err(|e| format!("Failed to write {}: {e}", dest.display()))?;
+    }
+
+    // 所有新文件安全落盘后再清理被删除或重命名的旧 `.md` 文件（不触及 `root_docs_*` 引导文档与 `.legacy/`）
+    if let Ok(rd) = std::fs::read_dir(&prompts_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                if is_human_doc_file_name(fname) {
+                    continue;
+                }
+                if !target_files.contains(fname) {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+
+    let first_user_query = if let Some(fq) = &req.first_user_query {
+        let cleaned_prefix = strip_preview_reminder_suffix(&fq.prefix);
+        let cleaned_suffix = strip_preview_reminder_suffix(&fq.suffix);
+        let (prefix, suffix) = if cleaned_prefix.is_empty() && cleaned_suffix.is_empty() {
+            if let Some(full) = fq.content.as_deref() {
+                let without_preview = strip_preview_reminder_suffix(full);
+                if let Some((p, s)) = without_preview.split_once("{{user_input_wrap}}") {
+                    (p.to_string(), s.trim_end().to_string())
+                } else {
+                    (cleaned_prefix, cleaned_suffix)
+                }
+            } else {
+                (String::new(), String::new())
+            }
+        } else {
+            (cleaned_prefix, cleaned_suffix.trim_end().to_string())
+        };
+        FirstUserQueryConfig {
+            prefix,
+            suffix,
+            content: None,
+        }
+    } else {
+        FirstUserQueryConfig::default()
+    };
+
+    let order_file = PromptsOrderFile {
+        version: 1,
+        blocks: order_entries,
+        first_user_query,
+    };
+    let order_json = serde_json::to_string_pretty(&order_file)
+        .map_err(|e| format!("Failed to serialize order.json: {e}"))?;
+    std::fs::write(prompts_dir.join("order.json"), format!("{order_json}\n"))
+        .map_err(|e| format!("Failed to write order.json: {e}"))?;
+
+    if let Some(wrap_in) = &req.user_input_wrap {
+        let (wrap_path, _) =
+            resolve_scope_user_wrap_file(scope_norm, home, working_dir_pb.as_deref());
+        let is_default_ws_placeholder = scope_norm == "workspace"
+            && !wrap_path.exists()
+            && wrap_in.content.trim() == "{{input}}";
+        if !is_default_ws_placeholder {
+            if let Some(parent) = wrap_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&wrap_path, &wrap_in.content)
+                .map_err(|e| format!("Failed to write {}: {e}", wrap_path.display()))?;
+        }
+    }
+
+    dir_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&prompts_dir);
+
+    load_prompts_config_in(home, scope_norm, working_dir_pb.as_deref(), false)
+}
+
+/// 计算当前提示词作用域（含 `order.json`、全部 `.md` 与 `preferences/user-wrap.md`）的轻量合成指纹。
+pub fn compute_prompts_stamp_for_api(scope: &str, working_dir: Option<&Path>) -> String {
+    let home = resolve_global_home_dir_for_api();
+    compute_prompts_stamp_in(&home, scope, working_dir)
+}
+
+pub fn compute_prompts_stamp_in(home: &Path, scope: &str, working_dir: Option<&Path>) -> String {
+    let scope_norm = if scope == "workspace" {
+        "workspace"
+    } else {
+        "global"
+    };
+    let prompts_dir = if scope_norm == "global" {
+        home.join("prompts")
+    } else {
+        working_dir
+            .unwrap_or_else(|| Path::new("."))
+            .join(".jeikcode")
+            .join("prompts")
+    };
+    let (wrap_path, _) = resolve_scope_user_wrap_file(scope_norm, home, working_dir);
+    let fp = dir_fingerprint(&prompts_dir, Some(&wrap_path));
+    format!("{fp:016x}")
 }
 
 /// Dynamically detect operating system, kernel/distro version, and architecture.
@@ -536,8 +1787,6 @@ fn detect_windows_platform() -> String {
         }
     }
 
-    // Windows 11 quirk: Registry ProductName often remains "Windows 10 ..." for backward compatibility.
-    // NT Build >= 22000 indicates Windows 11.
     let os_name = match (product_name, current_build) {
         (Some(prod), Some(build)) if build >= 22000 => {
             if prod.contains("Windows 10") {
@@ -616,7 +1865,8 @@ fn detect_macos_platform() -> String {
 pub fn detect_command_habit() -> String {
     #[cfg(target_os = "windows")]
     {
-        "On Windows, use forward slashes \"/\" in all scenarios, and locate executables with `where`".to_string()
+        "On Windows, use forward slashes \"/\" in all scenarios, and locate executables with `where`"
+            .to_string()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -624,575 +1874,216 @@ pub fn detect_command_habit() -> String {
     }
 }
 
-/// Dynamically detect current git branch from working directory.
-pub fn detect_git_branch(dir: &std::path::Path) -> Option<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["branch", "--show-current"]).current_dir(dir);
-    jeikcode_capabilities::process_utils::suppress_console_window_sync(&mut cmd);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if branch.is_empty() {
-        let mut head_cmd = std::process::Command::new("git");
-        head_cmd
-            .args(["rev-parse", "--short", "HEAD"])
-            .current_dir(dir);
-        jeikcode_capabilities::process_utils::suppress_console_window_sync(&mut head_cmd);
-        if let Ok(head_out) = head_cmd.output() {
-            if head_out.status.success() {
-                let sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-                if !sha.is_empty() {
-                    return Some(format!("(detached at {sha})"));
-                }
-            }
-        }
-        return Some("(detached HEAD)".to_string());
-    }
-    Some(branch)
-}
-
-/// Render environment section with dynamic placeholder injection.
-pub fn render_init_environment(working_dir: Option<&std::path::Path>) -> Option<String> {
-    render_init_environment_with_git(working_dir, None)
-}
-
-pub fn render_init_environment_with_git(
-    working_dir: Option<&std::path::Path>,
-    git_branch: Option<&str>,
-) -> Option<String> {
-    let cfg = get_custom_prompt_config()?;
-    render_init_environment_from_with_git(&cfg, working_dir, git_branch)
-}
-
-pub(crate) fn render_init_environment_from(
-    cfg: &CustomPromptConfig,
-    working_dir: Option<&std::path::Path>,
-) -> Option<String> {
-    render_init_environment_from_with_git(cfg, working_dir, None)
-}
-
-pub(crate) fn render_init_environment_from_with_git(
-    cfg: &CustomPromptConfig,
-    working_dir: Option<&std::path::Path>,
-    git_branch: Option<&str>,
-) -> Option<String> {
-    let env = cfg.environment.as_ref()?;
-    let raw = env
-        .platform_facts
-        .as_deref()
-        .or(env.windows_platform.as_deref())?;
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let os_platform = detect_os_platform();
-    let command_habit = detect_command_habit();
-    let cwd = working_dir
-        .map(|p| jeikcode_capabilities::pathnorm::to_display(p))
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .map(|p| jeikcode_capabilities::pathnorm::to_display(&p))
-                .unwrap_or_else(|_| ".".to_string())
-        });
-    let git_branch = git_branch
-        .map(ToOwned::to_owned)
-        .or_else(|| working_dir.and_then(detect_git_branch))
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .as_deref()
-                .and_then(detect_git_branch)
-        })
-        .unwrap_or_else(|| "(not a git repo)".to_string());
-
-    let platform_info = format!("{os_platform} (Command habit: {command_habit})");
-    let rendered = raw
-        .replace("{platform_info}", &platform_info)
-        .replace("{os_platform}", &os_platform)
-        .replace("{command_habit}", &command_habit)
-        .replace("{working_dir}", &cwd)
-        .replace("{git_branch}", &git_branch);
-
-    Some(rendered)
-}
-
-/// Windows platform line from live `init.yaml`. `None` when unset or not loaded.
-pub fn render_init_windows_platform() -> Option<String> {
-    render_init_environment(None)
-}
-
-/// Render the active rules (user `rules.yaml` or the bundled seed) as the system-rules body.
-pub fn render_custom_rules() -> String {
-    let out = render_custom_rules_from(&get_custom_rules_config());
-    if out.is_empty() {
-        render_custom_rules_from(&embedded_rules_config())
-    } else {
-        out
-    }
-}
-
-pub(crate) fn render_custom_rules_from(cfg: &CustomRulesConfig) -> String {
-    if let Some(raw) = &cfg.raw {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-
-    let mut out = String::new();
-
-    // Workflow
-    if let Some(wf) = &cfg.workflow {
-        out.push_str("## WORKFLOW:\n");
-        if let Some(p) = &wf.principle {
-            out.push_str(&format!("{p}\n\n"));
-        }
-        if let Some(r) = &wf.first_round_reflex {
-            out.push_str(&format!("- {r}\n"));
-        }
-        if let Some(s) = &wf.surgical_context {
-            out.push_str(&format!("- {s}\n"));
-        }
-        if let Some(n) = &wf.never_negative_conclusion {
-            out.push_str(&format!("- {n}\n"));
-        }
-        if let Some(c) = &wf.collect_aggressively {
-            out.push_str(&format!("- {c}\n"));
-        }
-        if let Some(b) = &wf.batched_parallel_exploration {
-            out.push_str(&format!("- {b}\n"));
-        }
-        if let Some(phases) = &wf.general_phases {
-            for (k, v) in phases {
-                out.push_str(&format!("- Phase ({k}): {v}\n"));
-            }
-        }
-        if let Some(guide) = &wf.guidelines {
-            let mut items: Vec<_> = guide.iter().collect();
-            items.sort_by_key(|(k, _)| match k.as_str() {
-                "simple_tasks" => 1,
-                "medium_tasks" => 2,
-                "complex_tasks" => 3,
-                "todolist_closure" => 4,
-                "best_effort_drive" => 5,
-                "incremental_recovery" => 6,
-                "concurrency" => 7,
-                "exploration_tasks" => 8,
-                "modification_tasks" => 9,
-                "destructive_confirmation" => 10,
-                "exploration_stop_condition" => 11,
-                "confidence_brake" => 12,
-                "general_tasks" => 13,
-                _ => 14,
-            });
-            for (_, v) in items {
-                out.push_str(&format!("- {v}\n"));
-            }
-        }
-        out.push('\n');
-    }
-
-    // Prohibitions (new) or Tools & parallel execution (fallback)
-    if let Some(prohibitions) = &cfg.prohibitions {
-        if !prohibitions.is_empty() {
-            out.push_str("## PROHIBITIONS (MANDATORY):\n");
-            for item in prohibitions {
-                out.push_str(&format!("- {item}\n"));
-            }
-            out.push('\n');
-        }
-    } else if let Some(td) = &cfg.tools_discipline {
-        out.push_str("## TOOLS & PARALLEL EXECUTION (CRITICAL EFFICIENCY):\n");
-        if let Some(p) = &td.concurrency_principle {
-            out.push_str(&format!("{p}\n\n"));
-        }
-        if let Some(mand) = &td.mandatory_parallel {
-            out.push_str("MANDATORY parallel scenarios (MUST emit all in ONE response):\n");
-            for item in mand {
-                out.push_str(&format!("- {item}\n"));
-            }
-            out.push('\n');
-        }
-        if let Some(prefs) = &td.tool_preferences {
-            for (k, v) in prefs {
-                out.push_str(&format!("- {k}: {v}\n"));
-            }
-            out.push('\n');
-        }
-        if let Some(firm) = td
-            .firm_tool_discipline
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push_str("## TOOL DISCIPLINE (MANDATORY):\n");
-            out.push_str(firm);
-            out.push_str("\n\n");
-        }
-    }
-
-    // Locating code
-    if let Some(lc) = &cfg.locating_code {
-        out.push_str("## LOCATING CODE:\n");
-        let mut n = 1u32;
-        if let Some(e) = &lc.explore_first {
-            out.push_str(&format!("{n}. {e}\n"));
-            n += 1;
-        }
-        if let Some(b) = &lc.business_concepts {
-            out.push_str(&format!("{n}. {b}\n"));
-            n += 1;
-        }
-        if let Some(u) = &lc.upgrade_rule {
-            out.push_str(&format!("{n}. UPGRADE: {u}\n"));
-        }
-        let _ = n;
-        out.push('\n');
-    }
-
-    // Doing tasks
-    if let Some(dt) = &cfg.doing_tasks {
-        out.push_str("## DOING TASKS:\n");
-        for rule in dt {
-            out.push_str(&format!("- {rule}\n"));
-        }
-        out.push('\n');
-    }
-
-    // When commands fail
-    if let Some(wcf) = &cfg.when_commands_fail {
-        out.push_str(&format!("## WHEN COMMANDS FAIL:\n{wcf}\n\n"));
-    }
-
-    // Risky actions
-    if let Some(ra) = &cfg.risky_actions {
-        out.push_str(&format!("## RISKY ACTIONS:\n{ra}\n\n"));
-    }
-
-    // Scope
-    if let Some(sc) = &cfg.scope {
-        out.push_str(&format!("## SCOPE:\n{sc}\n\n"));
-    }
-
-    // Output
-    if let Some(out_cfg) = &cfg.output {
-        out.push_str("## OUTPUT:\n");
-        if let Some(s) = &out_cfg.signposts {
-            out.push_str(&format!("- Milestone Status: {s}\n"));
-        }
-        if let Some(c) = &out_cfg.conciseness {
-            out.push_str(&format!("- Conciseness: {c}\n"));
-        }
-        if let Some(l) = &out_cfg.language_match {
-            out.push_str(&format!("- Language: {l}\n"));
-        }
-        if let Some(t) = &out_cfg.structured_data {
-            out.push_str(&format!("- Tables: {t}\n"));
-        }
-        if let Some(ct) = &out_cfg.content_transformation {
-            out.push_str(&format!("- Transformation: {ct}\n"));
-        }
-        out.push('\n');
-    }
-
-    // Chinese code support
-    if let Some(cs) = &cfg.chinese_support {
-        out.push_str(&format!("## CHINESE CODE SUPPORT:\n{cs}\n\n"));
-    }
-
-    if let Some(sk) = &cfg.skills {
-        out.push_str(&format!("## SKILLS:\n{sk}\n\n"));
-    }
-
-    if let Some(firm) = &cfg.firm_execution_discipline {
-        if !firm.is_empty() {
-            out.push_str("## EXECUTION DISCIPLINE (MANDATORY):\n");
-            for item in firm {
-                out.push_str(&format!("- {item}\n"));
-            }
-            out.push('\n');
-        }
-    }
-
-    out.trim_end().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn custom_prompts_yaml_deserialize_matches_schema() {
-        let yaml = r#"
-version: "2.0.0"
-identity:
-  agent_name: "TestAgent"
-  provider: "TestProvider"
-  description: "a custom agent running {model}"
-  role_summary: "Custom role."
-  template: "You are {agent_name} by {provider} on {model}. {role_summary}"
-precedence:
-  rule: "Custom precedence."
-"#;
-        let cfg: CustomPromptConfig = serde_yaml::from_str(yaml).unwrap();
+    fn bundled_markdown_prompt_seeds_are_non_empty_and_well_tagged() {
         assert_eq!(
-            cfg.identity.as_ref().unwrap().agent_name.as_deref(),
-            Some("TestAgent")
+            PROMPT_SEEDS.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec![
+                "System Rules.md",
+                "Command Execution.md",
+                "Explore Strategy.md",
+            ]
         );
-        assert_eq!(
-            cfg.precedence.as_ref().unwrap().rule.as_deref(),
-            Some("Custom precedence.")
-        );
-    }
-
-    #[test]
-    fn custom_rules_yaml_deserialize_matches_schema() {
-        let yaml = r#"
-version: "2.0.0"
-workflow:
-  first_round_reflex: "Structure then dive."
-doing_tasks:
-  - "Read before modify."
-"#;
-        let cfg: CustomRulesConfig = serde_yaml::from_str(yaml).unwrap();
-        assert_eq!(
-            cfg.workflow.as_ref().unwrap().first_round_reflex.as_deref(),
-            Some("Structure then dive.")
-        );
-        assert_eq!(cfg.doing_tasks.as_ref().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn strip_utf8_bom_lets_yaml_parse() {
-        let yaml = "\u{feff}version: \"2.0.0\"\nprecedence:\n  rule: bom-ok\n";
-        assert!(
-            serde_yaml::from_str::<CustomPromptConfig>(yaml).is_err(),
-            "serde_yaml rejects a leading BOM — the loader must strip it first"
-        );
-        let cfg: CustomPromptConfig = serde_yaml::from_str(strip_utf8_bom(yaml)).unwrap();
-        assert_eq!(
-            cfg.precedence.as_ref().unwrap().rule.as_deref(),
-            Some("bom-ok")
-        );
-    }
-
-    #[test]
-    fn bundled_prompt_seeds_parse() {
         for (name, body) in PROMPT_SEEDS {
-            let stripped = strip_utf8_bom(body);
-            assert!(!stripped.trim().is_empty(), "{name} seed is empty");
-            if name.ends_with(".yaml") {
-                let parsed: Result<serde_yaml::Value, _> = serde_yaml::from_str(stripped);
-                assert!(parsed.is_ok(), "{name} must be valid YAML: {parsed:?}");
-            }
+            assert!(!body.trim().is_empty(), "{name} must not be empty");
         }
-        let init: CustomPromptConfig =
-            serde_yaml::from_str(strip_utf8_bom(include_str!("../assets/prompts/init.yaml")))
-                .expect("init.yaml");
+        assert!(DEFAULT_SYSTEM_RULES_MD.trim().starts_with("<system_rules>"));
+        assert!(DEFAULT_SYSTEM_RULES_MD.trim().ends_with("</system_rules>"));
+        assert!(DEFAULT_COMMAND_EXECUTION_MD
+            .trim()
+            .starts_with("<command_execution>"));
+        assert!(DEFAULT_EXPLORE_STRATEGY_MD
+            .trim()
+            .starts_with("<explore_strategy>"));
+    }
+
+    #[test]
+    fn builtin_environment_has_no_git_branch_and_no_disk_file() {
+        let env = render_builtin_environment(Some(Path::new("E:/code/jeikcode")));
+        assert!(env.starts_with("<environment>"));
+        assert!(env.ends_with("</environment>"));
+        assert!(env.contains("Identity: JeikCode AI coding Agent"));
+        assert!(env.contains("project_instructions >> memory > user_preferences > system_rules"));
+        assert!(env.contains("Project working directory: `E:/code/jeikcode`."));
+        assert!(!env.contains("Git branch:"));
+    }
+
+    #[test]
+    fn validate_and_sanitize_prompt_names() {
+        assert_eq!(validate_prompt_name("My Rule").unwrap(), "My Rule");
+        assert!(validate_prompt_name("").is_err());
+        assert!(validate_prompt_name("..").is_err());
+        for bad in ["a/b", "a\\b", "a:b", "a*b", "a?b", "a\"b", "a<b>c", "a|b"] {
+            assert!(validate_prompt_name(bad).is_err(), "{bad} must be rejected");
+        }
         assert_eq!(
-            init.identity.as_ref().unwrap().agent_name.as_deref(),
-            Some("JeikCode")
+            sanitize_prompt_name_for_migration("bad:name/v1", "fallback"),
+            "bad-name-v1"
         );
-        let init_template = init
-            .identity
-            .as_ref()
-            .unwrap()
-            .template
-            .as_deref()
-            .expect("identity template");
-        assert!(init_template.contains("provided by Jeik"));
-        assert!(init_template.contains("<project_instructions>"));
-        let init_precedence = init
-            .precedence
-            .as_ref()
-            .unwrap()
-            .rule
-            .as_deref()
-            .expect("precedence rule");
-        assert!(init_precedence
-            .contains("project_instructions >> memory > user_preferences > system_rules"));
-        let rules: CustomRulesConfig =
-            serde_yaml::from_str(strip_utf8_bom(include_str!("../assets/prompts/rules.yaml")))
-                .expect("rules.yaml");
-        let raw = rules.raw.as_deref().expect("rules.yaml raw");
-        assert!(raw.contains("## Execution Guidelines"));
-        assert!(raw.contains("## Tool Discipline"));
-        assert!(raw.contains("## Task Execution Guidelines"));
-        assert!(raw.contains("## Output"));
-        assert!(raw.contains("Answer language"));
-        assert!(raw.contains("convergence of multiple sources of authority"));
-        assert!(rules.workflow.is_none(), "raw replaces structured rules");
-        assert!(rules.prohibitions.is_none());
     }
 
     #[test]
-    fn seed_init_yaml_live_fields_all_render() {
-        let init: CustomPromptConfig =
-            serde_yaml::from_str(strip_utf8_bom(include_str!("../assets/prompts/init.yaml")))
-                .expect("init.yaml");
-        if let Some(prefix) = render_init_live_prefix_from(&init) {
-            assert!(prefix.contains("## SYSTEM REMINDERS:"), "{prefix}");
-            assert!(prefix.contains("## MCP SERVER INSTRUCTIONS:"), "{prefix}");
-        }
-        let env_facts = render_init_environment_from(&init, None).expect("init environment facts");
-        assert!(env_facts.contains("## Runtime Environment"), "{env_facts}");
-        assert!(env_facts.contains("Platform:"), "{env_facts}");
-        assert!(env_facts.contains("Git branch:"), "{env_facts}");
-        assert!(env_facts.contains("</environment>"), "{env_facts}");
-
-        let os = detect_os_platform();
-        assert!(!os.is_empty(), "OS platform detection must not be empty");
-        #[cfg(target_os = "windows")]
-        {
-            assert!(
-                os.contains("Windows 11") || os.contains("Windows 10"),
-                "Windows detection must be Windows 10 or 11: {os}"
-            );
-            assert!(
-                os.contains("x64") || os.contains("ARM64") || os.contains("x86"),
-                "Windows detection must include arch: {os}"
-            );
-        }
-        let habit = detect_command_habit();
-        assert!(habit.contains("forward slashes"), "{habit}");
-    }
-
-    #[test]
-    fn prompt_seeds_are_live_yaml() {
-        let names: Vec<&str> = PROMPT_SEEDS.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, vec!["init.yaml", "rules.yaml"]);
-    }
-
-    #[test]
-    fn seed_default_prompts_writes_missing_and_keeps_existing() {
-        let home = tempfile::tempdir().unwrap();
-        let prompts = home.path().join("prompts");
-        seed_prompts_into(&prompts);
-        for (name, _) in PROMPT_SEEDS {
-            assert!(prompts.join(name).is_file(), "missing seeded {name}");
-        }
-        let marker = "USER-OWNED-DO-NOT-OVERWRITE";
-        std::fs::write(prompts.join("init.yaml"), marker).unwrap();
-        seed_prompts_into(&prompts);
-        let after = std::fs::read_to_string(prompts.join("init.yaml")).unwrap();
-        assert_eq!(after, marker, "seed must not overwrite user edits");
-    }
-
-    #[test]
-    fn coding_persona_blocks_render_clean_xml_and_unfolded_facts() {
-        let init: CustomPromptConfig =
-            serde_yaml::from_str(strip_utf8_bom(include_str!("../assets/prompts/init.yaml")))
-                .expect("init.yaml");
-        let rules: CustomRulesConfig =
-            serde_yaml::from_str(strip_utf8_bom(include_str!("../assets/prompts/rules.yaml")))
-                .expect("rules.yaml");
-
-        let env_facts =
-            render_init_environment_from(&init, Some(std::path::Path::new("E:/code/jeikcode")))
-                .expect("environment facts");
-        let (identity, precedence) = render_identity_and_precedence_from(&init, "test-model");
-
-        let b1 = format!(
-            "{identity}\n\n## PRECEDENCE:\n{}\n\n{env_facts}",
-            precedence.unwrap()
-        );
-
-        assert!(
-            b1.starts_with("<environment>\n"),
-            "b1 must start with <environment>\\n, got: {b1}"
-        );
-        assert!(
-            b1.ends_with("</environment>"),
-            "b1 must end with </environment>, got: {b1}"
-        );
-        assert!(
-            b1.contains("\n- Platform: "),
-            "Platform must be on its own line: {b1}"
-        );
-        assert!(
-            b1.contains("\n- Project working directory: "),
-            "Project working directory must be on its own line: {b1}"
-        );
-        assert!(
-            b1.contains("\n- Git branch: "),
-            "Git branch must be on its own line: {b1}"
-        );
-
-        let clean_rules_text = render_custom_rules_from(&rules);
-        let b2 = format!("<system_rules>\n\n{clean_rules_text}\n\n</system_rules>");
-
-        assert!(
-            b2.starts_with("<system_rules>\n"),
-            "b2 must start with <system_rules>\\n, got: {b2}"
-        );
-        assert!(
-            b2.ends_with("</system_rules>"),
-            "b2 must end with </system_rules>, got: {b2}"
-        );
-        assert!(!b2.contains("Critical Precedence"));
-    }
-
-    #[test]
-    #[serial_test::serial(jeikcode_home)]
-    fn missing_rules_yaml_uses_bundled_seed() {
-        let home = tempfile::tempdir().unwrap();
-        let prompts = home.path().join("prompts");
+    fn legacy_init_and_rules_yaml_migrate_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompts = dir.path().join("prompts");
         std::fs::create_dir_all(&prompts).unwrap();
-        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
-        invalidate_cache_for_test();
-
-        let out = render_custom_rules();
-        assert!(out.contains("## Execution Guidelines"), "{out}");
-        assert!(out.contains("## Tool Discipline"), "{out}");
-        assert!(
-            out.contains("## Task Checklist Guidelines & Operations:"),
-            "{out}"
-        );
-        assert!(
-            !out.contains("## WORKFLOW:"),
-            "compiled fallback must be gone: {out}"
-        );
-        assert!(!out.contains("Prefer the real command"), "{out}");
-
-        invalidate_cache_for_test();
-    }
-
-    #[test]
-    #[serial_test::serial(jeikcode_home)]
-    fn malformed_rules_yaml_uses_bundled_seed() {
-        let home = tempfile::tempdir().unwrap();
-        let prompts = home.path().join("prompts");
-        std::fs::create_dir_all(&prompts).unwrap();
-        std::fs::write(prompts.join("rules.yaml"), "raw: [not valid").unwrap();
-        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
-        invalidate_cache_for_test();
-
-        let out = render_custom_rules();
-        assert!(out.contains("## Execution Guidelines"), "{out}");
-        assert!(!out.contains("Prefer the real command"), "{out}");
-
-        invalidate_cache_for_test();
-    }
-
-    #[test]
-    #[serial_test::serial(jeikcode_home)]
-    fn user_rules_yaml_overrides_bundled_seed() {
-        let home = tempfile::tempdir().unwrap();
-        let prompts = home.path().join("prompts");
-        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(prompts.join("init.yaml"), "version: \"2.2.0\"\n").unwrap();
         std::fs::write(
             prompts.join("rules.yaml"),
-            "version: \"test\"\nraw: |-\n  USER-RULES-ONLY\n",
+            "version: \"2.1.0\"\nraw: |-\n  ## Custom Rule\n  - migrated item\n",
         )
         .unwrap();
+
+        migrate_legacy_prompts_dir(&prompts);
+        assert!(!prompts.join("init.yaml").exists());
+        assert!(!prompts.join("rules.yaml").exists());
+        assert!(prompts.join(".legacy/init.yaml.bak").is_file());
+        assert!(prompts.join(".legacy/rules.yaml.bak").is_file());
+
+        let sys_md = std::fs::read_to_string(prompts.join("System Rules.md")).unwrap();
+        assert!(sys_md.contains("<system_rules>"));
+        assert!(sys_md.contains("migrated item"));
+    }
+
+    #[test]
+    #[serial_test::serial(jeikcode_home)]
+    fn seed_order_json_and_md_hot_reload_and_custom_user_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
         let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
         invalidate_cache_for_test();
 
-        let out = render_custom_rules();
-        assert_eq!(out.trim(), "USER-RULES-ONLY");
+        seed_prompts_into(&home.path().join("prompts"));
+        assert!(home.path().join("prompts/order.json").is_file());
+        assert!(home.path().join("prompts/System Rules.md").is_file());
+        assert!(!home.path().join("prompts/init.yaml").exists());
+
+        // 1. 测试通过 API 保存全局自定义 User block + 调整系统顺序
+        let mut cfg = load_prompts_config_in(home.path(), "global", None, false).unwrap();
+        assert!(cfg.system_blocks[0].file_path.is_none());
+        assert_eq!(cfg.system_blocks[0].label, "Environment");
+        cfg.user_blocks.push(PromptBlockDto {
+            id: "user-g-1".to_string(),
+            label: "Global Note".to_string(),
+            tag: None,
+            role: "user".to_string(),
+            kind: "custom".to_string(),
+            source: "global".to_string(),
+            file_path: None,
+            readonly: false,
+            deletable: true,
+            resettable: None,
+            enabled: true,
+            content: "Global custom note".to_string(),
+            default_content: None,
+        });
+        save_prompts_config_in(
+            home.path(),
+            SavePromptsConfigRequest {
+                scope: "global".to_string(),
+                working_dir: None,
+                system_blocks: cfg.system_blocks,
+                user_input_wrap: Some(SaveUserInputWrapInput {
+                    content: "Wrap: {{input}}".to_string(),
+                }),
+                user_blocks: cfg.user_blocks,
+                first_user_query: Some(SaveFirstUserQueryInput {
+                    content: Some("HEADER\n{{user_input_wrap}}\nFOOTER".to_string()),
+                    prefix: "HEADER\n".to_string(),
+                    suffix: "\nFOOTER".to_string(),
+                }),
+            },
+        )
+        .unwrap();
+
+        assert!(home.path().join("prompts/Global Note.md").is_file());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("preferences/user-wrap.md")).unwrap(),
+            "Wrap: {{input}}"
+        );
+        let fq = resolve_first_user_query(Some(ws.path()));
+        assert_eq!(fq.prefix, "HEADER\n");
+        assert_eq!(fq.suffix, "\nFOOTER");
+
+        let user_blocks = assemble_custom_user_blocks(Some(ws.path()));
+        assert_eq!(user_blocks.len(), 1);
+        assert!(user_blocks[0].contains("Global custom note"));
+
+        // 2. 工作区覆盖 User block 后不再回退全局 User block
+        save_prompts_config_in(
+            home.path(),
+            SavePromptsConfigRequest {
+                scope: "workspace".to_string(),
+                working_dir: Some(ws.path().to_string_lossy().to_string()),
+                system_blocks: vec![],
+                user_input_wrap: None,
+                user_blocks: vec![PromptBlockDto {
+                    id: "user-w-1".to_string(),
+                    label: "Workspace Rule".to_string(),
+                    tag: None,
+                    role: "user".to_string(),
+                    kind: "custom".to_string(),
+                    source: "workspace".to_string(),
+                    file_path: None,
+                    readonly: false,
+                    deletable: true,
+                    resettable: None,
+                    enabled: true,
+                    content: "Workspace override".to_string(),
+                    default_content: None,
+                }],
+                first_user_query: None,
+            },
+        )
+        .unwrap();
+        let ws_blocks = assemble_custom_user_blocks(Some(ws.path()));
+        assert_eq!(ws_blocks.len(), 1);
+        assert!(ws_blocks[0].contains("Workspace override"));
+        assert!(!ws_blocks[0].contains("Global custom note"));
+
+        // 3. 验证中文文件名不产生 ID 碰撞、保留设备名被拒、且保存工作区时不写多余 user-wrap.md 占位
+        assert!(validate_prompt_name("CON").is_err());
+        assert!(validate_prompt_name("规则.").is_err());
+        assert!(validate_prompt_name(&"a".repeat(65)).is_err());
+
+        let ws2 = tempfile::tempdir().unwrap();
+        let ws2_prompts = ws2.path().join(".jeikcode/prompts");
+        std::fs::create_dir_all(&ws2_prompts).unwrap();
+        std::fs::write(ws2_prompts.join("规则一.md"), "rule one").unwrap();
+        std::fs::write(ws2_prompts.join("规则二.md"), "rule two").unwrap();
+        let loaded_ws2 =
+            load_prompts_config_in(home.path(), "workspace", Some(ws2.path()), false).unwrap();
+        assert_eq!(loaded_ws2.system_blocks.len(), 2);
+        assert_ne!(
+            loaded_ws2.system_blocks[0].id,
+            loaded_ws2.system_blocks[1].id
+        );
+        assert_eq!(
+            assemble_system_prompt_blocks(Some(ws2.path()), None).len(),
+            assemble_system_prompt_blocks(None, None).len() + 2
+        );
+        save_prompts_config_in(
+            home.path(),
+            SavePromptsConfigRequest {
+                scope: "workspace".to_string(),
+                working_dir: Some(ws2.path().to_string_lossy().to_string()),
+                system_blocks: loaded_ws2.system_blocks,
+                user_input_wrap: Some(SaveUserInputWrapInput {
+                    content: "{{input}}".to_string(),
+                }),
+                user_blocks: vec![],
+                first_user_query: None,
+            },
+        )
+        .unwrap();
+        assert!(!ws2
+            .path()
+            .join(".jeikcode/preferences/user-wrap.md")
+            .exists());
 
         invalidate_cache_for_test();
     }

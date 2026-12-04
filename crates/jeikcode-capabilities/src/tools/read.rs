@@ -2260,16 +2260,16 @@ mod tests {
 
         // Verify cross-crate prompt files consistency when available
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let rules_path = manifest_dir.join("../jeikcode-coding/assets/prompts/rules.yaml");
+        let rules_path = manifest_dir.join("../jeikcode-coding/assets/prompts/System Rules.md");
         if rules_path.exists() {
             let rules_content = std::fs::read_to_string(&rules_path).unwrap();
             assert!(
                 rules_content.contains("safe and expected"),
-                "rules.yaml must contain 'safe and expected'"
+                "System Rules.md must contain 'safe and expected'"
             );
             assert!(
                 rules_content.contains("read it in full or read several hundred lines at a time"),
-                "rules.yaml must keep generous-reading guidance"
+                "System Rules.md must keep generous-reading guidance"
             );
         }
 

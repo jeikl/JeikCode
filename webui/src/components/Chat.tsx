@@ -7465,14 +7465,14 @@ export function Chat({
   }
 
   function foldSteeredInputs(
-    inputs: { text: string; images?: ImageData[]; message_id?: string; created_at?: number }[],
+    inputs: { text: string; display_text?: string; images?: ImageData[]; message_id?: string; created_at?: number }[],
     clientInputIds?: Array<string | null>,
     targetSessionId?: string,
     timestamps?: Array<number | null | undefined>,
     opts?: { replay?: boolean; anchor?: TurnUserAnchor; skipQueued?: boolean; skipLedger?: boolean; seq?: number },
   ) {
     const steeredInputs = (inputs ?? []).map((input) => ({
-      text: stripSteerEnvelopeForDisplay(input.text || ''),
+      text: stripSteerEnvelopeForDisplay(input.display_text ?? input.text ?? ''),
       images: input.images ?? [],
       // 内核回传的落盘消息 id（优先于本地 client id，让 id 收敛不依赖文本启发）
       messageId: input.message_id,
@@ -8749,25 +8749,26 @@ export function Chat({
       mcpCommand: async (arg) => {
         const sub = arg.trim().toLowerCase();
         const tt = t as (k: string, p?: Record<string, string | number>) => string;
+        const targetWd = cwd || undefined;
         try {
           if (sub === 'reload' || sub === 'refresh') {
-            await postMcpReload();
-            const status = await getMcpStatus();
+            await postMcpReload(targetWd);
+            const status = await getMcpStatus(targetWd);
             pushCommandNotice(`${t('cmd.mcp.reload.done')}\n${formatMcpStatusText(status.servers, status.blocked, tt)}`);
             return;
           }
           if (sub === 'trust') {
-            const result = await postLiveMcpTrust();
+            const result = await postLiveMcpTrust(targetWd);
             if (result.ok) {
-              try { await postMcpReload(); } catch { /* older daemon */ }
-              const status = await getMcpStatus();
+              try { await postMcpReload(targetWd); } catch { /* older daemon */ }
+              const status = await getMcpStatus(targetWd);
               pushCommandNotice(`${t('cmd.mcp.trust.ok')}\n${formatMcpStatusText(status.servers, status.blocked, tt)}`);
             } else {
               pushCommandNotice(t('cmd.mcp.trust.failed', { error: result.error ?? 'trust failed' }));
             }
             return;
           }
-          const status = await getMcpStatus();
+          const status = await getMcpStatus(targetWd);
           pushCommandNotice(formatMcpStatusText(status.servers, status.blocked, tt));
         } catch (e) {
           pushCommandNotice(t('cmd.mcp.reload.failed', { error: e instanceof Error ? e.message : String(e) }));

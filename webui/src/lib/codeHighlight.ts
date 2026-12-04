@@ -401,3 +401,295 @@ function formatJsonc(jsonc: string): string {
 
   return formatted.join('\n').trim() + '\n';
 }
+
+export interface PromptXmlTagError {
+  tag: string;
+  kind: 'unclosed' | 'unexpected' | 'mismatch';
+  line: number;
+  expected?: string;
+}
+
+export interface PromptXmlAnalysis {
+  tags: string[];
+  errors: PromptXmlTagError[];
+}
+
+/**
+ * 解析提示词中的语义 XML 标签结构（忽略 fenced 代码块与行内反引号），返回顶层/出现过的标签列表与闭合校验错误。
+ */
+export function parsePromptXml(text: string): PromptXmlAnalysis {
+  const tags: string[] = [];
+  const seenTags = new Set<string>();
+  const errors: PromptXmlTagError[] = [];
+  const stack: Array<{ tag: string; line: number }> = [];
+  const lines = text.split('\n');
+  let inFence = false;
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx]!;
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+
+    // 剥离行内 `...` 代码，避免把示例代码里的 `<tag>` 误判为未闭合标签。
+    const sanitized = line.replace(/`[^`]*`/g, (m) => ' '.repeat(m.length));
+    const tagRegex = /<(\/)?([a-zA-Z_][\w:-]*)(\s[^<>]*?)?(\/)?>/g;
+    let match: RegExpExecArray | null;
+    while ((match = tagRegex.exec(sanitized)) !== null) {
+      const isClose = Boolean(match[1]);
+      const tagName = match[2]!;
+      const isSelfClose = Boolean(match[4]);
+
+      if (!seenTags.has(tagName)) {
+        seenTags.add(tagName);
+        tags.push(tagName);
+      }
+
+      if (isSelfClose) continue;
+
+      const lineNo = lineIdx + 1;
+      if (!isClose) {
+        stack.push({ tag: tagName, line: lineNo });
+      } else {
+        const top = stack[stack.length - 1];
+        if (!top) {
+          errors.push({ tag: tagName, kind: 'unexpected', line: lineNo });
+        } else if (top.tag === tagName) {
+          stack.pop();
+        } else {
+          // 向上查找是否能匹配祖先标签，若能匹配则报告中间遗漏闭合的标签
+          let matchIdx = -1;
+          for (let k = stack.length - 1; k >= 0; k--) {
+            if (stack[k]!.tag === tagName) {
+              matchIdx = k;
+              break;
+            }
+          }
+          if (matchIdx >= 0) {
+            while (stack.length - 1 > matchIdx) {
+              const unclosed = stack.pop()!;
+              errors.push({ tag: unclosed.tag, kind: 'unclosed', line: unclosed.line });
+            }
+            stack.pop();
+          } else {
+            errors.push({ tag: tagName, kind: 'mismatch', line: lineNo, expected: top.tag });
+          }
+        }
+      }
+    }
+  }
+
+  for (const leftover of stack) {
+    errors.push({ tag: leftover.tag, kind: 'unclosed', line: leftover.line });
+  }
+
+  return { tags, errors };
+}
+
+function highlightPromptInline(line: string): string {
+  let out = '';
+  let i = 0;
+  const len = line.length;
+
+  while (i < len) {
+    // 1. 模板占位符：{{input}}, {working_dir}, {git_branch} 等
+    const doubleVar = line.slice(i).match(/^\{\{[a-zA-Z_][\w.-]*\}\}/);
+    if (doubleVar) {
+      out += `<span class="hl-template-var is-primary">${escapeHtml(doubleVar[0])}</span>`;
+      i += doubleVar[0].length;
+      continue;
+    }
+    const singleVar = line.slice(i).match(/^\{[a-zA-Z_][\w.-]*\}/);
+    if (singleVar) {
+      out += `<span class="hl-template-var">${escapeHtml(singleVar[0])}</span>`;
+      i += singleVar[0].length;
+      continue;
+    }
+
+    // 2. 行内反引号代码
+    if (line[i] === '`') {
+      const end = line.indexOf('`', i + 1);
+      if (end > i) {
+        out += `<span class="hl-string">${escapeHtml(line.slice(i, end + 1))}</span>`;
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // 3. XML / 语义标签 <tag attr="val"> 或 </tag>
+    if (line[i] === '<') {
+      const xmlMatch = line.slice(i).match(/^<(\/)?([a-zA-Z_][\w:-]*)(\s[^<>]*?)?(\/)?>/);
+      if (xmlMatch) {
+        const slash = xmlMatch[1] || '';
+        const tagName = xmlMatch[2]!;
+        const attrsRaw = xmlMatch[3] || '';
+        const selfClose = xmlMatch[4] || '';
+        const attrsHtml = attrsRaw.replace(
+          /([a-zA-Z_][\w:-]*)(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'>]+)/g,
+          (_all, k: string, eq: string, v: string) =>
+            `<span class="hl-property">${escapeHtml(k)}</span><span class="hl-operator">${escapeHtml(eq)}</span><span class="hl-string">${escapeHtml(v)}</span>`,
+        );
+        out += `<span class="hl-bracket">&lt;${slash}</span><span class="hl-xml-tag">${escapeHtml(tagName)}</span>${attrsHtml}<span class="hl-bracket">${selfClose}&gt;</span>`;
+        i += xmlMatch[0].length;
+        continue;
+      }
+    }
+
+    // 4. URL
+    const urlMatch = line.slice(i).match(/^(?:https?|ftp|file|ws|wss):\/\/[^\s"'`<>]+/i);
+    if (urlMatch) {
+      out += `<span class="hl-string">${escapeHtml(urlMatch[0])}</span>`;
+      i += urlMatch[0].length;
+      continue;
+    }
+
+    out += escapeHtml(line[i]!);
+    i++;
+  }
+  return out;
+}
+
+/**
+ * 提示词专用高亮器：支持 XML 标签与属性、{{input}}/{var} 模板变量、Markdown 标题/列表、YAML 键与注释。
+ */
+export function highlightPrompt(text: string): string {
+  if (text.length > 400_000) return escapeHtml(text);
+  const lines = text.split('\n');
+  let inFence = false;
+  let fenceLang = 'txt';
+  let fenceBuf: string[] = [];
+  const outLines: string[] = [];
+
+  const flushFence = () => {
+    if (fenceBuf.length === 0) return;
+    const highlighted = highlightCode(fenceBuf.join('\n'), `snippet.${fenceLang || 'txt'}`);
+    outLines.push(...highlighted.split('\n'));
+    fenceBuf = [];
+  };
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^(\s*```+)([^\s`]*)(.*)$/);
+    if (fenceMatch) {
+      if (!inFence) {
+        inFence = true;
+        fenceLang = fenceMatch[2] || 'txt';
+        outLines.push(`<span class="hl-comment">${escapeHtml(line)}</span>`);
+      } else {
+        flushFence();
+        inFence = false;
+        outLines.push(`<span class="hl-comment">${escapeHtml(line)}</span>`);
+      }
+      continue;
+    }
+
+    if (inFence) {
+      fenceBuf.push(line);
+      continue;
+    }
+
+    // YAML / Shell 注释行
+    if (/^\s*#(?!#|\s*include)/.test(line) && !/^\s*#\s+[^\s]/.test(line)) {
+      outLines.push(`<span class="hl-comment">${escapeHtml(line)}</span>`);
+      continue;
+    }
+
+    // Markdown 标题 (# / ## / ###)
+    const headingMatch = line.match(/^(\s{0,3}#{1,6}\s+)(.*)$/);
+    if (headingMatch) {
+      outLines.push(
+        `<span class="hl-md-heading">${escapeHtml(headingMatch[1]!)}${highlightPromptInline(headingMatch[2]!)}</span>`,
+      );
+      continue;
+    }
+
+    // YAML 键值对 (version:, raw: |-, template: |-)
+    const yamlMatch = line.match(/^(\s*[a-zA-Z_][\w.-]*)(\s*:\s*)(.*)$/);
+    if (yamlMatch && !line.trimStart().startsWith('- ')) {
+      const [, keyPart, colonPart, valPart] = yamlMatch;
+      outLines.push(
+        `<span class="hl-property">${escapeHtml(keyPart!)}</span><span class="hl-punct">${escapeHtml(colonPart!)}</span>${highlightPromptInline(valPart!)}`,
+      );
+      continue;
+    }
+
+    // Markdown 列表前缀
+    const listMatch = line.match(/^(\s*(?:[-*]|\d+\.)\s+)(.*)$/);
+    if (listMatch) {
+      outLines.push(
+        `<span class="hl-keyword">${escapeHtml(listMatch[1]!)}</span>${highlightPromptInline(listMatch[2]!)}`,
+      );
+      continue;
+    }
+
+    outLines.push(highlightPromptInline(line));
+  }
+
+  if (inFence) {
+    flushFence();
+  }
+
+  return outLines.join('\n');
+}
+
+/**
+ * JSON/JSONC 高亮（保留 // 与 /* *\/ 注释识别，不误伤 URL）。
+ */
+export function highlightJsonc(text: string): string {
+  return highlightCode(text, 'config.jsonc');
+}
+
+/**
+ * 剥离 JSONC 中的 // 与 /* *\/ 注释（保持字符串字面量内的 URL/转义引号原样不动），用于前端校验与可视化解析。
+ */
+export function stripJsonComments(input: string): string {
+  let out = '';
+  let i = 0;
+  let inString = false;
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < input.length) {
+        out += input[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '/') {
+      while (i < input.length && input[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      out += '  ';
+      i += 2;
+      while (i < input.length) {
+        if (input[i] === '*' && input[i + 1] === '/') {
+          out += '  ';
+          i += 2;
+          break;
+        }
+        out += input[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}

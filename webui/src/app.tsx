@@ -76,6 +76,7 @@ import {
   UpdateCheckResponse,
   ConfigDiffItem,
   SessionMetaWithProject,
+  ProjectInfo,
 } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
 import { setStreamEpoch } from './lib/streamCursor';
@@ -171,6 +172,7 @@ export function App() {
   // 当后端列表出现同 id 的真实会话后，Sidebar 的 mergeOptimisticSessions 会自动以落盘条目为准去重。
   const [optimisticSessions, setOptimisticSessions] = useState<Record<string, SessionMetaWithProject>>({});
   const [cwd, setCwd] = useState(() => rememberedPreviewRef.current?.working_dir ?? '');
+  const [sidebarProjectsList, setSidebarProjectsList] = useState<ProjectInfo[]>([]);
   // Physical session-bucket hash of the current project. The sidebar scopes its
   // list by this (see Sidebar `projectHash`), not by the `cwd` string, so a
   // session whose stored `working_dir` was restamped by the daemon's global
@@ -793,7 +795,8 @@ export function App() {
         // 全局兜底只处理舞台之外的拖放，否则同一份文件会被两边同时打开
         //（这就是 .md 同时出现在右侧预览和主会话区的根因之一）。
         const target = e.target as HTMLElement | null;
-        if (target?.closest?.('.chat-stage')) return;
+        if (target?.closest?.('.chat-stage, .modal-overlay')) return;
+        if (e.dataTransfer?.types?.includes('application/jeikcode-prompt-block')) return;
         const raw = e.dataTransfer?.getData('application/jeikcode-tab');
         const data = raw ? JSON.parse(raw) : (window as any).__jeikcode_dragged_tab;
         const targetPath = data?.filePath || e.dataTransfer?.getData('text/plain');
@@ -1495,6 +1498,7 @@ export function App() {
         completedIds={Array.from(justCompletedIds)}
         onOpenFile={handleOpenFile}
         activeFilePath={diffTabs.find((t) => t.id === activeMainTabId)?.filePath}
+        onProjectsChange={setSidebarProjectsList}
       />
       <div
         class={'sidebar-backdrop' + (sidebarOpen ? ' show' : '')}
@@ -2169,15 +2173,26 @@ export function App() {
         <LanguageDialog onClose={() => setSettingsSection(null)} />
       )}
       {settingsSection === 'model' && (
-        <SystemSettingsDialog initialTab="models" onClose={() => setSettingsSection(null)} />
+        <SystemSettingsDialog
+          initialTab="models"
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
+          onClose={() => setSettingsSection(null)}
+        />
       )}
       {settingsSection === 'system' && (
-        <SystemSettingsDialog initialTab="models" onClose={() => setSettingsSection(null)} />
+        <SystemSettingsDialog
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
+          onClose={() => setSettingsSection(null)}
+        />
       )}
       {settingsSection === 'agent_mode' && (
         <SystemSettingsDialog
           initialTab="desktop"
           focusSection="agent_mode"
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
           onClose={() => setSettingsSection(null)}
         />
       )}

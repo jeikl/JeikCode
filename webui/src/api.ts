@@ -457,6 +457,19 @@ const CONFIG_MUTATION_PREFIXES = [
   '/live/reasoning_effort',
 ];
 
+export function invalidateCapabilitiesCache(): void {
+  for (const key of [...getCache.keys()]) {
+    if (
+      key.includes('/capabilities') ||
+      key.includes('/mcp') ||
+      key.includes('/skills') ||
+      key.includes('/prompts')
+    ) {
+      getCache.delete(key);
+    }
+  }
+}
+
 export function invalidateApiGetCache(mutatedPath?: string): void {
   for (const key of [...getCache.keys()]) {
     if (key.includes('/projects') || key.includes('/sessions') || key.includes('/chat')) {
@@ -755,7 +768,7 @@ export type SSEEvent =
   | { type: 'permission_request'; session_id: string; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: unknown }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
-  | { type: 'steered'; count: number; inputs: { text: string; images?: ImageData[]; message_id?: string }[]; client_input_ids?: Array<string | null>; timestamps?: Array<number | null>; anchor_message_id?: string }
+  | { type: 'steered'; count: number; inputs: { text: string; display_text?: string; images?: ImageData[]; message_id?: string }[]; client_input_ids?: Array<string | null>; timestamps?: Array<number | null>; anchor_message_id?: string }
   | {
       type: 'done';
       tokens: unknown;
@@ -2558,26 +2571,37 @@ export async function getMcpStatus(workingDir?: string): Promise<McpStatusInfo> 
 }
 
 /** Re-read mcp.json and remount MCP servers (POST /mcp/reload). */
-export async function postMcpReload(): Promise<{ ok: boolean; status?: string; runtime_reloaded?: boolean }> {
+export async function postMcpReload(
+  workingDir?: string,
+): Promise<{ ok: boolean; status?: string; runtime_reloaded?: boolean; deferred?: boolean }> {
+  const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : undefined;
   const resp = await apiFetch('/mcp/reload', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: cleanWd ? { 'Content-Type': 'application/json', ...authHeaders() } : authHeaders(),
+    ...(cleanWd ? { body: JSON.stringify({ working_dir: cleanWd }) } : {}),
   });
-  if (!resp.ok) throw new Error(`mcp reload failed: ${resp.status}`);
-  return resp.json();
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `mcp reload failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data ?? { ok: true };
 }
 
-/** Trust the current project for MCP servers, then rebuild the MCP registry. */
-export async function postLiveMcpTrust(): Promise<{ ok: boolean; error?: string }> {
+/** Trust the target (or current) project for MCP servers, then rebuild the MCP registry. */
+export async function postLiveMcpTrust(
+  workingDir?: string,
+): Promise<{ ok: boolean; trusted?: boolean; reloaded?: boolean; deferred?: boolean; error?: string }> {
+  const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : undefined;
   const resp = await apiFetch('/live/mcp/trust', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: cleanWd ? { 'Content-Type': 'application/json', ...authHeaders() } : authHeaders(),
+    ...(cleanWd ? { body: JSON.stringify({ working_dir: cleanWd }) } : {}),
   });
+  const data = await resp.json().catch(() => null);
   if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    return { ok: false, error: (err as any).error || `HTTP ${resp.status}` };
+    return { ok: false, error: data?.error || `HTTP ${resp.status}` };
   }
-  return resp.json();
+  invalidateCapabilitiesCache();
+  return data ?? { ok: true };
 }
 
 // --- User-invocable skills (for the input "+" attach menu) ---
@@ -2673,7 +2697,257 @@ export async function toggleCapability(
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ kind, id, scope, disabled, working_dir: workingDir }),
   });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    return { ok: false, error: data?.error || `toggle failed: ${resp.status}` };
+  }
+  invalidateCapabilitiesCache();
+  return data ?? { ok: true };
+}
+
+// --- Settings Visual Editors: MCP, Skills & Prompts ---
+
+export type SettingsConfigScope = 'global' | 'workspace';
+
+export interface McpServerConfigEntry {
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  auth?: unknown;
+  disabled?: boolean;
+  trust?: boolean;
+  autoApprove?: string[];
+  maxConcurrentCalls?: number;
+  scope?: 'project' | 'session' | 'global';
+  timeout_ms?: number;
+  extra?: Record<string, unknown>;
+}
+
+export interface McpConfigResponse {
+  scope: SettingsConfigScope;
+  path: string;
+  working_dir?: string;
+  exists: boolean;
+  raw_json: string;
+  servers: McpServerConfigEntry[];
+  statuses?: Record<string, { status: string; tool_count?: number; error?: string }>;
+  parse_error?: string;
+}
+
+export async function getMcpConfig(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+): Promise<McpConfigResponse> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const resp = await apiFetch(`/api/mcp/config?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get mcp config failed: ${resp.status}`);
   return resp.json();
+}
+
+export async function saveMcpConfig(
+  scope: SettingsConfigScope,
+  payload: { raw_json?: string; servers?: McpServerConfigEntry[] },
+  workingDir?: string,
+): Promise<{ ok: boolean; error?: string; config?: McpConfigResponse }> {
+  const resp = await apiFetch('/api/mcp/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      scope,
+      working_dir: workingDir ? stripExtendedPathPrefix(workingDir) : undefined,
+      ...payload,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `save mcp config failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export interface SkillFileInfo {
+  id: string;
+  name: string;
+  description: string;
+  dir: string;
+  skill_file: string;
+  source_scope: 'global' | 'workspace' | 'plugin';
+  editable: boolean;
+  content: string;
+  global_disabled: boolean;
+  project_disabled: boolean;
+  effective_disabled: boolean;
+}
+
+export interface SkillsConfigResponse {
+  scope: SettingsConfigScope;
+  path: string;
+  working_dir?: string;
+  project_scope_shared?: boolean;
+  exists: boolean;
+  raw_json: string;
+  disabled: string[];
+  skills: SkillFileInfo[];
+}
+
+export async function getSkillsConfig(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+): Promise<SkillsConfigResponse> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const resp = await apiFetch(`/api/skills/config?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get skills config failed: ${resp.status}`);
+  return resp.json();
+}
+
+export async function saveSkillsConfig(
+  scope: SettingsConfigScope,
+  payload: { raw_json?: string; disabled?: string[] },
+  workingDir?: string,
+): Promise<{ ok: boolean; error?: string; config?: SkillsConfigResponse }> {
+  const resp = await apiFetch('/api/skills/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      scope,
+      working_dir: workingDir ? stripExtendedPathPrefix(workingDir) : undefined,
+      ...payload,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `save skills config failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export async function saveSkillMarkdown(
+  payload: { scope: SettingsConfigScope; id?: string; name: string; content: string; working_dir?: string; create?: boolean },
+): Promise<{ ok: boolean; error?: string; config?: SkillsConfigResponse }> {
+  const resp = await apiFetch('/api/skills/file', {
+    method: payload.create ? 'POST' : 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      ...payload,
+      working_dir: payload.working_dir ? stripExtendedPathPrefix(payload.working_dir) : undefined,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `save skill file failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export async function importSkillPackage(
+  payload: { source_dir: string; scope?: SettingsConfigScope; working_dir?: string },
+): Promise<{ ok: boolean; imported_name?: string; error?: string; config?: SkillsConfigResponse }> {
+  const resp = await apiFetch('/api/skills/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      ...payload,
+      source_dir: stripExtendedPathPrefix(payload.source_dir),
+      working_dir: payload.working_dir ? stripExtendedPathPrefix(payload.working_dir) : undefined,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `import skill failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export interface PromptBlockItem {
+  id: string;
+  label: string;
+  tag?: string;
+  role: 'system' | 'user';
+  kind: 'core_locked' | 'core_editable' | 'context_file' | 'runtime_readonly' | 'custom';
+  source: 'builtin' | 'global' | 'workspace' | 'runtime';
+  file_path?: string;
+  readonly: boolean;
+  deletable: boolean;
+  resettable?: boolean;
+  enabled: boolean;
+  content: string;
+  default_content?: string;
+}
+
+export interface UserInputWrapTemplate {
+  file_path: string;
+  source: 'global' | 'workspace' | 'builtin';
+  content: string;
+}
+
+export interface FirstUserQueryTemplate {
+  file_path: string;
+  source: 'global' | 'workspace' | 'builtin';
+  content?: string;
+  prefix: string;
+  suffix: string;
+  system_reminder_preview: string;
+}
+
+export interface PromptsConfigResponse {
+  scope: SettingsConfigScope;
+  working_dir?: string;
+  stamp?: string;
+  system_blocks: PromptBlockItem[];
+  user_input_wrap?: UserInputWrapTemplate;
+  user_blocks: PromptBlockItem[];
+  first_user_query: FirstUserQueryTemplate;
+}
+
+export async function getPromptsStamp(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+): Promise<{ stamp: string }> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const resp = await apiFetch(`/api/prompts/stamp?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get prompts stamp failed: ${resp.status}`);
+  return resp.json();
+}
+
+export async function getPromptsConfig(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+  opts?: { defaults?: boolean },
+): Promise<PromptsConfigResponse> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  if (opts?.defaults) params.set('defaults', '1');
+  const resp = await apiFetch(`/api/prompts/config?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get prompts config failed: ${resp.status}`);
+  return resp.json();
+}
+
+export async function savePromptsConfig(
+  scope: SettingsConfigScope,
+  payload: {
+    system_blocks: PromptBlockItem[];
+    user_input_wrap?: { content: string };
+    user_blocks: PromptBlockItem[];
+    first_user_query: { content?: string; prefix: string; suffix: string };
+  },
+  workingDir?: string,
+): Promise<{ ok: boolean; error?: string; config?: PromptsConfigResponse }> {
+  const resp = await apiFetch('/api/prompts/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      scope,
+      working_dir: workingDir ? stripExtendedPathPrefix(workingDir) : undefined,
+      ...payload,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `save prompts config failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
 }
 
 // --- Remote access (蒲公英 / Oray PGY) status ---
@@ -2904,9 +3178,13 @@ export interface FsListResult {
   shortcuts?: FsShortcut[];
 }
 
-export async function listDir(path: string): Promise<FsListResult> {
+export async function listDir(
+  path: string,
+  opts?: { includeHidden?: boolean },
+): Promise<FsListResult> {
   const clean = stripExtendedPathPrefix(path);
-  const resp = await apiFetch('/fs/list?path=' + encodeURIComponent(clean), {
+  const hiddenParam = opts?.includeHidden ? '&include_hidden=1' : '';
+  const resp = await apiFetch('/fs/list?path=' + encodeURIComponent(clean) + hiddenParam, {
     headers: authHeaders(),
   });
   if (!resp.ok) {
@@ -3291,6 +3569,8 @@ export type GlobalWireEvent =
   | { type: 'mode_global'; enabled: boolean; mode: ApprovalMode }
   /** MCP / 技能等能力开关或信任状态变更（跨实例广播）。 */
   | { type: 'capabilities_changed'; working_dir?: string | null }
+  /** Prompt 块 / order.json / preferences/user-wrap.md 变更（激活页即时同步）。 */
+  | { type: 'prompts_changed'; scope: string; working_dir?: string | null }
   /** Desktop/runtime settings changed in another instance. */
   | { type: 'desktop_settings'; settings: DesktopSettings }
   /** Scheduled task configs/status changed, notify all clients to refresh schedules. */
@@ -4047,6 +4327,7 @@ export interface ConfigDiffItem {
   target_path: string;
   kind: 'new' | 'modified' | 'obsolete';
   selected: boolean;
+  unified_diff?: string;
 }
 
 export interface UpgradeDiffsResponse {

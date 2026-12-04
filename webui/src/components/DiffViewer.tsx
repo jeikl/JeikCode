@@ -4,8 +4,8 @@ import { pairDiffLines, parseUnifiedDiff, type ParsedDiffLine } from '../lib/dif
 interface DiffViewerProps {
   diffText: string;
   filePath: string;
-  commitHash: string;
-  commitMessage: string;
+  commitHash?: string;
+  commitMessage?: string;
 }
 
 export function DiffViewer({ diffText, filePath, commitHash, commitMessage }: DiffViewerProps) {
@@ -25,9 +25,13 @@ export function DiffViewer({ diffText, filePath, commitHash, commitMessage }: Di
     <div class="diff-viewer-root">
       <div class="diff-viewer-toolbar">
         <div class="diff-toolbar-meta">
-          <span class="diff-hash-pill">{commitHash.slice(0, 8)}</span>
-          <span class="diff-meta-msg" title={displayMsg}>{displayMsg}</span>
-          <span class="diff-meta-divider">·</span>
+          {commitHash ? <span class="diff-hash-pill">{commitHash.slice(0, 8)}</span> : null}
+          {displayMsg ? (
+            <>
+              <span class="diff-meta-msg" title={displayMsg}>{displayMsg}</span>
+              <span class="diff-meta-divider">·</span>
+            </>
+          ) : null}
           <span class="diff-meta-path" title={filePath}>{filePath}</span>
         </div>
       </div>

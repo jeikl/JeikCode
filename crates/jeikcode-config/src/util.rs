@@ -110,6 +110,60 @@ pub fn model_name_suggests_vision(name: &str) -> bool {
         || n.contains("qvq")
 }
 
+/// 返回全局偏好根目录（`<config_dir>/preferences`）。
+pub fn preferences_dir_in(config_dir: &Path) -> PathBuf {
+    config_dir.join("preferences")
+}
+
+/// 返回项目偏好根目录（`<project_root>/.jeikcode/preferences`）。
+pub fn project_preferences_dir(project_root: &Path) -> PathBuf {
+    project_root.join(".jeikcode").join("preferences")
+}
+
+/// 幂等地将旧版文件迁移至目标路径：
+/// - 目标已存在、旧文件不存在或路径相同时直接跳过并返回 `false`；
+/// - 优先原子 `fs::rename`，跨卷失败时通过同目录临时文件 `persist_noclobber` 落盘后再删除旧文件；
+/// - 并发场景下若目标已被其他线程/进程先创建，保证不覆盖目标且安全退出。
+pub fn migrate_legacy_file(legacy: &Path, target: &Path) -> bool {
+    if legacy == target || target.exists() || !legacy.is_file() {
+        return false;
+    }
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    if target.exists() {
+        return false;
+    }
+    if std::fs::rename(legacy, target).is_ok() {
+        return true;
+    }
+    if target.exists() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(legacy) else {
+        return false;
+    };
+    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
+        return false;
+    };
+    if std::io::Write::write_all(&mut tmp, &bytes).is_err() {
+        return false;
+    }
+    if std::io::Write::flush(&mut tmp).is_err() {
+        return false;
+    }
+    match tmp.persist_noclobber(target) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(legacy);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +191,23 @@ mod tests {
             stable_project_hash(Path::new("//?/E:/code/jeikcode")),
             stable_project_hash(Path::new("E:/code/jeikcode"))
         );
+    }
+
+    #[test]
+    fn migrate_legacy_file_moves_and_respects_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("memory.md");
+        let target = preferences_dir_in(dir.path()).join("memory.md");
+        std::fs::write(&legacy, "- legacy line\n").unwrap();
+
+        assert!(migrate_legacy_file(&legacy, &target));
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "- legacy line\n");
+
+        // 若旧路径与目标路径同时存在，绝不覆盖目标文件
+        std::fs::write(&legacy, "- new stale legacy\n").unwrap();
+        std::fs::write(&target, "- keep target\n").unwrap();
+        assert!(!migrate_legacy_file(&legacy, &target));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "- keep target\n");
     }
 }

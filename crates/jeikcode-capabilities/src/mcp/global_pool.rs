@@ -15,9 +15,14 @@ use super::transport_http::HttpClient;
 use super::transport_stdio::StdioClient;
 use super::types::ServerStatus;
 
+struct GlobalPoolEntry {
+    client: Arc<dyn McpClient>,
+    spawn_identity: String,
+}
+
 /// Global singleton pool keyed by server name.
 pub struct GlobalMcpPool {
-    clients: RwLock<HashMap<String, Arc<dyn McpClient>>>,
+    clients: RwLock<HashMap<String, GlobalPoolEntry>>,
     lifecycle: Mutex<()>,
 }
 
@@ -38,28 +43,37 @@ impl GlobalMcpPool {
             .clone()
     }
 
-    /// Get an existing healthy client or spawn a new shared physical instance.
+    /// Get an existing healthy client matching `config` or spawn a new shared physical instance.
     pub async fn get_or_spawn(&self, config: &McpServerConfig) -> Result<Arc<dyn McpClient>> {
         let name = &config.name;
+        let expected_id = config.spawn_identity();
         // Fast path: check read lock
         {
             let clients = self.clients.read().await;
-            if let Some(client) = clients.get(name) {
-                if matches!(client.status(), ServerStatus::Connected) {
-                    return Ok(Arc::clone(client));
+            if let Some(entry) = clients.get(name) {
+                if matches!(entry.client.status(), ServerStatus::Connected)
+                    && entry.spawn_identity == expected_id
+                {
+                    return Ok(Arc::clone(&entry.client));
                 }
             }
         }
 
         // Serialized spawn/initialize under lifecycle lock
         let _lifecycle = self.lifecycle.lock().await;
-        {
-            let clients = self.clients.read().await;
-            if let Some(client) = clients.get(name) {
-                if matches!(client.status(), ServerStatus::Connected) {
-                    return Ok(Arc::clone(client));
+        let stale_client = {
+            let mut clients = self.clients.write().await;
+            if let Some(entry) = clients.get(name) {
+                if matches!(entry.client.status(), ServerStatus::Connected)
+                    && entry.spawn_identity == expected_id
+                {
+                    return Ok(Arc::clone(&entry.client));
                 }
             }
+            clients.remove(name).map(|e| e.client)
+        };
+        if let Some(stale) = stale_client {
+            stale.shutdown().await;
         }
 
         let mut client: Box<dyn McpClient> = match &config.config {
@@ -94,8 +108,45 @@ impl GlobalMcpPool {
         super::register_mcp_client(&client_arc);
 
         let mut clients = self.clients.write().await;
-        clients.insert(name.clone(), Arc::clone(&client_arc));
+        clients.insert(
+            name.clone(),
+            GlobalPoolEntry {
+                client: Arc::clone(&client_arc),
+                spawn_identity: expected_id,
+            },
+        );
         Ok(client_arc)
+    }
+
+    /// Reconcile cached global clients against `$JEIKCODE_HOME/mcp.json`:
+    /// evicts and shuts down any server whose config changed, disabled, or disappeared.
+    pub async fn reconcile_from_disk(&self) {
+        let active: HashMap<String, String> = super::config::load_enabled_global_scope_configs()
+            .into_iter()
+            .map(|c| {
+                let id = c.spawn_identity();
+                (c.name, id)
+            })
+            .collect();
+        let _lifecycle = self.lifecycle.lock().await;
+        let stale: Vec<Arc<dyn McpClient>> = {
+            let mut clients = self.clients.write().await;
+            let drop_keys: Vec<String> = clients
+                .iter()
+                .filter(|(name, entry)| {
+                    active.get(*name) != Some(&entry.spawn_identity)
+                        || !matches!(entry.client.status(), ServerStatus::Connected)
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            drop_keys
+                .into_iter()
+                .filter_map(|k| clients.remove(&k).map(|e| e.client))
+                .collect()
+        };
+        for client in stale {
+            client.shutdown().await;
+        }
     }
 
     /// Tear down all global shared processes on host exit.
@@ -103,7 +154,7 @@ impl GlobalMcpPool {
         let _lifecycle = self.lifecycle.lock().await;
         let stale: Vec<_> = {
             let mut clients = self.clients.write().await;
-            clients.drain().map(|(_, client)| client).collect()
+            clients.drain().map(|(_, entry)| entry.client).collect()
         };
         for client in stale {
             client.shutdown().await;
@@ -192,7 +243,13 @@ mod tests {
 
         {
             let mut clients = pool.clients.write().await;
-            clients.insert("mock-global".to_string(), Arc::clone(&mock_client));
+            clients.insert(
+                "mock-global".to_string(),
+                GlobalPoolEntry {
+                    client: Arc::clone(&mock_client),
+                    spawn_identity: config.spawn_identity(),
+                },
+            );
         }
 
         let first = pool.get_or_spawn(&config).await.unwrap();

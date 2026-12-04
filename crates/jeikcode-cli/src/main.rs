@@ -2452,18 +2452,17 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 return Ok(0);
             }
             Commands::SyncConfig { auto } => {
-                if let Some(home) = dirs::home_dir().map(|h| h.join(".jeikcode")) {
-                    let diffs = jeikcode::config_sync::scan_jeikcode_config_diffs(&home);
-                    if auto {
-                        let _ = jeikcode::config_sync::apply_selected_diffs(diffs);
-                    } else if !diffs.is_empty() {
-                        let _ = jeikcode::config_sync::prompt_interactive_config_sync(diffs);
-                    }
-                    let _ = jeikcode::config_sync::set_last_seen_version(
-                        &home,
-                        env!("CARGO_PKG_VERSION"),
-                    );
+                let home = jeikcode_config::Config::config_dir();
+                let diffs = jeikcode::config_sync::scan_jeikcode_config_diffs(&home);
+                if auto {
+                    let _ = jeikcode::config_sync::apply_selected_diffs(diffs);
+                } else if !diffs.is_empty() {
+                    let _ = jeikcode::config_sync::prompt_interactive_config_sync(diffs);
                 }
+                let _ = jeikcode::config_sync::set_last_seen_version(
+                    &home,
+                    &format!("v{}", env!("CARGO_PKG_VERSION")),
+                );
                 return Ok(0);
             }
             other => {
@@ -3914,7 +3913,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let path = if global {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                jeikcode_capabilities::mcp::resolve_project_mcp_path(&base)
             };
             let program = command
                 .first()
@@ -3972,7 +3971,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let path = if global {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                jeikcode_capabilities::mcp::resolve_project_mcp_path(&base)
             };
             let mut header_map = std::collections::BTreeMap::new();
             for h in headers {
@@ -4024,7 +4023,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let path = if global {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                jeikcode_capabilities::mcp::resolve_project_mcp_path(&base)
             };
             merge_http_oauth_mcp_server_into_json_file(
                 &path,
@@ -4044,7 +4043,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let path = if global {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                jeikcode_capabilities::mcp::resolve_project_mcp_path(&base)
             };
             let removed = remove_mcp_server_from_json_file(&path, &name)?;
             if removed {
@@ -5063,18 +5062,17 @@ async fn run_upgrade_cli(
 
                 if spawned.is_err() {
                     // Fallback to in-process sync if spawning new binary fails
-                    if let Some(home) = dirs::home_dir().map(|h| h.join(".jeikcode")) {
-                        let diffs = jeikcode::config_sync::scan_jeikcode_config_diffs(&home);
-                        if yes {
-                            let _ = jeikcode::config_sync::apply_selected_diffs(diffs);
-                        } else if !diffs.is_empty() {
-                            let _ = jeikcode::config_sync::prompt_interactive_config_sync(diffs);
-                        }
-                        let _ = jeikcode::config_sync::set_last_seen_version(
-                            &home,
-                            env!("CARGO_PKG_VERSION"),
-                        );
+                    let home = jeikcode_config::Config::config_dir();
+                    let diffs = jeikcode::config_sync::scan_jeikcode_config_diffs(&home);
+                    if yes {
+                        let _ = jeikcode::config_sync::apply_selected_diffs(diffs);
+                    } else if !diffs.is_empty() {
+                        let _ = jeikcode::config_sync::prompt_interactive_config_sync(diffs);
                     }
+                    let _ = jeikcode::config_sync::set_last_seen_version(
+                        &home,
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    );
                 }
             }
             // CLI path never spawns a rollback via this channel and the

@@ -6,7 +6,7 @@ Configuration file path: `~/.jeikcode/config.toml` (or `$JEIKCODE_HOME/config.to
 
 ## 1. Syntax Specifications & Top-Level Scalar Placement
 
-UI language is uniformly supported across CLI/TUI, daemon, and WebUI: `en` (English), `vi-VN` (Tiếng Việt), `zh-CN` (Simplified Chinese). On first run without configured language, the system automatically detects the OS/terminal environment locale and matches intelligently; unmapped or unsupported locales fall back to English (`en`). Explicit choices are preserved; input aliases (e.g. `vi`/`vi_VN`, `zh`/`zh_CN`) are normalized upon persistence.
+UI language is uniformly supported across CLI/TUI, daemon, and WebUI in 11 locales: `en` (English), `vi-VN` (Tiếng Việt), `zh_CN` (Simplified Chinese), `zh_TW` (Traditional Chinese), `ja` (日本語), `ko` (한국어), `ru` (Русский), `fr` (Français), `es` (Español), `de` (Deutsch), and `ar` (العربية). On first run without a configured language, the system detects the OS/terminal locale automatically; unmapped locales fall back to `en`. Explicit choices are preserved, and aliases (e.g. `vi`, `zh`/`zh-CN`, `zh-TW`) normalize upon persistence.
 
 1. **Top-level scalars MUST be placed at the very top of the file**:
    `default_model`, `default_provider`, `language`, `auto_update`, etc., must precede any `[table]` section.
@@ -24,7 +24,7 @@ Define credentials and Base URLs in `provider_accounts`, then declare and config
 # Top-level global defaults (MUST precede all [table] sections)
 # =============================================================================
 default_model = "deepseek/v4-pro"
-language = "en"                             # Global language: "en" | "vi-VN" | "zh-CN" (auto-detected if unset, fallback to en)
+language = "en"                             # Global language: "en" | "vi-VN" | "zh_CN" | "zh_TW" | "ja" | "ko" | "ru" | "fr" | "es" | "de" | "ar" (auto-detected if unset)
 
 # =============================================================================
 # 1. Account Connections [provider_accounts.<account_id>]

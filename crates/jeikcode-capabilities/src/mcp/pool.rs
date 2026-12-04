@@ -83,6 +83,7 @@ impl ProjectMcpPool {
 
     /// Tear down the current registry for `project_dir` and build a fresh one.
     pub async fn reload_full(&self, project_dir: &Path) -> Arc<McpRegistry> {
+        super::GlobalMcpPool::global().reconcile_from_disk().await;
         let project_dir = project_key(project_dir);
         super::schema_cache::refresh_session_mcp_schema(&project_dir).await;
         let _lifecycle = self.lifecycle.lock().await;

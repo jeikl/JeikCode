@@ -68,16 +68,19 @@ pub struct LayeredInstructions {
 }
 
 impl LayeredInstructions {
-    /// Load both instruction tiers from disk.
+    /// Load both instruction tiers from disk using an explicit config root.
     ///
-    /// - Global:  `~/.jeikcode/AGENTS.md` → `~/.jeikcode/JEIKCODE.md`
+    /// - Global:  `<config_dir>/preferences/{AGENTS.md, JEIKCODE.md}` (migrating legacy root files)
     /// - Project: `<project_root>/AGENTS.md` (open standard), `.jeikcode.md`,
     ///   `JEIKCODE.md`, `CLAUDE.md`, or `claude.md` (first match wins)
-    pub fn load(project_root: &Path) -> Self {
-        let config_dir = crate::config::Config::config_dir();
+    pub fn load_with_config_dir(project_root: &Path, config_dir: &Path) -> Self {
+        let prefs_dir = crate::util::preferences_dir_in(config_dir);
+        for name in GLOBAL_INSTRUCTION_FILES {
+            crate::util::migrate_legacy_file(&config_dir.join(name), &prefs_dir.join(name));
+        }
         let global = GLOBAL_INSTRUCTION_FILES
             .iter()
-            .find_map(|name| Self::try_load(&config_dir.join(name), InstructionLevel::Global));
+            .find_map(|name| Self::try_load(&prefs_dir.join(name), InstructionLevel::Global));
 
         // Lookup order matches the ACTIVE prompt loader (shared `PROJECT_INSTRUCTION_FILES`).
         let project = PROJECT_INSTRUCTION_FILES
@@ -85,6 +88,16 @@ impl LayeredInstructions {
             .find_map(|name| Self::try_load(&project_root.join(name), InstructionLevel::Project));
 
         Self { global, project }
+    }
+
+    /// Load both instruction tiers from disk.
+    ///
+    /// - Global:  `~/.jeikcode/preferences/AGENTS.md` → `~/.jeikcode/preferences/JEIKCODE.md`
+    /// - Project: `<project_root>/AGENTS.md` (open standard), `.jeikcode.md`,
+    ///   `JEIKCODE.md`, `CLAUDE.md`, or `claude.md` (first match wins)
+    pub fn load(project_root: &Path) -> Self {
+        let config_dir = crate::config::Config::config_dir();
+        Self::load_with_config_dir(project_root, &config_dir)
     }
 
     fn try_load(path: &Path, level: InstructionLevel) -> Option<InstructionFile> {
@@ -130,7 +143,8 @@ impl LayeredInstructions {
             InstructionStatusLine::new(
                 InstructionLevel::Global,
                 self.global.as_ref(),
-                crate::config::Config::config_dir().join(GLOBAL_INSTRUCTION_FILES[0]),
+                crate::util::preferences_dir_in(&crate::config::Config::config_dir())
+                    .join(GLOBAL_INSTRUCTION_FILES[0]),
             ),
             InstructionStatusLine::new(
                 InstructionLevel::Project,
@@ -400,5 +414,21 @@ mod tests {
         assert!(merged.contains("Only project rules"));
         assert!(!merged.contains("GLOBAL"));
         assert!(!merged.contains("USER"));
+    }
+
+    #[test]
+    fn global_tier_migrates_to_preferences_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("AGENTS.md"), "global pref").unwrap();
+
+        let loaded = LayeredInstructions::load_with_config_dir(proj.path(), home.path());
+        let g = loaded.global.expect("global tier loaded");
+        assert!(
+            g.path.ends_with("preferences/AGENTS.md") || g.path.ends_with("preferences\\AGENTS.md")
+        );
+        assert_eq!(g.content, "global pref");
+        assert!(!home.path().join("AGENTS.md").exists());
+        assert!(home.path().join("preferences/AGENTS.md").is_file());
     }
 }

@@ -707,7 +707,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         SessionContextHook::new(&cfg.working_dir)
             .with_extra_append(cfg.extra_system_append.clone()),
     ));
+    hooks.push(Arc::new(crate::custom_prompts::CustomUserPromptsHook::new(
+        &cfg.working_dir,
+    )));
     hooks.push(Arc::new(jeikcode_capabilities::session::UserWrapHook::new(
+        &cfg.working_dir,
+    )));
+    hooks.push(Arc::new(crate::custom_prompts::FirstUserQueryHook::new(
         &cfg.working_dir,
     )));
     if opts.memory {
@@ -1041,7 +1047,9 @@ impl CodingParts {
             // Persist the raw user turn so catalog/message_count > 0 immediately.
             // turn_start inflight / turn_complete overwrite with the full
             // (possibly wrap-expanded) conversation for the model.
-            snapshot = SessionSnapshot::new(vec![Message::user(raw)]);
+            let mut first_msg = Message::user(raw);
+            first_msg.display_text = Some(raw.to_string());
+            snapshot = SessionSnapshot::new(vec![first_msg]);
             presentation.entries.push(PresentationEntry {
                 anchor: DisplayAnchor::AtStart,
                 role: PresentationRole::User,
@@ -1185,16 +1193,15 @@ impl CodingParts {
         self.runtime_resume.as_ref()
     }
 
-    pub(crate) fn baseline_system_blocks(&self, cfg: &CodingAgentConfig) -> [String; 4] {
-        let (b1, b2, b3, b4) = crate::persona::coding_persona_blocks_with_context(
+    pub(crate) fn baseline_system_blocks(&self, cfg: &CodingAgentConfig) -> Vec<String> {
+        crate::persona::coding_persona_ordered_system_blocks(
             &cfg.model,
             cfg.preferred_language,
             self.todo_enabled,
             self.request_user_input_enabled,
             self.review_provider.is_some(),
             Some(&cfg.working_dir),
-        );
-        [b1, b2, b3, b4]
+        )
     }
 
     /// Fail-closed cutover used before a capability reload reads mutable MCP
@@ -1513,7 +1520,7 @@ pub fn assemble(
     // Must pass cfg.working_dir: the live/WebUI path never std::env::set_current_dir,
     // so falling back to process cwd leaves Block 1 stuck on the launch directory
     // after a path-picker /cd (tools follow the new workspace, the model does not).
-    let (block_1, block_2, block_3, block_4) = crate::persona::coding_persona_blocks_with_context(
+    let system_blocks = crate::persona::coding_persona_ordered_system_blocks(
         &cfg.model,
         cfg.preferred_language,
         parts.todo_enabled,
@@ -1524,7 +1531,7 @@ pub fn assemble(
     let mut builder = Agent::builder()
         .provider(provider)
         .tools(parts.mount())
-        .personas([block_1, block_2, block_3, block_4])
+        .personas(system_blocks)
         // Repair model-produced arguments before any observer or policy gate reads them.
         // Approval must inspect the same bytes that the tool executes.
         .middleware(Arc::new(RepairToolArgsMiddleware));
@@ -1894,7 +1901,7 @@ fn reconcile_coding_persona(
     request_user_input_enabled: bool,
     review_enabled: bool,
 ) {
-    let (block_1, block_2, block_3, block_4) = crate::persona::coding_persona_blocks_with_context(
+    let mut expected = crate::persona::coding_persona_ordered_system_blocks(
         &cfg.model,
         cfg.preferred_language,
         todo_enabled,
@@ -1924,37 +1931,44 @@ fn reconcile_coding_persona(
         None
     });
 
-    let full_block_1 = if let Some(previous_model) = previous_model
-        .as_ref()
-        .filter(|previous| *previous != &cfg.model)
-    {
-        format!(
-            "{block_1}\n\n{MODEL_CHANGE_CONTEXT_PREFIX}\nThe active model changed from {previous_model} to {model}. From this point onward, {model} is the current model. Treat any earlier assistant claim about its model identity as historical context, not the current runtime identity.",
-            model = cfg.model
-        )
-    } else if let Some(retained) = &existing_transition {
-        format!("{block_1}\n\n{retained}")
-    } else {
-        block_1
+    if let Some(block_1) = expected.first_mut() {
+        if let Some(previous_model) = previous_model
+            .as_ref()
+            .filter(|previous| *previous != &cfg.model)
+        {
+            *block_1 = format!(
+                "{block_1}\n\n{MODEL_CHANGE_CONTEXT_PREFIX}\nThe active model changed from {previous_model} to {model}. From this point onward, {model} is the current model. Treat any earlier assistant claim about its model identity as historical context, not the current runtime identity.",
+                model = cfg.model
+            );
+        } else if let Some(retained) = &existing_transition {
+            *block_1 = format!("{block_1}\n\n{retained}");
+        }
+    }
+
+    expected.retain(|block| !block.is_empty());
+
+    let lead_sys = snapshot
+        .messages
+        .iter()
+        .take_while(|m| m.role == Role::System)
+        .count();
+    let is_legacy_unmanaged = |m: &Message| {
+        m.text == "SESSION CONTEXT"
+            || m.text.starts_with("=== SESSION CONTEXT")
+            || m.text.starts_with("=== SESSION BASELINE")
     };
-
-    // A gated-off persona block is empty; never materialize it as an empty system
-    // message (providers reject it, and it cannot be recognized as a persona block).
-    let expected: Vec<String> = [full_block_1, block_2, block_3, block_4]
-        .into_iter()
-        .filter(|block| !block.is_empty())
+    let current_managed: Vec<&str> = snapshot.messages[..lead_sys]
+        .iter()
+        .filter(|m| !is_legacy_unmanaged(m))
+        .map(|m| m.text.as_str())
         .collect();
+    let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
 
-    let already_current = snapshot.messages.len() >= expected.len()
+    let already_current = current_managed == expected_refs
         && snapshot
             .messages
             .iter()
-            .zip(&expected)
-            .all(|(message, block)| message.role == Role::System && message.text == *block)
-        && snapshot
-            .messages
-            .iter()
-            .skip(expected.len())
+            .skip(lead_sys)
             .all(|message| !is_persona(message))
         && snapshot
             .messages
@@ -1966,13 +1980,19 @@ fn reconcile_coding_persona(
         return;
     }
 
+    let legacy_tail: Vec<Message> = snapshot.messages[..lead_sys]
+        .iter()
+        .filter(|m| is_legacy_unmanaged(m))
+        .cloned()
+        .collect();
+    let mut tail = snapshot.messages.split_off(lead_sys);
+    tail.retain(|message| !is_persona(message) && !is_model_change(message));
+    snapshot.messages.clear();
     snapshot
         .messages
-        .retain(|message| !is_persona(message) && !is_model_change(message));
-
-    for block in expected.iter().rev() {
-        snapshot.messages.insert(0, Message::system(block.clone()));
-    }
+        .extend(expected.into_iter().map(Message::system));
+    snapshot.messages.extend(legacy_tail);
+    snapshot.messages.extend(tail);
     snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
 }
 
@@ -2119,15 +2139,9 @@ mod tests {
     #[serial_test::serial(jeikcode_home)]
     fn reconcile_persona_embeds_config_working_dir_not_process_cwd() {
         let home = tempfile::tempdir().unwrap();
-        // 线程级 home 覆盖（不再全局写 env）；并行测试互不干扰，且满足“解析一次”契约。
         let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
         let prompts = home.path().join("prompts");
         std::fs::create_dir_all(&prompts).unwrap();
-        std::fs::write(
-            prompts.join("init.yaml"),
-            include_str!("../assets/prompts/init.yaml"),
-        )
-        .unwrap();
 
         let process_cwd = std::env::current_dir().expect("process cwd");
         let switched = std::path::PathBuf::from("E:/switched-workspace");

@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import pathMod from 'node:path';
+import { MockSettingsStore } from './mock-settings-state';
+
+const mockSettingsStore = new MockSettingsStore();
 
 type MockToolCall = {
   id: string;
@@ -1274,6 +1277,12 @@ export function mockApiPlugin(): Plugin {
           pathname.startsWith('/terminal/') ||
           pathname.startsWith('/git/') ||
           pathname.startsWith('/chat/') ||
+          pathname.startsWith('/mcp/') ||
+          pathname.startsWith('/skills/') ||
+          pathname.startsWith('/prompts/') ||
+          pathname.startsWith('/system/') ||
+          pathname.startsWith('/capabilities') ||
+          pathname === '/bootstrap' ||
           pathname === '/events' ||
           pathname === '/health' ||
           pathname === '/config' ||
@@ -1475,15 +1484,176 @@ export function mockApiPlugin(): Plugin {
           ]);
         }
 
-        // MCP status
-        if (pathname === '/mcp/status') {
-          return sendJson({
-            servers: [
-              { name: 'filesystem', status: 'running', tools: 4 },
-              { name: 'git', status: 'running', tools: 6 },
-              { name: 'web-search', status: 'running', tools: 2 },
-            ],
+        // Capabilities & MCP & Skills & Prompts Config (Visual Settings Mock)
+        if (pathname === '/capabilities') {
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson(mockSettingsStore.getCapabilities(wd));
+        }
+
+        if (pathname === '/capabilities/toggle' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            const resBody = mockSettingsStore.toggleCapability(body);
+            broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body.working_dir });
+            sendJson(resBody, resBody.ok ? 200 : 400);
           });
+          return;
+        }
+
+        if (pathname === '/mcp/status') {
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson(mockSettingsStore.getMcpStatusPayload(wd));
+        }
+
+        if (pathname === '/mcp/reload' && req.method === 'POST') {
+          void readJsonBody(req).catch(() => ({})).then((body: any) => {
+            const wd = typeof body?.working_dir === 'string' && body.working_dir.trim()
+              ? body.working_dir.trim()
+              : parsedUrl.searchParams.get('working_dir') || undefined;
+            broadcastMockGlobalEvent({ type: 'capabilities_changed', ...(wd ? { working_dir: wd } : {}) });
+            sendJson({ ok: true, status: 'reloading', runtime_reloaded: true, deferred: false });
+          });
+          return;
+        }
+
+        if (pathname === '/live/mcp/trust' && req.method === 'POST') {
+          void readJsonBody(req).catch(() => ({})).then((body: any) => {
+            const wd = typeof body?.working_dir === 'string' && body.working_dir.trim()
+              ? body.working_dir.trim()
+              : parsedUrl.searchParams.get('working_dir') || undefined;
+            broadcastMockGlobalEvent({ type: 'capabilities_changed', ...(wd ? { working_dir: wd } : {}) });
+            sendJson({ ok: true, trusted: true, reloaded: true, deferred: false });
+          });
+          return;
+        }
+
+        if (pathname === '/mcp/config') {
+          const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          if (req.method === 'PUT') {
+            void readJsonBody(req).then((body) => {
+              const out = mockSettingsStore.saveMcpConfig(body);
+              if (out.ok) {
+                broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body.working_dir });
+              }
+              sendJson(out, out.ok ? 200 : 400);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.getMcpConfig(scope, wd));
+        }
+
+        if (pathname === '/skills/config') {
+          const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          if (req.method === 'PUT') {
+            void readJsonBody(req).then((body) => {
+              const out = mockSettingsStore.saveSkillsConfig(body);
+              if (out.ok) {
+                broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body.working_dir });
+              }
+              sendJson(out, out.ok ? 200 : 400);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.getSkillsConfig(scope, wd));
+        }
+
+        if (pathname === '/skills/file' && (req.method === 'PUT' || req.method === 'POST')) {
+          void readJsonBody(req).then((body) => {
+            const out = mockSettingsStore.saveSkillFile(req.method === 'POST', body);
+            if (out.ok) {
+              broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body.working_dir });
+            }
+            sendJson(out, out.conflict ? 409 : out.ok ? 200 : 400);
+          });
+          return;
+        }
+
+        if (pathname === '/skills/import' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            let content: string | undefined;
+            try {
+              const srcDir = String(body?.source_dir || '').trim();
+              if (srcDir) {
+                const candidate = path.join(srcDir, 'SKILL.md');
+                if (fs.existsSync(candidate)) {
+                  content = fs.readFileSync(candidate, 'utf8');
+                }
+              }
+            } catch {
+              /* ignore disk read errors in mock mode */
+            }
+            const out = mockSettingsStore.importSkillPackage({
+              ...body,
+              content,
+            });
+            if (out.ok) {
+              broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body?.working_dir });
+            }
+            sendJson(out, out.conflict ? 409 : out.ok ? 200 : 400);
+          });
+          return;
+        }
+
+        if (pathname === '/prompts/config') {
+          const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          const defaults = parsedUrl.searchParams.get('defaults') === '1';
+          if (req.method === 'PUT') {
+            void readJsonBody(req).then((body) => {
+              const out = mockSettingsStore.savePromptsConfig(body);
+              if (out.ok) {
+                broadcastMockGlobalEvent({
+                  type: 'prompts_changed',
+                  scope: body?.scope === 'workspace' ? 'workspace' : 'global',
+                  working_dir: body?.working_dir,
+                });
+              }
+              sendJson(out, out.ok ? 200 : 400);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.getPromptsConfig(scope, wd, defaults));
+        }
+
+        if (pathname === '/prompts/stamp') {
+          const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson({ stamp: mockSettingsStore.getPromptsStamp(scope, wd) });
+        }
+
+        if (pathname === '/config/upgrade-diffs') {
+          return sendJson(mockSettingsStore.getUpgradeDiffs());
+        }
+
+        if (pathname === '/config/apply-diffs' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            const count = Array.isArray(body?.selected_paths) ? body.selected_paths.length : 0;
+            sendJson({ success: true, applied_count: count });
+          });
+          return;
+        }
+
+        if (pathname === '/config/dismiss-diffs' && req.method === 'POST') {
+          return sendJson({ success: true });
+        }
+
+        if (pathname === '/system/desktop-settings') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              mockSettingsStore.desktopSettings = {
+                ...mockSettingsStore.desktopSettings,
+                ...body,
+              };
+              broadcastMockGlobalEvent({
+                type: 'desktop_settings_changed',
+                settings: mockSettingsStore.desktopSettings,
+              });
+              sendJson({ ok: true, settings: mockSettingsStore.desktopSettings });
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.desktopSettings);
         }
 
         const sidebarView = () => ({ hidden: [...sidebarHidden], pinned: sidebarPinned });
@@ -2144,6 +2314,9 @@ export function mockApiPlugin(): Plugin {
         // ==================== FS / EXPLORER MOCK API ====================
         if (pathname === '/fs/list' || pathname === '/fs/tree') {
           const reqPath = parsedUrl.searchParams.get('path') || process.cwd();
+          const includeHidden =
+            parsedUrl.searchParams.get('include_hidden') === '1' ||
+            parsedUrl.searchParams.get('include_hidden') === 'true';
           try {
             const absDir = pathMod.resolve(reqPath);
             const entries = await fsPromises.readdir(absDir, { withFileTypes: true });
@@ -2230,7 +2403,9 @@ export function mockApiPlugin(): Plugin {
             return sendJson({
               path: absDir.replace(/\\/g, '/'),
               entries: items,
-              dirs: items.filter((i) => i.is_dir).map((i) => i.name),
+              dirs: items
+                .filter((i) => i.is_dir && (includeHidden || !i.name.startsWith('.')))
+                .map((i) => i.name),
               files: items.filter((i) => !i.is_dir).map((i) => i.name),
             });
           } catch {

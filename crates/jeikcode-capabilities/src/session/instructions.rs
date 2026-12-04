@@ -1,6 +1,6 @@
 //! Two-block instruction loader — the v2 port of v1 `config/instructions.rs`.
 //!
-//! - **GLOBAL tier** (`~/.jeikcode/AGENTS.md` → `~/.jeikcode/JEIKCODE.md`) renders as an
+//! - **GLOBAL tier** (`~/.jeikcode/preferences/AGENTS.md` → `~/.jeikcode/preferences/JEIKCODE.md`) renders as an
 //!   independent `<user_preferences>` block (cross-project personal preferences).
 //! - **PROJECT tier** (`AGENTS.md` / `.jeikcode.md` / `JEIKCODE.md` / `CLAUDE.md` /
 //!   `claude.md`, first match wins) plus the additive knowledge packs renders as an
@@ -98,40 +98,37 @@ before searching code or inventing schema.",
     },
 ];
 
-/// Render the GLOBAL tier (`~/.jeikcode/AGENTS.md` → `~/.jeikcode/JEIKCODE.md`) as an
-/// independent `<user_preferences>` block. `None` when no non-empty global file exists.
+/// Render the GLOBAL tier (`~/.jeikcode/preferences/{AGENTS.md, JEIKCODE.md}`, auto-migrating
+/// legacy root files) as an independent `<user_preferences>` block. `None` when no non-empty global file exists.
 ///
 /// `home` = config root (`~/.jeikcode`).
 pub fn render_user_preferences(home: &Path) -> Option<String> {
     // Prefer AGENTS.md (open standard); fall back to the JeikCode-native name. The order
     // comes from `jeikcode-config` (single source of truth), shared with the display loader.
-    let fallback = home.join(GLOBAL_INSTRUCTION_FILES[GLOBAL_INSTRUCTION_FILES.len() - 1]);
-    let global = first_existing(home, &GLOBAL_INSTRUCTION_FILES).unwrap_or(fallback);
-    let body = read_tier(&global)?;
-    let filename = global
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or("JEIKCODE.md");
+    let prefs_dir = jeikcode_config::util::preferences_dir_in(home);
+    for name in GLOBAL_INSTRUCTION_FILES {
+        jeikcode_config::util::migrate_legacy_file(&home.join(name), &prefs_dir.join(name));
+    }
+    let (filename, body) = GLOBAL_INSTRUCTION_FILES
+        .iter()
+        .find_map(|name| read_tier(&prefs_dir.join(name)).map(|body| (*name, body)))?;
     Some(format!(
         "{USER_PREFERENCES_HEADER}\n\n# USER PREFERENCES ({filename})\n{body}\n</user_preferences>"
     ))
 }
 
-/// Render the PROJECT tier (first existing AGENTS.md / .jeikcode.md / JEIKCODE.md /
+/// Render the PROJECT tier (first non-empty AGENTS.md / .jeikcode.md / JEIKCODE.md /
 /// CLAUDE.md / claude.md) plus the additive knowledge packs as an independent
 /// `<project_instructions>` block. `None` when no project tier file and no pack exists.
 ///
 /// `project` = workspace root.
 pub fn render_project_instructions(project: &Path) -> Option<String> {
     let mut out: Vec<String> = Vec::new();
-    if let Some(proj) = project_file(project) {
-        if let Some(body) = read_tier(&proj) {
-            let filename = proj
-                .file_name()
-                .and_then(|f| f.to_str())
-                .unwrap_or("AGENTS.md");
-            out.push(format!("# PROJECT INSTRUCTIONS ({filename})\n{body}"));
-        }
+    if let Some((filename, body)) = PROJECT_INSTRUCTION_FILES
+        .iter()
+        .find_map(|name| read_tier(&project.join(name)).map(|body| (*name, body)))
+    {
+        out.push(format!("# PROJECT INSTRUCTIONS ({filename})\n{body}"));
     }
     for pack in KNOWLEDGE_PACKS {
         if let Some(path) = first_existing(project, pack.candidates) {
@@ -171,16 +168,11 @@ pub fn warn_legacy_user_tier_once(project: &Path) {
     if LEGACY_USER_TIER_WARNED.set(()).is_ok() {
         tracing::warn!(
             "[instructions] `{}` is no longer an instruction tier and is being IGNORED. \
-             Migrate its personal preferences into `~/.jeikcode/AGENTS.md` (cross-project) or \
+             Migrate its personal preferences into `~/.jeikcode/preferences/AGENTS.md` (cross-project) or \
              the project `AGENTS.md` (team-shared).",
             project.join(LEGACY_USER_TIER_FILE).display()
         );
     }
-}
-
-/// The first existing project-tier file (precedence order), if any.
-fn project_file(project: &Path) -> Option<PathBuf> {
-    first_existing(project, &PROJECT_INSTRUCTION_FILES)
 }
 
 fn first_existing(project: &Path, names: &[&str]) -> Option<PathBuf> {
@@ -402,5 +394,18 @@ mod tests {
         let third = render_project_instructions(proj).expect("block");
         assert!(third.contains("cached-body-v2-hot"));
         assert!(!third.contains("cached-body-v1"));
+    }
+
+    #[test]
+    fn render_user_preferences_migrates_legacy_root_files_to_preferences() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("AGENTS.md"), "migrated global agents").unwrap();
+
+        let block = render_user_preferences(&home).expect("migrated global block");
+        assert!(block.contains("migrated global agents"));
+        assert!(!home.join("AGENTS.md").exists());
+        assert!(home.join("preferences").join("AGENTS.md").is_file());
     }
 }

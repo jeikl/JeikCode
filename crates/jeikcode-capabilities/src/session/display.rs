@@ -205,7 +205,11 @@ impl DisplayRecord {
             });
         }
         let content = if message.role == Role::User {
-            super::user_text_for_display(working_dir, &message.text)
+            if let Some(raw) = message.display_text.as_deref() {
+                raw.to_string()
+            } else {
+                super::user_text_for_display(working_dir, &message.text)
+            }
         } else {
             message.text.clone()
         };
@@ -519,6 +523,7 @@ fn index_rows_for_bytes(bytes: &[u8]) -> Vec<DisplayIndexRow> {
 struct TurnAnchor {
     id: Option<String>,
     text: String,
+    display_text: Option<String>,
     synthetic: bool,
     start_index: usize,
 }
@@ -836,7 +841,9 @@ impl DisplayHook {
                 seq: 0,
                 role: "user".into(),
                 id: anchor.id.clone(),
-                content: super::user_text_for_display(&self.working_dir, &anchor.text),
+                content: anchor.display_text.clone().unwrap_or_else(|| {
+                    super::user_text_for_display(&self.working_dir, &anchor.text)
+                }),
                 internal_origin: Some("transcript_archive".into()),
                 created_at: Some(u64::try_from(super::now_ms()).unwrap_or(0)),
                 ..DisplayRecord::default()
@@ -908,6 +915,7 @@ impl LifecycleHooks for DisplayHook {
         let anchor = message.map(|message| TurnAnchor {
             id: message.id.clone(),
             text: message.text.clone(),
+            display_text: message.display_text.clone(),
             synthetic: message.synthetic,
             start_index: convo.messages.len(),
         });
@@ -2189,6 +2197,97 @@ impl SessionManager {
         self.with_display_lock(id, || self.invalidate_display_unlocked(id))
     }
 
+    /// Synchronize `dest_id`'s `display.jsonl` with a truncated/forked
+    /// `target_snapshot` relative to `source_snapshot`, keeping compacted history.
+    pub fn sync_display_to_snapshot(
+        &self,
+        source_id: &str,
+        dest_id: &str,
+        source_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+        target_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+    ) -> SessionResult<()> {
+        let Some((meta, records)) = self.read_display(source_id)? else {
+            return Ok(());
+        };
+        if source_id == dest_id && target_snapshot.messages.len() == source_snapshot.messages.len()
+        {
+            return Ok(());
+        }
+        if target_snapshot.messages.is_empty() {
+            return self.rewrite_display_rows(dest_id, &[], 0, &[], false);
+        }
+
+        let keep_len = target_snapshot
+            .messages
+            .len()
+            .min(source_snapshot.messages.len());
+        let dropped = &source_snapshot.messages[keep_len..];
+        let dropped_ids: std::collections::HashSet<&str> = dropped
+            .iter()
+            .filter_map(|message| message.id.as_deref())
+            .collect();
+        let surviving_max_turn = target_snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.meta.as_ref().map(|m| m.turn_id))
+            .filter(|&turn_id| turn_id > 0)
+            .max()
+            .unwrap_or(0);
+        let min_dropped_turn = dropped
+            .iter()
+            .filter_map(|message| message.meta.as_ref().map(|m| m.turn_id))
+            .filter(|&turn_id| turn_id > 0)
+            .min();
+        let dropped_turns: std::collections::HashSet<u64> = dropped
+            .iter()
+            .filter_map(|message| message.meta.as_ref().map(|m| m.turn_id))
+            .filter(|&turn_id| turn_id > 0)
+            .collect();
+
+        let mut kept = Vec::with_capacity(records.len());
+        for record in records {
+            if record
+                .id
+                .as_deref()
+                .is_some_and(|rid| dropped_ids.contains(rid))
+            {
+                break;
+            }
+            if surviving_max_turn > 0 && record.turn_id > surviving_max_turn {
+                break;
+            }
+            if surviving_max_turn == 0 && min_dropped_turn.is_some_and(|dt| record.turn_id >= dt) {
+                break;
+            }
+            if record
+                .anchor_message_id
+                .as_deref()
+                .is_some_and(|aid| dropped_ids.contains(aid))
+            {
+                continue;
+            }
+            let mut next = record;
+            next.session_id = dest_id.to_string();
+            kept.push(next);
+        }
+
+        let last_turn_id = kept.iter().map(|r| r.turn_id).max().unwrap_or(0);
+        let completed_turns: Vec<u64> = meta
+            .completed_turns
+            .into_iter()
+            .filter(|turn_id| {
+                !dropped_turns.contains(turn_id) && kept.iter().any(|r| r.turn_id == *turn_id)
+            })
+            .collect();
+        self.rewrite_display_rows(
+            dest_id,
+            &kept,
+            last_turn_id,
+            &completed_turns,
+            meta.backfilled,
+        )
+    }
+
     fn invalidate_display_unlocked(&self, id: &str) -> SessionResult<()> {
         for path in [
             self.display_meta_path(id)?,
@@ -3143,5 +3242,60 @@ mod tests {
         assert_eq!(upgraded_rows.len(), 3);
         assert_eq!(upgraded_meta.last_seq, 3);
         assert_eq!(upgraded_rows[2].content, "context compacted");
+    }
+
+    #[test]
+    fn sync_display_to_snapshot_clones_and_truncates_preserving_display_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let mut q1 = Message::user("WRAP(first question)");
+        q1.id = Some("m-q1".into());
+        q1.display_text = Some("first question".into());
+        q1.meta = Some(jeikcode_kernel::message::MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let mut a1 = Message::assistant("first answer", vec![]);
+        a1.id = Some("m-a1".into());
+        a1.meta = Some(jeikcode_kernel::message::MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let mut q2 = Message::user("WRAP(second question)");
+        q2.id = Some("m-q2".into());
+        q2.display_text = Some("second question".into());
+        q2.meta = Some(jeikcode_kernel::message::MessageMeta {
+            turn_id: 2,
+            request_id: 2,
+            ..Default::default()
+        });
+        let full_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            q1.clone(),
+            a1.clone(),
+            q2.clone(),
+        ]);
+        let rows: Vec<DisplayRecord> = full_snap
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let tid = m.meta.as_ref().map(|mm| mm.turn_id).unwrap_or(1);
+                DisplayRecord::from_message("src", dir.path(), tid, idx as u32, m)
+            })
+            .collect();
+        mgr.append_display_turn("src", 1, &rows[..2]).unwrap();
+        mgr.append_display_turn("src", 2, &rows[2..]).unwrap();
+
+        let truncated_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![q1, a1]);
+        mgr.sync_display_to_snapshot("src", "dst", &full_snap, &truncated_snap)
+            .unwrap();
+
+        let (_meta, dst_rows) = mgr.read_display("dst").unwrap().unwrap();
+        assert_eq!(dst_rows.len(), 2);
+        assert_eq!(dst_rows[0].session_id, "dst");
+        assert_eq!(dst_rows[0].content, "first question");
+        assert_eq!(dst_rows[1].content, "first answer");
     }
 }

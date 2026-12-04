@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { highlightCode, formatCodeContent } from './codeHighlight.ts';
+import { highlightCode, formatCodeContent, parsePromptXml, highlightPrompt, stripJsonComments } from './codeHighlight.ts';
 
 test('highlightCode highlights JSON property keys and strings', () => {
   const jsonCode = '{\n  "mcpServers": {\n    "test": "hello"\n  }\n}';
@@ -86,4 +86,32 @@ test('highlightCode does not treat URL with colon in TS as comment', () => {
   const tsCode = 'const endpoint = https://api.jeikcode.top/v1;';
   const html = highlightCode(tsCode, 'config.ts');
   assert.ok(!html.includes('class="hl-comment">//api.jeikcode.top'));
+});
+
+test('parsePromptXml detects valid tags, skips fenced blocks, and reports unclosed tags', () => {
+  const okPrompt = '<system_rules>\n## Rules\n```xml\n<unclosed_in_fence>\n```\n</system_rules>';
+  const ok = parsePromptXml(okPrompt);
+  assert.deepEqual(ok.tags, ['system_rules']);
+  assert.equal(ok.errors.length, 0);
+
+  const badPrompt = '<environment>\n<inner>\n</environment>';
+  const bad = parsePromptXml(badPrompt);
+  assert.ok(bad.errors.some((e) => e.tag === 'inner' && e.kind === 'unclosed'));
+});
+
+test('highlightPrompt highlights XML tags, template placeholders, and markdown headings', () => {
+  const prompt = '<system_rules scope="global">\n## Title\nUser: {{input}} at {working_dir}\n</system_rules>';
+  const html = highlightPrompt(prompt);
+  assert.ok(html.includes('class="hl-xml-tag"'));
+  assert.ok(html.includes('system_rules'));
+  assert.ok(html.includes('class="hl-template-var is-primary"'));
+  assert.ok(html.includes('{{input}}'));
+  assert.ok(html.includes('class="hl-md-heading"'));
+});
+
+test('stripJsonComments strips comments without corrupting URLs in strings', () => {
+  const jsonc = '{\n  // header comment\n  "url": "https://mcp.example.com/sse",\n  "ok": true /* inline */\n}';
+  const parsed = JSON.parse(stripJsonComments(jsonc));
+  assert.equal(parsed.url, 'https://mcp.example.com/sse');
+  assert.equal(parsed.ok, true);
 });

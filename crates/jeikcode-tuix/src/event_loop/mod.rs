@@ -75,6 +75,7 @@ fn runtime_user_input(text: String, images: Vec<ImageContent>) -> jeikcode_codin
         text,
         images,
         id: None,
+        display_text: None,
     }
 }
 
@@ -22697,11 +22698,21 @@ pub(crate) fn apply_session_snapshot(
             .messages
             .iter()
             .filter(|m| matches!(m.role, Role::User) && !m.synthetic)
-            .map(|m| m.text.as_str())
-            .find(|t| !is_synthetic_user_text(t));
-        if let Some(text) = first_real_user {
-            let unwrapped =
-                jeikcode_capabilities::session::user_text_for_display(&session.working_dir, text);
+            .filter_map(|m| {
+                if let Some(raw) = m.display_text.as_deref() {
+                    let trimmed = raw.trim();
+                    (!trimmed.is_empty()).then_some(trimmed.to_string())
+                } else if !is_synthetic_user_text(&m.text) {
+                    Some(jeikcode_capabilities::session::user_text_for_display(
+                        &session.working_dir,
+                        &m.text,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .next();
+        if let Some(unwrapped) = first_real_user {
             let name: String = unwrapped
                 .lines()
                 .next()

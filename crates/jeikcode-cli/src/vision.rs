@@ -60,6 +60,7 @@ impl ImagePreprocessor for VlImagePreprocessor {
                     text,
                     images,
                     id: None,
+                    display_text: None,
                 },
                 None,
             );
@@ -72,6 +73,7 @@ impl ImagePreprocessor for VlImagePreprocessor {
                         text,
                         images,
                         id: None,
+                        display_text: None,
                     },
                     None,
                 )
@@ -88,6 +90,7 @@ impl ImagePreprocessor for VlImagePreprocessor {
                     text,
                     images,
                     id: None,
+                    display_text: None,
                 },
                 None,
             );
@@ -152,6 +155,7 @@ fn apply_outcome(
                 text,
                 images,
                 id: None,
+                display_text: None,
             },
             None,
         ),
@@ -159,6 +163,7 @@ fn apply_outcome(
             // char_count is the VL description length — computed BEFORE merging
             // with the caption, so the toast reports the recognised content size.
             let char_count = vl.chars().count();
+            let raw_display = (!text.trim().is_empty()).then(|| text.clone());
             let merged = if text.trim().is_empty() {
                 format!("[图片内容（由 {vl_model} 识别）]\n{vl}")
             } else {
@@ -169,6 +174,7 @@ fn apply_outcome(
                     id: None,
                     text: merged,
                     images: Vec::new(),
+                    display_text: raw_display,
                 },
                 Some(VisionNotice::Recognised {
                     vl_model,
@@ -177,6 +183,7 @@ fn apply_outcome(
             )
         }
         PreprocessOutcome::Failed { reason } => {
+            let raw_display = (!text.trim().is_empty()).then(|| text.clone());
             let merged = if text.trim().is_empty() {
                 "[图片识别失败]".to_string()
             } else {
@@ -187,6 +194,7 @@ fn apply_outcome(
                     id: None,
                     text: merged,
                     images: Vec::new(),
+                    display_text: raw_display,
                 },
                 Some(VisionNotice::Failed { reason }),
             )

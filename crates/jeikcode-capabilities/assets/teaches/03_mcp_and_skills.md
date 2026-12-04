@@ -5,7 +5,7 @@
 ## 1. MCP (Model Context Protocol) 外部工具集成
 
 ### 1.1 配置文件定位与优先级
-1. **工作区项目级**：`<workspace>/.mcp.json`（仅对当前项目生效，版本控制友好）。
+1. **工作区项目级**：`<workspace>/.jeikcode/mcp.json`（已存在时优先）或 `<workspace>/.mcp.json`（仅对当前项目生效，版本控制友好；CLI `jeikcode mcp add` 在 `.jeikcode/mcp.json` 已存在时写入前者，否则默认写入 `.mcp.json`）。
 2. **用户全局级**：`~/.jeikcode/mcp.json`（全局共享，所有项目均可访问）。
 3. **优先级**：同名配置下，项目级覆盖全局级。
 
@@ -13,7 +13,7 @@
 使用 `jeikcode mcp` 命令行自动管理配置（自动写入并安全格式化 JSON，无需手动编辑）：
 
 ```bash
-# 写入当前项目 .mcp.json (stdio 进程模式)
+# 写入当前项目 .jeikcode/mcp.json (如有遗留根 .mcp.json 且无 .jeikcode/mcp.json 则写入根 .mcp.json)
 jeikcode mcp add playwright npx @playwright/mcp@latest
 
 # 添加 HTTP / SSE 远程 MCP 服务 (支持自定义请求头与信任标记)
@@ -109,7 +109,7 @@ Daemon 提供 MCP 服务的动态管理与热重载接口：
 | **终端命令** | `/mcp reload` | WebUI / TUI 重新读取配置并后台重连。 |
 | **WebUI 界面** | 侧栏 MCP 菜单的「刷新按钮」 | 点按即可即时重新挂载。 |
 | **状态查看** | `/mcp` | 列出当前所有 MCP 服务连接状态。 |
-| **信任授权** | `/mcp trust` | 信任门只审「能不能被加载」：项目级 `.mcp.json` 在未信任项目里默认被拦截，但开关（GLOBAL/PROJECT union-disabled）才是是否加载的唯一权威。WebUI 检测到拦截或拨开 MCP 开关时会自动静默信任；TUI / 命令行需 `/mcp trust` 显式授权。 |
+| **信任授权** | `/mcp trust` | 信任门只审「能不能被加载」：项目级 `.jeikcode/mcp.json` / `.mcp.json` 在未信任项目里默认被拦截，但开关（GLOBAL/PROJECT union-disabled，Skills 启用状态持久化于 `~/.jeikcode/skills/disabled.json` 与 `.jeikcode/skills/disabled.json`）才是是否加载的唯一权威。WebUI 检测到拦截或拨开 MCP 开关时会自动静默信任，并通过 SSE 与侧栏实时双向同步；TUI / 命令行需 `/mcp trust` 显式授权。 |
 
 ---
 
@@ -157,5 +157,5 @@ description: 专精于代码审查与架构规范检查。当用户要求 review
 ## 3. Plugins 插件管理
 
 - 插件主目录：`~/.jeikcode/plugins/`。
-- 在 TUI 输入 `/plugin` 交互式浏览、安装与卸载插件。
+- 可在 TUI 输入 `/plugin`（或终端 `jeikcode plugin`）浏览、安装与卸载插件。
 - 安装或更新插件后调用工具 `jeikcode_config(action="reload")` 立即生效，无需重启。

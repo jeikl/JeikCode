@@ -18,9 +18,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Group2Files = @("auth.toml","mcp.json","config.toml","JEIKCODE.md")
-$Group3Files = @("history","input_history.txt","recent_dirs.txt","codingplan_sync.json","device_id","config_teachs.md")
-$Group3Dirs  = @("staged","telemetry","plugins","commands","skills","prompts","thesaurus")
+$Group2Files = @("auth.toml","mcp_auth.toml","mcp.json","config.toml","JEIKCODE.md")
+$Group3Files = @("history","input_history.txt","recent_dirs.txt","codingplan_sync.json","device_id","config_teachs.md","cli-install.json","mcp_trust.json",".last_seen_version")
+$Group3Dirs  = @("staged","telemetry","plugins","commands","skills","prompts","thesaurus","teaches")
 $Group3Prefixes = @("notice.")
 
 if ($PrintManifest) {

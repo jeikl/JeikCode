@@ -67,7 +67,10 @@ async fn session_context_block_reaches_the_provider() {
         sys.contains("Project working directory:"),
         "env block present:\n{sys}"
     );
-    assert!(sys.contains("Git branch:"), "git branch present");
+    assert!(
+        !sys.contains("Git branch:"),
+        "Git branch line must be removed"
+    );
     // The persona's static parity sections ride along too.
     // The persona's static parity sections ride along too. 旧断言查的是遗留 `RULES`
     // 常量里的 `## PROHIBITIONS (MANDATORY):` 标题；现行提示词已改为分块标签结构
@@ -116,14 +119,8 @@ async fn persona_blocks_hot_reload_on_turn() {
     let prompts_dir = home.path().join("prompts");
     std::fs::create_dir_all(&prompts_dir).unwrap();
 
-    let rules_v1 = r#"
-version: "2.0.0"
-workflow:
-  principle: "V1 principle"
-prohibitions:
-  - "PROHIBITION_V1"
-"#;
-    std::fs::write(prompts_dir.join("rules.yaml"), rules_v1).unwrap();
+    let rules_v1 = "<system_rules>\n\n## WORKFLOW\n- PROHIBITION_V1\n\n</system_rules>\n";
+    std::fs::write(prompts_dir.join("System Rules.md"), rules_v1).unwrap();
 
     let provider = Arc::new(RecordingProvider::new(vec![
         vec![
@@ -168,16 +165,11 @@ prohibitions:
         assert!(sys.contains("PROHIBITION_V1"), "turn 1 has V1: {sys}");
     }
 
-    // Wait a tiny bit and update rules.yaml to V2
+    // Wait a tiny bit and update System Rules.md to V2
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let rules_v2 = r#"
-version: "2.0.0"
-workflow:
-  principle: "V2 principle"
-prohibitions:
-  - "PROHIBITION_V2_STRICT_BASH"
-"#;
-    std::fs::write(prompts_dir.join("rules.yaml"), rules_v2).unwrap();
+    let rules_v2 =
+        "<system_rules>\n\n## WORKFLOW\n- PROHIBITION_V2_STRICT_BASH\n\n</system_rules>\n";
+    std::fs::write(prompts_dir.join("System Rules.md"), rules_v2).unwrap();
 
     // Turn 2
     handle

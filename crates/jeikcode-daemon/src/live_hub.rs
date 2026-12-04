@@ -1343,10 +1343,7 @@ impl LiveViewHub {
         state.set_exec_last_seq(Some(envelope.sequence));
 
         let event = envelope.event;
-        let apply_agent_config_reload = matches!(
-            &event,
-            CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed { .. })
-        )
+        let apply_agent_config_reload = matches!(&event, CodingRuntimeEvent::TurnFinished(_))
             && jeikcode_capabilities::config_reload::take_pending_live_reload();
         let reload_handle = apply_agent_config_reload
             .then(|| {
@@ -1865,6 +1862,7 @@ mod tests {
             id: None,
             text: "look\n\n[图片内容（由 vl 识别）]\na cat".into(),
             images: Vec::new(),
+            display_text: Some("look".into()),
         };
         let mut state = HubState::default();
         state.pending_web_steers.push_back(PendingWebSteer {
@@ -1875,6 +1873,7 @@ mod tests {
             text: runtime_input.text,
             images: runtime_input.images,
             message_id: None,
+            display_text: Some("look".into()),
         }];
 
         assert_eq!(
@@ -2056,6 +2055,7 @@ mod tests {
                 id: None,
                 text: "hello".into(),
                 images: Vec::new(),
+                display_text: None,
             })
             .unwrap_err();
         assert_eq!(error, HubError::Unbound);
@@ -2405,6 +2405,7 @@ mod tests {
             id: None,
             text: "hello".into(),
             images: Vec::new(),
+            display_text: None,
         })
         .unwrap();
         hub.cancel().unwrap();
@@ -2463,6 +2464,7 @@ mod tests {
             id: None,
             text: "running".into(),
             images: Vec::new(),
+            display_text: None,
         })
         .unwrap();
         let (second_control, _) = control();
@@ -2545,6 +2547,7 @@ mod tests {
                 id: None,
                 text: "orphan".into(),
                 images: Vec::new(),
+                display_text: None,
             })
             .unwrap_err(),
             HubError::Unbound

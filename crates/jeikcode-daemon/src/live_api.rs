@@ -875,6 +875,12 @@ fn restore_images_from_turn_base(
         if !original.text.is_empty() {
             final_message.text = original.text.clone();
         }
+        if final_message.display_text.is_none() {
+            final_message.display_text = original
+                .display_text
+                .clone()
+                .or_else(|| (!original.text.is_empty()).then(|| original.text.clone()));
+        }
         final_message.images = original.images.clone();
     }
 
@@ -1348,6 +1354,7 @@ pub(crate) async fn steer_into_running_turn(
             text,
             images,
             id: client_input_id,
+            display_text: None,
         })
         .await
     {
@@ -1489,6 +1496,7 @@ pub(crate) async fn run_chat_turn_v2(
         images: user_images,
         // 身份契约：`/chat` 的 request_id 即落盘消息 id。
         id: client_input_id,
+        display_text: None,
     };
     let mut expected_turn_id = match submit_as_new_turn(&handle, &mut events, input, &cancel).await
     {
@@ -2040,6 +2048,8 @@ pub(crate) enum LiveWireEvent {
     #[serde(rename = "user")]
     UserMessage {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
         images: Vec<crate::ImageData>,
         /// 客户端关联键 = 落盘消息 id（新契约下两者同值）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2340,6 +2350,7 @@ impl NativeLiveWireProjector {
                 input,
                 client_input_id,
             } => LiveWireEvent::UserMessage {
+                display_text: Some(input.display_text.unwrap_or_else(|| input.text.clone())),
                 text: input.text,
                 images: input
                     .images
@@ -3843,16 +3854,19 @@ fn split_live_inputs(
     original_images: Vec<jeikcode_kernel::message::ImageContent>,
     runtime_text: String,
 ) -> (jeikcode_coding::UserInput, jeikcode_coding::UserInput) {
+    let display = (runtime_text != message).then(|| message.clone());
     (
         jeikcode_coding::UserInput {
             text: runtime_text,
             images: original_images.clone(),
             id: None,
+            display_text: display,
         },
         jeikcode_coding::UserInput {
             text: message,
             images: original_images,
             id: None,
+            display_text: None,
         },
     )
 }
@@ -5210,33 +5224,56 @@ pub(crate) async fn live_compact(State(_state): State<AppState>) -> impl IntoRes
     Json(serde_json::json!({ "accepted": accepted }))
 }
 
-/// POST /live/mcp/trust — Trust the current project so its `.mcp.json` servers
-/// are allowed to connect on the next turn. Rebuilds the serving MCP registry
-/// so newly-allowed servers start connecting immediately.
-///
-/// Response on success: `{"ok": true, "trusted": true}`
-/// Response on failure: HTTP 500 + `{"ok": false, "error": "..."}`
-pub(crate) async fn live_mcp_trust(State(state): State<AppState>) -> impl IntoResponse {
-    let fallback = { state.project.read().await.working_dir.clone() };
-    let working_dir = live_current_working_dir(&fallback);
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct LiveMcpTrustReq {
+    #[serde(default)]
+    pub(crate) working_dir: Option<String>,
+}
+
+/// POST /live/mcp/trust — Trust the target (or current live) project so its
+/// `.mcp.json` servers are allowed to connect. Rebuilds the MCP pool registry
+/// and triggers runtime capability reload (or defers if a turn is active).
+pub(crate) async fn live_mcp_trust(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<LiveMcpTrustReq>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let body_wd = serde_json::from_slice::<LiveMcpTrustReq>(&body)
+        .ok()
+        .and_then(|b| b.working_dir);
+    let requested_wd = body_wd.or(q.working_dir);
+    let working_dir = if let Some(raw) = requested_wd.as_deref().filter(|s| !s.trim().is_empty()) {
+        crate::resolve_capability_project(&state, Some(raw)).await
+    } else {
+        let fallback = { state.project.read().await.working_dir.clone() };
+        live_current_working_dir(&fallback)
+    };
     match jeikcode_capabilities::mcp::trust::trust_project(&working_dir) {
         Ok(()) => {
-            let new_registry = Arc::new(McpRegistry::from_config_background(&working_dir));
-            crate::replace_project_mcp_registry(&state, &working_dir, new_registry).await;
-            // Re-prepare the persistent native runtime so it mounts the newly
-            // trusted project servers immediately. Best-effort: before the first
-            // turn there is no runtime yet, and its first prepare reads trust
-            // from disk directly.
-            let reloaded = match crate::native_live::binding() {
-                Ok(_) => crate::native_live::reload_capabilities().await.is_ok(),
-                Err(_) => true,
+            let new_registry = state.mcp_pool.reload_full(&working_dir).await;
+            let daemon_dir = { state.project.read().await.working_dir.clone() };
+            if working_dir == daemon_dir {
+                *state.mcp_registry.write().await = new_registry;
+            }
+            let (reloaded, deferred, ok) = match crate::native_live::binding() {
+                Ok(_) => match crate::native_live::reload_capabilities().await {
+                    Ok(_) => (true, false, true),
+                    Err(crate::live_hub::HubError::ActiveTurn) => {
+                        jeikcode_capabilities::config_reload::request_config_reload();
+                        (false, true, true)
+                    }
+                    Err(_) => (false, false, false),
+                },
+                Err(_) => (true, false, true),
             };
             crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-                working_dir: Some(working_dir.to_string_lossy().to_string()),
+                working_dir: Some(jeikcode_capabilities::pathnorm::to_display(&working_dir)),
             });
             Json(serde_json::json!({
-                "ok": reloaded,
+                "ok": ok,
                 "trusted": true,
+                "reloaded": reloaded,
+                "deferred": deferred,
             }))
             .into_response()
         }
@@ -6703,6 +6740,7 @@ mod tests {
                             text: "unanchored duplicate".into(),
                             images: Vec::new(),
                             message_id: Some("m-steer-1".into()),
+                            display_text: None,
                         }],
                     },
                 ),
@@ -6720,6 +6758,7 @@ mod tests {
                     text: "use the smaller fix".into(),
                     images: Vec::new(),
                     message_id: Some("m-steer-1".into()),
+                    display_text: None,
                 }],
                 client_input_ids: vec![Some("web-1".into())],
                 anchor_message_id: Some("assistant-before".into()),

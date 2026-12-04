@@ -1,13 +1,13 @@
 //! MCP configuration loading.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 
 /// MCP server transport configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpTransportConfig {
     Stdio {
         command: String,
@@ -215,31 +215,42 @@ struct ParsedHttpAuth {
     headers: BTreeMap<String, String>,
 }
 
+/// 返回全局 MCP 配置文件路径（`$JEIKCODE_HOME/mcp.json`）。
+pub fn global_mcp_path() -> PathBuf {
+    crate::mcp::util::config_dir().join("mcp.json")
+}
+
+/// 解析项目级 MCP 配置文件路径：优先使用 `<project>/.jeikcode/mcp.json`（若存在），
+/// 否则回退（或新建）为 `<project>/.mcp.json` 以兼容既有跨工具规范。
+pub fn resolve_project_mcp_path(project_dir: &Path) -> PathBuf {
+    let nested = project_dir.join(".jeikcode").join("mcp.json");
+    if nested.is_file() {
+        nested
+    } else {
+        project_dir.join(".mcp.json")
+    }
+}
+
 /// Load and merge MCP configurations from project and user levels.
 ///
 /// Load all configured MCP servers from project and user levels, including disabled servers.
 ///
 /// Disabled status reflects union across scopes (disabled at either scope ⇒ `disabled: true`).
 pub fn load_all_mcp_configs(project_dir: &Path) -> Result<Vec<McpServerConfig>> {
+    let global_path = global_mcp_path();
+    let project_path = resolve_project_mcp_path(project_dir);
     let mut disabled: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for path in [
-        crate::mcp::util::config_dir().join("mcp.json"),
-        project_dir.join(".mcp.json"),
-    ] {
-        for (name, entry) in read_raw_servers(&path) {
+    for path in [&global_path, &project_path] {
+        for (name, entry) in read_raw_servers(path) {
             if entry_is_disabled(&entry) {
                 disabled.insert(name);
             }
         }
     }
 
-    let user_config = load_config_file(
-        &crate::mcp::util::config_dir().join("mcp.json"),
-        McpConfigSource::User,
-    )?;
+    let user_config = load_config_file(&global_path, McpConfigSource::User)?;
 
-    let project_config =
-        load_config_file(&project_dir.join(".mcp.json"), McpConfigSource::Project)?;
+    let project_config = load_config_file(&project_path, McpConfigSource::Project)?;
 
     let mut merged: BTreeMap<String, McpServerConfig> = BTreeMap::new();
 
@@ -276,6 +287,17 @@ pub fn load_mcp_config(project_dir: &Path) -> Result<Vec<McpServerConfig>> {
         .collect())
 }
 
+/// Load enabled `scope = "global"` server configs declared in `$JEIKCODE_HOME/mcp.json`.
+pub fn load_enabled_global_scope_configs() -> Vec<McpServerConfig> {
+    let Ok(items) = load_config_file(&global_mcp_path(), McpConfigSource::User) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter(|c| !c.disabled && c.scope == McpScope::Global)
+        .collect()
+}
+
 /// Blank out `//` and `/* … */` comments so a JSONC-flavoured config parses.
 ///
 /// Editors (VS Code, Cursor) and our own `.mcp.json.example` all treat this file as
@@ -288,7 +310,7 @@ pub fn load_mcp_config(project_dir: &Path) -> Result<Vec<McpServerConfig>> {
 /// `//` in its scheme, and `"a\"//b"` must not end the string at the escaped quote.
 ///
 /// Trailing commas remain invalid — this is comment tolerance, not full JSON5.
-fn strip_json_comments(input: &str) -> String {
+pub fn strip_json_comments(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -359,6 +381,10 @@ fn has_json_comments(text: &str) -> bool {
     strip_json_comments(text) != text
 }
 
+fn strip_utf8_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// Read a config file that is about to be REWRITTEN by a machine edit.
 ///
 /// A rewrite serialises the parsed `Value` back out, which would silently delete every
@@ -366,19 +392,20 @@ fn has_json_comments(text: &str) -> bool {
 /// still works — it just cannot be edited for you. Losing someone's annotations without
 /// telling them is worse than making them edit by hand.
 fn read_json_for_rewrite(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path)
+    let raw_text = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read MCP config from {}", path.display()))?;
+    let text = strip_utf8_bom(&raw_text);
     if text.trim().is_empty() {
         return Ok(json!({}));
     }
-    if has_json_comments(&text) {
+    if has_json_comments(text) {
         bail!(
             "{} contains comments, and rewriting it would delete them. \
              Edit the file by hand, or remove the comments and retry.",
             path.display()
         );
     }
-    serde_json::from_str(&text)
+    serde_json::from_str(text)
         .with_context(|| format!("Failed to parse MCP config JSON from {}", path.display()))
 }
 
@@ -387,8 +414,9 @@ fn load_config_file(path: &Path, source: McpConfigSource) -> Result<Vec<McpServe
         return Ok(Vec::new());
     }
 
-    let content = std::fs::read_to_string(path)
+    let raw_content = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read MCP config from {}", path.display()))?;
+    let content = strip_utf8_bom(&raw_content);
 
     // Empty / whitespace-only project files are common (editor created a stub).
     // Treat them as "no config at this level" so user-level `~/.jeikcode/mcp.json`
@@ -397,7 +425,7 @@ fn load_config_file(path: &Path, source: McpConfigSource) -> Result<Vec<McpServe
         return Ok(Vec::new());
     }
 
-    let raw: McpConfigFile = serde_json::from_str(&strip_json_comments(&content))
+    let raw: McpConfigFile = serde_json::from_str(&strip_json_comments(content))
         .with_context(|| format!("Failed to parse MCP config from {}", path.display()))?;
 
     let mut configs = Vec::new();
@@ -522,7 +550,7 @@ fn parse_http_auth(name: &str, auth: Option<McpAuthEntry>) -> Result<ParsedHttpA
     }
 }
 
-fn collect_merged_mcp_server_maps(root: &Map<String, Value>) -> Map<String, Value> {
+pub fn collect_merged_mcp_server_maps(root: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(Value::Object(m)) = root.get("servers") {
         for (k, v) in m {
@@ -801,57 +829,43 @@ pub fn merge_http_oauth_mcp_server_into_json_file(
 
 /// Expand environment variables in a string.
 ///
-/// Supports `${VAR}` and `${VAR:-default}` syntax.
+/// Supports `${VAR}` and `${VAR:-default}` syntax while preserving UTF-8 characters.
 fn expand_env_vars(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
+    let mut rest = s;
 
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            i += 2; // skip ${
-
-            let mut var_name = String::new();
-            let mut default = String::new();
-            let mut has_default = false;
-
-            while i < bytes.len() && bytes[i] != b'}' {
-                if bytes[i] == b':' && !has_default && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-                    i += 2; // skip :-
-                    has_default = true;
-                    continue;
-                }
-                if has_default {
-                    default.push(bytes[i] as char);
-                } else {
-                    var_name.push(bytes[i] as char);
-                }
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1; // skip }
-            }
-
-            let value = std::env::var(&var_name).unwrap_or_else(|_| {
-                if has_default {
-                    default
-                } else {
-                    String::new()
-                }
-            });
+    while let Some(pos) = rest.find("${") {
+        result.push_str(&rest[..pos]);
+        let after_open = &rest[pos + 2..];
+        if let Some(close) = after_open.find('}') {
+            let expr = &after_open[..close];
+            let (var_name, default) = match expr.split_once(":-") {
+                Some((name, def)) => (name, Some(def)),
+                None => (expr, None),
+            };
+            let value =
+                std::env::var(var_name).unwrap_or_else(|_| default.unwrap_or_default().to_string());
             result.push_str(&value);
+            rest = &after_open[close + 1..];
         } else {
-            result.push(bytes[i] as char);
-            i += 1;
+            let expr = after_open;
+            let (var_name, default) = match expr.split_once(":-") {
+                Some((name, def)) => (name, Some(def)),
+                None => (expr, None),
+            };
+            let value =
+                std::env::var(var_name).unwrap_or_else(|_| default.unwrap_or_default().to_string());
+            result.push_str(&value);
+            rest = "";
         }
     }
-
+    result.push_str(rest);
     result
 }
 
 /// Expand a leading `~` (home) in a string.
 ///
-/// - `~/path` → `$HOME/path`
+/// - `~/path` or `~\path` → `$HOME/path`
 /// - `~` → `$HOME`
 /// - Other forms (e.g. `~user/...`) are left unchanged.
 fn expand_tilde(s: &str) -> String {
@@ -860,7 +874,7 @@ fn expand_tilde(s: &str) -> String {
             .map(|h| h.to_string_lossy().to_string())
             .unwrap_or_else(|| s.to_string());
     }
-    let Some(rest) = s.strip_prefix("~/") else {
+    let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) else {
         return s.to_string();
     };
     let Some(home) = crate::mcp::util::home_dir() else {
@@ -874,16 +888,18 @@ fn expand_tilde(s: &str) -> String {
 /// first, else user `mcp.json`). Creates the user file if neither defines it.
 /// Idempotent; preserves existing JSON content.
 pub fn add_auto_approved_tool(project_dir: &Path, server: &str, tool: &str) -> Result<()> {
-    let project_path = project_dir.join(".mcp.json");
-    let user_path = crate::mcp::util::config_dir().join("mcp.json");
+    let project_path = resolve_project_mcp_path(project_dir);
+    let user_path = global_mcp_path();
 
     let defines = |p: &Path| -> bool {
         std::fs::read_to_string(p)
             .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&strip_json_comments(&s)).ok())
+            .and_then(|s| {
+                serde_json::from_str::<Value>(&strip_json_comments(strip_utf8_bom(&s))).ok()
+            })
             .and_then(|v| {
-                let obj = v.get("mcpServers").or_else(|| v.get("servers")).cloned()?;
-                obj.as_object().map(|m| m.contains_key(server))
+                v.as_object()
+                    .map(|obj| collect_merged_mcp_server_maps(obj).contains_key(server))
             })
             .unwrap_or(false)
     };
@@ -931,7 +947,8 @@ pub fn add_auto_approved_tool(project_dir: &Path, server: &str, tool: &str) -> R
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&target, serde_json::to_string_pretty(&root)?)?;
+    let formatted = serde_json::to_string_pretty(&root)?;
+    std::fs::write(&target, format!("{formatted}\n"))?;
     Ok(())
 }
 
@@ -957,13 +974,17 @@ pub struct McpServerState {
     pub description: String,
 }
 
-/// Read a config file's merged `mcpServers`/`servers` map (comments tolerated; a
-/// missing or malformed file reads as empty rather than erroring a UI listing).
+/// Read a config file's merged `mcpServers`/`servers` map (comments and UTF-8 BOM tolerated;
+/// missing, empty, or malformed file reads as empty rather than erroring a UI listing).
 pub fn read_raw_servers(path: &Path) -> Map<String, Value> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(raw_text) = std::fs::read_to_string(path) else {
         return Map::new();
     };
-    let Ok(value) = serde_json::from_str::<Value>(&strip_json_comments(&text)) else {
+    let text = strip_utf8_bom(&raw_text);
+    if text.trim().is_empty() {
+        return Map::new();
+    }
+    let Ok(value) = serde_json::from_str::<Value>(&strip_json_comments(text)) else {
         return Map::new();
     };
     match value.as_object() {
@@ -977,6 +998,11 @@ fn entry_is_disabled(entry: &Value) -> bool {
         .get("disabled")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+pub fn entry_has_transport(entry: &Value) -> bool {
+    entry.get("command").is_some_and(|v| !v.is_null())
+        || entry.get("url").is_some_and(|v| !v.is_null())
 }
 
 fn describe_entry(entry: &Value) -> String {
@@ -1008,47 +1034,57 @@ fn describe_entry(entry: &Value) -> String {
 /// Enumerate every configured MCP server (GLOBAL + PROJECT) with its per-scope
 /// disabled state, sorted by name.
 pub fn list_mcp_server_states(project_dir: &Path) -> Vec<McpServerState> {
-    let global = read_raw_servers(&crate::mcp::util::config_dir().join("mcp.json"));
-    let project = read_raw_servers(&project_dir.join(".mcp.json"));
+    let global = read_raw_servers(&global_mcp_path());
+    let project = read_raw_servers(&resolve_project_mcp_path(project_dir));
     let mut names: BTreeMap<String, ()> = BTreeMap::new();
     for name in global.keys().chain(project.keys()) {
         names.insert(name.clone(), ());
     }
     names
         .into_keys()
-        .map(|name| {
+        .filter_map(|name| {
             let g = global.get(&name);
             let p = project.get(&name);
+            // Ignore orphan `{ "disabled": true }` markers left behind when the
+            // real definition in the other scope was removed.
+            if !g.is_some_and(entry_has_transport) && !p.is_some_and(entry_has_transport) {
+                return None;
+            }
             let global_disabled = g.map(entry_is_disabled).unwrap_or(false);
             let project_disabled = p.map(entry_is_disabled).unwrap_or(false);
             let effective_disabled = global_disabled || project_disabled;
-            let description = p.or(g).map(describe_entry).unwrap_or_default();
-            McpServerState {
+            let description = p
+                .filter(|v| entry_has_transport(v))
+                .or_else(|| g.filter(|v| entry_has_transport(v)))
+                .map(describe_entry)
+                .unwrap_or_default();
+            Some(McpServerState {
                 name,
                 global_disabled,
                 project_disabled,
                 effective_disabled,
                 description,
-            }
+            })
         })
         .collect()
 }
 
-/// Read one server's raw JSON entry from a config file (comments tolerated).
+/// Read one server's raw JSON entry from a config file (comments, empty files, and BOM tolerated).
 fn read_raw_server_entry(path: &Path, server: &str) -> Result<Option<Value>> {
     if !path.exists() {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(path)
+    let raw_text = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read MCP config from {}", path.display()))?;
-    let value: Value = serde_json::from_str(&strip_json_comments(&text))
+    let text = strip_utf8_bom(&raw_text);
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(&strip_json_comments(text))
         .with_context(|| format!("Failed to parse MCP config from {}", path.display()))?;
     Ok(value
-        .get("mcpServers")
-        .or_else(|| value.get("servers"))
-        .and_then(Value::as_object)
-        .and_then(|servers| servers.get(server))
-        .cloned())
+        .as_object()
+        .and_then(|root| collect_merged_mcp_server_maps(root).remove(server)))
 }
 
 /// Persist a server's `disabled` flag at the GLOBAL (`$JEIKCODE_HOME/mcp.json`) or
@@ -1066,8 +1102,8 @@ pub fn set_mcp_server_disabled(
     if server.trim().is_empty() {
         bail!("MCP server name must not be empty");
     }
-    let user_path = crate::mcp::util::config_dir().join("mcp.json");
-    let project_path = project_dir.join(".mcp.json");
+    let user_path = global_mcp_path();
+    let project_path = resolve_project_mcp_path(project_dir);
     let (target, other) = if global {
         (user_path, project_path)
     } else {
@@ -1910,5 +1946,58 @@ mod capability_tests {
         let filtered = load_mcp_config(dir.path()).unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "enabled_srv");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn resolve_project_mcp_path_prefers_jeikcode_dir_over_root_fallback() {
+        let config = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(config.path());
+        let dir = tempfile::tempdir().unwrap();
+
+        // 默认无 .jeikcode/mcp.json 时回退到根目录 .mcp.json
+        assert_eq!(
+            resolve_project_mcp_path(dir.path()),
+            dir.path().join(".mcp.json")
+        );
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers":{"root_srv":{"command":"node"}}}"#,
+        )
+        .unwrap();
+
+        // 若 .jeikcode/mcp.json 存在，优先使用 .jeikcode/mcp.json
+        std::fs::create_dir_all(dir.path().join(".jeikcode")).unwrap();
+        std::fs::write(
+            dir.path().join(".jeikcode").join("mcp.json"),
+            r#"{"mcpServers":{"private_srv":{"command":"python"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_project_mcp_path(dir.path()),
+            dir.path().join(".jeikcode").join("mcp.json")
+        );
+        let loaded = load_all_mcp_configs(dir.path()).unwrap();
+        assert!(loaded.iter().any(|s| s.name == "private_srv"));
+        assert!(!loaded.iter().any(|s| s.name == "root_srv"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn expand_env_vars_handles_utf8_and_bom_and_ignores_orphan_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _iso = jeikcode_config::test_util::IsolatedHome::at(home.path());
+
+        std::env::set_var("JEIK_UTF8_TEST", "目录");
+        let expanded = expand_env_vars("E:/中文/${JEIK_UTF8_TEST}/参数");
+        assert_eq!(expanded, "E:/中文/目录/参数");
+        std::env::remove_var("JEIK_UTF8_TEST");
+
+        // UTF-8 BOM + orphan disabled marker without real transport definition
+        let bom_json = "\u{feff}{\"mcpServers\":{\"ghost\":{\"disabled\":true}}}";
+        std::fs::write(dir.path().join(".mcp.json"), bom_json).unwrap();
+        assert!(load_all_mcp_configs(dir.path()).unwrap().is_empty());
+        assert!(list_mcp_server_states(dir.path()).is_empty());
     }
 }

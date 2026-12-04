@@ -1415,7 +1415,7 @@ mod tests {
 
     #[test]
     fn remember_then_memory_roundtrip_project_scope() {
-        // hermetic：project 作用域写到 working_dir/.jeikcode/memory.md
+        // hermetic：project 作用域写到 working_dir/.jeikcode/preferences/memory.md
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         exec_remember(wd, "阿童木用 Rust 写").unwrap();

@@ -101,6 +101,8 @@ interface SidebarProps {
   /** 从资源管理器打开文件 */
   onOpenFile?: (filePath: string) => void;
   activeFilePath?: string | null;
+  /** 同步左侧可见工作区列表供系统设置弹窗复用 */
+  onProjectsChange?: (projects: ProjectInfo[]) => void;
 }
 
 type Translate = (key: MsgKey, params?: Record<string, string | number>) => string;
@@ -508,6 +510,7 @@ export function Sidebar({
   completedIds,
   onOpenFile,
   activeFilePath,
+  onProjectsChange,
 }: SidebarProps) {
   const [isMobile, setIsMobile] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches,
@@ -1875,7 +1878,7 @@ export function Sidebar({
     const sig = mcpAutoTrustSignature(info, cwd || '');
     if (sig === null || mcpAutoTrustSigRef.current === sig) return;
     mcpAutoTrustSigRef.current = sig;
-    postLiveMcpTrust()
+    postLiveMcpTrust(cwd || undefined)
       .then((result) => {
         if (!result.ok) return;
         mcpPollAttemptsRef.current = 0;
@@ -1948,7 +1951,7 @@ export function Sidebar({
       if (item.kind === 'mcp' && wasDisabled) {
         try {
           const info = await getMcpStatus(cwd || undefined);
-          if (mcpEnableNeedsTrust(info, item.kind, true)) await postLiveMcpTrust();
+          if (mcpEnableNeedsTrust(info, item.kind, true)) await postLiveMcpTrust(cwd || undefined);
         } catch {
           /* 静默失败：开关照落，随后的状态刷新仍会走一次自动信任兜底 */
         }
@@ -2049,7 +2052,7 @@ export function Sidebar({
     try {
       // 手动刷新也是用户的重试入口：重置签名后重新检测一次信任状态。
       mcpAutoTrustSigRef.current = null;
-      await postMcpReload();
+      await postMcpReload(cwd || undefined);
       mcpPollAttemptsRef.current = 0;
       let list = await getCapabilities(cwd || undefined);
       setCapabilities(list);
@@ -2487,6 +2490,12 @@ export function Sidebar({
     return projectActivity(b) - projectActivity(a);
   });
   const visibleProjects = allProjects.filter((p) => !hiddenProjectHashes.has(p.hash));
+  const visibleProjectsSig = visibleProjects
+    .map((p) => `${p.hash}:${p.working_dir}:${p.name}`)
+    .join('|');
+  useEffect(() => {
+    onProjectsChange?.(visibleProjects);
+  }, [visibleProjectsSig]);
 
   // 项目桶（未截断）是分组的权威列表；全局 /sessions（最近 50 条）只用来补齐
   // 桶缓存尚未加载到的新会话。以桶为优先，刷新时不会因全局列表先到而改写

@@ -28,7 +28,13 @@ pub struct UninstallManifest {
 
 pub fn uninstall_manifest() -> UninstallManifest {
     UninstallManifest {
-        credential_files: &["auth.toml", "mcp.json", "config.toml", "JEIKCODE.md"],
+        credential_files: &[
+            "auth.toml",
+            "mcp_auth.toml",
+            "mcp.json",
+            "config.toml",
+            "JEIKCODE.md",
+        ],
         state_files: &[
             "history",
             "input_history.txt",
@@ -37,6 +43,8 @@ pub fn uninstall_manifest() -> UninstallManifest {
             "device_id",
             "config_teachs.md",
             "cli-install.json",
+            "mcp_trust.json",
+            ".last_seen_version",
         ],
         state_dirs: &[
             "staged",
@@ -46,6 +54,7 @@ pub fn uninstall_manifest() -> UninstallManifest {
             "skills",
             "prompts",
             "thesaurus",
+            "teaches",
         ],
         state_prefixes: &["notice."],
     }

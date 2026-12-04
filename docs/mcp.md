@@ -1,6 +1,6 @@
 # JeikCode MCP 集成说明
 
-> JeikCode 实现了 **MCP（Model Context Protocol）客户端**：通过 `.mcp.json` / `~/.jeikcode/mcp.json` 连接外部 MCP server，把它们的 **tools** 暴露成与内建工具一致的可调用工具（含审批链路）。
+> JeikCode 实现了 **MCP（Model Context Protocol）客户端**：通过 `.jeikcode/mcp.json`（推荐）/ 根 `.mcp.json` / `~/.jeikcode/mcp.json` 连接外部 MCP server，把它们的 **tools** 暴露成与内建工具一致的可调用工具（含审批链路）。
 >
 > 实现位于 **`crates/jeikcode-capabilities/src/mcp/`**（L1 能力层，`mcp` Cargo feature，非 default），不依赖上层 crate。
 
@@ -11,7 +11,7 @@
 ### 1.1 `jeikcode mcp add`（最快；仅 stdio）
 
 ```bash
-# 写进项目根 .mcp.json（默认当前目录）
+# 写进当前项目 .jeikcode/mcp.json（已有根 .mcp.json 且无 .jeikcode/mcp.json 时写入 .mcp.json；默认当前目录）
 jeikcode mcp add playwright npx @playwright/mcp@latest
 
 # 写进用户级 ~/.jeikcode/mcp.json
@@ -25,7 +25,7 @@ jeikcode mcp add playwright npx @playwright/mcp@latest -C /path/to/repo
 
 ### 1.2 手写配置（HTTP 只能走这条）
 
-项目根 `.mcp.json` 或用户级 `~/.jeikcode/mcp.json`，顶层键 `mcpServers`（兼容旧键 `servers`）：
+项目级 `.jeikcode/mcp.json`（优先，或遗留根 `.mcp.json`）或用户级 `~/.jeikcode/mcp.json`，顶层键 `mcpServers`（兼容旧键 `servers`）：
 
 ```json
 {
@@ -66,7 +66,7 @@ TUI 里等价的是 `/mcp login <server>` / `/mcp logout <server>`。token 存 `
 
 ### 1.4 ⚠️ 项目信任门（容易踩的一步）
 
-**项目级 `.mcp.json` 里的 server，在未信任的项目里根本不会连**，状态显示 `blocked: untrusted project`（`registry.rs::partition_by_trust`）。用户级 `~/.jeikcode/mcp.json` 不受此限。
+**项目级 `.jeikcode/mcp.json`（或根 `.mcp.json`）里的 server，在未信任的项目里根本不会连**，状态显示 `blocked: untrusted project`（`registry.rs::partition_by_trust`）。用户级 `~/.jeikcode/mcp.json` 不受此限。
 
 ```
 /mcp trust        # 信任当前项目
@@ -101,7 +101,8 @@ TUI 里等价的是 `/mcp login <server>` / `/mcp logout <server>`。token 存 `
 | `disabled` | 两者 | `true` 时该 server 完全跳过 |
 | `trust` | 两者 | `true` ⇒ 该 server 所有工具免审批 |
 | `autoApprove` | 两者 | 按工具名白名单免审批（别名 `auto_approve`） |
-| `scope` | 两者 | `project`（默认，无状态单例，随 JeikCode 退出回收）或 `session`（有状态、按会话隔离；工具目录来自短探测缓存，首次 `call_tool` 才起进程；切走后距上次 `call_tool` 超过 `[mcp.session] idle_ttl_secs`（默认 10 分钟，滑动窗口）回收进程；探测/`tools/list`/连接不刷新窗口；正在跑的调用与仍挂着的 runtime 不杀；删除会话或 JeikCode 退出时立即回收） |
+| `maxConcurrentCalls` | 两者 | 单服务并发上限，范围 `1..=64`，默认 `8`（有状态独占工具可设为 `1` 串行） |
+| `scope` | 两者 | `global`（跨项目单实例复用）、`project`（默认，同项目复用，随进程或 `/mcp reload` 回收）或 `session`（按会话隔离；工具目录来自短探测缓存，首次 `call_tool` 才起进程；切走后距上次 `call_tool` 超过 `[mcp.session] idle_ttl_secs`（默认 10 分钟，滑动窗口）回收进程；探测/`tools/list`/连接不刷新窗口；正在跑的调用与仍挂着的 runtime 不杀；删除会话或 JeikCode 退出时立即回收） |
 
 `auth` 子字段：`type`（`"oauth"`）、`provider`、`issuer`、`resource`、`client_id`、`client_secret_env`、`scopes`、`bearer`、`header`。省略 `issuer` 时客户端先请求 MCP server，从 `WWW-Authenticate` 发现 resource metadata；省略 `client_id` 时尝试动态客户端注册（RFC 7591），授权服务器不支持则报错要求预注册 ID。
 
@@ -113,12 +114,12 @@ TUI 里等价的是 `/mcp login <server>` / `/mcp logout <server>`。token 存 `
 
 ## 3. 运行时行为
 
-**单一装配路径**：TUI / 无头 / clix 都走 `McpRegistry::from_config_background_with_events`（`jeikcode-coding/src/parts.rs:490`）——后台并行连接，不阻塞启动。区别只在要不要等：
+**统一装配路径**：TUI / 无头模式都走 `McpRegistry::from_config_background_with_events`（`jeikcode-coding/src/parts.rs`）——后台并行连接，不阻塞启动。区别只在要不要等：
 
 | 模式 | 是否等待 |
 |---|---|
 | TUI | 不等。每个 server `initialize` 成功后，`mount()` 原子发布该 server 的工具供下一轮使用 |
-| 无头 / clix | `runtime.wait_mcp_ready(CONNECT_TIMEOUT)`（30s，`jeikcode-cli/src/main.rs:2251`）等到初次连接尝试全部落定 |
+| 无头 / CLI | `runtime.wait_mcp_ready(CONNECT_TIMEOUT)`（30s，`jeikcode-cli/src/main.rs`）等到初次连接尝试全部落定 |
 
 单个 server 失败不拖垮进程；失败通过 `McpConnectEvent::Failed` 进入会话区，并保留在 `/mcp` 列表里显示为 `failed: <error>`。
 
@@ -153,11 +154,11 @@ MCP 总开关：`CodingRuntimeConfig.mcp` 默认 `true`；`jeikcode-clix` 提供
 | `/mcp login <server>` / `/mcp logout <server>` | ✅ | CLI | OAuth 登录 / 清除凭证 |
 | `/mcp trust` / `/mcp untrust` | ✅ | `/mcp trust` | 信任 / 取消信任当前项目 |
 | 侧栏 MCP 刷新按钮 | — | ✅ | 等价 `/mcp reload` |
-| 工具 `jeikcode_config_reload` | ✅ | ✅ | Agent 写完配置后重挂；当前回合结束后生效 |
+| 工具 `jeikcode_config(action="reload")` | ✅ | ✅ | Agent 写完配置后重挂；当前回合结束后生效 |
 
-**CLI 子命令**：`jeikcode mcp add`、`add-github-oauth`、`login`、`logout`（二进制名 `jeikcode` 等价）。
+**CLI 子命令**：`jeikcode mcp add`、`add-http`、`add-github-oauth`、`remove`/`rm`、`list`/`ls`、`login`、`logout`。
 
-写完配置后调用 `/mcp reload`、WebUI 刷新按钮或 `jeikcode_config_reload`，**不用重启**。
+写完配置后调用 `/mcp reload`、WebUI 刷新按钮或 `jeikcode_config(action="reload")`，**不用重启**。
 
 **daemon HTTP 端点**：`GET /mcp/status`、`POST /mcp/reload`、`POST /live/mcp/trust`。
 
@@ -198,10 +199,12 @@ MCP 总开关：`CodingRuntimeConfig.mcp` 默认 `true`；`jeikcode-clix` 提供
 | 文件 | 职责 |
 |---|---|
 | `mod.rs` | 导出 + `register_mcp_tools` + `CONNECT_TIMEOUT` |
-| `config.rs` | `.mcp.json` 解析、两级合并、env/`~` 展开、`add_auto_approved_tool` |
+| `config.rs` | `.jeikcode/mcp.json` / `.mcp.json` 解析、两级合并、env/`~` 展开、`add_auto_approved_tool` |
 | `types.rs` | JSON-RPC / initialize / list / call 类型、`MCP_PROTOCOL_VERSION`、`initialize_params()`、`ServerStatus`、工具注解判定 |
 | `client.rs` | `McpClient` trait + `McpToolInfo` |
 | `registry.rs` | `McpRegistry`：后台并行连接、trust 分区、`tools/list`、`call_tool`、状态、`McpConnectEvent` |
+| `global_pool.rs` | `GlobalMcpPool`：`scope="global"` 单例池与磁盘配置变更对账回收 |
+| `pool.rs` | `ProjectMcpPool`：项目级 MCP 池缓存与热重载编排 |
 | `transport_stdio.rs` | stdio 子进程、NDJSON 读写、重连、Windows `.cmd` 包装 |
 | `transport_http.rs` | Streamable HTTP、SSE 帧解析、会话 id、协议头、OAuth token 注入 |
 | `oauth.rs` | OAuth 登录/刷新、token store、GitHub 特例、metadata discovery |

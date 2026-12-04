@@ -15,9 +15,9 @@
 set -eu
 
 # ---- manifest (must mirror crates/jeikcode-cli/src/uninstall/paths.rs) ----
-JEIKCODE_GROUP2_FILES="auth.toml mcp.json config.toml JEIKCODE.md"
-JEIKCODE_GROUP3_FILES="history input_history.txt recent_dirs.txt codingplan_sync.json device_id config_teachs.md"
-JEIKCODE_GROUP3_DIRS="staged telemetry plugins commands skills prompts thesaurus"
+JEIKCODE_GROUP2_FILES="auth.toml mcp_auth.toml mcp.json config.toml JEIKCODE.md"
+JEIKCODE_GROUP3_FILES="history input_history.txt recent_dirs.txt codingplan_sync.json device_id config_teachs.md cli-install.json mcp_trust.json .last_seen_version"
+JEIKCODE_GROUP3_DIRS="staged telemetry plugins commands skills prompts thesaurus teaches"
 JEIKCODE_GROUP3_PREFIXES="notice."
 
 # ---- emit-manifest mode (used by parity test) ----

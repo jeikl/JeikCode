@@ -2143,6 +2143,10 @@ fn execute_slash_command_impl(
             let result = jeikcode_coding::config_sync::apply_all_bundled_assets(&config_dir, force);
             match result {
                 Ok(applied_count) => {
+                    let _ = jeikcode_coding::config_sync::set_last_seen_version(
+                        &config_dir,
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    );
                     let _ = reload_persisted_config(ctx);
                     let (skills_loaded, _) = super::reload_plugins(ctx);
                     renderer.render(UiLine::CommandOutput(

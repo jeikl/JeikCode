@@ -42,14 +42,14 @@ auto_update_mins = 30
 
 ## 3. Upgrade Commands & Mode Differences (`/update` / `/upgrade`)
 
-Entering `/update` or `/upgrade` in the TUI/WebUI slash command bar is equivalent to the terminal CLI; `jeikcode list` / `up` / `down` / `rollback` manage channels and versions:
+Entering `/update` or `/upgrade` in the TUI matches the terminal CLI (WebUI uses the topbar update dialog and config-sync wizard); the CLI also provides `jeikcode list` / `up` / `down` / `rollback` for channel and version management:
 
 ```bash
-# Interactive upgrade: Downloads new release and displays config diff dialog for selective overwrite
+# Interactive upgrade: Downloads new release and opens config diff prompt (unified diff with secrets redacted); legacy rules/init archive to .legacy/, root preference files migrate to preferences/, and obsolete seed files are removed directly
 jeikcode update
 jeikcode upgrade
 
-# Fully unattended silent upgrade: Applies official default updates (prompts, rules, teaches, thesaurus); strictly preserves user mcp.json and skills
+# Unattended silent upgrade: Applies default updates (prompts, teaches, thesaurus) while preserving existing prompts/order.json, mcp.json, skills, and customized user-wrap.md
 jeikcode update -y
 jeikcode upgrade --yes
 

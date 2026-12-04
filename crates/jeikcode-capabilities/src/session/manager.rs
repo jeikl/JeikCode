@@ -594,10 +594,14 @@ impl SessionMeta {
                     && !crate::reminder::is_system_reminder(&message.text)
             })
             .map(|message| {
-                let unwrapped = crate::session::UserWrapHook::unwrap_input_for(
-                    std::path::Path::new(&self.working_dir),
-                    &message.text,
-                );
+                let unwrapped = if let Some(raw) = message.display_text.as_deref() {
+                    raw.to_string()
+                } else {
+                    crate::session::user_text_for_display(
+                        std::path::Path::new(&self.working_dir),
+                        &message.text,
+                    )
+                };
                 strip_leading_image_markers(unwrapped.trim()).to_string()
             })
             .find(|text| !text.is_empty())
@@ -2227,6 +2231,7 @@ impl SessionManager {
         now_ms: i64,
     ) -> SessionResult<(LoadedSession, SessionLease)> {
         let mut source = self.load_native_session(source_id)?;
+        let source_snapshot_full = source.snapshot.clone();
         self.reap_abandoned_forks(&source);
         let destination_lease = self.acquire_lease(destination_id)?;
         if let Some(count) = target_message_count {
@@ -2278,6 +2283,12 @@ impl SessionManager {
             Some(&forked.presentation),
             &forked.meta,
         )?;
+        let _ = self.sync_display_to_snapshot(
+            source_id,
+            destination_id,
+            &source_snapshot_full,
+            &forked.snapshot,
+        );
         if let (Ok(src), Ok(dst)) = (
             self.bashkw_path(source_id),
             self.bashkw_path(destination_id),

@@ -12,7 +12,7 @@ use jeikcode_capabilities::tools::{
 };
 use jeikcode_kernel::agent::Agent;
 use jeikcode_kernel::hook::LifecycleHooks;
-use jeikcode_kernel::message::{Conversation, Message, Role};
+use jeikcode_kernel::message::{Conversation, Role};
 use jeikcode_kernel::provider::LlmProvider;
 use jeikcode_kernel::tool::{MountedTools, ToolRegistry};
 use std::path::PathBuf;
@@ -89,15 +89,15 @@ fn build_coding_agent_from_tools(
                                              // when the tool + hook aren't mounted (and vice-versa). The `todowrite` TOOL
                                              // itself is registered on the same env gate in `jeikcode-capabilities`.
     let todo_enabled = crate::persona::todo_switch_enabled_for(cfg.todo.enabled);
-    let (mut block_1, block_2, block_3, block_4) =
-        crate::persona::coding_persona_blocks_with_working_dir(
-            &cfg.model,
-            cfg.preferred_language,
-            todo_enabled,
-            crate::persona::request_user_input_switch_enabled(),
-            Some(&cfg.working_dir),
-        );
-    if let Some(ref warning) = startup_warning {
+    let mut system_blocks = crate::persona::coding_persona_ordered_system_blocks(
+        &cfg.model,
+        cfg.preferred_language,
+        todo_enabled,
+        crate::persona::request_user_input_switch_enabled(),
+        true,
+        Some(&cfg.working_dir),
+    );
+    if let (Some(ref warning), Some(block_1)) = (&startup_warning, system_blocks.first_mut()) {
         block_1.push_str("\n\n<system-reminder>");
         block_1.push_str(warning);
         block_1.push_str("</system-reminder>");
@@ -106,7 +106,7 @@ fn build_coding_agent_from_tools(
     let builder = Agent::builder()
         .provider(provider)
         .tools(tools)
-        .personas([block_1, block_2, block_3, block_4])
+        .personas(system_blocks)
         // Repair model-produced arguments before approval inspects them.
         .middleware(Arc::new(RepairToolArgsMiddleware))
         .middleware(turn_execution_policy.clone());
@@ -134,7 +134,13 @@ fn build_coding_agent_from_tools(
             SessionContextHook::new(cfg.working_dir.clone())
                 .with_extra_append(cfg.extra_system_append.clone()),
         ))
+        .hook(Arc::new(crate::custom_prompts::CustomUserPromptsHook::new(
+            cfg.working_dir.clone(),
+        )))
         .hook(Arc::new(jeikcode_capabilities::session::UserWrapHook::new(
+            cfg.working_dir.clone(),
+        )))
+        .hook(Arc::new(crate::custom_prompts::FirstUserQueryHook::new(
             cfg.working_dir.clone(),
         )))
         .hook(turn_execution_policy.clone())
@@ -226,9 +232,8 @@ fn base_coding_tools(
     (registry, names, todo_live)
 }
 
-/// Lifecycle hook that dynamically reconciles Block 1 (<environment>) and Block 2
-/// (<system_rules>) into Conversation system messages on each turn
-/// based on mtime of init.yaml and rules.yaml.
+/// Lifecycle hook that dynamically reconciles leading `Role::System` blocks (`<environment>`,
+/// built-in editable `.md` blocks, and global/workspace custom system `.md` blocks) on each turn.
 pub(crate) struct CodingPersonaHook {
     model: String,
     preferred_language: Option<jeikcode_config::locale::Locale>,
@@ -237,8 +242,6 @@ pub(crate) struct CodingPersonaHook {
     review_enabled: bool,
     working_dir: PathBuf,
     startup_warning: Option<String>,
-    /// Frozen at assemble (`/cd` respawns). Avoids a git subprocess on every turn.
-    git_branch: String,
 }
 
 impl CodingPersonaHook {
@@ -251,95 +254,46 @@ impl CodingPersonaHook {
         working_dir: impl Into<PathBuf>,
         startup_warning: Option<String>,
     ) -> Self {
-        let working_dir = working_dir.into();
-        let git_branch = crate::custom_prompts::detect_git_branch(&working_dir)
-            .unwrap_or_else(|| "(not a git repo)".to_string());
         Self {
             model: model.into(),
             preferred_language,
             todo_enabled,
             request_user_input_enabled,
             review_enabled,
-            working_dir,
+            working_dir: working_dir.into(),
             startup_warning,
-            git_branch,
         }
     }
 
     fn reconcile_persona(&self, convo: &mut Conversation) {
-        let (mut block_1, block_2, block_3, block_4) =
-            crate::persona::coding_persona_blocks_with_git_branch(
-                &self.model,
-                self.preferred_language,
-                self.todo_enabled,
-                self.request_user_input_enabled,
-                self.review_enabled,
-                Some(&self.working_dir),
-                Some(&self.git_branch),
-            );
-        if let Some(warning) = &self.startup_warning {
-            block_1.push_str("\n\n<system-reminder>");
-            block_1.push_str(warning);
-            block_1.push_str("</system-reminder>");
-        }
-        let existing_b1 = convo
-            .messages
-            .iter()
-            .enumerate()
-            .take_while(|(_, m)| m.role == Role::System)
-            .find(|(_, m)| {
-                m.text.starts_with("<environment>") || m.text.starts_with("You are JeikCode")
-            })
-            .map(|(i, _)| i);
-
-        if let Some(idx) = existing_b1 {
-            if convo.messages[idx].text != block_1 {
-                convo.messages[idx] = Message::system(block_1);
+        let mut system_blocks = crate::persona::coding_persona_ordered_system_blocks(
+            &self.model,
+            self.preferred_language,
+            self.todo_enabled,
+            self.request_user_input_enabled,
+            self.review_enabled,
+            Some(&self.working_dir),
+        );
+        let existing_transition = convo.messages.iter().find_map(|m| {
+            if m.role == Role::System {
+                if let Some(idx) = m.text.find("=== MODEL CHANGE ===") {
+                    return Some(m.text[idx..].to_string());
+                }
             }
-        } else {
-            convo.reconcile_system_block("<environment>", Some(block_1));
-        }
-
-        let existing_b2 = convo
-            .messages
-            .iter()
-            .enumerate()
-            .take_while(|(_, m)| m.role == Role::System)
-            .find(|(_, m)| {
-                m.text.starts_with("<system_rules>")
-                    || m.text.starts_with("<workflow_and_execution_discipline>")
-                    || m.text.contains("CRITICAL PRECEDENCE")
-            })
-            .map(|(i, _)| i);
-
-        if let Some(idx) = existing_b2 {
-            if convo.messages[idx].text != block_2 {
-                convo.messages[idx] = Message::system(block_2);
+            None
+        });
+        if let Some(block_1) = system_blocks.first_mut() {
+            if let Some(warning) = &self.startup_warning {
+                block_1.push_str("\n\n<system-reminder>");
+                block_1.push_str(warning);
+                block_1.push_str("</system-reminder>");
             }
-        } else {
-            convo.reconcile_system_block("<system_rules>", Some(block_2));
-        }
-
-        // Block 3 is `<command_execution>`. Drop any legacy `<todo_rules>` block left by a
-        // resumed conversation, then reconcile the current block in its place.
-        convo.reconcile_system_block("<todo_rules>", None);
-        convo.reconcile_system_block("<command_execution>", Some(block_3));
-
-        let existing_b4 = convo
-            .messages
-            .iter()
-            .enumerate()
-            .take_while(|(_, m)| m.role == Role::System)
-            .find(|(_, m)| m.text.starts_with("<explore_strategy>"))
-            .map(|(i, _)| i);
-
-        if let Some(idx) = existing_b4 {
-            if convo.messages[idx].text != block_4 {
-                convo.messages[idx] = Message::system(block_4);
+            if let Some(transition) = existing_transition {
+                block_1.push_str("\n\n");
+                block_1.push_str(&transition);
             }
-        } else {
-            convo.reconcile_system_block("<explore_strategy>", Some(block_4));
         }
+        convo.reconcile_leading_system_blocks(&system_blocks);
     }
 }
 

@@ -121,6 +121,27 @@ export function displayPath(path: string): string {
   return collapseHomePath(path);
 }
 
+/**
+ * 将工作区下的绝对路径折叠为相对路径（如 `.mcp.json`、`.jeikcode/prompts/rules.yaml`）；
+ * 全局/非当前工作区前缀路径按 `~` 缩写展示。
+ */
+export function toWorkspaceDisplayPath(rawPath: string, workspaceDir?: string): string {
+  const clean = stripExtendedPathPrefix(rawPath || '').trim().replace(/\\/g, '/');
+  if (!clean) return '';
+  if (workspaceDir) {
+    const base = stripExtendedPathPrefix(workspaceDir).trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (base) {
+      const lowerClean = clean.toLowerCase();
+      const lowerBase = base.toLowerCase();
+      if (lowerClean === lowerBase) return '.';
+      if (lowerClean.startsWith(`${lowerBase}/`)) {
+        return clean.slice(base.length + 1) || '.';
+      }
+    }
+  }
+  return collapseHomePath(clean);
+}
+
 /** Page hostname that is the daemon machine itself (native folder dialog is local). */
 export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');

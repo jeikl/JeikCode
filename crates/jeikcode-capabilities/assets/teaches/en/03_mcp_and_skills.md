@@ -5,7 +5,7 @@
 ## 1. MCP (Model Context Protocol) External Tool Integration
 
 ### 1.1 Configuration File Locations & Priority
-1. **Workspace Project-Level**: `<workspace>/.mcp.json` (Scoped strictly to the current project, version-control friendly).
+1. **Workspace Project-Level**: `<workspace>/.jeikcode/mcp.json` (preferred when present) or `<workspace>/.mcp.json` (scoped strictly to the current project; CLI `jeikcode mcp add` writes `.jeikcode/mcp.json` when it already exists, otherwise falls back to `.mcp.json`).
 2. **User Global-Level**: `~/.jeikcode/mcp.json` (Shared globally, accessible by all projects).
 3. **Priority**: For identical server names, project-level configuration overrides global-level configuration.
 
@@ -13,7 +13,7 @@
 Use the `jeikcode mcp` commands to manage tools automatically without manual JSON editing:
 
 ```bash
-# Add to current project .mcp.json (stdio process mode)
+# Add to current project .jeikcode/mcp.json (or legacy root .mcp.json if present alone)
 jeikcode mcp add playwright npx @playwright/mcp@latest
 
 # Add HTTP / SSE remote MCP server (supports headers and trust flag)
@@ -109,7 +109,7 @@ Modifying MCP configuration **never requires restarting JeikCode**:
 | **Terminal Command** | `/mcp reload` | WebUI / TUI rereads configuration and reconnects in background. |
 | **WebUI Interface** | Sidebar MCP menu "Refresh button" | Immediate remounting upon click. |
 | **Status Inspection** | `/mcp` | Displays status of all configured MCP server connections. |
-| **Trust Gate** | `/mcp trust` | Trust gate only decides "can it be loaded": project-level `.mcp.json` is blocked by default in untrusted workspaces, but the switch (GLOBAL/PROJECT union-disabled) remains the authoritative loaded state. WebUI automatically trusts silently when unblocking or toggling switches; TUI / CLI requires explicit `/mcp trust`. |
+| **Trust Gate** | `/mcp trust` | Trust gate only decides "can it be loaded": project-level `.jeikcode/mcp.json` / `.mcp.json` is blocked by default in untrusted workspaces, while switches (GLOBAL/PROJECT union-disabled, with Skill toggles stored in `~/.jeikcode/skills/disabled.json` and `.jeikcode/skills/disabled.json`) remain authoritative. WebUI silently trusts when toggling and syncs bidirectionally with the Sidebar over SSE; TUI / CLI requires `/mcp trust`. |
 
 ---
 
@@ -157,5 +157,5 @@ description: Specialized in code review and architecture rule compliance. Activa
 ## 3. Plugins Management
 
 - Plugins root directory: `~/.jeikcode/plugins/`.
-- Enter `/plugin` in the TUI to interactively browse, install, and uninstall plugins.
+- Enter `/plugin` in the TUI (or run `jeikcode plugin` in the CLI) to browse, install, and uninstall plugins.
 - After installing or updating plugins, invoke `jeikcode_config(action="reload")` to apply changes immediately without restart.

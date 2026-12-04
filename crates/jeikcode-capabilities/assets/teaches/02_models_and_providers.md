@@ -6,7 +6,7 @@
 
 ## 1. 语法规范与顶层标量位置
 
-UI 语言在 CLI/TUI、daemon 与 WebUI 之间统一支持：`en` (English)、`vi-VN` (Tiếng Việt)、`zh-CN` (简体中文)。未配置语言的初次启动时，会自动检测操作系统/终端环境语言并智能匹配；若未识别或不受支持，统一回退至英语（`en`）保底。用户显式选择或保存的配置将严格保留；输入别名（如 `vi`/`vi_VN`、`zh`/`zh_CN`）在持久化时会自动规范化。
+UI 语言在 CLI/TUI、daemon 与 WebUI 之间统一支持 11 种语言：`en` (English)、`vi-VN` (Tiếng Việt)、`zh_CN` (简体中文)、`zh_TW` (繁體中文)、`ja` (日本語)、`ko` (한국어)、`ru` (Русский)、`fr` (Français)、`es` (Español)、`de` (Deutsch)、`ar` (العربية)。未配置语言的初次启动时，会自动检测操作系统/终端环境语言并匹配；若未识别或不受支持，统一回退至 `en`。用户显式选择将严格保留；输入别名（如 `vi`、`zh`/`zh-CN`、`zh-TW`）在持久化时自动规范化。
 
 1. **顶层标量必须置于文件最顶部**：
    `default_model`、`default_provider`、`language`、`auto_update` 等必须位于文件最开头，处于任何 `[table]` 表段之前。
@@ -24,7 +24,7 @@ UI 语言在 CLI/TUI、daemon 与 WebUI 之间统一支持：`en` (English)、`v
 # 顶层全局默认项（必须位于所有 [table] 之前）
 # =============================================================================
 default_model = "deepseek/v4-pro"
-language = "en"                             # 全局语言："en" | "vi-VN" | "zh-CN"（未配置时自动检测系统语言，未匹配默认 en）
+language = "en"                             # 全局语言："en" | "vi-VN" | "zh_CN" | "zh_TW" | "ja" | "ko" | "ru" | "fr" | "es" | "de" | "ar"（未配置自动检测，回退 en）
 
 # =============================================================================
 # 1. 账号连接 [provider_accounts.<account_id>]

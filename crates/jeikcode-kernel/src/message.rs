@@ -316,6 +316,10 @@ pub struct Message {
     /// 结构化系统通知元数据（仅 `turn_diagnostic` 等展示型消息携带，绝不进入模型上下文）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<MessageNoticeMeta>,
+    /// 用户原始输入原文（在 `UserWrapHook` / `FirstUserQuery` / `<system-reminder>` 包装之前固化）。
+    /// Sidecar — 仅用于历史气泡展示、大纲标题与会话重命名隔离，永不进入模型请求载体。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
 }
 
 impl Message {
@@ -338,6 +342,7 @@ impl Message {
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     pub fn user(text: impl Into<String>) -> Self {
@@ -359,6 +364,7 @@ impl Message {
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -380,6 +386,7 @@ impl Message {
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     /// A tool RESULT. `is_error` is now STORED (a real adapter must echo it to the
@@ -407,6 +414,7 @@ impl Message {
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     /// A KERNEL-INJECTED synthetic `Role::User` message (compaction cold summary or
@@ -435,6 +443,7 @@ impl Message {
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     /// A KERNEL-INJECTED synthetic `Role::User` message that opens a new autonomous
@@ -467,6 +476,7 @@ impl Message {
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     /// A KERNEL-INJECTED `Role::User` message carrying `images` — used by the agent
@@ -493,6 +503,7 @@ impl Message {
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
 
@@ -1040,6 +1051,8 @@ fn frozen_user_block_order(text: &str) -> u8 {
         || text.starts_with("=== AUTHORITATIVE PROJECT INSTRUCTIONS")
     {
         60
+    } else if text.starts_with("<user_prompt") {
+        70
     } else {
         0
     }
@@ -1189,6 +1202,83 @@ impl Conversation {
                 self.messages.remove(i);
             }
             (None, None) => {}
+        }
+    }
+
+    /// 增量或整段对账前导 `Role::System` 块（保留遗留 `SESSION CONTEXT` 块），字节一致时不重建以确保提示词前缀缓存稳定。
+    pub fn reconcile_leading_system_blocks(&mut self, expected: &[String]) {
+        let lead_sys = self
+            .messages
+            .iter()
+            .take_while(|m| m.role == Role::System)
+            .count();
+        let mut legacy_tail: Vec<Message> = Vec::new();
+        let mut current_managed: Vec<&str> = Vec::new();
+        for m in &self.messages[..lead_sys] {
+            if m.text == "SESSION CONTEXT"
+                || m.text.starts_with("=== SESSION CONTEXT")
+                || m.text.starts_with("=== SESSION BASELINE")
+            {
+                legacy_tail.push(m.clone());
+            } else {
+                current_managed.push(m.text.as_str());
+            }
+        }
+        let clean_expected: Vec<&str> = expected
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if current_managed == clean_expected {
+            return;
+        }
+        let replacement: Vec<Message> = clean_expected
+            .into_iter()
+            .map(Message::system)
+            .chain(legacy_tail)
+            .collect();
+        self.messages.splice(0..lead_sys, replacement);
+    }
+
+    /// 对账用户级自定义提示词块（`<user_prompt ...>`）：作为固定合成用户前缀落在 `sacred_floor` 之内，绝不干扰历史气泡或大纲坐标。
+    pub fn reconcile_custom_user_prompts(&mut self, expected: &[String]) {
+        let first_real_user = self
+            .messages
+            .iter()
+            .position(|m| m.role == Role::User && !m.synthetic)
+            .unwrap_or(self.messages.len());
+        let current_indices: Vec<usize> = self.messages[..first_real_user]
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.role == Role::User
+                    && m.synthetic
+                    && !m.autonomous_turn
+                    && m.internal_origin.is_none()
+                    && m.text.starts_with("<user_prompt")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let clean_expected: Vec<&str> = expected
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if current_indices.len() == clean_expected.len()
+            && current_indices
+                .iter()
+                .zip(&clean_expected)
+                .all(|(&idx, exp)| self.messages[idx].text == *exp)
+        {
+            return;
+        }
+        for idx in current_indices.into_iter().rev() {
+            self.messages.remove(idx);
+        }
+        let insert_at = self.frozen_prefix_end();
+        for (offset, block) in clean_expected.into_iter().enumerate() {
+            self.messages
+                .insert(insert_at + offset, Message::synthetic_user(block));
         }
     }
 

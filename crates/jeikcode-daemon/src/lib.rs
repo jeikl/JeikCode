@@ -31,6 +31,7 @@ pub mod api_git_webhook;
 mod api_provider;
 pub use api_provider::fetch_upstream_model_ids;
 pub mod api_schedule;
+mod api_settings;
 mod api_update;
 pub mod approval_mode;
 mod commands;
@@ -2642,10 +2643,19 @@ fn append_snapshot_tail(
         messages.push(msg_info);
         appended += 1;
         if message.role == Role::User && !message.synthetic && !known_turn_ids.contains(id) {
-            let label = outline_label(&jeikcode_capabilities::session::user_text_for_display(
-                working_dir,
-                &message.text,
-            ));
+            let clean = message
+                .display_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    jeikcode_capabilities::session::user_text_for_display(
+                        working_dir,
+                        &message.text,
+                    )
+                });
+            let label = outline_label(&clean);
             if !label.is_empty() {
                 turns.push(SessionTurnOutline {
                     ordinal: turns.len(),
@@ -5288,6 +5298,13 @@ pub(crate) enum GlobalWireEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         working_dir: Option<String>,
     },
+    /// Prompt 配置（`prompts/*.md`、`order.json`、`preferences/user-wrap.md`）变更广播。
+    #[serde(rename = "prompts_changed")]
+    PromptsChanged {
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_dir: Option<String>,
+    },
     /// 桌面/运行时设置（开机自启、快捷键、运行时模型切换、关闭动作、Agent 模式）
     /// 变更后跨实例广播，打开设置弹窗的其它实例立即对齐。
     #[serde(rename = "desktop_settings")]
@@ -5325,7 +5342,10 @@ pub(crate) struct SteerFoldedInputWire {
 impl SteerFoldedInputWire {
     pub(crate) fn from_kernel(input: &jeikcode_kernel::event::SteeredInput) -> Self {
         Self {
-            text: input.text.clone(),
+            text: input
+                .display_text
+                .clone()
+                .unwrap_or_else(|| input.text.clone()),
             message_id: input.message_id.clone(),
             has_images: !input.images.is_empty(),
         }
@@ -7458,13 +7478,25 @@ impl MessageInfo {
                 .collect()
         });
         if msg.role == Role::User {
-            let cwd = working_dir.unwrap_or_else(|| std::path::Path::new("."));
-            content = jeikcode_capabilities::session::user_text_for_display(cwd, &content);
-            let (display, had_vision_marker) = strip_vision_marker(&content);
-            if had_vision_marker {
+            if let Some(raw) = msg.display_text.as_deref() {
+                let (display, had_vision_marker) = strip_vision_marker(raw);
                 content = display;
-                if images.is_none() {
+                if (had_vision_marker
+                    || msg.text.contains("[图片内容（由")
+                    || msg.text.contains("[图片识别失败]"))
+                    && images.is_none()
+                {
                     images = Some(vec![ImageData::missing_placeholder()]);
+                }
+            } else {
+                let cwd = working_dir.unwrap_or_else(|| std::path::Path::new("."));
+                content = jeikcode_capabilities::session::user_text_for_display(cwd, &content);
+                let (display, had_vision_marker) = strip_vision_marker(&content);
+                if had_vision_marker {
+                    content = display;
+                    if images.is_none() {
+                        images = Some(vec![ImageData::missing_placeholder()]);
+                    }
                 }
             }
         }
@@ -10828,6 +10860,8 @@ fn display_prefix_from_transcript_with_inputs(
             } else {
                 turn.user.clone()
             };
+            let clean_display =
+                jeikcode_capabilities::session::user_text_for_display(working_dir, &turn.user);
             rows.push(message_info! {
                 seq: None,
                 turn_id: turn_id_opt,
@@ -10838,6 +10872,9 @@ fn display_prefix_from_transcript_with_inputs(
                 reasoning: None,
                 synthetic: false,
                 internal_origin: Some(DISPLAY_ORIGIN.into()),
+                display_text: Some(clean_display),
+                internal: Some(false),
+                editable: Some(false),
                 tool_calls: None,
                 tool_result: None,
                 artifacts: None,
@@ -11035,6 +11072,10 @@ fn display_prefix_from_transcript_with_inputs(
                         .clone()
                         .filter(|id| !id.trim().is_empty())
                         .unwrap_or_else(|| format!("{ID_PREFIX}-{}-user", split_turn.turn_id));
+                    let clean_display = jeikcode_capabilities::session::user_text_for_display(
+                        working_dir,
+                        &split_turn.user,
+                    );
                     rows.push(message_info! {
                         seq: None,
                         turn_id: boundary_turn_id,
@@ -11045,6 +11086,9 @@ fn display_prefix_from_transcript_with_inputs(
                         reasoning: None,
                         synthetic: false,
                         internal_origin: Some(DISPLAY_ORIGIN.into()),
+                        display_text: Some(clean_display),
+                        internal: Some(false),
+                        editable: Some(false),
                         tool_calls: None,
                         tool_result: None,
                         artifacts: None,
@@ -13110,6 +13154,9 @@ async fn patch_session_message(
             .clone()
             .or_else(|| req.expected_message_id.clone());
         snapshot.messages[real_index].text = req.text.clone();
+        if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::User {
+            snapshot.messages[real_index].display_text = Some(req.text.clone());
+        }
         if let Some(imgs) = req.images.as_ref() {
             snapshot.messages[real_index].images = imgs
                 .iter()
@@ -15197,6 +15244,7 @@ mod chat_event_type_tests {
                     text: "next instruction".into(),
                     images: Vec::new(),
                     message_id: Some("m-steer-1".into()),
+                    display_text: None,
                 }],
             },
             "test-session",
@@ -18712,6 +18760,7 @@ pub(crate) async fn process_chat_request(
                             text: steered_input.text,
                             images: steered_input.images,
                             message_id: Some(message_id.clone()),
+                            display_text: None,
                         };
                         let inputs_slice = std::slice::from_ref(&k_input);
                         let (ids, ts) = active_chats
@@ -20915,6 +20964,7 @@ mod chat_queue_tests {
                 data: "BASE64-BODY-SHOULD-STAY-LOCAL".into(),
             }],
             message_id: Some("m-steer".into()),
+            display_text: Some("看这张图".into()),
         };
         let event = GlobalWireEvent::SteerFolded {
             session_id: "s-1".into(),
@@ -21449,14 +21499,42 @@ struct FsStatQuery {
     cwd: Option<String>,
 }
 
-/// `/fs/read` 与 `/fs/stat` 共用的路径解析：相对路径依次尝试显式 cwd、绑定工作目录、进程当前目录。
+pub(crate) fn expand_tilde_path(raw_path: &str) -> std::path::PathBuf {
+    let trimmed = raw_path.trim();
+    if trimmed == "~/.jeikcode" || trimmed == "~\\.jeikcode" {
+        return jeikcode_config::Config::config_dir();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/.jeikcode/")
+        .or_else(|| trimmed.strip_prefix("~/.jeikcode\\"))
+        .or_else(|| trimmed.strip_prefix("~\\.jeikcode/"))
+        .or_else(|| trimmed.strip_prefix("~\\.jeikcode\\"))
+    {
+        return jeikcode_config::Config::config_dir().join(rest);
+    }
+    if trimmed == "~" {
+        if let Some(home) = jeikcode_telemetry::identity::real_home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = jeikcode_telemetry::identity::real_home_dir() {
+            return home.join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+/// `/fs/read` 与 `/fs/stat` 共用的路径解析：支持 `~/` 与 `~/.jeikcode/` 展开，相对路径依次尝试显式 cwd、绑定工作目录、进程当前目录。
 fn resolve_fs_target(
     raw_path: &str,
     cwd: Option<&str>,
     bind_working_dir: &std::path::Path,
 ) -> std::path::PathBuf {
     let raw = raw_path.trim().trim_start_matches("./");
-    let mut p = std::path::PathBuf::from(raw);
+    let mut p = expand_tilde_path(raw);
     if !p.is_absolute() {
         let existing = |candidate: std::path::PathBuf| candidate.exists().then_some(candidate);
         let mut resolved =
@@ -21591,7 +21669,7 @@ async fn fs_write(
     Json(body): Json<FsWritePayload>,
 ) -> impl IntoResponse {
     let raw = body.path.trim();
-    let mut p = std::path::PathBuf::from(raw);
+    let mut p = expand_tilde_path(raw);
     if !p.is_absolute() {
         p = state.bind_working_dir.join(raw);
     }
@@ -23454,7 +23532,7 @@ struct CapQuery {
 
 /// Resolve the project a capability request is about. An explicitly requested,
 /// existing directory wins; otherwise fall back to the daemon's current project.
-async fn resolve_capability_project(
+pub(crate) async fn resolve_capability_project(
     state: &AppState,
     requested: Option<&str>,
 ) -> std::path::PathBuf {
@@ -23475,7 +23553,7 @@ async fn build_mcp_status(state: &AppState) -> McpStatusResponse {
 
 /// Build the full MCP status response for ONE project. Shared by `GET /mcp/status`
 /// and the MCP half of `GET /capabilities`.
-async fn build_mcp_status_for(
+pub(crate) async fn build_mcp_status_for(
     state: &AppState,
     working_dir: std::path::PathBuf,
 ) -> McpStatusResponse {
@@ -23520,14 +23598,13 @@ async fn build_mcp_status_for(
             .map(|c| c.name)
             .collect();
 
-    // Surface configured-but-not-yet-connected servers as `connecting` so a slow
-    // handshake (especially remote HTTP) renders as "connecting", not an empty
-    // panel. Names come from the same user + project mcp.json the registry loads.
-    // Blocked servers are excluded: they aren't "connecting", they're withheld, and they
-    // already appear in the `blocked[]` list above.
+    // Surface configured-but-not-yet-connected global/project servers as `connecting` so
+    // a slow handshake (especially remote HTTP) renders as "connecting", not an empty
+    // panel. Blocked (untrusted-project) servers are excluded because they already appear
+    // in `blocked[]` above.
     let configured_names: Vec<String> = all_cfgs
         .iter()
-        .filter(|config| config.scope == jeikcode_capabilities::mcp::McpScope::Project)
+        .filter(|config| config.scope != jeikcode_capabilities::mcp::McpScope::Session)
         .map(|c| c.name.clone())
         .filter(|n| !blocked.contains(n))
         .collect();
@@ -23657,12 +23734,12 @@ pub(crate) async fn replace_project_mcp_registry(
 /// those projects until the process restarts. Evicted slots rebuild from the new
 /// on-disk config on their next lookup (no eager re-spawn storm). Skill toggles
 /// pass `false` — they must not touch other projects' MCP registries at all.
-pub(crate) async fn reload_mcp_and_live_runtime(
+async fn reload_mcp_and_live_runtime_status(
     state: &AppState,
     all_projects: bool,
-    target: Option<std::path::PathBuf>,
-) -> bool {
-    let daemon_dir = state.project.read().await.working_dir.clone();
+    target: Option<PathBuf>,
+) -> (bool, bool) {
+    let daemon_dir = { state.project.read().await.working_dir.clone() };
     let project_dir = target
         .filter(|path| path.is_dir())
         .unwrap_or_else(|| daemon_dir.clone());
@@ -23678,18 +23755,61 @@ pub(crate) async fn reload_mcp_and_live_runtime(
         *state.mcp_registry.write().await = registry;
     }
     match crate::native_live::binding() {
-        Ok(_) => crate::native_live::reload_capabilities().await.is_ok(),
-        Err(_) => true,
+        Ok(_) => match crate::native_live::reload_capabilities().await {
+            Ok(_) => (true, false),
+            Err(crate::live_hub::HubError::ActiveTurn) => {
+                jeikcode_capabilities::config_reload::request_config_reload();
+                (false, true)
+            }
+            Err(_) => (false, false),
+        },
+        Err(_) => (true, false),
     }
 }
 
-async fn mcp_reload(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let runtime_reloaded = reload_mcp_and_live_runtime(&state, true, None).await;
-    crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged { working_dir: None });
+pub(crate) async fn reload_mcp_and_live_runtime(
+    state: &AppState,
+    all_projects: bool,
+    target: Option<PathBuf>,
+) -> bool {
+    reload_mcp_and_live_runtime_status(state, all_projects, target)
+        .await
+        .0
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct McpReloadTargetReq {
+    #[serde(default)]
+    working_dir: Option<String>,
+}
+
+async fn mcp_reload(
+    State(state): State<AppState>,
+    Query(q): Query<McpReloadTargetReq>,
+    body: axum::body::Bytes,
+) -> Json<serde_json::Value> {
+    let body_wd = serde_json::from_slice::<McpReloadTargetReq>(&body)
+        .ok()
+        .and_then(|b| b.working_dir);
+    let requested = body_wd.or(q.working_dir);
+    let target = match requested.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(resolve_capability_project(&state, Some(raw)).await),
+        None => None,
+    };
+    let all_projects = target.is_none();
+    let working_dir_wire = target
+        .as_ref()
+        .map(|p| jeikcode_capabilities::pathnorm::to_display(p));
+    let (runtime_reloaded, deferred) =
+        reload_mcp_and_live_runtime_status(&state, all_projects, target).await;
+    crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
+        working_dir: working_dir_wire,
+    });
     Json(serde_json::json!({
-        "ok": runtime_reloaded,
-        "status": "reloading",
+        "ok": runtime_reloaded || deferred,
+        "status": if deferred { "deferred" } else { "reloading" },
         "runtime_reloaded": runtime_reloaded,
+        "deferred": deferred,
     }))
 }
 
@@ -23735,7 +23855,7 @@ async fn mcp_add(
     let path = if is_global {
         Config::config_dir().join("mcp.json")
     } else {
-        project_dir.join(".mcp.json")
+        jeikcode_capabilities::mcp::resolve_project_mcp_path(&project_dir)
     };
 
     let transport_lower = payload
@@ -23807,10 +23927,10 @@ async fn mcp_add(
             .into_response();
     }
 
-    let runtime_reloaded =
-        reload_mcp_and_live_runtime(&state, true, Some(project_dir.clone())).await;
+    let reload_project = (!is_global).then(|| project_dir.clone());
+    let runtime_reloaded = reload_mcp_and_live_runtime(&state, true, reload_project).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-        working_dir: Some(project_dir.to_string_lossy().to_string()),
+        working_dir: (!is_global).then(|| project_dir.to_string_lossy().to_string()),
     });
 
     (
@@ -23860,24 +23980,35 @@ async fn mcp_remove_internal(
         .filter(|p| p.is_dir())
         .unwrap_or(daemon_dir);
 
-    let remove_result = match global {
+    let (remove_result, touched_global) = match global {
         Some(true) => {
             let path = Config::config_dir().join("mcp.json");
-            jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&path, name)
+            (
+                jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&path, name),
+                true,
+            )
         }
         Some(false) => {
-            let path = project_dir.join(".mcp.json");
-            jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&path, name)
+            let path = jeikcode_capabilities::mcp::resolve_project_mcp_path(&project_dir);
+            (
+                jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&path, name),
+                false,
+            )
         }
         None => {
-            let proj_path = project_dir.join(".mcp.json");
+            let proj_path = jeikcode_capabilities::mcp::resolve_project_mcp_path(&project_dir);
             match jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&proj_path, name) {
-                Ok(true) => Ok(true),
+                Ok(true) => (Ok(true), false),
                 Ok(false) => {
                     let glob_path = Config::config_dir().join("mcp.json");
-                    jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&glob_path, name)
+                    (
+                        jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(
+                            &glob_path, name,
+                        ),
+                        true,
+                    )
                 }
-                Err(e) => Err(e),
+                Err(e) => (Err(e), false),
             }
         }
     };
@@ -23906,10 +24037,10 @@ async fn mcp_remove_internal(
             .into_response();
     }
 
-    let runtime_reloaded =
-        reload_mcp_and_live_runtime(state, true, Some(project_dir.clone())).await;
+    let reload_project = (!touched_global).then(|| project_dir.clone());
+    let runtime_reloaded = reload_mcp_and_live_runtime(state, true, reload_project).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-        working_dir: Some(project_dir.to_string_lossy().to_string()),
+        working_dir: (!touched_global).then(|| project_dir.to_string_lossy().to_string()),
     });
 
     (
@@ -23962,15 +24093,15 @@ struct CapItemResponse {
     dir: Option<String>,
     /// Skills only: TRUE when the project's skill-state file IS the global one
     /// (the active project is the user's home directory, so
-    /// `<project>/.jeikcode/skills.json` == `$JEIKCODE_HOME/skills.json`).
+    /// `<project>/.jeikcode/skills/disabled.json` == `$JEIKCODE_HOME/skills/disabled.json`).
     /// The WebUI hides the project toggle then — both scopes would edit one file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     project_scope_shared: bool,
 }
 
-/// TRUE when `<working_dir>/.jeikcode/skills.json` resolves to the GLOBAL skills
+/// TRUE when `<working_dir>/.jeikcode/skills/disabled.json` resolves to the GLOBAL skills
 /// file. Happens when the active project is the user's home directory.
-fn skills_project_scope_shared(working_dir: &std::path::Path) -> bool {
+pub(crate) fn skills_project_scope_shared(working_dir: &std::path::Path) -> bool {
     use jeikcode_capabilities::skills::controls;
     let project = controls::project_state_path(working_dir);
     let global = controls::global_state_path();
@@ -23982,7 +24113,13 @@ fn skills_project_scope_shared(working_dir: &std::path::Path) -> bool {
         std::fs::canonicalize(&global),
     ) {
         (Ok(project), Ok(global)) => project == global,
-        _ => false,
+        _ => match (
+            project.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+            global.parent().and_then(|g| std::fs::canonicalize(g).ok()),
+        ) {
+            (Some(pd), Some(gd)) => pd == gd,
+            _ => false,
+        },
     }
 }
 
@@ -25359,12 +25496,20 @@ pub fn list_system_shortcuts() -> Vec<FsShortcut> {
 
 /// 列出某目录下的直接子目录名（不含文件、不递归、跳过隐藏目录）。
 pub fn list_subdirs(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    list_subdirs_with_hidden(dir, false)
+}
+
+/// 列出某目录下的直接子目录名；`include_hidden` 为 true 时保留 `.jeikcode`/`.skills` 等隐藏目录。
+pub fn list_subdirs_with_hidden(
+    dir: &std::path::Path,
+    include_hidden: bool,
+) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') {
+            if include_hidden || !name.starts_with('.') {
                 out.push(name);
             }
         }
@@ -25395,6 +25540,8 @@ pub fn list_files(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
 #[derive(serde::Deserialize)]
 pub struct FsListQuery {
     pub path: String,
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 async fn fs_list(
@@ -25412,7 +25559,7 @@ async fn fs_list(
     let expanded = normalize_dir_arg(raw_path);
     let dir = expanded.canonicalize().unwrap_or(expanded);
     let dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir);
-    match list_subdirs(&dir) {
+    match list_subdirs_with_hidden(&dir, q.include_hidden) {
         Ok(dirs) => Json(serde_json::json!({
             "path": dir.to_string_lossy(),
             "dirs": dirs,
@@ -26432,16 +26579,17 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/api/schedules/:id/run",
             post(api_schedule::run_schedule_now_api),
         );
-    let protected = api_update::register_update_routes(protected)
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token::require_webui_token,
-        ))
-        // App 远程访问 user_id 校验（仅 /app 模式启用）。
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token::require_app_user_id,
-        ));
+    let protected =
+        api_settings::register_settings_routes(api_update::register_update_routes(protected))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_webui_token,
+            ))
+            // App 远程访问 user_id 校验（仅 /app 模式启用）。
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_app_user_id,
+            ));
 
     let active_chats = state.active_chats.clone();
     let router_slot = state.http_router.clone();

@@ -1079,6 +1079,67 @@ pub(crate) struct SteerInput {
     pub images: Vec<ImageContent>,
     /// 客户端铸造的提问 id（`SendMessageWithId` 路径）；折叠后仍用它落盘。
     pub message_id: Option<String>,
+    /// 未经包装的用户原始文本，折叠转向后同步写入 `Message.display_text` 与 `SteeredInput.display_text`。
+    pub display_text: Option<String>,
+}
+
+fn cancel_pending_steers(
+    pending: &mut std::collections::VecDeque<AgentCommand>,
+    text: Option<&str>,
+    message_id: Option<&str>,
+) {
+    if let Some(id) = message_id {
+        pending.retain(|cmd| {
+            !matches!(
+                cmd,
+                AgentCommand::SendMessageWithId { message_id: cmd_id, .. }
+                | AgentCommand::SendUserPrompt { message_id: Some(cmd_id), .. }
+                    if cmd_id == id
+            )
+        });
+    } else if let Some(target) = text {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            pending.retain(|cmd| {
+                !matches!(
+                    cmd,
+                    AgentCommand::SendMessage { .. }
+                        | AgentCommand::SendMessageWithId { .. }
+                        | AgentCommand::SendUserPrompt { .. }
+                )
+            });
+        } else {
+            pending.retain(|cmd| match cmd {
+                AgentCommand::SendMessage { text: cmd_text, .. }
+                | AgentCommand::SendMessageWithId { text: cmd_text, .. } => {
+                    let cmd_trimmed = cmd_text.trim();
+                    !cmd_trimmed.contains(trimmed) && !trimmed.contains(cmd_trimmed)
+                }
+                AgentCommand::SendUserPrompt {
+                    text: cmd_text,
+                    display_text,
+                    ..
+                } => {
+                    let disp_match = display_text
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|d| d.contains(trimmed) || trimmed.contains(d));
+                    let cmd_trimmed = cmd_text.trim();
+                    !disp_match && !cmd_trimmed.contains(trimmed) && !trimmed.contains(cmd_trimmed)
+                }
+                _ => true,
+            });
+        }
+    } else {
+        pending.retain(|cmd| {
+            !matches!(
+                cmd,
+                AgentCommand::SendMessage { .. }
+                    | AgentCommand::SendMessageWithId { .. }
+                    | AgentCommand::SendUserPrompt { .. }
+            )
+        });
+    }
 }
 
 /// Shared, per-turn steer buffer. `process_send_message` pushes; `run_turn`
@@ -1882,43 +1943,7 @@ impl RunningAgent {
                 // no-op map (the common case) is harmless.
                 AgentCommand::Cancel => self.rt.cancel_pending(),
                 AgentCommand::CancelSteer { text, message_id } => {
-                    if let Some(id) = message_id.as_deref() {
-                        pending.retain(|cmd| {
-                            !matches!(
-                                cmd,
-                                AgentCommand::SendMessageWithId { message_id: cmd_id, .. }
-                                    if cmd_id == id
-                            )
-                        });
-                    } else if let Some(target) = &text {
-                        let trimmed = target.trim();
-                        if trimmed.is_empty() {
-                            pending.retain(|cmd| {
-                                !matches!(
-                                    cmd,
-                                    AgentCommand::SendMessage { .. }
-                                        | AgentCommand::SendMessageWithId { .. }
-                                )
-                            });
-                        } else {
-                            pending.retain(|cmd| match cmd {
-                                AgentCommand::SendMessage { text: cmd_text, .. }
-                                | AgentCommand::SendMessageWithId { text: cmd_text, .. } => {
-                                    let cmd_trimmed = cmd_text.trim();
-                                    !cmd_trimmed.contains(trimmed) && !trimmed.contains(cmd_trimmed)
-                                }
-                                _ => true,
-                            });
-                        }
-                    } else {
-                        pending.retain(|cmd| {
-                            !matches!(
-                                cmd,
-                                AgentCommand::SendMessage { .. }
-                                    | AgentCommand::SendMessageWithId { .. }
-                            )
-                        });
-                    }
+                    cancel_pending_steers(&mut pending, text.as_deref(), message_id.as_deref());
                 }
                 AgentCommand::Respond { id, value } => self.rt.resolve(id, value),
                 AgentCommand::Snapshot => {
@@ -1944,6 +1969,7 @@ impl RunningAgent {
                             PromptKind::User,
                             text,
                             images,
+                            None,
                             None,
                             None,
                         )
@@ -1976,6 +2002,7 @@ impl RunningAgent {
                             images,
                             Some(message_id),
                             None,
+                            None,
                         )
                         .await;
                     if shutdown {
@@ -2004,6 +2031,38 @@ impl RunningAgent {
                             images,
                             None,
                             Some(context),
+                            None,
+                        )
+                        .await;
+                    if shutdown {
+                        break;
+                    }
+                    if self
+                        .drain_pending(&mut convo, &mut cmd_rx, &mut pending, &mut tool_loop_state)
+                        .await
+                    {
+                        break;
+                    }
+                }
+                AgentCommand::SendUserPrompt {
+                    text,
+                    images,
+                    message_id,
+                    context,
+                    display_text,
+                } => {
+                    let shutdown = self
+                        .process_send_message(
+                            &mut convo,
+                            &mut cmd_rx,
+                            &mut pending,
+                            &mut tool_loop_state,
+                            PromptKind::User,
+                            text,
+                            images,
+                            message_id,
+                            context,
+                            display_text,
                         )
                         .await;
                     if shutdown {
@@ -2030,6 +2089,7 @@ impl RunningAgent {
                             PromptKind::Synthetic,
                             text,
                             Vec::new(),
+                            None,
                             None,
                             None,
                         )
@@ -2066,7 +2126,10 @@ impl RunningAgent {
         // 调用方铸造的持久身份；`None` = 内核自行分配。
         message_id: Option<String>,
         synthetic_context: Option<String>,
+        explicit_display_text: Option<String>,
     ) -> bool {
+        let raw_display_text = (kind == PromptKind::User)
+            .then(|| explicit_display_text.unwrap_or_else(|| text.clone()));
         if let Err(reason) = self.hooks.user_prompt_submit(&mut text).await {
             self.rt.emit(AgentEvent::Error {
                 message: format!("prompt rejected: {reason}"),
@@ -2110,7 +2173,11 @@ impl RunningAgent {
             convo.push(Message::synthetic_user(context));
         }
         let mut message = match kind {
-            PromptKind::User => Message::user_with_images(text, images),
+            PromptKind::User => {
+                let mut msg = Message::user_with_images(text, images);
+                msg.display_text = raw_display_text;
+                msg
+            }
             PromptKind::Synthetic => Message::synthetic_turn(text),
         };
         // 身份契约：调用方给的 id 优先。`Conversation::push` 只在缺省时分配，
@@ -2195,29 +2262,29 @@ impl RunningAgent {
                         let mut b = steer.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(id) = message_id.as_deref() {
                             b.retain(|input| input.message_id.as_deref() != Some(id));
-                            pending.retain(|cmd| !matches!(
-                                cmd,
-                                AgentCommand::SendMessageWithId { message_id: cmd_id, .. }
-                                    if cmd_id == id
-                            ));
                         } else if let Some(target) = &text {
                             let trimmed = target.trim();
-                            b.retain(|input| {
-                                let input_text = input.text.trim();
-                                !input_text.contains(trimmed) && !trimmed.contains(input_text)
-                            });
-                            pending.retain(|cmd| match cmd {
-                                AgentCommand::SendMessage { text: cmd_text, .. }
-                                | AgentCommand::SendMessageWithId { text: cmd_text, .. } => {
-                                    let cmd_trimmed = cmd_text.trim();
-                                    !cmd_trimmed.contains(trimmed) && !trimmed.contains(cmd_trimmed)
-                                }
-                                _ => true,
-                            });
+                            if trimmed.is_empty() {
+                                b.clear();
+                            } else {
+                                b.retain(|input| {
+                                    let disp_match = input
+                                        .display_text
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .is_some_and(|d| {
+                                            d.contains(trimmed) || trimmed.contains(d)
+                                        });
+                                    let input_text = input.text.trim();
+                                    !disp_match
+                                        && !input_text.contains(trimmed)
+                                        && !trimmed.contains(input_text)
+                                });
+                            }
                         } else {
                             b.clear();
-                            pending.retain(|cmd| !matches!(cmd, AgentCommand::SendMessage { .. } | AgentCommand::SendMessageWithId { .. }));
                         }
+                        cancel_pending_steers(pending, text.as_deref(), message_id.as_deref());
                     }
                     // QUEUE a mid-turn Snapshot rather than dropping it:
                     // a Snapshot reply (driver may be blocking on it) must survive.
@@ -2238,6 +2305,13 @@ impl RunningAgent {
                     Some(c @ AgentCommand::SendMessageWithContext { .. }) => {
                         pending.push_back(c);
                     }
+                    Some(
+                        c @ AgentCommand::SendUserPrompt {
+                            context: Some(_), ..
+                        },
+                    ) => {
+                        pending.push_back(c);
+                    }
                     // Route a mid-turn SendMessage into the per-turn steer buffer
                     // instead of the pending deque: Task 2 drains it at each round
                     // boundary to fold the prompt into the CURRENT turn's next request
@@ -2247,6 +2321,7 @@ impl RunningAgent {
                             text,
                             images,
                             message_id: None,
+                            display_text: None,
                         });
                     }
                     Some(AgentCommand::SendMessageWithId {
@@ -2258,6 +2333,21 @@ impl RunningAgent {
                             text,
                             images,
                             message_id: Some(message_id),
+                            display_text: None,
+                        });
+                    }
+                    Some(AgentCommand::SendUserPrompt {
+                        text,
+                        images,
+                        message_id,
+                        context: None,
+                        display_text,
+                    }) => {
+                        steer.lock().unwrap_or_else(|e| e.into_inner()).push_back(SteerInput {
+                            text,
+                            images,
+                            message_id,
+                            display_text,
                         });
                     }
                     // A Compact mid-turn is QUEUED, not executed: compacting inside a
@@ -2280,13 +2370,20 @@ impl RunningAgent {
         // run_turn (e.g. Task 2 not yet implemented, or a very late arrival) falls
         // back to the pending deque so the user's prompt is NOT silently lost.
         for s in steer.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            pending.push_back(match s.message_id {
-                Some(message_id) => AgentCommand::SendMessageWithId {
+            pending.push_back(match (s.display_text, s.message_id) {
+                (Some(display_text), message_id) => AgentCommand::SendUserPrompt {
+                    text: s.text,
+                    images: s.images,
+                    message_id,
+                    context: None,
+                    display_text: Some(display_text),
+                },
+                (None, Some(message_id)) => AgentCommand::SendMessageWithId {
                     text: s.text,
                     images: s.images,
                     message_id,
                 },
-                None => AgentCommand::SendMessage {
+                (None, None) => AgentCommand::SendMessage {
                     text: s.text,
                     images: s.images,
                 },
@@ -2337,6 +2434,7 @@ impl RunningAgent {
                             images,
                             None,
                             None,
+                            None,
                         )
                         .await
                     {
@@ -2358,6 +2456,7 @@ impl RunningAgent {
                             text,
                             images,
                             Some(message_id),
+                            None,
                             None,
                         )
                         .await
@@ -2381,6 +2480,32 @@ impl RunningAgent {
                             images,
                             None,
                             Some(context),
+                            None,
+                        )
+                        .await
+                    {
+                        return true;
+                    }
+                }
+                AgentCommand::SendUserPrompt {
+                    text,
+                    images,
+                    message_id,
+                    context,
+                    display_text,
+                } => {
+                    if self
+                        .process_send_message(
+                            convo,
+                            cmd_rx,
+                            pending,
+                            tool_loop_state,
+                            PromptKind::User,
+                            text,
+                            images,
+                            message_id,
+                            context,
+                            display_text,
                         )
                         .await
                     {
@@ -2399,6 +2524,7 @@ impl RunningAgent {
                             Vec::new(),
                             None,
                             None,
+                            None,
                         )
                         .await
                     {
@@ -2413,43 +2539,7 @@ impl RunningAgent {
                         .await;
                 }
                 AgentCommand::CancelSteer { text, message_id } => {
-                    if let Some(id) = message_id.as_deref() {
-                        pending.retain(|cmd| {
-                            !matches!(
-                                cmd,
-                                AgentCommand::SendMessageWithId { message_id: cmd_id, .. }
-                                    if cmd_id == id
-                            )
-                        });
-                    } else if let Some(target) = &text {
-                        let trimmed = target.trim();
-                        if trimmed.is_empty() {
-                            pending.retain(|cmd| {
-                                !matches!(
-                                    cmd,
-                                    AgentCommand::SendMessage { .. }
-                                        | AgentCommand::SendMessageWithId { .. }
-                                )
-                            });
-                        } else {
-                            pending.retain(|cmd| match cmd {
-                                AgentCommand::SendMessage { text: cmd_text, .. }
-                                | AgentCommand::SendMessageWithId { text: cmd_text, .. } => {
-                                    let cmd_trimmed = cmd_text.trim();
-                                    !cmd_trimmed.contains(trimmed) && !trimmed.contains(cmd_trimmed)
-                                }
-                                _ => true,
-                            });
-                        }
-                    } else {
-                        pending.retain(|cmd| {
-                            !matches!(
-                                cmd,
-                                AgentCommand::SendMessage { .. }
-                                    | AgentCommand::SendMessageWithId { .. }
-                            )
-                        });
-                    }
+                    cancel_pending_steers(pending, text.as_deref(), message_id.as_deref());
                 }
                 // Only snapshot, prompt, and compact commands are ever enqueued.
                 _ => {}
@@ -3049,8 +3139,10 @@ impl RunningAgent {
                 let n = steered.len();
                 let mut inputs = Vec::with_capacity(n);
                 for input in steered {
+                    let display_text = input.display_text.clone();
                     let mut message =
                         Message::user_with_images(input.text.clone(), input.images.clone());
+                    message.display_text = display_text.clone();
                     // 身份契约：折叠的转向沿用客户端铸造的 id（若有），
                     // 否则内核照旧分配。两者都必须进 snapshot/display/事件三处。
                     message.id = input.message_id.clone();
@@ -3063,6 +3155,7 @@ impl RunningAgent {
                         text: input.text,
                         images: input.images,
                         message_id,
+                        display_text,
                     });
                 }
                 self.rt.emit(AgentEvent::Steered { count: n, inputs });

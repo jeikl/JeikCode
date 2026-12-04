@@ -108,6 +108,11 @@ impl SkillRegistry {
         if let Some(skill) = self.skills.get(name) {
             return Some(skill.clone());
         }
+        if let Some(bare) = name.strip_prefix("skills:") {
+            if let Some(skill) = self.skills.get(bare) {
+                return Some(skill.clone());
+            }
+        }
         if name.contains(':') {
             return None;
         }
