@@ -194,10 +194,14 @@ import {
   MAX_IMAGES,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_MB,
+  MAX_TOTAL_IMAGE_MB,
   ACCEPTED_IMAGE_INPUT_ACCEPT,
+  adaptiveImageBudget,
+  appendImagesWithinBudget,
   countPending,
   fileToImageData,
   formatUserMessageWithAttachments,
+  imageBase64Bytes,
   isImageFile,
   looksLikeHeif,
   normalizeMimeType,
@@ -13859,22 +13863,36 @@ export function Chat({
     const otherFiles = arr.filter((f) => !isImageAttachment(f));
     const oversizedImages = imageFiles.filter((f) => f.size > MAX_IMAGE_BYTES);
     const allowedImages = imageFiles.filter((f) => f.size <= MAX_IMAGE_BYTES);
+    const existingImages = pendingAttach
+      .filter((item): item is PendingImage => item.kind === 'image')
+      .map((item) => item.image);
+    const budget = adaptiveImageBudget(
+      imageBase64Bytes(existingImages),
+      existingImages.length,
+      allowedImages.length,
+    );
     const parsedResults = await Promise.all(
-      allowedImages.map(async (file) => ({ file, image: await fileToImageData(file) })),
+      allowedImages.map(async (file) => ({ file, image: await fileToImageData(file, budget) })),
     );
     // 浏览器解不开的格式（如 Windows Chrome 上的 HEIC/TIFF）会被丢弃：必须明确告知用户，
     // 否则表现为“上传了但什么都没发生”；也绝不能把原始字节错标 MIME 发给模型（那是坏图）。
     const undecodable = parsedResults.filter((r) => !r.image).map((r) => r.file);
     const parsed = parsedResults.map((r) => r.image).filter((x): x is ImageData => x !== null);
+    const { accepted: nextImages, skippedCountLimit, skippedByteBudget } = appendImagesWithinBudget(
+      existingImages,
+      parsed,
+    );
     if (oversizedImages.length > 0) {
       setAttachError(t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) }));
     } else if (undecodable.length > 0) {
       setAttachError(t('attach.undecodable', { name: undecodable[0].name }));
+    } else if (skippedByteBudget > 0) {
+      setAttachError(t('attach.totalTooLarge', { mb: String(MAX_TOTAL_IMAGE_MB) }));
+    } else if (skippedCountLimit > 0) {
+      setAttachError(t('attach.maxImages', { limit: String(MAX_IMAGES) }));
     } else {
       setAttachError(null);
     }
-    const counts = countPending(pendingAttach);
-    const nextImages = parsed.slice(0, Math.max(0, MAX_IMAGES - counts.images));
     const added: PendingAttach[] = [
       ...nextImages.map((image) => ({ id: randomUUID(), kind: 'image' as const, image })),
       ...otherFiles.map((file) => ({

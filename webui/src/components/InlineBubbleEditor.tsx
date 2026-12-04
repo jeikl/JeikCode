@@ -2,10 +2,16 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ImageData, ModelInfo } from '../api';
 import { useT } from '../settings';
 import {
+  adaptiveImageBudget,
+  appendImagesWithinBudget,
   countPending,
   fileToImageData,
+  imageBase64Bytes,
   isImageFile,
   MAX_IMAGES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_MB,
+  MAX_TOTAL_IMAGE_MB,
   type PendingAttach,
   type PendingImage,
 } from '../lib/attachments';
@@ -135,34 +141,50 @@ export function InlineBubbleEditor({
   }, [onCancel, escCancelEdit]);
 
   async function handleAddFiles(files: FileList | File[]) {
-    const list = Array.from(files);
-    const counts = countPending(pendingAttach);
-    const added: PendingAttach[] = [];
+    const imageFiles = Array.from(files).filter(isImageFile);
+    if (!imageFiles.length) return;
+    const existingImages = pendingToImageData(pendingAttach);
+    const budget = adaptiveImageBudget(
+      imageBase64Bytes(existingImages),
+      existingImages.length,
+      imageFiles.length,
+    );
+    const oversized: string[] = [];
     const undecodable: string[] = [];
+    const converted: ImageData[] = [];
     setUploading(true);
-    for (const file of list) {
-      if (counts.images >= MAX_IMAGES) break;
-      if (isImageFile(file)) {
-        const img = await fileToImageData(file);
+    try {
+      for (const file of imageFiles) {
+        if (file.size > MAX_IMAGE_BYTES) {
+          oversized.push(file.name);
+          continue;
+        }
+        const img = await fileToImageData(file, budget);
         if (img) {
-          counts.images += 1;
-          added.push({
-            id: `bubble-attach-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            kind: 'image',
-            image: img,
-          });
+          converted.push(img);
         } else {
           // 浏览器解不开的格式（HEIC/TIFF 等）不会静默丢失，明确提示用户先转格式
           undecodable.push(file.name);
         }
       }
+    } finally {
+      setUploading(false);
     }
-    setUploading(false);
-    if (undecodable.length > 0) {
+    const { accepted, skippedCountLimit, skippedByteBudget } = appendImagesWithinBudget(
+      existingImages,
+      converted,
+    );
+    if (oversized.length > 0) {
+      showToast(t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) }), 'error');
+    } else if (undecodable.length > 0) {
       showToast(t('attach.undecodable', { name: undecodable[0] }), 'error');
+    } else if (skippedByteBudget > 0) {
+      showToast(t('attach.totalTooLarge', { mb: String(MAX_TOTAL_IMAGE_MB) }), 'error');
+    } else if (skippedCountLimit > 0) {
+      showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
     }
-    if (added.length) {
-      setPendingAttach((prev) => [...prev, ...added]);
+    if (accepted.length) {
+      setPendingAttach((prev) => [...prev, ...imagesToPending(accepted)]);
     }
   }
 

@@ -8619,6 +8619,9 @@ html[data-keyboard-open] .chat-landing {
   opacity: 0.5;
   cursor: default;
 }
+.user-input-skip-all {
+  margin-right: auto;
+}
 
 /* === Tool detail (expanded args + output) === */
 .tool-chevron {

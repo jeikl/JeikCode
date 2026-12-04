@@ -155,10 +155,12 @@ fn answer_summary(resp: &UserInputResponse) -> String {
     }
 }
 
+const SKIPPED_QUESTION_ANSWER: &str = "User chose to skip this question.";
+
 /// Map one question's response to its answer clause (shared by single + batch).
 fn answer_clause(resp: &UserInputResponse) -> String {
     if resp.declined {
-        return "No answer (declined).".to_string();
+        return SKIPPED_QUESTION_ANSWER.to_string();
     }
     let summary = answer_summary(resp);
     if resp.images.is_empty() {
@@ -206,7 +208,7 @@ pub fn format_batch_result(reqs: &[UserInputRequest], resps: &[UserInputResponse
                     }
                     clause
                 })
-                .unwrap_or_else(|| "No answer (declined).".to_string());
+                .unwrap_or_else(|| SKIPPED_QUESTION_ANSWER.to_string());
             format!("Q{} ({}): {}", i + 1, req.header, clause)
         })
         .collect();
@@ -697,7 +699,23 @@ mod tests {
         let out = format_batch_result(&reqs, &resps).content;
         assert_eq!(
             out,
-            "Q1 (Auth): User selected: \"OAuth\"\nQ2 (Note): No answer (declined)."
+            "Q1 (Auth): User selected: \"OAuth\"\nQ2 (Note): User chose to skip this question."
+        );
+
+        let three = vec![reqs[0].clone(), reqs[1].clone(), reqs[1].clone()];
+        let mixed = vec![
+            UserInputResponse::declined(),
+            UserInputResponse {
+                declined: false,
+                selected: vec![],
+                text: Some("keep going".into()),
+                images: vec![],
+            },
+            UserInputResponse::declined(),
+        ];
+        assert_eq!(
+            format_batch_result(&three, &mixed).content,
+            "Q1 (Auth): User chose to skip this question.\nQ2 (Note): User answered: \"keep going\"\nQ3 (Note): User chose to skip this question."
         );
     }
 

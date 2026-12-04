@@ -12,11 +12,15 @@ import type { ImageData } from '../api';
 import { collectClipboardFiles } from '../lib/clipboard';
 import {
   ACCEPTED_IMAGE_INPUT_ACCEPT,
+  adaptiveImageBudget,
+  appendImagesWithinBudget,
   fileToImageData,
+  imageBase64Bytes,
   isImageFile,
   MAX_IMAGES,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_MB,
+  MAX_TOTAL_IMAGE_BASE64_BYTES,
 } from '../lib/attachments';
 import { AttachmentTray } from './chat/AttachmentTray';
 import { convertPastedImages, pasteText } from './userInputImages';
@@ -126,12 +130,14 @@ function QuestionBody({
   state,
   setState,
   disabled,
+  maxTotalBase64Bytes = MAX_TOTAL_IMAGE_BASE64_BYTES,
 }: {
   q: UserInputQuestion;
   nameSuffix: string;
   state: AnswerState;
   setState: Dispatch<StateUpdater<AnswerState>>;
   disabled: boolean;
+  maxTotalBase64Bytes?: number;
 }) {
   const t = useT();
   const freeTextRef = useRef<HTMLInputElement>(null);
@@ -165,19 +171,45 @@ function QuestionBody({
       if (textInsert?.text) setState((prev) => ({ ...prev, ...nextTextPatch(prev) }));
       return;
     }
+    const budget = adaptiveImageBudget(
+      imageBase64Bytes(state.images),
+      state.images.length,
+      files.length,
+      maxTotalBase64Bytes,
+      MAX_IMAGES,
+    );
     processingRef.current = true;
     setState((prev) => ({ ...prev, ...nextTextPatch(prev), processing: true }));
     void (async () => {
       try {
-        const images = await convertPastedImages(files, MAX_IMAGE_BYTES, fileToImageData, (kind, file) => {
-          const message = kind === 'large'
-            ? t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) })
-            : file.name
-              ? t('attach.undecodable', { name: file.name })
-              : t('attach.pasteDecodeFailed');
-          showToast(message, 'error');
+        const images = await convertPastedImages(
+          files,
+          MAX_IMAGE_BYTES,
+          (file) => fileToImageData(file, budget),
+          (kind, file) => {
+            const message = kind === 'large'
+              ? t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) })
+              : file.name
+                ? t('attach.undecodable', { name: file.name })
+                : t('attach.pasteDecodeFailed');
+            showToast(message, 'error');
+          },
+        );
+        setState((prev) => {
+          const { accepted, skippedByteBudget, skippedCountLimit } = appendImagesWithinBudget(
+            prev.images,
+            images,
+            MAX_IMAGES,
+            maxTotalBase64Bytes,
+          );
+          if (skippedByteBudget > 0) {
+            const limitMb = Math.max(1, Math.floor(maxTotalBase64Bytes / (1024 * 1024)));
+            showToast(t('attach.totalTooLarge', { mb: String(limitMb) }), 'error');
+          } else if (skippedCountLimit > 0) {
+            showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
+          }
+          return { ...prev, images: [...prev.images, ...accepted] };
         });
-        setState((prev) => ({ ...prev, images: [...prev.images, ...images].slice(0, MAX_IMAGES) }));
       } finally {
         processingRef.current = false;
         setState((prev) => ({ ...prev, processing: false }));
@@ -578,6 +610,14 @@ function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPro
     const committed = commitCurrent();
     goToStep(committed, step - 1);
   }
+  function skipCurrent() {
+    if (loading || state.processing) return;
+    const nextAnswers = answers.slice();
+    nextAnswers[step] = declinedAnswer();
+    setAnswers(nextAnswers);
+    if (isLast) void postAll(nextAnswers);
+    else goToStep(nextAnswers, step + 1);
+  }
   async function skipAll() {
     if (loading) return;
     setLoading(true);
@@ -593,6 +633,14 @@ function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPro
   }
 
   const nextDisabled = loading || !answerReady(q, state);
+  const otherStepsBytes = answers.reduce(
+    (sum, item, idx) => (idx === step || !item.images?.length ? sum : sum + imageBase64Bytes(item.images)),
+    0,
+  );
+  const maxStepBase64Bytes = Math.min(
+    MAX_TOTAL_IMAGE_BASE64_BYTES,
+    Math.max(0, 24 * 1024 * 1024 - otherStepsBytes),
+  );
 
   return (
     <CardShell
@@ -603,21 +651,31 @@ function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPro
       onClose={() => void skipAll()}
       footer={
         <>
-          <button class="btn" disabled={loading} onClick={skipAll}>
-            {t('userInput.skip')}
+          <button class="btn user-input-skip-all" disabled={loading} onClick={skipAll}>
+            {t('userInput.skipAll')}
           </button>
           {step > 0 && (
             <button class="btn" disabled={loading || state.processing} onClick={back}>
               ←
             </button>
           )}
+          <button class="btn" disabled={loading || state.processing} onClick={skipCurrent}>
+            {t('userInput.skipQuestion')}
+          </button>
           <button class="btn btn-primary" disabled={nextDisabled} onClick={next}>
             {isLast ? t('userInput.submit') : '→'}
           </button>
         </>
       }
     >
-      <QuestionBody q={q} nameSuffix={`${req.request_id}-${step}`} state={state} setState={setState} disabled={loading} />
+      <QuestionBody
+        q={q}
+        nameSuffix={`${req.request_id}-${step}`}
+        state={state}
+        setState={setState}
+        disabled={loading}
+        maxTotalBase64Bytes={maxStepBase64Bytes}
+      />
       {error && <p class="user-input-error">{error}</p>}
     </CardShell>
   );

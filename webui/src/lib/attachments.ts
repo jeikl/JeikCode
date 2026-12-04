@@ -1,9 +1,12 @@
 import type { ImageData } from '../api';
 
-/** Max attached images per message and per-image byte cap (raw file size). */
-export const MAX_IMAGES = 6;
+/** Max attached images per message, per-image byte cap, and per-message total base64 cap. */
+export const MAX_IMAGES = 10;
 export const MAX_IMAGE_MB = 8;
 export const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024;
+/** Total base64 budget per message (~14 MiB), keeping display JSONL rows safely under 16 MiB. */
+export const MAX_TOTAL_IMAGE_MB = 14;
+export const MAX_TOTAL_IMAGE_BASE64_BYTES = MAX_TOTAL_IMAGE_MB * 1024 * 1024;
 
 /** Supported multimodal image MIME types (Anthropic, OpenAI, Gemini compatible). */
 export const ACCEPTED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const;
@@ -134,26 +137,103 @@ export function prefersLosslessPng(sourceMime: string): boolean {
  *    改走同样支持 alpha、且对文字远好于 JPEG 的 WebP（浏览器不支持时会自行回退为 PNG）；
  * 2. 照片源（JPEG）直接重编码 JPEG；3. 其余不透明图退 PNG→JPEG。
  */
+export interface ImageEncodeBudget {
+  passthroughBytes: number;
+  pngBudgetBytes: number;
+  lossyBudgetBytes: number;
+  maxDimension: number;
+}
+
+export function imageBase64Bytes(images: readonly Pick<ImageData, 'data'>[]): number {
+  let total = 0;
+  for (const img of images) total += img.data.length;
+  return total;
+}
+
+/**
+ * Compute per-image encoding budget from remaining message capacity so multi-image
+ * uploads (up to 10) auto-tighten compression to stay inside MAX_TOTAL_IMAGE_BASE64_BYTES.
+ */
+export function adaptiveImageBudget(
+  existingBase64Bytes: number,
+  existingCount: number,
+  incomingCount: number,
+  maxTotalBase64Bytes = MAX_TOTAL_IMAGE_BASE64_BYTES,
+  maxImages = MAX_IMAGES,
+): ImageEncodeBudget {
+  const remainingBase64 = Math.max(0, maxTotalBase64Bytes - existingBase64Bytes);
+  const slots = Math.max(1, Math.min(Math.max(1, maxImages - existingCount), Math.max(1, incomingCount)));
+  const perImageRaw = Math.min(
+    MAX_IMAGE_BYTES,
+    Math.max(256 * 1024, Math.floor((remainingBase64 * 3) / 4 / slots)),
+  );
+  if (perImageRaw >= PNG_BUDGET_BYTES) {
+    return {
+      passthroughBytes: PASSTHROUGH_IMAGE_BYTES,
+      pngBudgetBytes: PNG_BUDGET_BYTES,
+      lossyBudgetBytes: MAX_IMAGE_BYTES,
+      maxDimension: MAX_IMAGE_DIMENSION,
+    };
+  }
+  return {
+    passthroughBytes: Math.min(PASSTHROUGH_IMAGE_BYTES, perImageRaw),
+    pngBudgetBytes: Math.min(PNG_BUDGET_BYTES, Math.floor(perImageRaw * 0.85)),
+    lossyBudgetBytes: perImageRaw,
+    maxDimension: perImageRaw <= Math.floor(1.5 * 1024 * 1024) ? 1920 : MAX_IMAGE_DIMENSION,
+  };
+}
+
+/**
+ * Accept converted images within both count (MAX_IMAGES) and total base64 budget.
+ */
+export function appendImagesWithinBudget(
+  existing: readonly ImageData[],
+  candidates: readonly ImageData[],
+  maxImages = MAX_IMAGES,
+  maxTotalBase64Bytes = MAX_TOTAL_IMAGE_BASE64_BYTES,
+): { accepted: ImageData[]; skippedCountLimit: number; skippedByteBudget: number } {
+  const accepted: ImageData[] = [];
+  let count = existing.length;
+  let totalBytes = imageBase64Bytes(existing);
+  let skippedCountLimit = 0;
+  let skippedByteBudget = 0;
+  for (const img of candidates) {
+    if (count >= maxImages) {
+      skippedCountLimit += 1;
+      continue;
+    }
+    if (totalBytes + img.data.length > maxTotalBase64Bytes) {
+      skippedByteBudget += 1;
+      continue;
+    }
+    accepted.push(img);
+    count += 1;
+    totalBytes += img.data.length;
+  }
+  return { accepted, skippedCountLimit, skippedByteBudget };
+}
+
 export function planLossyEncoders(
   sourceMime: string,
   hasAlpha: boolean,
   budget = MAX_IMAGE_BYTES,
 ): ImageEncoder[] {
+  const clamped = Math.min(MAX_IMAGE_BYTES, Math.max(1, budget));
   if (hasAlpha) {
     return [
-      { media_type: 'image/webp', quality: WEBP_QUALITY, maxBytes: budget },
-      { media_type: 'image/png', maxBytes: MAX_IMAGE_BYTES },
+      { media_type: 'image/webp', quality: WEBP_QUALITY, maxBytes: clamped },
+      { media_type: 'image/png', maxBytes: clamped },
     ];
   }
   if (normalizeMimeType(sourceMime) === 'image/jpeg') {
     return [
-      { media_type: 'image/jpeg', quality: JPEG_QUALITY, maxBytes: budget },
-      { media_type: 'image/webp', quality: WEBP_QUALITY, maxBytes: MAX_IMAGE_BYTES },
+      { media_type: 'image/jpeg', quality: JPEG_QUALITY, maxBytes: clamped },
+      { media_type: 'image/webp', quality: WEBP_QUALITY, maxBytes: clamped },
     ];
   }
   return [
-    { media_type: 'image/jpeg', quality: JPEG_QUALITY, maxBytes: budget },
-    { media_type: 'image/webp', quality: WEBP_QUALITY, maxBytes: MAX_IMAGE_BYTES },
+    { media_type: 'image/jpeg', quality: JPEG_QUALITY, maxBytes: clamped },
+    { media_type: 'image/webp', quality: WEBP_QUALITY, maxBytes: clamped },
   ];
 }
 
@@ -372,6 +452,8 @@ function encodeCanvas(
 interface TranscodeOptions {
   /** 已确定的透明通道结论（如 libheif 解码时顺带得出的），省掉一次整幅像素扫描。 */
   alphaHint?: boolean;
+  pngBudgetBytes?: number;
+  lossyBudgetBytes?: number;
 }
 
 function transcodeToImageData(
@@ -386,10 +468,13 @@ function transcodeToImageData(
   const canvas = downscaleToCanvas(source, naturalWidth, naturalHeight, target.width, target.height);
   if (!canvas) return null;
 
+  const pngBudget = options.pngBudgetBytes ?? PNG_BUDGET_BYTES;
+  const lossyBudget = options.lossyBudgetBytes ?? MAX_IMAGE_BYTES;
+
   // 1) 截图/文字图：优先无损 PNG（天然保留 alpha，不会出现黑底）
   if (prefersLosslessPng(sourceMime)) {
-    const png = encodeCanvas(canvas, { media_type: 'image/png', maxBytes: PNG_BUDGET_BYTES });
-    if (png && png.bytes <= PNG_BUDGET_BYTES) {
+    const png = encodeCanvas(canvas, { media_type: 'image/png', maxBytes: pngBudget });
+    if (png && png.bytes <= pngBudget) {
       return { media_type: png.media_type, data: png.data };
     }
   }
@@ -398,7 +483,7 @@ function transcodeToImageData(
   const hasAlpha = options.alphaHint
     ?? (normalizeMimeType(sourceMime) === 'image/jpeg' ? false : canvasHasTransparency(canvas));
   let smallest: { media_type: string; data: string; bytes: number } | null = null;
-  for (const encoder of planLossyEncoders(sourceMime, hasAlpha)) {
+  for (const encoder of planLossyEncoders(sourceMime, hasAlpha, lossyBudget)) {
     const encoded = encodeCanvas(canvas, encoder);
     if (!encoded) continue;
     if (!smallest || encoded.bytes < smallest.bytes) smallest = encoded;
@@ -407,7 +492,8 @@ function transcodeToImageData(
     }
   }
 
-  if (attempt < 2) {
+  const maxAttempts = lossyBudget < MAX_IMAGE_BYTES ? 3 : 2;
+  if (attempt < maxAttempts) {
     const retry = {
       width: Math.max(1, Math.round(target.width * 0.7)),
       height: Math.max(1, Math.round(target.height * 0.7)),
@@ -430,7 +516,10 @@ function transcodeToImageData(
  *    仍解不开的格式直接丢弃，绝不错标 MIME 后当成正常图片发出去；
  * 6. 在缺少 DOM 环境（如 Node.js 单元测试）下提供安全回退。
  */
-export async function fileToImageData(file: File): Promise<ImageData | null> {
+export async function fileToImageData(
+  file: File,
+  budget?: Partial<ImageEncodeBudget>,
+): Promise<ImageData | null> {
   if (file.size > MAX_IMAGE_BYTES) {
     return null;
   }
@@ -438,6 +527,11 @@ export async function fileToImageData(file: File): Promise<ImageData | null> {
   if (!isImageFile(file) && !(await looksLikeHeif(file))) {
     return null;
   }
+
+  const passthroughLimit = budget?.passthroughBytes ?? PASSTHROUGH_IMAGE_BYTES;
+  const pngBudgetBytes = budget?.pngBudgetBytes ?? PNG_BUDGET_BYTES;
+  const lossyBudgetBytes = budget?.lossyBudgetBytes ?? MAX_IMAGE_BYTES;
+  const maxDimension = budget?.maxDimension ?? MAX_IMAGE_DIMENSION;
 
   const normalizedType = normalizeMimeType(file.type);
   const guessedType = guessImageMediaType(file.name);
@@ -477,12 +571,12 @@ export async function fileToImageData(file: File): Promise<ImageData | null> {
         return;
       }
 
-      const targetDim = calculateScaleDimensions(naturalWidth, naturalHeight);
+      const targetDim = calculateScaleDimensions(naturalWidth, naturalHeight, maxDimension);
       const scaleNoop = targetDim.width === naturalWidth && targetDim.height === naturalHeight;
       const isStandardMime = !!rawMime && ACCEPTED_IMAGE_TYPES.includes(rawMime as typeof ACCEPTED_IMAGE_TYPES[number]);
 
       // 若分辨率无需缩放、格式已经是标准大模型格式、且大小在预算内，直接复用原图 Base64，100% 原始画质
-      if (scaleNoop && isStandardMime && file.size <= PASSTHROUGH_IMAGE_BYTES) {
+      if (scaleNoop && isStandardMime && file.size <= passthroughLimit) {
         void (async () => {
           const rawDataUrl = await readAsDataUrl(file);
           const parsed = rawDataUrl ? parseImageDataUrl(rawDataUrl, rawMime as string) : null;
@@ -493,7 +587,12 @@ export async function fileToImageData(file: File): Promise<ImageData | null> {
 
       // 需要等比缩放或转码（如手机高分辨率大图、超预算图片、或 iOS 的 HEIC 格式）
       try {
-        resolve(transcodeToImageData(img, naturalWidth, naturalHeight, targetDim, rawMime ?? ''));
+        resolve(
+          transcodeToImageData(img, naturalWidth, naturalHeight, targetDim, rawMime ?? '', {
+            pngBudgetBytes,
+            lossyBudgetBytes,
+          }),
+        );
       } catch {
         resolve(null);
       }
@@ -508,10 +607,12 @@ export async function fileToImageData(file: File): Promise<ImageData | null> {
           const heif = await decodeHeifToCanvas(file);
           if (heif) {
             const { canvas, hasAlpha } = heif;
-            const heifTarget = calculateScaleDimensions(canvas.width, canvas.height);
+            const heifTarget = calculateScaleDimensions(canvas.width, canvas.height, maxDimension);
             resolve(
               transcodeToImageData(canvas, canvas.width, canvas.height, heifTarget, 'image/heic', {
                 alphaHint: hasAlpha,
+                pngBudgetBytes,
+                lossyBudgetBytes,
               }),
             );
             return;

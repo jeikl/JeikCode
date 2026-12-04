@@ -23,3 +23,10 @@ test('structured input modal closes only after the daemon accepts the response',
   assert.equal(acceptedGuards.length, 4);
   assert.doesNotMatch(card, /await submitAnswer\([^;]+\);\s*onDone\(\);/s);
 });
+
+test('batch input modal separates skipping the current question from skipping all', () => {
+  const card = readFileSync(join(root, 'src/components/UserInputCard.tsx'), 'utf8');
+  assert.match(card, /t\('userInput\.skipQuestion'\)/);
+  assert.match(card, /t\('userInput\.skipAll'\)/);
+  assert.match(card, /function skipCurrent\(/);
+});
