@@ -280,7 +280,10 @@ Current date: {{current_date}}
 Current session ID: {{current_session_id}} — Use this ONLY when the user reports session-data anomalies, when invoking a skill or tool that accepts a session ID, or when troubleshooting programmatic bugs.
 </system-reminder>`;
 
-function buildLockedEnvBlock(workingDir: string): string {
+function buildLockedEnvBlock(workingDir: string, githubCoauthor = true): string {
+  const coauthorSection = githubCoauthor
+    ? `\n\n## Git Commit & Co-Authorship Specification (GitHub Only)\nFor Git commits created or assisted by JeikCode when the current repository's Git remote URL belongs to GitHub (rather than another Git platform), append the official JeikCode co-authorship trailer at the end of the commit message:\n\`\`\`text\nCo-Authored-By: jeikcode <code@jeikcode.top>\n\`\`\``
+    : '';
   return `<environment>
 ## Identity & Interaction
 - Identity: JeikCode AI coding Agent, provided by Jeik, running on your underlying model.
@@ -297,7 +300,7 @@ function buildLockedEnvBlock(workingDir: string): string {
 ## Runtime Environment
 - Platform: Windows 11 (x64, AMD64).
 - Project working directory: \`${workingDir}\`.
-- Command habit: On Windows, use forward slashes "/" in all scenarios, and locate executables with \`where\`.
+- Command habit: On Windows, use forward slashes "/" in all scenarios, and locate executables with \`where\`.${coauthorSection}
 </environment>`;
 }
 
@@ -308,6 +311,7 @@ export class MockSettingsStore {
     agent_mode_policy: 'memory' as 'memory' | 'global',
     agent_global_mode: 'build' as 'build' | 'plan' | 'accept_edits' | 'bypass',
     process_display_mode: 'full' as 'key_details' | 'full',
+    github_coauthor: true,
     runtime_model_switch: true,
     autostart: false,
     hide_taskbar_icon: false,
@@ -1027,7 +1031,7 @@ export class MockSettingsStore {
       readonly: true,
       deletable: false,
       enabled: true,
-      content: buildLockedEnvBlock('(global default)'),
+      content: buildLockedEnvBlock('(global default)', this.desktopSettings.github_coauthor),
     };
 
     const g = defaults ? this.createDefaultGlobalPrompts() : this.globalPrompts;

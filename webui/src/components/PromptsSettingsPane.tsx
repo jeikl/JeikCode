@@ -206,6 +206,7 @@ export function PromptsSettingsPane({
   const loadSeqRef = useRef(0);
   const baselineStampRef = useRef('');
   const dirtyRef = useRef(dirty);
+  const ctrlSaveActionRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     dirtyRef.current = dirty;
@@ -380,6 +381,15 @@ export function PromptsSettingsPane({
     return () => watcher.stop();
   }, [subTab, scope, selectedCwd]);
 
+  useEffect(() => {
+    if (subTab !== 'prompts' || typeof window === 'undefined') return;
+    const onDesktopSettings = () => {
+      if (!dirtyRef.current) void loadPrompts();
+    };
+    window.addEventListener('jeikcode:desktop_settings_changed', onDesktopSettings);
+    return () => window.removeEventListener('jeikcode:desktop_settings_changed', onDesktopSettings);
+  }, [subTab, scope, selectedCwd]);
+
   const toggleCollapse = (id: string) => {
     setExpandedIds((prev) => {
       const next = new Set(prev);
@@ -495,6 +505,25 @@ export function PromptsSettingsPane({
       setSaving(false);
     }
   };
+
+  ctrlSaveActionRef.current = () => {
+    if (subTab !== 'prompts' || guideOpen || pendingSwitchAction || saving || loading) return;
+    void handleSave();
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      if (subTab !== 'prompts' || guideOpen || pendingSwitchAction) return;
+      e.preventDefault();
+      ctrlSaveActionRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [subTab, guideOpen, pendingSwitchAction]);
 
   const handleResetAllDefaults = async () => {
     if (resettingDefaults || loading || saving) return;
@@ -862,7 +891,10 @@ export function PromptsSettingsPane({
               disabled={saving || loading}
               onClick={handleSave}
             >
-              {saving ? t('settings.saving') : t('settings.save')}
+              <span>{saving ? t('settings.saving') : t('settings.save')}</span>
+              <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+                Ctrl + S
+              </span>
               {dirty && <span class="settings-v2-dirty-dot" />}
             </button>
           </div>

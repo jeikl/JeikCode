@@ -2371,6 +2371,7 @@ export interface DesktopSettings {
   agent_mode_policy?: 'memory' | 'global';
   agent_global_mode?: ApprovalMode;
   process_display_mode?: ProcessDisplayMode;
+  github_coauthor?: boolean;
   runtime_model_switch?: boolean;
   autostart?: boolean;
   hide_taskbar_icon?: boolean;
@@ -2389,6 +2390,7 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       agent_mode_policy: 'memory',
       agent_global_mode: 'build',
       process_display_mode: 'full',
+      github_coauthor: true,
       runtime_model_switch: false,
       autostart: false,
       hide_taskbar_icon: false,

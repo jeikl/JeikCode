@@ -1873,6 +1873,10 @@ fn default_toggle_shortcut() -> String {
     "Ctrl+Alt+J".to_string()
 }
 
+fn default_github_coauthor() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DesktopSettingsPayload {
     #[serde(default = "default_close_action")]
@@ -1886,6 +1890,9 @@ pub struct DesktopSettingsPayload {
     /// 工作过程展示模式：`"full"`（完整过程，默认）或 `"key_details"`（关键细节）。
     #[serde(default = "default_process_display_mode")]
     pub process_display_mode: String,
+    /// 仅 GitHub 仓库提交附带 JeikCode 共同署名 Trailer（默认开启）。
+    #[serde(default = "default_github_coauthor")]
+    pub github_coauthor: bool,
     /// 运行时切换模型：开启后，运行中的回合在下一个模型小轮自动换 provider，
     /// 保留当前上下文；关闭时沿用“下一轮生效/延后”的旧行为。
     #[serde(default)]
@@ -1912,6 +1919,7 @@ impl Default for DesktopSettingsPayload {
             agent_mode_policy: default_agent_mode_policy(),
             agent_global_mode: default_agent_global_mode(),
             process_display_mode: default_process_display_mode(),
+            github_coauthor: default_github_coauthor(),
             runtime_model_switch: false,
             autostart: false,
             hide_taskbar_icon: false,
@@ -1931,6 +1939,8 @@ pub struct DesktopSettingsUpdate {
     pub agent_global_mode: Option<String>,
     #[serde(default)]
     pub process_display_mode: Option<String>,
+    #[serde(default)]
+    pub github_coauthor: Option<bool>,
     #[serde(default)]
     pub runtime_model_switch: Option<bool>,
     #[serde(default)]
@@ -2043,6 +2053,10 @@ fn desktop_settings_from_object(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("full")
             .to_string(),
+        github_coauthor: root
+            .get("github_coauthor")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(default_github_coauthor),
         runtime_model_switch: root
             .get("runtime_model_switch")
             .and_then(serde_json::Value::as_bool)
@@ -2104,6 +2118,9 @@ pub(crate) fn merge_desktop_settings_at(
     if let Some(display_mode) = &update.process_display_mode {
         current.process_display_mode = display_mode.clone();
     }
+    if let Some(enabled) = update.github_coauthor {
+        current.github_coauthor = enabled;
+    }
     if let Some(enabled) = update.runtime_model_switch {
         current.runtime_model_switch = enabled;
     }
@@ -2132,6 +2149,10 @@ pub(crate) fn merge_desktop_settings_at(
     root.insert(
         "process_display_mode".to_string(),
         serde_json::Value::String(normalized.process_display_mode.clone()),
+    );
+    root.insert(
+        "github_coauthor".to_string(),
+        serde_json::Value::Bool(normalized.github_coauthor),
     );
     root.insert(
         "runtime_model_switch".to_string(),
@@ -2940,6 +2961,42 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(normalized.process_display_mode, "full");
+    }
+
+    #[test]
+    fn desktop_settings_github_coauthor_round_trip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+
+        assert!(super::load_desktop_settings_payload_at(&path).github_coauthor);
+
+        let disabled = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                github_coauthor: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!disabled.github_coauthor);
+        assert!(!super::load_desktop_settings_payload_at(&path).github_coauthor);
+
+        let after_other = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                close_action: Some("tray".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!after_other.github_coauthor);
+
+        let re_enabled = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                github_coauthor: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(re_enabled.github_coauthor);
     }
 
     #[test]

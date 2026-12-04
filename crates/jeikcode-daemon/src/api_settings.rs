@@ -119,7 +119,8 @@ pub(crate) struct ScopeQuery {
     scope: Option<String>,
     #[serde(default)]
     working_dir: Option<String>,
-    #[serde(default)]
+    /// 前端恢复默认传 `?defaults=1`，兼容 `true/false` 与 `0/1` 布尔写法。
+    #[serde(default, deserialize_with = "crate::api_update::de_opt_bool")]
     defaults: Option<bool>,
 }
 
@@ -1402,6 +1403,7 @@ mod tests {
         assert_eq!(put_resp.status(), StatusCode::OK);
 
         let stamp_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/prompts/stamp?scope=global")
@@ -1418,6 +1420,31 @@ mod tests {
         )
         .unwrap();
         assert_ne!(stamp_json["stamp"].as_str().unwrap(), stamp_before);
+
+        // `?defaults=1`（前端“恢复默认”使用数字布尔参数）必须返回 200 及出厂默认配置，不能报错 400
+        let defaults_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/prompts/config?scope=global&defaults=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(defaults_resp.status(), StatusCode::OK);
+        let defaults_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(defaults_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            defaults_json["user_blocks"]
+                .as_array()
+                .map(|v| v.len())
+                .unwrap_or(99),
+            0
+        );
     }
 
     #[tokio::test]

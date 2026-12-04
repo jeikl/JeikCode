@@ -350,6 +350,7 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
   const loadSeqRef = useRef(0);
   const dirtyRef = useRef(false);
   const ignoreSelfCapUntilRef = useRef(0);
+  const ctrlSaveActionRef = useRef<(target: EventTarget | null) => void>(() => {});
 
   const isDirty = subKind === 'mcp' ? mcpDirty : skillsDirty;
 
@@ -692,6 +693,33 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
     ? toWorkspaceDisplayPath(activePath, scope === 'workspace' ? selectedCwd : undefined)
     : '';
 
+  ctrlSaveActionRef.current = (target) => {
+    if (skillWebPickerOpen || pendingSwitchAction) return;
+    const el = target instanceof Element ? target : null;
+    if (subKind === 'skills' && editingSkill && el?.closest('.skill-inline-preview')) {
+      const targetSkill = (skillsData?.skills || []).find((s) => !editingSkill.create && s.id === editingSkill.id);
+      if (targetSkill?.editable) {
+        void handleSaveSkillMd();
+        return;
+      }
+    }
+    if (saving || loading) return;
+    void handleSave();
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      e.preventDefault();
+      ctrlSaveActionRef.current(e.target);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   return (
     <div class="settings-v2-pane">
       {/* 顶栏：MCP/Skills 切换 + 全局/工作区作用域 + 重载 + 保存 */}
@@ -752,7 +780,10 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
             disabled={saving || loading}
             onClick={handleSave}
           >
-            {saving ? t('settings.saving') : t('settings.save')}
+            <span>{saving ? t('settings.saving') : t('settings.save')}</span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              Ctrl + S
+            </span>
             {isDirty && <span class="settings-v2-dirty-dot" />}
           </button>
         </div>
@@ -1458,10 +1489,13 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
                             {sk.editable && (
                               <button
                                 type="button"
-                                class="btn btn-primary"
+                                class="btn btn-primary skill-inline-save-btn"
                                 onClick={handleSaveSkillMd}
                               >
-                                {t('settings.save')}
+                                <span>{t('settings.save')}</span>
+                                <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+                                  Ctrl + S
+                                </span>
                               </button>
                             )}
                           </div>

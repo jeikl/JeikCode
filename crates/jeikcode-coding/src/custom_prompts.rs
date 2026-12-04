@@ -73,8 +73,16 @@ const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 - Project working directory: `{working_dir}`.
 - Command habit: {command_habit}.
 - Temp files: use `\"$TMPDIR\"` instead of hardcoding `/tmp`; it works for shell-internal paths and as an argument to native Windows programs (python / node / curl, etc.); use `\"$TMPDIR_WIN\"` for nested non-bash shells.
-- Desktop: use `\"$DESKTOP\"` instead of assuming `~/Desktop`; it honors a relocated or redirected desktop; `\"$DESKTOP_WIN\"` is the equivalent alias.
+- Desktop: use `\"$DESKTOP\"` instead of assuming `~/Desktop`; it honors a relocated or redirected desktop; `\"$DESKTOP_WIN\"` is the equivalent alias.{github_coauthor_section}
 </environment>";
+
+/// 内置只读基线 `Environment` 按系统设置开关附带的 GitHub 共同署名规范（保持纯英文 Agent Core 规范）。
+const BUILTIN_GITHUB_COAUTHOR_SECTION: &str = "\
+## Git Commit & Co-Authorship Specification (GitHub Only)
+For Git commits created or assisted by JeikCode when the current repository's Git remote URL belongs to GitHub (rather than another Git platform), append the official JeikCode co-authorship trailer at the end of the commit message:
+```text
+Co-Authored-By: jeikcode <code@jeikcode.top>
+```";
 
 pub const DEFAULT_SYSTEM_REMINDER_PREVIEW: &str = "\
 <system-reminder>
@@ -1011,8 +1019,46 @@ fn load_active_workspace_prompts(working_dir: Option<&Path>) -> Option<LoadedPro
     Some(load_prompts_dir_cached(&ws_prompts, false))
 }
 
+/// 读取全局配置目录中 `desktop-settings.json` 的 `github_coauthor` 开关（默认开启）。
+pub fn read_github_coauthor_enabled_in(home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return true;
+    };
+    let path = home.join("desktop-settings.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.get("github_coauthor")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(true)
+}
+
 /// 动态渲染系统内置只读块 `Environment`（`block_1`），无磁盘 `init.yaml` 依赖。
 pub fn render_builtin_environment(working_dir: Option<&Path>) -> String {
+    let home = {
+        #[cfg(test)]
+        if FORCE_EMBEDDED_RULES.with(|flag| flag.get()) {
+            None
+        } else {
+            resolve_global_home_dir()
+        }
+        #[cfg(not(test))]
+        {
+            resolve_global_home_dir()
+        }
+    };
+    let include_github_coauthor = read_github_coauthor_enabled_in(home.as_deref());
+    render_builtin_environment_with_options(working_dir, include_github_coauthor)
+}
+
+pub fn render_builtin_environment_with_options(
+    working_dir: Option<&Path>,
+    include_github_coauthor: bool,
+) -> String {
     let os_platform = detect_os_platform();
     let command_habit = detect_command_habit();
     let cwd = working_dir
@@ -1023,10 +1069,16 @@ pub fn render_builtin_environment(working_dir: Option<&Path>) -> String {
                 .map(|p| jeikcode_capabilities::pathnorm::to_display(&p))
                 .unwrap_or_else(|_| ".".to_string())
         });
+    let github_coauthor_section = if include_github_coauthor {
+        format!("\n\n{BUILTIN_GITHUB_COAUTHOR_SECTION}")
+    } else {
+        String::new()
+    };
     BUILTIN_ENVIRONMENT_TEMPLATE
         .replace("{os_platform}", &os_platform)
         .replace("{working_dir}", &cwd)
         .replace("{command_habit}", &command_habit)
+        .replace("{github_coauthor_section}", &github_coauthor_section)
 }
 
 fn format_system_block_for_wire(
@@ -1337,7 +1389,8 @@ fn resolve_scope_user_wrap_file(
     }
 }
 
-fn build_locked_environment_dto(working_dir: Option<&Path>) -> PromptBlockDto {
+fn build_locked_environment_dto(home: &Path, working_dir: Option<&Path>) -> PromptBlockDto {
+    let include_coauthor = read_github_coauthor_enabled_in(Some(home));
     PromptBlockDto {
         id: "sys-1".to_string(),
         label: "Environment".to_string(),
@@ -1350,7 +1403,7 @@ fn build_locked_environment_dto(working_dir: Option<&Path>) -> PromptBlockDto {
         deletable: false,
         resettable: None,
         enabled: true,
-        content: render_builtin_environment(working_dir),
+        content: render_builtin_environment_with_options(working_dir, include_coauthor),
         default_content: None,
     }
 }
@@ -1435,7 +1488,7 @@ pub fn load_prompts_config_in(
 
     let mut system_blocks = Vec::new();
     if scope_norm == "global" {
-        system_blocks.push(build_locked_environment_dto(working_dir));
+        system_blocks.push(build_locked_environment_dto(home, working_dir));
     }
     let mut user_blocks = Vec::new();
     for entry in &loaded.order.blocks {
@@ -2084,6 +2137,37 @@ mod tests {
             .path()
             .join(".jeikcode/preferences/user-wrap.md")
             .exists());
+
+        invalidate_cache_for_test();
+    }
+
+    #[test]
+    #[serial_test::serial(jeikcode_home)]
+    fn github_coauthor_toggle_controls_environment_prompt_block() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        invalidate_cache_for_test();
+
+        // 默认开启：内置 Environment 块应携带 GitHub Co-Authored-By 规范。
+        let default_cfg = load_prompts_config_in(home.path(), "global", None, false).unwrap();
+        assert!(default_cfg.system_blocks[0]
+            .content
+            .contains("Co-Authored-By: jeikcode <code@jeikcode.top>"));
+        assert!(assemble_system_prompt_blocks(None, None)[0]
+            .contains("Git Commit & Co-Authorship Specification (GitHub Only)"));
+
+        // 关闭开关：Environment 预览块和运行时系统块都应移除该规范。
+        std::fs::write(
+            home.path().join("desktop-settings.json"),
+            r#"{"github_coauthor":false}"#,
+        )
+        .unwrap();
+        let disabled_cfg = load_prompts_config_in(home.path(), "global", None, false).unwrap();
+        assert!(!disabled_cfg.system_blocks[0]
+            .content
+            .contains("Co-Authored-By: jeikcode <code@jeikcode.top>"));
+        assert!(!assemble_system_prompt_blocks(None, None)[0]
+            .contains("Co-Authored-By: jeikcode <code@jeikcode.top>"));
 
         invalidate_cache_for_test();
     }

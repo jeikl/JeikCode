@@ -309,6 +309,7 @@ function AccountFormDialog({
   const [skipTls, setSkipTls] = useState(Boolean(editing?.skip_tls_verify));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const ctrlSaveActionRef = useRef<() => void>(() => {});
 
   const handleTypeChange = (nextType: string) => {
     setType(nextType);
@@ -362,6 +363,25 @@ function AccountFormDialog({
       setSaving(false);
     }
   };
+
+  ctrlSaveActionRef.current = () => {
+    if (saving) return;
+    void handleSave();
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      e.preventDefault();
+      e.stopPropagation();
+      ctrlSaveActionRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return (
     <SettingsModal
@@ -424,8 +444,11 @@ function AccountFormDialog({
           <button class="btn" type="button" onClick={onClose} disabled={saving}>
             {t('settings.close')}
           </button>
-          <button class="btn btn-primary" type="button" onClick={handleSave} disabled={saving}>
-            {saving ? t('settings.saving') : t('settings.save')}
+          <button class="btn btn-primary settings-save-shortcut-btn" type="button" onClick={handleSave} disabled={saving}>
+            <span>{saving ? t('settings.saving') : t('settings.save')}</span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              Ctrl + S
+            </span>
           </button>
         </div>
       </div>
@@ -1088,6 +1111,7 @@ function ProviderFormDialog({
   const [setDefault, setSetDefault] = useState(editing?.is_default ?? false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const ctrlSaveActionRef = useRef<() => void>(() => {});
 
   const [candidates, setCandidates] = useState<string[]>([]);
   const [fetching, setFetching] = useState(false);
@@ -1265,6 +1289,25 @@ function ProviderFormDialog({
       setSaving(false);
     }
   };
+
+  ctrlSaveActionRef.current = () => {
+    if (saving || accounts.length === 0) return;
+    void handleSave();
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      e.preventDefault();
+      e.stopPropagation();
+      ctrlSaveActionRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return (
     <SettingsModal
@@ -1628,18 +1671,23 @@ function ProviderFormDialog({
             {t('settings.close')}
           </button>
           <button
-            class="btn btn-primary btn-capsule-primary"
+            class="btn btn-primary btn-capsule-primary settings-save-shortcut-btn"
             type="button"
             disabled={saving || accounts.length === 0}
             onClick={() => void handleSave()}
           >
-            {isEdit
-              ? saving
-                ? t('settings.saving')
-                : t('settings.save')
-              : saving
-                ? t('settings.adding')
-                : t('settings.add')}
+            <span>
+              {isEdit
+                ? saving
+                  ? t('settings.saving')
+                  : t('settings.save')
+                : saving
+                  ? t('settings.adding')
+                  : t('settings.add')}
+            </span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              Ctrl + S
+            </span>
           </button>
         </div>
       </div>

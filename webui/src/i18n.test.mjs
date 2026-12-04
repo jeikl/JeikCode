@@ -160,12 +160,16 @@ test('Google-style navigator.languages chain matching respects first supported c
 });
 
 test('legacy and regional persisted values normalize on reload', () => {
-  for (const [value, expected] of [['zh', 'zh'], ['en', 'en'], ['vi', 'vi'], ['vi-VN', 'vi'], ['zh-CN', 'zh'], ['en-US', 'en'], ['VI_vn', 'vi'], ['invalid', 'en']]) {
+  for (const [value, expected] of [['zh', 'zh'], ['en', 'en'], ['vi', 'vi'], ['vi-VN', 'vi'], ['zh-CN', 'zh'], ['en-US', 'en'], ['VI_vn', 'vi'], ['ar', 'ar'], ['invalid', 'en']]) {
     const h = harness(value);
     assert.equal(h.context().lang, expected);
     assert.equal(h.storage.get('jeikcode.lang'), expected);
     assert.equal(h.attrs.lang, expected === 'zh' ? 'zh-CN' : expected);
-    assert.equal(h.context().t('sidebar.mcpTools', { n: 3 }), messages[expected]['sidebar.mcpTools'].replace('{n}', '3'));
+    assert.equal(h.attrs.dir, 'ltr');
+    assert.equal(h.attrs['data-app-lang'], expected);
+    if (messages[expected]?.['sidebar.mcpTools']) {
+      assert.equal(h.context().t('sidebar.mcpTools', { n: 3 }), messages[expected]['sidebar.mcpTools'].replace('{n}', '3'));
+    }
   }
 });
 

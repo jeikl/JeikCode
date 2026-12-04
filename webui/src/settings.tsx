@@ -494,12 +494,12 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }, [theme]);
 
-  // Apply document direction (RTL for Arabic, LTR for others) and record active app language.
+  // 保持应用外壳始终为 LTR 空间布局（不随阿拉伯语翻转侧栏/工具栏），同时记录当前应用语言供双向文本自然排版。
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : lang);
-      document.documentElement.setAttribute('dir', lang === 'ar' ? 'rtl' : 'ltr');
-      document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+      document.documentElement.setAttribute('dir', 'ltr');
+      document.documentElement.dir = 'ltr';
       document.documentElement.setAttribute('data-app-lang', lang);
     }
     try {

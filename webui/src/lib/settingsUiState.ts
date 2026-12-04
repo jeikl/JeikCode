@@ -3,7 +3,7 @@
  * 打开设置弹窗、切换内部页签、全局/工作区作用域、工作区选择、Visual/JSON 视图及卡片折叠状态均可记忆。
  */
 
-export type SystemSettingsTabKey = 'models' | 'mcp_skills' | 'prompts' | 'desktop' | 'about';
+export type SystemSettingsTabKey = 'models' | 'mcp_skills' | 'prompts' | 'desktop' | 'terminal' | 'about';
 export type SettingsScopeKey = 'global' | 'workspace';
 export type McpSubKindKey = 'mcp' | 'skills';
 export type SettingsViewMode = 'visual' | 'json';
@@ -32,7 +32,7 @@ export interface SettingsUiState {
 
 export const SYSTEM_SETTINGS_UI_STATE_KEY = 'jeikcode:system-settings-ui';
 
-const VALID_TABS = new Set<SystemSettingsTabKey>(['models', 'mcp_skills', 'prompts', 'desktop', 'about']);
+const VALID_TABS = new Set<SystemSettingsTabKey>(['models', 'mcp_skills', 'prompts', 'desktop', 'terminal', 'about']);
 
 /** 生成全局/工作区折叠记忆的规范化作用域键。 */
 export function settingsScopeKey(scope: SettingsScopeKey, cwd?: string): string {

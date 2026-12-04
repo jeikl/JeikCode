@@ -60,7 +60,7 @@ pub struct UpdateCheckQuery {
 /// Query strings come from multiple clients: the WebUI sends `summary=1`,
 /// while API clients may send `true`. Accept both without making the endpoint
 /// return 400 for a valid boolean intent.
-fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+pub(crate) fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

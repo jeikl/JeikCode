@@ -84,7 +84,22 @@ export function TerminalCheckCard() {
     void refresh();
   }, [available, refresh]);
 
-  if (!available) return null;
+  if (!available) {
+    return (
+      <div class="system-settings-card-box terminal-check-card">
+        <div class="terminal-check-head">
+          <div class="terminal-check-title">
+            <span class="terminal-check-title-icon" aria-hidden="true"><IconTerminal size={17} /></span>
+            <span>{t('settings.terminalCheck.title')}</span>
+          </div>
+          <span class="settings-v2-tag">{t('settings.shortcutDesktopOnly')}</span>
+        </div>
+        <div class="system-settings-box-desc" style={{ marginBottom: 0 }}>
+          {t('settings.terminalCheck.desc')}
+        </div>
+      </div>
+    );
+  }
 
   const state: TerminalCliState | string = status?.state ?? 'error';
   const stateLabel = (() => {
