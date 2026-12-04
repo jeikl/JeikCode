@@ -8,7 +8,7 @@
  * 刷新后仍以同一份缓存恢复，与后端保持最终一致（对齐编辑/删除/回溯那套
  * “增量 + 回写缓存 + 刷新不丢”的既有语义）。
  */
-import { invalidateConfigCache, type GlobalWireEvent } from '../api';
+import { invalidateConfigCache, type GlobalWireEvent } from '../api.ts';
 
 export type GlobalEventListener = (event: GlobalWireEvent) => void;
 
@@ -33,7 +33,7 @@ export function emitGlobalEvent(event: GlobalWireEvent): void {
   }
   if (event.type === 'git_updated') {
     try {
-      import('./gitStore').then((m) => {
+      import('./gitStore.ts').then((m) => {
         m.gitStore.handleRemoteUpdate({ cwd: event.cwd, force: true, fetch: event.fetch });
       });
     } catch {}
