@@ -116,6 +116,9 @@ use jeikcode_telemetry::{
 };
 
 const CHAT_REQUEST_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+/// Align user-input image payloads with `/chat` so snapshots (`MAX_SNAPSHOT_BYTES` = 64 MiB)
+/// can always persist attached screenshots without silently failing `serialize_bounded`.
+const USER_INPUT_BODY_LIMIT_BYTES: usize = CHAT_REQUEST_BODY_LIMIT_BYTES;
 
 /// Build a `MessageInfo` with the additive display-metadata fields defaulted.
 /// Legacy call sites (tests, backfill helpers) keep the old behavior; the two
@@ -23460,13 +23463,20 @@ struct ChatUserInputAnswerRequest {
 async fn chat_user_input(
     State(state): State<AppState>,
     Json(req): Json<ChatUserInputAnswerRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(err) = req.answer.validate_image_budget() {
+        return (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "accepted": false, "error": err })),
+        )
+            .into_response();
+    }
     let request_id = req.answer.request_id;
     let value = req.answer.into_response_value();
     let accepted = state
         .pending_user_inputs
         .deliver(&req.session_id, request_id, value);
-    Json(serde_json::json!({ "accepted": accepted }))
+    Json(serde_json::json!({ "accepted": accepted })).into_response()
 }
 
 // --- MCP API handlers ---
@@ -26394,7 +26404,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // 经 helper 挂载：与路由级测试共用同一份定义。
         .merge(with_global_events_route(Router::<AppState>::new()))
         .route("/chat/permission", post(chat_permission))
-        .route("/chat/user-input", post(chat_user_input))
+        .route(
+            "/chat/user-input",
+            post(chat_user_input).layer(DefaultBodyLimit::max(USER_INPUT_BODY_LIMIT_BYTES)),
+        )
         // OpenAI / Anthropic compatible surface (same token gate as /chat).
         .route("/v1/models", get(compat_api::openai_list_models))
         // Catch-all so public ids like `JeikCode/GLM-5.2` work (not only one path segment).
@@ -26436,7 +26449,11 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         .route("/live/stop", post(live_api::live_stop))
         .route("/live/permission", post(live_api::live_permission))
-        .route("/live/user-input", post(live_api::live_user_input))
+        .route(
+            "/live/user-input",
+            post(live_api::live_user_input)
+                .layer(DefaultBodyLimit::max(USER_INPUT_BODY_LIMIT_BYTES)),
+        )
         .route("/live/provider", post(live_api::live_provider))
         .route("/live/mode", post(live_api::live_mode))
         .route("/live/cancel", post(live_api::live_cancel))

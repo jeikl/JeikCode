@@ -5107,6 +5107,8 @@ pub(crate) struct UserInputAnswerReq {
     pub selected: Vec<String>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub images: Vec<jeikcode_kernel::message::ImageContent>,
     /// Present for a multi-question batch: one response object per question. When set,
     /// the daemon responds `{ "responses": [...] }`; otherwise the flat single shape.
     #[serde(default)]
@@ -5116,7 +5118,50 @@ pub(crate) struct UserInputAnswerReq {
     pub session_id: Option<String>,
 }
 
+const MAX_USER_INPUT_IMAGES_PER_QUESTION: usize = 10;
+const MAX_USER_INPUT_TOTAL_BASE64_BYTES: usize = 24 * 1024 * 1024;
+
 impl UserInputAnswerReq {
+    /// Enforce image count and base64 byte budgets before admitting the answer so
+    /// downstream session snapshots (`MAX_SNAPSHOT_BYTES` = 64 MiB) never silently drop it.
+    pub(crate) fn validate_image_budget(&self) -> Result<(), String> {
+        let mut total_bytes: usize = 0;
+        let check_images = |imgs: &[jeikcode_kernel::message::ImageContent],
+                            total: &mut usize|
+         -> Result<(), String> {
+            if imgs.len() > MAX_USER_INPUT_IMAGES_PER_QUESTION {
+                return Err(format!(
+                    "too many images for one question (max {MAX_USER_INPUT_IMAGES_PER_QUESTION})"
+                ));
+            }
+            for img in imgs {
+                *total = total.saturating_add(img.data.len());
+                if *total > MAX_USER_INPUT_TOTAL_BASE64_BYTES {
+                    return Err(format!(
+                        "user-input image payload exceeds {} MiB budget",
+                        MAX_USER_INPUT_TOTAL_BASE64_BYTES / (1024 * 1024)
+                    ));
+                }
+            }
+            Ok(())
+        };
+        if let Some(responses) = &self.responses {
+            if let Some(items) = responses.as_array() {
+                for item in items {
+                    if let Some(raw_imgs) = item.get("images") {
+                        let imgs: Vec<jeikcode_kernel::message::ImageContent> =
+                            serde_json::from_value(raw_imgs.clone())
+                                .map_err(|e| format!("invalid image payload in batch: {e}"))?;
+                        check_images(&imgs, &mut total_bytes)?;
+                    }
+                }
+            }
+        } else {
+            check_images(&self.images, &mut total_bytes)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn into_response_value(self) -> serde_json::Value {
         match self.responses {
             Some(responses) => serde_json::json!({ "responses": responses }),
@@ -5124,6 +5169,7 @@ impl UserInputAnswerReq {
                 "declined": self.declined,
                 "selected": self.selected,
                 "text": self.text,
+                "images": self.images,
             }),
         }
     }
@@ -5132,13 +5178,21 @@ impl UserInputAnswerReq {
 /// POST /live/user-input — Deliver the user's answer to a pending `request_user_input`
 /// question raised by the agent, correlated by native request id.
 ///
-/// Request body: `{ "request_id": u64, "declined": bool, "selected": [string], "text": string|null }`
+/// Request body: `{ "request_id": u64, "declined": bool, "selected": [string], "text": string|null, "images": [{"media_type": string, "data": base64}] }`.
+/// For batches, include images in each `responses` entry.
 /// Response: `{ "accepted": bool }` — false if there is no live session or no pending request
 /// with that id.
 pub(crate) async fn live_user_input(
     State(_state): State<AppState>,
     Json(req): Json<UserInputAnswerReq>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(err) = req.validate_image_budget() {
+        return (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            axum::Json(serde_json::json!({ "accepted": false, "error": err })),
+        )
+            .into_response();
+    }
     let session_id = parse_session_id(req.session_id.clone());
     let request_id = req.request_id;
     let value = req.into_response_value();
@@ -5158,11 +5212,12 @@ pub(crate) async fn live_user_input(
             .map_err(|error| format!("{error:?}"))
     };
     match result {
-        Ok(()) => axum::Json(serde_json::json!({ "accepted": true })),
+        Ok(()) => axum::Json(serde_json::json!({ "accepted": true })).into_response(),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,
             "error": format!("user input request was not accepted: {error}"),
-        })),
+        }))
+        .into_response(),
     }
 }
 
@@ -6638,6 +6693,55 @@ mod tests {
         assert_eq!(json["running"], false);
         assert_eq!(json["stop_reason"], "snapshot_unavailable");
         assert_eq!(json["message"], "snapshot failed");
+    }
+
+    #[test]
+    fn user_input_answer_preserves_single_and_batch_images() {
+        let image = serde_json::json!({"media_type":"image/png", "data":"QUJD"});
+        let single: UserInputAnswerReq =
+            serde_json::from_value(serde_json::json!({"request_id": 1, "images": [image.clone()]}))
+                .unwrap();
+        assert_eq!(
+            single.into_response_value()["images"],
+            serde_json::json!([image.clone()])
+        );
+        let batch: UserInputAnswerReq = serde_json::from_value(serde_json::json!({"request_id": 2, "responses": [{"declined": false, "images": [image.clone()]}]})).unwrap();
+        assert_eq!(
+            batch.into_response_value()["responses"][0]["images"],
+            serde_json::json!([image])
+        );
+        let legacy: UserInputAnswerReq =
+            serde_json::from_value(serde_json::json!({"request_id": 3})).unwrap();
+        assert_eq!(
+            legacy.into_response_value()["images"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn user_input_answer_enforces_image_count_and_byte_budget() {
+        let small = serde_json::json!({"media_type":"image/png", "data":"QUJD"});
+        let ok: UserInputAnswerReq =
+            serde_json::from_value(serde_json::json!({"request_id": 1, "images": [small]}))
+                .unwrap();
+        assert!(ok.validate_image_budget().is_ok());
+
+        let too_many_imgs = vec![
+            serde_json::json!({"media_type":"image/png", "data":"QUJD"});
+            MAX_USER_INPUT_IMAGES_PER_QUESTION + 1
+        ];
+        let too_many: UserInputAnswerReq =
+            serde_json::from_value(serde_json::json!({"request_id": 2, "images": too_many_imgs}))
+                .unwrap();
+        assert!(too_many.validate_image_budget().is_err());
+
+        let huge_data = "A".repeat(MAX_USER_INPUT_TOTAL_BASE64_BYTES + 1);
+        let huge_batch: UserInputAnswerReq = serde_json::from_value(serde_json::json!({
+            "request_id": 3,
+            "responses": [{"declined": false, "images": [{"media_type":"image/png", "data": huge_data}]}]
+        }))
+        .unwrap();
+        assert!(huge_batch.validate_image_budget().is_err());
     }
 
     #[test]

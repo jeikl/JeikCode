@@ -15965,6 +15965,7 @@ pub(crate) fn user_input_response_for(
                     declined: false,
                     selected: vec![],
                     text: Some(panel.text.clone()),
+                    images: vec![],
                 })
             }
         }

@@ -8581,6 +8581,45 @@ html[data-keyboard-open] .chat-landing {
   margin: 0;
 }
 
+.user-input-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-radius: var(--corner-radius-small);
+}
+.user-input-body.is-dragging {
+  outline: 1.5px dashed var(--app-brand);
+  outline-offset: 4px;
+}
+.user-input-attachments {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.user-input-attach-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--app-input-border);
+  border-radius: var(--corner-radius-small);
+  background: var(--app-input-background);
+  color: var(--app-secondary-foreground);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.user-input-attach-btn:hover:not(:disabled) {
+  background: var(--app-list-hover-background);
+  color: var(--app-primary-foreground);
+  border-color: var(--app-input-active-border, var(--app-brand));
+}
+.user-input-attach-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* === Tool detail (expanded args + output) === */
 .tool-chevron {
   font-size: 10px;

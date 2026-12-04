@@ -7,6 +7,20 @@
 // the webui fallback for the TUI's Tab-navigated batch form.
 
 import { useEffect, useRef, useState } from 'preact/hooks';
+import type { Dispatch, StateUpdater } from 'preact/hooks';
+import type { ImageData } from '../api';
+import { collectClipboardFiles } from '../lib/clipboard';
+import {
+  ACCEPTED_IMAGE_INPUT_ACCEPT,
+  fileToImageData,
+  isImageFile,
+  MAX_IMAGES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGE_MB,
+} from '../lib/attachments';
+import { AttachmentTray } from './chat/AttachmentTray';
+import { convertPastedImages, pasteText } from './userInputImages';
+import { showToast } from './Toast';
 import { isUserInputBatch, UserInputAnswer, UserInputQuestion, UserInputRequestEvent, UserInputResponseBody } from '../api';
 import { useT } from '../settings';
 
@@ -28,35 +42,42 @@ interface AnswerState {
   multiSelected: Set<string>;
   otherChecked: boolean;
   freeText: string;
+  images: ImageData[];
+  processing: boolean;
 }
 const emptyAnswer = (): AnswerState => ({
   singleSelected: null,
   multiSelected: new Set(),
   otherChecked: false,
   freeText: '',
+  images: [],
+  processing: false,
 });
 
 /** Build the wire answer for a question from its local state (pure). */
 function buildAnswer(q: UserInputQuestion, s: AnswerState): UserInputResponseBody {
+  const images = s.images.length ? { images: s.images } : {};
   if (q.mode === 'text') {
-    return { declined: false, selected: [], text: s.freeText || null };
+    return { declined: false, selected: [], text: s.freeText || null, ...images };
   }
   if (q.mode === 'single') {
     const chosen =
       s.singleSelected === OTHER_SENTINEL
-        ? [s.freeText.trim()]
+        ? (s.freeText.trim() ? [s.freeText.trim()] : [])
         : s.singleSelected
           ? [s.singleSelected]
           : [];
-    return { declined: false, selected: chosen, text: null };
+    return { declined: false, selected: chosen, text: null, ...images };
   }
   const chosen = Array.from(s.multiSelected);
   if (s.otherChecked && s.freeText.trim()) chosen.push(s.freeText.trim());
-  return { declined: false, selected: chosen, text: null };
+  return { declined: false, selected: chosen, text: null, ...images };
 }
 
 /** Whether the current state is a submittable answer (pure). */
 function answerReady(q: UserInputQuestion, s: AnswerState): boolean {
+  if (s.processing) return false;
+  if (s.images.length) return true;
   if (q.mode === 'text') return s.freeText.trim() !== '';
   if (q.mode === 'single') {
     if (s.singleSelected === null) return false;
@@ -70,6 +91,7 @@ function answerReady(q: UserInputQuestion, s: AnswerState): boolean {
 function hydrate(q: UserInputQuestion, a: UserInputResponseBody): AnswerState {
   const s = emptyAnswer();
   if (a.declined) return s;
+  s.images = a.images ?? [];
   if (q.mode === 'text') {
     s.freeText = a.text ?? '';
     return s;
@@ -108,11 +130,14 @@ function QuestionBody({
   q: UserInputQuestion;
   nameSuffix: string;
   state: AnswerState;
-  setState: (s: AnswerState) => void;
+  setState: Dispatch<StateUpdater<AnswerState>>;
   disabled: boolean;
 }) {
   const t = useT();
   const freeTextRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const processingRef = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
   // Offer the "type your own answer" row unless the question opts out (custom === false).
   const showOther = q.custom !== false;
   const singleOtherActive = q.mode === 'single' && state.singleSelected === OTHER_SENTINEL;
@@ -121,7 +146,88 @@ function QuestionBody({
     if ((singleOtherActive || multiOtherActive) && freeTextRef.current) freeTextRef.current.focus();
   }, [singleOtherActive, multiOtherActive]);
 
-  const set = (patch: Partial<AnswerState>) => setState({ ...state, ...patch });
+  const set = (patch: Partial<AnswerState>) => setState((prev) => ({ ...prev, ...patch }));
+  const addImageFiles = (
+    allFiles: File[],
+    textInsert?: { text: string; start: number; end: number },
+  ) => {
+    if (disabled || processingRef.current || state.processing) return;
+    const available = Math.max(0, MAX_IMAGES - state.images.length);
+    if (allFiles.length > available) {
+      showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
+    }
+    const files = allFiles.slice(0, available);
+    const nextTextPatch = (prev: AnswerState) =>
+      textInsert && textInsert.text
+        ? { freeText: pasteText(prev.freeText, textInsert.text, textInsert.start, textInsert.end) }
+        : {};
+    if (!files.length) {
+      if (textInsert?.text) setState((prev) => ({ ...prev, ...nextTextPatch(prev) }));
+      return;
+    }
+    processingRef.current = true;
+    setState((prev) => ({ ...prev, ...nextTextPatch(prev), processing: true }));
+    void (async () => {
+      try {
+        const images = await convertPastedImages(files, MAX_IMAGE_BYTES, fileToImageData, (kind, file) => {
+          const message = kind === 'large'
+            ? t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) })
+            : file.name
+              ? t('attach.undecodable', { name: file.name })
+              : t('attach.pasteDecodeFailed');
+          showToast(message, 'error');
+        });
+        setState((prev) => ({ ...prev, images: [...prev.images, ...images].slice(0, MAX_IMAGES) }));
+      } finally {
+        processingRef.current = false;
+        setState((prev) => ({ ...prev, processing: false }));
+      }
+    })();
+  };
+
+  const handlePaste = (e: ClipboardEvent) => {
+    if (disabled) return;
+    const dt = e.clipboardData;
+    if (!dt) return;
+    let allFiles: File[];
+    try {
+      allFiles = collectClipboardFiles(dt).filter(isImageFile);
+    } catch {
+      e.preventDefault();
+      showToast(t('attach.pasteDecodeFailed'), 'error');
+      return;
+    }
+    if (!allFiles.length) return;
+    e.preventDefault();
+    const target = e.target;
+    const isTextTarget = target instanceof HTMLTextAreaElement
+      || (target instanceof HTMLInputElement && (target.type === 'text' || !target.type));
+    const textInsert = isTextTarget
+      ? {
+          text: dt.getData('text/plain'),
+          start: target.selectionStart ?? target.value.length,
+          end: target.selectionEnd ?? target.value.length,
+        }
+      : undefined;
+    addImageFiles(allFiles, textInsert);
+  };
+
+  const handleDrop = (e: DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (disabled || !e.dataTransfer?.files?.length) return;
+    const imageFiles = Array.from(e.dataTransfer.files).filter(isImageFile);
+    if (imageFiles.length) addImageFiles(imageFiles);
+  };
+
+  const handleFileChange = (e: Event) => {
+    const input = e.target as HTMLInputElement;
+    if (input.files?.length) {
+      const imageFiles = Array.from(input.files).filter(isImageFile);
+      if (imageFiles.length) addImageFiles(imageFiles);
+    }
+    input.value = '';
+  };
   const toggleMulti = (label: string) => {
     const next = new Set(state.multiSelected);
     if (next.has(label)) next.delete(label);
@@ -130,7 +236,17 @@ function QuestionBody({
   };
 
   return (
-    <>
+    <div
+      class={`user-input-body${isDragging ? ' is-dragging' : ''}`}
+      onPaste={handlePaste}
+      onDragOver={(e) => {
+        if (disabled) return;
+        e.preventDefault();
+        setIsDragging(true);
+      }}
+      onDragLeave={() => setIsDragging(false)}
+      onDrop={handleDrop}
+    >
       <p class="permission-lead">{q.question}</p>
 
       {q.mode === 'single' && q.options.length > 0 && (
@@ -236,7 +352,53 @@ function QuestionBody({
           />
         </div>
       )}
-    </>
+      <div class="user-input-attachments">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept={ACCEPTED_IMAGE_INPUT_ACCEPT}
+          multiple
+          style={{ display: 'none' }}
+          onChange={handleFileChange}
+        />
+        <button
+          type="button"
+          class="user-input-attach-btn"
+          disabled={disabled || state.processing || state.images.length >= MAX_IMAGES}
+          onClick={() => fileInputRef.current?.click()}
+          title={t('attach.image')}
+          aria-label={t('attach.image')}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l7.88-7.88" />
+          </svg>
+          <span>{t('attach.image')}</span>
+        </button>
+      </div>
+      <AttachmentTray
+        attach={state.images.map((image, index) => ({
+          id: String(index),
+          kind: 'image' as const,
+          image,
+        }))}
+        disabled={disabled || state.processing}
+        onRemove={(id) => {
+          if (disabled || state.processing) return;
+          const idx = Number(id);
+          set({ images: state.images.filter((_, i) => i !== idx) });
+        }}
+      />
+    </div>
   );
 }
 
@@ -445,7 +607,7 @@ function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPro
             {t('userInput.skip')}
           </button>
           {step > 0 && (
-            <button class="btn" disabled={loading} onClick={back}>
+            <button class="btn" disabled={loading || state.processing} onClick={back}>
               ←
             </button>
           )}

@@ -339,6 +339,7 @@ impl UserInputPanel {
                     declined: false,
                     selected,
                     text: None,
+                    images: vec![],
                 })
             }
             Multiple => {
@@ -357,12 +358,14 @@ impl UserInputPanel {
                     declined: false,
                     selected,
                     text: None,
+                    images: vec![],
                 })
             }
             Text => Some(UserInputResponse {
                 declined: false,
                 selected: vec![],
                 text: Some(self.text.clone()),
+                images: vec![],
             }),
         }
     }
