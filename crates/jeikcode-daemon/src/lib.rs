@@ -26159,7 +26159,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // 经 helper 挂载：与路由级测试共用同一份定义。
         .merge(with_global_events_route(Router::<AppState>::new()))
         .route("/chat/permission", post(chat_permission))
-        .route("/chat/user-input", post(chat_user_input))
+        .route(
+            "/chat/user-input",
+            post(chat_user_input).layer(DefaultBodyLimit::max(257 * 1024 * 1024)),
+        )
         // OpenAI / Anthropic compatible surface (same token gate as /chat).
         .route("/v1/models", get(compat_api::openai_list_models))
         // Catch-all so public ids like `JeikCode/GLM-5.2` work (not only one path segment).
@@ -26201,7 +26204,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         .route("/live/stop", post(live_api::live_stop))
         .route("/live/permission", post(live_api::live_permission))
-        .route("/live/user-input", post(live_api::live_user_input))
+        .route(
+            "/live/user-input",
+            post(live_api::live_user_input).layer(DefaultBodyLimit::max(257 * 1024 * 1024)),
+        )
         .route("/live/provider", post(live_api::live_provider))
         .route("/live/mode", post(live_api::live_mode))
         .route("/live/cancel", post(live_api::live_cancel))

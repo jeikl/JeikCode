@@ -4821,6 +4821,8 @@ pub(crate) struct UserInputAnswerReq {
     pub selected: Vec<String>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub images: Vec<jeikcode_kernel::message::ImageContent>,
     /// Present for a multi-question batch: one response object per question. When set,
     /// the daemon responds `{ "responses": [...] }`; otherwise the flat single shape.
     #[serde(default)]
@@ -4838,6 +4840,7 @@ impl UserInputAnswerReq {
                 "declined": self.declined,
                 "selected": self.selected,
                 "text": self.text,
+                "images": self.images,
             }),
         }
     }
@@ -4846,7 +4849,8 @@ impl UserInputAnswerReq {
 /// POST /live/user-input — Deliver the user's answer to a pending `request_user_input`
 /// question raised by the agent, correlated by native request id.
 ///
-/// Request body: `{ "request_id": u64, "declined": bool, "selected": [string], "text": string|null }`
+/// Request body: `{ "request_id": u64, "declined": bool, "selected": [string], "text": string|null, "images": [{"media_type": string, "data": base64}] }`.
+/// For batches, include images in each `responses` entry.
 /// Response: `{ "accepted": bool }` — false if there is no live session or no pending request
 /// with that id.
 pub(crate) async fn live_user_input(
@@ -6329,6 +6333,29 @@ mod tests {
         assert_eq!(json["running"], false);
         assert_eq!(json["stop_reason"], "snapshot_unavailable");
         assert_eq!(json["message"], "snapshot failed");
+    }
+
+    #[test]
+    fn user_input_answer_preserves_single_and_batch_images() {
+        let image = serde_json::json!({"media_type":"image/png", "data":"QUJD"});
+        let single: UserInputAnswerReq =
+            serde_json::from_value(serde_json::json!({"request_id": 1, "images": [image.clone()]}))
+                .unwrap();
+        assert_eq!(
+            single.into_response_value()["images"],
+            serde_json::json!([image.clone()])
+        );
+        let batch: UserInputAnswerReq = serde_json::from_value(serde_json::json!({"request_id": 2, "responses": [{"declined": false, "images": [image.clone()]}]})).unwrap();
+        assert_eq!(
+            batch.into_response_value()["responses"][0]["images"],
+            serde_json::json!([image])
+        );
+        let legacy: UserInputAnswerReq =
+            serde_json::from_value(serde_json::json!({"request_id": 3})).unwrap();
+        assert_eq!(
+            legacy.into_response_value()["images"],
+            serde_json::json!([])
+        );
     }
 
     #[test]
