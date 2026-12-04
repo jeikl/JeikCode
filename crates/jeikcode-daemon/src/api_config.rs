@@ -1866,7 +1866,7 @@ fn default_agent_global_mode() -> String {
 }
 
 fn default_process_display_mode() -> String {
-    "key_details".to_string()
+    "full".to_string()
 }
 
 fn default_toggle_shortcut() -> String {
@@ -1883,7 +1883,7 @@ pub struct DesktopSettingsPayload {
     /// 选择 `"global"` 策略时生效的全局模式：`"build"` | `"plan"` | `"accept_edits"` | `"bypass"`。
     #[serde(default = "default_agent_global_mode")]
     pub agent_global_mode: String,
-    /// 工作过程展示模式：`"key_details"`（关键细节，默认）或 `"full"`（完整过程）。
+    /// 工作过程展示模式：`"full"`（完整过程，默认）或 `"key_details"`（关键细节）。
     #[serde(default = "default_process_display_mode")]
     pub process_display_mode: String,
     /// 运行时切换模型：开启后，运行中的回合在下一个模型小轮自动换 provider，
@@ -1970,12 +1970,11 @@ pub(crate) fn normalize_desktop_settings(
             .unwrap_or(crate::approval_mode::ApprovalMode::Build)
             .wire()
             .to_string();
-    payload.process_display_mode = if payload
-        .process_display_mode
-        .trim()
-        .eq_ignore_ascii_case("full")
+    let trimmed_display_mode = payload.process_display_mode.trim();
+    payload.process_display_mode = if trimmed_display_mode.eq_ignore_ascii_case("key_details")
+        || trimmed_display_mode.eq_ignore_ascii_case("standard")
     {
-        "full".to_string()
+        "key_details".to_string()
     } else {
         default_process_display_mode()
     };
@@ -2042,7 +2041,7 @@ fn desktop_settings_from_object(
         process_display_mode: root
             .get("process_display_mode")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("key_details")
+            .unwrap_or("full")
             .to_string(),
         runtime_model_switch: root
             .get("runtime_model_switch")
@@ -2901,20 +2900,20 @@ mod tests {
 
         assert_eq!(
             super::load_desktop_settings_payload_at(&path).process_display_mode,
-            "key_details"
+            "full"
         );
 
-        let full = super::merge_desktop_settings_at(
+        let key_details = super::merge_desktop_settings_at(
             &path,
             &super::DesktopSettingsUpdate {
-                process_display_mode: Some("FULL".into()),
+                process_display_mode: Some("KEY_DETAILS".into()),
                 ..Default::default()
             },
         );
-        assert_eq!(full.process_display_mode, "full");
+        assert_eq!(key_details.process_display_mode, "key_details");
         assert_eq!(
             super::load_desktop_settings_payload_at(&path).process_display_mode,
-            "full"
+            "key_details"
         );
 
         // Unrelated updates must preserve the persisted display mode.
@@ -2925,13 +2924,22 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(after_other.process_display_mode, "full");
+        assert_eq!(after_other.process_display_mode, "key_details");
+
+        let back_to_full = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                process_display_mode: Some("FULL".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(back_to_full.process_display_mode, "full");
 
         let normalized = super::normalize_desktop_settings(super::DesktopSettingsPayload {
             process_display_mode: "unexpected".into(),
             ..Default::default()
         });
-        assert_eq!(normalized.process_display_mode, "key_details");
+        assert_eq!(normalized.process_display_mode, "full");
     }
 
     #[test]

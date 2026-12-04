@@ -2388,7 +2388,7 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       close_action: 'ask',
       agent_mode_policy: 'memory',
       agent_global_mode: 'build',
-      process_display_mode: 'key_details',
+      process_display_mode: 'full',
       runtime_model_switch: false,
       autostart: false,
       hide_taskbar_icon: false,
