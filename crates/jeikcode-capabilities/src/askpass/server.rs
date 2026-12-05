@@ -46,15 +46,18 @@ fn socket_path() -> io::Result<PathBuf> {
         return Ok(PathBuf::from(dir).join(filename));
     }
 
-    // Deliberately `$HOME`-anchored and NOT `$JEIKCODE_HOME`, unlike every other
-    // path this process writes: `bind()` caps a unix socket path at `SUN_LEN`
-    // (104 bytes on macOS, 108 on Linux) and `$JEIKCODE_HOME` is arbitrary-depth
-    // user input, so honouring it here would break askpass outright — every git
-    // /ssh credential prompt — on a deep config dir. There is nothing to fix:
-    // the filename is pid-namespaced, so parallel installs never collide, and
-    // `run/` is not in `uninstall_manifest()` under either spelling.
-    let home = std::env::var("HOME")
-        .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "HOME env var not set"))?;
+    // Deliberately NOT `$JEIKCODE_HOME`, unlike every other path this process
+    // writes: `bind()` caps a unix socket path at `SUN_LEN` (104 bytes on macOS,
+    // 108 on Linux) and `$JEIKCODE_HOME` is arbitrary-depth user input, so
+    // honouring it here would break askpass outright — every git/ssh credential
+    // prompt — on a deep config dir. There is nothing to fix: the filename is
+    // pid-namespaced, so parallel installs never collide, and `run/` is not in
+    // `uninstall_manifest()` under either spelling.
+    //
+    // The home itself comes from the shared effective-user rule (NOT a raw `$HOME`
+    // read), so the socket always sits beside the tree the rest of the process uses.
+    let home = jeikcode_config::util::real_home_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory not set"))?;
     let dir = PathBuf::from(home).join(".jeikcode").join("run");
     std::fs::create_dir_all(&dir)?;
     Ok(dir.join(filename))

@@ -3092,9 +3092,8 @@ fn redirect_stderr_to_log_file() {
 
 /// The persistent tracing log path: `<config_dir>/logs/jeikcode.log`. Pure so the
 /// join rule is unit-testable; the config dir is resolved by `Config::config_dir()`
-/// (which is `JEIKCODE_HOME`- AND sudo-aware via `real_home_dir`), so the log lands
-/// next to config/sessions instead of diverging under `sudo` — plain `dirs::home_dir()`
-/// there points at root's home, where the user would never find the log.
+/// (the single effective-user rule, `JEIKCODE_HOME` first), so the log always lands
+/// next to config/sessions.
 #[cfg(test)]
 fn jeikcode_log_path(config_dir: std::path::PathBuf) -> std::path::PathBuf {
     jeikcode_daemon::logging::process_log_path(&config_dir, "jeikcode.log")

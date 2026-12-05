@@ -402,28 +402,18 @@ pub fn sanitize_prompt_name_for_migration(name: &str, fallback: &str) -> String 
     }
 }
 
-/// 解析全局配置根目录（运行时路径：`overridden_home()` -> `$JEIKCODE_HOME` -> `~/.jeikcode`）。
+/// 解析全局配置根目录。
+///
+/// 统一委托 `Config::config_dir()`，与 WebUI API（`resolve_global_home_dir_for_api`）
+/// 和会话/config/auth 完全同根。此前这里自行解析 `dirs::home_dir().join(".jeikcode")`，
+/// 在 home 规则与 `Config::config_dir()` 不一致时会造成**写一处、读另一处**的分裂
+/// （API 写入 `config_dir()/prompts`，运行时 agent 却读另一个 home 的 `prompts`）。
 pub fn resolve_global_home_dir() -> Option<PathBuf> {
-    if let Some(home) = jeikcode_config::test_util::overridden_home() {
-        return Some(home);
-    }
-    if let Ok(p) = std::env::var("JEIKCODE_HOME") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
-    }
-    #[cfg(test)]
-    {
-        return None;
-    }
-    #[cfg(not(test))]
-    {
-        let home = dirs::home_dir()?;
-        Some(home.join(".jeikcode"))
-    }
+    Some(jeikcode_config::Config::config_dir())
 }
 
-/// 给 Daemon API 使用的全局配置目录解析（不因 `cfg(test)` 静默返回 `None`）。
+/// 给 Daemon API 使用的全局配置目录解析（与 [`resolve_global_home_dir`] 完全同源，
+/// 保留独立函数名以标明调用语境）。
 fn resolve_global_home_dir_for_api() -> PathBuf {
     jeikcode_config::Config::config_dir()
 }

@@ -23,31 +23,18 @@ pub fn load_or_create(jeikcode_dir: &Path) -> Result<Uuid> {
     }
 }
 
-/// Get the real user's home directory, accounting for sudo scenarios.
+/// The effective user's home directory.
 ///
-/// When running under sudo, `dirs::home_dir()` returns root's home directory
-/// because $HOME is set to /root. This function checks for SUDO_USER and
-/// attempts to use that information.
+/// NOTE: this crate is the workspace's lowest layer (`jeikcode-config` depends on
+/// it), so it cannot delegate to `jeikcode_config::util::real_home_dir` — that
+/// would be a dependency cycle. Callers that need the authoritative rule (which
+/// resolves the effective uid through the passwd database) MUST call
+/// `jeikcode_config::util::real_home_dir` instead; this fallback exists only for
+/// telemetry's own internals.
 ///
-/// Note: This crate forbids unsafe code, so we cannot use getpwnam_r.
-/// Instead, we use environment variables and construct the path.
+/// It deliberately does NOT consult `SUDO_USER`: the data root must depend on WHO
+/// the process runs as, never on HOW it was launched.
 pub fn real_home_dir() -> Option<PathBuf> {
-    // Check if we're running under sudo
-    if let Ok(sudo_user) = env::var("SUDO_USER") {
-        // Try to construct the home path from SUDO_USER
-        // On Linux: /home/{user} or /root for root
-        // On macOS: /Users/{user}
-        if cfg!(target_os = "macos") {
-            return Some(PathBuf::from("/Users").join(sudo_user));
-        } else if cfg!(target_os = "linux") {
-            if sudo_user == "root" {
-                return Some(PathBuf::from("/root"));
-            }
-            return Some(PathBuf::from("/home").join(sudo_user));
-        }
-    }
-
-    // Fall back to the standard home directory
     dirs::home_dir()
 }
 

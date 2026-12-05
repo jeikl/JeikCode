@@ -5,14 +5,17 @@
 
 use std::path::PathBuf;
 
-/// The user's home directory. v1 uses `dirs::home_dir()`; the core helper's extra
-/// `SUDO_USER`/getpwnam resolution is intentionally NOT ported (rare edge case).
+/// The user's home directory — the **effective** user's, from the single
+/// workspace-wide rule (`jeikcode_config::util::real_home_dir`). This module used to
+/// keep its own `dirs::home_dir()` copy, which disagreed with
+/// `Config::config_dir()` under some launch paths and split `~`-expanded MCP
+/// config paths across two trees.
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    dirs::home_dir()
+    jeikcode_config::util::real_home_dir()
 }
 
 /// The jeikcode config dir — delegates to the crate-shared [`crate::paths::config_dir`]
-/// (one home for the rule + its documented `sudo` divergence).
+/// (one home for the rule, one place to document it).
 pub(crate) fn config_dir() -> PathBuf {
     crate::paths::config_dir()
 }

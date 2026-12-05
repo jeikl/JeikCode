@@ -5,15 +5,14 @@
 use std::path::PathBuf;
 
 /// The jeikcode config/data root: `$JEIKCODE_HOME` if set & non-empty, else
-/// `~/.jeikcode`. Mirrors `jeikcode_core::config::Config::config_dir` so everything
-/// L1 persists (`sessions/`, `memory.md`, MCP OAuth tokens) lands in the SAME tree
-/// as production's.
+/// `<effective home>/.jeikcode`. Mirrors `jeikcode_core::config::Config::config_dir`
+/// so everything L1 persists (`sessions/`, `memory.md`, MCP OAuth tokens) lands in
+/// the SAME tree as production's.
 ///
-/// KNOWN DIVERGENCE (deliberate L1 simplification): the core helper additionally
-/// resolves `$SUDO_USER` via getpwnam, so under `sudo` WITHOUT `$JEIKCODE_HOME` set
-/// production resolves the invoking user's home while this resolves root's — the
-/// two stacks would then read/write parallel trees. Setting `$JEIKCODE_HOME`
-/// (checked first, byte-identical to production) keeps them aligned.
+/// Delegates to the config crate's single rule — the effective uid's home, never
+/// `SUDO_USER` — so there is exactly ONE data root per machine no matter how the
+/// process was launched (`sudo`, `sudo -i`, `su`, a systemd unit, a plain shell).
+/// Setting `$JEIKCODE_HOME` (checked first) still overrides everything.
 pub(crate) use jeikcode_config::util::preferences_dir_in;
 
 pub(crate) fn config_dir() -> PathBuf {

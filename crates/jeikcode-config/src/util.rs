@@ -1,6 +1,8 @@
 //! Small self-contained helpers config needs, vendored from `jeikcode-core` so this
 //! crate stays a leaf (no core dependency). Behavior-identical copies:
-//!   - [`real_home_dir`] mirrors `jeikcode_core::tool::real_home_dir` (sudo-aware).
+//!   - [`real_home_dir`] mirrors `jeikcode_core::tool::real_home_dir` — and is now
+//!     the ONE home-resolution rule the whole workspace delegates to (effective
+//!     uid, never `SUDO_USER`); see its docs for why.
 
 use std::path::{Path, PathBuf};
 
@@ -32,34 +34,47 @@ pub fn stable_project_hash(path: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// Resolve the invoking user's real home dir, sudo-aware: under `sudo`, `$HOME`
-/// points at root, so consult `SUDO_USER` via `getpwnam` first (avoids creating a
-/// root-owned `~/.jeikcode`). Falls back to `dirs::home_dir()`.
+/// The SINGLE source of truth for "which home directory do we anchor on".
+///
+/// Deliberately resolves the **effective** user's home (`getpwuid_r(geteuid())` on
+/// Unix) and never consults `SUDO_USER`. The previous sudo-aware rule ("under
+/// `sudo`, redirect to the invoking user's home") made the data root depend on HOW
+/// a process was started rather than WHO it runs as, which split one machine's
+/// data across two trees: `sudo -i` / `sudo` kept `SUDO_USER`, a systemd unit or
+/// `su` did not, so sessions / config / auth / prompts landed in both
+/// `/home/<user>/.jeikcode` and `/root/.jeikcode` depending on the entry point.
+///
+/// Anchoring on the effective uid makes every entry point (plain shell, `sudo`,
+/// `sudo -i`, `su`, a systemd unit, a root login shell) resolve to exactly ONE
+/// root — `/root/.jeikcode` when running as root, the user's own tree otherwise —
+/// matching how `git`, `ssh`, `docker` and `npm` already behave.
+///
+/// `$HOME` is consulted only as a fallback for a uid the passwd database cannot
+/// answer (containers with no `/etc/passwd` entry, non-Unix).
 pub fn real_home_dir() -> Option<PathBuf> {
-    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        if let Some(home) = get_user_home(&sudo_user) {
-            return Some(home);
-        }
+    #[cfg(unix)]
+    if let Some(home) = effective_uid_home() {
+        return Some(home);
     }
     dirs::home_dir()
 }
 
-/// Look up a user's home dir via `getpwnam_r` (Unix). Returns `None` on non-Unix.
+/// The effective uid's home from the passwd database (`getpwuid_r`, thread-safe).
+/// `None` when the uid has no entry — the caller then falls back to `$HOME`.
 #[cfg(unix)]
-fn get_user_home(username: &str) -> Option<PathBuf> {
-    use std::ffi::CString;
+fn effective_uid_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
     use std::ptr;
 
-    let username_c = CString::new(username).ok()?;
-    // SAFETY: getpwnam_r is the thread-safe passwd lookup; `result` is checked
+    // SAFETY: getpwuid_r is the thread-safe passwd lookup; `result` is checked
     // non-null before `pwd.pw_dir` is read, and the buffer outlives the call.
     unsafe {
         let mut pwd: libc::passwd = std::mem::zeroed();
         let mut buf = vec![0u8; 4096];
         let mut result: *mut libc::passwd = ptr::null_mut();
 
-        let ret = libc::getpwnam_r(
-            username_c.as_ptr(),
+        let ret = libc::getpwuid_r(
+            libc::geteuid(),
             &mut pwd,
             buf.as_mut_ptr() as *mut libc::c_char,
             buf.len(),
@@ -67,17 +82,12 @@ fn get_user_home(username: &str) -> Option<PathBuf> {
         );
 
         if ret == 0 && !result.is_null() {
-            let home = std::ffi::CStr::from_ptr(pwd.pw_dir)
-                .to_string_lossy()
-                .into_owned();
-            return Some(PathBuf::from(home));
+            let home = CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned();
+            if !home.is_empty() {
+                return Some(PathBuf::from(home));
+            }
         }
     }
-    None
-}
-
-#[cfg(not(unix))]
-fn get_user_home(_username: &str) -> Option<PathBuf> {
     None
 }
 

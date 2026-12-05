@@ -181,31 +181,22 @@ fn load_hooks_file(path: &Path) -> Vec<HookConfig> {
         .collect()
 }
 
-/// Resolve `$JEIKCODE_HOME` (fallback `~/.jeikcode`).
+/// The global hooks root — the SAME root every other subsystem uses.
 ///
-/// NOTE: deliberately NOT `Config::config_dir()` — this module needs the *raw*
-/// env/home rule so `sudo`-without-`$JEIKCODE_HOME` keeps its documented behaviour.
-/// The one exception is the test seam: when a thread installed a private home
-/// (`jeikcode_config::test_util::isolated_home`, used by integration tests that
-/// assert hooks land in the same private home as config/sessions), honour it.
+/// Delegates to `Config::config_dir()` so hooks can never drift from
+/// config/sessions/prompts again (they used to resolve `dirs::home_dir()`
+/// independently, which pointed at a different tree whenever the home rule
+/// disagreed with `Config::config_dir()`). The test seam
+/// (`jeikcode_config::test_util::isolated_home`) is honoured by `config_dir()`
+/// itself, so integration tests keep seeing one private home.
 fn jeikcode_home() -> Option<PathBuf> {
-    if let Some(home) = jeikcode_config::test_util::overridden_home() {
-        return Some(home);
-    }
-    if let Ok(h) = std::env::var("JEIKCODE_HOME") {
-        if !h.is_empty() {
-            return Some(PathBuf::from(h));
-        }
-    }
-    let home = dirs::home_dir()?;
-    Some(home.join(".jeikcode"))
+    Some(jeikcode_config::Config::config_dir())
 }
 
 /// The GLOBAL hooks file `load_hooks_config` reads
 /// (`$JEIKCODE_HOME`/`~/.jeikcode` + `/hooks.json`), or `None` when no home resolves.
 /// Exposed so diagnostics (`jeikcode hooks paths`/`list`) show EXACTLY the file that is
-/// loaded — which under `sudo` is NOT the sudo-aware `Config::config_dir()` this module
-/// deliberately does not use.
+/// loaded.
 pub fn global_hooks_path() -> Option<PathBuf> {
     jeikcode_home().map(|h| h.join("hooks.json"))
 }

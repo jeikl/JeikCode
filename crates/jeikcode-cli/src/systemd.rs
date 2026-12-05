@@ -86,7 +86,7 @@ pub fn resolve_service_exe() -> PathBuf {
         }
     }
 
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = jeikcode_config::util::real_home_dir() {
         let local_jeikcode = home.join(".local/bin/jeikcode");
         if local_jeikcode.exists() {
             return local_jeikcode;
@@ -103,7 +103,10 @@ pub fn capture_current_environment() -> CapturedEnv {
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "root".to_string());
 
-    let home = dirs::home_dir()
+    // The EFFECTIVE user's home (shared rule) — never a raw `$HOME` / `dirs::home_dir()`
+    // read, so `Environment=HOME=` in the generated unit names the same tree the
+    // service's own `Config::config_dir()` will resolve.
+    let home = jeikcode_config::util::real_home_dir()
         .map(|h| h.display().to_string())
         .or_else(|| std::env::var("HOME").ok())
         .unwrap_or_else(|| "/root".to_string());
@@ -122,7 +125,7 @@ pub fn capture_current_environment() -> CapturedEnv {
         }
     }
 
-    if let Some(home_path) = dirs::home_dir() {
+    if let Some(home_path) = jeikcode_config::util::real_home_dir() {
         let mut candidates = vec![
             home_path.join(".local/bin"),
             home_path.join("bin"),
@@ -225,6 +228,9 @@ Environment=SHELL={shell}
 Environment=LANG={lang}
 Environment=PATH={path}
 Environment=JEIKCODE_HOST_SERVICE={service_name}
+# Pin the data root so the service uses the SAME tree as the foreground run it was
+# created from, instead of relying on the (launch-path-dependent) home fallback.
+Environment=JEIKCODE_HOME={jeikcode_home}
 
 [Install]
 WantedBy=multi-user.target
@@ -237,6 +243,7 @@ WantedBy=multi-user.target
         shell = env.shell,
         lang = env.lang,
         path = env.path,
+        jeikcode_home = jeikcode_config::Config::config_dir().display(),
     )
 }
 

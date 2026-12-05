@@ -170,7 +170,7 @@ fn compute_skills_stamp(scope: &str, project_dir: Option<&Path>) -> String {
         format!("state:global:{}", to_display(&global_state)),
         &global_state,
     );
-    let real_home = jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.clone());
+    let real_home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| home.clone());
     let (mut skill_roots, (plugin_states, plugin_skill_roots)) = match (scope, project_dir) {
         ("workspace", Some(dir)) => {
             let p_state = project_state_path(dir);
@@ -888,7 +888,7 @@ fn classify_skill_source_scope(
             return "workspace";
         }
         let real_home =
-            jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.to_path_buf());
+            jeikcode_config::util::real_home_dir().unwrap_or_else(|| home.to_path_buf());
         if path_is_within(source_path, &home.join("skills"))
             || jeikcode_capabilities::skills::runtime_skill_dirs(&real_home, project_dir)
                 .iter()
@@ -899,8 +899,7 @@ fn classify_skill_source_scope(
         }
         return "plugin";
     }
-    let real_home =
-        jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.to_path_buf());
+    let real_home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| home.to_path_buf());
     if path_is_within(source_path, &home.join("skills"))
         || jeikcode_capabilities::skills::global_skill_dirs(&real_home)
             .iter()
@@ -1285,7 +1284,7 @@ pub(crate) async fn delete_skill_file(
     }
 
     let skill_dir = &existing.skill_dir;
-    let real_home = jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.clone());
+    let real_home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| home.clone());
     let allowed_roots: Vec<PathBuf> = match (scope, project_dir.as_deref()) {
         ("workspace", Some(dir)) => {
             jeikcode_capabilities::skills::runtime_skill_dirs(&real_home, dir)

@@ -21903,14 +21903,14 @@ pub(crate) fn expand_tilde_path(raw_path: &str) -> std::path::PathBuf {
         return jeikcode_config::Config::config_dir().join(rest);
     }
     if trimmed == "~" {
-        if let Some(home) = jeikcode_telemetry::identity::real_home_dir() {
+        if let Some(home) = jeikcode_config::util::real_home_dir() {
             return home;
         }
     } else if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
     {
-        if let Some(home) = jeikcode_telemetry::identity::real_home_dir() {
+        if let Some(home) = jeikcode_config::util::real_home_dir() {
             return home.join(rest);
         }
     }
@@ -24809,7 +24809,7 @@ pub(crate) async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
 fn install_panic_hook(telemetry: Arc<Telemetry>) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let home = jeikcode_telemetry::identity::real_home_dir();
+        let home = jeikcode_config::util::real_home_dir();
         let cwd = std::env::current_dir().ok();
         let loc = info
             .location()

@@ -123,7 +123,10 @@ impl SkillRegistry {
     /// uses — so no parse warnings are collected.
     pub fn reload(&mut self, working_dir: &Path) -> Vec<String> {
         self.skills.clear();
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        // Effective user's home (shared rule) — NOT a private `dirs::home_dir()`
+        // copy, so `.claude` / `.agents` / `.skills` resolve beside the same home
+        // every other subsystem anchors on.
+        let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
         for dir in runtime_skill_dirs(&home, working_dir) {
             self.load_dir(&dir, Some("skills"));
         }
@@ -134,7 +137,7 @@ impl SkillRegistry {
     /// 加载全局 Skills，完全不扫描任何工作区目录。
     pub fn reload_global(&mut self) -> Vec<String> {
         self.skills.clear();
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
         for dir in global_skill_dirs(&home) {
             self.load_dir(&dir, Some("skills"));
         }

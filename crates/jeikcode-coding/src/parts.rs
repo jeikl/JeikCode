@@ -512,7 +512,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
 
     // Skills: standard home+project precedence unless the caller supplied dirs.
     let skill_dirs = opts.skill_dirs.clone().unwrap_or_else(|| {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        // Effective user's home (shared rule) — see jeikcode_config::util::real_home_dir.
+        let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
         runtime_skill_dirs(&home, &cfg.working_dir)
     });
     // Plugin-contributed skills: each (dir, namespace) pair registered as
@@ -2192,7 +2193,7 @@ pub async fn reconcile_forked_snapshot_for_workspace(
         convo.reconcile_leading_system_blocks(&system_blocks);
 
         // 3. 按规范顺序调用各生产 Hook 重建冻结用户前缀块。
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
         let skill_dirs = runtime_skill_dirs(&home, dest_dir);
         let mut skills = SkillRegistry::load(&skill_dirs);
         for (dir, ns) in plugin_skill_dirs {

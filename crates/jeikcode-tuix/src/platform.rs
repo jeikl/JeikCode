@@ -112,8 +112,8 @@ fn collapse_home_with(path: &str, home: Option<&std::path::Path>) -> String {
 pub fn collapse_home_in_command(cmd: &str) -> String {
     // Cache the home lookup: this runs on EVERY bash-row render, including
     // ~80ms live-spinner ticks. `home_dir()` → `real_home_dir()` can do a
-    // `getpwnam_r` NSS lookup under sudo (potentially LDAP/SSSD), so resolving
-    // it once per process — home never changes mid-run — keeps it off the hot path.
+    // `getpwuid_r` NSS lookup (potentially LDAP/SSSD), so resolving it once per
+    // process — home never changes mid-run — keeps it off the hot path.
     use std::sync::OnceLock;
     static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
     let home = HOME.get_or_init(home_dir);
