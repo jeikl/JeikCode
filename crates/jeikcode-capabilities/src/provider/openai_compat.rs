@@ -1682,6 +1682,14 @@ struct SseDecoder {
     tool_extra_contents: Vec<Value>,
     extra_fields: Map<String, Value>,
     emitted_reasoning_item: bool,
+    /// 本轮是否已经产出过正文 / 思考 / 拒答文本。用于区分「流式增量」与「流末全量快照」：
+    /// MiniMax 等上游会在 `[DONE]` 前额外补一条 `object=chat.completion` 的完整消息快照，
+    /// 其 `message.content` / `message.reasoning_content` 是整段全文（实测逐字符等于
+    /// 全部 delta 的拼接）。若在该通道已产出后仍把快照当增量追加，正文/思考会整体翻倍。
+    /// 仅当该通道整轮从未产出过内容时，`message.*` 才作为兜底正文/思考被接收。
+    emitted_text: bool,
+    emitted_reasoning: bool,
+    emitted_refusal: bool,
 }
 
 fn is_non_passthrough_message_key(key: &str) -> bool {
@@ -1702,6 +1710,10 @@ fn is_non_passthrough_message_key(key: &str) -> bool {
             | "reasoning"
             | "reasoning_text"
             | "reasoning_details"
+            // MiniMax 等上游在每一帧 delta 上都会重复携带的「信封元数据」，
+            // 既非正文也非分片，不能进 `extra_fields` 被无脑累加成 `"MiniMax AIMiniMax AI…"`。
+            | "name"
+            | "audio_content"
     )
 }
 
@@ -1731,6 +1743,9 @@ impl SseDecoder {
             tool_extra_contents: Vec::new(),
             extra_fields: Map::new(),
             emitted_reasoning_item: false,
+            emitted_text: false,
+            emitted_reasoning: false,
+            emitted_refusal: false,
         }
     }
 
@@ -1982,20 +1997,35 @@ impl SseDecoder {
             self.last_usage = Some(map_usage(u));
         }
         let delta_text = choice.delta.content.as_ref().and_then(json_to_text);
-        let message_text = choice
-            .message
-            .as_ref()
-            .and_then(|message| json_to_text(&message.content));
-        if let Some(c) = delta_text.or(message_text) {
+        // 终态快照判别（根因所在）：MiniMax 等上游在流末会补一条带全量 `message.content`
+        // 的非 chunk 报文。只有本通道整轮尚未从 delta 产出过正文时，`message.content`
+        // 才作为兜底正文；否则它就是前文 delta 的完整快照，再追加会整体翻倍。
+        let message_text = if self.emitted_text {
+            None
+        } else {
+            choice
+                .message
+                .as_ref()
+                .and_then(|message| json_to_text(&message.content))
+        };
+        if let Some(c) = delta_text {
+            self.emitted_text = true;
+            out.push(StreamEvent::TextDelta(c));
+        } else if let Some(c) = message_text {
+            self.emitted_text = true;
             out.push(StreamEvent::TextDelta(c));
         }
         // 接收 `delta.refusal` / `message.refusal`，避免策略拒答被静默吞掉。
+        // 与正文同属 `TextDelta` 通道，流末快照里的 `message.refusal` 同样不得二次追加。
         let refusal = choice
             .delta
             .refusal
             .as_deref()
             .filter(|s| !s.is_empty())
             .or_else(|| {
+                if self.emitted_refusal {
+                    return None;
+                }
                 choice
                     .message
                     .as_ref()
@@ -2003,10 +2033,15 @@ impl SseDecoder {
                     .filter(|s| !s.is_empty())
             });
         if let Some(r) = refusal {
+            self.emitted_refusal = true;
             out.push(StreamEvent::TextDelta(r.to_string()));
         }
 
         // 多字段推理文本提取：`reasoning_content` / `reasoning` / `reasoning_text`。
+        // 思考通道同样区分「增量」与「流末全量快照」：`message.reasoning_content` 仅在
+        // 整轮从未流过思考时才作为兜底。MiniMax 的快照实测会带全量 `reasoning_content`，
+        // 若不加门禁会与扁平 `reasoning` / 签名块 `reasoning_blocks` 一起重复累加。
+        let message_reasoning_allowed = !self.emitted_reasoning;
         let reasoning_pair: Option<(&'static str, String)> = choice
             .delta
             .reasoning_content
@@ -2030,6 +2065,9 @@ impl SseDecoder {
                     .map(|s| ("reasoning_text", s.to_string()))
             })
             .or_else(|| {
+                if !message_reasoning_allowed {
+                    return None;
+                }
                 choice.message.as_ref().and_then(|m| {
                     m.reasoning_content
                         .as_deref()
@@ -2054,6 +2092,7 @@ impl SseDecoder {
             if self.reasoning_field.is_none() {
                 self.reasoning_field = Some(field.to_string());
             }
+            self.emitted_reasoning = true;
             self.reasoning_text_buf.push_str(&r);
             out.push(StreamEvent::Reasoning(r));
         }
@@ -3752,6 +3791,141 @@ mod tests {
             "tool-less Chat Completions chunks that only set message.content must become TextDelta; got {:?}",
             kinds(&ev)
         );
+    }
+
+    /// 回归：MiniMax 等上游在 `[DONE]` 前补发一条 `object=chat.completion` 的完整快照，
+    /// 其 `message.content` 是全部 delta 拼接后的全文。已从 delta 流出过正文时，快照必须丢弃，
+    /// 不得再追加一遍（否则正文整体翻倍）。
+    #[test]
+    fn minimax_final_snapshot_does_not_duplicate_text() {
+        let mut d = SseDecoder::new();
+        let mut ev = Vec::new();
+        ev.extend(d.feed(
+            line(json!({
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {
+                    "content": "Hi! How can I help you today", "role": "assistant",
+                    "name": "MiniMax AI", "audio_content": ""
+                }}]
+            }))
+            .as_bytes(),
+        ));
+        ev.extend(d.feed(
+            line(json!({
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "finish_reason": "stop", "delta": {
+                    "content": "?", "role": "assistant",
+                    "name": "MiniMax AI", "audio_content": ""
+                }}]
+            }))
+            .as_bytes(),
+        ));
+        // 终态快照：全量 message（正文 + 思考都是全文）
+        ev.extend(d.feed(
+            line(json!({
+                "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "content": "Hi! How can I help you today?", "role": "assistant",
+                    "name": "MiniMax AI", "audio_content": ""
+                }}]
+            }))
+            .as_bytes(),
+        ));
+        ev.extend(d.feed(b"data: [DONE]\n"));
+
+        let text: String = ev
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            text, "Hi! How can I help you today?",
+            "final snapshot must not be appended after delta text; got {:?}",
+            kinds(&ev)
+        );
+    }
+
+    /// 回归：快照里的全量 `reasoning_content` 也不得在思考通道重复追加；
+    /// 且每帧的 `name` / `audio_content` 信封字段不得累加进 `extra_fields`。
+    #[test]
+    fn minimax_final_snapshot_does_not_duplicate_reasoning_or_pollute_extra() {
+        let mut d = SseDecoder::new();
+        let mut ev = Vec::new();
+        ev.extend(d.feed(
+            line(json!({
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {
+                    "reasoning_content": "We need answer", "role": "assistant",
+                    "name": "MiniMax AI", "audio_content": ""
+                }}]
+            }))
+            .as_bytes(),
+        ));
+        ev.extend(d.feed(
+            line(json!({
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {
+                    "reasoning_content": " in Chinese.", "role": "assistant",
+                    "name": "MiniMax AI", "audio_content": ""
+                }}]
+            }))
+            .as_bytes(),
+        ));
+        ev.extend(d.feed(
+            line(json!({
+                "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "content": "我正在检查端口。",
+                    "reasoning_content": "We need answer in Chinese.",
+                    "role": "assistant", "name": "MiniMax AI", "audio_content": ""
+                }}]
+            }))
+            .as_bytes(),
+        ));
+        ev.extend(d.feed(b"data: [DONE]\n"));
+
+        let reasoning: String = ev
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Reasoning(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            reasoning, "We need answer in Chinese.",
+            "final snapshot reasoning must not be appended after delta reasoning; got {:?}",
+            kinds(&ev)
+        );
+
+        // 正文只来自快照（delta 无正文）→ 作为兜底被接收一次。
+        let text: String = ev
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "我正在检查端口。");
+
+        // 信封字段不得进 extra_fields。
+        let extra = ev.iter().find_map(|e| match e {
+            StreamEvent::ReasoningItem { raw_item, .. } => raw_item.as_ref(),
+            _ => None,
+        });
+        if let Some(raw) = extra {
+            let fields = raw.get("extra_fields");
+            assert!(
+                fields.is_none()
+                    || !fields
+                        .unwrap()
+                        .as_object()
+                        .map(|m| m.contains_key("name") || m.contains_key("audio_content"))
+                        .unwrap_or(false),
+                "envelope fields (name/audio_content) must not leak into extra_fields: {raw}"
+            );
+        }
     }
 
     #[test]
