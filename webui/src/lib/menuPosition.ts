@@ -14,6 +14,19 @@ export interface MenuPoint {
   top: number;
 }
 
+export interface AnchoredMenuPos {
+  left: number;
+  top?: number;
+  bottom?: number;
+}
+
+export interface AnchorRectLike {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
 export interface MenuPointOptions {
   /** Viewport edge padding, in the same (zoom-normalized) coordinate space. */
   margin?: number;
@@ -21,6 +34,43 @@ export interface MenuPointOptions {
   zoom?: number;
   viewportWidth?: number;
   viewportHeight?: number;
+}
+
+/**
+ * Pure geometry: anchor a dropdown menu to a button's left edge so it expands
+ * toward the right (keeping clear of the window's left edge even inside narrow
+ * sidebars), clamping cleanly against the viewport right edge on narrow screens
+ * and flipping above the button when vertical space below is insufficient.
+ */
+export function anchoredMenuCoords(
+  anchorRect: AnchorRectLike,
+  estWidth: number,
+  estHeight: number,
+  options: MenuPointOptions = {},
+): AnchoredMenuPos {
+  const zoom = options.zoom || (getPageZoom() || 1.0);
+  const viewportWidth = options.viewportWidth
+    ?? (typeof window !== 'undefined' ? window.innerWidth : 0);
+  const viewportHeight = options.viewportHeight
+    ?? (typeof window !== 'undefined' ? window.innerHeight : 0);
+  const margin = options.margin ?? 8;
+
+  const vw = viewportWidth / zoom;
+  const preferredLeft = anchorRect.left / zoom;
+  const maxLeft = Math.max(margin, vw - estWidth - margin);
+  const left = Math.round(Math.max(margin, Math.min(preferredLeft, maxLeft)));
+
+  const spaceBelow = (viewportHeight - anchorRect.bottom) / zoom;
+  if (spaceBelow < estHeight + margin) {
+    return {
+      left,
+      bottom: Math.round((viewportHeight - anchorRect.top + 4) / zoom),
+    };
+  }
+  return {
+    left,
+    top: Math.round((anchorRect.bottom + 4) / zoom),
+  };
 }
 
 /**

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   buildCopyHtml,
   collectClipboardFiles,
+  copyTextToClipboard,
   dataUrlToFile,
   extractDataUrlImagesFromHtml,
   imageToDataUrl,
@@ -89,4 +90,60 @@ test('collectClipboardFiles falls back to html data URLs', () => {
   const files = collectClipboardFiles(dt);
   assert.equal(files.length, 1);
   assert.equal(files[0].type, 'image/png');
+});
+
+test('copyTextToClipboard uses synchronous execCommand fallback on insecure HTTP context', async () => {
+  const prevWindow = (globalThis as any).window;
+  const prevDoc = (globalThis as any).document;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let execCount = 0;
+  let navWriteCalled = false;
+  let capturedValue = '';
+
+  try {
+    (globalThis as any).window = { isSecureContext: false };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async () => {
+            navWriteCalled = true;
+          },
+        },
+      },
+    });
+    const bodyChildren: any[] = [];
+    (globalThis as any).document = {
+      activeElement: null,
+      body: {
+        appendChild: (node: any) => {
+          bodyChildren.push(node);
+          capturedValue = node.value ?? '';
+        },
+        removeChild: () => {},
+      },
+      createElement: () => ({
+        value: '',
+        style: {},
+        setAttribute: () => {},
+        focus: () => {},
+        select: () => {},
+        setSelectionRange: () => {},
+      }),
+      execCommand: (cmd: string) => {
+        if (cmd === 'copy') execCount += 1;
+        return cmd === 'copy';
+      },
+    };
+
+    const ok = await copyTextToClipboard('src/components/FileExplorer.tsx');
+    assert.equal(ok, true);
+    assert.equal(navWriteCalled, false);
+    assert.equal(execCount, 1);
+    assert.equal(capturedValue, 'src/components/FileExplorer.tsx');
+  } finally {
+    (globalThis as any).window = prevWindow;
+    (globalThis as any).document = prevDoc;
+    if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+  }
 });

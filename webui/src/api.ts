@@ -2140,6 +2140,7 @@ export interface ForkSessionResult {
   message_count: number;
   turn_count: number;
   created_at: number;
+  source_deleted?: boolean;
 }
 
 export async function forkSession(
@@ -2154,6 +2155,7 @@ export async function forkSession(
     title?: string;
     working_dir?: string;
     exclude_active_reply?: boolean;
+    mode?: 'copy' | 'move';
   },
 ): Promise<ForkSessionResult> {
   const resp = await apiFetch(
@@ -2489,6 +2491,8 @@ export async function getProjects(): Promise<ProjectInfo[]> {
 export interface SidebarProjects {
   hidden: string[];
   pinned: ProjectInfo[];
+  pinned_projects?: Record<string, number>;
+  pinned_sessions?: Record<string, number>;
 }
 
 let sidebarBroadcastChannel: BroadcastChannel | null = null;
@@ -2522,10 +2526,23 @@ export async function getSidebarProjects(): Promise<SidebarProjects> {
   return parseSidebarProjects(body);
 }
 
+function parsePinRecord(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 function parseSidebarProjects(body: Partial<SidebarProjects> | null | undefined): SidebarProjects {
   return {
     hidden: Array.isArray(body?.hidden) ? body.hidden.filter((h) => typeof h === 'string') : [],
     pinned: Array.isArray(body?.pinned) ? body.pinned : [],
+    pinned_projects: parsePinRecord(body?.pinned_projects),
+    pinned_sessions: parsePinRecord(body?.pinned_sessions),
   };
 }
 
@@ -2566,6 +2583,32 @@ export async function revealSidebarProject(hash: string): Promise<SidebarProject
     body: JSON.stringify({ hash }),
   });
   if (!resp.ok) throw new Error(`reveal project failed: ${resp.status}`);
+  const body = await resp.json() as Partial<SidebarProjects>;
+  broadcastSidebarProjects();
+  return parseSidebarProjects(body);
+}
+
+/** Pin or unpin a project in the shared sidebar (independent from session pins). */
+export async function pinSidebarProject(hash: string, pinned: boolean): Promise<SidebarProjects> {
+  const resp = await apiFetch('/projects/sidebar/pin-project', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ hash, pinned }),
+  });
+  if (!resp.ok) throw new Error(`pin project failed: ${resp.status}`);
+  const body = await resp.json() as Partial<SidebarProjects>;
+  broadcastSidebarProjects();
+  return parseSidebarProjects(body);
+}
+
+/** Pin or unpin a session in the shared sidebar (independent from project pins). */
+export async function pinSidebarSession(sessionId: string, pinned: boolean): Promise<SidebarProjects> {
+  const resp = await apiFetch('/projects/sidebar/pin-session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ session_id: sessionId, pinned }),
+  });
+  if (!resp.ok) throw new Error(`pin session failed: ${resp.status}`);
   const body = await resp.json() as Partial<SidebarProjects>;
   broadcastSidebarProjects();
   return parseSidebarProjects(body);
@@ -3656,8 +3699,14 @@ export type GlobalWireEvent =
     }
   /** 全局配置热重载信号（如 CLI 执行 jeikcode ghimg 或后台配置更新）。 */
   | { type: 'config_reloaded' }
-  /** 侧栏项目可见性（隐藏/钉住/运行中自动恢复），跨实例就地对齐。 */
-  | { type: 'sidebar_projects'; hidden: string[]; pinned?: ProjectInfo[] }
+  /** 侧栏项目可见性与独立置顶状态变更，跨实例就地对齐。 */
+  | {
+      type: 'sidebar_projects';
+      hidden: string[];
+      pinned?: ProjectInfo[];
+      pinned_projects?: Record<string, number>;
+      pinned_sessions?: Record<string, number>;
+    }
   /** Git 仓库变更（discard / stage / commit / pull / fetch 等），跨实例全量广播 */
   | { type: 'git_updated'; cwd: string; fetch?: boolean }
   /** 终端会话变更（创建 / 关闭 / 清空），跨实例项目级全量广播 */

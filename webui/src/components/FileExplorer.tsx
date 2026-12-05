@@ -15,6 +15,7 @@ import { showToast } from './Toast';
 import { ConfirmDialog } from './ConfirmDialog';
 import { menuPointFromEvent } from '../lib/menuPosition';
 import { isLoopbackHost } from '../lib/displayPath';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { getCachedDirectoryTree, saveCachedDirectoryTree } from '../lib/sessionCache';
 
 export interface FileExplorerProps {
@@ -1226,8 +1227,9 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
               } else if (normFull.startsWith(normBase)) {
                 rel = normFull.slice(normBase.length).replace(/^\//, '');
               }
-              navigator.clipboard?.writeText(rel);
-              showToast(t('explorer.copyRelativePath'), 'success');
+              void copyTextToClipboard(rel).then((ok) => {
+                showToast(ok ? t('explorer.copyRelativePath') : t('copy.failed'), ok ? 'success' : 'error');
+              });
               setContextMenu(null);
             }}
           >
@@ -1237,8 +1239,10 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
             type="button"
             class="context-menu-btn"
             onClick={() => {
-              navigator.clipboard?.writeText(contextMenu.node.path);
-              showToast(t('explorer.copyFullPath'), 'success');
+              const fullPath = contextMenu.node.path;
+              void copyTextToClipboard(fullPath).then((ok) => {
+                showToast(ok ? t('explorer.copyFullPath') : t('copy.failed'), ok ? 'success' : 'error');
+              });
               setContextMenu(null);
             }}
           >
@@ -1248,8 +1252,11 @@ export function FileExplorer({ cwd, onOpenFile, activeFilePath }: FileExplorerPr
             type="button"
             class="context-menu-btn"
             onClick={() => {
-              navigator.clipboard?.writeText(contextMenu.node.name);
-              showToast(contextMenu.node.is_dir ? t('explorer.copyFolderName') : t('explorer.copyFileName'), 'success');
+              const name = contextMenu.node.name;
+              const successLabel = contextMenu.node.is_dir ? t('explorer.copyFolderName') : t('explorer.copyFileName');
+              void copyTextToClipboard(name).then((ok) => {
+                showToast(ok ? successLabel : t('copy.failed'), ok ? 'success' : 'error');
+              });
               setContextMenu(null);
             }}
           >

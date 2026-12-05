@@ -5287,6 +5287,14 @@ pub(crate) enum GlobalWireEvent {
     /// 全局配置热重载（如 CLI 执行 jeikcode ghimg 或后台变更）。
     #[serde(rename = "config_reloaded")]
     ConfigReloaded,
+    /// 侧栏项目可见性与独立置顶状态变更，跨实例实时广播对齐。
+    #[serde(rename = "sidebar_projects")]
+    SidebarProjects {
+        hidden: Vec<String>,
+        pinned: Vec<crate::sidebar_projects::PinnedProject>,
+        pinned_projects: std::collections::BTreeMap<String, u64>,
+        pinned_sessions: std::collections::BTreeMap<String, u64>,
+    },
     /// Git 仓库状态变更（discard / stage / commit / pull / fetch / checkout 等），跨设备全量广播。
     /// `fetch: true` 表示「分支/远端引用可能已变」：客户端除本地刷新外，还应（按自身节流）
     /// 补一次 `git fetch`（只更新 remote-tracking refs，绝不动工作区）。
@@ -12047,10 +12055,7 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
     let (sidebar, models, runtime_sessions, binary_hash, desktop_settings) = cfg_res
         .unwrap_or_else(|_| {
             (
-                sidebar_projects::SidebarView {
-                    hidden: Vec::new(),
-                    pinned: Vec::new(),
-                },
+                sidebar_projects::SidebarView::default(),
                 Vec::new(),
                 Vec::new(),
                 "unknown",
@@ -12271,6 +12276,73 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
     }
 }
 
+/// 释放待删除/迁移会话的空闲运行态（若仍在执行回合则 fail-closed 返回 409）。
+async fn release_session_for_delete_or_error(
+    project_bucket: &str,
+    session_id: &str,
+) -> Result<(), axum::response::Response> {
+    // ViewBinding (WebUI/TUI 正在看哪个会话) is not ownership. Release the
+    // idle execution runtime or registry runner that actually holds the
+    // lease. Active turns stay fail-closed as SESSION_IN_USE.
+    match crate::native_live::release_idle_session_for_delete(session_id).await {
+        Ok(()) => Ok(()),
+        Err(crate::live_hub::HubError::ActiveTurn) => Err(delete_session_api_error(
+            StatusCode::CONFLICT,
+            "SESSION_IN_USE",
+            "This session has an active turn. Stop it, then try again.",
+        )
+        .into_response()),
+        Err(crate::live_hub::HubError::StaleBinding)
+        | Err(crate::live_hub::HubError::RuntimeGenerationChanged { .. })
+        | Err(crate::live_hub::HubError::Unbound) => Ok(()),
+        Err(error) => {
+            tracing::warn!(
+                project_bucket = %project_bucket,
+                session_id = %session_id,
+                error = ?error,
+                "failed to release current session before delete"
+            );
+            Err(delete_session_api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DELETE_FAILED",
+                "Failed to release the current session before deleting it.",
+            )
+            .into_response())
+        }
+    }
+}
+
+/// 清理已删除或已迁出源会话的全局 sidecar 状态、后台任务、MCP 会话池与临时日志。
+async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
+    // Global sidecars are session-id keyed and are not under the
+    // project bucket; delete them with the session.
+    jeikcode_capabilities::session::inputs::clear_global(session_id);
+    jeikcode_capabilities::session::partial::clear_global(session_id);
+    let working_dir = state.project.read().await.working_dir.clone();
+    let id_for_cleanup = session_id.to_string();
+    let active_chats_cleanup = state.active_chats.clone();
+    // Session files are already gone. Reap MCP, kill session background tasks,
+    // and clean up session background log files asynchronously.
+    tokio::spawn(async move {
+        let pool = jeikcode_capabilities::mcp::SessionMcpPool::global();
+        pool.retire_session(&working_dir, &id_for_cleanup).await;
+        pool.retire_session_id(&id_for_cleanup).await;
+
+        // Cascade terminate all background services owned by this session
+        jeikcode_capabilities::tools::task::cancel_subagents_for_session(&id_for_cleanup);
+        jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&id_for_cleanup);
+
+        // Delete all ephemeral log files matching jeikcode-back-{session_id}-*.log
+        jeikcode_capabilities::tools::cleanup_session_logs(&id_for_cleanup).await;
+
+        // Release session-scoped approval mode override
+        crate::live_api::live_clear_session_approval_mode(&id_for_cleanup);
+
+        // Clean up active chat registry state (session seq, terminal frames, standby watchers)
+        active_chats_cleanup.clear_session(&id_for_cleanup).await;
+    });
+}
+
 /// Delete one inactive session aggregate.
 ///
 /// Keep the typed storage error in the anyhow chain: the HTTP boundary must
@@ -12279,6 +12351,7 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
 /// `io::Error::other` made that distinction impossible.
 fn delete_session_file(project_hash: &str, session_id: &str) -> anyhow::Result<()> {
     crate::legacy_convert::delete_catalog_session_in_project(project_hash, session_id)?;
+    sidebar_projects::remove_pinned_session(session_id);
     // 跨实例增量：删行 + 让客户端丢弃该 id 的本地缓存。
     publish_global(GlobalWireEvent::SessionDeleted {
         session_id: session_id.to_string(),
@@ -12600,36 +12673,8 @@ async fn delete_session(
             )
             .into_response();
         }
-        // ViewBinding (WebUI/TUI 正在看哪个会话) is not ownership. Release the
-        // idle execution runtime or registry runner that actually holds the
-        // lease. Active turns stay fail-closed as SESSION_IN_USE.
-        match crate::native_live::release_idle_session_for_delete(&id).await {
-            Ok(()) => {}
-            Err(crate::live_hub::HubError::ActiveTurn) => {
-                return delete_session_api_error(
-                    StatusCode::CONFLICT,
-                    "SESSION_IN_USE",
-                    "This session has an active turn. Stop it, then try again.",
-                )
-                .into_response();
-            }
-            Err(crate::live_hub::HubError::StaleBinding)
-            | Err(crate::live_hub::HubError::RuntimeGenerationChanged { .. })
-            | Err(crate::live_hub::HubError::Unbound) => {}
-            Err(error) => {
-                tracing::warn!(
-                    project_bucket = %hash,
-                    session_id = %id,
-                    error = ?error,
-                    "failed to release current session before delete"
-                );
-                return delete_session_api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "DELETE_FAILED",
-                    "Failed to release the current session before deleting it.",
-                )
-                .into_response();
-            }
+        if let Err(resp) = release_session_for_delete_or_error(&hash, &id).await {
+            return resp;
         }
 
         let delete_hash = hash.clone();
@@ -12639,35 +12684,7 @@ async fn delete_session(
                 .await;
         match deleted {
             Ok(Ok(())) => {
-                // Global sidecars are session-id keyed and are not under the
-                // project bucket; delete them with the session.
-                jeikcode_capabilities::session::inputs::clear_global(&id);
-                jeikcode_capabilities::session::partial::clear_global(&id);
-                let working_dir = state_clone.project.read().await.working_dir.clone();
-                let id_for_cleanup = id.clone();
-                let active_chats_cleanup = state_clone.active_chats.clone();
-                // Session files are already gone. Reap MCP, kill session background tasks,
-                // and clean up session background log files asynchronously.
-                tokio::spawn(async move {
-                    let pool = jeikcode_capabilities::mcp::SessionMcpPool::global();
-                    pool.retire_session(&working_dir, &id_for_cleanup).await;
-                    pool.retire_session_id(&id_for_cleanup).await;
-
-                    // Cascade terminate all background services owned by this session
-                    jeikcode_capabilities::tools::task::cancel_subagents_for_session(
-                        &id_for_cleanup,
-                    );
-                    jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&id_for_cleanup);
-
-                    // Delete all ephemeral log files matching jeikcode-back-{session_id}-*.log
-                    jeikcode_capabilities::tools::cleanup_session_logs(&id_for_cleanup).await;
-
-                    // Release session-scoped approval mode override
-                    crate::live_api::live_clear_session_approval_mode(&id_for_cleanup);
-
-                    // Clean up active chat registry state (session seq, terminal frames, standby watchers)
-                    active_chats_cleanup.clear_session(&id_for_cleanup).await;
-                });
+                cleanup_deleted_session_sidecars(&state_clone, &id).await;
                 state_clone.telemetry.track(Event::UseCommand {
                     type_: "delete_session".into(),
                     success: Some(true),
@@ -12825,6 +12842,9 @@ pub struct ForkSessionRequest {
     pub working_dir: Option<PathBuf>,
     #[serde(default)]
     pub exclude_active_reply: Option<bool>,
+    /// 分叉动作模式：`"copy"`（默认，保留原会话）或 `"move"`（迁移后删除并清理原会话）。
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Response for a forked session
@@ -12840,6 +12860,9 @@ pub struct ForkSessionResponse {
     pub message_count: u32,
     pub turn_count: u32,
     pub created_at: u64,
+    /// 服务端是否已删除并清理源会话（`mode == "move"` 成功时为 `true`）。
+    #[serde(default)]
+    pub source_deleted: bool,
 }
 
 /// 判定目标消息 id 是否属于“尚未写入 canonical snapshot 的最新尾部用户提问”。
@@ -13880,6 +13903,21 @@ async fn fork_session(
                 )
             };
 
+        let is_move = req
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| m.eq_ignore_ascii_case("move"));
+
+        if is_move {
+            // 移动会话前先校验并释放源会话空闲句柄；若仍有活跃回合则 fail-closed 返回 409，避免克隆出孤儿副本。
+            if let Err(err_resp) =
+                release_session_for_delete_or_error(&project_hash, &source_id).await
+            {
+                return err_resp;
+            }
+        }
+
         let custom_messages = if req.target_index.is_none()
             && req.target_message_id.is_none()
             && req.exclude_active_reply.unwrap_or(false)
@@ -13915,7 +13953,7 @@ async fn fork_session(
 
         let new_id = uuid::Uuid::new_v4().to_string();
         let now = jeikcode_capabilities::session::now_ms();
-        let (mut forked, _lease) = match manager.fork_native_session_with_messages_into(
+        let (mut forked, lease) = match manager.fork_native_session_with_messages_into(
             &dest_manager,
             &source_id,
             &new_id,
@@ -13953,7 +13991,80 @@ async fn fork_session(
             forked.meta.name = title.to_string();
             forked.meta.user_renamed = true;
         }
-        let _ = dest_manager.write_meta(&forked.meta);
+        let write_res = dest_manager.write_meta(&forked.meta);
+        drop(lease);
+        if is_move {
+            if let Err(e) = write_res {
+                let rollback_hash = dest_project_hash.clone();
+                let rollback_id = new_id.clone();
+                let _ = spawn_blocking_isolated(move || {
+                    crate::legacy_convert::delete_catalog_session_in_project(
+                        &rollback_hash,
+                        &rollback_id,
+                    )
+                })
+                .await;
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+
+            let delete_hash = project_hash.clone();
+            let delete_id = source_id.clone();
+            let pin_dest_id = new_id.clone();
+            let deleted = spawn_blocking_isolated(move || -> anyhow::Result<bool> {
+                let source_was_pinned = sidebar_projects::is_session_pinned(&delete_id);
+                delete_session_file(&delete_hash, &delete_id)?;
+                if source_was_pinned {
+                    sidebar_projects::set_session_pinned_and_publish(&pin_dest_id, true);
+                }
+                Ok(true)
+            })
+            .await;
+
+            match deleted {
+                Ok(Ok(_)) => {
+                    cleanup_deleted_session_sidecars(&state_clone, &source_id).await;
+                }
+                Ok(Err(e)) => {
+                    let rollback_hash = dest_project_hash.clone();
+                    let rollback_id = new_id.clone();
+                    let _ = spawn_blocking_isolated(move || {
+                        crate::legacy_convert::delete_catalog_session_in_project(
+                            &rollback_hash,
+                            &rollback_id,
+                        )
+                    })
+                    .await;
+                    return classify_delete_session_error(&e).into_response();
+                }
+                Err(error) => {
+                    let rollback_hash = dest_project_hash.clone();
+                    let rollback_id = new_id.clone();
+                    let _ = spawn_blocking_isolated(move || {
+                        crate::legacy_convert::delete_catalog_session_in_project(
+                            &rollback_hash,
+                            &rollback_id,
+                        )
+                    })
+                    .await;
+                    tracing::error!(
+                        project_bucket = %project_hash,
+                        session_id = %source_id,
+                        error = %error,
+                        "session move source delete task failed"
+                    );
+                    return delete_session_api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "DELETE_FAILED",
+                        "Failed to remove the source session after moving it.",
+                    )
+                    .into_response();
+                }
+            }
+        }
 
         if let Some(session) = session_row_wire_in_bucket(&dest_project_hash, &new_id) {
             publish_global(GlobalWireEvent::SessionUpsert { session });
@@ -13984,6 +14095,7 @@ async fn fork_session(
             message_count: forked.meta.message_count,
             turn_count: forked.meta.turn_count,
             created_at: u64::try_from(forked.meta.created_at.max(0)).unwrap_or(0) / 1_000,
+            source_deleted: is_move,
         };
 
         (StatusCode::OK, Json(response)).into_response()
@@ -26614,6 +26726,14 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/projects/sidebar/reveal",
             post(sidebar_projects::reveal_sidebar_project),
         )
+        .route(
+            "/projects/sidebar/pin-project",
+            post(sidebar_projects::pin_sidebar_project),
+        )
+        .route(
+            "/projects/sidebar/pin-session",
+            post(sidebar_projects::pin_sidebar_session),
+        )
         .route("/projects/:hash/sessions", get(get_project_sessions))
         .route("/sessions/:id/messages", post(append_session_messages))
         .route("/sessions/:id/seen", post(mark_session_seen))
@@ -26992,6 +27112,12 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         println!("  POST   /projects/sidebar/hide          - Hide a project from the sidebar");
         println!("  POST   /projects/sidebar/show          - Pin a directory into the sidebar");
         println!("  POST   /projects/sidebar/reveal        - Unhide a project (live activity)");
+        println!(
+            "  POST   /projects/sidebar/pin-project   - Pin or unpin a project in the sidebar"
+        );
+        println!(
+            "  POST   /projects/sidebar/pin-session   - Pin or unpin a session in the sidebar"
+        );
         println!("  GET    /projects/:hash/sessions        - List sessions in a project");
         println!("  GET    /projects/:hash/sessions/:id    - Get session detail");
         println!("  GET    /projects/:hash/sessions/:id/lineage - Get fork lineage and branches");
@@ -31900,6 +32026,82 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
             loaded.meta.working_dir,
             normalize_working_dir_case(dst_dir).to_string_lossy()
         );
+        assert!(!forked.source_deleted);
+        assert!(src_manager.load_native_session(source_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn fork_session_move_mode_deletes_source_and_migrates_pin() {
+        use jeikcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use jeikcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let src_dir = home._dir.path().join("move_src_workspace");
+        let dst_dir = home._dir.path().join("move_dst_workspace");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let src_hash = NativeSessionManager::project_hash(&src_dir);
+        let dst_hash = NativeSessionManager::project_hash(&dst_dir);
+        let src_manager = NativeSessionManager::for_project(&src_dir);
+        let dst_manager = NativeSessionManager::for_project(&dst_dir);
+
+        let source_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let lease = src_manager.acquire_lease(source_id).unwrap();
+        let mut m1 = Message::user("move me".to_string());
+        m1.meta = Some(MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let snapshot = SessionSnapshot::new(vec![m1]);
+        let mut meta = SessionMeta::new(source_id, src_dir.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.name = "Source Move Chat".into();
+        meta.user_renamed = true;
+        meta.message_count = 1;
+        meta.turn_count = 1;
+        src_manager
+            .commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        let _ = crate::sidebar_projects::pin_session_id(source_id, true);
+        assert!(crate::sidebar_projects::is_session_pinned(source_id));
+
+        let resp = fork_session(
+            State(state),
+            axum::Extension(SessionMode::Ide),
+            Path((src_hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                title: Some("Moved Chat".into()),
+                working_dir: Some(dst_dir.clone()),
+                mode: Some("move".into()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let moved: ForkSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(moved.success);
+        assert!(moved.source_deleted);
+        assert_eq!(moved.name, "Moved Chat");
+        assert_eq!(moved.project_hash, dst_hash);
+        assert_ne!(moved.id, source_id);
+
+        assert!(dst_manager.load_native_session(&moved.id).is_ok());
+        assert!(src_manager.load_native_session(source_id).is_err());
+        assert!(!crate::sidebar_projects::is_session_pinned(source_id));
+        assert!(crate::sidebar_projects::is_session_pinned(&moved.id));
     }
 
     #[test]

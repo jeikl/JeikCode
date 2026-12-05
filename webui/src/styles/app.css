@@ -7487,14 +7487,16 @@ html[data-keyboard-open] .chat-landing {
 }
 .project-group-header:hover .project-group-actions-cluster,
 .project-group-header:focus-within .project-group-actions-cluster,
-.project-group-header.active-project .project-group-actions-cluster {
+.project-group-header.active-project .project-group-actions-cluster,
+.project-group-header.menu-open .project-group-actions-cluster {
   opacity: 1;
 }
 @media (hover: none) {
   .project-group-actions-cluster { opacity: 1; }
 }
-.project-group-action-btn {
-  width: 22px;
+.project-group-action-btn,
+.session-item-action-btn {
+  width: 20px;
   height: 22px;
   display: flex;
   align-items: center;
@@ -7510,21 +7512,66 @@ html[data-keyboard-open] .chat-landing {
   padding: 0;
   flex-shrink: 0;
 }
-.project-group-action-btn:hover {
+.project-group-action-btn:hover,
+.project-group-action-btn.active,
+.session-item-action-btn:hover,
+.session-item-action-btn.active {
   background: var(--app-hover-bg, rgba(128, 128, 128, 0.18));
   color: var(--app-primary-foreground);
+}
+.project-group-action-btn.is-pinned,
+.session-item-action-btn.is-pinned {
+  color: var(--app-brand);
+}
+.project-group-action-btn.is-copied,
+.session-item-action-btn.is-copied {
+  color: var(--app-success-foreground, #34d399);
 }
 .project-group-action-btn.danger:hover {
   background: color-mix(in srgb, #ef4444 15%, transparent);
   color: #ef4444;
 }
 
-.project-group-caret {
-  font-size: 10px;
+.project-group-kebab {
+  width: 20px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
   color: var(--app-secondary-foreground);
+  cursor: pointer;
+  padding: 0;
   flex-shrink: 0;
-  width: 12px;
-  text-align: center;
+  opacity: 0.55;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.project-group-header:hover .project-group-kebab,
+.project-group-header:focus-within .project-group-kebab,
+.project-group-header.active-project .project-group-kebab,
+.project-group-header.menu-open .project-group-kebab,
+.project-group-kebab.active {
+  opacity: 1;
+}
+.project-group-kebab:hover,
+.project-group-kebab.active {
+  background: var(--app-hover-bg, rgba(128, 128, 128, 0.18));
+  color: var(--app-primary-foreground);
+}
+@media (hover: none) {
+  .project-group-kebab { opacity: 1; }
+}
+
+.sidebar-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--app-brand);
+  opacity: 0.92;
+  line-height: 1;
 }
 
 .project-sessions-list {
@@ -7697,15 +7744,15 @@ html[data-keyboard-open] .chat-landing {
   transform: rotate(45deg);
 }
 
-/* Main clickable area (title + time), laid out as a column. */
+/* Main clickable area (title + time). */
 .session-item-main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 8px;
-  padding: 5px 7px;
+  gap: 6px;
+  padding: 5px 4px 5px 7px;
   min-height: 30px;
   border: none;
   background: transparent;
@@ -7717,7 +7764,7 @@ html[data-keyboard-open] .chat-landing {
 .session-item-header {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -7803,10 +7850,28 @@ html[data-keyboard-open] .chat-landing {
   .session-item-completed { animation: none; }
 }
 
-/* Kebab (⋮) button — appears on hover or while its menu is open. */
+.session-item-actions-cluster {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  opacity: 0.55;
+  transition: opacity 120ms ease;
+  flex-shrink: 0;
+}
+.session-item:hover .session-item-actions-cluster,
+.session-item:focus-within .session-item-actions-cluster,
+.session-item.active .session-item-actions-cluster,
+.session-item.menu-open .session-item-actions-cluster {
+  opacity: 1;
+}
+@media (hover: none) {
+  .session-item-actions-cluster { opacity: 1; }
+}
+
+/* Kebab (⋮) button — matches project row three-dot trigger. */
 .session-item-kebab {
   flex-shrink: 0;
-  width: 22px;
+  width: 20px;
   height: 22px;
   margin-right: 2px;
   display: flex;
@@ -7817,15 +7882,19 @@ html[data-keyboard-open] .chat-landing {
   background: transparent;
   color: var(--app-secondary-foreground);
   cursor: pointer;
-  opacity: 0;
+  padding: 0;
+  opacity: 0.55;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 .session-item:hover .session-item-kebab,
+.session-item:focus-within .session-item-kebab,
+.session-item.active .session-item-kebab,
 .session-item.menu-open .session-item-kebab { opacity: 1; }
 .session-item-kebab:hover {
   background: var(--app-ghost-button-hover-background);
   color: var(--app-primary-foreground);
 }
-/* Touch devices: always show the kebab (no hover). */
+/* Touch devices: always show the kebab cleanly. */
 @media (hover: none) {
   .session-item-kebab { opacity: 1; }
 }

@@ -6,6 +6,7 @@ import {
   type ProjectInfo,
   type SessionMetaWithProject,
 } from '../../api';
+import { deleteSessionCache } from '../../lib/sessionCache';
 import { useT } from '../../settings';
 import { showToast } from '../Toast';
 import { WorkspaceSelector } from '../WorkspaceSelector';
@@ -50,6 +51,7 @@ export async function executeForkSession(opts: {
   inclusive?: boolean;
   excludeActiveReply?: boolean;
   t: (key: any, vars?: Record<string, string | number>) => string;
+  onSourceDeleted?: (sourceSessionId: string, sourceProjectHash: string) => void;
   onAfterFork?: (res: ForkSessionResult) => void;
   onSelectSession?: (session: SessionMetaWithProject) => void;
 }): Promise<ForkSessionResult | null> {
@@ -61,9 +63,14 @@ export async function executeForkSession(opts: {
       ...(opts.expectedRole ? { expected_role: opts.expectedRole } : {}),
       ...(opts.inclusive !== undefined ? { inclusive: opts.inclusive } : {}),
       ...(opts.excludeActiveReply ? { exclude_active_reply: true } : {}),
+      mode: opts.mode,
       title: opts.title,
       working_dir: opts.workingDir,
     });
+    if (opts.mode === 'move' || res.source_deleted) {
+      void deleteSessionCache(opts.sourceProjectHash, opts.sourceSessionId);
+      opts.onSourceDeleted?.(opts.sourceSessionId, opts.sourceProjectHash);
+    }
     opts.onAfterFork?.(res);
     if (opts.mode === 'move') {
       showToast(opts.t('chat.forkMovedToast', { name: res.name }), 'success');

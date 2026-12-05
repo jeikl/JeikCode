@@ -855,6 +855,13 @@ export function mockApiPlugin(): Plugin {
     created_at: number;
     last_updated: number;
   }> = [];
+  const sidebarPinnedProjects: Record<string, number> = {};
+  const sidebarPinnedSessions: Record<string, number> = {};
+  const nextMockPinTs = (map: Record<string, number>) => {
+    const vals = Object.values(map);
+    const maxTs = vals.length > 0 ? Math.max(...vals) : 0;
+    return Math.max(Date.now(), maxTs + 1);
+  };
   const mockShowcaseNow = mockNow();
   const complexRefactorTurn1Msgs: MockMsg[] = [
     {
@@ -1715,7 +1722,12 @@ export function mockApiPlugin(): Plugin {
             },
             projects: mockProjects,
             sessions: mockSessions.map(toMeta),
-            sidebar: { hidden: [...sidebarHidden], pinned: sidebarPinned },
+            sidebar: {
+              hidden: [...sidebarHidden],
+              pinned: sidebarPinned,
+              pinned_projects: sidebarPinnedProjects,
+              pinned_sessions: sidebarPinnedSessions,
+            },
             active_chat_ids: Array.from(runningChats),
             runtime_sessions: [],
             approval_mode: { ok: true, mode: 'build', global: false },
@@ -2157,7 +2169,17 @@ export function mockApiPlugin(): Plugin {
           return;
         }
 
-        const sidebarView = () => ({ hidden: [...sidebarHidden], pinned: sidebarPinned });
+        const sidebarView = () => ({
+          hidden: [...sidebarHidden],
+          pinned: sidebarPinned,
+          pinned_projects: { ...sidebarPinnedProjects },
+          pinned_sessions: { ...sidebarPinnedSessions },
+        });
+        const emitSidebarView = () => {
+          const view = sidebarView();
+          broadcastMockGlobalEvent({ type: 'sidebar_projects', ...view });
+          return view;
+        };
 
         if (pathname === '/projects/sidebar') {
           return sendJson(sidebarView());
@@ -2165,7 +2187,7 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/projects/sidebar/hide') {
           void readJsonBody(req).then((body) => {
             if (typeof body.hash === 'string' && body.hash) sidebarHidden.add(body.hash);
-            sendJson(sidebarView());
+            sendJson(emitSidebarView());
           });
           return;
         }
@@ -2185,6 +2207,7 @@ export function mockApiPlugin(): Plugin {
                 last_updated: mockNow(),
               });
             }
+            emitSidebarView();
             sendJson(sidebarPinned.find((p) => p.hash === hash));
           });
           return;
@@ -2192,7 +2215,41 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/projects/sidebar/reveal') {
           void readJsonBody(req).then((body) => {
             if (typeof body.hash === 'string' && body.hash) sidebarHidden.delete(body.hash);
-            sendJson(sidebarView());
+            sendJson(emitSidebarView());
+          });
+          return;
+        }
+        if (pathname === '/projects/sidebar/pin-project') {
+          void readJsonBody(req).then((body) => {
+            const hash = typeof body.hash === 'string' ? body.hash.trim() : '';
+            if (!hash) {
+              return sendJson({ error: 'project hash is required' }, 400);
+            }
+            if (body.pinned) {
+              if (!sidebarPinnedProjects[hash]) {
+                sidebarPinnedProjects[hash] = nextMockPinTs(sidebarPinnedProjects);
+              }
+            } else {
+              delete sidebarPinnedProjects[hash];
+            }
+            sendJson(emitSidebarView());
+          });
+          return;
+        }
+        if (pathname === '/projects/sidebar/pin-session') {
+          void readJsonBody(req).then((body) => {
+            const sessionId = typeof body.session_id === 'string' ? body.session_id.trim() : '';
+            if (!sessionId) {
+              return sendJson({ error: 'session_id is required' }, 400);
+            }
+            if (body.pinned) {
+              if (!sidebarPinnedSessions[sessionId]) {
+                sidebarPinnedSessions[sessionId] = nextMockPinTs(sidebarPinnedSessions);
+              }
+            } else {
+              delete sidebarPinnedSessions[sessionId];
+            }
+            sendJson(emitSidebarView());
           });
           return;
         }
@@ -2438,6 +2495,14 @@ export function mockApiPlugin(): Plugin {
                   : Math.max(0, Math.min(rawMsgs.length, resolvedIdx + 1));
               };
               const keepCount = resolveMockForkKeepCount();
+              const isMove = typeof body.mode === 'string' && body.mode.trim().toLowerCase() === 'move';
+              if (isMove && runningChats.has(source.id)) {
+                res.statusCode = 409;
+                return sendJson({
+                  code: 'SESSION_IN_USE',
+                  message: 'This session has an active turn. Stop it, then try again.',
+                });
+              }
               const newId = `fork-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
               const targetDir = (typeof body.working_dir === 'string' && body.working_dir.trim())
                 ? body.working_dir.trim()
@@ -2464,6 +2529,24 @@ export function mockApiPlugin(): Plugin {
               };
               mockSessions.unshift(forkedSess);
               proj.session_count = mockSessions.filter((s) => s.project_hash === proj!.hash).length;
+              if (isMove) {
+                const srcIdx = mockSessions.findIndex((s) => s.id === source.id);
+                if (srcIdx >= 0) mockSessions.splice(srcIdx, 1);
+                const srcProj = mockProjects.find((p) => p.hash === source.project_hash);
+                if (srcProj) {
+                  srcProj.session_count = mockSessions.filter((s) => s.project_hash === srcProj.hash).length;
+                }
+                if (sidebarPinnedSessions[source.id]) {
+                  delete sidebarPinnedSessions[source.id];
+                  sidebarPinnedSessions[newId] = nextMockPinTs(sidebarPinnedSessions);
+                  emitSidebarView();
+                }
+                broadcastMockGlobalEvent({
+                  type: 'session_deleted',
+                  session_id: source.id,
+                  project_hash: source.project_hash,
+                });
+              }
               broadcastMockGlobalEvent({
                 type: 'session_upsert',
                 session: toMeta(forkedSess),
@@ -2479,6 +2562,7 @@ export function mockApiPlugin(): Plugin {
                 message_count: clonedMsgs.length,
                 turn_count: Math.max(1, clonedMsgs.filter((m) => m.role === 'user').length),
                 created_at: Math.floor(now / 1000),
+                source_deleted: isMove,
               });
             });
             return;

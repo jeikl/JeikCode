@@ -98,30 +98,44 @@ export function collectClipboardFiles(dt: DataTransfer): File[] {
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
+  // 非安全上下文（异地 HTTP LAN / --host）下 navigator.clipboard 往往不可用或会在微任务里异步抛错，
+  // 若先 await 再降级会丢失同步点击手势；因此仅在安全上下文尝试异步 Clipboard API。
+  const canUseAsyncClipboard =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.clipboard?.writeText) &&
+    (typeof window === 'undefined' || window.isSecureContext !== false);
+  if (canUseAsyncClipboard) {
+    try {
       await navigator.clipboard.writeText(text);
       return true;
+    } catch {
+      /* fall through to HTTP-safe synchronous fallbacks */
     }
-  } catch {
-    /* fall through */
   }
   try {
+    const prevActive = document.activeElement as HTMLElement | null;
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    ta.style.top = '0';
+    ta.style.cssText =
+      'position:fixed;top:0;left:0;width:2px;height:2px;padding:0;border:0;outline:none;background:transparent;opacity:0;font-size:16px;pointer-events:none;';
     document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
     ta.select();
     ta.setSelectionRange(0, text.length);
     const ok = document.execCommand('copy');
     document.body.removeChild(ta);
-    return ok;
+    try {
+      prevActive?.focus?.({ preventScroll: true });
+    } catch {
+      /* ignore focus restore failure */
+    }
+    if (ok) return true;
   } catch {
-    return false;
+    /* try DOM selection & copy event fallbacks */
   }
+  if (copyViaDomSelection([], text)) return true;
+  return copyViaClipboardEvent([], text);
 }
 
 function dataUrlToBlob(dataUrl: string): Promise<Blob> {
@@ -224,13 +238,13 @@ function copyViaDomSelection(dataUrls: string[], text: string): boolean {
   return ok;
 }
 
-/** Force text/html + text/plain onto the clipboard via the copy event (HTTP-safe). */
+/** Force text/html + text/plain (or plain-text only when dataUrls is empty) onto the clipboard via copy event (HTTP-safe). */
 function copyViaClipboardEvent(dataUrls: string[], text: string): boolean {
-  const html = buildCopyHtml(dataUrls, text);
+  const html = dataUrls.length > 0 ? buildCopyHtml(dataUrls, text) : '';
   let wrote = false;
   const onCopy = (event: ClipboardEvent) => {
     try {
-      event.clipboardData?.setData('text/html', html);
+      if (html) event.clipboardData?.setData('text/html', html);
       if (text) event.clipboardData?.setData('text/plain', text);
       event.preventDefault();
       wrote = true;

@@ -5,7 +5,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
-import { listSessions, listProjectSessions, searchSessions, getCapabilities, toggleCapability, getConfig, getDesktopSettings, getMcpStatus, postMcpReload, postLiveMcpTrust, getSession, getBootstrap, invalidateBootstrapCache, getProjects, getSidebarProjects, hideSidebarProject, showSidebarProject, revealSidebarProject, resolveSession, getActiveChatSessions, getHealth, pickDirectoryWithFallback, revealInFileExplorer, listSchedules, CapabilityItem, CapScope, McpStatusInfo, SessionMetaWithProject, ProjectInfo, SidebarProjects } from '../api';
+import { listSessions, listProjectSessions, searchSessions, getCapabilities, toggleCapability, getConfig, getDesktopSettings, getMcpStatus, postMcpReload, postLiveMcpTrust, getSession, getBootstrap, invalidateBootstrapCache, getProjects, getSidebarProjects, hideSidebarProject, showSidebarProject, revealSidebarProject, pinSidebarProject, pinSidebarSession, resolveSession, getActiveChatSessions, getHealth, pickDirectoryWithFallback, revealInFileExplorer, listSchedules, CapabilityItem, CapScope, McpStatusInfo, SessionMetaWithProject, ProjectInfo, SidebarProjects } from '../api';
 import { mergeSessionRow, onGlobalEvent, removeSessionRows } from '../lib/globalEvents';
 import { deleteSessionCache } from '../lib/sessionCache';
 import { bakedAppVersion, formatAppVersionLabel, normalizeAppVersion } from '../lib/appVersion';
@@ -39,17 +39,26 @@ import { sessionMessagesToMarkdownLines } from '../lib/historyMessages';
 import { collapseHomePath as collapseHomePathShared, displayPath, isLoopbackHost, stripExtendedPathPrefix } from '../lib/displayPath';
 import { FileExplorer } from './FileExplorer';
 import { getPageZoom } from '../lib/pageZoom';
-import { menuPointFromEvent } from '../lib/menuPosition';
+import { anchoredMenuCoords, menuPointFromEvent, type AnchoredMenuPos } from '../lib/menuPosition';
 import { shouldDismissPopoverOnScroll } from '../lib/scrollDismiss';
 import { ForkSessionPopover, executeForkSession } from './chat/ForkSessionPopover';
+import { copyTextToClipboard } from '../lib/clipboard';
+import {
+  computeVisibleProjectActions,
+  computeVisibleSessionActions,
+  sortProjectsWithPins,
+  sortSessionsWithPins,
+  type ProjectOuterAction,
+  type SessionOuterAction,
+} from '../lib/sidebarActions';
 
 /** 会话右键菜单的估算尺寸（用于防漂移翻转/夹取），与 CSS 宽度保持一致。 */
 const SESSION_CONTEXT_MENU_WIDTH = 200;
-const SESSION_CONTEXT_MENU_HEIGHT = 184;
+const SESSION_CONTEXT_MENU_HEIGHT = 256;
 
-/** 会话菜单锚点：三点按钮用「右/上/下」贴边，右键用光标坐标。 */
+/** 会话菜单锚点：三点按钮向右侧展开，右键用光标坐标。 */
 type SessionMenuPos =
-  | { kind: 'anchor'; top?: number; bottom?: number; right: number }
+  | { kind: 'anchor'; top?: number; bottom?: number; left: number }
   | { kind: 'point'; top: number; left: number };
 
 interface SidebarProps {
@@ -321,11 +330,105 @@ function RefreshIcon() {
   );
 }
 
-/** Folder-open glyph — reused for "reveal the skill's folder" (same as a project folder). */
+/** Folder-open glyph for expanded project rows & Explorer reveals. */
 function FolderOpenIcon() {
   return (
     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
+/** Open-folder indicator matching FolderIcon's 15px scale for expanded project headers. */
+function ProjectFolderOpenIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M1.75 4c0-.55.45-1 1-1h2.9l1.35 1.35h4.75c.55 0 1 .45 1 1v.9H5.2c-.5 0-.95.32-1.1.8L2.6 12H2.5c-.41 0-.75-.34-.75-.75V4z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+      <path d="M4.3 6.8h9.2c.5 0 .85.46.72.94l-1.25 4.45c-.1.36-.42.6-.79.6H2.7c-.48 0-.82-.46-.68-.92l1.35-4.38c.12-.41.5-.69.93-.69z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+/** Copy (two overlapping sheets) glyph for project & session copy buttons. */
+function CopyGlyph({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <rect x="5.2" y="5.2" width="8.3" height="8.3" rx="1.4" stroke="currentColor" stroke-width="1.3" />
+      <path d="M3.2 10.8H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6.3A1.5 1.5 0 0 1 10.8 3v.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+    </svg>
+  );
+}
+
+/** Hash / ID glyph for Copy Session ID menu rows. */
+function HashIcon({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M6.2 2.5L4.8 13.5M11.2 2.5L9.8 13.5M2.6 5.8h10.8M2.2 10.2h10.8"
+        stroke="currentColor"
+        stroke-width="1.3"
+        stroke-linecap="round"
+      />
+    </svg>
+  );
+}
+
+/** 共用锚点弹出菜单关闭监听：处理外部点击、Escape 截断、外部滚动、窗口缩放及 zoom 变更。 */
+function useAnchoredMenuDismiss(
+  active: boolean,
+  onClose: () => void,
+  menuRef: { current: HTMLDivElement | null },
+  anchorRef: { current: HTMLElement | null },
+  triggerSelector: string,
+) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    if (!active) return;
+    const close = () => onCloseRef.current();
+    const onDown = (e: MouseEvent) => {
+      const el = e.target as HTMLElement;
+      if (menuRef.current?.contains(el)) return;
+      if (el.closest?.(triggerSelector)) return;
+      close();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      close();
+    };
+    const onScroll = (e: Event) => {
+      if (shouldDismissPopoverOnScroll(e.target, anchorRef.current, menuRef.current)) {
+        close();
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('jeikcode:zoom_change', close);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('jeikcode:zoom_change', close);
+    };
+  }, [active, triggerSelector]);
+}
+
+/** Pin glyph (pushpin) used both for pin action buttons and small pinned badges. */
+function PinIcon({ filled = false, size = 13 }: { filled?: boolean; size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M9.8 2.2l4 4-1.3 1.3-.9-.4-2.5 2.5.4 2-1.1 1.1-2.5-2.5L2.5 13.6l-.1.1.1-.1 3.4-3.4-2.5-2.5 1.1-1.1 2 .4 2.5-2.5-.4-.9 1.2-1.4z"
+        fill={filled ? 'currentColor' : 'none'}
+        stroke="currentColor"
+        stroke-width="1.2"
+        stroke-linejoin="round"
+        stroke-linecap="round"
+      />
     </svg>
   );
 }
@@ -653,6 +756,17 @@ export function Sidebar({
   const [pinnedProjects, setPinnedProjects] = useState<ProjectInfo[]>(
     () => initialSidebarSnapshot?.pinned ?? [],
   );
+  // 独立于「添加工作区」的顶部置顶时间戳映射：project 与 session 各自独立持久化。
+  const [pinnedProjectsMap, setPinnedProjectsMap] = useState<Record<string, number>>(
+    () => initialSidebarSnapshot?.pinnedProjectsMap ?? {},
+  );
+  const [pinnedSessionsMap, setPinnedSessionsMap] = useState<Record<string, number>>(
+    () => initialSidebarSnapshot?.pinnedSessionsMap ?? {},
+  );
+  const pendingPinProjectsRef = useRef<Map<string, boolean>>(new Map());
+  const pendingPinSessionsRef = useRef<Map<string, boolean>>(new Map());
+  const [copiedFlashKey, setCopiedFlashKey] = useState<string | null>(null);
+  const copiedFlashTimerRef = useRef<number | null>(null);
   const [removeProjectTarget, setRemoveProjectTarget] = useState<ProjectInfo | null>(null);
   const [gitWebhookProject, setGitWebhookProject] = useState<ProjectInfo | null>(null);
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
@@ -755,17 +869,46 @@ export function Sidebar({
   // 上次已拉取过能力表的项目身份（cwd|projectHash），用于项目切换后补拉一次。
   const capProjectKeyRef = useRef('');
 
-  // Per-session kebab menu: which session, and where to anchor the fixed menu.
+  // Per-session kebab menu: which session, where to anchor, and which outer actions overflowed.
   const [menuFor, setMenuFor] = useState<string | null>(null);
-  // top XOR bottom: `top` opens the menu downward below the kebab; `bottom`
-  // opens it upward above the kebab (used when there isn't room below, so the
-  // 2-row menu isn't clipped by the viewport edge). Right-click menus use
-  // cursor coordinates instead (`kind: 'point'`).
   const [menuPos, setMenuPos] = useState<SessionMenuPos | null>(null);
-  // Actions in the open menu; >1 means a batch delete (rename/export still
-  // target the primary row). Kept as full rows so older project-bucket sessions
-  // are deletable even when they are outside the capped global /sessions list.
   const [menuTargets, setMenuTargets] = useState<SessionMetaWithProject[]>([]);
+  const [menuOverflow, setMenuOverflow] = useState<SessionOuterAction[]>([]);
+  const [menuOpenedFrom, setMenuOpenedFrom] = useState<'kebab' | 'context'>('kebab');
+
+  // Project kebab menu (always houses GitHub review + any overflowed actions).
+  const [projectMenu, setProjectMenu] = useState<{
+    project: ProjectInfo;
+    overflow: ProjectOuterAction[];
+    pos: AnchoredMenuPos;
+  } | null>(null);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
+  const projectMenuAnchorRef = useRef<HTMLElement | null>(null);
+
+  // Project Copy dropdown menu (Copy project name / Copy project path).
+  const [projectCopyMenu, setProjectCopyMenu] = useState<{
+    project: ProjectInfo;
+    pos: AnchoredMenuPos;
+  } | null>(null);
+  const projectCopyMenuRef = useRef<HTMLDivElement | null>(null);
+  const projectCopyAnchorRef = useRef<HTMLElement | null>(null);
+
+  // 会话复制下拉菜单（复制会话名称 / 复制 Session ID / 复制会话路径）。
+  const [sessionCopyMenu, setSessionCopyMenu] = useState<{
+    session: SessionMetaWithProject;
+    pos: AnchoredMenuPos;
+  } | null>(null);
+  const sessionCopyMenuRef = useRef<HTMLDivElement | null>(null);
+  const sessionCopyAnchorRef = useRef<HTMLElement | null>(null);
+
+  // Observed .session-list-body width for responsive outer-icon vs three-dot overflow.
+  const [rowContainerWidth, setRowContainerWidth] = useState<number>(() => {
+    const mobile = typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches;
+    const base = mobile && typeof window !== 'undefined'
+      ? Math.min(320, Math.round(window.innerWidth * 0.86))
+      : sidebarWidth;
+    return Math.max(160, base - 20);
+  });
   // Session search: a centered modal dialog (same .modal-overlay/.modal-card
   // family as the rename/delete dialogs), closes on backdrop click / Escape.
   const [searchOpen, setSearchOpen] = useState(false);
@@ -856,6 +999,32 @@ export function Sidebar({
     }
     setHiddenProjectHashes(hidden);
     setPinnedProjects(view.pinned ?? []);
+
+    const nextPinnedProjects: Record<string, number> = { ...(view.pinned_projects ?? {}) };
+    for (const [hash, wantPinned] of pendingPinProjectsRef.current.entries()) {
+      const serverPinned = Boolean(nextPinnedProjects[hash]);
+      if (serverPinned === wantPinned) {
+        pendingPinProjectsRef.current.delete(hash);
+      } else if (wantPinned) {
+        nextPinnedProjects[hash] = Date.now();
+      } else {
+        delete nextPinnedProjects[hash];
+      }
+    }
+    setPinnedProjectsMap(nextPinnedProjects);
+
+    const nextPinnedSessions: Record<string, number> = { ...(view.pinned_sessions ?? {}) };
+    for (const [sessionId, wantPinned] of pendingPinSessionsRef.current.entries()) {
+      const serverPinned = Boolean(nextPinnedSessions[sessionId]);
+      if (serverPinned === wantPinned) {
+        pendingPinSessionsRef.current.delete(sessionId);
+      } else if (wantPinned) {
+        nextPinnedSessions[sessionId] = Date.now();
+      } else {
+        delete nextPinnedSessions[sessionId];
+      }
+    }
+    setPinnedSessionsMap(nextPinnedSessions);
   }, []);
 
   const loadSidebar = useCallback(() => {
@@ -1088,6 +1257,8 @@ export function Sidebar({
         applySidebarView({
           hidden: Array.isArray(event.hidden) ? event.hidden : [],
           pinned: event.pinned ?? [],
+          pinned_projects: event.pinned_projects ?? {},
+          pinned_sessions: event.pinned_sessions ?? {},
         });
       }
     });
@@ -1126,6 +1297,8 @@ export function Sidebar({
     sessions,
     projectSessions: projectSessionsMap,
     hidden: [...hiddenProjectHashes],
+    pinnedProjectsMap,
+    pinnedSessionsMap,
   };
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -1138,7 +1311,7 @@ export function Sidebar({
       }
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [projects, pinnedProjects, sessions, projectSessionsMap, hiddenProjectHashes]);
+  }, [projects, pinnedProjects, sessions, projectSessionsMap, hiddenProjectHashes, pinnedProjectsMap, pinnedSessionsMap]);
 
   // 刷新/关闭页面前同步落盘，避免刚好赶在 250ms 防抖窗口内丢掉最后一次状态。
   useEffect(() => {
@@ -1532,6 +1705,225 @@ export function Sidebar({
     };
   }, [activeIds, extraRunningIds, allOptimistic, hiddenProjectHashes, applySidebarView]);
 
+  // Measure .session-list-body clientWidth so project & session rows dynamically move
+  // overflowing action buttons into three dots (⋮) when space gets tight (small phones / narrow drawer).
+  useEffect(() => {
+    const el = sessionListBodyRef.current;
+    if (!el) return;
+    let rafId: number | null = null;
+    const syncWidth = () => {
+      const w = el.clientWidth;
+      if (w > 0) {
+        setRowContainerWidth((prev) => (Math.abs(prev - w) < 1 ? prev : w));
+      }
+    };
+    syncWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        syncWidth();
+      });
+    });
+    observer.observe(el);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [collapsed, open, isMobile, sidebarTab]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedFlashTimerRef.current !== null) {
+        window.clearTimeout(copiedFlashTimerRef.current);
+      }
+    };
+  }, []);
+
+  function flashCopiedKey(key: string) {
+    setCopiedFlashKey(key);
+    if (copiedFlashTimerRef.current !== null) {
+      window.clearTimeout(copiedFlashTimerRef.current);
+    }
+    copiedFlashTimerRef.current = window.setTimeout(() => {
+      setCopiedFlashKey(null);
+      copiedFlashTimerRef.current = null;
+    }, 1400);
+  }
+
+  async function handleCopyText(text: string, flashKey: string, successKey: MsgKey) {
+    const value = text.trim();
+    if (!value) return;
+    const ok = await copyTextToClipboard(value);
+    if (ok) {
+      flashCopiedKey(flashKey);
+      showToast(t(successKey), 'success');
+    } else {
+      showToast(t('copy.failed'), 'error');
+    }
+  }
+
+  function anchorPopoverPos(el: HTMLElement, estHeight: number, estWidth = 180): AnchoredMenuPos {
+    return anchoredMenuCoords(el.getBoundingClientRect(), estWidth, estHeight, {
+      zoom: getPageZoom() || 1.0,
+      margin: 8,
+    });
+  }
+
+  /**
+   * 实测修正：不同语言文案宽度差异较大，挂入 DOM 后若实际右边缘超出视口则再向左微调，
+   * 既保证窄侧栏时默认向右侧展开、又不至于在小屏手机上溢出右边界。
+   */
+  useLayoutEffect(() => {
+    const menus: Array<HTMLDivElement | null> = [
+      menuFor ? itemMenuRef.current : null,
+      projectMenu ? projectMenuRef.current : null,
+      projectCopyMenu ? projectCopyMenuRef.current : null,
+      sessionCopyMenu ? sessionCopyMenuRef.current : null,
+    ];
+    const zoom = getPageZoom() || 1.0;
+    const vw = window.innerWidth / zoom;
+    const margin = 8;
+    for (const el of menus) {
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      const rightEdge = rect.right / zoom;
+      if (rightEdge > vw - margin) {
+        const width = rect.width / zoom;
+        const clampedLeft = Math.max(margin, Math.round(vw - width - margin));
+        el.style.left = `${clampedLeft}px`;
+      }
+    }
+  }, [menuFor, menuPos, projectMenu, projectCopyMenu, sessionCopyMenu]);
+
+  async function handleToggleProjectPin(project: ProjectInfo) {
+    const nextPinned = !pinnedProjectsMap[project.hash];
+    pendingPinProjectsRef.current.set(project.hash, nextPinned);
+    setPinnedProjectsMap((prev) => {
+      const next = { ...prev };
+      if (nextPinned) next[project.hash] = Date.now();
+      else delete next[project.hash];
+      return next;
+    });
+    try {
+      const view = await pinSidebarProject(project.hash, nextPinned);
+      pendingPinProjectsRef.current.delete(project.hash);
+      applySidebarView(view);
+    } catch {
+      pendingPinProjectsRef.current.delete(project.hash);
+      loadSidebar();
+    }
+  }
+
+  async function handleToggleSessionPin(session: SessionMetaWithProject) {
+    if (session.id.startsWith('optimistic-')) return;
+    const nextPinned = !pinnedSessionsMap[session.id];
+    pendingPinSessionsRef.current.set(session.id, nextPinned);
+    setPinnedSessionsMap((prev) => {
+      const next = { ...prev };
+      if (nextPinned) next[session.id] = Date.now();
+      else delete next[session.id];
+      return next;
+    });
+    try {
+      const view = await pinSidebarSession(session.id, nextPinned);
+      pendingPinSessionsRef.current.delete(session.id);
+      applySidebarView(view);
+    } catch {
+      pendingPinSessionsRef.current.delete(session.id);
+      loadSidebar();
+    }
+  }
+
+  function openProjectMenu(e: MouseEvent, p: ProjectInfo, overflow: ProjectOuterAction[]) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (projectMenu?.project.hash === p.hash) {
+      setProjectMenu(null);
+      return;
+    }
+    setMenuFor(null);
+    setProjectCopyMenu(null);
+    setSessionCopyMenu(null);
+    const el = e.currentTarget as HTMLElement;
+    projectMenuAnchorRef.current = el;
+    // 固定 2 项（置顶/取消置顶 + GitHub 自动化审查）+ 窄栏溢出动作（其中 copy 展开为 2 行）
+    const rowCount =
+      2 +
+      overflow.length +
+      (overflow.includes('copy') ? 1 : 0);
+    const estHeight = Math.max(108, rowCount * 38 + 16);
+    setProjectMenu({
+      project: p,
+      overflow,
+      pos: anchorPopoverPos(el, estHeight),
+    });
+  }
+
+  function openProjectCopyMenu(e: MouseEvent, p: ProjectInfo) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (projectCopyMenu?.project.hash === p.hash) {
+      setProjectCopyMenu(null);
+      return;
+    }
+    setMenuFor(null);
+    setProjectMenu(null);
+    setSessionCopyMenu(null);
+    const el = e.currentTarget as HTMLElement;
+    projectCopyAnchorRef.current = el;
+    setProjectCopyMenu({
+      project: p,
+      pos: anchorPopoverPos(el, 96),
+    });
+  }
+
+  function openSessionCopyMenu(e: MouseEvent, s: SessionMetaWithProject) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (sessionCopyMenu?.session.id === s.id) {
+      setSessionCopyMenu(null);
+      return;
+    }
+    setMenuFor(null);
+    setProjectMenu(null);
+    setProjectCopyMenu(null);
+    const el = e.currentTarget as HTMLElement;
+    sessionCopyAnchorRef.current = el;
+    const isOptimistic = s.id.startsWith('optimistic-');
+    const hasPath = Boolean(stripExtendedPathPrefix(s.working_dir || '').trim());
+    const rowCount = 1 + (isOptimistic ? 0 : 1) + (hasPath ? 1 : 0);
+    setSessionCopyMenu({
+      session: s,
+      pos: anchorPopoverPos(el, Math.max(96, rowCount * 38 + 16)),
+    });
+  }
+
+  useAnchoredMenuDismiss(
+    Boolean(projectMenu),
+    () => setProjectMenu(null),
+    projectMenuRef,
+    projectMenuAnchorRef,
+    '.project-group-kebab',
+  );
+
+  useAnchoredMenuDismiss(
+    Boolean(projectCopyMenu),
+    () => setProjectCopyMenu(null),
+    projectCopyMenuRef,
+    projectCopyAnchorRef,
+    '.project-group-copy-btn',
+  );
+
+  useAnchoredMenuDismiss(
+    Boolean(sessionCopyMenu),
+    () => setSessionCopyMenu(null),
+    sessionCopyMenuRef,
+    sessionCopyAnchorRef,
+    '.session-item-copy-btn',
+  );
+
   // The kebab menu is fixed-positioned (so the list's overflow can't clip it);
   // close it on outside click, scroll, or resize since it won't track anchors.
   useEffect(() => {
@@ -1572,28 +1964,31 @@ export function Sidebar({
     };
   }, [menuFor]);
 
-  function openItemMenu(e: MouseEvent, session: SessionMetaWithProject) {
+  function openItemMenu(
+    e: MouseEvent,
+    session: SessionMetaWithProject,
+    overflow: SessionOuterAction[] = [],
+  ) {
     e.preventDefault();
     e.stopPropagation();
-    if (menuFor === session.id) {
+    if (menuFor === session.id && menuOpenedFrom === 'kebab') {
       setMenuFor(null);
       return;
     }
-    menuAnchorRef.current = e.currentTarget as HTMLElement;
-    const zoom = getPageZoom() || 1.0;
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const right = (window.innerWidth - rect.right) / zoom;
-    // 4 rows (rename + export + fork + delete); estimate generously so we flip up a touch
-    // early rather than let the last item clip off the bottom edge.
-    const MENU_EST_HEIGHT = 184;
-    const spaceBelow = (window.innerHeight - rect.bottom) / zoom;
+    setProjectMenu(null);
+    setProjectCopyMenu(null);
+    setSessionCopyMenu(null);
+    const el = e.currentTarget as HTMLElement;
+    menuAnchorRef.current = el;
+    const copyRows = overflow.includes('copy')
+      ? 1 + (!session.id.startsWith('optimistic-') ? 1 : 0) + (stripExtendedPathPrefix(session.working_dir || '').trim() ? 1 : 0)
+      : 0;
+    const rowCount = 4 + copyRows + (overflow.includes('fork') ? 1 : 0);
+    const MENU_EST_HEIGHT = Math.max(168, rowCount * 38 + 16);
     setMenuTargets([session]);
-    if (spaceBelow < MENU_EST_HEIGHT + 8) {
-      // Not enough room below → open upward, anchored above the kebab.
-      setMenuPos({ kind: 'anchor', bottom: (window.innerHeight - rect.top + 4) / zoom, right });
-    } else {
-      setMenuPos({ kind: 'anchor', top: (rect.bottom + 4) / zoom, right });
-    }
+    setMenuOverflow(overflow);
+    setMenuOpenedFrom('kebab');
+    setMenuPos({ kind: 'anchor', ...anchorPopoverPos(el, MENU_EST_HEIGHT) });
     setMenuFor(session.id);
   }
 
@@ -1606,6 +2001,9 @@ export function Sidebar({
   function openContextMenu(e: MouseEvent, session: SessionMetaWithProject) {
     e.preventDefault();
     e.stopPropagation();
+    setProjectMenu(null);
+    setProjectCopyMenu(null);
+    setSessionCopyMenu(null);
     menuAnchorRef.current = e.currentTarget as HTMLElement;
     const point = menuPointFromEvent(
       e.clientX,
@@ -1624,6 +2022,8 @@ export function Sidebar({
       targets = [session];
     }
     setMenuTargets(targets);
+    setMenuOverflow([]);
+    setMenuOpenedFrom('context');
     setMenuPos({ kind: 'point', top: point.top, left: point.left });
     setMenuFor(session.id);
   }
@@ -2530,13 +2930,13 @@ export function Sidebar({
     ];
     return rows.some((s) => activeSet.has(s.id));
   };
-  allProjects.sort((a, b) => {
-    const ar = projectIsRunning(a) ? 1 : 0;
-    const br = projectIsRunning(b) ? 1 : 0;
-    if (ar !== br) return br - ar;
-    return projectActivity(b) - projectActivity(a);
-  });
-  const visibleProjects = allProjects.filter((p) => !hiddenProjectHashes.has(p.hash));
+  const sortedProjects = sortProjectsWithPins(
+    allProjects,
+    pinnedProjectsMap,
+    projectIsRunning,
+    projectActivity,
+  );
+  const visibleProjects = sortedProjects.filter((p) => !hiddenProjectHashes.has(p.hash));
   const visibleProjectsSig = visibleProjects
     .map((p) => `${p.hash}:${p.working_dir}:${p.name}`)
     .join('|');
@@ -2582,16 +2982,7 @@ export function Sidebar({
   }
 
   const sortSessions = (list: SessionMetaWithProject[]) => {
-    return list.slice().sort((a, b) => {
-      const aAct = activeSet.has(a.id) ? 1 : 0;
-      const bAct = activeSet.has(b.id) ? 1 : 0;
-      if (aAct !== bAct) return bAct - aAct;
-      const aTs = a.updated_at || a.created_at || 0;
-      const bTs = b.updated_at || b.created_at || 0;
-      const aMs = aTs > 0 && aTs < 1e11 ? aTs * 1000 : aTs;
-      const bMs = bTs > 0 && bTs < 1e11 ? bTs * 1000 : bTs;
-      return bMs - aMs;
-    });
+    return sortSessionsWithPins(list, pinnedSessionsMap, activeSet);
   };
 
   const q = query.trim().toLowerCase();
@@ -2620,10 +3011,61 @@ export function Sidebar({
   // 避免右键瞬间把被点的行挤走。
   const showBatchBar = selectMode || selectedIds.size > 1;
 
+  /** 共用会话复制三连菜单项（顺序严格为：复制会话名称 → 复制 Session ID → 复制会话路径）。 */
+  const renderSessionCopyRows = (s: SessionMetaWithProject, onClose: () => void) => {
+    const label = s.name || s.id.slice(0, 8);
+    const dir = stripExtendedPathPrefix(s.working_dir || '').trim();
+    const isOptimistic = s.id.startsWith('optimistic-');
+    return (
+      <>
+        <button
+          type="button"
+          class="item-menu-row"
+          role="menuitem"
+          onClick={() => {
+            onClose();
+            void handleCopyText(label, `session:${s.id}`, 'sidebar.copiedName');
+          }}
+        >
+          <CopyGlyph size={15} />
+          <span>{t('sidebar.copySessionName')}</span>
+        </button>
+        {!isOptimistic && (
+          <button
+            type="button"
+            class="item-menu-row"
+            role="menuitem"
+            onClick={() => {
+              onClose();
+              void handleCopyText(s.id, `session:${s.id}`, 'sidebar.copiedId');
+            }}
+          >
+            <HashIcon size={15} />
+            <span>{t('sidebar.copySessionId')}</span>
+          </button>
+        )}
+        {dir && (
+          <button
+            type="button"
+            class="item-menu-row"
+            role="menuitem"
+            onClick={() => {
+              onClose();
+              void handleCopyText(dir, `session:${s.id}`, 'sidebar.copiedPath');
+            }}
+          >
+            <FolderOpenIcon />
+            <span>{t('sidebar.copySessionPath')}</span>
+          </button>
+        )}
+      </>
+    );
+  };
+
   // 兜底：即使上游仍送来重复行，同一个会话也只画一个完成徽标。
   const completedRendered = new Set<string>();
 
-  const renderItem = (s: SessionMetaWithProject) => {
+  const renderItem = (s: SessionMetaWithProject, indented = true) => {
     const active = s.id === activeSessionId;
     const running = activeSet.has(s.id);
     // 圈圈消失的同一瞬间换绿勾：运行中永远优先于完成徽标。
@@ -2632,6 +3074,18 @@ export function Sidebar({
     const selected = selectedIds.has(s.id);
     const label = s.name || s.id.slice(0, 8);
     const dir = shortDir(s.working_dir);
+    const isOptimistic = s.id.startsWith('optimistic-');
+    const isSessionPinned = !isOptimistic && Boolean(pinnedSessionsMap[s.id]);
+    const sessionLayout = computeVisibleSessionActions({
+      containerWidth: rowContainerWidth,
+      canFork: !isOptimistic,
+      isPinned: isSessionPinned,
+      hasStatusIndicator: running || justCompleted,
+      indented,
+      selectMode,
+    });
+    const sessionCopyOpen = sessionCopyMenu?.session.id === s.id;
+    const sessionCopied = copiedFlashKey === `session:${s.id}`;
     return (
       <div
         key={s.id}
@@ -2641,9 +3095,10 @@ export function Sidebar({
           'session-item' +
           (active && !selectMode ? ' active' : '') +
           (running ? ' running' : '') +
-          (menuFor === s.id ? ' menu-open' : '') +
+          (menuFor === s.id || sessionCopyOpen ? ' menu-open' : '') +
           (selected ? ' selected' : '') +
-          (selectionActive ? ' selecting' : '')
+          (selectionActive ? ' selecting' : '') +
+          (isSessionPinned ? ' is-pinned' : '')
         }
         onContextMenu={(e) => openContextMenu(e as unknown as MouseEvent, s)}
       >
@@ -2668,12 +3123,58 @@ export function Sidebar({
         >
           <div class="session-item-header">
             <span class="session-item-icon" aria-hidden="true"><ChatBubbleIcon /></span>
+            {isSessionPinned && (
+              <span
+                class="sidebar-pin-badge"
+                title={t('sidebar.pinnedBadge')}
+                aria-label={t('sidebar.pinnedBadge')}
+              >
+                <PinIcon filled size={11} />
+              </span>
+            )}
             <span class="session-item-name">{label}</span>
           </div>
           <span class="session-item-meta">
             {formatTime(s.updated_at || s.created_at, t)}
           </span>
         </button>
+        {!selectMode && sessionLayout.visible.length > 0 && (
+          <div class="session-item-actions-cluster" onClick={(e) => e.stopPropagation()}>
+            {sessionLayout.visible.includes('copy') && (
+              <button
+                type="button"
+                class={'session-item-action-btn session-item-copy-btn' + (sessionCopyOpen ? ' active' : '') + (sessionCopied ? ' is-copied' : '')}
+                onClick={(e) => openSessionCopyMenu(e as unknown as MouseEvent, s)}
+                title={t('sidebar.copySessionMenu')}
+                aria-label={t('sidebar.copySessionMenu')}
+                aria-haspopup="menu"
+                aria-expanded={sessionCopyOpen}
+              >
+                {sessionCopied ? <CheckIcon /> : <CopyGlyph />}
+              </button>
+            )}
+            {sessionLayout.visible.includes('fork') && (
+              <button
+                type="button"
+                class="session-item-action-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const anchor = e.currentTarget as HTMLElement;
+                  setMenuFor(null);
+                  setProjectMenu(null);
+                  setProjectCopyMenu(null);
+                  setSessionCopyMenu(null);
+                  if (isMobile && window.innerWidth <= 720) onCloseDrawer?.();
+                  setForkTarget({ session: s, anchorEl: anchor });
+                }}
+                title={t('sidebar.forkSession')}
+                aria-label={t('sidebar.forkSession')}
+              >
+                <ForkIcon />
+              </button>
+            )}
+          </div>
+        )}
         {running ? (
           <span
             class="session-item-running"
@@ -2698,7 +3199,7 @@ export function Sidebar({
         {!selectMode && (
           <button
             class="session-item-kebab"
-            onClick={(e) => openItemMenu(e as unknown as MouseEvent, s)}
+            onClick={(e) => openItemMenu(e as unknown as MouseEvent, s, sessionLayout.overflow)}
             title={t('sidebar.itemMenu')}
             aria-label={t('sidebar.itemMenu')}
           >
@@ -2800,7 +3301,7 @@ export function Sidebar({
   return (
     <aside
       class={'session-list app-sidebar' + (open ? ' open' : '')}
-      style={{ '--sidebar-width': `${sidebarWidth}px`, width: `var(--sidebar-width)` } as any}
+      style={isMobile ? undefined : ({ '--sidebar-width': `${sidebarWidth}px`, width: 'var(--sidebar-width)' } as any)}
     >
       {/* 边缘拖拽把手，支持拉宽侧栏以防标题文字被按钮遮挡 */}
       <div
@@ -3009,7 +3510,7 @@ export function Sidebar({
             {searchFiltered.length === 0 && (
               <div class="session-empty">{t('sidebar.noMatch')}</div>
             )}
-            {uniqueSessionsById(sortSessions(searchFiltered)).map(renderItem)}
+            {uniqueSessionsById(sortSessions(searchFiltered)).map((s) => renderItem(s, false))}
           </div>
         ) : (
           <>
@@ -3072,17 +3573,19 @@ export function Sidebar({
                 return ts > 0 && ts < 1e11 ? ts * 1000 : ts;
               };
               const ownedAll = pSessions.filter((s) => projectOwnerById.get(s.id) === p.hash);
-              // 定时任务栏严格按时间降序排序；普通会话保持原有运行优先 + 时间降序排序
-              const scheduledSessions = ownedAll
-                .filter(isScheduledSession)
-                .slice()
-                .sort((a, b) => toMs(b) - toMs(a));
+              // 定时任务栏：置顶不受活跃度影响，未置顶按时间降序排序；普通会话保持运行优先 + 时间降序（置顶优先且免疫活跃度）
+              const scheduledSessions = sortSessionsWithPins(
+                ownedAll.filter(isScheduledSession),
+                pinnedSessionsMap,
+                new Set<string>(),
+              );
               const normalSessions = sortSessions(ownedAll.filter((s) => !isScheduledSession(s)));
+              const pinnedIdsInProject = Object.keys(pinnedSessionsMap);
               const folded = foldProjectSessions(normalSessions, {
                 showAll: isShowAll,
                 activeSessionId,
-                // 折叠态永不隐藏正在运行的会话：蓝圈优先于条数上限。
-                keepIds: activeSet,
+                // 折叠态永不隐藏正在运行或已置顶的会话。
+                keepIds: new Set([...activeSet, ...pinnedIdsInProject]),
               });
               const displayList = folded.visible;
               const schedRunning = scheduledSessions.some((s) => activeSet.has(s.id));
@@ -3096,77 +3599,118 @@ export function Sidebar({
                   return next;
                 });
               };
+              const isProjectPinned = Boolean(pinnedProjectsMap[p.hash]);
+              const projectLayout = computeVisibleProjectActions({
+                containerWidth: rowContainerWidth,
+                hasWorkingDir: Boolean(p.working_dir),
+                isPinned: isProjectPinned,
+              });
+              const projectCopyOpen = projectCopyMenu?.project.hash === p.hash;
+              const projectMenuOpen = projectMenu?.project.hash === p.hash;
 
               return (
                 <div key={p.hash} class="project-group">
                   <div
-                    class={'project-group-header' + (p.hash === projectHash ? ' active-project' : '')}
+                    class={
+                      'project-group-header' +
+                      (p.hash === projectHash ? ' active-project' : '') +
+                      (isProjectPinned ? ' is-pinned' : '') +
+                      (projectCopyOpen || projectMenuOpen ? ' menu-open' : '')
+                    }
                     onClick={() => toggleProjectExpand(p.hash)}
+                    aria-expanded={isExpanded}
                   >
-                    <span class="project-group-icon"><FolderIcon /></span>
+                    <span class="project-group-icon" aria-hidden="true">
+                      {isExpanded ? <ProjectFolderOpenIcon /> : <FolderIcon />}
+                    </span>
+                    {isProjectPinned && (
+                      <span
+                        class="sidebar-pin-badge"
+                        title={t('sidebar.pinnedBadge')}
+                        aria-label={t('sidebar.pinnedBadge')}
+                      >
+                        <PinIcon filled size={11} />
+                      </span>
+                    )}
                     <span class="project-group-name" title={p.working_dir}>
                       {p.name || shortDir(p.working_dir)}
                     </span>
 
-                    <div class="project-group-actions-cluster" onClick={(e) => e.stopPropagation()}>
-                      {/* 在文件资源管理器打开项目目录 */}
-                      {p.working_dir && (
-                        <button
-                          type="button"
-                          class="project-group-action-btn"
-                          onClick={() => void revealInFileExplorer(p.working_dir).catch(() => {})}
-                          title={t('sidebar.revealInExplorer')}
-                          aria-label={t('sidebar.revealInExplorer')}
-                        >
-                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                          </svg>
-                        </button>
-                      )}
+                    {projectLayout.visible.length > 0 && (
+                      <div class="project-group-actions-cluster" onClick={(e) => e.stopPropagation()}>
+                        {/* 在文件资源管理器打开项目目录 */}
+                        {projectLayout.visible.includes('explorer') && p.working_dir && (
+                          <button
+                            type="button"
+                            class="project-group-action-btn"
+                            onClick={() => void revealInFileExplorer(p.working_dir).catch(() => {})}
+                            title={t('sidebar.revealInExplorer')}
+                            aria-label={t('sidebar.revealInExplorer')}
+                          >
+                            <FolderOpenIcon />
+                          </button>
+                        )}
 
-                      {/* GitHub 联动与自动审查配置 */}
-                      <button
-                        type="button"
-                        class="project-group-action-btn"
-                        onClick={() => setGitWebhookProject(p)}
-                        title={t('gitWebhook.btnTitle')}
-                        aria-label={t('gitWebhook.btnTitle')}
-                      >
-                        <GithubLogo />
-                      </button>
+                        {/* 复制项目名 / 项目路径弹出菜单（原 GitHub 图标位） */}
+                        {projectLayout.visible.includes('copy') && (
+                          <button
+                            type="button"
+                            class={'project-group-action-btn project-group-copy-btn' + (projectCopyOpen ? ' active' : '')}
+                            onClick={(e) => openProjectCopyMenu(e as unknown as MouseEvent, p)}
+                            title={t('sidebar.copyProjectMenu')}
+                            aria-label={t('sidebar.copyProjectMenu')}
+                            aria-haspopup="menu"
+                            aria-expanded={projectCopyOpen}
+                          >
+                            {copiedFlashKey === `project:${p.hash}` ? <CheckIcon /> : <CopyGlyph />}
+                          </button>
+                        )}
 
-                      {/* 在当前项目发起新会话 */}
-                      <button
-                        type="button"
-                        class="project-group-action-btn"
-                        onClick={() => {
-                          exitSelectMode();
-                          onNew(p.working_dir, p.hash);
-                        }}
-                        title={t('sidebar.newChat')}
-                        aria-label={t('sidebar.newChat')}
-                      >
-                        +
-                      </button>
+                        {/* 在当前项目发起新会话 */}
+                        {projectLayout.visible.includes('new') && (
+                          <button
+                            type="button"
+                            class="project-group-action-btn"
+                            onClick={() => {
+                              exitSelectMode();
+                              onNew(p.working_dir, p.hash);
+                            }}
+                            title={t('sidebar.newChat')}
+                            aria-label={t('sidebar.newChat')}
+                          >
+                            +
+                          </button>
+                        )}
 
-                      {/* 从左侧列表清除该项目显示（保留磁盘物理文件与会话记录，再次添加时可还原） */}
-                      <button
-                        type="button"
-                        class="project-group-action-btn danger"
-                        onClick={() => setRemoveProjectTarget(p)}
-                        title={t('sidebar.removeProjectFromList')}
-                        aria-label={t('sidebar.removeProjectFromList')}
-                      >
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <polyline points="3 6 5 6 21 6" />
-                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                        </svg>
-                      </button>
-                    </div>
+                        {/* 从左侧列表清除该项目显示（保留磁盘物理文件与会话记录，再次添加时可还原） */}
+                        {projectLayout.visible.includes('remove') && (
+                          <button
+                            type="button"
+                            class="project-group-action-btn danger"
+                            onClick={() => setRemoveProjectTarget(p)}
+                            title={t('sidebar.removeProjectFromList')}
+                            aria-label={t('sidebar.removeProjectFromList')}
+                          >
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              <polyline points="3 6 5 6 21 6" />
+                              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                            </svg>
+                          </button>
+                        )}
+                      </div>
+                    )}
 
-                    <span class="project-group-caret">
-                      {isExpanded ? '▾' : '▸'}
-                    </span>
+                    <button
+                      type="button"
+                      class={'project-group-kebab' + (projectMenuOpen ? ' active' : '')}
+                      onClick={(e) => openProjectMenu(e as unknown as MouseEvent, p, projectLayout.overflow)}
+                      title={t('sidebar.itemMenu')}
+                      aria-label={t('sidebar.itemMenu')}
+                      aria-haspopup="menu"
+                      aria-expanded={projectMenuOpen}
+                    >
+                      <KebabIcon />
+                    </button>
                   </div>
                   {isExpanded && (() => {
                     const ownedSessions = displayList;
@@ -3215,12 +3759,12 @@ export function Sidebar({
                             </div>
                             {isScheduleExpanded && (
                               <div class="schedule-subgroup-items">
-                                {scheduledSessions.map(renderItem)}
+                                {scheduledSessions.map((s) => renderItem(s, true))}
                               </div>
                             )}
                           </div>
                         )}
-                        {windowedSessions.map(renderItem)}
+                        {windowedSessions.map((s) => renderItem(s, true))}
                         {hasMoreWindow && (
                           <button
                             type="button"
@@ -3257,7 +3801,7 @@ export function Sidebar({
                   <span class="sidebar-section-title">{t('sidebar.recents')}</span>
                 </div>
                 <div class="project-sessions-list" style={{ paddingLeft: 0 }}>
-                  {uniqueSessionsById(recentsList.slice(0, 10)).map(renderItem)}
+                  {uniqueSessionsById(recentsList.slice(0, 10)).map((s) => renderItem(s, false))}
                 </div>
               </div>
             )}
@@ -3380,11 +3924,45 @@ export function Sidebar({
               : {
                   top: menuPos.top != null ? `${menuPos.top}px` : undefined,
                   bottom: menuPos.bottom != null ? `${menuPos.bottom}px` : undefined,
-                  right: `${menuPos.right}px`,
+                  left: `${menuPos.left}px`,
                 }
           }
           onContextMenu={(e) => e.preventDefault()}
         >
+          {(menuOpenedFrom === 'context' || menuOverflow.includes('copy')) &&
+            renderSessionCopyRows(menuPrimary, () => setMenuFor(null))}
+          {!menuPrimary.id.startsWith('optimistic-') &&
+            (menuOpenedFrom === 'context' || menuOverflow.includes('fork')) && (
+            <button
+              class="item-menu-row"
+              onClick={() => {
+                const targetSession = menuPrimary;
+                const rowKebab = sessionListBodyRef.current?.querySelector(
+                  `[data-session-id="${targetSession.id}"] .session-item-kebab`,
+                ) as HTMLElement | null;
+                const anchor = rowKebab ?? menuAnchorRef.current;
+                setMenuFor(null);
+                if (isMobile && window.innerWidth <= 720) onCloseDrawer?.();
+                setForkTarget({ session: targetSession, anchorEl: anchor });
+              }}
+            >
+              <ForkIcon />
+              <span>{t('sidebar.forkSession')}</span>
+            </button>
+          )}
+          {!menuPrimary.id.startsWith('optimistic-') && (
+            <button
+              class="item-menu-row"
+              onClick={() => {
+                const targetSession = menuPrimary;
+                setMenuFor(null);
+                void handleToggleSessionPin(targetSession);
+              }}
+            >
+              <PinIcon filled={Boolean(pinnedSessionsMap[menuPrimary.id])} size={15} />
+              <span>{t(pinnedSessionsMap[menuPrimary.id] ? 'sidebar.unpinSession' : 'sidebar.pinSession')}</span>
+            </button>
+          )}
           <button
             class="item-menu-row"
             onClick={() => {
@@ -3402,24 +3980,6 @@ export function Sidebar({
             <DownloadIcon />
             <span>{t('sidebar.exportMarkdown')}</span>
           </button>
-          {!menuPrimary.id.startsWith('optimistic-') && (
-            <button
-              class="item-menu-row"
-              onClick={() => {
-                const targetSession = menuPrimary;
-                const rowKebab = sessionListBodyRef.current?.querySelector(
-                  `[data-session-id="${targetSession.id}"] .session-item-kebab`,
-                ) as HTMLElement | null;
-                const anchor = rowKebab ?? menuAnchorRef.current;
-                setMenuFor(null);
-                if (isMobile) onCloseDrawer?.();
-                setForkTarget({ session: targetSession, anchorEl: anchor });
-              }}
-            >
-              <ForkIcon />
-              <span>{t('sidebar.forkSession')}</span>
-            </button>
-          )}
           <button
             class="item-menu-row danger"
             onClick={() => {
@@ -3436,6 +3996,192 @@ export function Sidebar({
                 : t('sidebar.delete')}
             </span>
           </button>
+        </div>,
+        document.body,
+      )}
+
+      {/* Project copy menu: Copy Project Name / Copy Project Path */}
+      {projectCopyMenu && createPortal(
+        <div
+          class="item-menu project-copy-menu"
+          ref={projectCopyMenuRef}
+          role="menu"
+          style={{
+            top: projectCopyMenu.pos.top != null ? `${projectCopyMenu.pos.top}px` : undefined,
+            bottom: projectCopyMenu.pos.bottom != null ? `${projectCopyMenu.pos.bottom}px` : undefined,
+            left: `${projectCopyMenu.pos.left}px`,
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            class="item-menu-row"
+            role="menuitem"
+            onClick={() => {
+              const p = projectCopyMenu.project;
+              const name = p.name || shortDir(p.working_dir);
+              setProjectCopyMenu(null);
+              void handleCopyText(name, `project:${p.hash}`, 'sidebar.copiedName');
+            }}
+          >
+            <CopyGlyph size={15} />
+            <span>{t('sidebar.copyProjectName')}</span>
+          </button>
+          <button
+            type="button"
+            class="item-menu-row"
+            role="menuitem"
+            onClick={() => {
+              const p = projectCopyMenu.project;
+              const dir = stripExtendedPathPrefix(p.working_dir || '');
+              setProjectCopyMenu(null);
+              void handleCopyText(dir, `project:${p.hash}`, 'sidebar.copiedPath');
+            }}
+          >
+            <FolderOpenIcon />
+            <span>{t('sidebar.copyProjectPath')}</span>
+          </button>
+        </div>,
+        document.body,
+      )}
+
+      {/* Session copy menu: Copy Session Name / Copy Session ID / Copy Session Path */}
+      {sessionCopyMenu && createPortal(
+        <div
+          class="item-menu project-copy-menu session-copy-menu"
+          ref={sessionCopyMenuRef}
+          role="menu"
+          style={{
+            top: sessionCopyMenu.pos.top != null ? `${sessionCopyMenu.pos.top}px` : undefined,
+            bottom: sessionCopyMenu.pos.bottom != null ? `${sessionCopyMenu.pos.bottom}px` : undefined,
+            left: `${sessionCopyMenu.pos.left}px`,
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {renderSessionCopyRows(sessionCopyMenu.session, () => setSessionCopyMenu(null))}
+        </div>,
+        document.body,
+      )}
+
+      {/* Project three-dot menu: Pin + GitHub review + any overflowed row actions */}
+      {projectMenu && createPortal(
+        <div
+          class="item-menu project-kebab-menu"
+          ref={projectMenuRef}
+          role="menu"
+          style={{
+            top: projectMenu.pos.top != null ? `${projectMenu.pos.top}px` : undefined,
+            bottom: projectMenu.pos.bottom != null ? `${projectMenu.pos.bottom}px` : undefined,
+            left: `${projectMenu.pos.left}px`,
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <button
+            type="button"
+            class="item-menu-row"
+            role="menuitem"
+            onClick={() => {
+              const p = projectMenu.project;
+              setProjectMenu(null);
+              void handleToggleProjectPin(p);
+            }}
+          >
+            <PinIcon filled={Boolean(pinnedProjectsMap[projectMenu.project.hash])} size={15} />
+            <span>
+              {t(pinnedProjectsMap[projectMenu.project.hash] ? 'sidebar.unpinProject' : 'sidebar.pinProject')}
+            </span>
+          </button>
+          {projectMenu.overflow.includes('new') && (
+            <button
+              type="button"
+              class="item-menu-row"
+              role="menuitem"
+              onClick={() => {
+                const p = projectMenu.project;
+                setProjectMenu(null);
+                exitSelectMode();
+                onNew(p.working_dir, p.hash);
+              }}
+            >
+              <PlusIcon />
+              <span>{t('sidebar.newChat')}</span>
+            </button>
+          )}
+          {projectMenu.overflow.includes('explorer') && projectMenu.project.working_dir && (
+            <button
+              type="button"
+              class="item-menu-row"
+              role="menuitem"
+              onClick={() => {
+                const p = projectMenu.project;
+                setProjectMenu(null);
+                void revealInFileExplorer(p.working_dir).catch(() => {});
+              }}
+            >
+              <FolderOpenIcon />
+              <span>{t('sidebar.revealInExplorer')}</span>
+            </button>
+          )}
+          {projectMenu.overflow.includes('copy') && (
+            <>
+              <button
+                type="button"
+                class="item-menu-row"
+                role="menuitem"
+                onClick={() => {
+                  const p = projectMenu.project;
+                  const name = p.name || shortDir(p.working_dir);
+                  setProjectMenu(null);
+                  void handleCopyText(name, `project:${p.hash}`, 'sidebar.copiedName');
+                }}
+              >
+                <CopyGlyph size={15} />
+                <span>{t('sidebar.copyProjectName')}</span>
+              </button>
+              <button
+                type="button"
+                class="item-menu-row"
+                role="menuitem"
+                onClick={() => {
+                  const p = projectMenu.project;
+                  const dir = stripExtendedPathPrefix(p.working_dir || '');
+                  setProjectMenu(null);
+                  void handleCopyText(dir, `project:${p.hash}`, 'sidebar.copiedPath');
+                }}
+              >
+                <FolderOpenIcon />
+                <span>{t('sidebar.copyProjectPath')}</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            class="item-menu-row"
+            role="menuitem"
+            onClick={() => {
+              const p = projectMenu.project;
+              setProjectMenu(null);
+              setGitWebhookProject(p);
+            }}
+          >
+            <GithubLogo />
+            <span>{t('gitWebhook.btnTitle')}</span>
+          </button>
+          {projectMenu.overflow.includes('remove') && (
+            <button
+              type="button"
+              class="item-menu-row danger"
+              role="menuitem"
+              onClick={() => {
+                const p = projectMenu.project;
+                setProjectMenu(null);
+                setRemoveProjectTarget(p);
+              }}
+            >
+              <TrashIcon />
+              <span>{t('sidebar.removeProjectFromList')}</span>
+            </button>
+          )}
         </div>,
         document.body,
       )}
@@ -3472,6 +4218,10 @@ export function Sidebar({
                 title: opts.title,
                 excludeActiveReply: true,
                 t,
+                onSourceDeleted: (sourceSessionId, sourceProjectHash) => {
+                  handleDeleted([sourceSessionId]);
+                  if (sourceProjectHash) refreshProjectSessions([sourceProjectHash]);
+                },
                 onAfterFork: (res) => {
                   setForkTarget(null);
                   setExpandedProjects((prev) => {
@@ -3480,6 +4230,7 @@ export function Sidebar({
                     return next;
                   });
                   loadSessions(true);
+                  if (res.source_deleted) loadSidebar();
                   getProjects().then(setProjects).catch(() => {});
                   if (res.project_hash) refreshProjectSessions([res.project_hash]);
                 },

@@ -13,6 +13,7 @@ import { revealInFileExplorer, revealInFileExplorerWithFallback, openFileWithOs 
 import { morphMarkdownRoot, stampEnhancedTableSnapshots } from '../lib/markdownMorph';
 import { getPageZoom } from '../lib/pageZoom';
 import { shouldDismissPopoverOnScroll } from '../lib/scrollDismiss';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   isFilePathSnippet,
   isLikelyDirPath,
@@ -685,31 +686,7 @@ export function Markdown({
           copyBtn.textContent = prev;
         }, 1200);
       };
-      void (async () => {
-        try {
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(text);
-            mark(true);
-            return;
-          }
-        } catch {
-          /* fall through */
-        }
-        try {
-          const ta = document.createElement('textarea');
-          ta.value = text;
-          ta.setAttribute('readonly', '');
-          ta.style.position = 'fixed';
-          ta.style.left = '-9999px';
-          document.body.appendChild(ta);
-          ta.select();
-          const ok = document.execCommand('copy');
-          document.body.removeChild(ta);
-          mark(ok);
-        } catch {
-          mark(false);
-        }
-      })();
+      void copyTextToClipboard(text).then(mark);
     }
   }
 
@@ -810,6 +787,36 @@ export function Markdown({
     }
   }
 
+  /** 文件路径气泡右键菜单的复制条目（使用 HTTP-safe 剪贴板封装，支持远程非 HTTPS 访问）。 */
+  const renderFileBadgeCopyItems = (relPath: string, filePath: string) => (
+    <>
+      <button
+        type="button"
+        class="context-menu-btn"
+        onClick={() => {
+          void copyTextToClipboard(relPath).then((ok) => {
+            showToast(ok ? t('explorer.copyRelativePath') : t('copy.failed'), ok ? 'success' : 'error');
+          });
+          setFileBadgeMenu(null);
+        }}
+      >
+        <span>{t('explorer.copyRelativePath')}</span>
+      </button>
+      <button
+        type="button"
+        class="context-menu-btn"
+        onClick={() => {
+          void copyTextToClipboard(filePath).then((ok) => {
+            showToast(ok ? t('explorer.copyFullPath') : t('copy.failed'), ok ? 'success' : 'error');
+          });
+          setFileBadgeMenu(null);
+        }}
+      >
+        <span>{t('explorer.copyFullPath')}</span>
+      </button>
+    </>
+  );
+
   return (
     <>
       <div
@@ -844,28 +851,7 @@ export function Markdown({
                 <span>{t('preview.openDirInExplorer')}</span>
               </button>
               <div class="context-menu-divider" />
-              <button
-                type="button"
-                class="context-menu-btn"
-                onClick={() => {
-                  navigator.clipboard?.writeText(fileBadgeMenu.relPath);
-                  showToast(t('explorer.copyRelativePath'), 'success');
-                  setFileBadgeMenu(null);
-                }}
-              >
-                <span>{t('explorer.copyRelativePath')}</span>
-              </button>
-              <button
-                type="button"
-                class="context-menu-btn"
-                onClick={() => {
-                  navigator.clipboard?.writeText(fileBadgeMenu.filePath);
-                  showToast(t('explorer.copyFullPath'), 'success');
-                  setFileBadgeMenu(null);
-                }}
-              >
-                <span>{t('explorer.copyFullPath')}</span>
-              </button>
+              {renderFileBadgeCopyItems(fileBadgeMenu.relPath, fileBadgeMenu.filePath)}
             </>
           ) : fileBadgeMenu.isSystemApp ? (
             <>
@@ -938,28 +924,7 @@ export function Markdown({
                 <span>{t('preview.openInMain')}</span>
               </button>
               <div class="context-menu-divider" />
-              <button
-                type="button"
-                class="context-menu-btn"
-                onClick={() => {
-                  navigator.clipboard?.writeText(fileBadgeMenu.relPath);
-                  showToast(t('explorer.copyRelativePath'), 'success');
-                  setFileBadgeMenu(null);
-                }}
-              >
-                <span>{t('explorer.copyRelativePath')}</span>
-              </button>
-              <button
-                type="button"
-                class="context-menu-btn"
-                onClick={() => {
-                  navigator.clipboard?.writeText(fileBadgeMenu.filePath);
-                  showToast(t('explorer.copyFullPath'), 'success');
-                  setFileBadgeMenu(null);
-                }}
-              >
-                <span>{t('explorer.copyFullPath')}</span>
-              </button>
+              {renderFileBadgeCopyItems(fileBadgeMenu.relPath, fileBadgeMenu.filePath)}
             </>
           ) : (
             <>
@@ -1032,28 +997,7 @@ export function Markdown({
                 <span>{t('preview.revealFileInExplorer')}</span>
               </button>
               <div class="context-menu-divider" />
-              <button
-                type="button"
-                class="context-menu-btn"
-                onClick={() => {
-                  navigator.clipboard?.writeText(fileBadgeMenu.relPath);
-                  showToast(t('explorer.copyRelativePath'), 'success');
-                  setFileBadgeMenu(null);
-                }}
-              >
-                <span>{t('explorer.copyRelativePath')}</span>
-              </button>
-              <button
-                type="button"
-                class="context-menu-btn"
-                onClick={() => {
-                  navigator.clipboard?.writeText(fileBadgeMenu.filePath);
-                  showToast(t('explorer.copyFullPath'), 'success');
-                  setFileBadgeMenu(null);
-                }}
-              >
-                <span>{t('explorer.copyFullPath')}</span>
-              </button>
+              {renderFileBadgeCopyItems(fileBadgeMenu.relPath, fileBadgeMenu.filePath)}
             </>
           )}
         </div>,

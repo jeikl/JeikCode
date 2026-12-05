@@ -81,6 +81,8 @@ test('sidebar snapshot restores the exact first paint and rejects corrupt rows',
     sessions: [session, { id: 'broken' } as never],
     projectSessions: { [project.hash]: [session] },
     hidden: ['deadbeefdeadbeef', 1 as never],
+    pinnedProjectsMap: { [project.hash]: 12345, '': 99, bad: -1 as never },
+    pinnedSessionsMap: { [session.id]: 67890 },
     scrollTop: 137,
   });
 
@@ -91,6 +93,8 @@ test('sidebar snapshot restores the exact first paint and rejects corrupt rows',
   assert.deepEqual(parsed.sessions, [session]);
   assert.deepEqual(parsed.projectSessions[project.hash], [session]);
   assert.deepEqual(parsed.hidden, ['deadbeefdeadbeef']);
+  assert.deepEqual(parsed.pinnedProjectsMap, { [project.hash]: 12345 });
+  assert.deepEqual(parsed.pinnedSessionsMap, { [session.id]: 67890 });
   assert.equal(parsed.scrollTop, 137);
   assert.equal(parseSidebarSnapshot('{'), null);
   assert.equal(parseSidebarSnapshot('{"version":999}'), null);

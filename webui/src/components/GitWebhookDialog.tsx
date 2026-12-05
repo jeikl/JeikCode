@@ -6,6 +6,7 @@ import { Select, SelectOption } from './Select';
 import { ModelSelector } from './ModelSelector';
 import { getPageZoom } from '../lib/pageZoom';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
+import { copyTextToClipboard } from '../lib/clipboard';
 
 /** 支持的 Git 托管平台渠道类型 */
 export type GitPlatformChannel = 'github' | 'gitlab' | 'gitee' | 'gitea' | 'custom_git';
@@ -588,7 +589,11 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
 
   const copyToClipboard = (text: string, fieldKey: string) => {
     if (!text) return;
-    navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) {
+        showToast(t('copy.failed'), 'error');
+        return;
+      }
       setCopyStatus((prev) => ({ ...prev, [fieldKey]: t('gitWebhook.copied') }));
       setTimeout(() => {
         setCopyStatus((prev) => ({ ...prev, [fieldKey]: '' }));
