@@ -384,35 +384,44 @@ export function resolveUserInputOptionIndex(
   return null;
 }
 
-export type UserInputActionShortcut = 'submit_or_next' | 'prev' | 'prev_blocked' | 'skip' | null;
+export type UserInputActionShortcut = 'next' | 'submit' | 'prev' | 'prev_blocked' | 'skip' | null;
 
 /** Resolves global keyboard shortcuts for the active UserInputCard. */
 export function resolveUserInputActionShortcut(
   event: KeyEventLike,
-  opts: { canGoBack: boolean },
+  opts: { canGoBack: boolean; isLastStep: boolean },
 ): UserInputActionShortcut {
   if (event.isComposing) return null;
   const mod = Boolean(event.ctrlKey || event.metaKey);
 
-  if (mod && !event.altKey && !event.shiftKey && event.key === 'Enter') {
-    return 'submit_or_next';
-  }
-
-  // Accept Ctrl+' (Quote / Chinese ’ ‘) as well as adjacent Semicolon (; / ；) so skipping
-  // next to Enter stays effortless under any IME or keyboard habit.
-  const isSkipKey =
-    event.code === 'Quote' ||
-    event.code === 'Semicolon' ||
-    event.key === "'" ||
-    event.key === '’' ||
-    event.key === '‘' ||
-    event.key === ';' ||
-    event.key === '；';
-  if (mod && !event.altKey && !event.shiftKey && isSkipKey) {
+  // Esc 统一跳过当前题目（单题直接跳过，多题为跳过本题）。
+  if (!mod && !event.altKey && !event.shiftKey && event.key === 'Escape') {
     return 'skip';
   }
 
-  if (!mod && !event.altKey && !event.shiftKey && event.key === 'Escape') {
+  // 非最后一题按 Enter 进入下一题；最后一题或单题仅接受 Ctrl+Enter 提交（Shift+Enter 保留换行）。
+  if (event.key === 'Enter' && !event.altKey && !event.shiftKey) {
+    if (!opts.isLastStep && !mod) {
+      return 'next';
+    }
+    if (opts.isLastStep && mod) {
+      return 'submit';
+    }
+    return null;
+  }
+
+  // 上一题同时兼容 Ctrl+-（含主键盘与小键盘减号）和 Ctrl+'，并在首题/单题屏蔽浏览器缩放。
+  const isPrevKey =
+    event.code === 'Minus' ||
+    event.code === 'NumpadSubtract' ||
+    event.code === 'Quote' ||
+    event.key === '-' ||
+    event.key === '－' ||
+    event.key === 'Subtract' ||
+    event.key === "'" ||
+    event.key === '’' ||
+    event.key === '‘';
+  if (mod && !event.altKey && !event.shiftKey && isPrevKey) {
     return opts.canGoBack ? 'prev' : 'prev_blocked';
   }
 

@@ -39,9 +39,11 @@ test('user input modal persists multi-step drafts and displays option number + a
   assert.match(card, /saveUserInputDraft/);
   assert.match(card, /clearUserInputDraft/);
   assert.match(card, /class="user-input-opt-key/);
+  assert.match(card, /isLastStep/);
   assert.match(card, /Ctrl \+ Enter/);
+  assert.match(card, /'Enter'/);
   assert.match(card, /Esc/);
-  assert.match(card, /Ctrl \+ '/);
+  assert.match(card, /Ctrl \+ - \/ '/);
   assert.match(card, /Ctrl\+V/);
   assert.match(card, /toggleSingleOptionSelection/);
   assert.match(card, /action === 'prev_blocked'/);

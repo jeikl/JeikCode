@@ -100,6 +100,7 @@ function useUserInputKeyboard(opts: {
   canSubmitOrNext: boolean;
   canSkip: boolean;
   canGoBack: boolean;
+  isLastStep: boolean;
   center?: boolean;
   dock?: boolean;
   disabled: boolean;
@@ -118,8 +119,11 @@ function useUserInputKeyboard(opts: {
         return;
       }
 
-      const action = resolveUserInputActionShortcut(e, { canGoBack: cur.canGoBack });
-      if (action === 'submit_or_next') {
+      const action = resolveUserInputActionShortcut(e, {
+        canGoBack: cur.canGoBack,
+        isLastStep: cur.isLastStep,
+      });
+      if (action === 'next' || action === 'submit') {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
@@ -141,8 +145,7 @@ function useUserInputKeyboard(opts: {
         return;
       }
       if (action === 'prev_blocked') {
-        // On question 1 (or single question), Esc must remain a strict no-op without
-        // closing the modal or bubbling into chat's stop/rewind handler.
+        // 在第 1 题或单题按 Ctrl+- / Ctrl+' 拦截但不执行动作，防止触发页面缩放等默认行为。
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation?.();
@@ -682,6 +685,7 @@ function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: User
     canSubmitOrNext: !submitDisabled,
     canSkip: !loading && !state.processing,
     canGoBack: false,
+    isLastStep: true,
     center,
     dock,
     disabled: loading,
@@ -700,13 +704,25 @@ function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: User
       onClose={() => void skip()}
       footer={
         <>
-          <button class="btn" disabled={loading || state.processing} onClick={skip}>
+          <button
+            type="button"
+            class="btn"
+            disabled={loading || state.processing}
+            onClick={skip}
+            title={`${t('userInput.skip')} (Esc)`}
+          >
             <span>{t('userInput.skip')}</span>
             <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
-              {"Ctrl + '"}
+              Esc
             </span>
           </button>
-          <button class="btn btn-primary" disabled={submitDisabled} onClick={submit}>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={submitDisabled}
+            onClick={submit}
+            title={`${t('userInput.submit')} (Ctrl+Enter)`}
+          >
             <span>{t('userInput.submit')}</span>
             <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
               Ctrl + Enter
@@ -768,6 +784,14 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
   const isLast = step === qs.length - 1;
 
   function goToStep(nextSteps: UserInputStepDraft[], target: number) {
+    // 翻页时清理仍停留在页脚按钮上的焦点，避免后续在最后一题按回车误触旧按钮。
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement instanceof HTMLButtonElement &&
+      cardRef.current?.contains(document.activeElement)
+    ) {
+      document.activeElement.blur();
+    }
     stepRef.current = target;
     stepsRef.current = nextSteps;
     setSteps(nextSteps);
@@ -859,6 +883,7 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
     canSubmitOrNext: !nextDisabled,
     canSkip: !loading && !state.processing,
     canGoBack: step > 0,
+    isLastStep: isLast,
     center,
     dock,
     disabled: loading,
@@ -877,39 +902,47 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
       onClose={() => void skipAll()}
       footer={
         <>
-          <button class="btn user-input-skip-all" disabled={loading || state.processing} onClick={skipAll}>
+          <button type="button" class="btn user-input-skip-all" disabled={loading || state.processing} onClick={skipAll}>
             {t('userInput.skipAll')}
           </button>
           {step > 0 && (
             <button
+              type="button"
               class="btn"
               disabled={loading || state.processing}
               onClick={back}
-              title={t('userInput.prevQuestion')}
+              title={`${t('userInput.prevQuestion')} (Ctrl+- / Ctrl+')`}
               aria-label={t('userInput.prevQuestion')}
             >
               <span>←</span>
               <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
-                Esc
+                {"Ctrl + - / '"}
               </span>
             </button>
           )}
-          <button class="btn" disabled={loading || state.processing} onClick={skipCurrent}>
+          <button
+            type="button"
+            class="btn"
+            disabled={loading || state.processing}
+            onClick={skipCurrent}
+            title={`${t('userInput.skipQuestion')} (Esc)`}
+          >
             <span>{t('userInput.skipQuestion')}</span>
             <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
-              {"Ctrl + '"}
+              Esc
             </span>
           </button>
           <button
+            type="button"
             class="btn btn-primary"
             disabled={nextDisabled}
             onClick={next}
-            title={isLast ? undefined : t('userInput.nextQuestion')}
+            title={isLast ? `${t('userInput.submit')} (Ctrl+Enter)` : `${t('userInput.nextQuestion')} (Enter)`}
             aria-label={isLast ? undefined : t('userInput.nextQuestion')}
           >
             <span>{isLast ? t('userInput.submit') : '→'}</span>
             <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
-              Ctrl + Enter
+              {isLast ? 'Ctrl + Enter' : 'Enter'}
             </span>
           </button>
         </>

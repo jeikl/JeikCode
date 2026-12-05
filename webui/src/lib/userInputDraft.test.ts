@@ -217,40 +217,69 @@ test('numeric option keys 1..9 handle single/multiple/other while never hijackin
   assert.equal(isTextEditingTarget({ tagName: 'INPUT', type: 'checkbox' }), false);
 });
 
-test('action shortcuts map Ctrl+Enter, Esc (guarded on Q1), and Ctrl+Quote/Semicolon', () => {
+test('action shortcuts map Enter (next), Ctrl+Enter (submit on last/single), Esc (skip), and Ctrl+- / Ctrl+Quote (prev)', () => {
+  // 非最后一题：Enter 进入下一题，Shift+Enter 保留文本换行，Ctrl+Enter 不提前翻页
   assert.equal(
-    resolveUserInputActionShortcut({ key: 'Enter', ctrlKey: true }, { canGoBack: false }),
-    'submit_or_next',
+    resolveUserInputActionShortcut({ key: 'Enter' }, { canGoBack: false, isLastStep: false }),
+    'next',
   );
   assert.equal(
-    resolveUserInputActionShortcut({ key: 'Enter', metaKey: true }, { canGoBack: true }),
-    'submit_or_next',
+    resolveUserInputActionShortcut({ key: 'Enter', shiftKey: true }, { canGoBack: false, isLastStep: false }),
+    null,
   );
   assert.equal(
-    resolveUserInputActionShortcut({ key: 'Enter' }, { canGoBack: false }),
+    resolveUserInputActionShortcut({ key: 'Enter', ctrlKey: true }, { canGoBack: false, isLastStep: false }),
     null,
   );
 
+  // 最后一题或单题：Ctrl+Enter / Cmd+Enter 提交，普通 Enter 不误提交
   assert.equal(
-    resolveUserInputActionShortcut({ key: 'Escape' }, { canGoBack: false }),
+    resolveUserInputActionShortcut({ key: 'Enter', ctrlKey: true }, { canGoBack: false, isLastStep: true }),
+    'submit',
+  );
+  assert.equal(
+    resolveUserInputActionShortcut({ key: 'Enter', metaKey: true }, { canGoBack: true, isLastStep: true }),
+    'submit',
+  );
+  assert.equal(
+    resolveUserInputActionShortcut({ key: 'Enter' }, { canGoBack: true, isLastStep: true }),
+    null,
+  );
+
+  // Esc 始终跳过当前题目
+  assert.equal(
+    resolveUserInputActionShortcut({ key: 'Escape' }, { canGoBack: false, isLastStep: true }),
+    'skip',
+  );
+  assert.equal(
+    resolveUserInputActionShortcut({ key: 'Escape' }, { canGoBack: true, isLastStep: false }),
+    'skip',
+  );
+
+  // 上一题兼容主键盘 Ctrl+-、小键盘 Ctrl+Subtract 与 Ctrl+'（首题/单题仍拦截防缩放）
+  assert.equal(
+    resolveUserInputActionShortcut({ key: '-', code: 'Minus', ctrlKey: true }, { canGoBack: false, isLastStep: false }),
     'prev_blocked',
   );
   assert.equal(
-    resolveUserInputActionShortcut({ key: 'Escape' }, { canGoBack: true }),
+    resolveUserInputActionShortcut({ key: '-', code: 'Minus', ctrlKey: true }, { canGoBack: true, isLastStep: false }),
     'prev',
   );
-
   assert.equal(
-    resolveUserInputActionShortcut({ key: "'", code: 'Quote', ctrlKey: true }, { canGoBack: false }),
-    'skip',
+    resolveUserInputActionShortcut({ key: '-', code: 'NumpadSubtract', ctrlKey: true }, { canGoBack: true, isLastStep: true }),
+    'prev',
   );
   assert.equal(
-    resolveUserInputActionShortcut({ key: '’', code: 'Quote', ctrlKey: true }, { canGoBack: true }),
-    'skip',
+    resolveUserInputActionShortcut({ key: 'Subtract', code: 'NumpadSubtract', ctrlKey: true }, { canGoBack: true, isLastStep: false }),
+    'prev',
   );
   assert.equal(
-    resolveUserInputActionShortcut({ key: ';', code: 'Semicolon', ctrlKey: true }, { canGoBack: true }),
-    'skip',
+    resolveUserInputActionShortcut({ key: "'", code: 'Quote', ctrlKey: true }, { canGoBack: true, isLastStep: false }),
+    'prev',
+  );
+  assert.equal(
+    resolveUserInputActionShortcut({ key: '’', code: 'Quote', ctrlKey: true }, { canGoBack: true, isLastStep: true }),
+    'prev',
   );
 });
 
