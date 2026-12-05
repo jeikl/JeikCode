@@ -21,6 +21,28 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.9 (2026-12-06)
+
+- **[Code Graph & Retrieval] Strict Workspace Isolation, Early-Stop Discovery & Parallel Patching**:
+  - Blocked out-of-workspace file edits from entering the repository code graph, automatically purged legacy out-of-root records and symbols on load/reconcile, and fixed `code_explore` queries on `path: "."` so they no longer escape into parent directories or sibling repositories.
+  - Replaced full unindexed-directory walks on query paths with bounded early-stop discovery, skipped unindexed hidden dot-folders and `.jeikcode/codegraph`, and allowed explicit `jeikcode init` runs to ingest complete new in-repo modules beyond query caps.
+  - Parallelized multi-file incremental call resolution and large-graph candidate index building, enabled concurrent candidate/BM25 setup without holding the index mutex, and added phase-level background timing diagnostics (for misses and slow hits `>= 250ms`) recorded solely in `.jeikcode/codegraph/logs/index-YYYY-MM-DD.jsonl` without inflating model context.
+
+- **[Configuration, Services & Tools] Unified User Home Resolution & Parallel Todo Tracking**:
+  - Converged CLI, daemon, custom prompts, MCP, hooks, skills, updater, and host/schedule services (`systemd`, `procd`, `launchd`, Windows startup launchers) onto a single effective-user home resolution (`JEIKCODE_HOME` override preserved).
+  - Removed the single-item `in_progress` limit in the Todo board so multiple concurrent tasks remain active across updates, resumes, and session rewinds.
+
+---
+
+- **[代码图谱与检索] 严格工作区边界隔离、有界早停发现与并行增量构图**：
+  - 拦截工作区之外的文件编辑写入当前仓库图谱，在加载与对账时自动清除历史残留的仓外记录与符号，并修复 `code_explore` 查询 `path: "."` 时向上越界扫描父目录兄弟工程的问题。
+  - 将查询路径上的未索引子目录全盘扫描改为真·有界早停，跳过尚未索引的隐藏点目录与 `.jeikcode/codegraph`，同时放开显式执行 `jeikcode init` 时对仓内完整新模块的收录上限。
+  - 并行化多文件增量调用边解析与大图候选索引构建、解除 `BM25` 统计构建期间的全局锁占用并支持候选索引并发准备；同时补充仅写入 `.jeikcode/codegraph/logs/index-YYYY-MM-DD.jsonl` 的全阶段后台耗时诊断埋点（覆盖未命中与 `>= 250ms` 慢命中，不回传模型上下文）。
+
+- **[配置路径、后台服务与工具] 统一有效用户主目录解析与多任务并行看板**：
+  - 将 CLI、Daemon、自定义提示词、MCP、Hooks、Skills、自更新与系统托管/定时服务（`systemd`、`procd`、`launchd` 及 Windows 启动项）统一收敛至单一有效用户主目录解析（保留 `JEIKCODE_HOME` 最高优先级），消除不同启动入口导致的数据目录分裂。
+  - 解除 Todo 看板只能同时存在一项 `in_progress` 的限制，支持并行追踪多个进行中任务并在恢复与回溯后保持一致。
+
 ## v7.5.6-beta.8 (2026-12-06)
 
 - **[WebUI & Chat Experience] Work Process Display Modes, Composer Model Selector & Sidebar Overhaul**:
