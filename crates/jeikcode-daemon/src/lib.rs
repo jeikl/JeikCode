@@ -31961,6 +31961,13 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
 
         let source_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
         let lease = src_manager.acquire_lease(source_id).unwrap();
+        let src_display = jeikcode_capabilities::pathnorm::to_display(&src_dir);
+        let m0 = Message::system(format!(
+            "<environment>\n## Runtime Environment\n- Platform: Windows 11.\n- Project working directory: `{src_display}`.\n- Git branch: main.\n</environment>"
+        ));
+        let m_legacy = Message::system(format!(
+            "=== SESSION BASELINE ===\nWorking directory: {src_display}\nPlatform: windows"
+        ));
         let mut m1 = Message::user(format!(
             "hello\n\n<system-reminder>\nCurrent session ID: {source_id} — Use this ONLY when needed.\n</system-reminder>"
         ));
@@ -31975,12 +31982,12 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
             request_id: 1,
             ..Default::default()
         });
-        let snapshot = SessionSnapshot::new(vec![m1, m2]);
+        let snapshot = SessionSnapshot::new(vec![m0, m_legacy, m1, m2]);
         let mut meta = SessionMeta::new(source_id, src_dir.to_string_lossy(), 100);
         meta.owner = StorageOwner::Native;
         meta.name = "Source Chat".into();
         meta.user_renamed = true;
-        meta.message_count = 2;
+        meta.message_count = 4;
         meta.turn_count = 1;
         src_manager
             .commit_native_import(
@@ -31997,7 +32004,7 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
             axum::Extension(SessionMode::Ide),
             Path((src_hash, source_id.to_string())),
             Some(Json(ForkSessionRequest {
-                target_index: Some(0),
+                target_index: Some(2),
                 inclusive: Some(true),
                 title: Some("Source Chat-a1b".into()),
                 working_dir: Some(dst_dir.clone()),
@@ -32014,12 +32021,23 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         assert!(forked.success);
         assert_eq!(forked.name, "Source Chat-a1b");
         assert_eq!(forked.project_hash, dst_hash);
-        assert_eq!(forked.message_count, 1);
+        assert_eq!(forked.message_count, 3);
 
         let loaded = dst_manager.load_native_session(&forked.id).unwrap();
-        assert_eq!(loaded.snapshot.messages.len(), 1);
-        assert!(!loaded.snapshot.messages[0].text.contains(source_id));
+        let dst_display = jeikcode_capabilities::pathnorm::to_display(&dst_dir);
+        assert_eq!(loaded.snapshot.messages.len(), 3);
         assert!(loaded.snapshot.messages[0]
+            .text
+            .contains(&format!("- Project working directory: `{dst_display}`.")));
+        assert!(!loaded.snapshot.messages[0].text.contains(&src_display));
+        assert!(!loaded.snapshot.messages[0]
+            .text
+            .contains("Git branch: main"));
+        assert!(loaded.snapshot.messages[1]
+            .text
+            .contains(&format!("Working directory: {dst_display}")));
+        assert!(!loaded.snapshot.messages[2].text.contains(source_id));
+        assert!(loaded.snapshot.messages[2]
             .text
             .contains(&format!("Current session ID: {}", forked.id)));
         assert_eq!(

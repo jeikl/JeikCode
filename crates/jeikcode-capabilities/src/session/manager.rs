@@ -2309,20 +2309,26 @@ impl SessionManager {
             source.meta.message_count = u32::try_from(source.snapshot.messages.len()).unwrap_or(0);
             source.meta.turn_count = u32::try_from(turn_c).unwrap_or(0);
         }
-        // 将首次用户请求注入的 `Current session ID: <old>` 替换为新的分叉会话 ID
-        let old_sid_marker = format!(
-            "{}{source_id}",
-            crate::session::status_reminder::SESSION_ID_PREFIX
+        // 将首次用户请求注入的 `Current session ID: <old>` 替换为新的分叉会话 ID，
+        // 若指定了新的 working_dir，同步更新系统环境与基线提示词中的当前工作路径，避免沿用旧项目路径。
+        let new_wd_display = target_working_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|wd| crate::pathnorm::to_display(Path::new(wd)));
+        let dir_changed = target_working_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|wd| {
+                crate::pathnorm::path_case_key(Path::new(&source.meta.working_dir))
+                    != crate::pathnorm::path_case_key(Path::new(wd))
+            });
+        rewrite_fork_context_in_messages(
+            &mut source.snapshot.messages,
+            source_id,
+            destination_id,
+            new_wd_display.as_deref(),
+            dir_changed,
         );
-        let new_sid_marker = format!(
-            "{}{destination_id}",
-            crate::session::status_reminder::SESSION_ID_PREFIX
-        );
-        for msg in &mut source.snapshot.messages {
-            if msg.text.contains(&old_sid_marker) {
-                msg.text = msg.text.replace(&old_sid_marker, &new_sid_marker);
-            }
-        }
         let source_name_was_placeholder =
             SessionMeta::name_needs_fallback(&source.meta.name, source_id);
         let root_id = source
@@ -3768,6 +3774,90 @@ fn save_disk_catalog(sessions_root: &Path, sig: u64, scan: &CatalogScan) {
         // Windows rename does not replace an existing file.
         let _ = fs::remove_file(&path);
         let _ = fs::rename(&tmp, &path);
+    }
+}
+
+/// 复制/移动分叉后，同步重写注入上下文里的 `Current session ID` 与当前工作目录：
+/// - 将所有 `Current session ID: <source_id>` 替换为 `<destination_id>`；
+/// - 若传入目标工作目录，仅在系统提示词（`<environment>`、`=== SESSION BASELINE ===`、
+///   `=== SESSION CONTEXT ===`）及合成消息中更新工作路径，跨工作区迁移时移除旧仓库遗留的 `- Git branch:`；
+/// - 绝不改写普通用户或助手历史正文中的内容。
+fn rewrite_fork_context_in_messages(
+    messages: &mut [Message],
+    source_id: &str,
+    destination_id: &str,
+    target_working_dir_display: Option<&str>,
+    dir_changed: bool,
+) {
+    let old_sid_marker = format!(
+        "{}{source_id}",
+        crate::session::status_reminder::SESSION_ID_PREFIX
+    );
+    let new_sid_marker = format!(
+        "{}{destination_id}",
+        crate::session::status_reminder::SESSION_ID_PREFIX
+    );
+    for msg in messages {
+        if msg.text.contains(&old_sid_marker) {
+            msg.text = msg.text.replace(&old_sid_marker, &new_sid_marker);
+        }
+        let Some(new_cwd) = target_working_dir_display else {
+            continue;
+        };
+        if msg.role != Role::System && !msg.synthetic {
+            continue;
+        }
+        let has_env_tag = msg.role == Role::System && msg.text.contains("<environment>");
+        let needs_cwd_rewrite = msg.text.contains("- Project working directory:")
+            || msg.text.contains("Working directory:")
+            || (dir_changed && has_env_tag && msg.text.contains("- Git branch:"))
+            || (dir_changed
+                && msg
+                    .text
+                    .contains("Note: your current working directory is "));
+        if !needs_cwd_rewrite {
+            continue;
+        }
+        let mut rebuilt = Vec::new();
+        for raw_line in msg.text.split('\n') {
+            let (line, cr) = match raw_line.strip_suffix('\r') {
+                Some(stripped) => (stripped, "\r"),
+                None => (raw_line, ""),
+            };
+            let trimmed_start = line.trim_start();
+            let indent = &line[..line.len() - trimmed_start.len()];
+            if trimmed_start.starts_with("- Project working directory:") {
+                let is_backticked_sentence =
+                    trimmed_start.trim_end().ends_with('.') && trimmed_start.contains('`');
+                if is_backticked_sentence {
+                    rebuilt.push(format!(
+                        "{indent}- Project working directory: `{new_cwd}`.{cr}"
+                    ));
+                } else {
+                    rebuilt.push(format!(
+                        "{indent}- Project working directory: {new_cwd}{cr}"
+                    ));
+                }
+            } else if trimmed_start.starts_with("Working directory:") {
+                rebuilt.push(format!("{indent}Working directory: {new_cwd}{cr}"));
+            } else if dir_changed && has_env_tag && trimmed_start.starts_with("- Git branch:") {
+                continue;
+            } else if dir_changed
+                && trimmed_start.contains("Note: your current working directory is ")
+            {
+                if let Some(idx) = trimmed_start.find("Note: your current working directory is ") {
+                    let prefix = &trimmed_start[..idx];
+                    rebuilt.push(format!(
+                        "{indent}{prefix}Note: your current working directory is {new_cwd}{cr}"
+                    ));
+                } else {
+                    rebuilt.push(format!("{line}{cr}"));
+                }
+            } else {
+                rebuilt.push(format!("{line}{cr}"));
+            }
+        }
+        msg.text = rebuilt.join("\n");
     }
 }
 
@@ -9017,5 +9107,45 @@ mod tests {
         let mut displayed_stale = mgr.load_native_session(id).unwrap();
         mgr.overlay_inflight_for_display(id, &mut displayed_stale);
         assert_eq!(displayed_stale.snapshot, canonical);
+    }
+
+    #[test]
+    fn rewrite_fork_context_updates_working_dir_without_touching_regular_dialogue() {
+        let mut msgs = vec![
+            Message::system(
+                "<environment>\n- Project working directory: E:/old/repo\n- Git branch: main\n</environment>",
+            ),
+            Message::user(
+                "Keep path E:/old/repo in my message\n\n<system-reminder>\nCurrent session ID: src-1 — Use this ONLY\n</system-reminder>",
+            ),
+            Message::assistant("- Project working directory: E:/old/repo", Vec::new()),
+        ];
+
+        rewrite_fork_context_in_messages(&mut msgs, "src-1", "dst-2", Some("G:/new/repo"), true);
+        assert!(msgs[0]
+            .text
+            .contains("- Project working directory: G:/new/repo"));
+        assert!(!msgs[0].text.contains("E:/old/repo"));
+        assert!(!msgs[0].text.contains("- Git branch: main"));
+        assert!(msgs[1].text.contains("Keep path E:/old/repo in my message"));
+        assert!(msgs[1].text.contains("Current session ID: dst-2"));
+        assert!(!msgs[1].text.contains("src-1"));
+        assert_eq!(msgs[2].text, "- Project working directory: E:/old/repo");
+
+        // 同工作区复制/移动应保留 `- Git branch:`
+        let mut same_dir_msgs = vec![Message::system(
+            "<environment>\n- Project working directory: `E:/old/repo`.\n- Git branch: main.\n</environment>",
+        )];
+        rewrite_fork_context_in_messages(
+            &mut same_dir_msgs,
+            "src-1",
+            "dst-2",
+            Some("E:/old/repo"),
+            false,
+        );
+        assert!(same_dir_msgs[0]
+            .text
+            .contains("- Project working directory: `E:/old/repo`."));
+        assert!(same_dir_msgs[0].text.contains("- Git branch: main."));
     }
 }

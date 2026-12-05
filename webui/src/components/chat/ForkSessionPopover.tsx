@@ -71,6 +71,19 @@ export async function executeForkSession(opts: {
       void deleteSessionCache(opts.sourceProjectHash, opts.sourceSessionId);
       opts.onSourceDeleted?.(opts.sourceSessionId, opts.sourceProjectHash);
     }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('jeikcode:session_forked', {
+          detail: {
+            sourceSessionId: opts.sourceSessionId,
+            sourceProjectHash: opts.sourceProjectHash,
+            destProjectHash: res.project_hash,
+            destSessionId: res.id,
+            sourceDeleted: Boolean(opts.mode === 'move' || res.source_deleted),
+          },
+        }),
+      );
+    }
     opts.onAfterFork?.(res);
     if (opts.mode === 'move') {
       showToast(opts.t('chat.forkMovedToast', { name: res.name }), 'success');

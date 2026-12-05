@@ -790,6 +790,8 @@ export function Sidebar({
   projectSessionsMapRef.current = projectSessionsMap;
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
+  const hiddenProjectHashesRef = useRef(hiddenProjectHashes);
+  hiddenProjectHashesRef.current = hiddenProjectHashes;
   const lastActiveSessionIdRef = useRef<string | null>(null);
   // 当前会话所属项目在数据就绪前的待展开目标（列表晚到时继续重试）。
   const pendingAutoExpandSessionRef = useRef<{ id: string; projectHash?: string } | null>(null);
@@ -1201,6 +1203,11 @@ export function Sidebar({
         return;
       }
       if (event.type === 'session_deleted') {
+        const existedLocally =
+          sessionsRef.current.some((s) => s.id === event.session_id) ||
+          Object.values(projectSessionsMapRef.current).some((list) =>
+            list.some((s) => s.id === event.session_id),
+          );
         const removed = new Set([event.session_id]);
         setSessions((cur) => removeSessionRows(cur, removed));
         setProjectSessionsMap((prev) => {
@@ -1213,13 +1220,15 @@ export function Sidebar({
           }
           return changed ? next : prev;
         });
-        setProjects((prev) =>
-          prev.map((proj) =>
-            proj.hash === event.project_hash
-              ? { ...proj, session_count: Math.max(0, proj.session_count - 1) }
-              : proj
-          )
-        );
+        if (existedLocally) {
+          setProjects((prev) =>
+            prev.map((proj) =>
+              proj.hash === event.project_hash
+                ? { ...proj, session_count: Math.max(0, proj.session_count - 1) }
+                : proj
+            )
+          );
+        }
         setSelectedIds((cur) => {
           if (!cur.has(event.session_id)) return cur;
           const next = new Set(cur);
@@ -1514,6 +1523,31 @@ export function Sidebar({
       .catch(() => {});
   }
 
+  /** 若目标项目此前处于隐藏状态则立即取消隐藏并向服务端确认，防止复制/移动后在侧栏找不到。 */
+  const unhideProjectHash = useCallback(
+    (hash: string) => {
+      if (!hash || !hiddenProjectHashesRef.current.has(hash)) return;
+      if (revealingRef.current.has(hash)) return;
+      revealingRef.current.add(hash);
+      pendingRevealRef.current.add(hash);
+      pendingHideRef.current.delete(hash);
+      setHiddenProjectHashes((prev) => {
+        if (!prev.has(hash)) return prev;
+        const next = new Set(prev);
+        next.delete(hash);
+        return next;
+      });
+      revealSidebarProject(hash)
+        .then((view) => {
+          pendingRevealRef.current.delete(hash);
+          applySidebarView(view);
+        })
+        .catch(() => {})
+        .finally(() => revealingRef.current.delete(hash));
+    },
+    [applySidebarView],
+  );
+
   async function adoptProjectDirectory(path: string) {
     const clean = stripExtendedPathPrefix(path);
     let dir = clean;
@@ -1669,25 +1703,7 @@ export function Sidebar({
 
       // 1. 如果有包含忙碌会话的项目被隐藏（hidden），自动解除隐藏
       for (const hash of busyHashes) {
-        if (hiddenProjectHashes.has(hash)) {
-          if (revealingRef.current.has(hash)) continue;
-          revealingRef.current.add(hash);
-          pendingRevealRef.current.add(hash);
-          pendingHideRef.current.delete(hash);
-          setHiddenProjectHashes((prev) => {
-            if (!prev.has(hash)) return prev;
-            const next = new Set(prev);
-            next.delete(hash);
-            return next;
-          });
-          revealSidebarProject(hash)
-            .then((view) => {
-              pendingRevealRef.current.delete(hash);
-              applySidebarView(view);
-            })
-            .catch(() => {})
-            .finally(() => revealingRef.current.delete(hash));
-        }
+        unhideProjectHash(hash);
       }
 
       // 2. 自动展开所有包含忙碌会话的项目（支持展开多个）
@@ -2068,22 +2084,23 @@ export function Sidebar({
     setLoading(false);
     const removed = new Set(ids);
 
-    // 统计各项目被删除的会话数，用于精准同步扣减 project.session_count
+    // 统计各项目被删除的会话数，用于精准同步扣减 project.session_count（始终读 ref，避免事件监听闭包陈旧）
     const deletedCountByProject: Record<string, number> = {};
     for (const id of ids) {
       let foundHash: string | undefined;
-      for (const [hash, list] of Object.entries(projectSessionsMap)) {
+      for (const [hash, list] of Object.entries(projectSessionsMapRef.current)) {
         if (list.some((s) => s.id === id)) {
           foundHash = hash;
           break;
         }
       }
       if (!foundHash) {
-        const s = sessions.find((item) => item.id === id);
+        const s = sessionsRef.current.find((item) => item.id === id);
         if (s?.project_hash) foundHash = s.project_hash;
       }
       if (foundHash) {
         deletedCountByProject[foundHash] = (deletedCountByProject[foundHash] || 0) + 1;
+        void deleteSessionCache(foundHash, id);
       }
     }
 
@@ -2110,6 +2127,45 @@ export function Sidebar({
     });
     for (const id of ids) onSessionDeleted?.(id);
   }
+
+  const handleDeletedRef = useRef(handleDeleted);
+  handleDeletedRef.current = handleDeleted;
+
+  // 同步响应 Chat 气泡与 Sidebar 的复制/移动结果：即使远端 SSE 延迟或目标项目此前被隐藏，
+  // 也能第一时间清理源会话、取消隐藏并展开目标项目、刷新双方会话桶。
+  useEffect(() => {
+    const onSessionForked = (e: Event) => {
+      const detail = (e as CustomEvent<{
+        sourceSessionId?: string;
+        sourceProjectHash?: string;
+        destProjectHash?: string;
+        sourceDeleted?: boolean;
+      }>).detail;
+      if (!detail) return;
+      if (detail.sourceDeleted && detail.sourceSessionId) {
+        handleDeletedRef.current([detail.sourceSessionId]);
+      }
+      if (detail.destProjectHash) {
+        unhideProjectHash(detail.destProjectHash);
+        setExpandedProjects((prev) => {
+          if (prev.has(detail.destProjectHash!)) return prev;
+          const next = new Set(prev);
+          next.add(detail.destProjectHash!);
+          saveExpandedProjects(next);
+          return next;
+        });
+      }
+      const hashesToRefresh = [detail.sourceProjectHash, detail.destProjectHash].filter(
+        (h): h is string => Boolean(h),
+      );
+      if (hashesToRefresh.length > 0) refreshProjectSessions(hashesToRefresh);
+      loadSessions(true);
+      if (detail.sourceDeleted) loadSidebar();
+      getProjects().then(setProjects).catch(() => {});
+    };
+    window.addEventListener('jeikcode:session_forked', onSessionForked);
+    return () => window.removeEventListener('jeikcode:session_forked', onSessionForked);
+  }, [unhideProjectHash, refreshProjectSessions, loadSidebar]);
 
   function handleDeleteBatchStart(count: number) {
     setDeleteError(null);
@@ -4218,21 +4274,17 @@ export function Sidebar({
                 title: opts.title,
                 excludeActiveReply: true,
                 t,
-                onSourceDeleted: (sourceSessionId, sourceProjectHash) => {
-                  handleDeleted([sourceSessionId]);
-                  if (sourceProjectHash) refreshProjectSessions([sourceProjectHash]);
-                },
                 onAfterFork: (res) => {
                   setForkTarget(null);
-                  setExpandedProjects((prev) => {
-                    const next = new Set(prev);
-                    if (res.project_hash) next.add(res.project_hash);
-                    return next;
-                  });
-                  loadSessions(true);
-                  if (res.source_deleted) loadSidebar();
-                  getProjects().then(setProjects).catch(() => {});
-                  if (res.project_hash) refreshProjectSessions([res.project_hash]);
+                  if (res.project_hash) {
+                    unhideProjectHash(res.project_hash);
+                    setExpandedProjects((prev) => {
+                      const next = new Set(prev);
+                      next.add(res.project_hash);
+                      saveExpandedProjects(next);
+                      return next;
+                    });
+                  }
                 },
                 onSelectSession: (forkedRow) => {
                   onSelect(forkedRow);
