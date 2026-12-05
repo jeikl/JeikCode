@@ -673,11 +673,15 @@ impl CodeExploreTool {
         // Candidate pruning for large graphs. Each intent contributes its own
         // postings intersection; if any intent cannot be pruned, fall back to
         // the full scan (precision over speed). Small graphs return None.
+        let t_cand_idx_start = std::time::Instant::now();
         let candidate_index = if candidates_enabled {
             self.index.get_candidate_index(&root)
         } else {
             None
         };
+        let cand_idx_ms = t_cand_idx_start.elapsed().as_millis() as u64;
+
+        let t_cand_prune_start = std::time::Instant::now();
         let mut candidate_ids: Option<HashSet<SymbolId>> =
             candidate_index.as_ref().and_then(|index| {
                 let mut union: HashSet<SymbolId> = HashSet::new();
@@ -696,9 +700,12 @@ impl CodeExploreTool {
         if let Some(ids) = candidate_ids.as_mut() {
             ids.extend(self.index.candidate_pending_ids(&root));
         }
+        let cand_prune_ms = t_cand_prune_start.elapsed().as_millis() as u64;
+
         // IDF/BM25 lexical recall is on by default. `JEIKCODE_EXPLORE_BM25=0`
         // is the kill switch; when the candidate index is active it is scoped to
         // the same bounded candidate set as the scorer.
+        let t_bm25_start = std::time::Instant::now();
         let bm25_scores: HashMap<SymbolId, f64> = {
             let enabled = std::env::var("JEIKCODE_EXPLORE_BM25").as_deref() != Ok("0");
             if enabled {
@@ -723,9 +730,12 @@ impl CodeExploreTool {
                 HashMap::new()
             }
         };
+        let bm25_ms = t_bm25_start.elapsed().as_millis() as u64;
+
         // Opt-in semantic concept-vector path (JEIKCODE_EXPLORE_CONCEPT=1):
         // project the query (with thesaurus expansions) onto concept axes so a
         // Chinese query can cosine-match English code without any model.
+        let t_concept_start = std::time::Instant::now();
         let query_concept_vec: Vec<f32> = {
             let enabled = std::env::var("JEIKCODE_EXPLORE_CONCEPT").as_deref() == Ok("1");
             if enabled {
@@ -742,6 +752,9 @@ impl CodeExploreTool {
         } else {
             None
         };
+        let concept_ms = t_concept_start.elapsed().as_millis() as u64;
+
+        let t_score_start = std::time::Instant::now();
         let scored_files = score_workspace_symbols_multi(
             &graph,
             &query_tokens,
@@ -754,6 +767,7 @@ impl CodeExploreTool {
             concept_vectors.as_deref(),
             candidate_ids.as_ref(),
         );
+        let score_ms = t_score_start.elapsed().as_millis() as u64;
 
         if scored_files.is_empty() {
             let total_nodes = graph.nodes.len();
@@ -828,6 +842,14 @@ impl CodeExploreTool {
                     "index_ms": t_index.as_millis() as u64,
                     "scope_files": files_in_scope.len(),
                     "scope_symbols": symbols_in_scope,
+                    "retrieval_phases": {
+                        "cand_idx_ms": cand_idx_ms,
+                        "cand_prune_ms": cand_prune_ms,
+                        "bm25_ms": bm25_ms,
+                        "concept_ms": concept_ms,
+                        "score_ms": score_ms,
+                        "spine_ms": 0,
+                    },
                 }),
             );
             return ok(format!(
@@ -856,7 +878,9 @@ impl CodeExploreTool {
         }
 
         // Step 2: Attempt Flow Spine extraction from top seeds
+        let t_spine_start = std::time::Instant::now();
         let (flow_spine, connected) = extract_flow_spine(&graph, &scored_files);
+        let spine_ms = t_spine_start.elapsed().as_millis() as u64;
         let t_retrieval = t_retrieval_start.elapsed();
 
         // Step 3: Render. t_render wraps the real Markdown assembly, not just
@@ -899,6 +923,14 @@ impl CodeExploreTool {
                 "candidates": scored_files.len(),
                 "shown": max_files.min(scored_files.len()),
                 "result_chars": output.len(),
+                "retrieval_phases": {
+                    "cand_idx_ms": cand_idx_ms,
+                    "cand_prune_ms": cand_prune_ms,
+                    "bm25_ms": bm25_ms,
+                    "concept_ms": concept_ms,
+                    "score_ms": score_ms,
+                    "spine_ms": spine_ms,
+                },
             }),
         );
         ok(output)
@@ -908,10 +940,22 @@ impl CodeExploreTool {
 fn log_explore_outcome(root: &Path, index: &CodeIndex, mut extra: serde_json::Value) {
     if let Some(stats) = index.last_stats(root) {
         if let Some(obj) = extra.as_object_mut() {
+            let index_ms = obj.get("index_ms").and_then(|v| v.as_u64()).unwrap_or(0);
             obj.insert("cache_hit".into(), json!(stats.cache_hit));
             obj.insert("reparsed".into(), json!(stats.reparsed));
             obj.insert("kept".into(), json!(stats.kept));
             obj.insert("removed".into(), json!(stats.removed));
+            if let Some(diag) = stats.diagnostics.as_ref() {
+                obj.insert("wait_building_ms".into(), json!(diag.wait_building_ms));
+                obj.insert("reconcile_total_ms".into(), json!(diag.total_ms));
+                if !stats.cache_hit
+                    || stats.reparsed > 0
+                    || diag.total_ms >= super::index::DIAG_SLOW_HIT_MS
+                    || index_ms >= super::index::DIAG_SLOW_HIT_MS
+                {
+                    obj.insert("index_phases".into(), diag.phases_summary_json());
+                }
+            }
             if !stats.cache_hit || stats.reparsed > 0 {
                 let files: Vec<String> = stats
                     .reparsed_files
