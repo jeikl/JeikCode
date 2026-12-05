@@ -1236,6 +1236,7 @@ impl Config {
             pricing: model.pricing,
             supports_vision: model.supports_vision,
             reasoning_model: model.reasoning_model,
+            compat: account.compat.merged_with(&model.compat),
         })
     }
 
@@ -1311,6 +1312,89 @@ impl Config {
             false
         }
     }
+
+    /// Derive a globally unique account id (`base`, `base-2`, `base-3`, ...) by
+    /// checking `provider_accounts` and legacy `providers` case-insensitively.
+    pub fn unique_account_id(&self, base: &str, exclude: Option<&str>) -> String {
+        first_available_with_suffix(base, |candidate| {
+            self.provider_accounts
+                .keys()
+                .any(|k| exclude != Some(k.as_str()) && k.eq_ignore_ascii_case(candidate))
+                || self
+                    .providers
+                    .keys()
+                    .any(|k| exclude != Some(k.as_str()) && k.eq_ignore_ascii_case(candidate))
+        })
+    }
+
+    /// Derive a globally unique model selection id (`base`, `base-2`, ...)
+    /// across `models`, legacy `providers`, and folded catalog keys.
+    pub fn unique_selection_id(&self, base: &str, exclude: Option<&str>) -> String {
+        let logical = self.logical_models();
+        first_available_with_suffix(base, |candidate| {
+            self.models
+                .keys()
+                .any(|k| exclude != Some(k.as_str()) && k.eq_ignore_ascii_case(candidate))
+                || self
+                    .providers
+                    .keys()
+                    .any(|k| exclude != Some(k.as_str()) && k.eq_ignore_ascii_case(candidate))
+                || logical
+                    .keys()
+                    .any(|k| exclude != Some(k.as_str()) && k.eq_ignore_ascii_case(candidate))
+        })
+    }
+
+    /// Resolve `(selection_id, display_name)` for a model under `account`.
+    ///
+    /// Different accounts may share the same model `display_name` (bound to
+    /// distinct `<account>/<display_name>` keys), while duplicate names within
+    /// the same account automatically receive `-2`, `-3`, ... suffixes.
+    pub fn resolve_unique_model_in_account(
+        &self,
+        account: &str,
+        desired_display_name: &str,
+        exclude_key: Option<&str>,
+    ) -> (String, String) {
+        let logical = self.logical_models();
+        let account_prefix = format!("{account}/");
+        let display_name = first_available_with_suffix(desired_display_name, |candidate| {
+            logical.iter().any(|(k, profile)| {
+                if exclude_key == Some(k.as_str()) || !profile.account.eq_ignore_ascii_case(account)
+                {
+                    return false;
+                }
+                if let Some(explicit) = profile
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return explicit.eq_ignore_ascii_case(candidate);
+                }
+                if k.eq_ignore_ascii_case(candidate) {
+                    return true;
+                }
+                k.len() > account_prefix.len()
+                    && k[..account_prefix.len()].eq_ignore_ascii_case(&account_prefix)
+                    && k[account_prefix.len()..].eq_ignore_ascii_case(candidate)
+            })
+        });
+        let base_key = format!("{account}/{display_name}");
+        let selection_id = self.unique_selection_id(&base_key, exclude_key);
+        (selection_id, display_name)
+    }
+}
+
+fn first_available_with_suffix(base: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    let trimmed = base.trim();
+    if !is_taken(trimmed) {
+        return trimmed.to_string();
+    }
+    (2..)
+        .map(|n| format!("{trimmed}-{n}"))
+        .find(|candidate| !is_taken(candidate))
+        .unwrap_or_else(|| trimmed.to_string())
 }
 
 /// Mutable borrow of the reasoning/thinking fields common to a legacy
@@ -1354,7 +1438,6 @@ fn resolve_account_api_key(
     }
     let wire_env = match preset.provider_type {
         provider_preset::ProviderType::Anthropic => "ANTHROPIC_API_KEY",
-        provider_preset::ProviderType::Ollama => "OLLAMA_API_KEY",
         provider_preset::ProviderType::Gemini => "GEMINI_API_KEY",
         provider_preset::ProviderType::OpenAi | provider_preset::ProviderType::Responses => {
             "OPENAI_API_KEY"
@@ -1379,12 +1462,15 @@ fn resolve_account_api_key(
 /// and overrides the preset default, so the choice of preset only fixes the
 /// protocol, never the endpoint.
 fn legacy_provider_to_preset_id(provider_type: &str) -> &'static str {
-    match provider_type {
-        "claude" | "anthropic" => "anthropic",
-        "ollama" => "ollama",
-        "responses" | "openai-responses" => "responses-compatible",
-        "gemini" | "google-gemini" | "gemini-compatible" => "gemini",
-        _ => "openai",
+    let lower = provider_type.trim().to_ascii_lowercase();
+    if lower == "openai" {
+        return "openai";
+    }
+    match provider_preset::ProviderType::from_alias(&lower) {
+        Some(provider_preset::ProviderType::Anthropic) => "anthropic",
+        Some(provider_preset::ProviderType::Responses) => "responses",
+        Some(provider_preset::ProviderType::Gemini) => "gemini",
+        Some(provider_preset::ProviderType::OpenAi) | None => "chat-completions",
     }
 }
 
@@ -1422,6 +1508,7 @@ fn project_legacy_account(p: &ProviderConfig) -> ProviderAccountConfig {
         user_agent: p.user_agent.clone(),
         skip_tls_verify: p.skip_tls_verify,
         enterprise_url: None,
+        compat: Default::default(),
         ephemeral: p.ephemeral,
     }
 }
@@ -1446,9 +1533,10 @@ fn project_legacy_model(account_id: &str, p: &ProviderConfig) -> ModelProfileCon
         reasoning_levels: p.reasoning_levels.clone(),
         thinking_enabled: p.thinking_enabled,
         thinking_budget: p.thinking_budget,
-        pricing: p.pricing,
         supports_vision: p.supports_vision,
         reasoning_model: p.reasoning_model,
+        compat: p.compat.clone(),
+        pricing: p.pricing,
     }
 }
 
@@ -2564,19 +2652,19 @@ model = "missing-type"
             model = "gpt-4o"
             base_url = "https://api.openai.com/v1"
 
-            [providers.ollama]
-            type = "ollama"
+            [providers.local]
+            type = "chat-completions"
             model = "llama3"
-            base_url = "http://localhost:11434"
+            base_url = "http://localhost:8000/v1"
         "#;
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.default_provider, "openai");
         assert_eq!(config.providers.len(), 3);
         assert_eq!(
-            config.providers["ollama"].base_url.as_deref(),
-            Some("http://localhost:11434")
+            config.providers["local"].base_url.as_deref(),
+            Some("http://localhost:8000/v1")
         );
-        assert!(config.providers["ollama"].api_key.is_none());
+        assert!(config.providers["local"].api_key.is_none());
     }
 
     #[test]
@@ -2718,6 +2806,7 @@ model = "missing-type"
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         cfg.save(&tmp).unwrap();
@@ -2938,6 +3027,7 @@ model = "missing-type"
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         cfg.save(&cfg_path).unwrap();
@@ -3074,6 +3164,7 @@ model = "missing-type"
                 pricing: None,
                 supports_vision,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         Config {
@@ -3175,6 +3266,7 @@ model = "missing-type"
                 pricing: None,
                 supports_vision: Some(true),
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         assert!(cfg.can_handle_attached_images());
@@ -3369,6 +3461,7 @@ capable_model = 5
                 user_agent: None,
                 skip_tls_verify: false,
                 enterprise_url: None,
+                compat: Default::default(),
                 ephemeral: true,
             },
         );
@@ -3392,6 +3485,7 @@ capable_model = 5
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         let rendered = cfg.serialize_for_disk(None).unwrap();
@@ -3420,6 +3514,7 @@ capable_model = 5
                 user_agent: None,
                 skip_tls_verify: false,
                 enterprise_url: None,
+                compat: Default::default(),
                 ephemeral: false,
             },
         );
@@ -3443,6 +3538,7 @@ capable_model = 5
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
+                compat: Default::default(),
             },
         );
         cfg.default_model = Some("nope".into()); // unresolvable default → error
@@ -3591,6 +3687,7 @@ context_window = 131072
                 user_agent: None,
                 skip_tls_verify: false,
                 enterprise_url: None,
+                compat: Default::default(),
                 ephemeral: false,
             },
         );
@@ -3923,5 +4020,62 @@ context_window = 131072
 
         let disabled: Config = toml::from_str("[mcp.session]\nidle_ttl_secs = 0\n").unwrap();
         assert_eq!(disabled.mcp.session.idle_ttl_secs, 0);
+    }
+
+    #[test]
+    fn unique_account_and_scoped_model_naming_supports_duplicates() {
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": {
+                "newapi": { "provider": "chat-completions" },
+                "newapi-2": { "provider": "anthropic" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(cfg.unique_account_id("other", None), "other");
+        // 同层级账号重名（含大小写变体）自动加 -2 / -3 后缀。
+        assert_eq!(cfg.unique_account_id("newapi", None), "newapi-3");
+        assert_eq!(cfg.unique_account_id("NewAPI", None), "NewAPI-3");
+        // 编辑自身改大小写不会触发自冲突。
+        assert_eq!(cfg.unique_account_id("NewAPI", Some("newapi")), "NewAPI");
+
+        let (k1, d1) = cfg.resolve_unique_model_in_account("newapi", "gpt-4o", None);
+        assert_eq!((k1.as_str(), d1.as_str()), ("newapi/gpt-4o", "gpt-4o"));
+        cfg.models.insert(
+            k1.clone(),
+            serde_json::from_value(serde_json::json!({
+                "account": "newapi",
+                "model": "gpt-4o",
+                "display_name": d1,
+                "context_window": 128_000
+            }))
+            .unwrap(),
+        );
+
+        // 不同账号允许同名显示（不加 -2），通过 <account>/<name> 键绑定各自账号区分。
+        let (k2, d2) = cfg.resolve_unique_model_in_account("newapi-2", "gpt-4o", None);
+        assert_eq!((k2.as_str(), d2.as_str()), ("newapi-2/gpt-4o", "gpt-4o"));
+
+        // 同账号内重名（不区分大小写）自动加 -2 / -3 后缀。
+        let (k3, d3) = cfg.resolve_unique_model_in_account("newapi", "GPT-4o", None);
+        assert_eq!((k3.as_str(), d3.as_str()), ("newapi/GPT-4o-2", "GPT-4o-2"));
+        cfg.models.insert(
+            k3,
+            serde_json::from_value(serde_json::json!({
+                "account": "newapi",
+                "model": "gpt-4o",
+                "display_name": d3,
+                "context_window": 128_000
+            }))
+            .unwrap(),
+        );
+        let (k4, d4) = cfg.resolve_unique_model_in_account("newapi", "gpt-4o", None);
+        assert_eq!((k4.as_str(), d4.as_str()), ("newapi/gpt-4o-3", "gpt-4o-3"));
+
+        // 编辑自身改大小写时排除自身，保留原显示名不追加后缀。
+        let (k_edit, d_edit) = cfg.resolve_unique_model_in_account("newapi", "GPT-4O", Some(&k1));
+        assert_eq!(
+            (k_edit.as_str(), d_edit.as_str()),
+            ("newapi/GPT-4O", "GPT-4O")
+        );
     }
 }

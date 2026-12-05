@@ -371,7 +371,9 @@ async fn exec_native_compact(
 ) -> anyhow::Result<NativeCompactOutcome> {
     let config =
         jeikcode_config::config::Config::load(&jeikcode_config::config::Config::default_path())?;
-    let resolved = crate::live_api::resolve_provider_name(&config, provider_name);
+    let preferred_from_meta = session.loaded.meta.preferred_model.clone();
+    let effective_provider = provider_name.or(preferred_from_meta.as_deref());
+    let resolved = crate::live_api::resolve_provider_name(&config, effective_provider);
     // Validate the provider up front for a clean error (the old core path did
     // `providers.get(...).ok_or("Provider not found")`); without this a missing
     // key surfaces as a murkier build/network failure deeper in.
@@ -380,11 +382,17 @@ async fn exec_native_compact(
     }
 
     // Build the summarizing provider via the SAME native chain `/chat` uses
-    // (chat_runtime_config → coding_config_from_runtime → coding_provider_factory().build),
-    // yielding a kernel-native `LlmProvider` directly — no core provider, no adapter.
-    // `build` may do blocking auth I/O (gateway token), so run it off the async runtime.
+    // (session_chat_runtime_config → coding_config_from_runtime → coding_provider_factory().build),
+    // 并叠加上本会话自己的思考强度覆盖，避免压缩摘要忽略会话配置。
+    let sid_for_notice = session.lease.id().to_string();
     let coding_cfg = crate::kernel_runtime::coding_config_from_runtime(
-        &crate::live_api::chat_runtime_config(&config, &resolved, working_dir, telemetry),
+        &crate::live_api::session_chat_runtime_config(
+            &config,
+            &resolved,
+            working_dir,
+            Some(sid_for_notice.as_str()),
+            telemetry,
+        ),
     );
     let factory = crate::runtime_host::coding_provider_factory();
     let provider = tokio::task::spawn_blocking(move || factory.build(&coding_cfg, None))
@@ -393,7 +401,6 @@ async fn exec_native_compact(
         .map_err(|e| anyhow::anyhow!("provider construction failed: {e}"))?;
 
     // 阶段登记与广播由 `exec_compact` 在受理那一刻统一负责；这里只做压缩与提交。
-    let sid_for_notice = session.lease.id().to_string();
 
     let compact_fut = jeikcode_coding::runtime::compact_snapshot(
         session.loaded.snapshot.messages.clone(),
@@ -494,16 +501,37 @@ async fn exec_native_compact(
     })
 }
 
-fn exec_undo(
+async fn exec_undo(
     working_dir: &Path,
     session_id: Option<&str>,
     arg: &str,
     project_hash: Option<&str>,
 ) -> anyhow::Result<CommandResult> {
     let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for undo"))?;
+    // 先检查是否有运行中回合，并安全释放空闲的 Registry runner 租约，避免拿旧内存历史或锁冲突。
+    if crate::native_live::release_idle_registry_runtime_for_mutation(sid)
+        .await
+        .is_err()
+    {
+        anyhow::bail!("session {sid:?} is running a live turn; stop it before undoing");
+    }
     let native = load_native_command_session(working_dir, project_hash, sid)?
         .ok_or_else(|| anyhow::anyhow!("session {sid:?} not found"))?;
-    exec_native_undo(native, arg)
+    let mgr_root = native.manager.root().to_path_buf();
+    let result = exec_native_undo(native, arg)?;
+    if matches!(result, CommandResult::Undo { undone } if undone > 0) {
+        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await;
+        crate::invalidate_display_log_cache(sid);
+        let mgr = NativeSessionManager::with_root(mgr_root);
+        if let Ok(snap) = mgr.load_snapshot(sid) {
+            crate::publish_global(crate::GlobalWireEvent::SessionMutated {
+                session_id: sid.to_string(),
+                revision: snap.cache_epoch,
+            });
+        }
+        crate::publish_session_upsert(working_dir, sid);
+    }
+    Ok(result)
 }
 
 /// The session's current context size for `/context`: the prompt tokens the
@@ -613,7 +641,11 @@ async fn exec_compact(
     let sid = sid.as_str();
     // 同一会话只能有一个执行 owner：live runtime 正在跑 turn 时，禁止旁路
     // 读盘压缩，否则会和 live runtime 的快照/display 写入互相覆盖。
-    if crate::native_live::live_turn_running(sid) {
+    if crate::native_live::live_turn_running(sid)
+        || crate::native_live::release_idle_registry_runtime_for_mutation(sid)
+            .await
+            .is_err()
+    {
         anyhow::bail!("session {sid:?} is running a live turn; stop it before compacting");
     }
     let admission = match active_chats.admit(Some(sid), None).await {
@@ -754,11 +786,14 @@ async fn exec_compact(
             )
             .await;
         if let Some(revision) = revision {
+            let _ = crate::native_live::refresh_hub_snapshot_after_mutation(sid).await;
+            crate::invalidate_display_log_cache(sid);
             // 全局总线：没打开该会话的标签页也要按新版本作废缓存。
             crate::publish_global(crate::GlobalWireEvent::SessionMutated {
                 session_id: sid.to_string(),
                 revision: *revision,
             });
+            crate::publish_session_upsert(&working_dir, sid);
         }
     }
     // 无论结果如何都显式结束阶段：空操作/失败也不能让观察者挂在 Compacting…。
@@ -879,9 +914,10 @@ fn exec_status(
         .and_then(|c| c.provider_config_for_selection(&provider_name))
         .map(|p| p.model)
         .unwrap_or_default();
+    let clean_working_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(working_dir);
     let body = t(Msg::StatusBody {
         model: &model,
-        dir: &working_dir.display().to_string(),
+        dir: &clean_working_dir.display().to_string(),
         config: &config_path.display().to_string(),
     })
     .into_owned();
@@ -902,7 +938,7 @@ fn exec_status(
         username: None,
         provider: provider_name,
         model,
-        working_dir: working_dir.display().to_string(),
+        working_dir: clean_working_dir.display().to_string(),
         config_path: config_path.display().to_string(),
         text,
     })
@@ -984,12 +1020,15 @@ pub(crate) async fn run_command(
         }
     };
     let result = match req.command.as_str() {
-        "undo" => exec_undo(
-            &working_dir,
-            req.session_id.as_deref(),
-            &req.arg,
-            req.project_hash.as_deref(),
-        ),
+        "undo" => {
+            exec_undo(
+                &working_dir,
+                req.session_id.as_deref(),
+                &req.arg,
+                req.project_hash.as_deref(),
+            )
+            .await
+        }
         "remember" => exec_remember(&working_dir, &req.arg),
         "forget" => exec_forget(&working_dir, &req.arg),
         "memory" => exec_memory(&working_dir),
@@ -1377,7 +1416,7 @@ mod tests {
 
     #[test]
     fn remember_then_memory_roundtrip_project_scope() {
-        // hermetic：project 作用域写到 working_dir/.jeikcode/memory.md
+        // hermetic：project 作用域写到 working_dir/.jeikcode/preferences/memory.md
         let dir = tempfile::tempdir().unwrap();
         let wd = dir.path();
         exec_remember(wd, "阿童木用 Rust 写").unwrap();

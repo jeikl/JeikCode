@@ -4,13 +4,79 @@
 
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
-import { getRemoteAccess, getToken, postRemoteAccess, type RemoteAccessStatus } from '../api';
+import {
+  getRemoteAccess,
+  getToken,
+  postRemoteAccess,
+  postRemoteTlsCancel,
+  postRemoteTlsRetry,
+  type RemoteAccessProtocol,
+  type RemoteAccessStatus,
+  type RemoteTlsMode,
+  type RemoteTlsProvisioningStatus,
+  type RemoteTlsStatus,
+  type RemoteTlsTextEntry,
+} from '../api';
+import { type MsgKey } from '../i18n';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
+import { onGlobalEvent } from '../lib/globalEvents';
 import { useT } from '../settings';
+
+function resolveTlsTextEntry(t: ReturnType<typeof useT>, entry: RemoteTlsTextEntry): string {
+  const vars: Record<string, string | number> = { ...(entry.params ?? {}) };
+  if (entry.detail_entry) {
+    vars.detail = resolveTlsTextEntry(t, entry.detail_entry);
+  }
+  const translated = t(entry.key as MsgKey, vars);
+  return translated === entry.key && entry.text ? entry.text : translated;
+}
+
+function buildHttpsUrlForHost(hostname: string, port: string, token: string, noToken: boolean): string {
+  const cleanHost = hostname.trim();
+  const hostPart = cleanHost.includes(':') && !cleanHost.startsWith('[') ? `[${cleanHost}]` : cleanHost;
+  const cleanPort = port.trim();
+  const base = cleanPort && cleanPort !== '443' ? `https://${hostPart}:${cleanPort}/` : `https://${hostPart}/`;
+  const url = new URL(base);
+  if (!noToken && token.trim()) {
+    url.searchParams.set('token', token.trim());
+  }
+  return url.toString();
+}
+
+function rewriteLinkScheme(
+  rawUrl: string,
+  mode: RemoteAccessProtocol,
+  port: string,
+  token: string,
+  noToken: boolean,
+): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.protocol = `${mode}:`;
+    const cleanPort = port.trim();
+    if (cleanPort) {
+      parsed.port = cleanPort;
+    }
+    if (noToken) {
+      parsed.searchParams.delete('token');
+    } else if (token.trim()) {
+      parsed.searchParams.set('token', token.trim());
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/^https?:/i, `${mode}:`);
+  }
+}
 
 export function RemoteAccessControl() {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const [accessMode, setAccessMode] = useState<RemoteAccessProtocol>('http');
+  const [tlsMode, setTlsMode] = useState<RemoteTlsMode>('self_signed');
+  const [tlsDomain, setTlsDomain] = useState('');
+  const [tlsCertPath, setTlsCertPath] = useState('');
+  const [tlsKeyPath, setTlsKeyPath] = useState('');
+  const [appliedTls, setAppliedTls] = useState<RemoteTlsStatus | null>(null);
   const [host, setHost] = useState(
     typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : '127.0.0.1'
   );
@@ -21,15 +87,25 @@ export function RemoteAccessControl() {
   const [applying, setApplying] = useState(false);
   const [note, setNote] = useState('');
   const [links, setLinks] = useState<string[]>([]);
+  const [lanLinks, setLanLinks] = useState<string[]>([]);
   const [listenHost, setListenHost] = useState('0.0.0.0');
   const [listenPort, setListenPort] = useState(currentUrlPort);
   const [firewall, setFirewall] = useState('');
   const [copied, setCopied] = useState(false);
+  const [focusedIndex, setFocusedIndex] = useState(0);
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [active, setActive] = useState(false);
-  const [savedPort, setSavedPort] = useState(0);
+  const [, setSavedPort] = useState(0);
   const [showRestartModal, setShowRestartModal] = useState(false);
   const [restarting, setRestarting] = useState(false);
+  const [showLogModal, setShowLogModal] = useState(false);
+  const [tlsActionBusy, setTlsActionBusy] = useState(false);
   const applyingRef = useRef(false);
+  const copiedTimerRef = useRef<number | null>(null);
+  const autoApplyTimerRef = useRef<number | null>(null);
+  const logListRef = useRef<HTMLDivElement | null>(null);
+  const lastProvStatusRef = useRef<Map<string, RemoteTlsProvisioningStatus>>(new Map());
+  const dismissedLogJobRef = useRef<string | null>(null);
   const revision = useRef(0);
 
   // 遮罩空白处点击关闭：仅在「按下」与「松开」都落在遮罩本身时生效，避免拖拽划词误关。
@@ -37,6 +113,16 @@ export function RemoteAccessControl() {
   const restartBackdropDismiss = useBackdropDismiss(() => {
     if (!restarting) setShowRestartModal(false);
   }, { stopPropagation: true });
+  const logBackdropDismiss = useBackdropDismiss(() => {
+    dismissLogModal(appliedTls?.provisioning?.job_id ?? null);
+  }, { stopPropagation: true });
+
+  function dismissLogModal(jobId: string | null) {
+    if (jobId) {
+      dismissedLogJobRef.current = jobId;
+    }
+    setShowLogModal(false);
+  }
 
   function showStatus(status: RemoteAccessStatus) {
     const livePort = String(status.port || ((typeof window !== 'undefined' && window.location.port) ? window.location.port : 13457));
@@ -48,11 +134,26 @@ export function RemoteAccessControl() {
     setListenPort(livePort);
     setNoToken(!!status.no_token);
     setSavedPort(pending);
+    if (status.protocol === 'http' || status.protocol === 'https') {
+      setAccessMode(status.protocol);
+    }
+    if (status.tls) {
+      setAppliedTls(status.tls);
+      setTlsMode(status.tls.mode);
+      if (status.tls.domain) setTlsDomain(status.tls.domain);
+      if (status.tls.cert_path) setTlsCertPath(status.tls.cert_path);
+      if (status.tls.key_path) setTlsKeyPath(status.tls.key_path);
+    } else {
+      setAppliedTls(null);
+    }
     if (status.token) setToken(status.token);
     setPort(pending ? String(pending) : livePort);
     const urls = (status.urls && status.urls.length > 0 ? status.urls : status.url ? [status.url] : [])
       .filter((item): item is string => !!item);
     setLinks(status.active ? urls : []);
+    if (status.protocol !== 'https' || status.tls?.mode === 'self_signed') {
+      setLanLinks(status.active ? urls : []);
+    }
     setFirewall(status.firewall === 'prompt' ? status.firewall : '');
     const notes: string[] = [];
     if (pending) {
@@ -60,10 +161,30 @@ export function RemoteAccessControl() {
     }
     if (status.no_token) {
       notes.push(t('remote.noTokenSession'));
-    } else if (!pending && status.active && urls.length === 0) {
+    } else if (!pending && status.active && urls.length === 0 && status.protocol !== 'https') {
       notes.push(t('remote.noLan', { port: livePort }));
     }
     setNote(notes.join(' '));
+
+    const prov = status.tls?.provisioning;
+    if (prov?.job_id) {
+      const prevStatus = lastProvStatusRef.current.get(prov.job_id);
+      lastProvStatusRef.current.set(prov.job_id, prov.status);
+
+      if (prov.status === 'running') {
+        if (dismissedLogJobRef.current !== prov.job_id) {
+          setShowLogModal(true);
+        }
+      } else if (prevStatus === 'running' && prov.status === 'succeeded') {
+        // 证书申请完成后，自动应用并弹出所有可访问链接
+        if (autoApplyTimerRef.current) window.clearTimeout(autoApplyTimerRef.current);
+        autoApplyTimerRef.current = window.setTimeout(() => {
+          dismissedLogJobRef.current = prov.job_id;
+          setShowLogModal(false);
+          setOpen(true);
+        }, 850);
+      }
+    }
   }
 
   // Once, so the globe and the token are filled before the panel opens.
@@ -83,16 +204,34 @@ export function RemoteAccessControl() {
         showStatus(status);
       })
       .catch(() => {});
+
+    const unlisten = onGlobalEvent((event) => {
+      if (event.type === 'remote_access_updated') {
+        revision.current += 1;
+        showStatus(event.status);
+      }
+    });
+
     return () => {
       cancelled = true;
+      unlisten();
+      if (autoApplyTimerRef.current) window.clearTimeout(autoApplyTimerRef.current);
+      if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
-    if (!open && !showRestartModal) return;
+    if (!showLogModal || !logListRef.current) return;
+    logListRef.current.scrollTop = logListRef.current.scrollHeight;
+  }, [showLogModal, appliedTls?.provisioning?.logs?.length]);
+
+  useEffect(() => {
+    if (!open && !showRestartModal && !showLogModal) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (showRestartModal && !restarting) {
+        if (showLogModal) {
+          dismissLogModal(appliedTls?.provisioning?.job_id ?? null);
+        } else if (showRestartModal && !restarting) {
           setShowRestartModal(false);
         } else if (open) {
           setOpen(false);
@@ -101,7 +240,7 @@ export function RemoteAccessControl() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, showRestartModal, restarting]);
+  }, [open, showRestartModal, showLogModal, restarting, appliedTls?.provisioning?.job_id]);
 
   useEffect(() => {
     if (!open) return;
@@ -118,6 +257,26 @@ export function RemoteAccessControl() {
     };
   }, [open]);
 
+  function clearPreviousLogsOptimistic() {
+    setAppliedTls((prev) =>
+      prev
+        ? {
+            ...prev,
+            ready: false,
+            error: undefined,
+            provisioning: prev.provisioning
+              ? {
+                  ...prev.provisioning,
+                  status: 'running',
+                  logs: [],
+                  error: null,
+                }
+              : null,
+          }
+        : prev
+    );
+  }
+
   async function apply(shouldRestart: boolean = false): Promise<boolean> {
     revision.current += 1;
     const seen = revision.current;
@@ -125,6 +284,9 @@ export function RemoteAccessControl() {
     applyingRef.current = true;
     setApplying(true);
     setCopied(false);
+    if (accessMode === 'https' && !httpsCertReady) {
+      clearPreviousLogsOptimistic();
+    }
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => ctrl.abort(), 12000);
     const targetHost = host.trim() || '127.0.0.1';
@@ -132,13 +294,22 @@ export function RemoteAccessControl() {
       const status = await postRemoteAccess({
         host: targetHost,
         port: Number(port) || 13457,
+        protocol: accessMode,
+        ...(accessMode === 'https'
+          ? {
+              tls_mode: tlsMode,
+              tls_domain: tlsDomain.trim() || undefined,
+              tls_cert_path: tlsCertPath.trim() || undefined,
+              tls_key_path: tlsKeyPath.trim() || undefined,
+            }
+          : {}),
         token: noToken ? '' : token,
         no_token: noToken,
         apply_launch: true,
         restart: shouldRestart,
       }, ctrl.signal);
       showStatus(status);
-      if (!shouldRestart) {
+      if (!shouldRestart && accessMode === 'http') {
         setOpen(false);
       }
       return true;
@@ -162,7 +333,43 @@ export function RemoteAccessControl() {
     }
   }
 
+  async function cancelProvisioning() {
+    if (tlsActionBusy) return;
+    setTlsActionBusy(true);
+    try {
+      const next = await postRemoteTlsCancel();
+      revision.current += 1;
+      showStatus(next);
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : t('remote.applyFailed'));
+    } finally {
+      setTlsActionBusy(false);
+    }
+  }
+
+  async function retryProvisioning() {
+    if (tlsActionBusy) return;
+    dismissedLogJobRef.current = null;
+    clearPreviousLogsOptimistic();
+    setShowLogModal(true);
+    setTlsActionBusy(true);
+    try {
+      const next = await postRemoteTlsRetry();
+      revision.current += 1;
+      showStatus(next);
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : t('remote.applyFailed'));
+    } finally {
+      setTlsActionBusy(false);
+    }
+  }
+
   function handleApplyClick() {
+    if (accessMode === 'https' && !httpsCertReady) {
+      dismissedLogJobRef.current = null;
+      void apply(false);
+      return;
+    }
     const currentHost = listenHost;
     const currentPort = Number(listenPort) || 13457;
     const targetHost = host.trim() || '127.0.0.1';
@@ -259,17 +466,123 @@ export function RemoteAccessControl() {
     setNote(t('remote.connectTimeout'));
   }
 
-  async function copyLink() {
-    const text = links[0];
+  async function copyText(text: string, index?: number) {
     if (!text) return;
+    if (typeof index === 'number') {
+      setFocusedIndex(index);
+    }
     try {
       await navigator.clipboard?.writeText(text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      /* selection still works on the address text */
+      /* fallback below */
+      try {
+        const el = document.createElement('textarea');
+        el.value = text;
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+      } catch {
+        /* ignore */
+      }
     }
+    setCopied(true);
+    setCopiedIndex(typeof index === 'number' ? index : null);
+    if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      setCopiedIndex(null);
+    }, 1500);
   }
+
+  const httpsCertReady = (() => {
+    if (accessMode !== 'https' || !appliedTls?.ready || appliedTls.mode !== tlsMode) {
+      return false;
+    }
+    if (tlsMode === 'acme') {
+      const target = tlsDomain.trim().toLowerCase();
+      return Boolean(target) && (appliedTls.domain || '').trim().toLowerCase() === target;
+    }
+    if (tlsMode === 'custom') {
+      const c = tlsCertPath.trim();
+      const k = tlsKeyPath.trim();
+      return (
+        Boolean(c && k) &&
+        (appliedTls.cert_path || '').trim() === c &&
+        (appliedTls.key_path || '').trim() === k &&
+        (appliedTls.hosts?.length ?? 0) > 0
+      );
+    }
+    return links.length > 0;
+  })();
+
+  const displayedLinks = (() => {
+    const activePort = port.trim() || listenPort || '13457';
+    const sourceLanLinks = lanLinks.length > 0 ? lanLinks : links;
+    if (accessMode === 'http') {
+      const seen = new Set<string>();
+      const result: string[] = [];
+      for (const item of sourceLanLinks) {
+        const next = rewriteLinkScheme(item, 'http', activePort, token, noToken);
+        if (!seen.has(next)) {
+          seen.add(next);
+          result.push(next);
+        }
+      }
+      return result;
+    }
+
+    if (!httpsCertReady) {
+      return [];
+    }
+
+    if (tlsMode === 'acme') {
+      const domain = tlsDomain.trim();
+      return domain ? [buildHttpsUrlForHost(domain, activePort, token, noToken)] : [];
+    }
+
+    if (tlsMode === 'custom') {
+      const parsedHosts = (appliedTls?.hosts || []).map((h) => h.trim()).filter(Boolean);
+      return Array.from(
+        new Set(parsedHosts.map((h) => buildHttpsUrlForHost(h, activePort, token, noToken)))
+      );
+    }
+
+    // 局域网自签：显示局域网 IP 链接
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const item of sourceLanLinks) {
+      const next = rewriteLinkScheme(item, 'https', activePort, token, noToken);
+      if (!seen.has(next)) {
+        seen.add(next);
+        result.push(next);
+      }
+    }
+    return result;
+  })();
+  const safeFocusedIndex = focusedIndex < displayedLinks.length ? focusedIndex : 0;
+  const provisioning = appliedTls?.provisioning ?? null;
+  const provStatusLabel =
+    provisioning?.status === 'running'
+      ? t('remote.tlsStatusRunning')
+      : provisioning?.status === 'succeeded'
+        ? t('remote.tlsStatusSucceeded')
+      : provisioning?.status === 'failed'
+        ? t('remote.tlsStatusFailed')
+        : provisioning?.status === 'cancelled'
+          ? t('remote.tlsStatusCancelled')
+          : '';
+  const provStatusPill =
+    provisioning && provisioning.status !== 'idle' ? (
+      <span class={'remote-access-prov-pill is-' + provisioning.status}>
+        {provisioning.status === 'running' && (
+          <span class="remote-access-spinner" aria-hidden="true" />
+        )}
+        <span>{provStatusLabel}</span>
+      </span>
+    ) : null;
 
   const modalDialog = open && (
     <div
@@ -303,77 +616,264 @@ export function RemoteAccessControl() {
         </div>
 
         <div class="modal-body remote-access-modal-body">
-          <label class="remote-access-field">
-            <span>{t('remote.host')}</span>
-            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-              <input
-                value={host}
-                spellcheck={false}
-                placeholder="127.0.0.1 / 0.0.0.0"
-                onInput={(e) => setHost((e.target as HTMLInputElement).value.trim())}
-                style={{ flex: 1 }}
-              />
+          <div class="remote-access-row">
+            <span class="remote-access-label-col">{t('remote.accessMode')}</span>
+            <div class="remote-access-segmented" role="group" aria-label={t('remote.accessMode')}>
               <button
                 type="button"
-                class="btn btn-secondary"
-                style={{ padding: '4px 8px', fontSize: '12px', whiteSpace: 'nowrap' }}
-                onClick={() => setHost(host === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0')}
-                title="127.0.0.1 / 0.0.0.0"
+                class={'remote-access-seg-btn' + (accessMode === 'http' ? ' is-active' : '')}
+                onClick={() => setAccessMode('http')}
               >
-                {host === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0'}
+                {t('remote.http')}
+              </button>
+              <button
+                type="button"
+                class={'remote-access-seg-btn' + (accessMode === 'https' ? ' is-active' : '')}
+                onClick={() => setAccessMode('https')}
+              >
+                {t('remote.https')}
               </button>
             </div>
-          </label>
-          <label class="remote-access-field">
-            <span>{t('remote.port')}</span>
-            <input
-              value={port}
-              inputMode="numeric"
-              onInput={(e) => setPort((e.target as HTMLInputElement).value.replace(/[^\d]/g, ''))}
-            />
-          </label>
-          <label class="remote-access-field">
-            <span>{t('remote.token')}</span>
-            <input
-              class={'remote-token-input' + (noToken ? ' is-blank' : '')}
-              value={noToken ? '' : token}
-              disabled={noToken}
-              spellcheck={false}
-              onInput={(e) => setToken((e.target as HTMLInputElement).value)}
-            />
-          </label>
-          <label class="remote-access-check">
-            <input
-              type="checkbox"
-              checked={noToken}
-              onChange={(e) => setNoToken((e.target as HTMLInputElement).checked)}
-            />
-            <span>{t('remote.noToken')}</span>
-          </label>
-          {active && (
-            <div class="remote-access-note">
-              {savedPort || noToken
-                ? t('remote.listeningOn', { host: listenHost, port: listenPort })
-                : t('remote.bound', { host: listenHost, port: listenPort })}
+          </div>
+
+          <div class="remote-access-row">
+            <label class="remote-access-label-col" for="remote-host-input">{t('remote.host')}</label>
+            <div class="remote-access-row-controls remote-access-host-port">
+              <div class="remote-access-host-group">
+                <input
+                  id="remote-host-input"
+                  class="remote-access-host-inner-input"
+                  value={host}
+                  spellcheck={false}
+                  placeholder="127.0.0.1 / 0.0.0.0"
+                  onInput={(e) => setHost((e.target as HTMLInputElement).value.trim())}
+                />
+                <button
+                  type="button"
+                  class="remote-access-host-chip"
+                  onClick={() => setHost(host === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0')}
+                  title="127.0.0.1 / 0.0.0.0"
+                >
+                  {host === '0.0.0.0' ? '127.0.0.1' : '0.0.0.0'}
+                </button>
+              </div>
+              <div class="remote-access-port-group">
+                <label class="remote-access-inline-sublabel" for="remote-port-input">{t('remote.port')}</label>
+                <input
+                  id="remote-port-input"
+                  class="remote-access-input remote-access-port-input"
+                  value={port}
+                  inputMode="numeric"
+                  onInput={(e) => setPort((e.target as HTMLInputElement).value.replace(/[^\d]/g, ''))}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="remote-access-row">
+            <label class="remote-access-label-col" for="remote-token-input">{t('remote.token')}</label>
+            <div class="remote-access-row-controls remote-access-token-row">
+              <input
+                id="remote-token-input"
+                class={'remote-access-input remote-token-input' + (noToken ? ' is-blank' : '')}
+                value={noToken ? '' : token}
+                disabled={noToken}
+                spellcheck={false}
+                onInput={(e) => setToken((e.target as HTMLInputElement).value)}
+              />
+              <label class="remote-access-check">
+                <input
+                  type="checkbox"
+                  checked={noToken}
+                  onChange={(e) => setNoToken((e.target as HTMLInputElement).checked)}
+                />
+                <span>{t('remote.noToken')}</span>
+              </label>
+            </div>
+          </div>
+
+          {accessMode === 'https' && (
+            <div class="remote-access-tls-panel">
+              <div class="remote-access-row">
+                <span class="remote-access-label-col">{t('remote.tlsMode')}</span>
+                <div class="remote-access-row-controls remote-access-tls-mode-controls">
+                  <div class="remote-access-segmented" role="group" aria-label={t('remote.tlsMode')}>
+                    <button
+                      type="button"
+                      class={'remote-access-seg-btn' + (tlsMode === 'self_signed' ? ' is-active' : '')}
+                      onClick={() => setTlsMode('self_signed')}
+                    >
+                      {t('remote.tlsSelfSigned')}
+                    </button>
+                    <button
+                      type="button"
+                      class={'remote-access-seg-btn' + (tlsMode === 'acme' ? ' is-active' : '')}
+                      onClick={() => setTlsMode('acme')}
+                    >
+                      {t('remote.tlsAcme')}
+                    </button>
+                    <button
+                      type="button"
+                      class={'remote-access-seg-btn' + (tlsMode === 'custom' ? ' is-active' : '')}
+                      onClick={() => setTlsMode('custom')}
+                    >
+                      {t('remote.tlsCustom')}
+                    </button>
+                  </div>
+                  {httpsCertReady && (
+                    <span class="remote-access-cert-ready-badge">{t('remote.tlsCertReady')}</span>
+                  )}
+                </div>
+              </div>
+
+              {tlsMode === 'self_signed' && (
+                <div class="remote-access-tls-hint-row">
+                  <span class="remote-access-tls-hint-text">{t('remote.tlsSelfSignedHint')}</span>
+                </div>
+              )}
+
+              {tlsMode === 'acme' && (
+                <>
+                  <div class="remote-access-row remote-access-acme-row">
+                    <label class="remote-access-inline-sublabel" for="remote-tls-domain">{t('remote.tlsDomain')}</label>
+                    <input
+                      id="remote-tls-domain"
+                      class="remote-access-input"
+                      value={tlsDomain}
+                      placeholder="ai.example.com"
+                      spellcheck={false}
+                      onInput={(e) => setTlsDomain((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="remote-access-tls-hint-row">
+                    <span class="remote-access-tls-hint-text">{t('remote.tlsAcmeHint')}</span>
+                  </div>
+                </>
+              )}
+
+              {tlsMode === 'custom' && (
+                <>
+                  <div class="remote-access-row">
+                    <label class="remote-access-label-col" for="remote-tls-cert">{t('remote.tlsCertPath')}</label>
+                    <input
+                      id="remote-tls-cert"
+                      class="remote-access-input remote-access-flex-input"
+                      value={tlsCertPath}
+                      placeholder="/etc/ssl/cert.pem"
+                      spellcheck={false}
+                      onInput={(e) => setTlsCertPath((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                  <div class="remote-access-row">
+                    <label class="remote-access-label-col" for="remote-tls-key">{t('remote.tlsKeyPath')}</label>
+                    <input
+                      id="remote-tls-key"
+                      class="remote-access-input remote-access-flex-input"
+                      value={tlsKeyPath}
+                      placeholder="/etc/ssl/key.pem"
+                      spellcheck={false}
+                      onInput={(e) => setTlsKeyPath((e.target as HTMLInputElement).value)}
+                    />
+                  </div>
+                </>
+              )}
+
+              {provisioning &&
+                provisioning.status !== 'idle' &&
+                (provisioning.mode === tlsMode || provisioning.status === 'running') && (
+                <div class={'remote-access-prov-bar is-' + provisioning.status}>
+                  <div class="remote-access-prov-info">
+                    {provStatusPill}
+                    {(provisioning.target_key || provisioning.target) && (
+                      <span class="remote-access-prov-target">
+                        {provisioning.target_key ? t(provisioning.target_key as MsgKey) : provisioning.target}
+                      </span>
+                    )}
+                  </div>
+                  <div class="remote-access-prov-actions">
+                    {provisioning.status === 'running' && (
+                      <button
+                        type="button"
+                        class="btn btn-secondary remote-access-mini-btn"
+                        disabled={tlsActionBusy}
+                        onClick={() => void cancelProvisioning()}
+                      >
+                        {t('remote.tlsStop')}
+                      </button>
+                    )}
+                    {(provisioning.status === 'failed' || provisioning.status === 'cancelled') && (
+                      <button
+                        type="button"
+                        class="btn btn-primary remote-access-mini-btn"
+                        disabled={tlsActionBusy}
+                        onClick={() => void retryProvisioning()}
+                      >
+                        {t('remote.tlsRetry')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class="btn btn-ghost remote-access-mini-btn"
+                      onClick={() => {
+                        dismissedLogJobRef.current = null;
+                        setShowLogModal(true);
+                      }}
+                    >
+                      {t('remote.tlsViewLog')}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
-          {links.length > 0 && (
-            <>
-              <div class="remote-access-note">{t('remote.listening')}</div>
+
+          {accessMode === 'https' && !httpsCertReady && provisioning?.status !== 'running' && (
+            <div class={'remote-access-tls-status-pending' + (appliedTls?.error_entry || appliedTls?.error ? ' is-error' : '')}>
+              {appliedTls?.error_entry
+                ? resolveTlsTextEntry(t, appliedTls.error_entry)
+                : appliedTls?.error || t('remote.tlsPendingApply')}
+            </div>
+          )}
+
+          {displayedLinks.length > 0 && (
+            <div class="remote-access-links-section">
+              <div class="remote-access-links-title">{t('remote.listening')}</div>
               <ul class="remote-access-urls">
-                {links.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
+                {displayedLinks.map((item, idx) => {
+                  const isFocused = idx === safeFocusedIndex;
+                  const isRowCopied = idx === copiedIndex;
+                  return (
+                    <li key={item}>
+                      <button
+                        type="button"
+                        class={
+                          'remote-access-url-btn' +
+                          (isFocused ? ' is-focused' : '') +
+                          (isRowCopied ? ' is-copied' : '')
+                        }
+                        title={t('remote.clickToCopy')}
+                        onClick={() => void copyText(item, idx)}
+                      >
+                        <span class="remote-access-url-text">{item}</span>
+                        {isRowCopied && <span class="remote-access-url-badge">{t('remote.copied')}</span>}
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
-            </>
+            </div>
           )}
           {firewall === 'prompt' && <div class="remote-access-note">{t('remote.firewallPrompt')}</div>}
           {note && <div class="remote-access-note">{note}</div>}
         </div>
 
         <div class="modal-footer remote-access-actions">
-          {links.length > 0 && (
-            <button type="button" class="btn btn-secondary" onClick={() => void copyLink()}>
+          {displayedLinks.length > 0 && (
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onClick={() => void copyText(displayedLinks[safeFocusedIndex] || displayedLinks[0], safeFocusedIndex)}
+            >
               {copied ? t('remote.copied') : t('remote.copy')}
             </button>
           )}
@@ -528,6 +1028,125 @@ export function RemoteAccessControl() {
     </div>
   );
 
+  const tlsLogModalDialog = showLogModal && (
+    <div
+      class="modal-overlay remote-access-log-overlay"
+      {...logBackdropDismiss}
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('remote.tlsLogTitle')}
+      style={{ zIndex: 10002 }}
+    >
+      <div
+        class="modal-card remote-access-log-card"
+        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        <div class="modal-header remote-streamlined-header">
+          <div class="modal-title-row remote-access-log-title-row">
+            <span class="modal-title-text">{t('remote.tlsLogTitle')}</span>
+            {provStatusPill}
+          </div>
+          <button
+            type="button"
+            class="modal-close-btn"
+            onClick={() => dismissLogModal(provisioning?.job_id ?? null)}
+            aria-label={t('remote.tlsClose')}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="remote-access-log-body">
+          <div ref={logListRef} class="remote-access-log-box">
+            {provisioning?.log_entries?.length ? (
+              provisioning.log_entries.map((entry, i) => {
+                const isErr = entry.level === 'error';
+                const isOk = entry.level === 'ok';
+                const isStop = entry.level === 'stop';
+                return (
+                  <div
+                    key={`${provisioning.job_id}-${i}`}
+                    class={
+                      'remote-access-log-line' +
+                      (isErr ? ' is-error' : isOk ? ' is-ok' : isStop ? ' is-stop' : '')
+                    }
+                  >
+                    {resolveTlsTextEntry(t, entry)}
+                  </div>
+                );
+              })
+            ) : provisioning?.logs?.length ? (
+              provisioning.logs.map((line, i) => {
+                const isErr = line.includes('[ERR]');
+                const isOk = line.includes('[OK]');
+                const isStop = line.includes('[STOP]');
+                return (
+                  <div
+                    key={`${provisioning.job_id}-${i}`}
+                    class={
+                      'remote-access-log-line' +
+                      (isErr ? ' is-error' : isOk ? ' is-ok' : isStop ? ' is-stop' : '')
+                    }
+                  >
+                    {line}
+                  </div>
+                );
+              })
+            ) : (
+              <div class="remote-access-log-empty">{t('remote.tlsWaitingLogs')}</div>
+            )}
+          </div>
+
+          {provisioning?.status === 'succeeded' && (
+            <div class="remote-access-log-banner is-ok">{t('remote.tlsApplyingNow')}</div>
+          )}
+          {(provisioning?.error_entry || provisioning?.error) &&
+            (provisioning.status === 'failed' || provisioning.status === 'cancelled') && (
+              <div class="remote-access-log-banner is-error">
+                {provisioning.error_entry
+                  ? resolveTlsTextEntry(t, provisioning.error_entry)
+                  : provisioning.error}
+              </div>
+            )}
+        </div>
+
+        <div class="modal-footer remote-access-actions">
+          {provisioning?.status === 'running' && (
+            <button
+              type="button"
+              class="btn btn-secondary"
+              disabled={tlsActionBusy}
+              onClick={() => void cancelProvisioning()}
+            >
+              {t('remote.tlsStop')}
+            </button>
+          )}
+          {(provisioning?.status === 'failed' || provisioning?.status === 'cancelled') && (
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled={tlsActionBusy}
+              onClick={() => void retryProvisioning()}
+            >
+              {t('remote.tlsRetry')}
+            </button>
+          )}
+          <button
+            type="button"
+            class="btn btn-secondary"
+            onClick={() => dismissLogModal(provisioning?.job_id ?? null)}
+          >
+            {t('remote.tlsClose')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <div class="remote-access">
       <button
@@ -549,6 +1168,7 @@ export function RemoteAccessControl() {
       </button>
       {modalDialog && (typeof document !== 'undefined' ? createPortal(modalDialog, document.body) : modalDialog)}
       {restartModalDialog && (typeof document !== 'undefined' ? createPortal(restartModalDialog, document.body) : restartModalDialog)}
+      {tlsLogModalDialog && (typeof document !== 'undefined' ? createPortal(tlsLogModalDialog, document.body) : tlsLogModalDialog)}
     </div>
   );
 }

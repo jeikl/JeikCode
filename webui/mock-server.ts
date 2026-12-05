@@ -1,7 +1,11 @@
 import type { Plugin } from 'vite';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import os from 'node:os';
 import pathMod from 'node:path';
+import { MockSettingsStore } from './mock-settings-state';
+
+const mockSettingsStore = new MockSettingsStore();
 
 type MockToolCall = {
   id: string;
@@ -13,14 +17,17 @@ type MockToolCall = {
   duration_ms?: number;
   switch_ms?: number;
   status?: 'running' | 'done' | 'error' | 'incomplete';
+  output?: string;
 };
 type MockMsg = {
+  id?: string;
   role: 'user' | 'assistant';
   content: string;
   created_at: number;
   reasoning?: string;
   tool_calls?: MockToolCall[];
   elapsed_ms?: number;
+  switch_to?: string;
 };
 type MockSession = {
   id: string;
@@ -31,6 +38,620 @@ type MockSession = {
   updated_at: number;
   messages: MockMsg[];
 };
+
+const MOCK_LAN_IPS = ['192.168.5.100', '10.126.126.8', '172.19.64.1', '192.168.5.60'];
+const MOCK_REMOTE_STATE_FILE = pathMod.join(os.tmpdir(), 'jeikcode-webui-mock-remote-access.json');
+const mockGlobalEventSubscribers = new Set<{ write: (chunk: string) => void }>();
+
+type MockTlsMode = 'self_signed' | 'acme' | 'custom';
+type MockTlsProvisioningStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+type MockTlsLogLevel = 'info' | 'ok' | 'error' | 'stop';
+
+type MockTlsTextEntry = {
+  key: string;
+  params?: Record<string, string>;
+  level?: MockTlsLogLevel;
+  detail_entry?: MockTlsTextEntry;
+  text: string;
+};
+
+type MockTlsProvisioningState = {
+  job_id: string;
+  mode: MockTlsMode;
+  status: MockTlsProvisioningStatus;
+  target?: string;
+  target_key?: string | null;
+  logs: string[];
+  log_entries: MockTlsTextEntry[];
+  started_at: number;
+  updated_at: number;
+  error?: string | null;
+  error_entry?: MockTlsTextEntry | null;
+};
+
+type MockRemoteAccessState = {
+  host: string;
+  port: number;
+  protocol: 'http' | 'https';
+  token: string;
+  no_token: boolean;
+  tls: {
+    mode: MockTlsMode;
+    ready: boolean;
+    domain: string;
+    cert_path: string;
+    key_path: string;
+    hosts: string[];
+    error?: string;
+    error_entry?: MockTlsTextEntry | null;
+    provisioning?: MockTlsProvisioningState | null;
+  };
+};
+
+function mockTlsEntry(
+  key: string,
+  text: string,
+  opts?: { params?: Record<string, string>; level?: MockTlsLogLevel; detail_entry?: MockTlsTextEntry },
+): MockTlsTextEntry {
+  return {
+    key,
+    ...(opts?.params ? { params: opts.params } : {}),
+    ...(opts?.level ? { level: opts.level } : {}),
+    ...(opts?.detail_entry ? { detail_entry: opts.detail_entry } : {}),
+    text,
+  };
+}
+
+function createDefaultMockRemoteState(): MockRemoteAccessState {
+  return {
+    host: '0.0.0.0',
+    port: 13461,
+    protocol: 'http',
+    token: 'sk-6310-18de5b5a3e2a9050',
+    no_token: false,
+    tls: {
+      mode: 'self_signed',
+      ready: false,
+      domain: '',
+      cert_path: '',
+      key_path: '',
+      hosts: [],
+      provisioning: null,
+    },
+  };
+}
+
+function loadMockRemoteAccessState(): MockRemoteAccessState {
+  const fallback = createDefaultMockRemoteState();
+  try {
+    if (!fs.existsSync(MOCK_REMOTE_STATE_FILE)) return fallback;
+    const raw = fs.readFileSync(MOCK_REMOTE_STATE_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    return {
+      host: typeof parsed.host === 'string' && parsed.host.trim() ? parsed.host.trim() : fallback.host,
+      port: Number(parsed.port) || fallback.port,
+      protocol: parsed.protocol === 'https' ? 'https' : 'http',
+      token: typeof parsed.token === 'string' ? parsed.token : fallback.token,
+      no_token: Boolean(parsed.no_token),
+      tls: {
+        mode:
+          parsed.tls?.mode === 'acme' || parsed.tls?.mode === 'custom'
+            ? parsed.tls.mode
+            : 'self_signed',
+        ready: Boolean(parsed.tls?.ready),
+        domain: typeof parsed.tls?.domain === 'string' ? parsed.tls.domain : '',
+        cert_path: typeof parsed.tls?.cert_path === 'string' ? parsed.tls.cert_path : '',
+        key_path: typeof parsed.tls?.key_path === 'string' ? parsed.tls.key_path : '',
+        hosts: Array.isArray(parsed.tls?.hosts) ? parsed.tls.hosts : [],
+        error: typeof parsed.tls?.error === 'string' ? parsed.tls.error : undefined,
+        provisioning:
+          parsed.tls?.provisioning && parsed.tls.provisioning.status === 'running'
+            ? (() => {
+                const stopEntry = mockTlsEntry(
+                  'remote.tlsLogRestartInterrupted',
+                  '[STOP] Service restart detected; previous certificate provisioning did not finish. Click Retry.',
+                  { level: 'stop' },
+                );
+                const errEntry = mockTlsEntry(
+                  'remote.tlsErrRestartInterrupted',
+                  'Previous certificate provisioning was interrupted by service restart; click Retry to continue.',
+                );
+                const prevEntries: MockTlsTextEntry[] = Array.isArray(parsed.tls.provisioning.log_entries)
+                  ? parsed.tls.provisioning.log_entries
+                  : [];
+                return {
+                  ...parsed.tls.provisioning,
+                  status: 'cancelled',
+                  error: errEntry.text,
+                  error_entry: errEntry,
+                  logs: [
+                    ...(Array.isArray(parsed.tls.provisioning.logs)
+                      ? parsed.tls.provisioning.logs
+                      : []),
+                    stopEntry.text,
+                  ],
+                  log_entries: [...prevEntries, stopEntry],
+                };
+              })()
+            : parsed.tls?.provisioning || null,
+      },
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+const mockRemoteAccessState: MockRemoteAccessState = loadMockRemoteAccessState();
+let mockTlsTimers: ReturnType<typeof setTimeout>[] = [];
+
+function clearMockTlsTimers() {
+  for (const timer of mockTlsTimers) {
+    clearTimeout(timer);
+  }
+  mockTlsTimers = [];
+}
+
+function persistMockRemoteState() {
+  try {
+    fs.writeFileSync(MOCK_REMOTE_STATE_FILE, JSON.stringify(mockRemoteAccessState, null, 2), 'utf8');
+  } catch {
+    /* ignore */
+  }
+}
+
+function broadcastMockGlobalEvent(event: Record<string, any>) {
+  const payload = `data: ${JSON.stringify(event)}\n\n`;
+  for (const sub of [...mockGlobalEventSubscribers]) {
+    try {
+      sub.write(payload);
+    } catch {
+      mockGlobalEventSubscribers.delete(sub);
+    }
+  }
+}
+
+function broadcastMockRemoteUpdate() {
+  persistMockRemoteState();
+  broadcastMockGlobalEvent({
+    type: 'remote_access_updated',
+    status: buildMockRemotePayload(),
+  });
+}
+
+function buildMockRemotePayload() {
+  const { host, port, protocol, token, no_token, tls } = mockRemoteAccessState;
+  const q = !no_token && token ? `/?token=${encodeURIComponent(token)}` : '/';
+  const baseHosts = host === '0.0.0.0' ? MOCK_LAN_IPS : [host];
+  let urls: string[] = [];
+
+  if (protocol === 'http') {
+    urls = baseHosts.map((h) => `http://${h}:${port}${q}`);
+  } else if (tls.ready) {
+    if (tls.mode === 'acme' && tls.domain) {
+      urls = [`https://${tls.domain}:${port}${q}`];
+    } else if (tls.mode === 'custom' && tls.hosts.length > 0) {
+      urls = tls.hosts.map((h) => `https://${h}:${port}${q}`);
+    } else if (tls.mode === 'self_signed') {
+      urls = baseHosts.map((h) => `https://${h}:${port}${q}`);
+    }
+  }
+
+  return {
+    active: true,
+    host,
+    port,
+    protocol,
+    token: no_token ? '' : token,
+    no_token,
+    urls,
+    tls: {
+      ...tls,
+      provisioning: tls.provisioning
+        ? {
+            ...tls.provisioning,
+            logs: [...tls.provisioning.logs],
+            log_entries: [...(tls.provisioning.log_entries ?? [])],
+          }
+        : null,
+    },
+  };
+}
+
+function getProvisioningPlan(mode: MockTlsMode, host: string, domain: string, certPath: string, keyPath: string) {
+  const baseHosts = host === '0.0.0.0' ? MOCK_LAN_IPS : [host];
+  if (mode === 'acme') {
+    if (!domain || !domain.includes('.')) {
+      const errEntry = mockTlsEntry(
+        'remote.tlsErrInvalidDomain',
+        'Enter a valid public domain (e.g. ai.example.com); IP addresses or empty values are not allowed.',
+      );
+      const failLogEntry = mockTlsEntry('remote.tlsLogErrorLine', `[ERR] ${errEntry.text}`, {
+        level: 'error',
+        detail_entry: errEntry,
+      });
+      return {
+        target: domain || '(domain not set)',
+        targetKey: domain ? null : 'remote.tlsEmptyDomain',
+        failAt: 0,
+        failLogEntry,
+        failErrorEntry: errEntry,
+        steps: [
+          mockTlsEntry(
+            'remote.tlsLogAcmeInit',
+            "[01/05] Initializing Let's Encrypt domain certificate provisioning…",
+            { level: 'info' },
+          ),
+        ],
+        hosts: [] as string[],
+      };
+    }
+    if (domain.toLowerCase().includes('fail')) {
+      const errEntry = mockTlsEntry(
+        'remote.tlsErrAcmeFailed',
+        `ACME validation failed for ${domain}; check DNS records and port 80 connectivity, then retry.`,
+        { params: { domain } },
+      );
+      const failLogEntry = mockTlsEntry('remote.tlsLogErrorLine', `[ERR] ${errEntry.text}`, {
+        level: 'error',
+        detail_entry: errEntry,
+      });
+      return {
+        target: domain,
+        targetKey: null,
+        failAt: 2,
+        failLogEntry,
+        failErrorEntry: errEntry,
+        steps: [
+          mockTlsEntry(
+            'remote.tlsLogAcmeInit',
+            "[01/05] Initializing Let's Encrypt domain certificate provisioning…",
+            { level: 'info' },
+          ),
+          mockTlsEntry(
+            'remote.tlsLogAcmeAccount',
+            `[02/05] Fetching Let's Encrypt ACME directory and registering email-less account (${domain})…`,
+            { params: { domain }, level: 'info' },
+          ),
+          mockTlsEntry(
+            'remote.tlsLogAcmePort80',
+            '[03/05] Started temporary HTTP-01 challenge listener on port 80; waiting for CA verification…',
+            { level: 'info' },
+          ),
+        ],
+        hosts: [domain],
+      };
+    }
+    return {
+      target: domain,
+      targetKey: null,
+      failAt: -1,
+      failLogEntry: null as MockTlsTextEntry | null,
+      failErrorEntry: null as MockTlsTextEntry | null,
+      steps: [
+        mockTlsEntry(
+          'remote.tlsLogAcmeInit',
+          "[01/05] Initializing Let's Encrypt domain certificate provisioning…",
+          { level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogAcmeAccount',
+          `[02/05] Fetching Let's Encrypt ACME directory and registering email-less account (${domain})…`,
+          { params: { domain }, level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogAcmePort80',
+          '[03/05] Started temporary HTTP-01 challenge listener on port 80; waiting for CA verification…',
+          { level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogAcmeCsr',
+          `[04/05] Domain ownership verified; submitting CSR and downloading trusted certificate (${domain})…`,
+          { params: { domain }, level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogAcmeApply',
+          '[05/05] Certificate verified and saved to ~/.jeikcode/certs/acme/; applying HTTPS listener…',
+          { level: 'info' },
+        ),
+      ],
+      hosts: [domain],
+    };
+  }
+
+  if (mode === 'custom') {
+    if (!certPath || !keyPath) {
+      const errEntry = mockTlsEntry(
+        'remote.tlsErrCustomPathsMissing',
+        'Enter both certificate and private key file paths to parse the local certificate before showing access links.',
+      );
+      const failLogEntry = mockTlsEntry('remote.tlsLogErrorLine', `[ERR] ${errEntry.text}`, {
+        level: 'error',
+        detail_entry: errEntry,
+      });
+      return {
+        target: certPath || '(path not set)',
+        targetKey: certPath ? null : 'remote.tlsEmptyPath',
+        failAt: 0,
+        failLogEntry,
+        failErrorEntry: errEntry,
+        steps: [
+          mockTlsEntry(
+            'remote.tlsLogCustomInit',
+            '[01/03] Initializing custom local certificate parser…',
+            { level: 'info' },
+          ),
+        ],
+        hosts: [] as string[],
+      };
+    }
+    const hosts = ['custom-cert.example.com', '192.168.5.100'];
+    return {
+      target: certPath,
+      targetKey: null,
+      failAt: -1,
+      failLogEntry: null as MockTlsTextEntry | null,
+      failErrorEntry: null as MockTlsTextEntry | null,
+      steps: [
+        mockTlsEntry(
+          'remote.tlsLogCustomInit',
+          '[01/03] Initializing custom local certificate parser…',
+          { level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogCustomRead',
+          `[02/03] Reading and verifying PEM certificate (${certPath}) and private key (${keyPath})…`,
+          { params: { cert: certPath, key: keyPath }, level: 'info' },
+        ),
+        mockTlsEntry(
+          'remote.tlsLogCustomApply',
+          `[03/03] Certificate verified (hosts: ${hosts.join(', ')}); hot-reloading HTTPS listener…`,
+          { params: { hosts: hosts.join(', ') }, level: 'info' },
+        ),
+      ],
+      hosts,
+    };
+  }
+
+  const ipList = baseHosts.join(', ');
+  return {
+    target: ipList,
+    targetKey: null,
+    failAt: -1,
+    failLogEntry: null as MockTlsTextEntry | null,
+    failErrorEntry: null as MockTlsTextEntry | null,
+    steps: [
+      mockTlsEntry(
+        'remote.tlsLogSelfSignedInit',
+        '[01/04] Initializing LAN self-signed certificate provisioning…',
+        { level: 'info' },
+      ),
+      mockTlsEntry(
+        'remote.tlsLogSelfSignedCa',
+        `[02/04] Preparing local root CA and LAN SAN addresses (${ipList})…`,
+        { params: { ips: ipList }, level: 'info' },
+      ),
+      mockTlsEntry(
+        'remote.tlsLogSelfSignedSaved',
+        '[03/04] Issued ECDSA P-256 server certificate and saved to ~/.jeikcode/certs/self-signed/.',
+        { level: 'info' },
+      ),
+      mockTlsEntry(
+        'remote.tlsLogSelfSignedApply',
+        '[04/04] Certificate and private key verified; hot-reloading HTTPS listener…',
+        { level: 'info' },
+      ),
+    ],
+    hosts: baseHosts,
+  };
+}
+
+function startMockTlsProvisioning() {
+  clearMockTlsTimers();
+  const now = Date.now();
+  const { host, tls } = mockRemoteAccessState;
+  const plan = getProvisioningPlan(tls.mode, host, tls.domain, tls.cert_path, tls.key_path);
+  const jobId = `tls_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+  mockRemoteAccessState.tls = {
+    ...tls,
+    ready: false,
+    hosts: [],
+    error: undefined,
+    error_entry: null,
+    provisioning: {
+      job_id: jobId,
+      mode: tls.mode,
+      status: 'running',
+      target: plan.target,
+      target_key: plan.targetKey,
+      logs: [plan.steps[0].text],
+      log_entries: [plan.steps[0]],
+      started_at: now,
+      updated_at: now,
+      error: null,
+      error_entry: null,
+    },
+  };
+  broadcastMockRemoteUpdate();
+
+  if (plan.failAt === 0 && plan.failLogEntry && plan.failErrorEntry) {
+    const failLogEntry = plan.failLogEntry;
+    const failErrorEntry = plan.failErrorEntry;
+    const timer = setTimeout(() => {
+      const prov = mockRemoteAccessState.tls.provisioning;
+      if (!prov || prov.job_id !== jobId || prov.status !== 'running') return;
+      prov.logs.push(failLogEntry.text);
+      prov.log_entries.push(failLogEntry);
+      prov.status = 'failed';
+      prov.error = failErrorEntry.text;
+      prov.error_entry = failErrorEntry;
+      prov.updated_at = Date.now();
+      mockRemoteAccessState.tls.ready = false;
+      mockRemoteAccessState.tls.error = failErrorEntry.text;
+      mockRemoteAccessState.tls.error_entry = failErrorEntry;
+      broadcastMockRemoteUpdate();
+    }, 350);
+    mockTlsTimers.push(timer);
+    return buildMockRemotePayload();
+  }
+
+  plan.steps.slice(1).forEach((entry, offset) => {
+    const stepIndex = offset + 1;
+    const timer = setTimeout(() => {
+      const prov = mockRemoteAccessState.tls.provisioning;
+      if (!prov || prov.job_id !== jobId || prov.status !== 'running') return;
+      prov.logs.push(entry.text);
+      prov.log_entries.push(entry);
+      prov.updated_at = Date.now();
+
+      if (plan.failAt === stepIndex && plan.failLogEntry && plan.failErrorEntry) {
+        const failLogEntry = plan.failLogEntry;
+        const failErrorEntry = plan.failErrorEntry;
+        const errTimer = setTimeout(() => {
+          const cur = mockRemoteAccessState.tls.provisioning;
+          if (!cur || cur.job_id !== jobId || cur.status !== 'running') return;
+          cur.logs.push(failLogEntry.text);
+          cur.log_entries.push(failLogEntry);
+          cur.status = 'failed';
+          cur.error = failErrorEntry.text;
+          cur.error_entry = failErrorEntry;
+          cur.updated_at = Date.now();
+          mockRemoteAccessState.tls.ready = false;
+          mockRemoteAccessState.tls.error = failErrorEntry.text;
+          mockRemoteAccessState.tls.error_entry = failErrorEntry;
+          broadcastMockRemoteUpdate();
+        }, 450);
+        mockTlsTimers.push(errTimer);
+        broadcastMockRemoteUpdate();
+        return;
+      }
+
+      if (stepIndex === plan.steps.length - 1) {
+        const okEntry = mockTlsEntry(
+          'remote.tlsLogSucceeded',
+          '[OK] Certificate issued and verified successfully; persisted and active.',
+          { level: 'ok' },
+        );
+        prov.logs.push(okEntry.text);
+        prov.log_entries.push(okEntry);
+        prov.status = 'succeeded';
+        prov.error = null;
+        prov.error_entry = null;
+        mockRemoteAccessState.tls.ready = true;
+        mockRemoteAccessState.tls.error = undefined;
+        mockRemoteAccessState.tls.error_entry = null;
+        mockRemoteAccessState.tls.hosts = plan.hosts;
+      }
+      broadcastMockRemoteUpdate();
+    }, (offset + 1) * 650);
+    mockTlsTimers.push(timer);
+  });
+
+  return buildMockRemotePayload();
+}
+
+function cancelMockTlsProvisioning() {
+  clearMockTlsTimers();
+  const prov = mockRemoteAccessState.tls.provisioning;
+  if (prov && prov.status === 'running') {
+    const stopEntry = mockTlsEntry(
+      'remote.tlsLogStopped',
+      '[STOP] Certificate provisioning stopped by user.',
+      { level: 'stop' },
+    );
+    const errEntry = mockTlsEntry(
+      'remote.tlsErrStopped',
+      'Certificate provisioning stopped. Update settings or click Retry.',
+    );
+    prov.logs.push(stopEntry.text);
+    prov.log_entries.push(stopEntry);
+    prov.status = 'cancelled';
+    prov.error = errEntry.text;
+    prov.error_entry = errEntry;
+    prov.updated_at = Date.now();
+    mockRemoteAccessState.tls.ready = false;
+    mockRemoteAccessState.tls.error = errEntry.text;
+    mockRemoteAccessState.tls.error_entry = errEntry;
+  }
+  broadcastMockRemoteUpdate();
+  return buildMockRemotePayload();
+}
+
+function retryMockTlsProvisioning() {
+  mockRemoteAccessState.protocol = 'https';
+  return startMockTlsProvisioning();
+}
+
+function applyMockRemoteAccessUpdate(body: Record<string, any>) {
+  const host = typeof body.host === 'string' && body.host.trim() ? body.host.trim() : '0.0.0.0';
+  const port = Number(body.port) || 13461;
+  const noToken = Boolean(body.no_token);
+  const token = noToken
+    ? ''
+    : typeof body.token === 'string'
+      ? body.token
+      : mockRemoteAccessState.token;
+  const protocol: 'http' | 'https' = body.protocol === 'https' ? 'https' : 'http';
+  const tlsMode: MockTlsMode =
+    body.tls_mode === 'acme' || body.tls_mode === 'custom' ? body.tls_mode : 'self_signed';
+  const domain = typeof body.tls_domain === 'string' ? body.tls_domain.trim() : '';
+  const certPath = typeof body.tls_cert_path === 'string' ? body.tls_cert_path.trim() : '';
+  const keyPath = typeof body.tls_key_path === 'string' ? body.tls_key_path.trim() : '';
+
+  const prevTls = mockRemoteAccessState.tls;
+  const hostChanged = host !== mockRemoteAccessState.host;
+  const sameCertTarget =
+    prevTls.ready &&
+    prevTls.mode === tlsMode &&
+    prevTls.domain === domain &&
+    prevTls.cert_path === certPath &&
+    prevTls.key_path === keyPath &&
+    !(tlsMode === 'self_signed' && hostChanged);
+
+  mockRemoteAccessState.host = host;
+  mockRemoteAccessState.port = port;
+  mockRemoteAccessState.no_token = noToken;
+  mockRemoteAccessState.token = noToken ? '' : token;
+  mockRemoteAccessState.protocol = protocol;
+
+  if (protocol === 'http') {
+    clearMockTlsTimers();
+    mockRemoteAccessState.tls = {
+      ...prevTls,
+      ready: false,
+      error: undefined,
+      error_entry: null,
+    };
+    broadcastMockRemoteUpdate();
+    return buildMockRemotePayload();
+  }
+
+  mockRemoteAccessState.tls = {
+    mode: tlsMode,
+    ready: sameCertTarget,
+    domain,
+    cert_path: certPath,
+    key_path: keyPath,
+    hosts: sameCertTarget
+      ? tlsMode === 'self_signed'
+        ? host === '0.0.0.0'
+          ? MOCK_LAN_IPS
+          : [host]
+        : prevTls.hosts
+      : [],
+    error: undefined,
+    error_entry: null,
+    provisioning: prevTls.provisioning || null,
+  };
+
+  if (sameCertTarget) {
+    broadcastMockRemoteUpdate();
+    return buildMockRemotePayload();
+  }
+
+  return startMockTlsProvisioning();
+}
 
 function mockNow() {
   return Date.now();
@@ -234,7 +855,288 @@ export function mockApiPlugin(): Plugin {
     created_at: number;
     last_updated: number;
   }> = [];
+  const sidebarPinnedProjects: Record<string, number> = {};
+  const sidebarPinnedSessions: Record<string, number> = {};
+  const nextMockPinTs = (map: Record<string, number>) => {
+    const vals = Object.values(map);
+    const maxTs = vals.length > 0 ? Math.max(...vals) : 0;
+    return Math.max(Date.now(), maxTs + 1);
+  };
   const mockShowcaseNow = mockNow();
+  const complexRefactorTurn1Msgs: MockMsg[] = [
+    {
+      id: 'kd_u1',
+      role: 'user',
+      content:
+        '请帮我全面重构工作过程展示系统：引入「关键细节」与「完整过程」双模式开关，保证不破坏断线回放、搜索定位与跨端全局广播，并在改完后运行完整验证。',
+      created_at: mockShowcaseNow - 420000,
+    },
+    {
+      id: 'kd_t1_r1',
+      role: 'assistant',
+      reasoning:
+        '先排查当前消息渲染管线与状态同步链路，重点确认 `CanvasRecord[]` 分片结构、Search 定位引用 (`matchRefs`) 以及 `desktop-settings.json` 跨端广播事件格式。',
+      content: '',
+      created_at: mockShowcaseNow - 418000,
+      tool_calls: [
+        {
+          id: 'kd_c1',
+          name: 'read',
+          arguments: JSON.stringify({ path: 'webui/src/components/Chat.tsx', offset: 14700, limit: 180 }),
+          status: 'done',
+          started_at: mockShowcaseNow - 418000,
+          finished_at: mockShowcaseNow - 417860,
+          duration_ms: 140,
+          output: 'Loaded lines 14700..14880 of webui/src/components/Chat.tsx (6.4 KB).',
+        },
+        {
+          id: 'kd_c2',
+          name: 'grep',
+          arguments: JSON.stringify({ pattern: 'desktop_settings|GlobalWireEvent', path: 'crates/jeikcode-daemon/src' }),
+          status: 'done',
+          started_at: mockShowcaseNow - 417800,
+          finished_at: mockShowcaseNow - 417710,
+          duration_ms: 90,
+          output: 'crates/jeikcode-daemon/src/api_config.rs:1873: pub struct DesktopSettingsPayload\ncrates/jeikcode-daemon/src/lib.rs:5314: DesktopSettingsChanged { settings }',
+        },
+        {
+          id: 'kd_c3',
+          name: 'glob',
+          arguments: JSON.stringify({ pattern: 'webui/src/locales/*.ts', path: 'webui/src' }),
+          status: 'done',
+          started_at: mockShowcaseNow - 417680,
+          finished_at: mockShowcaseNow - 417620,
+          duration_ms: 60,
+          output: 'Matched 8 locale files: ar.ts, de.ts, es.ts, fr.ts, ja.ts, ko.ts, ru.ts, zh-TW.ts',
+        },
+        {
+          id: 'kd_c4',
+          name: 'code_explore',
+          arguments: JSON.stringify({ query: 'turn timer, lastInTurnSet, and AssistantMessageView footer actions', path: 'webui/src' }),
+          status: 'done',
+          started_at: mockShowcaseNow - 417600,
+          finished_at: mockShowcaseNow - 417050,
+          duration_ms: 550,
+          output: 'Mapped collectTurnAssistantEnds in webui/src/lib/turnTimer.ts and footer hooks in AssistantMessageView.tsx.',
+        },
+      ],
+    },
+    {
+      id: 'kd_t1_r2',
+      role: 'assistant',
+      reasoning:
+        '参考同类产品对过程组与整轮折叠的分层约束：确保普通正常结束的回合默折叠过程细节、保留实时动态与关键统计，而出错或等待交互时保持自动展开。同时并发派出子代理核对多语言字典和 CSS 浅深色主题一致性。',
+      content: '',
+      created_at: mockShowcaseNow - 416800,
+      tool_calls: [
+        {
+          id: 'kd_c5',
+          name: 'web_search',
+          arguments: JSON.stringify({ query: 'progressive disclosure chat reasoning tool call grouping UX', max_results: 4 }),
+          status: 'done',
+          started_at: mockShowcaseNow - 416800,
+          finished_at: mockShowcaseNow - 416450,
+          duration_ms: 350,
+          output: 'Top 4 design patterns collected: grouped step summary, live single-line detail shimmer, error auto-unfold, bounded inner scrollport.',
+        },
+        {
+          id: 'kd_c6',
+          name: 'web_fetch',
+          arguments: JSON.stringify({ url: 'https://example.com/guidelines/accessible-disclosure-patterns' }),
+          status: 'done',
+          started_at: mockShowcaseNow - 416400,
+          finished_at: mockShowcaseNow - 416120,
+          duration_ms: 280,
+          output: 'Verified aria-expanded toggle contracts and focus-preserving collapse transitions.',
+        },
+        {
+          id: 'kd_c7',
+          name: 'task',
+          arguments: JSON.stringify({
+            tasks: [
+              { description: '校验 11 种语言翻译键一致性', subagent_type: 'explore', prompt: '核对 zh/en/vi/zh-TW/ja/ko/ru/fr/es/de/ar 是否存在缺失或混写。' },
+              { description: '核对浅色与深色主题样式', subagent_type: 'explore', prompt: '检查 .process-group-toggle 与 .process-group-body 的对比度与限高滚动。' },
+              { description: '补充过程投影单测矩阵', subagent_type: 'worker', prompt: '在 processDisplay.test.ts 覆盖多轮合并、错误豁免、搜索自动展开。' },
+            ],
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 416000,
+          finished_at: mockShowcaseNow - 412900,
+          duration_ms: 3100,
+          output: 'All 3 parallel subtasks finished: 11 locales aligned, light/dark CSS tokens verified, unit test matrix green.',
+        },
+      ],
+    },
+    {
+      id: 'kd_t1_r3',
+      role: 'assistant',
+      reasoning:
+        '开始落盘纯前端 Turn 投影器 `processDisplay.ts`、`TurnProcessCard.tsx` 组件以及 `desktop-settings` 的轻量全局字段同步，并紧接着运行类型检查与测试套件。',
+      content: '',
+      created_at: mockShowcaseNow - 412500,
+      tool_calls: [
+        {
+          id: 'kd_c8',
+          name: 'write',
+          arguments: JSON.stringify({
+            path: 'webui/src/lib/processDisplay.ts',
+            content: 'export function projectTimelineForKeyDetails(visibleMessages, opts) {\n  // Pure frontend projection preserving CanvasRecord identity and search indices\n  return buildSegments(visibleMessages, opts);\n}\n',
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 412400,
+          finished_at: mockShowcaseNow - 412150,
+          duration_ms: 250,
+          output: 'Wrote 286 lines to webui/src/lib/processDisplay.ts.',
+        },
+        {
+          id: 'kd_c9',
+          name: 'edit',
+          arguments: JSON.stringify({
+            path: 'webui/src/components/Chat.tsx',
+            old_string: 'return visibleMessages.map(({ msg, origIdx }, idx) => {\n  return <AssistantMessageView msg={msg} />;',
+            new_string: 'if (projectedTimeline) {\n  return projectedTimeline.map((item) => item.kind === "assistant_turn"\n    ? <TurnKeyDetailsView segment={item} />\n    : renderRow(item));\n}',
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 412000,
+          finished_at: mockShowcaseNow - 411700,
+          duration_ms: 300,
+          output: 'Updated webui/src/components/Chat.tsx (1 replacement).',
+        },
+        {
+          id: 'kd_c10',
+          name: 'edit',
+          arguments: JSON.stringify({
+            path: 'crates/jeikcode-daemon/src/api_config.rs',
+            old_string: 'pub agent_global_mode: String,\n}',
+            new_string: 'pub agent_global_mode: String,\n    #[serde(default = "default_process_display_mode")]\n    pub process_display_mode: String,\n}',
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 411600,
+          finished_at: mockShowcaseNow - 411380,
+          duration_ms: 220,
+          output: 'Updated crates/jeikcode-daemon/src/api_config.rs (1 replacement).',
+        },
+        {
+          id: 'kd_c11',
+          name: 'run_command',
+          arguments: JSON.stringify({
+            summary: '执行 TypeScript 校验、单元测试与前端生产构建',
+            command: 'cd webui && node --test src/lib/processDisplay.test.ts src/i18n.test.mjs && npm run build',
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 411200,
+          finished_at: mockShowcaseNow - 404600,
+          duration_ms: 6600,
+          output: '✔ 24 tests passed (0 failed)\n✓ tsc --noEmit passed\n✓ vite build completed in 2.41s',
+        },
+        {
+          id: 'kd_c12',
+          name: 'todo_write',
+          arguments: JSON.stringify({
+            plan: [
+              { content: '梳理 CanvasRecord 纯前端折叠与搜索定位边界', status: 'completed' },
+              { content: '接入 desktop-settings 全局持久化和跨实例事件广播', status: 'completed' },
+              { content: '实现关键细节胶囊摘要、限高展开与异常豁免逻辑', status: 'completed' },
+              { content: '补齐 11 种语言词典并通过构建与单测验证', status: 'completed' },
+            ],
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 404400,
+          finished_at: mockShowcaseNow - 404350,
+          duration_ms: 50,
+          output: 'Todo list updated (4/4 completed).',
+        },
+      ],
+    },
+    {
+      id: 'kd_t1_r4',
+      role: 'assistant',
+      reasoning: '确认所有检查均已通过且构建产物无报错，整理最终结果给用户。',
+      content:
+        '已完成**「关键细节 / 完整过程」双模式展示**与全局同步改造。\n\n### 核心改动说明\n1. **零协议侵入的纯前端视图投影**：[processDisplay.ts](file:///E:/code/jeikcode/webui/src/lib/processDisplay.ts) 与 [TurnProcessCard.tsx](file:///E:/code/jeikcode/webui/src/components/chat/TurnProcessCard.tsx) 直接基于现有画布消息聚合，不修改任何服务端流式消息或历史数据结构。\n2. **智能收纳与异常直出**：正常完成的回合将思考过程与工具组折叠为紧凑摘要栏（含类目汇总与 `+N -M` 变更统计）；遇到报错、中断、待审批或 Ctrl+F 搜索命中时自动保持展开。\n3. **全局设置与异地广播**：在系统设置的 `desktop-settings` 中增加 `process_display_mode`，一处保存即可跨桌面端与异地浏览器即时热切换。\n\n> 💡 你可以点击上方折叠栏展开查看刚才 4 轮共 12 个步骤、思考与 Diff；或者打开右上角齿轮 **系统设置 → 过程展示** 切换回「完整过程」实时对比。',
+      created_at: mockShowcaseNow - 403500,
+      elapsed_ms: 14500,
+    },
+    {
+      id: 'kd_u2',
+      role: 'user',
+      content: '顺便把中间有阶段进度回复、以及冷启动首帧防闪烁也做一次交叉验证，给我最终可合并报告。',
+      created_at: mockShowcaseNow - 180000,
+    },
+    {
+      id: 'kd_t2_r1',
+      role: 'assistant',
+      reasoning: '检查当一轮内部存在模型阶段文字输出时，前后两个过程组是否会在 Turn 级别正确收敛并在展开时按因果顺序恢复原位。',
+      content: '',
+      created_at: mockShowcaseNow - 178500,
+      tool_calls: [
+        {
+          id: 'kd_c21',
+          name: 'read',
+          arguments: JSON.stringify({ path: 'crates/jeikcode-daemon/src/lib.rs', offset: 11975, limit: 90 }),
+          status: 'done',
+          started_at: mockShowcaseNow - 178500,
+          finished_at: mockShowcaseNow - 178380,
+          duration_ms: 120,
+          output: 'Confirmed BootstrapResponse now includes desktop_settings for zero-flicker cold start.',
+        },
+        {
+          id: 'kd_c22',
+          name: 'grep',
+          arguments: JSON.stringify({ pattern: 'desktop_settings_changed|invalidateBootstrapCache', path: 'webui/src' }),
+          status: 'done',
+          started_at: mockShowcaseNow - 178300,
+          finished_at: mockShowcaseNow - 178220,
+          duration_ms: 80,
+          output: 'Verified global event propagation in app.tsx, settings.tsx, and SystemSettingsDialog.tsx.',
+        },
+      ],
+    },
+    {
+      id: 'kd_t2_r2',
+      role: 'assistant',
+      content: '第一阶段核查已完成：冷启动 `/api/bootstrap` 与跨端广播链路均对齐，接下来执行多线程并发写入及构建验证。',
+      created_at: mockShowcaseNow - 176500,
+      tool_calls: [
+        {
+          id: 'kd_c23',
+          name: 'edit',
+          arguments: JSON.stringify({
+            path: 'webui/src/app.tsx',
+            old_string: 'if (event.type === "mode_global") {',
+            new_string: 'if (event.type === "desktop_settings") {\n  invalidateBootstrapCache();\n  return;\n}\nif (event.type === "mode_global") {',
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 176000,
+          finished_at: mockShowcaseNow - 175800,
+          duration_ms: 200,
+          output: 'Added bootstrap cache invalidation on desktop_settings broadcast.',
+        },
+        {
+          id: 'kd_c24',
+          name: 'run_command',
+          arguments: JSON.stringify({
+            summary: '运行 Rust 与 WebUI 交叉回归检查',
+            command: 'cargo test -p jeikcode-daemon desktop_settings && npm run build',
+          }),
+          status: 'done',
+          started_at: mockShowcaseNow - 175600,
+          finished_at: mockShowcaseNow - 170200,
+          duration_ms: 5400,
+          output: 'test tests::desktop_settings_process_display_mode_round_trip ... ok\n5 passed, 0 failed.',
+        },
+      ],
+    },
+    {
+      id: 'kd_t2_r3',
+      role: 'assistant',
+      reasoning: '整理最终验收指标与各场景对比。',
+      content:
+        '交叉验证全部通过！\n\n| 验证项 | 关键细节模式表现 | 完整过程模式表现 |\n|---|---|---|\n| 纯工具多轮聚合 | 顶部折叠为 1 条核心过程摘要，附带 `+N -M` 与步骤数 | 全量思考块与各轮工具逐行平铺 |\n| 含阶段汇报的长轮次 | 外层自动收起全部过程组，点击顶栏按因果顺序逐段展开 | 过程行与阶段汇报穿插平铺 |\n| 冷启动与异地刷新 | `/api/bootstrap` 首帧即直出设置，零闪跳切换 | 首帧直出平铺全量视角 |\n\n> 💬 **试试发送一条新消息**：Mock 服务器还会为你实时演示 **「运行中单行闪烁状态 → 完成后自动收敛」** 的动态效果（发送包含 `失败` 的消息还可演示报错自动豁免展开）。',
+      created_at: mockShowcaseNow - 168000,
+      elapsed_ms: 10500,
+    },
+  ];
   const showcaseTools: MockToolCall[] = [
     {
       id: 'mock_read',
@@ -448,8 +1350,17 @@ export function mockApiPlugin(): Plugin {
 
   const mockSessions: MockSession[] = [
     {
+      id: 'sess_key_details_showcase',
+      name: '全链路重构与关键细节收纳演示',
+      working_dir: 'E:/code/jeikcode',
+      project_hash: 'proj_jeikcode',
+      created_at: mockShowcaseNow - 420000,
+      updated_at: mockShowcaseNow,
+      messages: complexRefactorTurn1Msgs,
+    },
+    {
       id: 'sess_tool_showcase',
-      name: '工具行参数展示',
+      name: '工具行参数展示（含异常与运行态）',
       working_dir: 'E:/code/jeikcode',
       project_hash: 'proj_jeikcode',
       created_at: mockShowcaseNow - 600000,
@@ -524,11 +1435,48 @@ export function mockApiPlugin(): Plugin {
     message_count: s.messages.length,
   });
 
+  const expandSessionMessages = (rawMsgs: MockMsg[]) => {
+    const out: any[] = [];
+    for (const m of rawMsgs) {
+      out.push({
+        ...(m.id ? { id: m.id } : {}),
+        role: m.role,
+        content: m.content,
+        created_at: m.created_at,
+        ...(m.reasoning ? { reasoning: m.reasoning } : {}),
+        ...(m.elapsed_ms != null ? { elapsed_ms: m.elapsed_ms } : {}),
+        ...(m.switch_to ? { switch_to: m.switch_to } : {}),
+        ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
+      });
+      if (m.role === 'assistant' && m.tool_calls) {
+        for (const tc of m.tool_calls) {
+          if (tc.output !== undefined && tc.status !== 'running') {
+            out.push({
+              role: 'tool',
+              content: tc.output,
+              tool_result: {
+                call_id: tc.id,
+                success: tc.status !== 'error' && tc.status !== 'incomplete',
+                summary: tc.output,
+                status: tc.status ?? 'done',
+                ...(tc.duration_ms != null ? { duration_ms: tc.duration_ms } : {}),
+                ...(tc.started_at != null ? { started_at: tc.started_at } : {}),
+                ...(tc.finished_at != null ? { finished_at: tc.finished_at } : {}),
+                ...(tc.switch_ms != null ? { switch_ms: tc.switch_ms } : {}),
+              },
+            });
+          }
+        }
+      }
+    }
+    return out;
+  };
+
   const toDetail = (s: MockSession, search: URLSearchParams) => {
     const tail = search.get('tail') ? Number(search.get('tail')) : undefined;
     const offsetQ = search.get('offset') ? Number(search.get('offset')) : undefined;
     const limitQ = search.get('limit') ? Number(search.get('limit')) : undefined;
-    const all = s.messages;
+    const all = expandSessionMessages(s.messages);
     let offset = 0;
     let slice = all;
     if (Number.isFinite(offsetQ) && Number.isFinite(limitQ)) {
@@ -539,7 +1487,7 @@ export function mockApiPlugin(): Plugin {
       slice = all.slice(offset);
     }
     const turns = all
-      .map((m, index) => (m.role === 'user' ? { index, text: m.content.slice(0, 80) } : null))
+      .map((m, index) => (m.role === 'user' ? { index, text: String(m.content || '').slice(0, 80) } : null))
       .filter((t): t is { index: number; text: string } => t != null)
       .map((t, i) => ({ ...t, ordinal: i + 1 }));
     return {
@@ -555,6 +1503,13 @@ export function mockApiPlugin(): Plugin {
       project_hash: s.project_hash,
     };
   };
+
+  const mockProjects = [
+    { hash: 'proj_jeikcode', name: 'jeikcode', working_dir: 'E:/code/jeikcode', session_count: 87 },
+    { hash: 'proj_antigravity', name: 'Antigravity-Engine', working_dir: 'E:/code/Antigravity', session_count: 117 },
+    { hash: 'proj_admin', name: 'Administrator-Tools', working_dir: 'E:/code/Administrator', session_count: 5 },
+    { hash: 'proj_fetch', name: 'Jeik-Web-Fetch', working_dir: 'E:/code/Jeik-Web-Fetch', session_count: 2 },
+  ];
 
   const findSession = (id: string) => mockSessions.find((s) => s.id === id);
 
@@ -659,9 +1614,18 @@ export function mockApiPlugin(): Plugin {
           pathname.startsWith('/terminal/') ||
           pathname.startsWith('/git/') ||
           pathname.startsWith('/chat/') ||
+          pathname === '/mcp' ||
+          pathname.startsWith('/mcp/') ||
+          pathname.startsWith('/skills/') ||
+          pathname.startsWith('/prompts/') ||
+          pathname.startsWith('/system/') ||
+          pathname.startsWith('/live/') ||
+          pathname.startsWith('/capabilities') ||
+          pathname === '/bootstrap' ||
           pathname === '/events' ||
           pathname === '/health' ||
           pathname === '/config' ||
+          pathname === '/config/reload' ||
           pathname === '/models' ||
           pathname === '/skills';
 
@@ -719,15 +1683,19 @@ export function mockApiPlugin(): Plugin {
           res.setHeader('Cache-Control', 'no-cache');
           res.setHeader('Connection', 'keep-alive');
           res.write(':ok\n\n');
+          res.write('data: {"type":"sync"}\n\n');
+          mockGlobalEventSubscribers.add(res);
           const heartbeat = setInterval(() => {
             try {
               res.write(':ping\n\n');
             } catch {
               clearInterval(heartbeat);
+              mockGlobalEventSubscribers.delete(res);
             }
           }, 15000);
           req.on('close', () => {
             clearInterval(heartbeat);
+            mockGlobalEventSubscribers.delete(res);
           });
           return;
         }
@@ -736,8 +1704,81 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/health') {
           return sendJson({
             status: 'ok',
-            version: '7.1.53-beta.3',
+            version: '7.5.6-beta.7',
+            service: 'jeikcode-daemon',
             working_dir: 'E:/code/jeikcode',
+          });
+        }
+
+        // Bootstrap aggregate snapshot
+        if (pathname === '/bootstrap') {
+          return sendJson({
+            project: {
+              working_dir: 'E:/code/jeikcode',
+              previous_dir: null,
+              recent_dirs: ['E:/code/jeikcode'],
+              name: 'jeikcode',
+              project_hash: 'proj_jeikcode',
+            },
+            projects: mockProjects,
+            sessions: mockSessions.map(toMeta),
+            sidebar: {
+              hidden: [...sidebarHidden],
+              pinned: sidebarPinned,
+              pinned_projects: sidebarPinnedProjects,
+              pinned_sessions: sidebarPinnedSessions,
+            },
+            active_chat_ids: Array.from(runningChats),
+            runtime_sessions: [],
+            approval_mode: { ok: true, mode: 'build', global: false },
+            desktop_settings: mockSettingsStore.desktopSettings,
+            models: [
+              {
+                id: 'gemini-2.5-pro',
+                name: 'gemini-2.5-pro',
+                provider: 'gemini-2.5-pro',
+                type: 'gemini',
+                supports_vision: true,
+                context_window: 1000000,
+                max_output_tokens: 65536,
+                effort_applicable: true,
+                reasoning_effort: 'high',
+                reasoning_levels: ['off', 'low', 'medium', 'high'],
+                is_default: true,
+              },
+              {
+                id: 'claude-3-7-sonnet',
+                name: 'claude-3-7-sonnet',
+                provider: 'claude-3-7-sonnet',
+                type: 'anthropic',
+                supports_vision: true,
+                context_window: 200000,
+                max_output_tokens: 64000,
+                effort_applicable: true,
+                reasoning_effort: 'medium',
+                reasoning_levels: ['low', 'medium', 'high'],
+              },
+              {
+                id: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                provider: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                type: 'openai',
+                supports_vision: true,
+                context_window: 1000000,
+                max_output_tokens: 65536,
+                effort_applicable: true,
+                reasoning_effort: 'max',
+                reasoning_levels: ['off', 'low', 'medium', 'high', 'max'],
+              },
+            ],
+            health: {
+              status: 'ok',
+              version: '7.5.6-beta.7',
+              service: 'jeikcode-daemon',
+              binary_hash: 'mock-dev',
+              instance_id: 'mock-daemon-1',
+            },
           });
         }
 
@@ -778,6 +1819,18 @@ export function mockApiPlugin(): Plugin {
                 context_window: 200000,
                 max_output_tokens: 100000,
                 reasoning_effort: 'high',
+                account: 'openai-default',
+              },
+              {
+                name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                model_id: 'deepseek-v4.1-flash-0820-preview',
+                type: 'openai',
+                base_url: 'https://api.openai.com/v1',
+                context_window: 1000000,
+                max_output_tokens: 65536,
+                supports_vision: true,
+                reasoning_effort: 'max',
                 account: 'openai-default',
               },
             ],
@@ -845,30 +1898,288 @@ export function mockApiPlugin(): Plugin {
               reasoning_effort: 'high',
               reasoning_levels: ['low', 'medium', 'high'],
             },
+            {
+              id: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              provider: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              account: 'openai-default',
+              type: 'openai',
+              supports_vision: true,
+              context_window: 1000000,
+              max_output_tokens: 65536,
+              effort_applicable: true,
+              reasoning_effort: 'max',
+              reasoning_levels: ['off', 'low', 'medium', 'high', 'max'],
+            },
           ]);
         }
 
         // Skills
         if (pathname === '/skills') {
-          return sendJson([
-            { name: 'review', description: '审核代码变更与 Git Diff' },
-            { name: 'explain', description: '详细解释选中的代码或实现逻辑' },
-            { name: 'test', description: '运行单元测试并排查失败' },
-          ]);
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson(mockSettingsStore.getSkillsList(wd));
         }
 
-        // MCP status
-        if (pathname === '/mcp/status') {
-          return sendJson({
-            servers: [
-              { name: 'filesystem', status: 'running', tools: 4 },
-              { name: 'git', status: 'running', tools: 6 },
-              { name: 'web-search', status: 'running', tools: 2 },
-            ],
+        if (pathname === '/config/reload' && req.method === 'POST') {
+          broadcastMockGlobalEvent({ type: 'config_reloaded' });
+          broadcastMockGlobalEvent({ type: 'capabilities_changed' });
+          return sendJson({ ok: true });
+        }
+
+        // Capabilities & MCP & Skills & Prompts Config (Visual Settings Mock)
+        if (pathname === '/capabilities') {
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson(mockSettingsStore.getCapabilities(wd));
+        }
+
+        if (pathname === '/capabilities/toggle' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            const resBody = mockSettingsStore.toggleCapability(body);
+            broadcastMockGlobalEvent({
+              type: 'capabilities_changed',
+              ...(body?.scope === 'project' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+            });
+            sendJson(resBody, resBody.ok ? 200 : 400);
           });
+          return;
         }
 
-        const sidebarView = () => ({ hidden: [...sidebarHidden], pinned: sidebarPinned });
+        if (pathname === '/mcp/status') {
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          const scope = parsedUrl.searchParams.get('scope') || undefined;
+          return sendJson(mockSettingsStore.getMcpStatusPayload(wd, scope));
+        }
+
+        if (pathname === '/mcp/stamp') {
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson({ stamp: mockSettingsStore.getMcpStamp(scope, wd) });
+        }
+
+        if (pathname === '/mcp/reload' && req.method === 'POST') {
+          void readJsonBody(req).catch(() => ({})).then((body: any) => {
+            const wd = typeof body?.working_dir === 'string' && body.working_dir.trim()
+              ? body.working_dir.trim()
+              : parsedUrl.searchParams.get('working_dir') || undefined;
+            broadcastMockGlobalEvent({ type: 'capabilities_changed', ...(wd ? { working_dir: wd } : {}) });
+            sendJson({ ok: true, status: 'reloading', runtime_reloaded: true, deferred: false });
+          });
+          return;
+        }
+
+        if (pathname === '/live/provider' && req.method === 'POST') {
+          void readJsonBody(req).catch(() => ({})).then((body: any) => {
+            sendJson({ ok: true, provider: body?.provider || 'gemini-2.5-pro' });
+          });
+          return;
+        }
+
+        if (pathname === '/live/reasoning_effort' && req.method === 'POST') {
+          void readJsonBody(req).catch(() => ({})).then(() => {
+            sendJson({ ok: true });
+          });
+          return;
+        }
+
+        if (pathname === '/live/mcp/trust' && req.method === 'POST') {
+          void readJsonBody(req).catch(() => ({})).then((body: any) => {
+            const wd = typeof body?.working_dir === 'string' && body.working_dir.trim()
+              ? body.working_dir.trim()
+              : parsedUrl.searchParams.get('working_dir') || undefined;
+            broadcastMockGlobalEvent({ type: 'capabilities_changed', ...(wd ? { working_dir: wd } : {}) });
+            sendJson({ ok: true, trusted: true, reloaded: true, deferred: false });
+          });
+          return;
+        }
+
+        if (pathname === '/mcp/config') {
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          const defRaw = parsedUrl.searchParams.get('defaults');
+          const defaults = defRaw === '1' || defRaw === 'true';
+          if (req.method === 'PUT') {
+            void readJsonBody(req).then((body) => {
+              const out = mockSettingsStore.saveMcpConfig(body);
+              if (out.ok) {
+                const effScope = body?.scope === 'workspace' ? 'workspace' : 'global';
+                broadcastMockGlobalEvent({
+                  type: 'capabilities_changed',
+                  ...(effScope === 'workspace' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+                });
+              }
+              sendJson(out, out.ok ? 200 : 400);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.getMcpConfig(scope, wd, defaults));
+        }
+
+        if (pathname === '/skills/stamp') {
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson({ stamp: mockSettingsStore.getSkillsStamp(scope, wd) });
+        }
+
+        if (pathname === '/skills/config') {
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          const defRaw = parsedUrl.searchParams.get('defaults');
+          const defaults = defRaw === '1' || defRaw === 'true';
+          if (req.method === 'PUT') {
+            void readJsonBody(req).then((body) => {
+              const out = mockSettingsStore.saveSkillsConfig(body);
+              if (out.ok) {
+                const effScope = body?.scope === 'workspace' ? 'workspace' : 'global';
+                broadcastMockGlobalEvent({
+                  type: 'capabilities_changed',
+                  ...(effScope === 'workspace' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+                });
+              }
+              sendJson(out, out.ok ? 200 : 400);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.getSkillsConfig(scope, wd, defaults));
+        }
+
+        if (pathname === '/skills/file' && (req.method === 'PUT' || req.method === 'POST' || req.method === 'DELETE')) {
+          void readJsonBody(req).then((body) => {
+            const out = req.method === 'DELETE'
+              ? mockSettingsStore.deleteSkillFile(body)
+              : mockSettingsStore.saveSkillFile(req.method === 'POST', body);
+            if (out.ok) {
+              broadcastMockGlobalEvent({
+                type: 'capabilities_changed',
+                ...(body?.scope === 'workspace' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+              });
+            }
+            sendJson(out, (out as any).conflict ? 409 : out.ok ? 200 : 400);
+          });
+          return;
+        }
+
+        if (pathname === '/skills/import' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            let content: string | undefined;
+            try {
+              const srcDir = String(body?.source_dir || '').trim();
+              if (srcDir) {
+                const candidate = path.join(srcDir, 'SKILL.md');
+                if (fs.existsSync(candidate)) {
+                  content = fs.readFileSync(candidate, 'utf8');
+                }
+              }
+            } catch {
+              /* ignore disk read errors in mock mode */
+            }
+            const out = mockSettingsStore.importSkillPackage({
+              ...body,
+              content,
+            });
+            if (out.ok) {
+              broadcastMockGlobalEvent({
+                type: 'capabilities_changed',
+                ...(body?.scope === 'workspace' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+              });
+            }
+            sendJson(out, out.conflict ? 409 : out.ok ? 200 : 400);
+          });
+          return;
+        }
+
+        if (pathname === '/prompts/config') {
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          const defRaw = parsedUrl.searchParams.get('defaults');
+          const defaults = defRaw === '1' || defRaw === 'true';
+          if (req.method === 'PUT') {
+            void readJsonBody(req).then((body) => {
+              const out = mockSettingsStore.savePromptsConfig(body);
+              if (out.ok) {
+                broadcastMockGlobalEvent({
+                  type: 'prompts_changed',
+                  scope: body?.scope === 'workspace' ? 'workspace' : 'global',
+                  working_dir: body?.working_dir,
+                });
+              }
+              sendJson(out, out.ok ? 200 : 400);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.getPromptsConfig(scope, wd, defaults));
+        }
+
+        if (pathname === '/prompts/stamp') {
+          const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson({ stamp: mockSettingsStore.getPromptsStamp(scope, wd) });
+        }
+
+        if (pathname === '/config/upgrade-diffs') {
+          return sendJson(mockSettingsStore.getUpgradeDiffs());
+        }
+
+        if (pathname === '/config/apply-diffs' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            const count = Array.isArray(body?.selected_paths) ? body.selected_paths.length : 0;
+            sendJson({ success: true, applied_count: count });
+          });
+          return;
+        }
+
+        if (pathname === '/config/dismiss-diffs' && req.method === 'POST') {
+          return sendJson({ success: true });
+        }
+
+        if (pathname === '/system/desktop-settings') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              mockSettingsStore.desktopSettings = {
+                ...mockSettingsStore.desktopSettings,
+                ...body,
+              };
+              broadcastMockGlobalEvent({
+                type: 'desktop_settings',
+                settings: mockSettingsStore.desktopSettings,
+              });
+              sendJson({ ok: true, settings: mockSettingsStore.desktopSettings });
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.desktopSettings);
+        }
+
+        if (pathname === '/terminal-cli/status') {
+          return sendJson(mockSettingsStore.getTerminalCliStatus());
+        }
+
+        if (pathname === '/terminal-cli/repair' && req.method === 'POST') {
+          return sendJson(mockSettingsStore.repairTerminalPath());
+        }
+
+        if (pathname === '/terminal-cli/install' && req.method === 'POST') {
+          return sendJson(mockSettingsStore.repairTerminalPath());
+        }
+
+        if (pathname === '/terminal-cli/scenario' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            sendJson(mockSettingsStore.setTerminalMockScenario(body?.scenario));
+          });
+          return;
+        }
+
+        const sidebarView = () => ({
+          hidden: [...sidebarHidden],
+          pinned: sidebarPinned,
+          pinned_projects: { ...sidebarPinnedProjects },
+          pinned_sessions: { ...sidebarPinnedSessions },
+        });
+        const emitSidebarView = () => {
+          const view = sidebarView();
+          broadcastMockGlobalEvent({ type: 'sidebar_projects', ...view });
+          return view;
+        };
 
         if (pathname === '/projects/sidebar') {
           return sendJson(sidebarView());
@@ -876,7 +2187,7 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/projects/sidebar/hide') {
           void readJsonBody(req).then((body) => {
             if (typeof body.hash === 'string' && body.hash) sidebarHidden.add(body.hash);
-            sendJson(sidebarView());
+            sendJson(emitSidebarView());
           });
           return;
         }
@@ -896,6 +2207,7 @@ export function mockApiPlugin(): Plugin {
                 last_updated: mockNow(),
               });
             }
+            emitSidebarView();
             sendJson(sidebarPinned.find((p) => p.hash === hash));
           });
           return;
@@ -903,39 +2215,48 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/projects/sidebar/reveal') {
           void readJsonBody(req).then((body) => {
             if (typeof body.hash === 'string' && body.hash) sidebarHidden.delete(body.hash);
-            sendJson(sidebarView());
+            sendJson(emitSidebarView());
+          });
+          return;
+        }
+        if (pathname === '/projects/sidebar/pin-project') {
+          void readJsonBody(req).then((body) => {
+            const hash = typeof body.hash === 'string' ? body.hash.trim() : '';
+            if (!hash) {
+              return sendJson({ error: 'project hash is required' }, 400);
+            }
+            if (body.pinned) {
+              if (!sidebarPinnedProjects[hash]) {
+                sidebarPinnedProjects[hash] = nextMockPinTs(sidebarPinnedProjects);
+              }
+            } else {
+              delete sidebarPinnedProjects[hash];
+            }
+            sendJson(emitSidebarView());
+          });
+          return;
+        }
+        if (pathname === '/projects/sidebar/pin-session') {
+          void readJsonBody(req).then((body) => {
+            const sessionId = typeof body.session_id === 'string' ? body.session_id.trim() : '';
+            if (!sessionId) {
+              return sendJson({ error: 'session_id is required' }, 400);
+            }
+            if (body.pinned) {
+              if (!sidebarPinnedSessions[sessionId]) {
+                sidebarPinnedSessions[sessionId] = nextMockPinTs(sidebarPinnedSessions);
+              }
+            } else {
+              delete sidebarPinnedSessions[sessionId];
+            }
+            sendJson(emitSidebarView());
           });
           return;
         }
 
         // Projects
         if (pathname === '/projects') {
-          return sendJson([
-            {
-              hash: 'proj_jeikcode',
-              name: 'jeikcode',
-              working_dir: 'E:/code/jeikcode',
-              session_count: 87,
-            },
-            {
-              hash: 'proj_antigravity',
-              name: 'Antigravity-Engine',
-              working_dir: 'E:/code/Antigravity',
-              session_count: 117,
-            },
-            {
-              hash: 'proj_admin',
-              name: 'Administrator-Tools',
-              working_dir: 'E:/code/Administrator',
-              session_count: 5,
-            },
-            {
-              hash: 'proj_fetch',
-              name: 'Jeik-Web-Fetch',
-              working_dir: 'E:/code/Jeik-Web-Fetch',
-              session_count: 2,
-            },
-          ]);
+          return sendJson(mockProjects);
         }
 
         // Current Project
@@ -1040,6 +2361,215 @@ export function mockApiPlugin(): Plugin {
         }
 
         {
+          const forkMatch = pathname.match(/^\/projects\/([^/]+)\/sessions\/([^/]+)\/fork$/);
+          if (forkMatch && req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              const source = findSession(decodeURIComponent(forkMatch[2]));
+              if (!source) {
+                res.statusCode = 404;
+                res.end();
+                return;
+              }
+              const expandForMatch = (msgs: MockMsg[]) => {
+                const out: Array<{ rawIdx: number; role: string; text: string; reasoning: string; id?: string }> = [];
+                msgs.forEach((m, rawIdx) => {
+                  out.push({
+                    rawIdx,
+                    id: m.id,
+                    role: m.role,
+                    text: String(m.content || ''),
+                    reasoning: String(m.reasoning || ''),
+                  });
+                  if (m.role === 'assistant' && m.tool_calls) {
+                    for (const tc of m.tool_calls) {
+                      if (tc.output !== undefined && tc.status !== 'running') {
+                        out.push({
+                          rawIdx,
+                          role: 'tool',
+                          text: String(tc.output || ''),
+                          reasoning: '',
+                        });
+                      }
+                    }
+                  }
+                });
+                return out;
+              };
+              const resolveMockForkKeepCount = (): number => {
+                const rawMsgs = source.messages;
+                if (rawMsgs.length === 0) return 0;
+                const hasExplicitTarget =
+                  typeof body.target_index === 'number' ||
+                  (typeof body.target_message_id === 'string' && body.target_message_id.trim().length > 0);
+                if (!hasExplicitTarget) {
+                  let rawIdx = rawMsgs.length - 1;
+                  if (body.exclude_active_reply) {
+                    const lastUserIdx = rawMsgs.map((m) => m.role).lastIndexOf('user');
+                    const lastMsg = rawMsgs[rawMsgs.length - 1];
+                    const activeReply =
+                      runningChats.has(source.id) ||
+                      (lastMsg &&
+                        ((lastMsg.role !== 'user' && lastMsg.role !== 'assistant') ||
+                          (lastMsg.role === 'assistant' &&
+                            Array.isArray(lastMsg.tool_calls) &&
+                            lastMsg.tool_calls.some((tc) => tc.status === 'running'))));
+                    if (activeReply && lastUserIdx >= 0) {
+                      rawIdx = lastUserIdx;
+                    }
+                  }
+                  return Math.max(0, Math.min(rawMsgs.length, rawIdx + 1));
+                }
+
+                const expanded = expandForMatch(rawMsgs);
+                const msgId = typeof body.target_message_id === 'string' ? body.target_message_id.trim() : '';
+                const expectedRole = typeof body.expected_role === 'string' ? body.expected_role.trim() : '';
+                const expectedText = typeof body.expected_text === 'string' ? body.expected_text.trim() : '';
+                const targetExpIdx =
+                  typeof body.target_index === 'number' ? body.target_index : expanded.length - 1;
+
+                let matchedRawIdx: number | null = null;
+                if (msgId) {
+                  const byId = rawMsgs.findIndex((m) => m.id === msgId);
+                  if (byId >= 0) matchedRawIdx = byId;
+                }
+                if (matchedRawIdx == null && expanded.length > 0) {
+                  const roleMatches = (r: string) => !expectedRole || r === expectedRole;
+                  const exactText = (e: (typeof expanded)[number]) => {
+                    if (!expectedText) return true;
+                    const c = e.text.trim();
+                    const r = e.reasoning.trim();
+                    const both = r ? `${r}\n${c}`.trim() : c;
+                    return c === expectedText || r === expectedText || both === expectedText;
+                  };
+                  const fuzzyText = (e: (typeof expanded)[number]) => {
+                    if (!expectedText) return true;
+                    const c = e.text.trim();
+                    const r = e.reasoning.trim();
+                    const both = r ? `${r}\n${c}`.trim() : c;
+                    return [c, r, both].some(
+                      (v) => v.length > 0 && (v.startsWith(expectedText) || v.includes(expectedText) || expectedText.includes(v)),
+                    );
+                  };
+                  const direct = expanded[targetExpIdx];
+                  if (direct && roleMatches(direct.role) && exactText(direct)) {
+                    matchedRawIdx = direct.rawIdx;
+                  } else if (expectedText) {
+                    let bestExact: { rawIdx: number; dist: number } | null = null;
+                    let bestFuzzy: { rawIdx: number; dist: number } | null = null;
+                    for (let i = 0; i < expanded.length; i++) {
+                      const e = expanded[i];
+                      if (!roleMatches(e.role)) continue;
+                      const dist = Math.abs(i - targetExpIdx);
+                      if (exactText(e) && (!bestExact || dist < bestExact.dist)) {
+                        bestExact = { rawIdx: e.rawIdx, dist };
+                      }
+                      if (fuzzyText(e) && (!bestFuzzy || dist < bestFuzzy.dist)) {
+                        bestFuzzy = { rawIdx: e.rawIdx, dist };
+                      }
+                    }
+                    if (bestExact) matchedRawIdx = bestExact.rawIdx;
+                    else if (bestFuzzy) matchedRawIdx = bestFuzzy.rawIdx;
+                  }
+                  if (matchedRawIdx == null && direct && roleMatches(direct.role)) {
+                    matchedRawIdx = direct.rawIdx;
+                  }
+                  if (matchedRawIdx == null && expectedRole) {
+                    let bestRole: { rawIdx: number; dist: number } | null = null;
+                    for (let i = 0; i < expanded.length; i++) {
+                      if (!roleMatches(expanded[i].role)) continue;
+                      const dist = Math.abs(i - targetExpIdx);
+                      if (!bestRole || dist < bestRole.dist) {
+                        bestRole = { rawIdx: expanded[i].rawIdx, dist };
+                      }
+                    }
+                    if (bestRole) matchedRawIdx = bestRole.rawIdx;
+                  }
+                  if (matchedRawIdx == null) {
+                    const clampedExp = Math.max(0, Math.min(expanded.length - 1, targetExpIdx));
+                    matchedRawIdx = expanded[clampedExp].rawIdx;
+                  }
+                }
+                const resolvedIdx = matchedRawIdx ?? Math.max(0, rawMsgs.length - 1);
+                return body.inclusive === false
+                  ? Math.max(0, Math.min(rawMsgs.length, resolvedIdx))
+                  : Math.max(0, Math.min(rawMsgs.length, resolvedIdx + 1));
+              };
+              const keepCount = resolveMockForkKeepCount();
+              const isMove = typeof body.mode === 'string' && body.mode.trim().toLowerCase() === 'move';
+              if (isMove && runningChats.has(source.id)) {
+                res.statusCode = 409;
+                return sendJson({
+                  code: 'SESSION_IN_USE',
+                  message: 'This session has an active turn. Stop it, then try again.',
+                });
+              }
+              const newId = `fork-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+              const targetDir = (typeof body.working_dir === 'string' && body.working_dir.trim())
+                ? body.working_dir.trim()
+                : source.working_dir;
+              const normDir = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+              let proj = mockProjects.find((p) => normDir(p.working_dir) === normDir(targetDir));
+              if (!proj) {
+                const hash = `proj_${Math.random().toString(36).slice(2, 8)}`;
+                const name = targetDir.split(/[\\/]/).filter(Boolean).pop() || targetDir;
+                proj = { hash, name, working_dir: targetDir, session_count: 0 };
+                mockProjects.push(proj);
+              }
+              const now = mockNow();
+              const clonedMsgs = source.messages.slice(0, keepCount).map((m) => ({ ...m }));
+              const forkName = (typeof body.title === 'string' && body.title.trim()) || `${source.name}-fork`;
+              const forkedSess: MockSession = {
+                id: newId,
+                name: forkName,
+                working_dir: proj.working_dir,
+                project_hash: proj.hash,
+                created_at: now,
+                updated_at: now,
+                messages: clonedMsgs,
+              };
+              mockSessions.unshift(forkedSess);
+              proj.session_count = mockSessions.filter((s) => s.project_hash === proj!.hash).length;
+              if (isMove) {
+                const srcIdx = mockSessions.findIndex((s) => s.id === source.id);
+                if (srcIdx >= 0) mockSessions.splice(srcIdx, 1);
+                const srcProj = mockProjects.find((p) => p.hash === source.project_hash);
+                if (srcProj) {
+                  srcProj.session_count = mockSessions.filter((s) => s.project_hash === srcProj.hash).length;
+                }
+                if (sidebarPinnedSessions[source.id]) {
+                  delete sidebarPinnedSessions[source.id];
+                  sidebarPinnedSessions[newId] = nextMockPinTs(sidebarPinnedSessions);
+                  emitSidebarView();
+                }
+                broadcastMockGlobalEvent({
+                  type: 'session_deleted',
+                  session_id: source.id,
+                  project_hash: source.project_hash,
+                });
+              }
+              broadcastMockGlobalEvent({
+                type: 'session_upsert',
+                session: toMeta(forkedSess),
+              });
+              sendJson({
+                success: true,
+                id: newId,
+                name: forkName,
+                parent_id: source.id,
+                root_id: source.id,
+                working_dir: proj.working_dir,
+                project_hash: proj.hash,
+                message_count: clonedMsgs.length,
+                turn_count: Math.max(1, clonedMsgs.filter((m) => m.role === 'user').length),
+                created_at: Math.floor(now / 1000),
+                source_deleted: isMove,
+              });
+            });
+            return;
+          }
+        }
+
+        {
           const one = pathname.match(/^\/projects\/([^/]+)\/sessions\/([^/]+)$/);
           if (one) {
             const sess = findSession(decodeURIComponent(one[2]));
@@ -1084,14 +2614,16 @@ export function mockApiPlugin(): Plugin {
 
         // Remote access
         if (pathname === '/remote-access') {
-          return sendJson({
-            active: true,
-            host: '0.0.0.0',
-            port: 13457,
-            token: 'demo-remote-token-123456',
-            no_token: false,
-            urls: ['http://127.0.0.1:13457', 'http://192.168.123.20:13457'],
-          });
+          if (req.method === 'POST') {
+            return readJsonBody(req).then((body) => sendJson(applyMockRemoteAccessUpdate(body)));
+          }
+          return sendJson(buildMockRemotePayload());
+        }
+        if (pathname === '/remote-access/tls/cancel' && req.method === 'POST') {
+          return sendJson(cancelMockTlsProvisioning());
+        }
+        if (pathname === '/remote-access/tls/retry' && req.method === 'POST') {
+          return sendJson(retryMockTlsProvisioning());
         }
 
         // Chat Queue (GET & POST)
@@ -1474,7 +3006,7 @@ export function mockApiPlugin(): Plugin {
           return;
         }
 
-        // Chat Stream SSE Mock
+        // Chat Stream SSE Mock (supports multi-step live process streaming + error demo)
         if (pathname === '/chat') {
           void readJsonBody(req).then((body) => {
             const userText = typeof body.message === 'string' ? body.message : '';
@@ -1497,26 +3029,177 @@ export function mockApiPlugin(): Plugin {
             res.setHeader('Connection', 'keep-alive');
 
             const sendEvent = (payload: unknown) => {
-              res.write(`data: ${JSON.stringify(payload)}\n\n`);
+              if (!res.writableEnded) {
+                res.write(`data: ${JSON.stringify(payload)}\n\n`);
+              }
             };
+
+            const simulateFailure = /失败|error|fail/i.test(userText);
+            const liveMsgId = newMockId('m_live');
+            const timers: Array<ReturnType<typeof setTimeout>> = [];
+            req.on('close', () => {
+              for (const timer of timers) clearTimeout(timer);
+            });
+
             sendEvent({ type: 'session_assigned', session_id: sess.id });
             sendEvent({ type: 'user', content: userText, session_id: sess.id, created_at: now });
-            const reply = `已收到：${userText.slice(0, 80) || '（空消息）'}\n\n这是 mock 回复，会话 ${sess.name} 可以继续发送。`;
-            setTimeout(() => {
-              sendEvent({ type: 'text', content: reply });
-            }, 220);
-            setTimeout(() => {
-              sess!.messages.push({ role: 'assistant', content: reply, created_at: mockNow() });
-              sess!.updated_at = mockNow();
+
+            const reasoningChunk1 =
+              '正在检查折叠组件与 Flex 外边距叠加行为…\n';
+            const reasoningChunk2 =
+              '发现工作过程与回复段之间存在未折叠外边距，先读取核心源码核实：\n';
+            const reasoningChunk3 =
+              '已确认 11 语种词典与全局广播字段对齐，准备重构头部投影；\n';
+            const reasoningChunk4 =
+              '接下来收紧纵向间距、接通最新部件单行投影并启用展开区自动滚到底部。';
+            const tcReadArgs = JSON.stringify({ path: 'webui/src/lib/processDisplay.ts', offset: 1, limit: 120 });
+            const tcGrepArgs = JSON.stringify({ pattern: 'processDisplayMode', path: 'webui/src' });
+            const tcEditArgs = JSON.stringify({
+              path: 'webui/src/components/chat/TurnProcessCard.tsx',
+              old_string: 'const [open, setOpen] = useState(false);',
+              new_string: 'const autoOpen = summary.hasAttention || group.hasSearchHit;\nconst [open, setOpen] = useState(autoOpen);',
+            });
+            const tcCmdArgs = JSON.stringify({
+              summary: simulateFailure ? '运行失效校验以触发异常保护展示' : '执行前端类型检查与单元测试',
+              command: simulateFailure ? 'cargo test --test failing_case' : 'cd webui && npm run typecheck && node --test src/lib/processDisplay.test.ts',
+            });
+
+            const c1 = newMockId('call_r');
+            const c2 = newMockId('call_g');
+            const c3 = newMockId('call_e');
+            const c4 = newMockId('call_b');
+
+            timers.push(setTimeout(() => {
+              sendEvent({ type: 'reasoning', content: reasoningChunk1, message_id: liveMsgId });
+            }, 120));
+
+            timers.push(setTimeout(() => {
+              sendEvent({ type: 'reasoning', content: reasoningChunk2, message_id: liveMsgId });
+            }, 620));
+
+            timers.push(setTimeout(() => {
+              sendEvent({ type: 'tool_start', id: c1, name: 'read', arguments: tcReadArgs, message_id: liveMsgId });
+              sendEvent({ type: 'tool_timing', id: c1, status: 'running', started_at: mockNow() });
+            }, 1150));
+
+            timers.push(setTimeout(() => {
+              sendEvent({
+                type: 'tool_result',
+                id: c1,
+                name: 'read',
+                success: true,
+                output: 'Read 120 lines from webui/src/lib/processDisplay.ts',
+                duration_ms: 600,
+              });
+              sendEvent({ type: 'tool_start', id: c2, name: 'grep', arguments: tcGrepArgs, message_id: liveMsgId });
+              sendEvent({ type: 'tool_timing', id: c2, status: 'running', started_at: mockNow() });
+            }, 1750));
+
+            timers.push(setTimeout(() => {
+              sendEvent({
+                type: 'tool_result',
+                id: c2,
+                name: 'grep',
+                success: true,
+                output: 'Matched 9 occurrences across settings.tsx, SystemSettingsDialog.tsx, Chat.tsx',
+                duration_ms: 580,
+              });
+              sendEvent({ type: 'reasoning', content: reasoningChunk3, message_id: liveMsgId });
+            }, 2350));
+
+            timers.push(setTimeout(() => {
+              sendEvent({ type: 'reasoning', content: reasoningChunk4, message_id: liveMsgId });
+            }, 2900));
+
+            timers.push(setTimeout(() => {
+              sendEvent({ type: 'tool_start', id: c3, name: 'edit', arguments: tcEditArgs, message_id: liveMsgId });
+              sendEvent({ type: 'tool_timing', id: c3, status: 'running', started_at: mockNow() });
+            }, 3400));
+
+            timers.push(setTimeout(() => {
+              sendEvent({
+                type: 'tool_result',
+                id: c3,
+                name: 'edit',
+                success: true,
+                output: 'Edited webui/src/components/chat/TurnProcessCard.tsx (+2 -1)',
+                duration_ms: 590,
+              });
+              sendEvent({ type: 'tool_start', id: c4, name: 'run_command', arguments: tcCmdArgs, message_id: liveMsgId });
+              sendEvent({ type: 'tool_timing', id: c4, status: 'running', started_at: mockNow() });
+            }, 4000));
+
+            timers.push(setTimeout(() => {
+              sendEvent({
+                type: 'tool_output',
+                id: c4,
+                chunk: '> tsc --noEmit\n✓ Checking TypeScript types...\n',
+              });
+            }, 4500));
+
+            timers.push(setTimeout(() => {
+              sendEvent({
+                type: 'tool_output',
+                id: c4,
+                chunk: simulateFailure
+                  ? '> cargo test --test failing_case\nthread main panicked at assertion_failed\n'
+                  : '> node --test src/lib/processDisplay.test.ts\n✔ 12 subtests passing...\n',
+              });
+            }, 5000));
+
+            const cmdOutput = simulateFailure
+              ? '> tsc --noEmit\n✓ Checking TypeScript types...\n> cargo test --test failing_case\nerror: assertion `process_group_collapsed` failed in failing_case\nExit code: 101'
+              : '> tsc --noEmit\n✓ Checking TypeScript types...\n> node --test src/lib/processDisplay.test.ts\n✓ tsc --noEmit passed\n✔ 12 tests passed (0 failed)';
+            const finalReply = simulateFailure
+              ? `针对「${userText.slice(0, 60)}」的模拟执行发现异常：由于最后一条命令返回非零状态，「关键细节」模式已自动为你展开失败过程以便直接排查！`
+              : `已完成针对「${userText.slice(0, 60) || '请求'}」的多步分析与验证：\n\n- 流式阶段单行实时投影最新思考或当前命令，展开列表自动滚至最新步；\n- 回合完成后全部工作过程已自动收敛至紧凑摘要栏，与正文保持紧凑间距。`;
+
+            timers.push(setTimeout(() => {
+              sendEvent({
+                type: 'tool_result',
+                id: c4,
+                name: 'run_command',
+                success: !simulateFailure,
+                output: cmdOutput,
+                duration_ms: 1550,
+              });
+              sendEvent({ type: 'text', content: finalReply, message_id: liveMsgId });
+            }, 5550));
+
+            timers.push(setTimeout(() => {
+              const endNow = mockNow();
+              const persistedTools: MockToolCall[] = [
+                { id: c1, name: 'read', arguments: tcReadArgs, status: 'done', duration_ms: 600, output: 'Read 120 lines from webui/src/lib/processDisplay.ts' },
+                { id: c2, name: 'grep', arguments: tcGrepArgs, status: 'done', duration_ms: 580, output: 'Matched 9 occurrences across settings.tsx, SystemSettingsDialog.tsx, Chat.tsx' },
+                { id: c3, name: 'edit', arguments: tcEditArgs, status: 'done', duration_ms: 590, output: 'Edited webui/src/components/chat/TurnProcessCard.tsx (+2 -1)' },
+                {
+                  id: c4,
+                  name: 'run_command',
+                  arguments: tcCmdArgs,
+                  status: simulateFailure ? 'error' : 'done',
+                  duration_ms: 1550,
+                  output: cmdOutput,
+                },
+              ];
+              sess!.messages.push({
+                id: liveMsgId,
+                role: 'assistant',
+                reasoning: `${reasoningChunk1}${reasoningChunk2}${reasoningChunk3}${reasoningChunk4}`,
+                content: finalReply,
+                created_at: endNow,
+                elapsed_ms: 5750,
+                tool_calls: persistedTools,
+              });
+              sess!.updated_at = endNow;
               runningChats.delete(sess!.id);
               sendEvent({
                 type: 'done',
                 session_id: sess!.id,
-                tokens: { prompt: 1800, completion: 40, total: 1840, cached: 0 },
+                tokens: { prompt: 2400, completion: 185, total: 2585, cached: 1200 },
                 tool_calls: null,
               });
-              res.end();
-            }, 700);
+              if (!res.writableEnded) res.end();
+            }, 5800));
           });
           return;
         }
@@ -1524,6 +3207,9 @@ export function mockApiPlugin(): Plugin {
         // ==================== FS / EXPLORER MOCK API ====================
         if (pathname === '/fs/list' || pathname === '/fs/tree') {
           const reqPath = parsedUrl.searchParams.get('path') || process.cwd();
+          const includeHidden =
+            parsedUrl.searchParams.get('include_hidden') === '1' ||
+            parsedUrl.searchParams.get('include_hidden') === 'true';
           try {
             const absDir = pathMod.resolve(reqPath);
             const entries = await fsPromises.readdir(absDir, { withFileTypes: true });
@@ -1610,7 +3296,9 @@ export function mockApiPlugin(): Plugin {
             return sendJson({
               path: absDir.replace(/\\/g, '/'),
               entries: items,
-              dirs: items.filter((i) => i.is_dir).map((i) => i.name),
+              dirs: items
+                .filter((i) => i.is_dir && (includeHidden || !i.name.startsWith('.')))
+                .map((i) => i.name),
               files: items.filter((i) => !i.is_dir).map((i) => i.name),
             });
           } catch {

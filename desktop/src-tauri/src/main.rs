@@ -138,7 +138,9 @@ fn read_host_away(window: &tauri::WebviewWindow) -> Option<bool> {
 }
 
 fn publish_host_away(window: &tauri::WebviewWindow, away: bool) {
-    let _ = window.eval(format!("window.__jeikcodeHostAway={away};"));
+    let _ = window.eval(format!(
+        "window.__jeikcodeHostAway={away};window.dispatchEvent(new CustomEvent('jeikcode:host-away'));"
+    ));
 }
 
 fn show_main_window(window: &tauri::WebviewWindow) {
@@ -493,7 +495,7 @@ fn open_in_external_browser(url: &str) {
 }
 
 #[cfg(target_os = "windows")]
-fn ensure_single_instance_windows() -> bool {
+fn ensure_single_instance_windows(silent_start: bool) -> bool {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]
@@ -532,7 +534,13 @@ fn ensure_single_instance_windows() -> bool {
     const ASFW_ANY: u32 = 0xFFFF_FFFF;
 
     let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 1, mutex_name.as_ptr()) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if silent_start {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return true;
+        }
         unsafe {
             AllowSetForegroundWindow(ASFW_ANY);
             // 触发激活命名事件，由主实例主线程规范执行窗口还原与激活，
@@ -542,9 +550,11 @@ fn ensure_single_instance_windows() -> bool {
                 SetEvent(ev);
                 CloseHandle(ev);
             }
+            CloseHandle(handle);
         }
         return true;
     }
+    // 保持互斥体句柄存活至主实例进程退出，确保单实例锁持续有效。
     let _ = handle;
     false
 }
@@ -981,15 +991,20 @@ fn watch_desktop_shell_settings(app: tauri::AppHandle, mut applied: ShellSetting
     });
 }
 
+/// 判断命令行参数是否包含静默启动到系统托盘的标志。
+fn is_silent_start(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    args.into_iter().any(|arg| arg.as_ref() == "--minimized")
+}
+
 fn main() {
+    let silent_start = is_silent_start(std::env::args().skip(1));
     #[cfg(target_os = "windows")]
-    if ensure_single_instance_windows() {
+    if ensure_single_instance_windows(silent_start) {
         return;
     }
 
     let child = Mutex::new(None);
     let webui_origin_slot = Arc::new(Mutex::new(None));
-    let start_minimized = std::env::args().any(|arg| arg == "--minimized");
     tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1103,7 +1118,7 @@ fn main() {
             #[cfg(target_os = "windows")]
             let window_builder = window_builder.disable_drag_drop_handler().drag_and_drop(false);
             let window = window_builder.build()?;
-            if !start_minimized {
+            if !silent_start {
                 let _ = window.show();
             }
 
@@ -1569,7 +1584,19 @@ async fn terminal_check_status(
     ensure_authorized_webview(&webview, &app)?;
     let cli = bundled_cli(&app).ok_or_else(|| "安装包中缺少内置 CLI".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        run_bundle_cli_json(&cli, &["self", "status", "--json"])
+        let mut val = run_bundle_cli_json(&cli, &["self", "status", "--json"])?;
+        if let Some(obj) = val.as_object_mut() {
+            if let Ok(exe) = std::env::current_exe() {
+                obj.insert(
+                    "desktop_app".to_string(),
+                    serde_json::json!({
+                        "path": exe.display().to_string(),
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }),
+                );
+            }
+        }
+        Ok(val)
     })
     .await
     .map_err(|e| format!("终端检查任务失败: {e}"))?
@@ -1909,11 +1936,30 @@ fn assign_child_to_desktop_job(child: &std::process::Child) {
 #[cfg(not(windows))]
 fn assign_child_to_desktop_job(_child: &std::process::Child) {}
 
+#[cfg(windows)]
+fn system_session_shutting_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_SHUTTINGDOWN: i32 = 0x2000;
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+#[cfg(not(windows))]
+fn system_session_shutting_down() -> bool {
+    false
+}
+
 fn spawn_desktop_server(
     launch: &WebuiLaunch,
     exact_port: bool,
     url_timeout: Duration,
 ) -> Result<(String, std::process::Child, std::sync::mpsc::Receiver<()>), String> {
+    // Windows 结束会话时后台进程可能先于桌面壳退出，此时不能触发自动恢复
+    if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) || system_session_shutting_down() {
+        return Err("桌面程序或系统会话正在关闭".into());
+    }
     let mut cmd = Command::new(&launch.bin);
     cmd.arg("webui")
         .arg("--host")
@@ -2012,13 +2058,13 @@ fn supervise_webui(
         loop {
             // 阻塞等待当前子进程退出导致的管道 EOF 事件（0 轮询）
             let _ = eof_rx.recv();
-            if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) || system_session_shutting_down() {
                 return;
             }
             let Some(exit_code) = reap_exited_child(&app) else {
                 return;
             };
-            if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            if DESKTOP_SHUTTING_DOWN.load(Ordering::SeqCst) || system_session_shutting_down() {
                 return;
             }
 
@@ -2412,13 +2458,31 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{
-        external_browser_url, extract_webui_url, host_window_away, navigation_action,
-        new_window_action, parse_webui_listen, remember_webui_origin, resolve_desktop_cli,
-        window_url, windows_autostart_command_line, LinkAction, WebuiOrigin,
+        external_browser_url, extract_webui_url, host_window_away, is_silent_start,
+        navigation_action, new_window_action, parse_webui_listen, remember_webui_origin,
+        resolve_desktop_cli, window_url, windows_autostart_command_line, LinkAction, WebuiOrigin,
     };
 
     fn parse_url(raw: &str) -> tauri::Url {
         raw.parse().unwrap()
+    }
+
+    #[test]
+    fn recognizes_silent_start_arguments() {
+        assert!(is_silent_start(["--minimized"]));
+        assert!(is_silent_start([
+            "--verbose",
+            "--minimized",
+            "--port=13457"
+        ]));
+        // 模拟 std::env::args().skip(1) 跳过 argv[0]，避免路径本身含 "--minimized" 时误判。
+        let argv_with_flag_like_exe = [r"C:\tools\--minimized\jeikcode-desktop.exe"];
+        assert!(!is_silent_start(
+            argv_with_flag_like_exe.into_iter().skip(1)
+        ));
+        assert!(!is_silent_start(["--autostart"]));
+        assert!(!is_silent_start(std::iter::empty::<&str>()));
+        assert!(!is_silent_start(["--other"]));
     }
 
     #[test]

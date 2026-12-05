@@ -60,7 +60,7 @@ pub(crate) fn is_replay_sensitive_event(event: &StreamEvent) -> bool {
         event,
         StreamEvent::TextDelta(_)
             | StreamEvent::Reasoning(_)
-            | StreamEvent::ReasoningSignature { .. }
+            | StreamEvent::ReasoningItem { .. }
             | StreamEvent::ToolCall(_)
             | StreamEvent::ToolCallDelta { .. }
     )

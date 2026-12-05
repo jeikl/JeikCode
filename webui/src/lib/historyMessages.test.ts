@@ -90,3 +90,29 @@ test('sessionMessagesToMarkdownLines keeps verify cadence assistants with tool c
   assert.match(markdown, /Running verification/);
   assert.match(markdown, /### Tool: bash/);
 });
+
+test('sessionMessagesToMarkdownLines prefers display_text and honors internal flag', () => {
+  const messages: SessionMessage[] = [
+    {
+      role: 'user',
+      content: '<user-wrap><user-query>wrapped payload</user-query></user-wrap>\n<system-reminder>date</system-reminder>',
+      display_text: 'clean user text',
+      internal: false,
+    },
+    {
+      role: 'user',
+      content: 'visible looking text',
+      display_text: 'should stay hidden',
+      internal: true,
+    },
+    { role: 'assistant', content: 'done' },
+  ];
+
+  const markdown = sessionMessagesToMarkdownLines(messages, 'Session').join('\n');
+
+  assert.match(markdown, /## User\n\nclean user text/);
+  assert.doesNotMatch(markdown, /wrapped payload/);
+  assert.doesNotMatch(markdown, /should stay hidden/);
+  assert.doesNotMatch(markdown, /visible looking text/);
+  assert.match(markdown, /## Assistant\n\ndone/);
+});

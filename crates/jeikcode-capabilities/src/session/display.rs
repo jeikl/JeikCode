@@ -205,7 +205,11 @@ impl DisplayRecord {
             });
         }
         let content = if message.role == Role::User {
-            super::user_text_for_display(working_dir, &message.text)
+            if let Some(raw) = message.display_text.as_deref() {
+                raw.to_string()
+            } else {
+                super::user_text_for_display(working_dir, &message.text)
+            }
         } else {
             message.text.clone()
         };
@@ -519,6 +523,7 @@ fn index_rows_for_bytes(bytes: &[u8]) -> Vec<DisplayIndexRow> {
 struct TurnAnchor {
     id: Option<String>,
     text: String,
+    display_text: Option<String>,
     synthetic: bool,
     start_index: usize,
 }
@@ -606,6 +611,10 @@ impl DisplayHook {
             .filter(|message| {
                 !(skip_turn_diagnostics && message.is_display_only())
                     && !(prompt_flushed_to_ledger && message.synthetic)
+                    // Kernel-injected `synthetic_user_with_images` messages carry tool images
+                    // solely for the model & inflight recovery; UI filters synthetic rows, and
+                    // writing base64 here would duplicate storage and hit MAX_JSONL_LINE_BYTES.
+                    && !(message.synthetic && !message.images.is_empty())
             })
             .enumerate()
             .map(|(index, message)| {
@@ -836,7 +845,9 @@ impl DisplayHook {
                 seq: 0,
                 role: "user".into(),
                 id: anchor.id.clone(),
-                content: super::user_text_for_display(&self.working_dir, &anchor.text),
+                content: anchor.display_text.clone().unwrap_or_else(|| {
+                    super::user_text_for_display(&self.working_dir, &anchor.text)
+                }),
                 internal_origin: Some("transcript_archive".into()),
                 created_at: Some(u64::try_from(super::now_ms()).unwrap_or(0)),
                 ..DisplayRecord::default()
@@ -908,6 +919,7 @@ impl LifecycleHooks for DisplayHook {
         let anchor = message.map(|message| TurnAnchor {
             id: message.id.clone(),
             text: message.text.clone(),
+            display_text: message.display_text.clone(),
             synthetic: message.synthetic,
             start_index: convo.messages.len(),
         });
@@ -1254,17 +1266,35 @@ impl SessionManager {
         let Some(meta) = read_display_meta_file(&meta_path)? else {
             return Ok(());
         };
-        if meta.v != 4 || !meta.complete {
+        if !meta.complete || !matches!(meta.v, 2 | 3 | 4) {
             return Ok(());
         }
-        let Some((_, records)) = self.read_display(id)? else {
+        let Some((_, mut records)) = self.read_display(id)? else {
             return Ok(());
         };
+        let completed_turns = if meta.completed_turns.is_empty() && meta.v < 4 {
+            let mut turns: Vec<u64> = records
+                .iter()
+                .filter(|record| record.turn_id != 0 && record.turn_id <= meta.last_turn_id)
+                .map(|record| record.turn_id)
+                .collect();
+            turns.sort_unstable();
+            turns.dedup();
+            turns
+        } else {
+            meta.completed_turns.clone()
+        };
+        if meta.v < 4 {
+            for record in &mut records {
+                normalize_v4_record(record);
+            }
+            records = normalize_v4_unanchored_notices(records);
+        }
         self.rewrite_display_rows_with_slices_unlocked(
             id,
             &records,
             meta.last_turn_id,
-            &meta.completed_turns,
+            &completed_turns,
             meta.backfilled,
             &meta.flushed_slice_keys,
         )
@@ -1878,7 +1908,7 @@ impl SessionManager {
         let Some((meta, records)) = self.read_display(id).ok().flatten() else {
             return false;
         };
-        if !matches!(meta.v, 4 | DISPLAY_VERSION) {
+        if !matches!(meta.v, 2 | 3 | 4 | DISPLAY_VERSION) {
             return false;
         }
         let prefix = format!("presentation-{anchor_turn_id}-{request_id}-");
@@ -2103,7 +2133,7 @@ impl SessionManager {
         // An old/future display projection must be rebuilt from the canonical
         // state rather than interpreted with the current coordinate system. v3/v4
         // remain readable for migration/lazy-upgrade.
-        if !meta.complete || !matches!(meta.v, 3 | 4 | DISPLAY_VERSION) {
+        if !meta.complete || !matches!(meta.v, 2 | 3 | 4 | DISPLAY_VERSION) {
             return Ok(None);
         }
         let path = self.display_path(id)?;
@@ -2128,7 +2158,7 @@ impl SessionManager {
                 });
             }
             match serde_json::from_slice::<DisplayRecord>(line) {
-                Ok(mut record) if matches!(record.v, 3 | 4 | DISPLAY_VERSION) => {
+                Ok(mut record) if matches!(record.v, 2 | 3 | 4 | DISPLAY_VERSION) => {
                     if matches!(record.v, 4 | DISPLAY_VERSION) {
                         // v4/v5 seq is the ordering contract: strictly increasing and
                         // mirrored by meta.last_seq.
@@ -2169,6 +2199,236 @@ impl SessionManager {
     /// Compaction must NEVER call this; explicit mutations/deletes do.
     pub fn invalidate_display(&self, id: &str) -> SessionResult<()> {
         self.with_display_lock(id, || self.invalidate_display_unlocked(id))
+    }
+
+    /// Synchronize `dest_id`'s `display.jsonl` with a truncated/forked
+    /// `target_snapshot` relative to `source_snapshot`, keeping compacted history.
+    pub fn sync_display_to_snapshot(
+        &self,
+        source_id: &str,
+        dest_id: &str,
+        source_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+        target_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+    ) -> SessionResult<()> {
+        self.sync_display_to_snapshot_into(
+            self,
+            source_id,
+            dest_id,
+            source_snapshot,
+            target_snapshot,
+        )
+    }
+
+    /// 跨项目桶克隆并同步裁剪 `display.jsonl` 到目标 `NativeSessionManager`。
+    pub fn sync_display_to_snapshot_into(
+        &self,
+        dest_manager: &Self,
+        source_id: &str,
+        dest_id: &str,
+        source_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+        target_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+    ) -> SessionResult<()> {
+        let Some((meta, records)) = self.read_display(source_id)? else {
+            return Ok(());
+        };
+        let same_bucket = std::ptr::eq(self, dest_manager) || self.root() == dest_manager.root();
+        if same_bucket
+            && source_id == dest_id
+            && target_snapshot.messages.len() == source_snapshot.messages.len()
+        {
+            return Ok(());
+        }
+        if target_snapshot.messages.is_empty() {
+            return dest_manager.rewrite_display_rows(dest_id, &[], 0, &[], false);
+        }
+
+        let keep_ids: std::collections::HashSet<&str> = target_snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.as_deref())
+            .collect();
+        let keep_len = target_snapshot
+            .messages
+            .len()
+            .min(source_snapshot.messages.len());
+        let dropped = &source_snapshot.messages[keep_len..];
+        let dropped_ids: std::collections::HashSet<&str> = dropped
+            .iter()
+            .filter_map(|message| message.id.as_deref())
+            .collect();
+        let surviving_max_turn = target_snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.meta.as_ref().map(|m| m.turn_id))
+            .filter(|&turn_id| turn_id > 0)
+            .max()
+            .unwrap_or(0);
+        let min_dropped_turn = dropped
+            .iter()
+            .filter_map(|message| message.meta.as_ref().map(|m| m.turn_id))
+            .filter(|&turn_id| turn_id > 0)
+            .min();
+        let dropped_turns: std::collections::HashSet<u64> = dropped
+            .iter()
+            .filter_map(|message| message.meta.as_ref().map(|m| m.turn_id))
+            .filter(|&turn_id| turn_id > 0)
+            .collect();
+
+        let last_kept = target_snapshot.messages.last();
+        let last_kept_turn = last_kept
+            .and_then(|msg| msg.meta.as_ref().map(|m| m.turn_id))
+            .filter(|&turn_id| turn_id > 0);
+        let expected_last_turn_matches = match (last_kept, last_kept_turn) {
+            (Some(msg), Some(turn_id))
+                if !dropped.is_empty()
+                    && msg.id.is_none()
+                    && (msg.role == Role::User || dropped_turns.contains(&turn_id)) =>
+            {
+                let role_str = match msg.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::System => "system",
+                    Role::Tool => "tool",
+                };
+                let count = target_snapshot
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        m.meta.as_ref().map(|mm| mm.turn_id) == Some(turn_id)
+                            && !m.synthetic
+                            && match m.role {
+                                Role::User => role_str == "user",
+                                Role::Assistant => role_str == "assistant",
+                                Role::System => role_str == "system",
+                                Role::Tool => role_str == "tool",
+                            }
+                    })
+                    .count();
+                Some((turn_id, role_str, count))
+            }
+            _ => None,
+        };
+        let mut seen_last_turn_matches = 0usize;
+
+        let mut kept = Vec::with_capacity(records.len());
+        for record in records {
+            let record_is_kept = record
+                .id
+                .as_deref()
+                .is_some_and(|rid| keep_ids.contains(rid));
+            if record
+                .id
+                .as_deref()
+                .is_some_and(|rid| dropped_ids.contains(rid))
+            {
+                break;
+            }
+            if !record_is_kept && surviving_max_turn > 0 && record.turn_id > surviving_max_turn {
+                break;
+            }
+            if !record_is_kept
+                && surviving_max_turn == 0
+                && min_dropped_turn.is_some_and(|dt| record.turn_id >= dt)
+            {
+                break;
+            }
+            if record
+                .anchor_message_id
+                .as_deref()
+                .is_some_and(|aid| dropped_ids.contains(aid))
+            {
+                continue;
+            }
+            let cuts_at_this_record = if dropped.is_empty() {
+                false
+            } else if let Some(last_msg) = last_kept {
+                // 若截断点落在一个回合的用户提问处或同一回合中间步骤，必须在保留该记录后立即截断，
+                // 避免同 turn_id 的后续推理、工具调用与最终回答残留到分叉会话的 display.jsonl 中。
+                let stop_immediately =
+                    last_msg.role == Role::User || dropped_turns.contains(&record.turn_id);
+                if stop_immediately {
+                    if let Some(last_id) = last_msg.id.as_deref() {
+                        record.id.as_deref() == Some(last_id)
+                    } else if let Some((lt, role_str, expected_count)) = expected_last_turn_matches
+                    {
+                        if record.turn_id == lt && !record.synthetic && record.role == role_str {
+                            seen_last_turn_matches += 1;
+                            seen_last_turn_matches >= expected_count
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let mut next = record;
+            next.session_id = dest_id.to_string();
+            kept.push(next);
+            if cuts_at_this_record {
+                break;
+            }
+        }
+
+        // 若目标快照末尾包含尚未写入源展示日志的真实用户消息（例如模型回复进行中从侧栏分叉），补写一条展示记录避免丢失最后提问。
+        if let Some(tail) = target_snapshot.messages.last() {
+            if tail.role == Role::User
+                && !tail.synthetic
+                && !crate::reminder::is_system_reminder(&tail.text)
+            {
+                let already_in_kept = tail
+                    .id
+                    .as_deref()
+                    .is_some_and(|tid| kept.iter().any(|r| r.id.as_deref() == Some(tid)))
+                    || kept.last().is_some_and(|last| {
+                        last.role == "user" && (!tail.text.is_empty() || !last.images.is_empty())
+                    });
+                if !already_in_kept {
+                    let next_turn = kept.iter().map(|r| r.turn_id).max().unwrap_or(0) + 1;
+                    let next_seq = kept.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+                    kept.push(DisplayRecord {
+                        session_id: dest_id.to_string(),
+                        turn_id: next_turn,
+                        index: 0,
+                        seq: next_seq,
+                        role: "user".to_string(),
+                        id: tail.id.clone(),
+                        content: super::user_text_for_display(std::path::Path::new(""), &tail.text),
+                        images: tail
+                            .images
+                            .iter()
+                            .map(|img| DisplayImage {
+                                media_type: img.media_type.clone(),
+                                data: img.data.clone(),
+                                missing: false,
+                            })
+                            .collect(),
+                        created_at: (tail.created_at_ms > 0).then_some(tail.created_at_ms),
+                        ..DisplayRecord::default()
+                    });
+                }
+            }
+        }
+
+        let last_turn_id = kept.iter().map(|r| r.turn_id).max().unwrap_or(0);
+        let completed_turns: Vec<u64> = meta
+            .completed_turns
+            .into_iter()
+            .filter(|turn_id| {
+                !dropped_turns.contains(turn_id) && kept.iter().any(|r| r.turn_id == *turn_id)
+            })
+            .collect();
+        dest_manager.rewrite_display_rows(
+            dest_id,
+            &kept,
+            last_turn_id,
+            &completed_turns,
+            meta.backfilled,
+        )
     }
 
     fn invalidate_display_unlocked(&self, id: &str) -> SessionResult<()> {
@@ -3060,6 +3320,233 @@ mod tests {
                 .iter()
                 .all(|key| !key.starts_with("t1:")),
             "settled turn slice keys must be pruned"
+        );
+    }
+
+    #[test]
+    fn legacy_v2_log_upgrades_lazily_to_v5_without_dropping_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        mgr.write_display_meta(
+            "s-v2",
+            &DisplayMeta {
+                v: 2,
+                complete: true,
+                last_turn_id: 1,
+                ..DisplayMeta::default()
+            },
+        )
+        .unwrap();
+        let mut r1 = record(1, 0, "legacy Q1");
+        r1.v = 2;
+        let mut r2 = record(1, 1, "legacy A1");
+        r2.v = 2;
+        r2.role = "assistant".into();
+        let mut bytes = Vec::new();
+        for row in [&r1, &r2] {
+            serde_json::to_writer(&mut bytes, row).unwrap();
+            bytes.push(b'\n');
+        }
+        mgr.append_jsonl_line_at(
+            "s-v2",
+            &mgr.display_path("s-v2").unwrap(),
+            "display transcript",
+            &bytes,
+        )
+        .unwrap();
+
+        let (meta, rows) = mgr.read_display("s-v2").unwrap().unwrap();
+        assert_eq!(meta.v, 2);
+        assert_eq!(rows.len(), 2);
+
+        let notice = SystemNotice {
+            event_id: "compact-1".into(),
+            part_id: "compact-1:1:notice".into(),
+            kind: NoticeKind::Compaction,
+            severity: NoticeSeverity::Info,
+            status: NoticeStatus::Settled,
+            revision: 1,
+            text: "context compacted".into(),
+            anchor_message_id: None,
+            anchor_part_id: None,
+            turn_id: Some(1),
+            persist: true,
+        };
+        let written = mgr
+            .upsert_display_notice_record(
+                "s-v2",
+                DisplayRecord::from_system_notice("s-v2", 1, &notice),
+            )
+            .unwrap();
+        assert!(written.is_some(), "v2 日志原地升版后不能静默丢弃通知");
+
+        let (upgraded_meta, upgraded_rows) = mgr.read_display("s-v2").unwrap().unwrap();
+        assert_eq!(upgraded_meta.v, DISPLAY_VERSION);
+        assert_eq!(upgraded_rows.len(), 3);
+        assert_eq!(upgraded_meta.last_seq, 3);
+        assert_eq!(upgraded_rows[2].content, "context compacted");
+    }
+
+    #[test]
+    fn sync_display_to_snapshot_clones_and_truncates_preserving_display_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let mut q1 = Message::user("WRAP(first question)");
+        q1.id = Some("m-q1".into());
+        q1.display_text = Some("first question".into());
+        q1.meta = Some(jeikcode_kernel::message::MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let mut a1 = Message::assistant("first answer", vec![]);
+        a1.id = Some("m-a1".into());
+        a1.meta = Some(jeikcode_kernel::message::MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let mut q2 = Message::user("WRAP(second question)");
+        q2.id = Some("m-q2".into());
+        q2.display_text = Some("second question".into());
+        q2.meta = Some(jeikcode_kernel::message::MessageMeta {
+            turn_id: 2,
+            request_id: 2,
+            ..Default::default()
+        });
+        let full_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            q1.clone(),
+            a1.clone(),
+            q2.clone(),
+        ]);
+        let rows: Vec<DisplayRecord> = full_snap
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let tid = m.meta.as_ref().map(|mm| mm.turn_id).unwrap_or(1);
+                DisplayRecord::from_message("src", dir.path(), tid, idx as u32, m)
+            })
+            .collect();
+        mgr.append_display_turn("src", 1, &rows[..2]).unwrap();
+        mgr.append_display_turn("src", 2, &rows[2..]).unwrap();
+
+        let truncated_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![q1, a1]);
+        mgr.sync_display_to_snapshot("src", "dst", &full_snap, &truncated_snap)
+            .unwrap();
+
+        let (_meta, dst_rows) = mgr.read_display("dst").unwrap().unwrap();
+        assert_eq!(dst_rows.len(), 2);
+        assert_eq!(dst_rows[0].session_id, "dst");
+        assert_eq!(dst_rows[0].content, "first question");
+        assert_eq!(dst_rows[1].content, "first answer");
+    }
+
+    #[test]
+    fn sync_display_to_snapshot_cuts_at_user_bubble_without_keeping_same_turn_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let turn_meta = |turn_id: u64, request_id: u64| {
+            Some(jeikcode_kernel::message::MessageMeta {
+                turn_id,
+                request_id,
+                ..Default::default()
+            })
+        };
+        let mut q1 = Message::user("q1");
+        q1.id = Some("m-q1".into());
+        q1.meta = turn_meta(1, 1);
+        let mut r1 = Message::assistant("r1", vec![]);
+        r1.id = Some("m-r1".into());
+        r1.meta = turn_meta(1, 1);
+        let mut q2 = Message::user("q2");
+        q2.id = Some("m-q2".into());
+        q2.meta = turn_meta(2, 2);
+        let mut r2_step = Message::assistant("thinking/tool step", vec![]);
+        r2_step.meta = turn_meta(2, 2);
+        let mut r2 = Message::assistant("r2", vec![]);
+        r2.id = Some("m-r2".into());
+        r2.meta = turn_meta(2, 2);
+
+        let full_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            q1.clone(),
+            r1.clone(),
+            q2.clone(),
+            r2_step,
+            r2,
+        ]);
+        let mut rows: Vec<DisplayRecord> = full_snap
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let tid = m.meta.as_ref().map(|mm| mm.turn_id).unwrap_or(1);
+                DisplayRecord::from_message("src", dir.path(), tid, idx as u32, m)
+            })
+            .collect();
+        // 模拟运行期写盘的中途诊断/工具记录（无 snapshot message id，同属于 turn 2）
+        rows[3].id = None;
+        mgr.append_display_turn("src", 1, &rows[..2]).unwrap();
+        mgr.append_display_turn("src", 2, &rows[2..]).unwrap();
+
+        let forked_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![q1, r1, q2]);
+        mgr.sync_display_to_snapshot("src", "dst", &full_snap, &forked_snap)
+            .unwrap();
+
+        let (meta, dst_rows) = mgr.read_display("dst").unwrap().unwrap();
+        assert_eq!(dst_rows.len(), 3);
+        assert_eq!(dst_rows[0].content, "q1");
+        assert_eq!(dst_rows[1].content, "r1");
+        assert_eq!(dst_rows[2].content, "q2");
+        assert!(!meta.completed_turns.contains(&2));
+    }
+
+    #[tokio::test]
+    async fn synthetic_image_messages_are_excluded_from_display_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = std::sync::Arc::new(SessionManager::with_root(dir.path()));
+        let hook = DisplayHook::new(mgr.clone(), "s-img", dir.path());
+        let mut convo = Conversation::new();
+        let mut user = Message::user_with_images(
+            "check screenshot",
+            vec![jeikcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: "USERIMG".into(),
+            }],
+        );
+        user.id = Some("u-1".into());
+        convo.push(user);
+        hook.turn_start(&mut convo).await;
+
+        let mut assistant = Message::assistant("calling tool", Vec::new());
+        assistant.id = Some("a-1".into());
+        convo.push(assistant);
+        convo.push(Message::tool_result("call-1", "ok", false));
+        convo.push(Message::synthetic_user_with_images(
+            "[Images returned by the tool calls above are attached for you to view.]",
+            vec![jeikcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: "SYNTHIMG".into(),
+            }],
+        ));
+
+        let ctx = TurnCtx {
+            turn_id: 1,
+            ..Default::default()
+        };
+        // First checkpoint runs with prompt_flushed_to_ledger == false; the synthetic
+        // image note must still stay out of display.jsonl while the real user image remains.
+        hook.on_turn_checkpoint(&convo, &ctx).await;
+
+        let (_, rows) = mgr.read_display("s-img").unwrap().unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row.role == "user" && !row.synthetic && row.images.len() == 1));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.synthetic && !row.images.is_empty()),
+            "synthetic_user_with_images must never be written into display.jsonl"
         );
     }
 }

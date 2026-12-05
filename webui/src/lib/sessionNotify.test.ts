@@ -15,23 +15,23 @@ import {
 } from './sessionNotify.ts';
 
 test('permission identity distinguishes reused call ids by approval id', () => {
-  const first = { call_id: 'ollama_call_0', approval_id: 'approval-a' };
-  const second = { call_id: 'ollama_call_0', approval_id: 'approval-b' };
+  const first = { call_id: 'call_0', approval_id: 'approval-a' };
+  const second = { call_id: 'call_0', approval_id: 'approval-b' };
   assert.notEqual(
     permissionInstanceKey('session-1', first),
     permissionInstanceKey('session-1', second),
   );
   assert.equal(samePermissionInstance(first, second), false);
   assert.equal(
-    samePermissionInstance(first, { call_id: 'ollama_call_0' }),
+    samePermissionInstance(first, { call_id: 'call_0' }),
     false,
     'a strong approval identity must not collapse into a legacy raw call id',
   );
 });
 
 test('live permission identity distinguishes reused call ids by native request id', () => {
-  const first = { call_id: 'ollama_call_0', request_id: 11 };
-  const second = { call_id: 'ollama_call_0', request_id: 12 };
+  const first = { call_id: 'call_0', request_id: 11 };
+  const second = { call_id: 'call_0', request_id: 12 };
   assert.notEqual(
     permissionInstanceKey('session-1', first),
     permissionInstanceKey('session-1', second),
@@ -91,8 +91,8 @@ test('strong live runtime identity never collapses into an instance-less legacy 
 });
 
 test('strong chat and live identities never collapse merely because call id is reused', () => {
-  const chat = { call_id: 'ollama_call_0', approval_id: 'approval-old' };
-  const live = { call_id: 'ollama_call_0', request_id: 73 };
+  const chat = { call_id: 'call_0', approval_id: 'approval-old' };
+  const live = { call_id: 'call_0', request_id: 73 };
   assert.equal(samePermissionInstance(chat, live), false);
   assert.equal(samePermissionInstance(live, chat), false);
 });

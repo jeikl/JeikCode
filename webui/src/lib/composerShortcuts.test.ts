@@ -7,6 +7,7 @@ import {
   fallbackActionKey,
   isComposerTypedKey,
   resolveComposerEscapeAction,
+  canEscapeRestoreLastTurn,
   tailQueuedCard,
 } from './composerShortcuts.ts';
 
@@ -112,4 +113,33 @@ test('the tail card is the most recently queued one', () => {
   const cards = [{ id: 1 }, { id: 2 }, { id: 3 }];
   assert.deepEqual(tailQueuedCard(cards), { id: 3 });
   assert.equal(tailQueuedCard([]), null);
+});
+
+test('canEscapeRestoreLastTurn 拒绝撤回已完成轮次或服务端已空闲的对话 (#116/#89)', () => {
+  // 已完成的轮次（带 elapsedMs 耗时徽标）绝不允许被 Esc 抹掉
+  assert.equal(
+    canEscapeRestoreLastTurn([
+      { role: 'user' },
+      { role: 'assistant', elapsedMs: 4200 },
+    ]),
+    false,
+  );
+  // 服务端权威已空闲时，即使最后一行尚未打耗时戳也绝不撤回
+  assert.equal(
+    canEscapeRestoreLastTurn([{ role: 'user' }, { role: 'assistant' }], {
+      serverRunning: false,
+    }),
+    false,
+  );
+  // 正在运行中且未完成（无 elapsedMs）的轮次允许正常 Esc 撤回
+  assert.equal(
+    canEscapeRestoreLastTurn([{ role: 'user' }, { role: 'assistant' }], {
+      serverRunning: true,
+    }),
+    true,
+  );
+  assert.equal(
+    canEscapeRestoreLastTurn([{ role: 'user' }], { serverRunning: true }),
+    true,
+  );
 });

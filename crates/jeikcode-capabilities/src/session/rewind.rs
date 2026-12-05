@@ -204,11 +204,12 @@ impl WorkspaceCheckpoint {
         worktree: &Path,
         session_id: &str,
     ) -> Result<Self, WorkspaceCheckpointError> {
-        let requested =
-            fs::canonicalize(worktree).map_err(|source| WorkspaceCheckpointError::Io {
+        let requested = crate::pathnorm::canonicalize(worktree).map_err(|source| {
+            WorkspaceCheckpointError::Io {
                 path: worktree.to_path_buf(),
                 source,
-            })?;
+            }
+        })?;
         let worktree = git_worktree_root(&requested)?;
         let bucket = super::SessionManager::project_hash(&worktree);
         let safe_session = session_id
@@ -231,11 +232,12 @@ impl WorkspaceCheckpoint {
         worktree: &Path,
         session_id: &str,
     ) -> Result<Self, WorkspaceCheckpointError> {
-        let requested =
-            fs::canonicalize(worktree).map_err(|source| WorkspaceCheckpointError::Io {
+        let requested = crate::pathnorm::canonicalize(worktree).map_err(|source| {
+            WorkspaceCheckpointError::Io {
                 path: worktree.to_path_buf(),
                 source,
-            })?;
+            }
+        })?;
         let worktree = git_worktree_root(&requested)?;
         let safe_session = session_id
             .chars()
@@ -317,11 +319,13 @@ impl WorkspaceCheckpoint {
         worktree: impl Into<PathBuf>,
         git_dir: impl Into<PathBuf>,
     ) -> Result<Self, WorkspaceCheckpointError> {
-        let worktree =
-            fs::canonicalize(worktree.into()).map_err(|source| WorkspaceCheckpointError::Io {
+        let worktree_in = worktree.into();
+        let worktree = crate::pathnorm::canonicalize(&worktree_in).map_err(|source| {
+            WorkspaceCheckpointError::Io {
                 path: PathBuf::from("workspace"),
                 source,
-            })?;
+            }
+        })?;
         ensure_git_worktree(&worktree)?;
         let git_dir = git_dir.into();
         if git_dir.starts_with(&worktree) {
@@ -855,7 +859,7 @@ fn git_worktree_root(path: &Path) -> Result<PathBuf, WorkspaceCheckpointError> {
         })?;
     let output = checked(output, "resolve Git worktree")?;
     let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    fs::canonicalize(&root).map_err(|source| WorkspaceCheckpointError::Io {
+    crate::pathnorm::canonicalize(Path::new(&root)).map_err(|source| WorkspaceCheckpointError::Io {
         path: PathBuf::from(root),
         source,
     })

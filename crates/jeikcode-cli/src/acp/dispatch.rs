@@ -189,6 +189,7 @@ pub async fn run_prompt_turn(
             text,
             images,
             id: None,
+            display_text: None,
         })
         .await
         .is_err()

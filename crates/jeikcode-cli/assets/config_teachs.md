@@ -43,19 +43,17 @@ JeikCode 采用分层解耦的 Provider 体系，支持 **内置预设提供商*
 | `openai` | OpenAI 官方 | OpenAI 兼容 | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
 | `anthropic` | Anthropic Claude 官方 | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_API_KEY` |
 | `gemini` | Google Gemini 官方 | Gemini generateContent | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
-| `ollama` | 本地 Ollama | Ollama 原生 | `http://localhost:11434` | (无需密钥) |
 | `taotoken` | TaoToken | OpenAI 兼容 | `https://taotoken.net/api/v1` | - |
 | `xiaomi-mimo` | 小米 MiMo | OpenAI 兼容 | - | - |
 
 ---
 
-### 2.2 自定义提供商底层协议（Custom Protocols）
-对于自建网关、中转站或未在内置列表中的供应商，可通过以下标准协议接入：
-1. **`openai-compatible` / `openai`**：标准 OpenAI Chat Completions 协议（`POST /chat/completions`）。
-2. **`responses-compatible` / `responses` / `openai-responses`**：OpenAI 新一代 Responses 协议（`POST /v1/responses`）。
-3. **`anthropic-compatible` / `anthropic` / `claude`**：Anthropic Messages 协议（`POST /v1/messages`）。
-4. **`gemini-compatible` / `gemini` / `google-gemini`**：Google Gemini 原生协议（`POST …/models/{model}:streamGenerateContent?alt=sse`）。思考走 `generationConfig.thinkingConfig`（2.5 用 `thinkingBudget`，**Gemini 3 及以上**用 `thinkingLevel`），思考正文进 Reasoning 通道，`thoughtSignature` 多轮回传；用量把 `thoughtsTokenCount` 计入 completion，并把 `cachedContentTokenCount` 记为 cached。未设置时 Gemini 2.5 与 **3+** 默认开思考。
-5. **`ollama`**：Ollama 本地原生流式接口（`POST /api/chat`）。
+### 2.2 标准底层协议（Protocols，不区分大小写）
+新配置默认保存四大标准协议（同时完整兼容以下历史字段与别名，不区分大小写）：
+1. **`chat-completions` / `chat`**（兼容 `openai-compatible` / `openai`）：标准 OpenAI Chat Completions 协议（`POST /chat/completions`）。
+2. **`responses`**（兼容 `responses-compatible` / `openai-responses`）：OpenAI 新一代 Responses 协议（`POST /v1/responses`）。
+3. **`anthropic`**（兼容 `anthropic-compatible` / `anthropic-messages` / `claude`）：Anthropic Messages 协议（`POST /v1/messages`）。
+4. **`gemini`**（兼容 `gemini-compatible` / `google-gemini` / `gemini-generatecontent`）：Google Gemini 原生协议（`POST …/models/{model}:streamGenerateContent?alt=sse`）。思考走 `generationConfig.thinkingConfig`（2.5 用 `thinkingBudget`，**Gemini 3 及以上**用 `thinkingLevel`），思考正文进 Reasoning 通道，`thoughtSignature` 多轮回传；用量把 `thoughtsTokenCount` 计入 completion，并把 `cachedContentTokenCount` 记为 cached。未设置时 Gemini 2.5 与 **3+** 默认开思考。
 
 ---
 
@@ -80,7 +78,7 @@ api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 # base_url = "https://api.deepseek.com/v1" # 若填了内置预设则默认自带，也可在此显式覆盖
 
 [provider_accounts.my-custom-proxy]
-provider = "openai-compatible"              # 自定义 OpenAI 兼容中转/网关
+provider = "chat-completions"               # 标准 OpenAI Chat Completions 协议（亦兼容 chat / openai-compatible）
 api_key = "sk-xxxxxxxxxxxxxxxxxxxxxxxx"
 base_url = "https://api.your-proxy.com/v1"
 
@@ -182,13 +180,6 @@ api_key = "sk-proj-xxxxxxxxxxxxxxxxxxxx"
 model = "gpt-4o"
 base_url = "https://api.openai.com/v1"
 context_window = 128000
-
-# 示例 7: 本地 Ollama (无须 API Key)
-[providers.ollama]
-type = "ollama"
-model = "qwen2.5-coder:14b"
-base_url = "http://localhost:11434"
-context_window = 32768
 ```
 
 ---

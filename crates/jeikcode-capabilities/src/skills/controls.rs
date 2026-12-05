@@ -1,8 +1,8 @@
 //! Persisted enable/disable state for skills, split into two standardized scopes that
 //! mirror the MCP model:
 //!
-//! - **GLOBAL**: `$JEIKCODE_HOME/skills.json`
-//! - **PROJECT**: `<project>/.jeikcode/skills.json`
+//! - **GLOBAL**: `$JEIKCODE_HOME/skills/disabled.json` (migrated automatically from `skills.json`)
+//! - **PROJECT**: `<project>/.jeikcode/skills/disabled.json` (migrated automatically from `.jeikcode/skills.json`)
 //!
 //! A skill is DISABLED when EITHER scope lists its registry name (e.g. `skills:foo`).
 //! Both files share ONE standard schema:
@@ -28,31 +28,96 @@ struct StateFile {
     disabled: BTreeSet<String>,
 }
 
-/// `$JEIKCODE_HOME/skills.json`
-pub fn global_state_path() -> PathBuf {
-    config_dir().join("skills.json")
+/// `<home>/skills/disabled.json`
+pub fn global_state_path_in(home: &Path) -> PathBuf {
+    home.join("skills").join("disabled.json")
 }
 
-/// `<project>/.jeikcode/skills.json`
+/// `$JEIKCODE_HOME/skills/disabled.json`
+pub fn global_state_path() -> PathBuf {
+    global_state_path_in(&config_dir())
+}
+
+/// `<project>/.jeikcode/skills/disabled.json`
 pub fn project_state_path(project_dir: &Path) -> PathBuf {
-    project_dir.join(".jeikcode").join("skills.json")
+    project_dir
+        .join(".jeikcode")
+        .join("skills")
+        .join("disabled.json")
+}
+
+fn merge_legacy_state_file(legacy: &Path, target: &Path) {
+    if !legacy.is_file() {
+        return;
+    }
+    if !target.is_file() {
+        jeikcode_config::util::migrate_legacy_file(legacy, target);
+        return;
+    }
+    let mut merged = read_set(target);
+    let legacy_entries = read_set(legacy);
+    let before = merged.len();
+    merged.extend(legacy_entries);
+    if merged.len() == before || write_set(target, &merged).is_ok() {
+        if let Err(err) = std::fs::remove_file(legacy) {
+            tracing::warn!(
+                "[skills] failed to remove legacy `{}` after merging: {err}",
+                legacy.display()
+            );
+        }
+    }
+}
+
+/// 确保全局技能禁用清单已从旧版 `skills.json` 幂等迁移至 `skills/disabled.json`。
+pub fn migrate_global_state_in(home: &Path) {
+    let legacy = home.join("skills.json");
+    let target = global_state_path_in(home);
+    merge_legacy_state_file(&legacy, &target);
+}
+
+/// 确保项目技能禁用清单已从旧版 `.jeikcode/skills.json` 幂等迁移至 `.jeikcode/skills/disabled.json`。
+pub fn migrate_project_state(project_dir: &Path) {
+    let legacy = project_dir.join(".jeikcode").join("skills.json");
+    let target = project_state_path(project_dir);
+    merge_legacy_state_file(&legacy, &target);
 }
 
 fn read_set(path: &Path) -> BTreeSet<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<StateFile>(&text).ok())
-        .map(|file| file.disabled)
-        .unwrap_or_default()
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let stripped = crate::control::strip_json_comments(clean);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return BTreeSet::new();
+    }
+    match serde_json::from_str::<StateFile>(trimmed) {
+        Ok(file) => file.disabled,
+        Err(err) => {
+            tracing::warn!(
+                "[skills] failed to parse disabled state `{}`: {err}",
+                path.display()
+            );
+            BTreeSet::new()
+        }
+    }
+}
+
+/// Disabled skill ids recorded in `<home>/skills/disabled.json`.
+pub fn load_global_in(home: &Path) -> BTreeSet<String> {
+    migrate_global_state_in(home);
+    read_set(&global_state_path_in(home))
 }
 
 /// Disabled skill ids recorded in the GLOBAL scope file.
 pub fn load_global() -> BTreeSet<String> {
-    read_set(&global_state_path())
+    load_global_in(&config_dir())
 }
 
 /// Disabled skill ids recorded in the PROJECT scope file.
 pub fn load_project(project_dir: &Path) -> BTreeSet<String> {
+    migrate_project_state(project_dir);
     read_set(&project_state_path(project_dir))
 }
 
@@ -65,10 +130,10 @@ pub fn load_disabled(project_dir: &Path) -> BTreeSet<String> {
 
 /// Check if a skill name is considered disabled given a set of disabled IDs.
 ///
-/// Matches across qualified and bare names:
+/// Matches within namespace boundaries:
 /// - Exact match: `disabled.contains(name)`
-/// - Qualified `name` (e.g. `skills:foo` or `plugin:foo`) matches when bare `foo` or full `skills:foo` is disabled
-/// - Bare `name` (e.g. `foo`) matches when `skills:foo`, bare `foo`, or any `*:foo` is disabled
+/// - Local skills (`skills:foo` or bare `foo`): match both `skills:foo` and legacy bare `foo`
+/// - Plugin skills (`plugin:foo` where namespace != `skills`): require exact `plugin:foo` match
 pub fn is_skill_disabled(disabled: &BTreeSet<String>, skill_name: &str) -> bool {
     if disabled.is_empty() || skill_name.trim().is_empty() {
         return false;
@@ -76,25 +141,47 @@ pub fn is_skill_disabled(disabled: &BTreeSet<String>, skill_name: &str) -> bool 
     if disabled.contains(skill_name) {
         return true;
     }
-    if let Some((_ns, bare)) = skill_name.split_once(':') {
-        if disabled.contains(bare) {
-            return true;
-        }
-        let skills_prefixed = format!("skills:{bare}");
-        if disabled.contains(&skills_prefixed) {
-            return true;
-        }
+    match skill_name.split_once(':') {
+        Some(("skills", bare)) => disabled.contains(bare),
+        Some((_plugin_ns, _bare)) => false,
+        None => disabled.contains(&format!("skills:{skill_name}")),
+    }
+}
+
+/// Set (or clear) the disabled flag for `skill_id` at the chosen scope using an explicit config root.
+pub fn set_disabled_in(
+    home: &Path,
+    project_dir: &Path,
+    skill_id: &str,
+    global: bool,
+    disabled: bool,
+) -> Result<(), String> {
+    if skill_id.trim().is_empty() {
+        return Err("skill id must not be empty".into());
+    }
+    let path = if global {
+        migrate_global_state_in(home);
+        global_state_path_in(home)
     } else {
-        let skills_prefixed = format!("skills:{skill_name}");
-        if disabled.contains(&skills_prefixed) {
-            return true;
-        }
-        let suffix = format!(":{skill_name}");
-        if disabled.iter().any(|d| d.ends_with(&suffix)) {
-            return true;
+        migrate_project_state(project_dir);
+        project_state_path(project_dir)
+    };
+    let mut set = read_set(&path);
+    if disabled {
+        set.insert(skill_id.to_string());
+    } else {
+        set.remove(skill_id);
+        match skill_id.split_once(':') {
+            Some(("skills", bare)) => {
+                set.remove(bare);
+            }
+            None => {
+                set.remove(&format!("skills:{skill_id}"));
+            }
+            _ => {}
         }
     }
-    false
+    write_set(&path, &set)
 }
 
 /// Set (or clear) the disabled flag for `skill_id` at the chosen scope. Creates the file
@@ -106,21 +193,7 @@ pub fn set_disabled(
     global: bool,
     disabled: bool,
 ) -> Result<(), String> {
-    if skill_id.trim().is_empty() {
-        return Err("skill id must not be empty".into());
-    }
-    let path = if global {
-        global_state_path()
-    } else {
-        project_state_path(project_dir)
-    };
-    let mut set = read_set(&path);
-    if disabled {
-        set.insert(skill_id.to_string());
-    } else {
-        set.remove(skill_id);
-    }
-    write_set(&path, &set)
+    set_disabled_in(&config_dir(), project_dir, skill_id, global, disabled)
 }
 
 fn write_set(path: &Path, set: &BTreeSet<String>) -> Result<(), String> {
@@ -186,21 +259,82 @@ mod tests {
         disabled.insert("plugin-a:custom-tool".to_string());
         disabled.insert("bare-disabled".to_string());
 
-        // 1. Qualified in disabled, bare skill_name
+        // 1. Local skill qualified in disabled matches bare & skills:-prefixed local names
         assert!(is_skill_disabled(&disabled, "jeik-web-fetch"));
         assert!(is_skill_disabled(&disabled, "skills:jeik-web-fetch"));
+        assert!(!is_skill_disabled(&disabled, "plugin-a:jeik-web-fetch"));
 
-        // 2. Plugin qualified in disabled, bare skill_name or full
-        assert!(is_skill_disabled(&disabled, "custom-tool"));
+        // 2. Plugin qualified in disabled stays isolated from bare/local skills
+        assert!(!is_skill_disabled(&disabled, "custom-tool"));
+        assert!(!is_skill_disabled(&disabled, "skills:custom-tool"));
         assert!(is_skill_disabled(&disabled, "plugin-a:custom-tool"));
 
-        // 3. Bare in disabled, qualified skill_name
+        // 3. Legacy bare entry in disabled matches local bare & skills:-prefixed, not plugins
         assert!(is_skill_disabled(&disabled, "bare-disabled"));
         assert!(is_skill_disabled(&disabled, "skills:bare-disabled"));
+        assert!(!is_skill_disabled(&disabled, "plugin-a:bare-disabled"));
 
         // 4. Non-disabled skills
         assert!(!is_skill_disabled(&disabled, "find-skills"));
         assert!(!is_skill_disabled(&disabled, "skills:find-skills"));
         assert!(!is_skill_disabled(&disabled, "other-plugin:different"));
+    }
+
+    #[test]
+    fn reenable_clears_legacy_bare_alias_and_migrates_with_merge() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("skills")).unwrap();
+        std::fs::write(
+            home.path().join("skills/disabled.json"),
+            r#"{"disabled":["alpha"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("skills.json"),
+            "\u{feff}{\"disabled\":[\"skills:beta\"]}",
+        )
+        .unwrap();
+
+        let loaded = load_global_in(home.path());
+        assert!(loaded.contains("alpha"));
+        assert!(loaded.contains("skills:beta"));
+        assert!(!home.path().join("skills.json").exists());
+
+        set_disabled_in(home.path(), project.path(), "skills:alpha", true, false).unwrap();
+        let after = load_global_in(home.path());
+        assert!(!after.contains("alpha"));
+        assert!(!after.contains("skills:alpha"));
+        assert!(after.contains("skills:beta"));
+    }
+
+    #[test]
+    fn skills_state_migrates_legacy_skills_json_into_skills_disabled_json() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+
+        std::fs::write(
+            home.path().join("skills.json"),
+            r#"{"disabled":["skills:alpha"]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(project.path().join(".jeikcode")).unwrap();
+        std::fs::write(
+            project.path().join(".jeikcode").join("skills.json"),
+            r#"{"disabled":["skills:beta"]}"#,
+        )
+        .unwrap();
+
+        let g = load_global_in(home.path());
+        let p = load_project(project.path());
+        assert!(g.contains("skills:alpha"));
+        assert!(p.contains("skills:beta"));
+        assert!(home.path().join("skills/disabled.json").is_file());
+        assert!(project
+            .path()
+            .join(".jeikcode/skills/disabled.json")
+            .is_file());
+        assert!(!home.path().join("skills.json").exists());
+        assert!(!project.path().join(".jeikcode/skills.json").exists());
     }
 }

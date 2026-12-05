@@ -335,6 +335,9 @@ pub struct ForkInfo {
     pub forked_at_ms: i64,
     pub base_message_count: u32,
     pub base_turn_count: u32,
+    /// 用户主动分叉创建的独立会话分支，绝不在侧栏/项目列表中按血缘折叠或当作空闲自动分叉回收。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub independent: bool,
 }
 
 /// Child branch/fork descriptor in a conversation lineage tree.
@@ -494,6 +497,8 @@ impl SessionMeta {
     /// `now_ms`, empty stats.
     pub fn new(id: impl Into<String>, working_dir: impl Into<String>, now_ms: i64) -> Self {
         let id = id.into();
+        // 剥离 Windows 扩展路径前缀（如 `\\?\` / `//?/` / `/?/`），避免持久化与提示词被污染。
+        let clean_working_dir = crate::pathnorm::strip_verbatim(&working_dir.into()).into_owned();
         Self {
             v: META_VERSION,
             name: format!("session-{id}"),
@@ -504,7 +509,7 @@ impl SessionMeta {
             owner: StorageOwner::Unconfirmed,
             import_info: None,
             fork_info: None,
-            working_dir: working_dir.into(),
+            working_dir: clean_working_dir,
             created_at: now_ms,
             updated_at: now_ms,
             turn_count: 0,
@@ -594,10 +599,14 @@ impl SessionMeta {
                     && !crate::reminder::is_system_reminder(&message.text)
             })
             .map(|message| {
-                let unwrapped = crate::session::UserWrapHook::unwrap_input_for(
-                    std::path::Path::new(&self.working_dir),
-                    &message.text,
-                );
+                let unwrapped = if let Some(raw) = message.display_text.as_deref() {
+                    raw.to_string()
+                } else {
+                    crate::session::user_text_for_display(
+                        std::path::Path::new(&self.working_dir),
+                        &message.text,
+                    )
+                };
                 strip_leading_image_markers(unwrapped.trim()).to_string()
             })
             .find(|text| !text.is_empty())
@@ -1566,10 +1575,22 @@ impl SessionManager {
         let Ok(Some(checkpoint)) = self.load_inflight_snapshot(id) else {
             return;
         };
-        if !snapshot_extends_display_prefix(&loaded.snapshot, &checkpoint.snapshot) {
+        // 回合内触发压缩后，inflight 快照消息数会短于 canonical 且不再是前缀扩展，
+        // 若不按单调 cache_epoch/计数器 + 压缩锚点放行，停止或崩溃重进后会退回旧快照并丢失压缩后尾巴。
+        let post_compaction = checkpoint.snapshot.cache_epoch > loaded.snapshot.cache_epoch
+            && checkpoint.snapshot.turn_counter >= loaded.snapshot.turn_counter
+            && checkpoint.snapshot.request_counter >= loaded.snapshot.request_counter
+            && checkpoint.snapshot.messages.iter().any(|m| {
+                m.role == Role::User
+                    && m.synthetic
+                    && crate::compaction::is_compaction_anchor_text(&m.text)
+            });
+        if !post_compaction
+            && !snapshot_extends_display_prefix(&loaded.snapshot, &checkpoint.snapshot)
+        {
             return;
         }
-        if checkpoint.snapshot.messages.len() > loaded.snapshot.messages.len() {
+        if post_compaction || checkpoint.snapshot.messages.len() > loaded.snapshot.messages.len() {
             loaded.snapshot = checkpoint.snapshot;
         }
     }
@@ -1754,7 +1775,9 @@ impl SessionManager {
     fn write_meta_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
         validate_meta(meta)?;
         let bytes = serialize_pretty_bounded(meta, "session meta", MAX_META_BYTES)?;
-        atomic_write(&self.meta_path(&meta.id)?, &bytes)
+        atomic_write(&self.meta_path(&meta.id)?, &bytes)?;
+        invalidate_catalog_cache_for_bucket(&self.root);
+        Ok(())
     }
 
     /// Atomically mutate an existing meta across threads and processes. The advisory
@@ -1922,6 +1945,7 @@ impl SessionManager {
                 });
             }
         }
+        invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
     }
 
@@ -2214,10 +2238,68 @@ impl SessionManager {
         target_message_count: Option<usize>,
         now_ms: i64,
     ) -> SessionResult<(LoadedSession, SessionLease)> {
+        self.fork_native_session_into(
+            self,
+            source_id,
+            destination_id,
+            target_message_count,
+            None,
+            now_ms,
+        )
+    }
+
+    /// 跨项目桶克隆原生会话（可截断到前 `target_message_count` 条并替换工作目录及首条提醒中的旧 session ID）。
+    pub fn fork_native_session_into(
+        &self,
+        destination_manager: &SessionManager,
+        source_id: &str,
+        destination_id: &str,
+        target_message_count: Option<usize>,
+        target_working_dir: Option<&str>,
+        now_ms: i64,
+    ) -> SessionResult<(LoadedSession, SessionLease)> {
+        self.fork_native_session_with_messages_into(
+            destination_manager,
+            source_id,
+            destination_id,
+            None,
+            target_message_count,
+            target_working_dir,
+            now_ms,
+        )
+    }
+
+    /// 跨项目桶克隆原生会话，支持传入已包含运行期未落盘尾部提问的自定义消息切片。
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_native_session_with_messages_into(
+        &self,
+        destination_manager: &SessionManager,
+        source_id: &str,
+        destination_id: &str,
+        custom_messages: Option<Vec<jeikcode_kernel::message::Message>>,
+        target_message_count: Option<usize>,
+        target_working_dir: Option<&str>,
+        now_ms: i64,
+    ) -> SessionResult<(LoadedSession, SessionLease)> {
         let mut source = self.load_native_session(source_id)?;
+        let source_snapshot_full = source.snapshot.clone();
         self.reap_abandoned_forks(&source);
-        let destination_lease = self.acquire_lease(destination_id)?;
-        if let Some(count) = target_message_count {
+        let destination_lease = destination_manager.acquire_lease(destination_id)?;
+        if let Some(messages) = custom_messages {
+            source.snapshot.messages = messages;
+            if let Some(count) = target_message_count {
+                let keep = count.min(source.snapshot.messages.len());
+                source.snapshot.messages.truncate(keep);
+            }
+            let (turn_c, req_c) = jeikcode_kernel::message::SessionSnapshot::derive_counters(
+                &source.snapshot.messages,
+            );
+            source.snapshot.turn_counter = turn_c;
+            source.snapshot.request_counter = req_c;
+            source.snapshot.cache_epoch = source.snapshot.cache_epoch.saturating_add(1);
+            source.meta.message_count = u32::try_from(source.snapshot.messages.len()).unwrap_or(0);
+            source.meta.turn_count = u32::try_from(turn_c).unwrap_or(0);
+        } else if let Some(count) = target_message_count {
             let keep = count.min(source.snapshot.messages.len());
             source.snapshot.messages.truncate(keep);
             let (turn_c, req_c) = jeikcode_kernel::message::SessionSnapshot::derive_counters(
@@ -2229,6 +2311,26 @@ impl SessionManager {
             source.meta.message_count = u32::try_from(source.snapshot.messages.len()).unwrap_or(0);
             source.meta.turn_count = u32::try_from(turn_c).unwrap_or(0);
         }
+        // 将首次用户请求注入的 `Current session ID: <old>` 替换为新的分叉会话 ID，
+        // 同步剥离历史 `\\?\` 前缀并更新系统环境与基线提示词中的当前工作路径，避免沿用旧项目路径或乱码前缀。
+        let requested_wd = target_working_dir.map(str::trim).filter(|s| !s.is_empty());
+        let cleaned_wd = requested_wd
+            .unwrap_or(source.meta.working_dir.as_str())
+            .trim();
+        let cleaned_wd = crate::pathnorm::strip_verbatim(cleaned_wd).into_owned();
+        let effective_wd_display =
+            (!cleaned_wd.is_empty()).then(|| crate::pathnorm::to_display(Path::new(&cleaned_wd)));
+        let dir_changed = requested_wd.is_some_and(|wd| {
+            crate::pathnorm::path_case_key(Path::new(&source.meta.working_dir))
+                != crate::pathnorm::path_case_key(Path::new(wd))
+        });
+        rewrite_fork_context_in_messages(
+            &mut source.snapshot.messages,
+            source_id,
+            destination_id,
+            effective_wd_display.as_deref(),
+            dir_changed,
+        );
         let source_name_was_placeholder =
             SessionMeta::name_needs_fallback(&source.meta.name, source_id);
         let root_id = source
@@ -2239,6 +2341,11 @@ impl SessionManager {
             .unwrap_or_else(|| source_id.to_string());
         let mut meta = source.meta.clone();
         meta.id = destination_id.to_string();
+        if !cleaned_wd.is_empty() {
+            meta.working_dir = cleaned_wd;
+        } else {
+            meta.working_dir = crate::pathnorm::strip_verbatim(&meta.working_dir).into_owned();
+        }
         meta.name = if source_name_was_placeholder {
             format!("session-{destination_id}")
         } else {
@@ -2254,21 +2361,29 @@ impl SessionManager {
             forked_at_ms: now_ms,
             base_message_count: source.meta.message_count,
             base_turn_count: source.meta.turn_count,
+            independent: false,
         });
         let forked = LoadedSession {
             meta,
             snapshot: source.snapshot,
             presentation: source.presentation,
         };
-        self.commit_native_import(
+        destination_manager.commit_native_import(
             &destination_lease,
             Some(&forked.snapshot),
             Some(&forked.presentation),
             &forked.meta,
         )?;
+        let _ = self.sync_display_to_snapshot_into(
+            destination_manager,
+            source_id,
+            destination_id,
+            &source_snapshot_full,
+            &forked.snapshot,
+        );
         if let (Ok(src), Ok(dst)) = (
             self.bashkw_path(source_id),
-            self.bashkw_path(destination_id),
+            destination_manager.bashkw_path(destination_id),
         ) {
             if src.is_file() {
                 let _ = fs::copy(&src, &dst);
@@ -2276,7 +2391,7 @@ impl SessionManager {
         }
         if let (Ok(src), Ok(dst)) = (
             self.todo_board_path(source_id),
-            self.todo_board_path(destination_id),
+            destination_manager.todo_board_path(destination_id),
         ) {
             if src.is_file() {
                 let _ = fs::copy(&src, &dst);
@@ -2285,7 +2400,7 @@ impl SessionManager {
         if let Some(board) = crate::tools::read_todo_board(source_id) {
             crate::tools::restore_todo_board(destination_id, board);
         } else {
-            self.restore_todo_board(destination_id);
+            destination_manager.restore_todo_board(destination_id);
         }
         Ok((forked, destination_lease))
     }
@@ -2305,7 +2420,8 @@ impl SessionManager {
             let Some(lineage) = candidate.fork_info.as_ref() else {
                 continue;
             };
-            if lineage.root_id != root_id
+            if lineage.independent
+                || lineage.root_id != root_id
                 || candidate.message_count != lineage.base_message_count
                 || candidate.turn_count != lineage.base_turn_count
                 || candidate.updated_at != lineage.forked_at_ms
@@ -3450,6 +3566,7 @@ impl SessionManager {
             }
         }
         crate::tools::purge_todo_board(id);
+        invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
     }
 
@@ -3664,9 +3781,107 @@ fn save_disk_catalog(sessions_root: &Path, sig: u64, scan: &CatalogScan) {
     }
 }
 
+/// 复制/移动分叉后，同步重写注入上下文里的 `Current session ID` 与当前工作目录：
+/// - 将所有 `Current session ID: <source_id>` 及历史继承的 `Current session ID: <old_id>` 替换为 `<destination_id>`；
+/// - 若传入目标工作目录，仅在系统提示词（`<environment>`、`=== SESSION BASELINE ===`、
+///   `=== SESSION CONTEXT ===`）及合成消息中更新工作路径，跨工作区迁移时移除旧仓库遗留的 `- Git branch:`；
+/// - 绝不改写普通用户或助手历史正文中的内容。
+fn rewrite_fork_context_in_messages(
+    messages: &mut [Message],
+    source_id: &str,
+    destination_id: &str,
+    target_working_dir_display: Option<&str>,
+    dir_changed: bool,
+) {
+    let sid_prefix = crate::session::status_reminder::SESSION_ID_PREFIX;
+    let old_sid_marker = format!("{sid_prefix}{source_id}");
+    let new_sid_marker = format!("{sid_prefix}{destination_id}");
+    for msg in messages {
+        if (msg.role == Role::User || msg.synthetic || msg.text.contains("<system-reminder>"))
+            && msg.text.contains(sid_prefix)
+        {
+            let rewritten = crate::session::status_reminder::rewrite_session_id_in_text(
+                &msg.text,
+                destination_id,
+            );
+            if rewritten != msg.text {
+                msg.text = rewritten;
+            }
+        } else if msg.text.contains(&old_sid_marker) {
+            msg.text = msg.text.replace(&old_sid_marker, &new_sid_marker);
+        }
+        let Some(new_cwd) = target_working_dir_display else {
+            continue;
+        };
+        if msg.role != Role::System && !msg.synthetic {
+            continue;
+        }
+        let has_env_tag = msg.role == Role::System && msg.text.contains("<environment>");
+        let needs_cwd_rewrite = msg.text.contains("- Project working directory:")
+            || msg.text.contains("Working directory:")
+            || (dir_changed && has_env_tag && msg.text.contains("- Git branch:"))
+            || (dir_changed
+                && msg
+                    .text
+                    .contains("Note: your current working directory is "));
+        if !needs_cwd_rewrite {
+            continue;
+        }
+        let mut rebuilt = Vec::new();
+        for raw_line in msg.text.split('\n') {
+            let (line, cr) = match raw_line.strip_suffix('\r') {
+                Some(stripped) => (stripped, "\r"),
+                None => (raw_line, ""),
+            };
+            let trimmed_start = line.trim_start();
+            let indent = &line[..line.len() - trimmed_start.len()];
+            if trimmed_start.starts_with("- Project working directory:") {
+                let is_backticked_sentence =
+                    trimmed_start.trim_end().ends_with('.') && trimmed_start.contains('`');
+                if is_backticked_sentence {
+                    rebuilt.push(format!(
+                        "{indent}- Project working directory: `{new_cwd}`.{cr}"
+                    ));
+                } else {
+                    rebuilt.push(format!(
+                        "{indent}- Project working directory: {new_cwd}{cr}"
+                    ));
+                }
+            } else if trimmed_start.starts_with("Working directory:") {
+                rebuilt.push(format!("{indent}Working directory: {new_cwd}{cr}"));
+            } else if dir_changed && has_env_tag && trimmed_start.starts_with("- Git branch:") {
+                continue;
+            } else if dir_changed
+                && trimmed_start.contains("Note: your current working directory is ")
+            {
+                if let Some(idx) = trimmed_start.find("Note: your current working directory is ") {
+                    let prefix = &trimmed_start[..idx];
+                    rebuilt.push(format!(
+                        "{indent}{prefix}Note: your current working directory is {new_cwd}{cr}"
+                    ));
+                } else {
+                    rebuilt.push(format!("{line}{cr}"));
+                }
+            } else {
+                rebuilt.push(format!("{line}{cr}"));
+            }
+        }
+        msg.text = rebuilt.join("\n");
+    }
+}
+
 fn catalog_cache() -> &'static Mutex<HashMap<PathBuf, CachedCatalog>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCatalog>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_catalog_cache_for_bucket(bucket_dir: &Path) {
+    if let Some(sessions_root) = bucket_dir.parent() {
+        catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(sessions_root);
+    }
 }
 
 /// Drop the whole-root scan cache. Tests that mutate files under a root and
@@ -4328,10 +4543,14 @@ fn catalog_entry(
     match (sources.native, sources.legacy) {
         (Some(native), legacy) => Some(CatalogEntry {
             id,
-            fork_root_id: native.fork_info.as_ref().map(|fork| fork.root_id.clone()),
+            fork_root_id: native
+                .fork_info
+                .as_ref()
+                .filter(|fork| !fork.independent)
+                .map(|fork| fork.root_id.clone()),
             name: native.name,
             project_bucket,
-            working_dir: PathBuf::from(native.working_dir),
+            working_dir: crate::pathnorm::strip_verbatim_path(Path::new(&native.working_dir)),
             created_at_ms: native.created_at,
             updated_at_ms: native.updated_at,
             message_count: native.message_count as usize,
@@ -4352,7 +4571,7 @@ fn catalog_entry(
             name: legacy.name,
             fork_root_id: None,
             project_bucket,
-            working_dir: legacy.working_dir,
+            working_dir: crate::pathnorm::strip_verbatim_path(&legacy.working_dir),
             created_at_ms: checked_legacy_millis(legacy.created_at).ok()?,
             updated_at_ms: checked_legacy_millis(legacy.updated_at).ok()?,
             message_count: legacy.messages.len(),
@@ -4690,6 +4909,20 @@ fn validate_snapshot(snapshot: &SessionSnapshot) -> SessionResult<()> {
         if let Some(reasoning) = &message.reasoning {
             validate_string("message reasoning", reasoning, MAX_STORED_STRING_BYTES)?;
         }
+        if let Some(provider) = &message.reasoning_provider {
+            validate_string(
+                "message reasoning provider",
+                provider,
+                MAX_STORED_STRING_BYTES,
+            )?;
+        }
+        for scope in &message.reasoning_rejected_for {
+            validate_string(
+                "message reasoning rejected scope",
+                scope,
+                MAX_STORED_STRING_BYTES,
+            )?;
+        }
         for call in &message.tool_calls {
             validate_string("tool call id", &call.id, MAX_STORED_STRING_BYTES)?;
             validate_string("tool name", &call.name, MAX_STORED_STRING_BYTES)?;
@@ -4713,6 +4946,13 @@ fn validate_snapshot(snapshot: &SessionSnapshot) -> SessionResult<()> {
             }
             if let Some(id) = &block.id {
                 validate_string("reasoning item id", id, MAX_STORED_STRING_BYTES)?;
+            }
+            if let Some(raw_item) = &block.raw_item {
+                let raw_json = serde_json::to_string(raw_item).unwrap_or_default();
+                validate_string("reasoning raw item", &raw_json, MAX_STORED_STRING_BYTES)?;
+            }
+            for scope in &block.rejected_for {
+                validate_string("reasoning rejected scope", scope, MAX_STORED_STRING_BYTES)?;
             }
         }
     }
@@ -5919,6 +6159,7 @@ mod tests {
                 forked_at_ms: 20,
                 base_message_count: 2,
                 base_turn_count: 2,
+                independent: false,
             })
         );
         assert_eq!(mgr.load_native_session("source").unwrap().meta, source_meta);
@@ -5998,6 +6239,7 @@ mod tests {
                 forked_at_ms: 30,
                 base_message_count: 2,
                 base_turn_count: 1,
+                independent: false,
             })
         );
         // Source session remains intact with all 4 messages
@@ -6089,6 +6331,7 @@ mod tests {
                 forked_at_ms: 15,
                 base_message_count: 1,
                 base_turn_count: 0,
+                independent: false,
             });
             mgr.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta)
                 .unwrap();
@@ -6128,6 +6371,7 @@ mod tests {
                 forked_at_ms: updated_at,
                 base_message_count: 1,
                 base_turn_count: 0,
+                independent: false,
             });
             let lease = mgr.acquire_lease(id).unwrap();
             mgr.commit_native_import(
@@ -6189,6 +6433,7 @@ mod tests {
             forked_at_ms: 150,
             base_message_count: 5,
             base_turn_count: 2,
+            independent: false,
         });
         mgr.commit_native_import(
             &fork1_lease,
@@ -6211,6 +6456,7 @@ mod tests {
             forked_at_ms: 220,
             base_message_count: 5,
             base_turn_count: 2,
+            independent: false,
         });
         mgr.commit_native_import(
             &fork2_lease,
@@ -8825,5 +9071,213 @@ mod tests {
         // 非法路径穿越 id 必须被安全拒绝返回空结果
         let rejected = SessionManager::scan_session_in_bucket(dir.path(), &bucket, "../escape");
         assert!(rejected.entries.is_empty());
+    }
+
+    #[test]
+    fn overlay_inflight_accepts_post_compaction_checkpoint_and_rejects_unbumped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let id = "compacted-inflight";
+        let lease = mgr.acquire_lease(id).unwrap();
+
+        let mut canonical = snap(&["u0", "a0", "u1", "a1"]);
+        canonical.cache_epoch = 0;
+        canonical.turn_counter = 2;
+        canonical.request_counter = 2;
+        let mut meta = SessionMeta::new(id, "/project", 1);
+        meta.owner = StorageOwner::Native;
+        mgr.commit_native_import(
+            &lease,
+            Some(&canonical),
+            Some(&PresentationFile::default()),
+            &meta,
+        )
+        .unwrap();
+
+        // 回合内触发压缩后消息条数短于 canonical、且不再是前缀扩展，但带有递增的 cache_epoch 和压缩锚点。
+        let mut post_compact = SessionSnapshot::new(vec![
+            Message::synthetic_user("<!-- jeikcode:anchor v1 -->\nsummary"),
+            Message::assistant("continued after compact", Vec::new()),
+        ]);
+        post_compact.cache_epoch = 1;
+        post_compact.turn_counter = 2;
+        post_compact.request_counter = 2;
+        mgr.save_inflight_snapshot(id, &post_compact, false)
+            .unwrap();
+
+        let mut displayed = mgr.load_native_session(id).unwrap();
+        mgr.overlay_inflight_for_display(id, &mut displayed);
+        assert_eq!(displayed.snapshot, post_compact);
+
+        // 若未递增 cache_epoch 或缺少压缩锚点，短快照仍应按分歧检查点被拒绝。
+        let mut stale = post_compact.clone();
+        stale.cache_epoch = 0;
+        mgr.save_inflight_snapshot(id, &stale, false).unwrap();
+        let mut displayed_stale = mgr.load_native_session(id).unwrap();
+        mgr.overlay_inflight_for_display(id, &mut displayed_stale);
+        assert_eq!(displayed_stale.snapshot, canonical);
+    }
+
+    #[test]
+    fn rewrite_fork_context_updates_working_dir_without_touching_regular_dialogue() {
+        let mut msgs = vec![
+            Message::system(
+                "<environment>\n- Project working directory: E:/old/repo\n- Git branch: main\n</environment>",
+            ),
+            Message::user(
+                "Keep path E:/old/repo in my message\n\n<system-reminder>\nCurrent session ID: src-1 — Use this ONLY\n</system-reminder>",
+            ),
+            Message::assistant("- Project working directory: E:/old/repo", Vec::new()),
+        ];
+
+        rewrite_fork_context_in_messages(&mut msgs, "src-1", "dst-2", Some("G:/new/repo"), true);
+        assert!(msgs[0]
+            .text
+            .contains("- Project working directory: G:/new/repo"));
+        assert!(!msgs[0].text.contains("E:/old/repo"));
+        assert!(!msgs[0].text.contains("- Git branch: main"));
+        assert!(msgs[1].text.contains("Keep path E:/old/repo in my message"));
+        assert!(msgs[1].text.contains("Current session ID: dst-2"));
+        assert!(!msgs[1].text.contains("src-1"));
+        assert_eq!(msgs[2].text, "- Project working directory: E:/old/repo");
+
+        // 同工作区复制/移动应保留 `- Git branch:`
+        let mut same_dir_msgs = vec![Message::system(
+            "<environment>\n- Project working directory: `E:/old/repo`.\n- Git branch: main.\n</environment>",
+        )];
+        rewrite_fork_context_in_messages(
+            &mut same_dir_msgs,
+            "src-1",
+            "dst-2",
+            Some("E:/old/repo"),
+            false,
+        );
+        assert!(same_dir_msgs[0]
+            .text
+            .contains("- Project working directory: `E:/old/repo`."));
+        assert!(same_dir_msgs[0].text.contains("- Git branch: main."));
+    }
+
+    #[test]
+    fn session_meta_catalog_and_fork_strip_verbatim_prefixes() {
+        let mut meta = SessionMeta::new("s-verbatim", r"\\?\C:\Users\Administrator", 10);
+        assert_eq!(meta.working_dir, r"C:\Users\Administrator");
+
+        let entry = catalog_entry(
+            "legacy-bucket".into(),
+            "s-verbatim".into(),
+            CatalogAggregate {
+                native: Some({
+                    meta.working_dir = r"\\?\C:\Users\Administrator".into();
+                    meta
+                }),
+                legacy: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(entry.working_dir, PathBuf::from(r"C:\Users\Administrator"));
+
+        // 同目录 fork 历史污染会话时也应清洗 <environment> 与 meta 中的 `\\?\`
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("workspace");
+        fs::create_dir_all(&src_dir).unwrap();
+        let mgr = SessionManager::with_root(tmp.path().join("bucket"));
+        let lease = mgr.acquire_lease("src-verbatim").unwrap();
+        let snap = SessionSnapshot::new(vec![
+            Message::system(
+                "<environment>\n- Project working directory: `//?/C:/Users/Administrator`.\n- Git branch: main.\n</environment>",
+            ),
+            Message::user("hi\n\n<system-reminder>\nCurrent session ID: src-verbatim\n</system-reminder>"),
+        ]);
+        let mut raw_meta = SessionMeta::new("src-verbatim", src_dir.to_string_lossy(), 100);
+        raw_meta.owner = StorageOwner::Native;
+        raw_meta.working_dir = r"\\?\C:\Users\Administrator".into();
+        raw_meta.message_count = 2;
+        mgr.commit_native_import(
+            &lease,
+            Some(&snap),
+            Some(&PresentationFile::default()),
+            &raw_meta,
+        )
+        .unwrap();
+        drop(lease);
+
+        let (forked, dst_lease) = mgr
+            .fork_native_session_with_messages_into(
+                &mgr,
+                "src-verbatim",
+                "dst-clean",
+                None,
+                None,
+                None,
+                200,
+            )
+            .unwrap();
+        drop(dst_lease);
+        assert_eq!(forked.meta.working_dir, r"C:\Users\Administrator");
+        assert!(!forked.snapshot.messages[0].text.contains("//?/"));
+        assert!(!forked.snapshot.messages[0].text.contains(r"\\?\"));
+        // `pathnorm::to_display` 仅在 Windows 上把 `\` 转为 `/`，非 Windows 保持原始反斜杠字符不变。
+        let expected_display = if cfg!(windows) {
+            "C:/Users/Administrator"
+        } else {
+            r"C:\Users\Administrator"
+        };
+        assert!(forked.snapshot.messages[0].text.contains(&format!(
+            "- Project working directory: `{expected_display}`."
+        )));
+        assert!(forked.snapshot.messages[0]
+            .text
+            .contains("- Git branch: main."));
+    }
+
+    #[test]
+    fn fork_rewrites_inherited_ancestor_session_id_even_across_multi_hop_forks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("proj-a");
+        let dst_dir = tmp.path().join("proj-b");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_mgr = SessionManager::with_root(tmp.path().join("bucket-a"));
+        let dst_mgr = SessionManager::with_root(tmp.path().join("bucket-b"));
+        let lease = src_mgr.acquire_lease("hop-2-id").unwrap();
+        let snap = SessionSnapshot::new(vec![
+            Message::system("<environment>\n- Project working directory: `a`.\n</environment>"),
+            Message::user(
+                "first prompt\n\n<system-reminder>\nCurrent session ID: ancestor-111 — keep clean\n</system-reminder>",
+            ),
+        ]);
+        let mut meta = SessionMeta::new("hop-2-id", src_dir.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.message_count = 2;
+        src_mgr
+            .commit_native_import(
+                &lease,
+                Some(&snap),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        let dst_str = dst_dir.to_string_lossy().into_owned();
+        let (forked, dst_lease) = src_mgr
+            .fork_native_session_with_messages_into(
+                &dst_mgr,
+                "hop-2-id",
+                "hop-3-id",
+                None,
+                None,
+                Some(&dst_str),
+                200,
+            )
+            .unwrap();
+        drop(dst_lease);
+
+        assert!(!forked.snapshot.messages[1].text.contains("ancestor-111"));
+        assert!(forked.snapshot.messages[1]
+            .text
+            .contains("Current session ID: hop-3-id — keep clean"));
     }
 }

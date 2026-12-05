@@ -318,14 +318,14 @@ impl Tool for BashTool {
                         Err(_) => {
                             return err(format!(
                                 "bash: working directory not found: '{}'",
-                                ctx.working_dir.display()
+                                crate::pathnorm::to_display(&ctx.working_dir)
                             ));
                         }
                     };
                     if !meta.is_dir() {
                         return err(format!(
                             "bash: cwd must be a directory, but '{}' is not a directory",
-                            ctx.working_dir.display()
+                            crate::pathnorm::to_display(&ctx.working_dir)
                         ));
                     }
                     (ctx.working_dir.clone(), None)
@@ -1887,7 +1887,9 @@ fn apply_bash_env_rc(cmd: &mut tokio::process::Command) {
 /// separator: `"$TMPDIR/x"` must not read `<dir>//x`. Never trims a drive root
 /// (`C:/` keeps its slash — `C:` alone is drive-relative).
 fn native_dir_env_value(dir: &std::path::Path) -> Option<String> {
-    let native = dir.to_string_lossy().replace('\\', "/");
+    let raw = dir.to_string_lossy();
+    let stripped = crate::pathnorm::strip_verbatim(&raw);
+    let native = stripped.replace('\\', "/");
     let trimmed = native
         .strip_suffix('/')
         .filter(|rest| !rest.ends_with(':'))
@@ -3397,7 +3399,7 @@ fn annotate_platform_failure(
     }
     extra.push_str(&format!(
         "\n[cwd: {}]\nRelative paths resolve from this working directory. `cd` into the target repo or pass an absolute path.\n",
-        cwd.display()
+        crate::pathnorm::to_display(cwd)
     ));
     if rewritten != original {
         extra.push_str(&format!(

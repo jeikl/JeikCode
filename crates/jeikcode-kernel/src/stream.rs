@@ -57,42 +57,130 @@ pub struct ProviderError {
 
 impl ProviderError {
     /// True iff this is a hard CONTEXT-WINDOW OVERFLOW — the assembled prompt exceeded the
-    /// model's window and the provider rejected the WHOLE request (a request-open 400,
-    /// surfaced as `Err` from `chat_stream`). Centralizes per-provider signatures so a
-    /// consumer can branch without string-matching at the call site. Distinct from a
-    /// retryable 429/5xx and from a plain bad-request 400 (auth, unknown model, bad args).
+    /// model's window and the provider rejected the WHOLE request (a request-open 400/413,
+    /// surfaced as `Err` from `chat_stream`, or mid-stream `response.failed`). Centralizes
+    /// per-provider signatures so consumers can branch without string-matching at call sites.
     pub fn is_context_overflow(&self) -> bool {
-        // 1. Structured code (most reliable) — OpenAI + compatibles.
+        // 429 永远属于限流/额度类，绝不能因提示语包含 "too many tokens" 误判为上下文超窗。
+        if self.http_status == Some(429) {
+            return false;
+        }
+        // 1. Structured code (most reliable) — OpenAI / Anthropic / gateways.
         if let Some(code) = &self.code {
             let c = code.to_ascii_lowercase();
-            if c == "context_length_exceeded" || c == "string_above_max_length" {
+            if matches!(
+                c.as_str(),
+                "context_length_exceeded"
+                    | "string_above_max_length"
+                    | "model_context_window_exceeded"
+                    | "request_too_large"
+            ) {
                 return true;
             }
+            if c == "throttlingexception" {
+                return false;
+            }
         }
-        // 2. HTTP 400 + message signature (Anthropic "prompt is too long", others).
-        if self.http_status == Some(400) {
+        // 2. HTTP 400 / 413 或流内无状态码错误 + 排除限流/输出上限冲突词后匹配经典超窗特征。
+        if matches!(self.http_status, None | Some(400) | Some(413)) {
             let m = self.message.to_ascii_lowercase();
-            const NEEDLES: [&str; 11] = [
+            const EXCLUSIONS: [&str; 6] = [
+                "rate limit",
+                "too many requests",
+                "max_tokens must be less than",
+                "max tokens must be less than",
+                "please wait",
+                "throttling error:",
+            ];
+            if EXCLUSIONS.iter().any(|ex| m.contains(ex)) {
+                return false;
+            }
+            if self.http_status == Some(413)
+                && (m.contains("payload too large")
+                    || m.contains("request entity too large")
+                    || m.contains("request too large")
+                    || m.contains("(no body)"))
+            {
+                return true;
+            }
+            const NEEDLES: [&str; 25] = [
                 "context length",
                 "context window",
                 "maximum context",
                 "prompt is too long",
+                "prompt too long",
+                "prompt exceeds max length",
+                "prompt 超长",
                 "reduce the length",
                 "too many tokens",
+                "token limit exceeded",
+                "exceeded model token limit",
                 "range of input length",     // Bailian / Tencent gateway
                 "maximum prompt length",     // Anthropic-style variant
                 "too large for model with ", // trailing space: don't match "...without..."
+                "too large for the model's configured input limit",
+                "too large for the models configured input limit",
+                "exceeded this model context window limit",
+                "exceeds the available context size",
+                "exceeds maximum input length",
+                "exceeds maximum allowed input length",
+                "exceeds the maximum allowed input length",
+                "longer than the model's context length",
+                "number of input tokens exceeds maximum length",
                 // Gemini / Vertex: "The input token count (N) exceeds the maximum number of
-                // tokens allowed (M)." The count sits between the words, so match the
-                // stable prefix (also covers Bedrock's "...maximum number of input tokens").
+                // tokens allowed (M)."
                 "input token count",
                 "exceeds the maximum number of tokens allowed",
             ];
             if NEEDLES.iter().any(|n| m.contains(n)) {
                 return true;
             }
+            if m.contains("request_too_large")
+                || m.contains("context_length_exceeded")
+                || m.contains("model_context_window_exceeded")
+                || (m.contains("400") && m.contains("(no body)"))
+            {
+                return true;
+            }
         }
         false
+    }
+
+    /// True iff this failure is clearly an authentication / permission / billing / missing-model
+    /// error that must NEVER be misclassified into reasoning-compatibility fallback retries.
+    pub fn is_auth_or_non_compat_client_error(&self) -> bool {
+        if matches!(
+            self.http_status,
+            Some(401) | Some(402) | Some(403) | Some(404)
+        ) {
+            return true;
+        }
+        if let Some(code) = &self.code {
+            let c = code.to_ascii_lowercase();
+            if matches!(
+                c.as_str(),
+                "authentication_error"
+                    | "permission_error"
+                    | "permission_denied"
+                    | "api_key_invalid"
+                    | "invalid_api_key"
+                    | "authentication_expired"
+                    | "model_not_found"
+                    | "insufficient_quota"
+                    | "billing_error"
+                    | "creditlimitexceeded"
+            ) {
+                return true;
+            }
+        }
+        let m = self.message.to_ascii_lowercase();
+        m.contains("incorrect api key provided")
+            || m.contains("api_key_invalid")
+            || m.contains("invalid api key")
+            || m.contains("authentication_error")
+            || m.contains("model_not_found")
+            || m.contains("insufficient_quota")
+            || m.contains("insufficient balance")
     }
 }
 
@@ -106,22 +194,21 @@ pub enum StreamEvent {
     /// AND accumulates it onto the assistant `Message.reasoning` so a provider adapter
     /// can echo the prior turn's reasoning back next turn (thinking models require it).
     Reasoning(String),
-    /// END-OF-BLOCK boundary for a SIGNED thinking unit: the OPAQUE round-trip token
-    /// (Anthropic `signature` / OpenAI `encrypted_content` / Gemini `thoughtSignature`)
-    /// plus its `provider` attribution. The block's TEXT arrives BEFORE this as ordinary
-    /// [`StreamEvent::Reasoning`] deltas (kept for the live channel + the flat
-    /// `Message.reasoning`); this event tells the kernel to FINALIZE one
-    /// [`ReasoningBlock`](crate::message::ReasoningBlock) — the reasoning text since the
-    /// previous block, paired with this `opaque`/`provider` — onto
-    /// `Message.reasoning_blocks`. A REDACTED block emits this with NO preceding text
-    /// deltas (→ a block with empty `text`). An adapter with no opaque thinking (the
-    /// OpenAI-compatible `reasoning_content` path) simply NEVER emits this, so
-    /// `reasoning_blocks` stays empty and that path is entirely unchanged.
-    ReasoningSignature {
-        opaque: String,
+    /// 思考/推理块收尾边界：统一承载带密文/签名块（Anthropic `signature` / `redacted_thinking`、
+    /// Responses `encrypted_content`、Gemini `thoughtSignature`、Chat `reasoning_details`）与
+    /// 纯明文结构化思考块，并可附带上游原始 JSON `raw_item` 供同来源适配器 100% 原样透传。
+    ReasoningItem {
+        /// 若上游在收尾对象内提供完整文本且未发过流式 delta，内核用其补全展示与保存；
+        /// `None` 时沿用此前累积的 `StreamEvent::Reasoning` 片段。
+        text: Option<String>,
+        /// 不透明签密载荷（`signature` / `encrypted_content` / `thoughtSignature`）。
+        opaque: Option<String>,
+        /// 产生本块的来源 `provider_scope`（例如 `responses:default::gpt-5.4`）。
         provider: String,
-        /// Responses `reasoning.id` (`rs_…`). `None` for Anthropic signatures.
+        /// 上游原生项 ID（如 Responses `rs_…`）。
         id: Option<String>,
+        /// 上游原始 JSON 项/签名锚点黑盒；内核只透传持久化，不解析其内部结构。
+        raw_item: Option<serde_json::Value>,
     },
     ToolCall(ToolCall),
     /// A STREAMING fragment of a tool call the model is still emitting. `index` groups
@@ -172,7 +259,7 @@ impl StreamEvent {
     pub fn is_thinking(&self) -> bool {
         matches!(
             self,
-            StreamEvent::Reasoning(_) | StreamEvent::ReasoningSignature { .. }
+            StreamEvent::Reasoning(_) | StreamEvent::ReasoningItem { .. }
         )
     }
 
@@ -334,5 +421,24 @@ mod overflow_tests {
             "payload too large for model without streaming"
         )
         .is_context_overflow());
+        // HTTP 413 payload / context overflow (Cloudflare Workers AI / gateways).
+        assert!(err(Some(413), None, "Payload Too Large").is_context_overflow());
+        assert!(
+            err(Some(413), None, "exceeded this model context window limit").is_context_overflow()
+        );
+        assert!(err(Some(400), None, "Prompt 超长").is_context_overflow());
+        // Rate-limit / throttling wording containing "too many tokens" must NOT trigger compaction.
+        assert!(
+            !err(Some(429), None, "Too many tokens per day, please wait").is_context_overflow()
+        );
+        assert!(
+            !err(Some(400), None, "Too many tokens per day, please wait").is_context_overflow()
+        );
+        assert!(!err(Some(400), None, "max_tokens must be less than 8192").is_context_overflow());
+        // HTTP 400 auth errors (Google AI Studio / xAI) must be flagged non-compat auth errors.
+        assert!(err(Some(400), Some("API_KEY_INVALID"), "API key not valid")
+            .is_auth_or_non_compat_client_error());
+        assert!(err(Some(400), None, "Incorrect API key provided: sk-xxx")
+            .is_auth_or_non_compat_client_error());
     }
 }

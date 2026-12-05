@@ -158,6 +158,36 @@ export function resolveComposerEscapeAction(input: {
 }
 
 /**
+ * Esc 停止并回退最后一轮提问的安全守卫：
+ * 绝不允许把已经完成的整轮回答连同提问一起抹掉并塞回输入框。
+ *
+ * 拒绝回退的条件：
+ * 1. 服务端权威已明确返回空闲（`serverRunning === false`）；
+ * 2. 最后一条用户提问之后已经存在已结算的助手回复（带 `elapsedMs` 完成耗时徽标）。
+ */
+export function canEscapeRestoreLastTurn(
+  messages: ReadonlyArray<{ role: string; elapsedMs?: number }>,
+  opts?: { serverRunning?: boolean },
+): boolean {
+  if (opts?.serverRunning === false) return false;
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) return false;
+  for (let i = lastUserIdx + 1; i < messages.length; i += 1) {
+    const row = messages[i];
+    if (row?.role === 'assistant' && typeof row.elapsedMs === 'number' && row.elapsedMs >= 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * The card Esc acts on: the most recently queued one (queue tail).
  */
 export function tailQueuedCard<T>(cards: T[]): T | null {

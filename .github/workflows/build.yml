@@ -49,7 +49,6 @@ jobs:
       windows: ${{ steps.matrix.outputs.windows }}
       linux: ${{ steps.matrix.outputs.linux }}
       macos: ${{ steps.matrix.outputs.macos }}
-      desktop: ${{ steps.matrix.outputs.desktop }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -98,11 +97,11 @@ jobs:
           path: webui/dist/
           if-no-files-found: error
 
-  # --- Windows 构建：x86_64 与 ARM64 矩阵并行编译 ---
+  # --- Windows 构建：x86_64 与 ARM64 矩阵并行编译（x64 复用同台 runner 顺带打桌面安装包） ---
   build-windows:
     needs: [plan, build-webui]
     if: always() && needs.build-webui.result == 'success' && needs.plan.result == 'success'
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -185,11 +184,38 @@ jobs:
           path: dist/jeikcode-*
           if-no-files-found: error
 
-  # --- Linux 构建：x86_64 与 ARM64 矩阵并行编译 ---
+      # 桌面打包失败时绝不阻塞上面的 CLI Release
+      - name: Build desktop installers (${{ matrix.desktop_key }})
+        id: desktop_build
+        if: startsWith(github.ref, 'refs/tags/') && matrix.desktop_key != ''
+        continue-on-error: true
+        uses: ./.github/actions/build-desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        with:
+          cli_path: dist/jeikcode-${{ github.ref_name }}-${{ matrix.cli_id }}${{ matrix.ext }}
+          runner_os: ${{ matrix.runner }}
+          bundles: ${{ matrix.desktop_bundles }}
+          rust_target: ${{ matrix.desktop_rust_target }}
+          mac_arch: ${{ matrix.desktop_mac_arch }}
+          rust_channel: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Upload desktop artifacts (${{ matrix.desktop_key }})
+        if: startsWith(github.ref, 'refs/tags/') && matrix.desktop_key != '' && steps.desktop_build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-assets-${{ matrix.desktop_key }}
+          path: desktop-release-files/*
+          if-no-files-found: warn
+
+  # --- Linux 构建：x86_64 (ubuntu-22.04 复用同台 runner 打 deb/AppImage) 与 ARM64 并行编译 ---
   build-linux:
     needs: [plan, build-webui]
     if: always() && needs.build-webui.result == 'success' && needs.plan.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -276,11 +302,38 @@ jobs:
           path: dist/jeikcode-*
           if-no-files-found: error
 
-  # --- macOS 构建：x86_64 与 ARM64 矩阵并行编译 ---
+      # 桌面打包失败时绝不阻塞上面的 CLI Release
+      - name: Build desktop installers (${{ matrix.desktop_key }})
+        id: desktop_build
+        if: startsWith(github.ref, 'refs/tags/') && matrix.desktop_key != ''
+        continue-on-error: true
+        uses: ./.github/actions/build-desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        with:
+          cli_path: dist/jeikcode-${{ github.ref_name }}-${{ matrix.cli_id }}${{ matrix.ext }}
+          runner_os: ${{ matrix.runner }}
+          bundles: ${{ matrix.desktop_bundles }}
+          rust_target: ${{ matrix.desktop_rust_target }}
+          mac_arch: ${{ matrix.desktop_mac_arch }}
+          rust_channel: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Upload desktop artifacts (${{ matrix.desktop_key }})
+        if: startsWith(github.ref, 'refs/tags/') && matrix.desktop_key != '' && steps.desktop_build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-assets-${{ matrix.desktop_key }}
+          path: desktop-release-files/*
+          if-no-files-found: warn
+
+  # --- macOS 构建：x86_64 与 ARM64 矩阵并行编译（复用同台 runner 顺带打桌面安装包） ---
   build-macos:
     needs: [plan, build-webui]
     if: always() && needs.build-webui.result == 'success' && needs.plan.result == 'success'
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -356,6 +409,33 @@ jobs:
           name: cli-macos-${{ matrix.arch }}
           path: dist/jeikcode-*
           if-no-files-found: error
+
+      # 桌面打包失败时绝不阻塞上面的 CLI Release
+      - name: Build desktop installers (${{ matrix.desktop_key }})
+        id: desktop_build
+        if: startsWith(github.ref, 'refs/tags/') && matrix.desktop_key != ''
+        continue-on-error: true
+        uses: ./.github/actions/build-desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        with:
+          cli_path: dist/jeikcode-${{ github.ref_name }}-${{ matrix.cli_id }}${{ matrix.ext }}
+          runner_os: ${{ matrix.runner }}
+          bundles: ${{ matrix.desktop_bundles }}
+          rust_target: ${{ matrix.desktop_rust_target }}
+          mac_arch: ${{ matrix.desktop_mac_arch }}
+          rust_channel: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Upload desktop artifacts (${{ matrix.desktop_key }})
+        if: startsWith(github.ref, 'refs/tags/') && matrix.desktop_key != '' && steps.desktop_build.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-assets-${{ matrix.desktop_key }}
+          path: desktop-release-files/*
+          if-no-files-found: warn
 
   # 六个 CLI 都齐之后创建一次 Release。清单是 Release 资产，不回写 main。
   publish:
@@ -454,224 +534,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # 桌面安装包。壳只打开本机 WebUI，并把同一个 jeikcode 拷进 ~/.local/bin。
-  # 失败不挡住上面的 CLI Release。
-  desktop:
-    name: Desktop ${{ matrix.name }}
-    needs: [plan, publish]
-    if: always() && needs.plan.result == 'success' && needs.publish.result == 'success' && startsWith(github.ref, 'refs/tags/')
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.desktop) }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Linux WebKit
-        if: startsWith(matrix.os, 'ubuntu')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config libsoup-3.0-dev javascriptcoregtk-4.1 libjavascriptcoregtk-4.1-dev zsync
-
-      - name: Resolve pinned toolchain
-        id: toolchain
-        shell: bash
-        run: |
-          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - name: Add Rust target
-        if: matrix.rust_target != ''
-        run: rustup target add --toolchain ${{ steps.toolchain.outputs.channel }} ${{ matrix.rust_target }}
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-          key: desktop-${{ matrix.os }}-${{ matrix.rust_target || 'default' }}
-          shared-key: "desktop-${{ matrix.os }}-${{ matrix.rust_target || 'default' }}"
-          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-
-      - name: Download CLI
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: cli-dist
-
-      - name: Stage CLI into the desktop bundle
-        shell: bash
-        run: |
-          mkdir -p desktop/src-tauri/resources
-          CLI_SRC="cli-dist/jeikcode-${GITHUB_REF_NAME}-${{ matrix.cliTarget }}${{ matrix.ext }}"
-          if [[ "${{ matrix.os }}" == *"windows"* ]]; then
-            cp "$CLI_SRC" desktop/src-tauri/resources/jeikcode.exe
-          else
-            cp "$CLI_SRC" desktop/src-tauri/resources/jeikcode
-            chmod +x desktop/src-tauri/resources/jeikcode || true
-          fi
-
-      - name: Sync desktop version and updater config from the tag
-        shell: bash
-        env:
-          VER: ${{ github.ref_name }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
-        run: |
-          if command -v python3 >/dev/null; then PY=python3; else PY=python; fi
-          "$PY" - <<'PY'
-          import json, os, pathlib, re
-          ver = os.environ["VER"]
-          if ver.startswith("v"):
-              ver = ver[1:]
-          conf = pathlib.Path("desktop/src-tauri/tauri.conf.json")
-          data = json.loads(conf.read_text())
-          data["version"] = ver
-
-          has_priv = bool(os.environ.get("TAURI_SIGNING_PRIVATE_KEY", "").strip())
-          pub_env = os.environ.get("TAURI_SIGNING_PUBLIC_KEY", "").strip()
-          if pub_env:
-              data.setdefault("plugins", {}).setdefault("updater", {})["pubkey"] = pub_env
-          has_pub = bool(data.get("plugins", {}).get("updater", {}).get("pubkey", "").strip())
-          data.setdefault("bundle", {})["createUpdaterArtifacts"] = bool(has_priv and has_pub)
-
-          conf.write_text(json.dumps(data, indent=2) + "\n")
-          cargo = pathlib.Path("desktop/src-tauri/Cargo.toml")
-          text = cargo.read_text()
-          text = re.sub(r'(?m)^version = ".*"', f'version = "{ver}"', text, count=1)
-          cargo.write_text(text)
-          PY
-
-      - name: Build desktop installers
-        working-directory: desktop
-        env:
-          LDAI_UPDATE_INFORMATION: "gh-releases-zsync|${{ github.repository_owner }}|JeikCode|latest|JeikCode.Desktop_*_amd64.AppImage.zsync"
-          UPDATE_INFORMATION: "gh-releases-zsync|${{ github.repository_owner }}|JeikCode|latest|JeikCode.Desktop_*_amd64.AppImage.zsync"
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          npm ci
-          npm run tauri build -- --bundles ${{ matrix.bundles }} ${{ matrix.rust_target != '' && format('--target {0}', matrix.rust_target) || '' }}
-
-      - name: Rename macOS updater bundles for architecture
-        if: matrix.mac_arch != ''
-        shell: bash
-        run: |
-          shopt -s nullglob
-          for tar_gz in desktop/src-tauri/target/*/release/bundle/macos/*.app.tar.gz; do
-            dir="$(dirname "$tar_gz")"
-            new_tar="${dir}/JeikCode.Desktop_${{ matrix.mac_arch }}.app.tar.gz"
-            mv -f "$tar_gz" "$new_tar"
-            if [[ -f "${tar_gz}.sig" ]]; then
-              mv -f "${tar_gz}.sig" "${new_tar}.sig"
-            fi
-          done
-
-      - name: Embed AppImage update info, generate zsync, and re-sign
-        if: startsWith(matrix.os, 'ubuntu')
-        shell: bash
-        env:
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          chmod +x scripts/embed-appimage-update-info.sh
-          scripts/embed-appimage-update-info.sh
-          if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
-            VER="${TAG#v}"
-            node -e '
-            const fs = require("fs");
-            const path = require("path");
-            const { execSync } = require("child_process");
-            function scan(dir) {
-              if (!fs.existsSync(dir)) return;
-              const bundleAppImageRoot = `${path.sep}release${path.sep}bundle${path.sep}appimage${path.sep}`;
-              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-                const full = path.join(dir, entry.name);
-                if (entry.isDirectory()) scan(full);
-                else if (entry.isFile() && entry.name.endsWith(".AppImage") && full.includes(bundleAppImageRoot)) {
-                  const sig = full + ".sig";
-                  if (fs.existsSync(sig)) fs.unlinkSync(sig);
-                  execSync(`npx --prefix desktop tauri signer sign --app-version "${process.env.VER}" "${full}"`, { stdio: "inherit" });
-                }
-              }
-            }
-            scan(path.resolve("desktop/src-tauri/target"));
-            '
-          fi
-
-      - name: Stage normalized desktop release files
-        shell: bash
-        run: |
-          node -e '
-          const fs = require("fs");
-          const path = require("path");
-          const outDir = path.resolve("desktop-release-files");
-          fs.mkdirSync(outDir, { recursive: true });
-
-          function scan(dir) {
-            if (!fs.existsSync(dir)) return;
-            // 只收集 Tauri 安装包输出目录，绝不能把 target/release/build/** 里的
-            // Rust build-script 可执行文件、裸的 app/sidecar 二进制当成发布资产。
-            const bundleRoot = `${path.sep}release${path.sep}bundle${path.sep}`;
-            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-              const full = path.join(dir, entry.name);
-              if (entry.isDirectory()) {
-                scan(full);
-              } else if (entry.isFile() && full.includes(bundleRoot)) {
-                const name = entry.name;
-                const match = name.endsWith(".exe") || name.endsWith(".sig") ||
-                              name.endsWith(".dmg") || name.endsWith(".app.tar.gz") ||
-                              name.endsWith(".deb") || name.endsWith(".AppImage") ||
-                              name.endsWith(".zsync");
-                if (match) {
-                  const clean = name.replace(/ /g, ".");
-                  fs.copyFileSync(full, path.join(outDir, clean));
-                }
-              }
-            }
-          }
-          scan(path.resolve("desktop/src-tauri/target"));
-          '
-          ls -la desktop-release-files
-
-      - name: Upload desktop artifacts for manifest
-        uses: actions/upload-artifact@v4
-        with:
-          name: desktop-assets-${{ matrix.key }}
-          path: desktop-release-files/*
-          if-no-files-found: warn
-
-      - name: Upload desktop installers
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          files: desktop-release-files/*
-          fail_on_unmatched_files: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  publish-desktop-manifest:
-    name: Publish desktop updater manifest
-    needs: [publish, desktop]
+  # 桌面安装包已复用上面的大构建 runner 编译并上传为 desktop-assets-*；
+  # 这里只起一台轻量 ubuntu-latest 统一归档安装器与 desktop-updater.json。
+  publish-desktop:
+    name: Publish desktop installers & manifest
+    needs: [publish]
     if: always() && needs.publish.result == 'success' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -694,18 +561,26 @@ jobs:
           merge-multiple: true
 
       - name: Build desktop-updater.json
+        id: manifest
         env:
           TAG_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          node scripts/publish-desktop-manifest.js --tag "$TAG_NAME" --dist desktop-dist --repo "$REPO"
-          cat desktop-dist/desktop-updater.json
+          if find desktop-dist -maxdepth 1 -type f 2>/dev/null | grep -q .; then
+            node scripts/publish-desktop-manifest.js --tag "$TAG_NAME" --dist desktop-dist --repo "$REPO"
+            cat desktop-dist/desktop-updater.json
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No desktop artifacts were produced; skipping desktop release upload."
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Upload desktop-updater.json to Release
+      - name: Upload desktop installers and manifest to Release
+        if: steps.manifest.outputs.has_files == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          files: desktop-dist/desktop-updater.json
+          files: desktop-dist/*
           fail_on_unmatched_files: false
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}

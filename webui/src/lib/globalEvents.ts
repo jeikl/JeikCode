@@ -8,7 +8,7 @@
  * 刷新后仍以同一份缓存恢复，与后端保持最终一致（对齐编辑/删除/回溯那套
  * “增量 + 回写缓存 + 刷新不丢”的既有语义）。
  */
-import type { GlobalWireEvent } from '../api';
+import { invalidateCapabilitiesCache, invalidateConfigCache, type GlobalWireEvent } from '../api.ts';
 
 export type GlobalEventListener = (event: GlobalWireEvent) => void;
 
@@ -25,13 +25,19 @@ export function onGlobalEvent(listener: GlobalEventListener): () => void {
 /** 分发一条事件。单个订阅者抛错不得影响其他订阅者与连接存活。 */
 export function emitGlobalEvent(event: GlobalWireEvent): void {
   if (event.type === 'config_reloaded') {
+    invalidateConfigCache();
+    invalidateCapabilitiesCache();
     try {
       window.dispatchEvent(new CustomEvent('jeikcode:config-reloaded'));
+      window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
     } catch {}
+  }
+  if (event.type === 'capabilities_changed') {
+    invalidateCapabilitiesCache();
   }
   if (event.type === 'git_updated') {
     try {
-      import('./gitStore').then((m) => {
+      import('./gitStore.ts').then((m) => {
         m.gitStore.handleRemoteUpdate({ cwd: event.cwd, force: true, fetch: event.fetch });
       });
     } catch {}
@@ -92,7 +98,7 @@ export function startGlobalEventStream(): () => void {
       try {
         // 动态导入：hub 保持零运行时依赖（node 单测可直接加载），
         // 同时避免 api 模块在非浏览器环境被静态拉起。
-        const { streamGlobalEvents } = await import('../api');
+        const { streamGlobalEvents } = await import('../api.ts');
         await streamGlobalEvents(emitGlobalEvent, abort.signal);
         attempt = 0;
       } catch (err) {

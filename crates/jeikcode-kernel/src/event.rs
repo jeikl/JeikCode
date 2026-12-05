@@ -25,6 +25,9 @@ pub struct SteeredInput {
     /// switch, reconnect replay) never fall back to text heuristics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
+    /// Raw user-authored text captured before steer/wrapper hooks run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
 }
 
 /// WHY a turn ended (FAILURE PERCEPTION). Carried by the terminal
@@ -110,6 +113,20 @@ pub enum AgentCommand {
         #[serde(default)]
         images: Vec<ImageContent>,
         context: String,
+    },
+    /// User prompt carrying optional caller identity, synthetic context, and
+    /// pre-wrap raw `display_text` so UI projections stay isolated from hooks
+    /// and preprocessors while keeping older command variants backward-compatible.
+    SendUserPrompt {
+        text: String,
+        #[serde(default)]
+        images: Vec<ImageContent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_text: Option<String>,
     },
     /// Host-injected synthetic prompt (e.g. an automated goal-mode continuation).
     /// Same execution path as `SendMessage` (user_prompt_submit hook, task-boundary
@@ -495,6 +512,7 @@ mod tests {
                 text: "follow up".into(),
                 images: Vec::new(),
                 message_id: None,
+                display_text: Some("follow up".into()),
             }],
         };
         let json = serde_json::to_string(&event).unwrap();
@@ -508,6 +526,7 @@ mod tests {
                 text: "follow up".into(),
                 images: Vec::new(),
                 message_id: None,
+                display_text: Some("follow up".into()),
             }]
         ));
     }

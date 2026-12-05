@@ -215,7 +215,7 @@ impl TranscriptHook {
 
 #[async_trait]
 impl LifecycleHooks for TranscriptHook {
-    /// Start a fresh turn buffer, recording the (post-hook) user text.
+    /// Start a fresh turn buffer, recording the user text.
     async fn user_prompt_submit(&self, text: &mut String) -> Result<(), String> {
         let mut g = self.lock();
         *g = Some(TurnBuffer {
@@ -223,6 +223,24 @@ impl LifecycleHooks for TranscriptHook {
             ..TurnBuffer::default()
         });
         Ok(())
+    }
+
+    /// Prefer pre-wrap `Message.display_text` when available on the pushed turn prompt
+    /// so wrapper boilerplate, reminders, local context, or VL captions never pollute `<id>.jsonl`.
+    async fn turn_start(&self, convo: &mut Conversation) {
+        let raw = convo
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User && !message.synthetic)
+            .and_then(|message| message.display_text.as_deref())
+            .map(str::to_string);
+        if let Some(raw_user) = raw {
+            let mut g = self.lock();
+            if let Some(buf) = g.as_mut() {
+                buf.user = raw_user;
+            }
+        }
     }
 
     /// Accumulate this round's assistant text / reasoning / tool calls / usage, and

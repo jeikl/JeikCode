@@ -47,7 +47,7 @@
 - ⚡ **9k 极简提示词与严苛纪律**：拒绝 30~50k 臃肿系统开销，单次起手仅占约 9~11k Token，将绝大部分宝贵上下文留给代码；全面开源，规则修改热重载即刻生效；
 - 📱 **全场景协同与全平台统一 Agent**：终端 TUI、现代 WebUI、Tauri 桌面端、后台 Daemon 以及 OpenWrt 软路由/网关（**x86_64 / aarch64**）全覆盖。无缝在 Windows、macOS、Linux（x64/ARM64）与 OpenWrt 软路由环境部署运行，统一架构、同一智能体心智与全端一致体验；
 - 🔒 **类 Git 状态机并发原子保护**：多文件大范围并发编辑严格原子性保护防脏写，强模型与弱模型均能稳定执行，支持一键 Undo 历史检查点回滚；
-- 🔄 **原生五大协议全栈兼容**：原生自适应支持 `OpenAI Chat`、`OpenAI Responses`、`Anthropic Claude`、`Google Gemini` 与 `Ollama` 格式，账号凭据与模型配置彻底解耦；
+- 🔄 **原生四大协议全栈兼容**：原生自适应支持 `OpenAI Chat`、`OpenAI Responses`、`Anthropic Claude` 与 `Google Gemini` 格式，账号凭据与模型配置彻底解耦；
 - 🧩 **开放生态与第三方兼容端点**：服务端暴露标准 OpenAI/Claude/Gemini API 端点，外部第三方工具、翻译插件或 OpenClaw 等 Agent 框架可直接无缝接入；
 - 🚀 **高频迭代与社区敏捷审批**：社区 Issue 和 PR 保持极高频审核与合入，快速发布 Beta 测试版本验证，真诚拥抱开源共创。
 

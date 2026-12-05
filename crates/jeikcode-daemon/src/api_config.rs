@@ -36,40 +36,123 @@ fn empty_config() -> Config {
 /// CodingPlan models — which no longer live in `config.providers` — are still
 /// selectable in the webui. Each selection id is reconstructed into a
 /// `ProviderConfig` view via the resolution boundary.
-pub(crate) fn config_response(config: &Config) -> ConfigResponse {
+/// Build sorted API views of all logical models and accounts for `/config` and `/providers`.
+pub(crate) fn catalog_providers_and_accounts(
+    config: &Config,
+) -> (String, Vec<ProviderInfo>, Vec<crate::AccountInfo>) {
     let default_selection = config.effective_model_selection().unwrap_or_default();
     let logical_models = config.logical_models();
-    let mut ids: Vec<String> = logical_models.keys().cloned().collect();
-    ids.sort();
-    let providers = ids
-        .iter()
+    let activity = crate::provider_activity::snapshot();
+
+    let mut providers: Vec<ProviderInfo> = logical_models
+        .keys()
         .filter_map(|id| {
             config.provider_config_for_selection(id).map(|p| {
-                let mut info = provider_info(id, &p, &default_selection);
-                if let Some(m) = logical_models.get(id) {
-                    info.account = Some(m.account.clone());
-                }
-                info
+                model_provider_info_from_catalog(
+                    &logical_models,
+                    &activity,
+                    id,
+                    &p,
+                    &default_selection,
+                )
             })
         })
         .collect();
+    providers.sort_by(|a, b| {
+        crate::provider_activity::compare_activity_order(
+            a.is_default,
+            a.last_used_at,
+            a.created_at,
+            a.display_name.as_deref().unwrap_or(&a.name),
+            b.is_default,
+            b.last_used_at,
+            b.created_at,
+            b.display_name.as_deref().unwrap_or(&b.name),
+        )
+    });
 
     let logical_accounts = config.logical_accounts();
-    let mut account_ids: Vec<String> = logical_accounts.keys().cloned().collect();
-    account_ids.sort();
-    let accounts = account_ids
-        .into_iter()
+    let mut accounts_with_default: Vec<(bool, crate::AccountInfo)> = logical_accounts
+        .keys()
         .map(|id| {
-            let a = &logical_accounts[&id];
-            crate::AccountInfo {
-                id: id.clone(),
-                provider_type: a.provider.clone(),
-                base_url: a.base_url.clone(),
-                has_api_key: a.api_key.as_ref().is_some_and(|k| !k.is_empty()),
-                skip_tls_verify: a.skip_tls_verify,
-            }
+            let a = &logical_accounts[id];
+            let model_ids: Vec<&str> = providers
+                .iter()
+                .filter(|p| p.account.as_deref() == Some(id.as_str()))
+                .map(|p| p.name.as_str())
+                .collect();
+            let has_default = providers
+                .iter()
+                .any(|p| p.account.as_deref() == Some(id.as_str()) && p.is_default);
+            let (last_used_at, created_at) =
+                crate::provider_activity::effective_account_times(&activity, id, &model_ids);
+            (
+                has_default,
+                crate::AccountInfo {
+                    id: id.clone(),
+                    provider_type: a.provider.clone(),
+                    base_url: a.base_url.clone(),
+                    has_api_key: a.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+                    skip_tls_verify: a.skip_tls_verify,
+                    last_used_at,
+                    created_at,
+                },
+            )
         })
         .collect();
+    accounts_with_default.sort_by(|(a_def, a), (b_def, b)| {
+        crate::provider_activity::compare_activity_order(
+            *a_def,
+            a.last_used_at,
+            a.created_at,
+            &a.id,
+            *b_def,
+            b.last_used_at,
+            b.created_at,
+            &b.id,
+        )
+    });
+    let accounts: Vec<crate::AccountInfo> =
+        accounts_with_default.into_iter().map(|(_, a)| a).collect();
+
+    (default_selection, providers, accounts)
+}
+
+/// Build a `ProviderInfo` enriched with `account`, `display_name`, and activity timestamps.
+pub(crate) fn model_provider_info(
+    config: &Config,
+    id: &str,
+    p: &ProviderConfig,
+    default_provider: &str,
+) -> ProviderInfo {
+    let logical_models = config.logical_models();
+    let activity = crate::provider_activity::snapshot();
+    model_provider_info_from_catalog(&logical_models, &activity, id, p, default_provider)
+}
+
+fn model_provider_info_from_catalog(
+    logical_models: &std::collections::HashMap<
+        String,
+        jeikcode_config::config::provider::ModelProfileConfig,
+    >,
+    activity: &crate::provider_activity::ProviderActivityState,
+    id: &str,
+    p: &ProviderConfig,
+    default_provider: &str,
+) -> ProviderInfo {
+    let mut info = provider_info(id, p, default_provider);
+    if let Some(m) = logical_models.get(id) {
+        info.account = Some(m.account.clone());
+        info.display_name = m.display_name.clone();
+    }
+    let (last_used_at, created_at) = crate::provider_activity::model_times(activity, id);
+    info.last_used_at = last_used_at;
+    info.created_at = created_at;
+    info
+}
+
+pub(crate) fn config_response(config: &Config) -> ConfigResponse {
+    let (default_selection, providers, accounts) = catalog_providers_and_accounts(config);
 
     let language = config
         .language
@@ -80,7 +163,10 @@ pub(crate) fn config_response(config: &Config) -> ConfigResponse {
     ConfigResponse {
         path: Config::default_path(),
         default_provider: default_selection,
-        default_workdir: config.default_workdir.clone(),
+        default_workdir: config
+            .default_workdir
+            .as_deref()
+            .map(|s| jeikcode_capabilities::pathnorm::strip_verbatim(s).into_owned()),
         providers,
         accounts,
         language,
@@ -121,6 +207,9 @@ pub(crate) fn provider_info(
         supports_vision: p.supports_vision,
         reasoning_model: p.reasoning_model,
         account: None,
+        display_name: None,
+        last_used_at: None,
+        created_at: None,
     }
 }
 
@@ -133,16 +222,12 @@ pub(crate) fn validate_provider_name(name: &str) -> Result<String, String> {
     if trimmed == "." || trimmed == ".." {
         return Err("Provider name cannot be '.' or '..'".into());
     }
-    if trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains('\0')
+    if trimmed.contains('\0')
         || trimmed.contains('\n')
         || trimmed.contains('\r')
         || trimmed.contains('\t')
     {
-        return Err(
-            "Provider name cannot contain /, \\, NUL, newline, carriage return, or tab".into(),
-        );
+        return Err("Provider name cannot contain NUL, newline, carriage return, or tab".into());
     }
     Ok(trimmed.to_string())
 }
@@ -250,6 +335,16 @@ pub(crate) struct RemoteAccessBody {
     host: String,
     port: u16,
     #[serde(default)]
+    protocol: Option<crate::remote_tls::RemoteAccessProtocol>,
+    #[serde(default)]
+    tls_mode: Option<crate::remote_tls::RemoteTlsMode>,
+    #[serde(default)]
+    tls_domain: Option<String>,
+    #[serde(default)]
+    tls_cert_path: Option<String>,
+    #[serde(default)]
+    tls_key_path: Option<String>,
+    #[serde(default)]
     token: String,
     #[serde(default)]
     no_token: bool,
@@ -265,12 +360,14 @@ pub(crate) struct RemoteAccessBody {
     restart: bool,
 }
 
-#[derive(Debug, serde::Serialize)]
-struct RemoteAccessStatus {
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct RemoteAccessStatus {
     host: String,
     port: u16,
     no_token: bool,
     active: bool,
+    protocol: crate::remote_tls::RemoteAccessProtocol,
+    tls: crate::remote_tls::RemoteTlsStatus,
     token: Option<String>,
     url: Option<String>,
     /// Every address another device can open. `url` is the first of these.
@@ -292,6 +389,13 @@ struct RemoteAccessStatus {
     /// How this process was started: `desktop` / `systemd` / `procd` /
     /// `launchd` / `windows-logon` / `foreground`. Restarts follow this mode.
     launch_mode: &'static str,
+}
+
+pub(crate) fn build_remote_status(
+    state: &crate::AppState,
+    token: Option<String>,
+) -> RemoteAccessStatus {
+    remote_status(state, token)
 }
 
 fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccessStatus {
@@ -318,8 +422,36 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
         || !state
             .enforce_token
             .load(std::sync::atomic::Ordering::Relaxed);
+    let tls_snapshot = state.remote_tls.snapshot();
     let urls = if active {
-        access_urls(&host, port, token.as_deref(), no_token)
+        match tls_snapshot.protocol {
+            crate::remote_tls::RemoteAccessProtocol::Http => {
+                access_urls(&host, port, token.as_deref(), no_token)
+            }
+            crate::remote_tls::RemoteAccessProtocol::Https => {
+                if !tls_snapshot.ready {
+                    Vec::new()
+                } else {
+                    let target_hosts = match tls_snapshot.mode {
+                        crate::remote_tls::RemoteTlsMode::Acme => tls_snapshot
+                            .domain
+                            .as_ref()
+                            .map(|d| d.trim().to_string())
+                            .filter(|d| !d.is_empty())
+                            .into_iter()
+                            .collect::<Vec<_>>(),
+                        crate::remote_tls::RemoteTlsMode::Custom => tls_snapshot.hosts.clone(),
+                        crate::remote_tls::RemoteTlsMode::SelfSigned => {
+                            access_hosts_for_bind(&host)
+                        }
+                    };
+                    target_hosts
+                        .into_iter()
+                        .map(|h| format_scheme_url("https", &h, port, token.as_deref(), no_token))
+                        .collect()
+                }
+            }
+        }
     } else {
         Vec::new()
     };
@@ -329,6 +461,8 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
         port,
         no_token,
         active,
+        protocol: tls_snapshot.protocol,
+        tls: tls_snapshot.to_wire(),
         token,
         url,
         urls,
@@ -339,18 +473,45 @@ fn remote_status(state: &crate::AppState, token: Option<String>) -> RemoteAccess
     }
 }
 
-fn format_access_url(host: &str, port: u16, token: Option<&str>, no_token: bool) -> String {
+fn format_scheme_url(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    token: Option<&str>,
+    no_token: bool,
+) -> String {
     let display = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
+    let omit_port = (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+    let authority = if omit_port {
+        display
+    } else {
+        format!("{display}:{port}")
+    };
     if !no_token {
         if let Some(tok) = token.filter(|item| !item.is_empty()) {
-            return format!("http://{display}:{port}/?token={tok}");
+            return format!("{scheme}://{authority}/?token={tok}");
         }
     }
-    format!("http://{display}:{port}/")
+    format!("{scheme}://{authority}/")
+}
+
+#[cfg(test)]
+fn format_access_url(host: &str, port: u16, token: Option<&str>, no_token: bool) -> String {
+    format_scheme_url("http", host, port, token, no_token)
+}
+
+pub(crate) fn access_hosts_for_bind(host: &str) -> Vec<String> {
+    if is_unspecified_host(host) {
+        shareable_network_addrs()
+    } else if is_loopback_host(host) {
+        vec!["127.0.0.1".to_string()]
+    } else {
+        vec![host.to_string()]
+    }
 }
 
 /// Addresses that belong on a link sent to another device.
@@ -358,16 +519,9 @@ fn format_access_url(host: &str, port: u16, token: Option<&str>, no_token: bool)
 /// A `0.0.0.0` / `::` listener is reachable on every interface, but the URL
 /// must not be `127.0.0.1`: that address only opens on this computer.
 fn access_urls(host: &str, port: u16, token: Option<&str>, no_token: bool) -> Vec<String> {
-    let hosts = if is_unspecified_host(host) {
-        shareable_network_addrs()
-    } else if is_loopback_host(host) {
-        vec!["127.0.0.1".to_string()]
-    } else {
-        vec![host.to_string()]
-    };
-    hosts
+    access_hosts_for_bind(host)
         .into_iter()
-        .map(|item| format_access_url(&item, port, token, no_token))
+        .map(|item| format_scheme_url("http", &item, port, token, no_token))
         .collect()
 }
 
@@ -1193,7 +1347,29 @@ pub(crate) async fn post_remote_access(
         let restart_port = body.port;
         let no_token = body.no_token;
         return match apply_launch_settings(&state, &body) {
-            Ok(status) => {
+            Ok(mut status) => {
+                let effective_host = if restart_host.is_empty() {
+                    state.bind_host.clone()
+                } else {
+                    restart_host.clone()
+                };
+                let host_changed = !effective_host.eq_ignore_ascii_case(&state.bind_host);
+                let handled = apply_protocol_selection(
+                    &state,
+                    &body,
+                    effective_host,
+                    state.bind_port,
+                    host_changed,
+                    !should_restart,
+                );
+                if handled {
+                    status = build_remote_status(&state, status.token.clone());
+                } else {
+                    crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated {
+                        status: status.clone(),
+                    });
+                }
+
                 if should_restart {
                     let effective_token = status.token.clone().or_else(|| {
                         let t = body.token.trim();
@@ -1227,7 +1403,11 @@ pub(crate) async fn post_remote_access(
             prev.abort_all();
         }
         restore_remote_auth(&state);
-        return Json(remote_status(&state, None)).into_response();
+        let status = remote_status(&state, None);
+        crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated {
+            status: status.clone(),
+        });
+        return Json(status).into_response();
     }
 
     let host = body.host.trim().to_string();
@@ -1348,8 +1528,16 @@ pub(crate) async fn post_remote_access(
 
     let mut aborts = Vec::new();
     let router_primary = router.clone();
+    let tls_primary = state.live_tls.clone();
     let task_primary = tokio::spawn(async move {
-        if let Err(err) = axum::serve(primary_listener, router_primary).await {
+        if let Err(err) = crate::tls_server::serve_listener_with_tls(
+            primary_listener,
+            router_primary,
+            tls_primary,
+            None,
+        )
+        .await
+        {
             tracing::error!(?err, "temporary remote listener stopped");
         }
     });
@@ -1357,8 +1545,16 @@ pub(crate) async fn post_remote_access(
 
     if let Some(secondary) = secondary_listener {
         let router_secondary = router.clone();
+        let tls_secondary = state.live_tls.clone();
         let task_secondary = tokio::spawn(async move {
-            if let Err(err) = axum::serve(secondary, router_secondary).await {
+            if let Err(err) = crate::tls_server::serve_listener_with_tls(
+                secondary,
+                router_secondary,
+                tls_secondary,
+                None,
+            )
+            .await
+            {
                 tracing::error!(?err, "temporary remote secondary listener stopped");
             }
         });
@@ -1370,13 +1566,95 @@ pub(crate) async fn post_remote_access(
         .extra_remote
         .lock()
         .unwrap_or_else(|err| err.into_inner()) = Some(crate::ExtraRemoteBind {
-        host,
+        host: host.clone(),
         port: body.port,
         aborts,
         token: minted.clone(),
     });
 
-    Json(with_firewall(remote_status(&state, minted)).await).into_response()
+    apply_protocol_selection(&state, &body, host, body.port, false, true);
+
+    let status = with_firewall(remote_status(&state, minted)).await;
+    crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated {
+        status: status.clone(),
+    });
+    Json(status).into_response()
+}
+
+/// 根据请求参数切换 HTTP / HTTPS 协议或触发证书申请/解析任务，返回是否已更新协议状态。
+fn apply_protocol_selection(
+    state: &crate::AppState,
+    body: &RemoteAccessBody,
+    effective_host: String,
+    effective_port: u16,
+    host_changed: bool,
+    allow_provision: bool,
+) -> bool {
+    let Some(protocol) = body.protocol else {
+        return false;
+    };
+    match protocol {
+        crate::remote_tls::RemoteAccessProtocol::Http => {
+            state.remote_tls.switch_to_http(&state.live_tls);
+            let status = build_remote_status(state, None);
+            crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated { status });
+        }
+        crate::remote_tls::RemoteAccessProtocol::Https => {
+            let mode = body
+                .tls_mode
+                .unwrap_or_else(|| state.remote_tls.snapshot().mode);
+            if state.remote_tls.same_ready_target(
+                mode,
+                body.tls_domain.as_deref(),
+                body.tls_cert_path.as_deref(),
+                body.tls_key_path.as_deref(),
+                host_changed,
+            ) {
+                let _ = state
+                    .remote_tls
+                    .ensure_https_active_from_disk(&state.live_tls);
+                let status = build_remote_status(state, None);
+                crate::publish_global(crate::GlobalWireEvent::RemoteAccessUpdated { status });
+            } else if allow_provision {
+                crate::remote_tls::start_provisioning(
+                    state.clone(),
+                    mode,
+                    body.tls_domain.clone(),
+                    body.tls_cert_path.clone(),
+                    body.tls_key_path.clone(),
+                    effective_host,
+                    effective_port,
+                );
+            }
+        }
+    }
+    true
+}
+
+/// POST /api/remote-access/tls/cancel — 停止当前正在执行的 HTTPS 证书申请并广播状态。
+pub(crate) async fn post_remote_tls_cancel(
+    State(state): State<crate::AppState>,
+) -> impl IntoResponse {
+    crate::remote_tls::cancel_provisioning(&state);
+    let status = remote_status(&state, None);
+    Json(status).into_response()
+}
+
+/// POST /api/remote-access/tls/retry — 覆盖旧日志并重新触发当前配置的 HTTPS 证书申请。
+pub(crate) async fn post_remote_tls_retry(
+    State(state): State<crate::AppState>,
+) -> impl IntoResponse {
+    let (bind_host, bind_port) = {
+        let extra = state.extra_remote.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bind) = extra.as_ref() {
+            (bind.host.clone(), bind.port)
+        } else {
+            (state.bind_host.clone(), state.bind_port)
+        }
+    };
+    crate::remote_tls::retry_provisioning(state.clone(), bind_host, bind_port);
+    let status = remote_status(&state, None);
+    Json(status).into_response()
 }
 
 #[derive(Debug, Clone)]
@@ -1590,8 +1868,16 @@ fn default_agent_global_mode() -> String {
     "build".to_string()
 }
 
+fn default_process_display_mode() -> String {
+    "key_details".to_string()
+}
+
 fn default_toggle_shortcut() -> String {
     "Ctrl+Alt+J".to_string()
+}
+
+fn default_github_coauthor() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1604,6 +1890,12 @@ pub struct DesktopSettingsPayload {
     /// 选择 `"global"` 策略时生效的全局模式：`"build"` | `"plan"` | `"accept_edits"` | `"bypass"`。
     #[serde(default = "default_agent_global_mode")]
     pub agent_global_mode: String,
+    /// 工作过程展示模式：`"key_details"`（关键细节，默认）或 `"full"`（完整过程）。
+    #[serde(default = "default_process_display_mode")]
+    pub process_display_mode: String,
+    /// 仅 GitHub 仓库提交附带 JeikCode 共同署名 Trailer（默认开启）。
+    #[serde(default = "default_github_coauthor")]
+    pub github_coauthor: bool,
     /// 运行时切换模型：开启后，运行中的回合在下一个模型小轮自动换 provider，
     /// 保留当前上下文；关闭时沿用“下一轮生效/延后”的旧行为。
     #[serde(default)]
@@ -1629,6 +1921,8 @@ impl Default for DesktopSettingsPayload {
             close_action: default_close_action(),
             agent_mode_policy: default_agent_mode_policy(),
             agent_global_mode: default_agent_global_mode(),
+            process_display_mode: default_process_display_mode(),
+            github_coauthor: default_github_coauthor(),
             runtime_model_switch: false,
             autostart: false,
             hide_taskbar_icon: false,
@@ -1646,6 +1940,10 @@ pub struct DesktopSettingsUpdate {
     pub agent_mode_policy: Option<String>,
     #[serde(default)]
     pub agent_global_mode: Option<String>,
+    #[serde(default)]
+    pub process_display_mode: Option<String>,
+    #[serde(default)]
+    pub github_coauthor: Option<bool>,
     #[serde(default)]
     pub runtime_model_switch: Option<bool>,
     #[serde(default)]
@@ -1685,6 +1983,16 @@ pub(crate) fn normalize_desktop_settings(
             .unwrap_or(crate::approval_mode::ApprovalMode::Build)
             .wire()
             .to_string();
+    let trimmed_display_mode = payload.process_display_mode.trim();
+    payload.process_display_mode = if trimmed_display_mode.eq_ignore_ascii_case("full") {
+        "full".to_string()
+    } else if trimmed_display_mode.eq_ignore_ascii_case("key_details")
+        || trimmed_display_mode.eq_ignore_ascii_case("standard")
+    {
+        "key_details".to_string()
+    } else {
+        default_process_display_mode()
+    };
     payload.toggle_shortcut = payload.toggle_shortcut.trim().to_string();
     payload
 }
@@ -1745,6 +2053,15 @@ fn desktop_settings_from_object(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("build")
             .to_string(),
+        process_display_mode: root
+            .get("process_display_mode")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(default_process_display_mode),
+        github_coauthor: root
+            .get("github_coauthor")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(default_github_coauthor),
         runtime_model_switch: root
             .get("runtime_model_switch")
             .and_then(serde_json::Value::as_bool)
@@ -1803,6 +2120,12 @@ pub(crate) fn merge_desktop_settings_at(
     if let Some(mode) = &update.agent_global_mode {
         current.agent_global_mode = mode.clone();
     }
+    if let Some(display_mode) = &update.process_display_mode {
+        current.process_display_mode = display_mode.clone();
+    }
+    if let Some(enabled) = update.github_coauthor {
+        current.github_coauthor = enabled;
+    }
     if let Some(enabled) = update.runtime_model_switch {
         current.runtime_model_switch = enabled;
     }
@@ -1827,6 +2150,14 @@ pub(crate) fn merge_desktop_settings_at(
     root.insert(
         "agent_global_mode".to_string(),
         serde_json::Value::String(normalized.agent_global_mode.clone()),
+    );
+    root.insert(
+        "process_display_mode".to_string(),
+        serde_json::Value::String(normalized.process_display_mode.clone()),
+    );
+    root.insert(
+        "github_coauthor".to_string(),
+        serde_json::Value::Bool(normalized.github_coauthor),
     );
     root.insert(
         "runtime_model_switch".to_string(),
@@ -1916,6 +2247,7 @@ pub(crate) async fn reload_config(State(state): State<AppState>) -> impl IntoRes
     };
     let _ = crate::reload_mcp_and_live_runtime(&state, true, None).await;
     crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+    crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged { working_dir: None });
     Json(config_response(&config)).into_response()
 }
 
@@ -1972,6 +2304,7 @@ mod tests {
             skip_tls_verify: false,
             ephemeral: false,
             capable_model: None,
+            compat: Default::default(),
             pricing: None,
             supports_vision: None,
             reasoning_model: None,
@@ -2177,10 +2510,7 @@ mod tests {
                 host: "0.0.0.0".into(),
                 port: 4096,
                 token: "next-token".into(),
-                no_token: false,
-                stop: false,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), apply)
@@ -2202,11 +2532,8 @@ mod tests {
             Json(RemoteAccessBody {
                 host: "0.0.0.0".into(),
                 port: 4096,
-                token: String::new(),
-                no_token: false,
                 stop: true,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), stop)
@@ -2234,11 +2561,8 @@ mod tests {
             Json(RemoteAccessBody {
                 host: "0.0.0.0".into(),
                 port: 4096,
-                token: String::new(),
                 no_token: true,
-                stop: false,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         )
         .await
@@ -2278,10 +2602,7 @@ mod tests {
                 host: "192.0.2.1".into(),
                 port: 4097,
                 token: "next-token".into(),
-                no_token: false,
-                stop: false,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), different_port)
@@ -2301,10 +2622,7 @@ mod tests {
                 host: "192.0.2.1".into(),
                 port: 4096,
                 token: "next-token".into(),
-                no_token: false,
-                stop: false,
-                apply_launch: false,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), same_port)
@@ -2336,10 +2654,8 @@ mod tests {
                 host: "0.0.0.0".into(),
                 port: 13457,
                 token: "user-token".into(),
-                no_token: false,
-                stop: false,
                 apply_launch: true,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), same_port)
@@ -2360,10 +2676,8 @@ mod tests {
                 host: "0.0.0.0".into(),
                 port: 4096,
                 token: "later-token".into(),
-                no_token: false,
-                stop: false,
                 apply_launch: true,
-                restart: false,
+                ..Default::default()
             }),
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), next_port)
@@ -2380,11 +2694,9 @@ mod tests {
             Json(RemoteAccessBody {
                 host: "0.0.0.0".into(),
                 port: 13457,
-                token: String::new(),
                 no_token: true,
-                stop: false,
                 apply_launch: true,
-                restart: false,
+                ..Default::default()
             }),
         );
         let response = tokio::time::timeout(std::time::Duration::from_secs(5), open_now)
@@ -2609,6 +2921,101 @@ mod tests {
     }
 
     #[test]
+    fn desktop_settings_process_display_mode_round_trip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+
+        // 全新安装默认展示关键细节
+        assert_eq!(
+            super::load_desktop_settings_payload_at(&path).process_display_mode,
+            "key_details"
+        );
+
+        // 无该字段的老版本配置文件升级读取时默认展示关键细节，且不覆盖已有其他字段
+        std::fs::write(&path, r#"{"close_action":"tray"}"#).unwrap();
+        let upgraded = super::load_desktop_settings_payload_at(&path);
+        assert_eq!(upgraded.process_display_mode, "key_details");
+        assert_eq!(upgraded.close_action, "tray");
+
+        // 用户显式切换为 full 后持久化保留，不受无关更新或后续读取影响
+        let to_full = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                process_display_mode: Some("FULL".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(to_full.process_display_mode, "full");
+        assert_eq!(
+            super::load_desktop_settings_payload_at(&path).process_display_mode,
+            "full"
+        );
+
+        // 修改其他设置时不得覆盖用户已配置的 process_display_mode
+        let after_other = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                close_action: Some("quit".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_other.process_display_mode, "full");
+
+        // 用户切回 key_details
+        let back_to_key = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                process_display_mode: Some("KEY_DETAILS".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(back_to_key.process_display_mode, "key_details");
+
+        // 非法值归一为默认 key_details
+        let normalized = super::normalize_desktop_settings(super::DesktopSettingsPayload {
+            process_display_mode: "unexpected".into(),
+            ..Default::default()
+        });
+        assert_eq!(normalized.process_display_mode, "key_details");
+    }
+
+    #[test]
+    fn desktop_settings_github_coauthor_round_trip() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+
+        assert!(super::load_desktop_settings_payload_at(&path).github_coauthor);
+
+        let disabled = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                github_coauthor: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!disabled.github_coauthor);
+        assert!(!super::load_desktop_settings_payload_at(&path).github_coauthor);
+
+        let after_other = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                close_action: Some("tray".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!after_other.github_coauthor);
+
+        let re_enabled = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                github_coauthor: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(re_enabled.github_coauthor);
+    }
+
+    #[test]
     fn desktop_settings_merge_preserves_fields_written_by_other_writers() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("desktop-settings.json");
@@ -2642,5 +3049,27 @@ mod tests {
             written["future_window_geometry"]["width"], 1280,
             "a partial settings write must not drop fields owned by the desktop shell"
         );
+    }
+
+    #[test]
+    fn validate_provider_name_allows_slashes_and_rejects_control_chars() {
+        assert_eq!(
+            validate_provider_name("deepseek-ai/DeepSeek-V3").unwrap(),
+            "deepseek-ai/DeepSeek-V3"
+        );
+        assert_eq!(
+            validate_provider_name("org/newapi/v1").unwrap(),
+            "org/newapi/v1"
+        );
+        assert_eq!(
+            validate_provider_name(r"team\provider").unwrap(),
+            r"team\provider"
+        );
+        assert!(validate_provider_name("").is_err());
+        assert!(validate_provider_name("   ").is_err());
+        assert!(validate_provider_name(".").is_err());
+        assert!(validate_provider_name("..").is_err());
+        assert!(validate_provider_name("bad\nname").is_err());
+        assert!(validate_provider_name("bad\0name").is_err());
     }
 }

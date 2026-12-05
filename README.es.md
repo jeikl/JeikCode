@@ -47,7 +47,7 @@
 - ⚡ **Prompts mínimos de 9k y alta disciplina**: evita prompts de sistema inflados de 30–50k tokens. Un turno estándar consume solo ~9–11k tokens, reservando el máximo contexto para el código; las reglas se recargan en caliente;
 - 📱 **Flujos omnicanal y agente unificado**: TUI de terminal, WebUI moderna, aplicación Tauri, demonio en segundo plano y routers/pasarelas OpenWrt (x86_64 / aarch64). Experiencia coherente en Windows, macOS, Linux y OpenWrt;
 - 🔒 **Protección atómica estilo Git**: límites estrictos en ediciones concurrentes de archivos eliminan escrituras sucias. Funciona con modelos potentes y ligeros, con deshacer y puntos de restauración en un clic;
-- 🔄 **Soporte nativo de 5 protocolos**: `OpenAI Chat`, `OpenAI Responses`, `Anthropic Claude`, `Google Gemini` y `Ollama`, con desacoplamiento total de cuentas y modelos;
+- 🔄 **Soporte nativo de 4 protocolos**: `OpenAI Chat`, `OpenAI Responses`, `Anthropic Claude` y `Google Gemini`, con desacoplamiento total de cuentas y modelos;
 - 🧩 **Pasarela triprotocolo y ecosistema abierto**: expone endpoints de servidor compatibles con OpenAI, Anthropic y Gemini, permitiendo que OpenClaw o plugins de traducción se conecten sin esfuerzo;
 - 🚀 **Iteraciones rápidas y revisión ágil**: los Issues y PR de la comunidad se revisan y fusionan con gran velocidad, acompañados de builds beta frecuentes.
 

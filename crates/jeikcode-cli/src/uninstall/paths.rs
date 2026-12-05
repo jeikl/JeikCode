@@ -28,7 +28,13 @@ pub struct UninstallManifest {
 
 pub fn uninstall_manifest() -> UninstallManifest {
     UninstallManifest {
-        credential_files: &["auth.toml", "mcp.json", "config.toml", "JEIKCODE.md"],
+        credential_files: &[
+            "auth.toml",
+            "mcp_auth.toml",
+            "mcp.json",
+            "config.toml",
+            "JEIKCODE.md",
+        ],
         state_files: &[
             "history",
             "input_history.txt",
@@ -37,6 +43,8 @@ pub fn uninstall_manifest() -> UninstallManifest {
             "device_id",
             "config_teachs.md",
             "cli-install.json",
+            "mcp_trust.json",
+            ".last_seen_version",
         ],
         state_dirs: &[
             "staged",
@@ -46,6 +54,7 @@ pub fn uninstall_manifest() -> UninstallManifest {
             "skills",
             "prompts",
             "thesaurus",
+            "teaches",
         ],
         state_prefixes: &["notice."],
     }
@@ -60,7 +69,7 @@ pub struct UnixRcPaths {
 
 #[cfg(unix)]
 pub fn unix_rc_paths() -> UnixRcPaths {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
     unix_rc_paths_for_home(&home)
 }
 

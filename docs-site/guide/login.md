@@ -1,6 +1,6 @@
 # Model Configuration
 
-JeikCode decouples **Provider Accounts (`provider_accounts`)** from **Model Profiles (`models`)**, supporting official APIs from major LLM vendors, proxy gateways, and local offline inference runtimes (such as Ollama, vLLM, and LM Studio).
+JeikCode decouples **Provider Accounts (`provider_accounts`)** from **Model Profiles (`models`)**, supporting official APIs from major LLM vendors, proxy gateways, and OpenAI-compatible local inference runtimes (such as vLLM and LM Studio).
 
 ---
 
@@ -8,11 +8,10 @@ JeikCode decouples **Provider Accounts (`provider_accounts`)** from **Model Prof
 
 JeikCode natively supports the following upstream LLM communication protocols:
 
-- `openai-compatible`: OpenAI Chat Completions compatible API and proxy gateways
+- `chat-completions`: OpenAI Chat Completions compatible API and proxy gateways
 - `responses`: OpenAI Responses native streaming protocol
 - `anthropic`: Anthropic Claude native Messages protocol
 - `gemini`: Google Gemini native protocol
-- `ollama`: Local Ollama native protocol
 
 ---
 
@@ -69,7 +68,7 @@ Opens an interactive menu displaying configured models and your currently active
 /provider
 ```
 
-Interactively add or edit provider accounts (DeepSeek, Anthropic Claude, OpenAI, Google Gemini, SiliconFlow, Zhipu AI, Moonshot, OpenRouter, Ollama, etc.) and enter your API key to write it to your configuration.
+Interactively add or edit provider accounts (DeepSeek, Anthropic Claude, OpenAI, Google Gemini, SiliconFlow, Zhipu AI, Moonshot, OpenRouter, etc.) and enter your API key to write it to your configuration.
 
 ---
 

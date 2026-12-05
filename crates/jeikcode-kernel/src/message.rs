@@ -22,6 +22,10 @@ pub const LEGACY_COLD_SUMMARY_PREFIX: &str =
 /// continues from the last real assistant/tool content.
 pub const TURN_DIAGNOSTIC_ORIGIN: &str = "turn_diagnostic";
 
+/// 跨工作区迁移会话时注入的合成用户提示词来源标记。
+/// 需要透传至模型历史上下文（不作为 UI 气泡展示），仅在未消费时用于同源替换防堆叠。
+pub const WORKSPACE_MIGRATED_ORIGIN: &str = "workspace_migrated";
+
 /// Extract the bare cold-summary strings from a kernel message list: the
 /// synthetic messages tagged [`LEGACY_COLD_SUMMARY_ORIGIN`], with their
 /// [`LEGACY_COLD_SUMMARY_PREFIX`] stripped. Mirrors the daemon importer's decode
@@ -71,7 +75,7 @@ pub struct ImageContent {
 /// hard — so an adapter uses `provider` to echo a token back ONLY to its own backend
 /// and to leave another vendor's block untouched. A REDACTED thinking block carries an
 /// empty `text` with `opaque = Some(data)`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningBlock {
     /// Human-readable thinking (may be empty/redacted).
     pub text: String,
@@ -81,8 +85,7 @@ pub struct ReasoningBlock {
     /// plain-text reasoning unit with no signature.
     #[serde(default)]
     pub opaque: Option<String>,
-    /// Attribution — which provider produced `opaque`. INVARIANT: `opaque.is_some()` ⇒
-    /// `provider.is_some()`.
+    /// Attribution — which provider scope produced this block.
     #[serde(default)]
     pub provider: Option<String>,
     /// Provider-native item id for prefix-cache replay (OpenAI Responses `rs_…`).
@@ -90,6 +93,26 @@ pub struct ReasoningBlock {
     /// ADDITIVE: `#[serde(default)]` so older snapshots still deserialize.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// 上游原始思考项/签名锚点 JSON 黑盒，供同来源适配器 100% 原样透传；内核不解析其内部结构。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_item: Option<serde_json::Value>,
+    /// 已实测拒收过本思考块的目标 `provider_scope` 列表（仅内核发包前过滤使用，永不上网）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_for: Vec<String>,
+}
+
+impl ReasoningBlock {
+    pub fn is_rejected_for(&self, target_scope: &str) -> bool {
+        self.rejected_for.iter().any(|s| s == target_scope)
+    }
+
+    pub fn mark_rejected_for(&mut self, target_scope: &str) -> bool {
+        if target_scope.is_empty() || self.is_rejected_for(target_scope) {
+            return false;
+        }
+        self.rejected_for.push(target_scope.to_string());
+        true
+    }
 }
 
 /// Kernel-native per-message execution stats, recorded at on_model_response.
@@ -139,6 +162,10 @@ pub struct MessageMeta {
     /// `None` if unavailable or from an older snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
+    /// 该条助手元数据的 `tokens.prompt` / `used_tokens` 是否已因压缩而按比例缩放，
+    /// 不再代表当前发送前缀的真实上游计数；直到下一轮收到新回复为止。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub anchor_stale: bool,
 }
 
 /// 持久化到会话消息上的结构化系统通知元数据，使快照回放、`DisplayHook` 与实时事件
@@ -256,6 +283,12 @@ pub struct Message {
     /// signature, fully served by the flat `reasoning` below.
     #[serde(default)]
     pub reasoning: Option<String>,
+    /// 产生扁平 `reasoning` 纯文本的来源 `provider_scope`（兼容无结构化块的路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_provider: Option<String>,
+    /// 已实测拒收过扁平 `reasoning` 纯文本的目标 `provider_scope` 列表（仅内核过滤使用，永不上网）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_rejected_for: Vec<String>,
     /// Inline images attached to this message (multimodal user input). ADDITIVE:
     /// `#[serde(default)]` so an older snapshot (no `images`) still deserializes (→
     /// empty). Empty for every non-image message — so a text-only path keeps rendering
@@ -287,6 +320,10 @@ pub struct Message {
     /// 结构化系统通知元数据（仅 `turn_diagnostic` 等展示型消息携带，绝不进入模型上下文）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<MessageNoticeMeta>,
+    /// 用户原始输入原文（在 `UserWrapHook` / `FirstUserQuery` / `<system-reminder>` 包装之前固化）。
+    /// Sidecar — 仅用于历史气泡展示、大纲标题与会话重命名隔离，永不进入模型请求载体。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_text: Option<String>,
 }
 
 impl Message {
@@ -302,11 +339,14 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     pub fn user(text: impl Into<String>) -> Self {
@@ -321,11 +361,14 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -340,11 +383,14 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     /// A tool RESULT. `is_error` is now STORED (a real adapter must echo it to the
@@ -365,11 +411,14 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     /// A KERNEL-INJECTED synthetic `Role::User` message (compaction cold summary or
@@ -391,11 +440,14 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images: vec![],
             reasoning_blocks: vec![],
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     /// A KERNEL-INJECTED synthetic `Role::User` message that opens a new autonomous
@@ -421,11 +473,14 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images,
             reasoning_blocks: vec![],
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
     /// A KERNEL-INJECTED `Role::User` message carrying `images` — used by the agent
@@ -445,11 +500,14 @@ impl Message {
             autonomous_turn: false,
             internal_origin: None,
             reasoning: None,
+            reasoning_provider: None,
+            reasoning_rejected_for: vec![],
             images,
             reasoning_blocks: vec![],
             created_at_ms: 0,
             id: None,
             notice: None,
+            display_text: None,
         }
     }
 
@@ -542,10 +600,105 @@ impl Message {
         self.internal_origin.as_deref() == Some(TURN_DIAGNOSTIC_ORIGIN)
     }
 
+    /// 是否应转发进入发往模型的历史上下文（`/context` 统计与所有协议共享同一规则）。
+    /// 默认仅放行无 `internal_origin` 的消息，但显式允许模型侧迁移提醒 `WORKSPACE_MIGRATED_ORIGIN`。
+    pub fn is_wire_forwarded(&self) -> bool {
+        !self.is_display_only()
+            && (self.internal_origin.is_none()
+                || self.internal_origin.as_deref() == Some(WORKSPACE_MIGRATED_ORIGIN))
+            && !(self.role == Role::Assistant && self.text.is_empty() && self.tool_calls.is_empty())
+    }
+
     /// True iff this message starts a real or autonomous (`/goal`) user turn for
     /// compaction turn-boundary alignment, excluding synthetic cold anchors/blocks.
     pub fn is_compaction_turn_start(&self) -> bool {
         self.role == Role::User && (!self.synthetic || self.autonomous_turn)
+    }
+
+    /// 检查本条助手消息在发往 `target_scope` 时，是否包含尚未被 `target_scope` 隔离的外来思考块或纯文本思考。
+    pub fn has_foreign_reasoning_for(&self, target_scope: &str) -> bool {
+        if self.role != Role::Assistant {
+            return false;
+        }
+        let foreign_block = self.reasoning_blocks.iter().any(|b| {
+            b.provider.as_deref() != Some(target_scope) && !b.is_rejected_for(target_scope)
+        });
+        if foreign_block {
+            return true;
+        }
+        let has_flat_reasoning = self.reasoning.as_deref().is_some_and(|s| !s.is_empty());
+        has_flat_reasoning
+            && self.reasoning_provider.as_deref() != Some(target_scope)
+            && !self
+                .reasoning_rejected_for
+                .iter()
+                .any(|s| s == target_scope)
+    }
+
+    /// 检查本条助手消息是否包含 `tool_calls` 且没有任何来自 `target_scope` 的签名/工具锚点。
+    pub fn has_unsigned_foreign_tools_for(&self, target_scope: &str) -> bool {
+        if self.role != Role::Assistant || self.tool_calls.is_empty() {
+            return false;
+        }
+        !self.reasoning_blocks.iter().any(|b| {
+            b.provider.as_deref() == Some(target_scope)
+                && (b.opaque.as_deref().is_some_and(|s| !s.is_empty())
+                    || b.raw_item.as_ref().is_some_and(|r| {
+                        r.get("kind").and_then(|k| k.as_str()) == Some("tool_signature")
+                    }))
+        })
+    }
+
+    /// 发包前在**瞬态副本**上按 `target_scope` 过滤思考内容；绝不修改持久化会话历史。
+    /// - `strip_foreign = false`：仅过滤已在 `rejected_for` 中标记拒收的块；
+    /// - `strip_foreign = true`（400 自愈重发）：额外剔除所有非 `target_scope` 来源的外来思考块与纯文本思考。
+    pub fn filter_reasoning_for_scope(&mut self, target_scope: &str, strip_foreign: bool) {
+        if self.role != Role::Assistant {
+            return;
+        }
+        self.reasoning_blocks.retain(|b| {
+            if b.is_rejected_for(target_scope) {
+                return false;
+            }
+            if strip_foreign && b.provider.as_deref() != Some(target_scope) {
+                return false;
+            }
+            true
+        });
+        let flat_rejected = self
+            .reasoning_rejected_for
+            .iter()
+            .any(|s| s == target_scope);
+        let flat_foreign =
+            strip_foreign && self.reasoning_provider.as_deref() != Some(target_scope);
+        if flat_rejected || flat_foreign {
+            self.reasoning = None;
+        }
+    }
+
+    /// 两阶段自愈提交：将本条助手消息中非 `target_scope` 来源的历史思考块与纯文本思考标记为 `rejected_for`，
+    /// 返回是否产生变更（供持久化检查点）。
+    pub fn mark_foreign_reasoning_rejected(&mut self, target_scope: &str) -> bool {
+        if self.role != Role::Assistant || target_scope.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for b in &mut self.reasoning_blocks {
+            if b.provider.as_deref() != Some(target_scope) && b.mark_rejected_for(target_scope) {
+                changed = true;
+            }
+        }
+        if self.reasoning.as_deref().is_some_and(|s| !s.is_empty())
+            && self.reasoning_provider.as_deref() != Some(target_scope)
+            && !self
+                .reasoning_rejected_for
+                .iter()
+                .any(|s| s == target_scope)
+        {
+            self.reasoning_rejected_for.push(target_scope.to_string());
+            changed = true;
+        }
+        changed
     }
 }
 
@@ -627,21 +780,12 @@ impl Conversation {
     /// and therefore this wire view — already carries that compressed text, so
     /// the kernel must not rewrite it a second time.
     ///
-    /// 核心铁律：所有黄色/蓝色/紫色/系统通知或带内部标记的行，通通一律不得进入模型上下文！
+    /// 核心铁律：所有黄色/蓝色/紫色/系统通知或仅内部展示的行不得进入模型上下文；
+    /// 唯独 `WORKSPACE_MIGRATED_ORIGIN` 属于模型侧上下文纠偏提醒，须随历史进入全部协议。
     pub fn model_history(&self) -> Vec<Message> {
         self.messages
             .iter()
-            .filter(|message| !message.is_display_only())
-            .filter(|message| message.internal_origin.is_none())
-            // An empty assistant round (failed / interrupted stream that persisted
-            // only reasoning) has nothing the provider can continue from, and strict
-            // gateways reject `content:null` without `tool_calls`. Drop it at the
-            // SINGLE wire-projection boundary; storage keeps it for display.
-            .filter(|message| {
-                !(message.role == Role::Assistant
-                    && message.text.is_empty()
-                    && message.tool_calls.is_empty())
-            })
+            .filter(|message| message.is_wire_forwarded())
             .cloned()
             .collect()
     }
@@ -911,6 +1055,8 @@ fn frozen_user_block_order(text: &str) -> u8 {
         || text.starts_with("=== AUTHORITATIVE PROJECT INSTRUCTIONS")
     {
         60
+    } else if text.starts_with("<user_prompt") {
+        70
     } else {
         0
     }
@@ -1063,17 +1209,99 @@ impl Conversation {
         }
     }
 
+    /// 增量或整段对账前导 `Role::System` 块（保留遗留 `SESSION CONTEXT` 块），字节一致时不重建以确保提示词前缀缓存稳定。
+    pub fn reconcile_leading_system_blocks(&mut self, expected: &[String]) {
+        let lead_sys = self
+            .messages
+            .iter()
+            .take_while(|m| m.role == Role::System)
+            .count();
+        let mut legacy_tail: Vec<Message> = Vec::new();
+        let mut current_managed: Vec<&str> = Vec::new();
+        for m in &self.messages[..lead_sys] {
+            if m.text == "SESSION CONTEXT"
+                || m.text.starts_with("=== SESSION CONTEXT")
+                || m.text.starts_with("=== SESSION BASELINE")
+            {
+                legacy_tail.push(m.clone());
+            } else {
+                current_managed.push(m.text.as_str());
+            }
+        }
+        let clean_expected: Vec<&str> = expected
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if current_managed == clean_expected {
+            return;
+        }
+        let replacement: Vec<Message> = clean_expected
+            .into_iter()
+            .map(Message::system)
+            .chain(legacy_tail)
+            .collect();
+        self.messages.splice(0..lead_sys, replacement);
+    }
+
+    /// 对账用户级自定义提示词块（`<user_prompt ...>`）：作为固定合成用户前缀落在 `sacred_floor` 之内，绝不干扰历史气泡或大纲坐标。
+    pub fn reconcile_custom_user_prompts(&mut self, expected: &[String]) {
+        let first_real_user = self
+            .messages
+            .iter()
+            .position(|m| m.role == Role::User && !m.synthetic)
+            .unwrap_or(self.messages.len());
+        let current_indices: Vec<usize> = self.messages[..first_real_user]
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.role == Role::User
+                    && m.synthetic
+                    && !m.autonomous_turn
+                    && m.internal_origin.is_none()
+                    && m.text.starts_with("<user_prompt")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let clean_expected: Vec<&str> = expected
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if current_indices.len() == clean_expected.len()
+            && current_indices
+                .iter()
+                .zip(&clean_expected)
+                .all(|(&idx, exp)| self.messages[idx].text == *exp)
+        {
+            return;
+        }
+        for idx in current_indices.into_iter().rev() {
+            self.messages.remove(idx);
+        }
+        let insert_at = self.frozen_prefix_end();
+        for (offset, block) in clean_expected.into_iter().enumerate() {
+            self.messages
+                .insert(insert_at + offset, Message::synthetic_user(block));
+        }
+    }
+
+    /// 返回最近一条携带有效统计元数据 `meta` 的助手消息引用（自动跳过仅有文本、无统计的诊断行）。
+    pub fn last_measured_meta(&self) -> Option<&MessageMeta> {
+        self.messages
+            .iter()
+            .rev()
+            .filter(|m| m.role == Role::Assistant)
+            .find_map(|m| m.meta.as_ref())
+    }
+
     /// `(context_window, used_tokens, utilization)` from the MOST RECENT assistant
     /// message's recorded `meta` — the provider's last usage report. `(0, 0, 0.0)` when no
     /// assistant turn has been recorded yet (e.g. the first request). The same source the
     /// compaction trigger reads; exposed so a `pre_request` hook can project live context
     /// pressure to the model (e.g. a status reminder) via [`TurnCtx`](crate::hook::TurnCtx).
     pub fn last_pressure(&self) -> (u32, u32, f32) {
-        self.messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::Assistant)
-            .and_then(|m| m.meta.as_ref())
+        self.last_measured_meta()
             .map(|meta| (meta.ctx_window, meta.used_tokens, meta.utilization))
             .unwrap_or((0, 0, 0.0))
     }
@@ -1088,11 +1316,7 @@ impl Conversation {
     /// clamp wants THIS figure: `max_tokens` must leave room for the whole next
     /// prompt, including that already-generated assistant text.
     pub fn last_context_tokens(&self) -> u32 {
-        self.messages
-            .iter()
-            .rev()
-            .filter(|m| m.role == Role::Assistant)
-            .find_map(|m| m.meta.as_ref())
+        self.last_measured_meta()
             .map(|meta| meta.tokens.prompt.saturating_add(meta.tokens.completion))
             .unwrap_or(0)
     }
@@ -1243,12 +1467,13 @@ impl Conversation {
                 if let Some(meta) = candidate
                     .iter_mut()
                     .rev()
-                    .find(|m| m.role == Role::Assistant)
-                    .and_then(|m| m.meta.as_mut())
+                    .filter(|m| m.role == Role::Assistant)
+                    .find_map(|m| m.meta.as_mut())
                 {
                     meta.utilization = (meta.utilization as f64 * ratio) as f32;
                     meta.used_tokens = (meta.used_tokens as f64 * ratio).round() as u32;
                     meta.tokens.prompt = (meta.tokens.prompt as f64 * ratio).round() as u32;
+                    meta.anchor_stale = true;
                 }
             }
             let epoch_after = epoch_before + 1;
@@ -1670,6 +1895,40 @@ mod tests {
     }
 
     #[test]
+    fn model_history_forwards_workspace_migrated_while_dropping_other_internal_origins() {
+        let mut c = Conversation::new();
+        c.push(Message::user("hello"));
+        c.push(Message::assistant("reply", Vec::new()));
+
+        let mut diag = Message::assistant("upstream 503", Vec::new());
+        diag.internal_origin = Some(TURN_DIAGNOSTIC_ORIGIN.into());
+        c.push(diag);
+
+        let mut cold = Message::synthetic_user("old summary");
+        cold.internal_origin = Some(LEGACY_COLD_SUMMARY_ORIGIN.into());
+        c.push(cold);
+
+        let mut migrated =
+            Message::synthetic_user("<system-reminder>\nswitched\n</system-reminder>");
+        migrated.internal_origin = Some(WORKSPACE_MIGRATED_ORIGIN.into());
+        c.push(migrated);
+
+        c.push(Message::user("next question"));
+
+        let wire = c.model_history();
+        assert_eq!(wire.len(), 4);
+        assert_eq!(
+            wire[2].internal_origin.as_deref(),
+            Some(WORKSPACE_MIGRATED_ORIGIN)
+        );
+        assert_eq!(wire[3].text, "next question");
+        assert!(wire.iter().all(|m| {
+            m.internal_origin.as_deref() != Some(TURN_DIAGNOSTIC_ORIGIN)
+                && m.internal_origin.as_deref() != Some(LEGACY_COLD_SUMMARY_ORIGIN)
+        }));
+    }
+
+    #[test]
     fn last_pressure_reads_latest_assistant_meta() {
         let mut c = Conversation::new();
         c.push(Message::user("hi"));
@@ -1801,6 +2060,10 @@ mod tests {
                 opaque: Some("sig-abc".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: Some(
+                    serde_json::json!({"type": "thinking", "thinking": "let me think", "signature": "sig-abc"}),
+                ),
+                rejected_for: vec![],
             },
             // a redacted block: no readable text, opaque only.
             ReasoningBlock {
@@ -1808,18 +2071,24 @@ mod tests {
                 opaque: Some("redacted-data".into()),
                 provider: Some("anthropic".into()),
                 id: None,
+                raw_item: Some(
+                    serde_json::json!({"type": "redacted_thinking", "data": "redacted-data"}),
+                ),
+                rejected_for: vec!["responses:default::gpt-5.4".into()],
             },
         ];
         let back: Message = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(back.reasoning_blocks, with.reasoning_blocks);
 
-        // Responses item id round-trips; older snapshots without `id` stay None.
+        // Responses item id round-trips; older snapshots without `id`/`raw_item`/`rejected_for` stay empty.
         with.reasoning_blocks[0].id = Some("rs_abc".into());
         let back: Message = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(back.reasoning_blocks[0].id.as_deref(), Some("rs_abc"));
         let old_block = r#"{"text":"t","opaque":"sig","provider":"anthropic"}"#;
         let b: ReasoningBlock = serde_json::from_str(old_block).unwrap();
         assert_eq!(b.id, None);
+        assert_eq!(b.raw_item, None);
+        assert!(b.rejected_for.is_empty());
     }
 
     /// 身份契约：调用方铸造的 id 必须被 `push` 原样保留（只在缺省时才自动分配）。
@@ -2019,6 +2288,7 @@ mod tests {
             session_id: Some("sess-1".into()),
             finish_reason: "stop".into(),
             ttft_ms: Some(42),
+            anchor_stale: false,
         });
         with_meta.reasoning = Some("thinking…".to_string());
         c.push(with_meta);

@@ -29,7 +29,7 @@
 provider 的构建不会编译 MCP/skills 的传递依赖：
 
 - `provider`（**default**）：真实 [`LlmProvider`] 适配器 —— OpenAI 兼容（GLM / DeepSeek / …）、
-  Anthropic Messages（Claude）、Ollama 原生（`/api/chat`）。
+  OpenAI Responses、Anthropic Messages（Claude）、Google Gemini。
 - `tools`（**default**）：真实中性工具（fs read/write/edit/list + bash + grep/glob）+ 通用审批中间件。
 - `web`：`web_fetch` / `web_search`（基于 `tools`，拉 HTTP 栈）。
 - `codeintel`：代码智能（`code_explore`）。

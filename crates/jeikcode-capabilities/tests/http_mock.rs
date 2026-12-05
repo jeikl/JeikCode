@@ -537,19 +537,18 @@ async fn round_resets_per_turn_request_id_is_session_global() {
     );
 }
 
-/// DeepSeek-R1 (Exclude): even though the model returned reasoning in round 1 (and the
-/// kernel stored it), it must NOT be echoed back in round 2 — R1 returns HTTP 400 if
-/// `reasoning_content` is sent. Proves the kernel STORES but the L1 policy decides the
-/// wire echo (mechanism vs policy).
+/// Exclude policy (e.g., GLM / vanilla OpenAI): even though the model returned
+/// reasoning in round 1 (and the kernel stored it), it must NOT be echoed back in
+/// round 2. Proves the kernel STORES while L1 policy decides wire echo (mechanism vs policy).
 #[tokio::test]
-async fn multi_round_reasoning_is_stripped_for_deepseek_r1() {
-    let reqs = run_two_round("deepseek-r1", ROUND1_REASONING_TOOL_SSE).await;
+async fn multi_round_reasoning_is_stripped_under_exclude_policy() {
+    let reqs = run_two_round("glm-5.1", ROUND1_REASONING_TOOL_SSE).await;
     assert_eq!(reqs.len(), 2, "two rounds");
 
     let round2 = String::from_utf8_lossy(&reqs[1].body);
     assert!(
         !round2.contains("reasoning_content"),
-        "R1 (Exclude) must NOT echo reasoning_content (400 otherwise): {round2}"
+        "Exclude policy must NOT echo reasoning_content: {round2}"
     );
     // sanity: the round still carried the tool result + the assistant tool_call.
     assert!(round2.contains("12:00"), "tool result still fed back");

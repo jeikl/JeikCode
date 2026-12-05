@@ -102,6 +102,18 @@ pub fn prompt_interactive_config_sync(mut items: Vec<ConfigDiffItem>) -> Result<
                     confirmed = true;
                     break;
                 }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    disable_raw_mode()?;
+                    crossterm::execute!(stdout, crossterm::cursor::Show)?;
+                    println!("\n--- {} ---", items[cursor].relative_path);
+                    match items[cursor].unified_diff.as_deref() {
+                        Some(diff) if !diff.is_empty() => println!("{diff}"),
+                        _ => println!("{}", items[cursor].description),
+                    }
+                    println!("---");
+                    enable_raw_mode()?;
+                    render(&mut stdout, &items, cursor)?;
+                }
                 KeyCode::Esc | KeyCode::Char('q') => {
                     confirmed = false;
                     break;
@@ -143,8 +155,8 @@ mod tests {
         assert!(is_user_custom_mcp_or_skill("skills/foo/SKILL.md"));
         assert!(is_user_custom_mcp_or_skill("skills"));
         assert!(!is_user_custom_mcp_or_skill("teaches/03_mcp_and_skills.md"));
-        assert!(!is_user_custom_mcp_or_skill("prompts/init.yaml"));
-        assert!(!is_user_custom_mcp_or_skill("prompts/rules.yaml"));
+        assert!(!is_user_custom_mcp_or_skill("prompts/System Rules.md"));
+        assert!(!is_user_custom_mcp_or_skill("prompts/Command Execution.md"));
         assert!(!is_user_custom_mcp_or_skill("config.toml"));
     }
 
@@ -158,7 +170,8 @@ mod tests {
             "{ \"mcpServers\": { \"custom\": {} } }\n",
         )
         .unwrap();
-        fs::write(home.join("prompts/init.yaml"), "user-custom-init\n").unwrap();
+        fs::write(home.join("prompts/System Rules.md"), "user-custom-rules\n").unwrap();
+        fs::write(home.join("prompts/init.yaml"), "legacy-init\n").unwrap();
 
         let diffs = scan_jeikcode_config_diffs(home);
         let mcp = diffs
@@ -166,10 +179,16 @@ mod tests {
             .find(|d| d.relative_path == "mcp.json")
             .expect("mcp.json should appear as a diff");
         assert!(!mcp.selected, "mcp.json must default-uncheck on upgrade");
-        let init = diffs
+        let rules = diffs
+            .iter()
+            .find(|d| d.relative_path == "prompts/System Rules.md")
+            .expect("prompts/System Rules.md should appear as a diff");
+        assert!(rules.selected, "prompts stay selected by default");
+        let obsolete_init = diffs
             .iter()
             .find(|d| d.relative_path == "prompts/init.yaml")
-            .expect("init.yaml should appear as a diff");
-        assert!(init.selected, "prompts stay selected by default");
+            .expect("legacy init.yaml must be marked obsolete");
+        assert_eq!(obsolete_init.kind, DiffKind::Obsolete);
+        assert!(obsolete_init.unified_diff.is_none());
     }
 }

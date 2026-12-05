@@ -9,7 +9,8 @@
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { InputHistory, canNavigateInputHistory, inputHistoryKey } from '../lib/inputHistory';
-import { resolveComposerEnterAction, resolveComposerEscapeAction, isMobileComposer, tailQueuedCard } from '../lib/composerShortcuts';
+import { stripExtendedPathPrefix } from '../lib/displayPath';
+import { resolveComposerEnterAction, resolveComposerEscapeAction, canEscapeRestoreLastTurn, isMobileComposer, tailQueuedCard } from '../lib/composerShortcuts';
 import { createTimelineFollow } from '../lib/timelineFollow';
 import { collapseComposerTextarea, resizeComposerTextarea } from '../lib/composerLayout';
 
@@ -77,7 +78,8 @@ const STEER_NATURAL_DRAIN_GRACE_MS = 1500;
  * （subscribe_live_with_replay），把已画完的正文/思考再落一遍。
  */
 const WATCH_REATTACH_AFTER_HIDDEN_MS = 60000;
-import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, type SessionMutationEvent } from '../api';
+import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent } from '../api';
+import { ForkSessionPopover, executeForkSession, type ForkActionMode } from './chat/ForkSessionPopover';
 import { pullSession } from '../lib/sessionPull';
 import { InlineBubbleEditor } from './InlineBubbleEditor';
 import {
@@ -104,6 +106,8 @@ import {
 import { ImageLightbox, MsgImage, imageDataUrl } from './chat/ImageLightbox';
 import { UserMessageView } from './chat/UserMessageView';
 import { AssistantMessageView } from './chat/AssistantMessageView';
+import { TurnKeyDetailsView } from './chat/TurnProcessCard';
+import { projectTimelineForKeyDetails } from '../lib/processDisplay';
 import { QueuedMessageCard } from './chat/QueuedMessageCard';
 import { StatusRow } from './chat/StatusRow';
 import { NoticeCard } from './chat/NoticeCard';
@@ -194,10 +198,14 @@ import {
   MAX_IMAGES,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_MB,
+  MAX_TOTAL_IMAGE_MB,
   ACCEPTED_IMAGE_INPUT_ACCEPT,
+  adaptiveImageBudget,
+  appendImagesWithinBudget,
   countPending,
   fileToImageData,
   formatUserMessageWithAttachments,
+  imageBase64Bytes,
   isImageFile,
   looksLikeHeif,
   normalizeMimeType,
@@ -328,8 +336,10 @@ import {
   mergeAuthoritativeTail,
   findCausalGap,
   isTerminalNoticeAlreadyExplained,
+  isErrorNoticeAlreadyRenderedForCurrentTurn,
   filterUnpersistedLocalNotices,
   mergeUnpersistedLocalNotices,
+  reconcileUnpersistedLocalTail,
   type ChatRecoveryEvent,
   type ChatRecoveryState,
 } from '../lib/chatTerminal';
@@ -451,6 +461,8 @@ interface ChatProps {
    *  （用户在 POST 飞行期间已切到别的会话时必须用这个模式，否则视图会被拽回）。 */
   onSessionId: (id: string, opts?: { claimView?: boolean }) => void;
   cwd: string;
+  projects?: ProjectInfo[];
+  onSelectSession?: (session: SessionMetaWithProject) => void;
   onPermission: (req: PermissionRequestEvent) => void;
   /** 审批已被解决时通知 App 清掉 /chat 的审批卡片：传 call_id 仅在匹配时清（工具已执行），
    *  传 null 则无条件清（回合 done/stopped/error 或用户中止——此时不可能再有待批准项）。 */
@@ -486,8 +498,6 @@ interface ChatProps {
   setDiffTabs?: (tabs: any[] | ((prev: any[]) => any[])) => void;
   activeMainTabId?: string;
   setActiveMainTabId?: (id: string) => void;
-  /** 顶部导航栏模型选择器挂载槽 */
-  topModelSlot?: HTMLElement | null;
   /** 打开模型配置（和模型选择框绑在一起）。 */
   onOpenModelConfig?: () => void;
   /** 打开模式配置（跳转到系统设置 -> Agent 模式）。 */
@@ -520,6 +530,8 @@ export function Chat({
   sessionId,
   onSessionId,
   cwd,
+  projects = [],
+  onSelectSession,
   onPermission,
   onPermissionResolved,
   activeSession,
@@ -538,18 +550,26 @@ export function Chat({
   setDiffTabs: externalSetDiffTabs,
   activeMainTabId: externalActiveMainTabId,
   setActiveMainTabId: externalSetActiveMainTabId,
-  topModelSlot,
   onOpenModelConfig,
   onOpenModeSettings,
   onLiveReview,
   onBindReviewDismiss,
 }: ChatProps) {
-  const { t, escUndoEnabled, chatModifiedFileAction } = useSettings();
+  const { t, escUndoEnabled, chatModifiedFileAction, processDisplayMode } = useSettings();
   // Read by window-level keydown handlers that intentionally keep a stable
   // listener instead of re-subscribing on every settings change.
   const escUndoEnabledRef = useRef(escUndoEnabled);
   escUndoEnabledRef.current = escUndoEnabled;
   const [messages, setMessagesState] = useState<Message[]>([]);
+  const [modelPickerOpenSignal, setModelPickerOpenSignal] = useState(0);
+  const [forkTarget, setForkTarget] = useState<{
+    anchorEl: HTMLElement;
+    sourceIndex: number;
+    messageId?: string;
+    expectedText?: string;
+    expectedRole: 'user' | 'assistant';
+  } | null>(null);
+  const [forkSubmitting, setForkSubmitting] = useState(false);
   const activeStoreRef = useRef<SessionStore<Message> | null>(null);
   if (!activeStoreRef.current) activeStoreRef.current = new SessionStore<Message>();
   /**
@@ -668,10 +688,11 @@ export function Chat({
 
   // 当前会话的权威工作目录：优先使用当前会话自身的 working_dir，回退到传入的全局 cwd。
   // 防止多项目切换或新建会话时由于外层 cwd 暂时漂移导致把当前会话的消息发往错误目录。
-  const effectiveWorkingDir =
+  const effectiveWorkingDir = stripExtendedPathPrefix(
     (activeSession && activeSession.id === sessionId && activeSession.working_dir)
       ? activeSession.working_dir
-      : cwd;
+      : cwd || '',
+  );
   /** Mark an AUTHORITATIVE turn terminal (done/stopped/error), NOT a programmatic
    *  send-now stop. It tells the next clock start that the previous task completed. */
   function markTurnTerminal(sid?: string | null) {
@@ -913,13 +934,11 @@ export function Chat({
    */
   function confirmActivityIdleFromAuthority(sid: string, opts?: { ensureIdleWatch?: boolean }) {
     if (!sid) return;
-    const confirmGen = sessionGenerationRef.current;
     const confirmOp = currentOperationBySessionRef.current.get(sid) ?? null;
     void fetchRuntimeAuthority(sid)
       .then(({ runtime, running }) => {
-        if (sessionGenerationRef.current !== confirmGen) return;
-        // A newer operation owns the session now: this response belongs to the
-        // displaced turn and must not settle/arm the replacement.
+        // 仅当同一会话已换发更新回合（operation_id 变化）时才丢弃本次确认；
+        // 用户切换到其他会话（sessionGenerationRef 递增）时绝不能放弃清理，否则切回会残留假 busy。
         if ((currentOperationBySessionRef.current.get(sid) ?? null) !== confirmOp) return;
         if (activeIdRef.current === sid) {
           applyServerRuntime(sid, runtime ?? { running }, opts);
@@ -948,10 +967,10 @@ export function Chat({
     sessionWatchersRef.current.get(targetSid)?.abort();
     sessionWatchersRef.current.delete(targetSid);
     localActiveStreamsBySessionRef.current.delete(targetSid);
+    // 后台会话只能使用其自身的项目桶 hash，绝不能误借当前前台视图的 `viewedProjectHashRef`（多项目会串桶）。
     const ph =
       projectHashBySessionRef.current.get(targetSid) ||
-      viewedProjectHashRef.current ||
-      activeSession?.project_hash ||
+      (activeSession?.id === targetSid ? activeSession.project_hash : '') ||
       '';
     if (ph) void syncSessionCacheFromDisk(ph, targetSid);
   }
@@ -1938,6 +1957,8 @@ export function Chat({
   // 正在拉取某会话历史：用于抑制落地页，避免切到「有内容的会话」时先闪一下落地页。
   const [loading, setLoading] = useState(false);
   const [provider, setProvider] = useState<string | null>(null);
+  const providerRef = useRef<string | null>(provider);
+  providerRef.current = provider;
   const providerPinnedRef = useRef(false);
   const NEW_SESSION_PROVIDER_KEY = '__new__';
   const providerCacheRef = useRef(new Map<string, string>());
@@ -2132,6 +2153,10 @@ export function Chat({
   });
   const [slashSkills, setSlashSkills] = useState<SkillInfo[] | null>(null);
   const [slashUserCommands, setSlashUserCommands] = useState<CommandInfo[] | null>(null);
+  useEffect(() => {
+    setSlashSkills(null);
+    setSlashUserCommands(null);
+  }, [effectiveWorkingDir]);
   const [slashLoading, setSlashLoading] = useState(false);
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -2793,7 +2818,7 @@ export function Chat({
         serverCapsRef.current.includes('explicit_replay'),
       );
       placeReplayUsers(params.loadId, accepted);
-      const insertBeforeMessageId = accepted.before?.messageId;
+      const insertBeforeMessageId = accepted.before?.messageId ?? accepted.before?.toolId;
       for (const frame of accepted.paint) {
         const anchoredFrame = insertBeforeMessageId
           && frame.type !== 'user'
@@ -2947,7 +2972,9 @@ export function Chat({
 
     // Live reattach via event bus fan-out.
     const watchAbort = new AbortController();
-    detachedWatchAbortRef.current = watchAbort;
+    if (!opts?.background && activeIdRef.current === loadId) {
+      detachedWatchAbortRef.current = watchAbort;
+    }
     sessionWatchersRef.current.set(loadId, watchAbort);
     localActiveStreamsBySessionRef.current.set(loadId, {
       abortController: watchAbort,
@@ -2956,12 +2983,16 @@ export function Chat({
       watchOnly: true,
     });
 
+    const isForegroundPoll = activeIdRef.current === loadId;
     const effectiveProjectHash =
       projectHash ||
-      activeSession?.project_hash ||
-      viewedProjectHashRef.current ||
       projectHashBySessionRef.current.get(loadId) ||
+      (activeSession?.id === loadId ? activeSession.project_hash : '') ||
+      (isForegroundPoll ? (viewedProjectHashRef.current ?? '') : '') ||
       '';
+    if (effectiveProjectHash) {
+      projectHashBySessionRef.current.set(loadId, effectiveProjectHash);
+    }
 
     // 活跃会话切回对账：画布仅在本地为空时用快照垫底（避免滞后磁盘尾部覆盖在途内容）；
     // todo 清单则一律以服务端 TodoBoard 为准整表覆盖 —— 它与画布不同，不是磁盘快照，
@@ -3150,10 +3181,13 @@ export function Chat({
             if (activeIdRef.current === loadId) {
               setBusyAndClock(false);
               busyRef.current = false;
-            }
-            if (effectiveProjectHash) {
-              settleToIdleWatch(effectiveProjectHash, loadId, exitGen);
-              void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
+              if (effectiveProjectHash) {
+                settleToIdleWatch(effectiveProjectHash, loadId, exitGen);
+                void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
+              }
+            } else {
+              // 后台会话收尾绝不能调用前台结算路径污染当前正在运行的前台会话 busy/idleWatch。
+              settleBackgroundSessionFromAuthority(loadId);
             }
           });
       }
@@ -3188,9 +3222,11 @@ export function Chat({
             if (activeIdRef.current === loadId) {
               setBusyAndClock(false);
               busyRef.current = false;
+              settleToIdleWatch(effectiveProjectHash, loadId, sessionGenerationRef.current);
+              void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
+            } else {
+              settleBackgroundSessionFromAuthority(loadId);
             }
-            settleToIdleWatch(effectiveProjectHash, loadId, sessionGenerationRef.current);
-            void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
           }
         })
         .catch(() => {});
@@ -3256,6 +3292,9 @@ export function Chat({
       token_usage?: SessionTokenUsage | null;
       revision?: number;
       message_count?: number;
+      preferred_model?: string | null;
+      reasoning_effort?: string | null;
+      thinking_budget?: number | null;
     },
     todoEpochAtPull?: number,
   ): { messages: Message[]; keptUnpersistedTail: boolean } {
@@ -3272,24 +3311,11 @@ export function Chat({
       meta.revision > knownRevision;
     const hasCausalGap = revisionAdvanced || (canvas.length > 0 && !cachedHeadIsContiguous(canvas, diskOffset));
     const merged = hasCausalGap ? diskTail : mergeAuthoritativeTail(diskTail, canvas, diskOffset);
-    // 关键保全：若本地画布尾部持有尚未落盘的新提问（如「立即发送」刚画上的 bq 或本端在途 POST 提问），
-    // 即使上一回合由于停止/回溯导致了版本跃迁，也绝对不能把这颗属于新回合的提问气泡抹掉！
-    const unpersistedLocalUser = (() => {
-      const last = canvas[canvas.length - 1];
-      if (last && last.role === 'user' && !diskTail.some((d) => d.id === last.id)) {
-        return last;
-      }
-      return undefined;
-    })();
-
     // 保全本地尚未在磁盘落盘的系统命令通知（如 /compact 本地回退或尚在当前窗口的实时通知）：
     // 按锚点归位，历史窗口外的旧通知绝不追加到对话结尾。
     const unpersistedLocalNotices = filterUnpersistedLocalNotices(canvas, diskTail);
 
-    let clean = merged;
-    if (unpersistedLocalUser && !clean.some((m) => m.id === unpersistedLocalUser.id)) {
-      clean = [...clean, unpersistedLocalUser];
-    }
+    let clean = reconcileUnpersistedLocalTail(merged, canvas, diskTail, isLocalTurnInFlight(sid));
     clean = mergeUnpersistedLocalNotices(clean, unpersistedLocalNotices);
     messageCacheRef.current.set(sid, clean);
     noteCacheRevision(sid, meta.revision);
@@ -3329,8 +3355,21 @@ export function Chat({
         turnOutlineBySessionRef.current.set(sid, mergedTurnsForCatchUp);
         setTurnOutline(mergedTurnsForCatchUp);
       }
-      if (meta.token_usage) {
-        applySessionTokens(sid, clean, meta.token_usage);
+      if (revisionAdvanced) {
+        tokenUsageCacheRef.current.delete(sid);
+      }
+      if (meta.token_usage || revisionAdvanced) {
+        applySessionTokens(sid, clean, meta.token_usage ?? null);
+      }
+      // 对账同步会话级模型与思考参数；绝不碰审批模式，以免全局 Auto 覆盖被单会话元数据覆盖。
+      if (meta.preferred_model) {
+        providerCacheRef.current.set(sid, meta.preferred_model);
+        if (hash) updateSessionCacheMeta(hash, sid, { preferredModel: meta.preferred_model });
+        setProvider(meta.preferred_model);
+        providerPinnedRef.current = true;
+      }
+      if (meta.reasoning_effort !== undefined || meta.thinking_budget !== undefined) {
+        rememberSessionEffort(sid, meta.reasoning_effort ?? null, meta.thinking_budget ?? null);
       }
       // 服务端 board 是清单唯一真值（工具每次执行同步提交），不是滞后的磁盘快照：
       // 运行中同样整表覆盖，空表 = 权威清空（全部完成已关闭 / 已回溯）。
@@ -3509,9 +3548,14 @@ export function Chat({
    */
   const syncSessionCacheFromDisk = useCallback(async (hash: string, sid: string): Promise<boolean> => {
     if (!hash || !sid) return false;
-    // 上一回合的终态绝不能把旧磁盘尾部对账到本端正在发送的新回合上。
-    // 只认真正在收发的发送流：观察流条目断网后永不更新，不能拦住后台缓存自愈。
-    if (hasRunningLocalSend(sid)) return true;
+    // 单事件总线（RPC 202 + `/chat/watch`）模式下，在途回合由存活的观察流与运行态集合共同标识：
+    // 若本端有真实发送流或存活观察流正在推流本回合，拒绝非权威的中间态磁盘回读，防止旧快照抹掉新提问与流式正文。
+    // （当服务端确认空闲、收到终态或用户停止时，调用方会先清理运行态并中止 watcher，再触发对账。）
+    const liveWatcher = sessionWatchersRef.current.get(sid);
+    const activeLiveTurn =
+      Boolean(liveWatcher && !liveWatcher.signal.aborted) &&
+      (localTurnSessionsRef.current.has(sid) || backgroundRunningSessionsRef.current.has(sid));
+    if (hasRunningLocalSend(sid) || activeLiveTurn) return true;
     try {
       const todoEpochAtPull = todoLiveEpoch(sid);
       const detail = await pullSession({ projectHash: hash, sessionId: sid, mode: 'snapshot', limit: HISTORY_PAGE });
@@ -3663,58 +3707,72 @@ export function Chat({
     ) {
       return;
     }
+    const isForeground = activeIdRef.current === loadId;
     sessionWatchersRef.current.get(loadId)?.abort();
     sessionWatchersRef.current.delete(loadId);
     localActiveStreamsBySessionRef.current.delete(loadId);
     stopDetachedHistoryPoll(loadId);
-    pendingSelfEchoRef.current = [];
-    if (requestIdRef.current === loadId) requestIdRef.current = null;
-    // 观察结束回空闲:recovery 状态机复位,否则 allowSend/allowQueueDrain 会一直
-    // 停在 detached_active(false),输入框被锁住。
-    transitionChatRecovery({ type: 'authoritative_terminal' });
+    if (isForeground) {
+      pendingSelfEchoRef.current = [];
+      if (requestIdRef.current === loadId) requestIdRef.current = null;
+      // 观察结束回空闲:recovery 状态机复位,否则 allowSend/allowQueueDrain 会一直
+      // 停在 detached_active(false),输入框被锁住。
+      transitionChatRecovery({ type: 'authoritative_terminal' });
+    } else {
+      pendingSelfEchoBySessionRef.current.delete(loadId);
+    }
     backgroundRunningSessionsRef.current.delete(loadId);
     localTurnSessionsRef.current.delete(loadId);
     onTurnRunningChange?.(loadId, false);
-    setHistoryHint(null);
-    setBusyAndClock(false);
-    busyRef.current = false;
     markSessionTerminalSettled(loadId);
-    commitActiveTodosIntoLastAssistant();
+    if (isForeground) {
+      setHistoryHint(null);
+      setBusyAndClock(false);
+      busyRef.current = false;
+      commitActiveTodosIntoLastAssistant();
+    } else {
+      archiveBackgroundTodos(loadId);
+    }
     const currentOutline =
       turnOutlineBySessionRef.current.get(loadId) ??
-      (turnOutlineRef.current.length > 0 ? turnOutlineRef.current : []);
+      (isForeground && turnOutlineRef.current.length > 0 ? turnOutlineRef.current : []);
     // 回合结束进入待机：输入框上方已归档沉淀，持久化缓存写入 null，绝不残留脏待办。
     // 用 L1 全量画布 ∪ 当前窗口，避免温切换的 48 条窗口把更早历史从 L2 截断。
     const payload = canvasCachePayload(loadId);
-    commitCanvasCache(projectHash, loadId, {
-      messages: payload.messages,
-      todos: null,
-      turns: currentOutline,
-      tokenUsage: cachedTokenUsageFor(loadId),
-      historyOffset: payload.offset,
-      historyTotal: payload.total,
-      revision: cacheRevisionBySessionRef.current.get(loadId),
-      phase: 'terminal',
-      operationId: null,
-      lastSeq: null,
-    });
+    if (projectHash) {
+      commitCanvasCache(projectHash, loadId, {
+        messages: payload.messages,
+        todos: null,
+        turns: currentOutline,
+        tokenUsage: cachedTokenUsageFor(loadId),
+        historyOffset: payload.offset,
+        historyTotal: payload.total,
+        revision: cacheRevisionBySessionRef.current.get(loadId),
+        phase: 'terminal',
+        operationId: null,
+        lastSeq: null,
+      });
+    }
     // API turn 已落盘:通知 App 刷新侧栏(消息数/自动命名标题),新建会话才会出现。
     onTurnDone?.();
-    startIdleWatch(projectHash, loadId, loadGeneration);
+    // 只有前台当前正在查看的会话才允许挂载全局单槽 `idleWatchAbortRef`；
+    // 后台会话绝不能劫持前台的 idleWatch 或熄灭前台正在运行会话的 busy！
+    if (isForeground && projectHash) {
+      startIdleWatch(projectHash, loadId, loadGeneration);
+    }
     // 终态已到：磁盘已结算，强制对账一次，补回流里可能丢掉（或被去重吞掉）的尾段正文。
     // 但若队列里还有待发的 steer/queue，下一回合马上会被 drain 发出；此时先去
     // 对账旧磁盘会把新回合的乐观气泡/首个 loop 覆盖掉（用户气泡消失 + 新 loop
     // 被接到上一轮下面）。让新回合自己的终态再做一次权威对账。
-    const targetQueued =
-      loadId === activeIdRef.current
-        ? queuedRef.current
-        : (queuedBySessionRef.current.get(loadId) ?? []);
+    const targetQueued = isForeground
+      ? queuedRef.current
+      : (queuedBySessionRef.current.get(loadId) ?? []);
     const hasQueuedNextTurn = targetQueued.some(
       (item) => item.kind === 'queue' || item.kind === 'steer' || item.kind === 'steering',
     );
-    if (!hasQueuedNextTurn) {
+    if (!hasQueuedNextTurn && projectHash) {
       settleDiskCatchUp(projectHash, loadId);
-    } else {
+    } else if (projectHash) {
       // If the queued/steer turn never starts (or dies without a terminal),
       // recover the previous tail once it is safe. The callback re-checks
       // busy/local-turn, so a healthy new turn is never clobbered.
@@ -3990,21 +4048,29 @@ export function Chat({
         // revision 闸门判断；直接做一次定向磁盘尾部对账（通知/压缩边界）。
         if (event.type === 'display_appended') {
           const sid = event.session_id;
+          const isActive = activeIdRef.current === sid;
           const hash =
             projectHashBySessionRef.current.get(sid) ??
-            (sid === activeIdRef.current ? activeSession?.project_hash : undefined) ??
-            viewedProjectHashRef.current ??
+            (isActive ? activeSession?.project_hash : undefined) ??
+            (isActive ? viewedProjectHashRef.current : undefined) ??
             '';
           if (!hash) return;
-          if (activeIdRef.current === sid) {
+          if (isActive) {
             void syncSessionCacheFromDisk(hash, sid);
           } else {
-            messageCacheRef.current.delete(sid);
-            turnOutlineBySessionRef.current.delete(sid);
-            historyOffsetBySessionRef.current.delete(sid);
-            historyTotalBySessionRef.current.delete(sid);
-            hasOlderBySessionRef.current.delete(sid);
-            void deleteSessionCache(hash, sid);
+            // 后台会话正在运行时，绝对不能删除 L1 `messageCacheRef`：否则 `applyEventToSessionCache`
+            // 会在 `!msgs || msgs.length === 0` 处丢弃该会话后续所有流式帧；待后台结算时再统一对账。
+            const bgRunning =
+              backgroundRunningSessionsRef.current.has(sid) ||
+              localTurnSessionsRef.current.has(sid);
+            if (!bgRunning) {
+              messageCacheRef.current.delete(sid);
+              turnOutlineBySessionRef.current.delete(sid);
+              historyOffsetBySessionRef.current.delete(sid);
+              historyTotalBySessionRef.current.delete(sid);
+              hasOlderBySessionRef.current.delete(sid);
+              void deleteSessionCache(hash, sid);
+            }
           }
           return;
         }
@@ -4019,26 +4085,33 @@ export function Chat({
           // only cause flicker and can race a newer local edit.
           if (event.revision > 0 && event.revision === known) return;
           cacheRevisionBySessionRef.current.set(sid, event.revision);
+          const isActive = activeIdRef.current === sid;
           const hash =
             projectHashBySessionRef.current.get(sid) ??
-            (sid === activeIdRef.current ? activeSession?.project_hash : undefined) ??
-            viewedProjectHashRef.current ??
+            (isActive ? activeSession?.project_hash : undefined) ??
+            (isActive ? viewedProjectHashRef.current : undefined) ??
             '';
-          if (activeIdRef.current === sid) {
+          if (isActive) {
             // 前台：压缩完成/通知落盘也会走 mutation，必须立刻对齐磁盘尾部。
-            // `syncSessionCacheFromDisk` 自己会拒绝仍在本地发送的回合，因此
+            // `syncSessionCacheFromDisk` 自己会拒绝仍在本地发送/活跃推流的回合，因此
             // 不能再因为 `busyRef`（压缩期间同样为 true）而跳过。
             if (hash) void syncSessionCacheFromDisk(hash, sid);
           } else {
-            // 后台：丢掉可能已过期的 L1/L2 与派生大纲，下次切回走一次真拉取。
-            messageCacheRef.current.delete(sid);
-            // A deleted/rewritten branch must not survive in the rail cache:
-            // its indices point at rows that no longer exist.
-            turnOutlineBySessionRef.current.delete(sid);
-            historyOffsetBySessionRef.current.delete(sid);
-            historyTotalBySessionRef.current.delete(sid);
-            hasOlderBySessionRef.current.delete(sid);
-            if (hash) void deleteSessionCache(hash, sid);
+            // 后台：若仍在运行中，保留内存缓存以免后续流式帧全部被丢弃；空闲时再清掉过期缓存。
+            const bgRunning =
+              backgroundRunningSessionsRef.current.has(sid) ||
+              localTurnSessionsRef.current.has(sid);
+            if (!bgRunning) {
+              messageCacheRef.current.delete(sid);
+              tokenUsageCacheRef.current.delete(sid);
+              // A deleted/rewritten branch must not survive in the rail cache:
+              // its indices point at rows that no longer exist.
+              turnOutlineBySessionRef.current.delete(sid);
+              historyOffsetBySessionRef.current.delete(sid);
+              historyTotalBySessionRef.current.delete(sid);
+              hasOlderBySessionRef.current.delete(sid);
+              if (hash) void deleteSessionCache(hash, sid);
+            }
           }
           return;
         }
@@ -4150,10 +4223,15 @@ export function Chat({
                 setSessionBudget(budget);
               }
             } else {
-              // 无会话作用域 = 模型默认强度变了：当前会话自己没有显式覆盖时才跟随，
-              // 否则它的会话级选择优先（下一轮仍按会话元数据生效）。
+              // 无会话作用域 = 某模型默认强度变了：只有当前会话正在使用该模型且无会话覆盖时才跟随，
+              // 避免修改其它模型的默认思考强度时误改当前对话的下拉显示。
               const activeSid = activeIdRef.current;
-              if (!activeSid || !effortCacheRef.current.has(activeSid)) {
+              const activeProvider = activeSid
+                ? (providerCacheRef.current.get(activeSid) ?? providerRef.current)
+                : providerRef.current;
+              const matchesProvider =
+                !event.provider || !activeProvider || activeProvider === event.provider;
+              if (matchesProvider && (!activeSid || !effortCacheRef.current.has(activeSid))) {
                 setSessionEffort(effort);
                 setSessionBudget(budget);
               }
@@ -4304,6 +4382,16 @@ export function Chat({
 
   /** Project hash for the session on screen, including before App metadata arrives. */
   const viewedProjectHashRef = useRef<string | null>(activeSession?.project_hash ?? null);
+  // 随当前会话与 `activeSession` 实时同步，切换工作目录进入空白新会话时立刻清空，
+  // 杜绝旧项目 A 的 hash 泄漏到项目 B 的新建/观察请求中。
+  viewedProjectHashRef.current =
+    sessionId == null
+      ? null
+      : activeSession?.id === sessionId
+        ? (activeSession.project_hash ?? projectHashBySessionRef.current.get(sessionId) ?? null)
+        : (projectHashBySessionRef.current.get(sessionId) ?? null);
+  /** 正在飞行中的后端停止请求（按会话索引），供紧随其后的编辑/截断/删除操作顺序等待，杜绝 Stop 与 Edit 竞态。 */
+  const stopInFlightPromiseRef = useRef<Map<string, Promise<void>>>(new Map());
   /** Last freshness signature we already parsed. Unchanged files are not read. */
   const freshnessSigRef = useRef('');
   /** Snapshot of a finished transcript. Ignore a leftover `state.running=true`
@@ -4377,6 +4465,15 @@ export function Chat({
         const prevHasOlder = historyOffsetRef.current > 0 || hasOlder;
         hasOlderBySessionRef.current.set(prevId, prevHasOlder);
       }
+      // 离开当前会话前先刷出 rAF 缓冲文本，再读取 `messagesRef.current` 写入缓存，
+      // 防止切走瞬间最后一批尚未绘制的流式文本被直接丢弃。
+      if (textRafRef.current != null) {
+        window.cancelAnimationFrame(textRafRef.current);
+        textRafRef.current = null;
+      }
+      flushPendingText();
+      pendingTextRef.current = [];
+      pendingTextSessionIdRef.current = null;
       const detachedController = abortRef.current;
       // Prefer the ref: disk settlement writes it immediately, while React
       // state can still be the longer partial canvas from before the turn ended.
@@ -4456,13 +4553,8 @@ export function Chat({
       } else if (prevId) {
         pendingSelfEchoBySessionRef.current.delete(prevId);
       }
-      if (textRafRef.current != null) {
-        window.cancelAnimationFrame(textRafRef.current);
-        textRafRef.current = null;
-      }
-      flushPendingText();
-      pendingTextRef.current = [];
-      pendingTextSessionIdRef.current = null;
+      // 切会话立刻清空旧会话的提问弹窗状态，防止 `onLiveReview` 瞬态把旧弹窗挂到新 sessionId 上。
+      setUserInputReq(null);
       activeIdRef.current = sessionId;
       canvasReadySessionIdRef.current = null;
       if (sessionId) {
@@ -4733,9 +4825,8 @@ export function Chat({
     if (cached && cached.length > 0) {
       loadedForRef.current = sessionId;
       const effectiveHash =
-        activeSession?.project_hash ||
+        (activeSession?.id === sessionId ? activeSession.project_hash : undefined) ||
         projectHashBySessionRef.current.get(sessionId) ||
-        viewedProjectHashRef.current ||
         '';
       if (effectiveHash) projectHashBySessionRef.current.set(sessionId, effectiveHash);
 
@@ -5093,15 +5184,28 @@ export function Chat({
             }
           }
           if (
-            !effortCacheRef.current.has(loadId) &&
-            (sessionResult.value.reasoning_effort !== undefined ||
-              sessionResult.value.thinking_budget !== undefined)
+            sessionResult.value.reasoning_effort !== undefined ||
+            sessionResult.value.thinking_budget !== undefined
           ) {
             rememberSessionEffort(
               loadId,
               sessionResult.value.reasoning_effort ?? null,
               sessionResult.value.thinking_budget ?? null,
             );
+          } else {
+            // 服务端未配置单会话覆盖，清掉本地 IDB/内存残留锁，恢复跟随模型默认强度。
+            effortCacheRef.current.delete(loadId);
+            const syncHash = projectHashBySessionRef.current.get(loadId) || viewedProjectHashRef.current;
+            if (syncHash) {
+              updateSessionCacheMeta(syncHash, loadId, {
+                reasoningEffort: undefined,
+                thinkingBudget: undefined,
+              });
+            }
+            if (activeIdRef.current === loadId) {
+              setSessionEffort(undefined);
+              setSessionBudget(undefined);
+            }
           }
           // 无论当前会话是否处于实时推流（serverActive），服务端的全局元数据（大纲、总数、偏移）
           // 始终具有权威完整性，必须立刻更新！不能锁在 canvasEmpty / serverActive 门禁内部，
@@ -7350,14 +7454,14 @@ export function Chat({
   }
 
   function foldSteeredInputs(
-    inputs: { text: string; images?: ImageData[]; message_id?: string; created_at?: number }[],
+    inputs: { text: string; display_text?: string; images?: ImageData[]; message_id?: string; created_at?: number }[],
     clientInputIds?: Array<string | null>,
     targetSessionId?: string,
     timestamps?: Array<number | null | undefined>,
     opts?: { replay?: boolean; anchor?: TurnUserAnchor; skipQueued?: boolean; skipLedger?: boolean; seq?: number },
   ) {
     const steeredInputs = (inputs ?? []).map((input) => ({
-      text: stripSteerEnvelopeForDisplay(input.text || ''),
+      text: stripSteerEnvelopeForDisplay(input.display_text ?? input.text ?? ''),
       images: input.images ?? [],
       // 内核回传的落盘消息 id（优先于本地 client id，让 id 收敛不依赖文本启发）
       messageId: input.message_id,
@@ -8415,6 +8519,8 @@ export function Chat({
         }
         messagesRef.current = loaded;
         messageCacheRef.current.set(id, loaded);
+        tokenUsageCacheRef.current.delete(id);
+        applySessionTokens(id, loaded, detail.token_usage ?? null);
         setMessages({ type: 'replace', rows: loaded });
         noteCacheRevision(id, detail.revision);
         setHistoryHint(null);
@@ -8566,6 +8672,9 @@ export function Chat({
         if (res.queued) {
           showToast(t('cmd.model.queued'), 'info');
         }
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
+        }
         return;
       }
       if (res.activeTurn) {
@@ -8598,8 +8707,8 @@ export function Chat({
       setMode: (m) => {
         switchMode(m, (confirmed) => showToast(t('cmd.mode.done', { mode: confirmed }), 'info'));
       },
-      // openModelPicker: ModelSelector 是自包含组件，无法从外部以编程方式打开。
-      openModelPicker: () => { showToast(t('cmd.model.openHint'), 'info'); },
+      // openModelPicker: 通过递增信号直接就地展开输入框上方的模型选择器。
+      openModelPicker: () => { setModelPickerOpenSignal((n) => n + 1); },
       // setProvider: 委托给 switchProvider（实时同步 + 本地状态）。
       setProvider: (name) => {
         switchProvider(name);
@@ -8608,8 +8717,9 @@ export function Chat({
       changeDir: async (path) => {
         const res = await changeDir(path);
         if (res.success) {
-          onCwdChanged?.(res.current_dir);
-          pushCommandNotice(t('cmd.cd.done', { dir: res.current_dir }));
+          const cleanDir = stripExtendedPathPrefix(res.current_dir);
+          onCwdChanged?.(cleanDir);
+          pushCommandNotice(t('cmd.cd.done', { dir: cleanDir }));
         } else {
           pushCommandNotice(res.message);
         }
@@ -8629,25 +8739,26 @@ export function Chat({
       mcpCommand: async (arg) => {
         const sub = arg.trim().toLowerCase();
         const tt = t as (k: string, p?: Record<string, string | number>) => string;
+        const targetWd = effectiveWorkingDir || cwd || undefined;
         try {
           if (sub === 'reload' || sub === 'refresh') {
-            await postMcpReload();
-            const status = await getMcpStatus();
+            await postMcpReload(targetWd);
+            const status = await getMcpStatus(targetWd);
             pushCommandNotice(`${t('cmd.mcp.reload.done')}\n${formatMcpStatusText(status.servers, status.blocked, tt)}`);
             return;
           }
           if (sub === 'trust') {
-            const result = await postLiveMcpTrust();
+            const result = await postLiveMcpTrust(targetWd);
             if (result.ok) {
-              try { await postMcpReload(); } catch { /* older daemon */ }
-              const status = await getMcpStatus();
+              try { await postMcpReload(targetWd); } catch { /* older daemon */ }
+              const status = await getMcpStatus(targetWd);
               pushCommandNotice(`${t('cmd.mcp.trust.ok')}\n${formatMcpStatusText(status.servers, status.blocked, tt)}`);
             } else {
               pushCommandNotice(t('cmd.mcp.trust.failed', { error: result.error ?? 'trust failed' }));
             }
             return;
           }
-          const status = await getMcpStatus();
+          const status = await getMcpStatus(targetWd);
           pushCommandNotice(formatMcpStatusText(status.servers, status.blocked, tt));
         } catch (e) {
           pushCommandNotice(t('cmd.mcp.reload.failed', { error: e instanceof Error ? e.message : String(e) }));
@@ -8664,7 +8775,7 @@ export function Chat({
         setSlashSkillsOnly(true);
         if (slashSkills === null && !slashLoading) {
           setSlashLoading(true);
-          getSkills()
+          getSkills(effectiveWorkingDir || undefined)
             .then(setSlashSkills)
             .catch(() => setSlashSkills([]))
             .finally(() => setSlashLoading(false));
@@ -8876,9 +8987,27 @@ export function Chat({
 
   // Append a non-fatal advisory as its OWN notice part (never merged into a text run,
   // never styled as an error). Mirrors appendToLastAssistant's last-assistant guard.
-  function pushNoticeToLastAssistant(text: string, messageId?: string) {
-    const noticeId = messageId ? `notice-${messageId}` : `notice-${randomUUID()}`;
-    setMessages({ type: 'notice', text, targetId: messageId, id: noticeId });
+  function pushNoticeToLastAssistant(
+    text: string,
+    messageId?: string,
+    meta?: {
+      eventId?: string;
+      severity?: 'info' | 'warning' | 'error';
+      status?: 'active' | 'settled';
+      noticeKind?: 'retry' | 'timeout' | 'rate_limit' | 'compaction' | 'truncation' | 'command' | 'error' | 'warning';
+    },
+  ) {
+    const noticeId = meta?.eventId ?? (messageId ? `notice-${messageId}` : `notice-${randomUUID()}`);
+    setMessages({
+      type: 'notice',
+      text,
+      targetId: messageId,
+      id: noticeId,
+      eventId: meta?.eventId,
+      severity: meta?.severity,
+      status: meta?.status,
+      noticeKind: meta?.noticeKind,
+    });
     const currentSid = sessionId ?? activeIdRef.current;
     if (currentSid) {
       messageCacheRef.current.set(currentSid, messagesRef.current);
@@ -10235,11 +10364,11 @@ export function Chat({
             const noticeAnchor =
               event.message_id ??
               (doneSid ? turnUserAnchorBySessionRef.current.get(doneSid) : undefined);
-            // 已经用同一条详情或结构化 settled 通知卡提示过的故障不再补一张
-            // “回合未完成”，全面兼容 11 种语言的 warn-max-rounds / err-tool-loop / rl 卡片。
+            // 按后端下发的精确 `explained_by_event_id`、严格锚点与结构化终态字段去重，
+            // 不再依赖文本子串或 `eventId` 前缀启发式。
             const alreadyExplained = isTerminalNoticeAlreadyExplained(messagesRef.current, {
               stopReason: event.stop_reason,
-              detail: terminal.detail,
+              explainedByEventId: event.explained_by_event_id,
               noticeAnchor,
             });
             if (!alreadyExplained) {
@@ -10290,7 +10419,6 @@ export function Chat({
           // is still running; keep the stop button until `/chat/active` confirms
           // the session is actually idle.
           const settleSid = event.session_id || doneSid;
-          const settleGen = sessionGenerationRef.current;
           const settleEpoch = bumpConfirmIdleEpoch(settleSid);
           const completedOpId = (event as { operation_id?: string }).operation_id;
           const expectedOpId = settleSid
@@ -10301,11 +10429,13 @@ export function Chat({
             (settleSid === activeIdRef.current ? activeSession?.project_hash : undefined) ||
             (settleSid === activeIdRef.current ? viewedProjectHashRef.current : undefined) ||
             '';
-          const isStaleConfirm = () =>
-            sessionGenerationRef.current !== settleGen ||
-            (Boolean(settleSid) && currentConfirmIdleEpoch(settleSid) !== settleEpoch);
+          const isSameSessionSuperseded = () =>
+            Boolean(settleSid) && currentConfirmIdleEpoch(settleSid) !== settleEpoch;
           const finishTerminal = () => {
-            if (isStaleConfirm()) return;
+            // 仅当同一会话已经开启新回合（confirmIdleEpoch 变化）时放弃收尾；
+            // 若只是用户切去了别的会话（sessionGenerationRef 变化），仍必须把该会话的运行态
+            // 清理干净，否则切回该已完成会话时会误判 `destRunning === true` 残留假 busy。
+            if (isSameSessionSuperseded()) return;
             if (settleSid) {
               localTurnSessionsRef.current.delete(settleSid);
               backgroundRunningSessionsRef.current.delete(settleSid);
@@ -10320,7 +10450,7 @@ export function Chat({
             markTurnTerminal(settleSid);
             if (settleSid) {
               markSessionTerminalSettled(settleSid);
-              settleToIdleWatch(settleHash, settleSid, settleGen);
+              settleToIdleWatch(settleHash, settleSid, sessionGenerationRef.current);
             }
           };
           if (!settleSid) {
@@ -10330,26 +10460,26 @@ export function Chat({
             // `/loop`·`/goal` 控制器。只看 `/chat/active` 会在 loop 的 wakeup
             // 间隙误判空闲，把运行态熄灭（只能刷新恢复）。
             const ensureLiveWatcherOnContinuation = () => {
-              if (isStaleConfirm() || isSessionInManualStopGuard(settleSid)) return;
+              if (isSameSessionSuperseded() || isSessionInManualStopGuard(settleSid)) return;
               const w = sessionWatchersRef.current.get(settleSid);
               const wAlive = !!w && !w.signal.aborted;
               const hasFgPost =
                 activeIdRef.current === settleSid &&
                 (abortRef.current !== null || activeStreamRequestIdRef.current !== null);
               if (!wAlive && !hasFgPost && settleHash) {
-                startDetachedHistoryPoll(settleHash, settleSid, settleGen, {
+                startDetachedHistoryPoll(settleHash, settleSid, sessionGenerationRef.current, {
                   background: activeIdRef.current !== settleSid,
                 });
               }
             };
             const shutdownRetryDelaysMs = [150, 300, 600, 1000, 1500, 2000];
             const confirmIdle = (retryIdx: number) => {
-              if (isStaleConfirm()) return;
+              if (isSameSessionSuperseded()) return;
               const attemptsLeft = shutdownRetryDelaysMs.length - retryIdx;
               const delayMs = shutdownRetryDelaysMs[retryIdx] ?? 2000;
               void getChatRuntime(settleSid)
                 .then((runtime) => {
-                  if (isStaleConfirm()) return;
+                  if (isSameSessionSuperseded()) return;
                   const action = resolveDoneConfirmation({
                     runtime,
                     completedOperationId: completedOpId,
@@ -10362,14 +10492,20 @@ export function Chat({
                     return;
                   }
                   if (action === 'wait_controller') {
-                    // /loop 或 /goal 处于轮次间隔等待期：收掉旧回合的运行中标记并保持被动 idleWatch，
-                    // 绝不能再起 DetachedHistoryPoll（否则会把刚刚结束的这轮再重放卡死）。
+                    // /loop 或 /goal 处于轮次间隔等待期：收掉旧回合的运行中标记并清空前台 busy，
+                    // 保持被动 idleWatch，避免残留假 busy 导致按 Esc 误撤回已完成的轮次。
                     localTurnSessionsRef.current.delete(settleSid);
                     backgroundRunningSessionsRef.current.delete(settleSid);
+                    onTurnRunningChange?.(settleSid, false);
+                    setSessionCompacting(settleSid, false);
+                    if (settleSid === activeIdRef.current) {
+                      setBusyAndClock(false);
+                      busyRef.current = false;
+                    }
                     markTurnTerminal(settleSid);
                     markSessionTerminalSettled(settleSid);
-                    if (settleHash) {
-                      startIdleWatch(settleHash, settleSid, settleGen);
+                    if (settleHash && settleSid === activeIdRef.current) {
+                      startIdleWatch(settleHash, settleSid, sessionGenerationRef.current);
                     }
                     return;
                   }
@@ -10383,7 +10519,7 @@ export function Chat({
                   // 旧 daemon 没有 /chat/runtime：退回 /chat/active 的既有口径。
                   void getActiveChatSessions()
                     .then((actives) => {
-                      if (isStaleConfirm()) return;
+                      if (isSameSessionSuperseded()) return;
                       if (actives.includes(settleSid) && !isSessionInManualStopGuard(settleSid)) {
                         if (attemptsLeft > 0) {
                           window.setTimeout(() => confirmIdle(retryIdx + 1), delayMs);
@@ -10393,7 +10529,7 @@ export function Chat({
                       finishTerminal();
                     })
                     .catch(() => {
-                      if (!isStaleConfirm()) finishTerminal();
+                      if (!isSameSessionSuperseded()) finishTerminal();
                     });
                 });
             };
@@ -10592,15 +10728,9 @@ export function Chat({
             (activeIdRef.current
               ? turnUserAnchorBySessionRef.current.get(activeIdRef.current)
               : undefined);
-          const alreadySettledError = messagesRef.current.some((m) =>
-            m.parts.some(
-              (p) =>
-                p.kind === 'notice' &&
-                ((p.severity === 'error' &&
-                  p.status === 'settled' &&
-                  (!anchor || !p.anchorMessageId || p.anchorMessageId === anchor)) ||
-                  (!!event.message && !!p.text && p.text.includes(event.message))),
-            ),
+          const alreadySettledError = isErrorNoticeAlreadyRenderedForCurrentTurn(
+            messagesRef.current,
+            { eventId: event.event_id, anchor },
           );
           if (!alreadySettledError) {
             const anchorIsUser =
@@ -10608,7 +10738,12 @@ export function Chat({
             if (anchorIsUser) {
               // A provider failure before the first assistant boundary: keep the
               // notice under its own prompt instead of the newest answer.
-              pushNoticeToLastAssistant(errorText, anchor);
+              pushNoticeToLastAssistant(errorText, anchor, {
+                eventId: event.event_id,
+                severity: 'error',
+                status: 'settled',
+                noticeKind: 'error',
+              });
             } else {
               appendToLastAssistant(
                 '\n\n' + errorText,
@@ -11385,20 +11520,28 @@ export function Chat({
           if (!turnArmedAtRef.current.has(effectiveSid)) {
             armTurn(effectiveSid);
           }
-        } else if (!messageCacheRef.current.has(effectiveSid)) {
-          // 切走后缓存可能还是空的（落地页首发后立刻切走，切换块因 prevId 为空未落盘）。
-          // 用本轮的乐观提问补一个起点，否则 applyEventToSessionCache 会把后续推流帧整体丢弃。
-          messageCacheRef.current.set(effectiveSid, [
-            {
-              role: 'user' as const,
-              parts: [{ kind: 'text' as const, text }],
-              images: images.length ? images : undefined,
-              ts: now,
-              // 右栏锚点身份 = 绝对下标；新会话的首条提问下标为 0。
-              sourceIndex: historyTotalBySessionRef.current.get(effectiveSid) ?? 0,
-            },
-            { role: 'assistant' as const, parts: [] },
-          ]);
+        } else {
+          // 用户在 POST 飞行期间切走了视图：必须把该会话纳入后台运行集合并挂起完成看门狗，
+          // 否则 `startDetachedHistoryPoll` 的循环条件会立刻退出，导致后台丢流。
+          backgroundRunningSessionsRef.current.add(effectiveSid);
+          ensureBackgroundFinishWatch();
+          if (!messageCacheRef.current.has(effectiveSid)) {
+            // 切走后缓存可能还是空的（落地页首发后立刻切走，切换块因 prevId 为空未落盘）。
+            // 用带完整 `id` / `clientInputId` 的乐观提问补起点，避免后续推流帧丢弃或对账重复。
+            messageCacheRef.current.set(effectiveSid, [
+              {
+                role: 'user' as const,
+                id: requestId,
+                clientInputId: requestId,
+                parts: [{ kind: 'text' as const, text }],
+                images: images.length ? images : undefined,
+                ts: now,
+                // 右栏锚点身份 = 绝对下标；新会话的首条提问下标为 0。
+                sourceIndex: historyTotalBySessionRef.current.get(effectiveSid) ?? 0,
+              },
+              { role: 'assistant' as const, parts: [] },
+            ]);
+          }
         }
         onSessionId(effectiveSid, { claimView: stillViewingTurn });
         onTurnRunningChange?.(effectiveSid, true);
@@ -11410,9 +11553,9 @@ export function Chat({
       // 单事件总线架构：提问由后端承认（202 Accepted）并自动发布至广播总线，
       // 前端统一由 watchChatSession 接收全量实时事件与回放，彻底杜绝双流竞态。
       const currentProjectHash =
-        activeSession?.project_hash ||
-        viewedProjectHashRef.current ||
         (effectiveSid ? projectHashBySessionRef.current.get(effectiveSid) : undefined) ||
+        (effectiveSid && activeSession?.id === effectiveSid ? activeSession.project_hash : undefined) ||
+        (stillViewingTurn ? viewedProjectHashRef.current : undefined) ||
         '';
       if (effectiveSid) {
         startDetachedHistoryPoll(currentProjectHash, effectiveSid, sessionGenerationRef.current, {
@@ -11906,8 +12049,8 @@ export function Chat({
     opts?: { silentFailure?: boolean },
   ): Promise<boolean> {
     if (q.kind !== 'queue') return false;
-    // request id is an admission alias before session_assigned lands on a new chat.
-    const sid = sessionId ?? activeIdRef.current ?? requestIdRef.current;
+    // 与 `setQueued` 保持一致优先读 `activeIdRef.current`，避免切换会话瞬态把转向发往旧 sessionId。
+    const sid = activeIdRef.current ?? sessionId ?? requestIdRef.current;
     if (sid) {
       recordUserSteer(sid);
     }
@@ -12625,6 +12768,11 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        // 若刚点击过「停止」，先等待后端停止彻底落盘再发改写请求，避免早停与改写竞态。
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         try {
           await patchSessionMessage(effectiveHash, sid, targetIndex, {
             text: newText,
@@ -12725,6 +12873,12 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        // 若用户在发消息 2–3s 后点击「停止」并紧接着编辑提交，先等待后端 stop 完成释放与落盘，
+        // 避免 truncate 与正在收尾的旧回合并发交错。
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         try {
           const result = await truncateSession(effectiveHash, sid, {
             target_index: targetIndex,
@@ -12750,22 +12904,30 @@ export function Chat({
         resyncTodosAfterMutation(sid);
         clearFutureInputsAfterRewrite(sid);
         clearStreamCursor(sid);
+        // 每次回溯重发必须铸造全新 `requestId`，绝不复用已被 `truncate(inclusive=false)` 删掉的旧 id：
+        // 1. 避免后端 `display.jsonl` 的 `admitted_prompt_ids` 幂等去重把新提问吞掉；
+        // 2. 让前端对账明确区分被删旧行与新重发提问，防止 `SessionMutated` 拉盘抹掉用户气泡。
+        const nextRequestId = randomUUID();
         // 乐观截断：画布与内存缓存同步截断！
         const targetMatches = (m: Message): boolean =>
           targetMsg?.id
             ? m.id === targetMsg.id || m.clientInputId === targetMsg.id
             : m.sourceIndex === targetIndex;
-        // 原地改写该提问正文并保留（inclusive: true），绝不将首问截断成空数组 [] 导致落地页闪烁！
+        // 原地改写该提问正文并赋予全新身份（inclusive: true），绝不将首问截断成空数组 [] 导致落地页闪烁！
         setMessages({
           type: 'replace_match',
           match: targetMatches,
           update: (row) => ({
             ...row,
+            id: nextRequestId,
+            clientInputId: nextRequestId,
             parts: [{ kind: 'text', text: newText }],
             images: newImages.length ? newImages : undefined,
           }),
         });
-        setMessages({ type: 'truncate_match', match: targetMatches, inclusive: true });
+        const newTargetMatches = (m: Message): boolean =>
+          m.id === nextRequestId || m.clientInputId === nextRequestId || m.sourceIndex === targetIndex;
+        setMessages({ type: 'truncate_match', match: newTargetMatches, inclusive: true });
         const editedLabel = compactTurnNavText(
           stripSteerEnvelopeForDisplay(stripInjectedRemindersForDisplay(newText)),
         );
@@ -12774,7 +12936,11 @@ export function Chat({
           : (turnOutlineBySessionRef.current.get(sid) ?? []);
         const filteredTurns = baseOutline
           .filter((t) => t.index <= sourceIndex)
-          .map((t) => (t.index === sourceIndex || (targetMsg?.id && t.id === targetMsg.id) ? { ...t, label: editedLabel } : t));
+          .map((t) =>
+            t.index === sourceIndex || (targetMsg?.id && t.id === targetMsg.id)
+              ? { ...t, id: nextRequestId, label: editedLabel }
+              : t,
+          );
         // The rollback is destructive: never re-commit the pre-rollback canvas
         // under the new revision. A cold reader is correct; force this tab to
         // reconcile with disk instead of marking the stale cache authoritative.
@@ -12785,11 +12951,11 @@ export function Chat({
         setEditingSourceIndex(null);
         setBubbleEditDraft(null);
         clearBubbleEditDraft(sid);
-        // 提问已在画布上就绪，直接向后端发送新一轮
+        // 提问已在画布上就绪，直接向后端发送新一轮（携带全新身份 `nextRequestId`）
         window.setTimeout(() => {
           void deliver(newText, newImages, modeState.confirmedMode, undefined, tempModel, {
             alreadyOnCanvas: true,
-            requestId: targetMsg?.id,
+            requestId: nextRequestId,
           });
         }, 50);
       },
@@ -12825,6 +12991,10 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         let missing = false;
         try {
           // Deleting a USER message is branch deletion: the prompt and every
@@ -12914,6 +13084,10 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         let mutationRevision: number | undefined;
         try {
           const result = await truncateSession(effectiveHash, sid, {
@@ -12976,6 +13150,89 @@ export function Chat({
     });
   }
 
+  function openForkForUserMessage(anchorEl: HTMLElement, sourceIndex: number, expectedText?: string, messageId?: string) {
+    if (busyRef.current) {
+      showToast(t('cmd.session.busy'), 'error');
+      return;
+    }
+    const targetMsg = messagesRef.current.find((m) =>
+      messageId
+        ? m.role === 'user' && (m.id === messageId || m.clientInputId === messageId)
+        : m.sourceIndex === sourceIndex,
+    );
+    const targetIndex = targetMsg?.sourceIndex ?? sourceIndex;
+    const expected = expectedText || (targetMsg ? messageText(targetMsg) : undefined);
+    setForkTarget({
+      anchorEl,
+      sourceIndex: targetIndex,
+      messageId: targetMsg?.id ?? messageId,
+      expectedText: expected,
+      expectedRole: 'user',
+    });
+  }
+
+  function openForkForAssistantMessage(anchorEl: HTMLElement, sourceIndex: number, origIdx: number, messageId?: string) {
+    if (busyRef.current) {
+      showToast(t('cmd.session.busy'), 'error');
+      return;
+    }
+    const targetMsg = messageId
+      ? messagesRef.current.find((m) => m.id === messageId)
+      : messagesRef.current[origIdx];
+    const targetIdx = targetMsg ? messagesRef.current.indexOf(targetMsg) : origIdx;
+    const mainText = targetMsg?.parts.filter((p) => p.kind === 'text').map((p) => p.text).join('\n').trim();
+    const expected = mainText || (targetMsg ? messageText(targetMsg).trim() : undefined);
+    let userSourceIndex: number | undefined;
+    for (let i = targetIdx - 1; i >= 0; i--) {
+      if (messagesRef.current[i]?.role === 'user') {
+        userSourceIndex = messagesRef.current[i]?.sourceIndex;
+        break;
+      }
+    }
+    const resolvedIndex = targetMsg?.sourceIndex ?? (userSourceIndex != null ? userSourceIndex + 1 : sourceIndex);
+    setForkTarget({
+      anchorEl,
+      sourceIndex: resolvedIndex,
+      messageId: targetMsg?.id ?? messageId,
+      expectedText: expected,
+      expectedRole: 'assistant',
+    });
+  }
+
+  async function handleForkSubmit(opts: { mode: ForkActionMode; workingDir: string; title: string }) {
+    if (!forkTarget || forkSubmitting) return;
+    const sid = activeIdRef.current || sessionId || activeSession?.id;
+    const effectiveHash =
+      projectHashBySessionRef.current.get(sid || '') ||
+      viewedProjectHashRef.current ||
+      activeSession?.project_hash ||
+      '';
+    if (!sid || !effectiveHash) return;
+    setForkSubmitting(true);
+    try {
+      await executeForkSession({
+        sourceProjectHash: effectiveHash,
+        sourceSessionId: sid,
+        mode: opts.mode,
+        workingDir: opts.workingDir || effectiveWorkingDir || cwd,
+        title: opts.title,
+        targetIndex: forkTarget.sourceIndex,
+        targetMessageId: forkTarget.messageId,
+        expectedText: forkTarget.expectedText,
+        expectedRole: forkTarget.expectedRole,
+        inclusive: true,
+        t,
+        onAfterFork: () => {
+          setForkTarget(null);
+          onTurnDone?.();
+        },
+        onSelectSession,
+      });
+    } finally {
+      setForkSubmitting(false);
+    }
+  }
+
   function handleDeleteAssistantMessage(sourceIndex: number, origIdx: number, messageId?: string) {
     if (busyRef.current) {
       showToast(t('cmd.session.busy'), 'error');
@@ -13015,6 +13272,10 @@ export function Chat({
       confirmLabel: t('confirm.confirmBtn'),
       cancelLabel: t('common.cancel'),
       onConfirm: async () => {
+        const pendingStop = stopInFlightPromiseRef.current.get(sid);
+        if (pendingStop) {
+          await pendingStop.catch(() => {});
+        }
         let missing = false;
         try {
           const result = await deleteSessionMessage(effectiveHash, sid, resolvedIndex, {
@@ -13350,11 +13611,31 @@ export function Chat({
       showToast(t('chat.detachedStopped'), 'info');
     }
 
+    const stopTask = (async () => {
+      try {
+        await stopRunningTurn(currentSid, requestAlias);
+      } catch (error) {
+        pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
+      }
+    })();
+    if (currentSid) stopInFlightPromiseRef.current.set(currentSid, stopTask);
+    if (requestAlias && requestAlias !== currentSid) {
+      stopInFlightPromiseRef.current.set(requestAlias, stopTask);
+    }
+
     try {
-      await stopRunningTurn(currentSid, requestAlias);
-    } catch (error) {
-      pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
+      await stopTask;
     } finally {
+      if (currentSid && stopInFlightPromiseRef.current.get(currentSid) === stopTask) {
+        stopInFlightPromiseRef.current.delete(currentSid);
+      }
+      if (
+        requestAlias &&
+        requestAlias !== currentSid &&
+        stopInFlightPromiseRef.current.get(requestAlias) === stopTask
+      ) {
+        stopInFlightPromiseRef.current.delete(requestAlias);
+      }
       finalizePendingToolsOnCanvas();
       const superseded = stopWasSuperseded();
       // 强制确保终态归位，防止任何意外残留状态；但新回合已经接管时不能抹掉它的运行态。
@@ -13398,6 +13679,7 @@ export function Chat({
 
   /**
    * 纯播放状态下按 Esc 取消：停止当前回合，并将本轮用户消息（正文/转向消息及附件）无损回落到输入框。
+   * 安全不变量：绝不撤回已经完成的整轮对话（先验画布完成态 + 后端 `/chat/runtime` 权威核验）。
    */
   async function handleStopAndRestoreLastUserMessage() {
     const currentMsgs = messagesRef.current;
@@ -13413,6 +13695,28 @@ export function Chat({
       return;
     }
 
+    const sid = activeIdRef.current || sessionId || activeSession?.id;
+    // 防误撤回第一道防线：若最后一轮已出现带完成耗时的助手回复，直接停止而不删历史。
+    if (!canEscapeRestoreLastTurn(currentMsgs)) {
+      await handleStop();
+      return;
+    }
+    // 防误撤回第二道防线：若本端无在途 POST 且未在交接保护期，先向服务端核实回合确在运行；
+    // 若服务端已空闲（仅残留假 busy），只收尾状态，绝不截断已完成的对话。
+    if (sid && !hasRunningLocalSend(sid) && !isSessionTurnHandoverProtected(sid)) {
+      const stillRunning = await getChatRuntime(sid)
+        .then((runtime) => serverRuntimeRunning(runtime))
+        .catch(() => true);
+      if (!canEscapeRestoreLastTurn(messagesRef.current, { serverRunning: stillRunning })) {
+        settleSessionRunningState(sid);
+        if (activeIdRef.current === sid) {
+          setBusyAndClock(false);
+          busyRef.current = false;
+        }
+        return;
+      }
+    }
+
     const lastUserMsg = currentMsgs[lastUserIdx];
     const userText = stripSteerEnvelopeForDisplay(messageText(lastUserMsg));
     const userImages = lastUserMsg.images ?? [];
@@ -13426,11 +13730,10 @@ export function Chat({
     messagesRef.current = rolledBackMsgs;
     setMessages({ type: 'replace', rows: rolledBackMsgs });
 
-    const sid = activeIdRef.current || sessionId || activeSession?.id;
     const effectiveHash =
       projectHashBySessionRef.current.get(sid || '') ||
+      (activeSession?.id === sid ? activeSession?.project_hash : undefined) ||
       viewedProjectHashRef.current ||
-      activeSession?.project_hash ||
       '';
     if (sid && effectiveHash) {
       // 回落到输入框 = 物理回退这一轮：清单回退到这些动作发生之前（不是全清）。
@@ -13549,14 +13852,14 @@ export function Chat({
       if (!query.includes(' ') && query.length <= 30) {
         if (slashSkills === null && !slashLoading) {
           setSlashLoading(true);
-          getSkills()
+          getSkills(effectiveWorkingDir || undefined)
             .then(setSlashSkills)
             .catch(() => setSlashSkills([]))
             .finally(() => setSlashLoading(false));
         }
         if (slashUserCommands === null && !slashCommandsLoading) {
           setSlashCommandsLoading(true);
-          getCommands()
+          getCommands(effectiveWorkingDir || undefined)
             .then(setSlashUserCommands)
             .catch(() => setSlashUserCommands([]))
             .finally(() => setSlashCommandsLoading(false));
@@ -13629,22 +13932,36 @@ export function Chat({
     const otherFiles = arr.filter((f) => !isImageAttachment(f));
     const oversizedImages = imageFiles.filter((f) => f.size > MAX_IMAGE_BYTES);
     const allowedImages = imageFiles.filter((f) => f.size <= MAX_IMAGE_BYTES);
+    const existingImages = pendingAttach
+      .filter((item): item is PendingImage => item.kind === 'image')
+      .map((item) => item.image);
+    const budget = adaptiveImageBudget(
+      imageBase64Bytes(existingImages),
+      existingImages.length,
+      allowedImages.length,
+    );
     const parsedResults = await Promise.all(
-      allowedImages.map(async (file) => ({ file, image: await fileToImageData(file) })),
+      allowedImages.map(async (file) => ({ file, image: await fileToImageData(file, budget) })),
     );
     // 浏览器解不开的格式（如 Windows Chrome 上的 HEIC/TIFF）会被丢弃：必须明确告知用户，
     // 否则表现为“上传了但什么都没发生”；也绝不能把原始字节错标 MIME 发给模型（那是坏图）。
     const undecodable = parsedResults.filter((r) => !r.image).map((r) => r.file);
     const parsed = parsedResults.map((r) => r.image).filter((x): x is ImageData => x !== null);
+    const { accepted: nextImages, skippedCountLimit, skippedByteBudget } = appendImagesWithinBudget(
+      existingImages,
+      parsed,
+    );
     if (oversizedImages.length > 0) {
       setAttachError(t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) }));
     } else if (undecodable.length > 0) {
       setAttachError(t('attach.undecodable', { name: undecodable[0].name }));
+    } else if (skippedByteBudget > 0) {
+      setAttachError(t('attach.totalTooLarge', { mb: String(MAX_TOTAL_IMAGE_MB) }));
+    } else if (skippedCountLimit > 0) {
+      setAttachError(t('attach.maxImages', { limit: String(MAX_IMAGES) }));
     } else {
       setAttachError(null);
     }
-    const counts = countPending(pendingAttach);
-    const nextImages = parsed.slice(0, Math.max(0, MAX_IMAGES - counts.images));
     const added: PendingAttach[] = [
       ...nextImages.map((image) => ({ id: randomUUID(), kind: 'image' as const, image })),
       ...otherFiles.map((file) => ({
@@ -14041,6 +14358,24 @@ export function Chat({
               <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
             </svg>
           </button>
+          <ModelSelector
+            value={provider}
+            onChange={(p) => switchProvider(p)}
+            onDefaultChange={followDefaultProvider}
+            sessionId={sessionId ?? activeIdRef.current}
+            sessionEffort={sessionEffort}
+            sessionBudget={sessionBudget}
+            onEffortChange={(effort, budget) =>
+              rememberSessionEffort(sessionId ?? activeIdRef.current, effort, budget)
+            }
+            direction="up"
+            variant="composer"
+            openSignal={modelPickerOpenSignal}
+            onCloseReturnFocus={() => {
+              if (!isMobileComposer()) focusComposerSoon();
+            }}
+            onOpenModelConfig={onOpenModelConfig}
+          />
         </div>
 
         <div class="input-footer-actions">
@@ -14307,29 +14642,6 @@ export function Chat({
     });
   }
 
-  const topModelChrome = (() => {
-    const slot = topModelSlot || (typeof document !== 'undefined' ? document.getElementById('top-nav-model-slot') : null);
-    if (!slot) return null;
-    return createPortal(
-      <div class="top-model-row">
-        <ModelSelector
-          value={provider}
-          onChange={(p) => switchProvider(p)}
-          onDefaultChange={followDefaultProvider}
-          sessionId={sessionId ?? activeIdRef.current}
-          sessionEffort={sessionEffort}
-          sessionBudget={sessionBudget}
-          onEffortChange={(effort, budget) =>
-            rememberSessionEffort(sessionId ?? activeIdRef.current, effort, budget)
-          }
-          direction="down"
-          onOpenModelConfig={onOpenModelConfig}
-        />
-      </div>,
-      slot,
-    );
-  })();
-
   if (landing) {
     return (
       <>
@@ -14420,7 +14732,6 @@ export function Chat({
           />
         </div>
 
-        {topModelChrome}
         {globalPreviewImage && (
           <ImageLightbox
             src={globalPreviewImage}
@@ -14432,7 +14743,7 @@ export function Chat({
             }}
           />
         )}
-        {confirmModal.open && (
+      {confirmModal.open && (
           <ConfirmDialog
             title={confirmModal.title}
             body={confirmModal.body}
@@ -14536,6 +14847,18 @@ export function Chat({
     };
   }, [messages]);
 
+  const projectedTimeline = useMemo(
+    () =>
+      processDisplayMode === 'key_details'
+        ? projectTimelineForKeyDetails(visibleMessages, {
+            busy,
+            lastNonSystemIdx,
+            searchTrim: searchOpen ? searchTrim : '',
+          })
+        : null,
+    [processDisplayMode, visibleMessages, busy, lastNonSystemIdx, searchOpen, searchTrim],
+  );
+
   return (
     <>
       <div
@@ -14605,129 +14928,119 @@ export function Chat({
         })()}
 
         {(() => {
-          return visibleMessages.map(({ msg, origIdx }, idx) => {
-            const isLast = idx === lastVisibleIdx;
+          const currentSidForRow = sessionId ?? activeIdRef.current ?? '';
+          const isCompactingRow =
+            isCompacting || (!!currentSidForRow && compactingSessionsRef.current.has(currentSidForRow));
+
+          const renderUserEntry = (msg: Message, origIdx: number) => {
             const setMatchRef = (el: HTMLElement | null) => { matchRefs.current[origIdx] = el; };
             const timeLabel = formatMsgTime(msg.ts, t);
             const timeFull = formatMsgTimeFull(msg.ts);
             const isActiveSearchMatch = searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false;
+            const turnIndex = msg.sourceIndex ?? historyOffsetRef.current + origIdx;
+            const anchorId = turnNavId(msg.id ?? msg.clientInputId, turnIndex);
+            const readOnlyBubble = msg.readOnly === true || busy;
+            const isEditing = !readOnlyBubble && editingSourceIndex === turnIndex;
+            const hasActiveDraft = isEditing && bubbleEditDraft?.sourceIndex === turnIndex;
+            return (
+              <UserMessageView
+                key={anchorId ?? turnIndex}
+                msg={msg}
+                anchorId={anchorId}
+                turnNavIdx={turnIndex}
+                searchRef={setMatchRef}
+                timeLabel={timeLabel}
+                timeFull={timeFull}
+                search={search}
+                isActiveSearchMatch={isActiveSearchMatch}
+                isEditing={isEditing}
+                escCancelEdit={escUndoEnabled}
+                draftText={hasActiveDraft ? bubbleEditDraft.text : undefined}
+                draftImages={hasActiveDraft ? bubbleEditDraft.images : undefined}
+                draftModel={hasActiveDraft ? bubbleEditDraft.selectedModel : undefined}
+                onDraftChange={(draftText, draftImages, draftModel) => {
+                  handleBubbleDraftChange(turnIndex, draftText, draftImages, draftModel);
+                }}
+                onStartEdit={readOnlyBubble ? undefined : () => {
+                  const initDraft: BubbleEditDraft = {
+                    sourceIndex: turnIndex,
+                    messageId: msg.id,
+                    text: messageText(msg),
+                    images: msg.images || [],
+                    selectedModel: provider || defaultProviderName() || undefined,
+                  };
+                  setEditingSourceIndex(turnIndex);
+                  setBubbleEditDraft(initDraft);
+                  const sid = activeIdRef.current || sessionId || activeSession?.id;
+                  if (sid) saveBubbleEditDraft(sid, initDraft);
+                }}
+                onCancelEdit={() => {
+                  setEditingSourceIndex(null);
+                  setBubbleEditDraft(null);
+                  const sid = activeIdRef.current || sessionId || activeSession?.id;
+                  if (sid) clearBubbleEditDraft(sid);
+                }}
+                onSaveRewrite={readOnlyBubble ? undefined : (newText, newImages) => void handleSaveRewrite(turnIndex, newText, newImages, msg.id)}
+                onRollbackSubmit={readOnlyBubble ? undefined : (newText, newImages, tempModel) => void handleRollbackSubmit(turnIndex, newText, newImages, tempModel, msg.id)}
+                onFork={readOnlyBubble ? undefined : (el) => openForkForUserMessage(el, turnIndex, messageText(msg), msg.id)}
+                onDelete={readOnlyBubble ? undefined : () => void handleDeleteUserMessage(turnIndex, messageText(msg), msg.id)}
+                models={modelCatalog}
+                currentModel={provider || defaultProviderName() || ''}
+                disabled={busy}
+                cwd={effectiveWorkingDir || cwd}
+              />
+            );
+          };
 
-            if (msg.role === 'user') {
-              // 锚点身份 = 绝对转录下标（与右栏大纲同一口径）。
-              // 序号在多页加载后会漂移，绝不能拿来拼 DOM id。
-              const turnIndex = msg.sourceIndex ?? historyOffsetRef.current + origIdx;
-              // The DOM anchor MUST use this row's own absolute index. Looking up
-              // a nav item by index and borrowing its id made a one-off outline
-              // index rewrite the bubble's data-turn-nav to the previous turn.
-              const anchorId = turnNavId(msg.id ?? msg.clientInputId, turnIndex);
-              const readOnlyBubble = msg.readOnly === true || busy;
-              const isEditing = !readOnlyBubble && editingSourceIndex === turnIndex;
-              const hasActiveDraft = isEditing && bubbleEditDraft?.sourceIndex === turnIndex;
+          const renderSystemEntry = (msg: Message, origIdx: number) => {
+            const setMatchRef = (el: HTMLElement | null) => { matchRefs.current[origIdx] = el; };
+            const isActiveSearchMatch = searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false;
+            const noticePart = msg.parts.find(
+              (p): p is Extract<MsgPart, { kind: 'notice' }> => p.kind === 'notice',
+            );
+            const fullText = msg.parts.map((p) => (p.kind === 'notice' ? p.text : '')).join('');
+            const isCompactMarker =
+              noticePart?.noticeKind === 'compaction' ||
+              (typeof msg.id === 'string' && msg.id.startsWith('compact:'));
+            if (isCompactMarker) {
               return (
-                <UserMessageView
-                  key={anchorId ?? turnIndex}
-                  msg={msg}
-                  anchorId={anchorId}
-                  turnNavIdx={turnIndex}
-                  searchRef={setMatchRef}
-                  timeLabel={timeLabel}
-                  timeFull={timeFull}
-                  search={search}
-                  isActiveSearchMatch={isActiveSearchMatch}
-                  isEditing={isEditing}
-                  escCancelEdit={escUndoEnabled}
-                  draftText={hasActiveDraft ? bubbleEditDraft.text : undefined}
-                  draftImages={hasActiveDraft ? bubbleEditDraft.images : undefined}
-                  draftModel={hasActiveDraft ? bubbleEditDraft.selectedModel : undefined}
-                  onDraftChange={(draftText, draftImages, draftModel) => {
-                    handleBubbleDraftChange(turnIndex, draftText, draftImages, draftModel);
-                  }}
-                  onStartEdit={readOnlyBubble ? undefined : () => {
-                    const initDraft: BubbleEditDraft = {
-                      sourceIndex: turnIndex,
-                      messageId: msg.id,
-                      text: messageText(msg),
-                      images: msg.images || [],
-                      selectedModel: provider || defaultProviderName() || undefined,
-                    };
-                    setEditingSourceIndex(turnIndex);
-                    setBubbleEditDraft(initDraft);
-                    const sid = activeIdRef.current || sessionId || activeSession?.id;
-                    if (sid) saveBubbleEditDraft(sid, initDraft);
-                  }}
-                  onCancelEdit={() => {
-                    setEditingSourceIndex(null);
-                    setBubbleEditDraft(null);
-                    const sid = activeIdRef.current || sessionId || activeSession?.id;
-                    if (sid) clearBubbleEditDraft(sid);
-                  }}
-                  onSaveRewrite={readOnlyBubble ? undefined : (newText, newImages) => void handleSaveRewrite(turnIndex, newText, newImages, msg.id)}
-                  onRollbackSubmit={readOnlyBubble ? undefined : (newText, newImages, tempModel) => void handleRollbackSubmit(turnIndex, newText, newImages, tempModel, msg.id)}
-                  onDelete={readOnlyBubble ? undefined : () => void handleDeleteUserMessage(turnIndex, messageText(msg), msg.id)}
-                  models={modelCatalog}
-                  currentModel={provider || defaultProviderName() || ''}
-                  disabled={busy}
-                  cwd={effectiveWorkingDir || cwd}
-                />
-              );
-            }
-
-            // system messages render as a standalone notice row (no copy button,
-            // no turn grouping, no streaming cursor). Compaction completion is a
-            // transcript BOUNDARY, not a message: render it as a slim divider marker
-            // so it cannot look like part of the assistant answer above it.
-            if (msg.role === 'system') {
-              const noticePart = msg.parts.find(
-                (p): p is Extract<MsgPart, { kind: 'notice' }> => p.kind === 'notice',
-              );
-              const fullText = msg.parts.map((p) => (p.kind === 'notice' ? p.text : '')).join('');
-              const isCompactMarker =
-                noticePart?.noticeKind === 'compaction' ||
-                (typeof msg.id === 'string' && msg.id.startsWith('compact:'));
-              if (isCompactMarker) {
-                return (
-                  <div
-                    key={msg.id ?? origIdx}
-                    id={msg.id}
-                    ref={setMatchRef}
-                    role="note"
-                    class={
-                      'compaction-marker-row' +
-                      (isActiveSearchMatch ? ' is-active-search-match' : '')
-                    }
-                  >
-                    <span class="compaction-marker-line" aria-hidden="true" />
-                    <span class="compaction-marker-text">{highlightText(fullText, search)}</span>
-                    <span class="compaction-marker-line" aria-hidden="true" />
-                  </div>
-                );
-              }
-              return (
-                <NoticeCard
+                <div
                   key={msg.id ?? origIdx}
-                  text={fullText}
-                  kind={noticePart?.noticeKind}
-                  severity={noticePart?.severity}
-                  status={noticePart?.status}
-                  search={search}
-                  className={`command-output ${isActiveSearchMatch ? 'is-active-search-match' : ''}`}
-                  searchRef={setMatchRef}
-                />
+                  id={msg.id}
+                  ref={setMatchRef}
+                  role="note"
+                  class={
+                    'compaction-marker-row' +
+                    (isActiveSearchMatch ? ' is-active-search-match' : '')
+                  }
+                >
+                  <span class="compaction-marker-line" aria-hidden="true" />
+                  <span class="compaction-marker-text">{highlightText(fullText, search)}</span>
+                  <span class="compaction-marker-line" aria-hidden="true" />
+                </div>
               );
             }
+            return (
+              <NoticeCard
+                key={msg.id ?? origIdx}
+                text={fullText}
+                kind={noticePart?.noticeKind}
+                severity={noticePart?.severity}
+                status={noticePart?.status}
+                search={search}
+                className={`command-output ${isActiveSearchMatch ? 'is-active-search-match' : ''}`}
+                searchRef={setMatchRef}
+              />
+            );
+          };
 
-            // Determine if this assistant message is the last one in the current
-            // turn (i.e. the next NON-SYSTEM message is a user message, or there
-            // are no more non-system messages). Only the last assistant message in
-            // a turn gets the copy button, so one user turn → one copy button.
-            // 用 origIdx(原数组索引)查 turnTexts 与判断 isLastInTurn,
-            // 因为这两者是基于完整 messages 序列算的。
+          const renderStandaloneAssistant = (msg: Message, origIdx: number, isLast: boolean) => {
+            const setMatchRef = (el: HTMLElement | null) => { matchRefs.current[origIdx] = el; };
+            const timeLabel = formatMsgTime(msg.ts, t);
+            const timeFull = formatMsgTimeFull(msg.ts);
+            const isActiveSearchMatch = searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false;
             const isLastInTurn = lastInTurnSet.has(origIdx);
             const userTs = precedingUserTs(messages, origIdx);
-            // Live bubble: anchor passed down to leaf timer component.
-            const currentSidForRow = sessionId ?? activeIdRef.current ?? '';
-            const isCompactingRow =
-              isCompacting || (!!currentSidForRow && compactingSessionsRef.current.has(currentSidForRow));
             const liveAnchor =
               isLastInTurn && busy && isLast
                 ? resolveLiveElapsedAnchor({
@@ -14745,7 +15058,6 @@ export function Chat({
               endTs: msg.ts,
               elapsedMs: msg.elapsedMs,
             });
-
             return (
               <AssistantMessageView
                 key={msg.id ?? origIdx}
@@ -14765,10 +15077,86 @@ export function Chat({
                 search={search}
                 isActiveSearchMatch={isActiveSearchMatch}
                 onRegenerate={msg.readOnly !== true && isLastInTurn && !busy ? () => void handleRegenerateAssistant(msg.sourceIndex ?? origIdx, origIdx, msg.id) : undefined}
+                onFork={msg.readOnly !== true && isLastInTurn && !busy ? (el: HTMLElement) => openForkForAssistantMessage(el, msg.sourceIndex ?? origIdx, origIdx, msg.id) : undefined}
                 onDelete={msg.readOnly !== true && isLastInTurn && !busy ? () => void handleDeleteAssistantMessage(msg.sourceIndex ?? origIdx, origIdx, msg.id) : undefined}
                 cwd={effectiveWorkingDir || cwd}
               />
             );
+          };
+
+          if (projectedTimeline) {
+            const lastProjIdx = projectedTimeline.length - 1;
+            return projectedTimeline.map((item, idx) => {
+              if (item.kind === 'user') return renderUserEntry(item.entry.msg, item.entry.origIdx);
+              if (item.kind === 'system') return renderSystemEntry(item.entry.msg, item.entry.origIdx);
+              if (item.kind === 'assistant_standalone') {
+                return renderStandaloneAssistant(item.entry.msg, item.entry.origIdx, idx === lastProjIdx);
+              }
+              const footerMsg = item.footerEntry.msg;
+              const footerOrigIdx = item.footerEntry.origIdx;
+              const isLastInTurn = lastInTurnSet.has(footerOrigIdx);
+              const userTs = precedingUserTs(messages, footerOrigIdx);
+              const timeLabel = formatMsgTime(footerMsg.ts, t);
+              const timeFull = formatMsgTimeFull(footerMsg.ts);
+              const liveAnchor =
+                isLastInTurn && item.isLive && busy
+                  ? resolveLiveElapsedAnchor({
+                      compacting: isCompactingRow,
+                      compactionStartedAt,
+                      turnStartedAt,
+                      userTs,
+                    })
+                  : undefined;
+              const doneTotal = resolveDoneTurnElapsedMs({
+                isLastInTurn,
+                isTailNonSystem: footerOrigIdx === lastNonSystemIdx,
+                busy,
+                userTs,
+                endTs: footerMsg.ts,
+                elapsedMs: footerMsg.elapsedMs,
+              });
+              return (
+                <TurnKeyDetailsView
+                  key={item.key}
+                  segment={item}
+                  isLastVisibleTurn={idx === lastProjIdx}
+                  busy={busy}
+                  timeLabel={isLastInTurn ? timeLabel : undefined}
+                  timeFull={isLastInTurn ? timeFull : undefined}
+                  liveAnchorMs={liveAnchor}
+                  turnTotalMs={doneTotal}
+                  turnLastText={turnLastTexts.get(footerOrigIdx) ?? ''}
+                  turnAllText={turnAllTexts.get(footerOrigIdx) ?? ''}
+                  isCompacting={isCompactingRow}
+                  search={search}
+                  onRegisterMatchRef={(origIdx, el) => {
+                    matchRefs.current[origIdx] = el;
+                  }}
+                  onRegenerate={
+                    footerMsg.readOnly !== true && isLastInTurn && !busy
+                      ? () => void handleRegenerateAssistant(footerMsg.sourceIndex ?? footerOrigIdx, footerOrigIdx, footerMsg.id)
+                      : undefined
+                  }
+                  onFork={
+                    footerMsg.readOnly !== true && isLastInTurn && !busy
+                      ? (el) => openForkForAssistantMessage(el, footerMsg.sourceIndex ?? footerOrigIdx, footerOrigIdx, footerMsg.id)
+                      : undefined
+                  }
+                  onDelete={
+                    footerMsg.readOnly !== true && isLastInTurn && !busy
+                      ? () => void handleDeleteAssistantMessage(footerMsg.sourceIndex ?? footerOrigIdx, footerOrigIdx, footerMsg.id)
+                      : undefined
+                  }
+                  cwd={effectiveWorkingDir || cwd}
+                />
+              );
+            });
+          }
+
+          return visibleMessages.map(({ msg, origIdx }, idx) => {
+            if (msg.role === 'user') return renderUserEntry(msg, origIdx);
+            if (msg.role === 'system') return renderSystemEntry(msg, origIdx);
+            return renderStandaloneAssistant(msg, origIdx, idx === lastVisibleIdx);
           });
         })()}
 
@@ -15030,7 +15418,6 @@ export function Chat({
         </div>
       )}
       </div>
-      {topModelChrome}
       {globalPreviewImage && (
         <ImageLightbox
           src={globalPreviewImage}
@@ -15040,6 +15427,20 @@ export function Chat({
             setGlobalPreviewImage(null);
             setPreviewGallery([]);
           }}
+        />
+      )}
+      {forkTarget && (
+        <ForkSessionPopover
+          anchorEl={forkTarget.anchorEl}
+          direction={forkTarget.expectedRole === 'user' ? 'left' : 'right'}
+          projects={projects}
+          currentCwd={effectiveWorkingDir || cwd}
+          defaultTitle={activeSession?.name || t('sidebar.newChat')}
+          submitting={forkSubmitting}
+          onClose={() => {
+            if (!forkSubmitting) setForkTarget(null);
+          }}
+          onSubmit={(opts) => void handleForkSubmit(opts)}
         />
       )}
       {confirmModal.open && (

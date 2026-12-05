@@ -13,10 +13,12 @@ export function ShortcutRecorder({
   value,
   onChange,
   disabled = false,
+  hideHint = false,
 }: {
   value: string;
   onChange: (value: string) => void;
   disabled?: boolean;
+  hideHint?: boolean;
 }) {
   const t = useT();
   const [recording, setRecording] = useState(false);
@@ -199,9 +201,11 @@ export function ShortcutRecorder({
           </button>
         )}
       </div>
-      <div class="shortcut-hint">
-        {disabled ? t('settings.shortcutDesktopOnly') : t('settings.shortcutHint')}
-      </div>
+      {!hideHint && (
+        <div class="shortcut-hint">
+          {disabled ? t('settings.shortcutDesktopOnly') : t('settings.shortcutHint')}
+        </div>
+      )}
     </div>
   );
 }

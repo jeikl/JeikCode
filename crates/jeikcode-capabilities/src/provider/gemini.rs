@@ -3,7 +3,7 @@
 //! Sibling of [`openai_compat`](super::openai_compat) and [`anthropic`](super::anthropic).
 //! The kernel still speaks `Message` / `StreamEvent` / `ChatOptions`; this maps:
 //!   - thinking text → [`StreamEvent::Reasoning`]
-//!   - `thoughtSignature` → [`StreamEvent::ReasoningSignature`] (`provider = "gemini"`)
+//!   - `thoughtSignature` → [`StreamEvent::ReasoningItem`] (`provider = "gemini:..."`)
 //!   - `thinkingConfig.thinkingLevel` / `thinkingBudget` / `includeThoughts` from
 //!     `thinking_enabled` + `reasoning_effort` + `thinking_budget`
 //!   - `usageMetadata` (incl. `thoughtsTokenCount` + cache) → [`StreamEvent::Usage`]
@@ -16,14 +16,23 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use jeikcode_kernel::message::{Message, Role};
-use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort, ToolChoice};
+use jeikcode_kernel::provider::{
+    ChatOptions, LlmProvider, ReasoningEffort, ToolChoice, ToolSignatureBypassMode,
+};
 use jeikcode_kernel::stream::{ProviderError, StreamEvent, TokenUsage};
 use jeikcode_kernel::tool::{ToolCall, ToolDef};
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
-const PROVIDER: &str = "gemini";
+const LEGACY_GEMINI_PROVIDER: &str = "gemini";
 const DEFAULT_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+/// Proto3 JSON 网关（Antigravity / Vertex 等）使用的 Base64 编码跳过验签哨兵。
+const GEMINI_THOUGHT_SIG_SENTINEL_BASE64: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
+/// Google AI Studio REST 官方文档定义的明文跳过验签哨兵。
+const GEMINI_THOUGHT_SIG_SENTINEL_PLAIN: &str = "skip_thought_signature_validator";
+const MAX_CONTINUATION_HOPS: u32 = 4;
 
 #[derive(Clone)]
 pub struct GeminiConfig {
@@ -48,6 +57,16 @@ pub struct GeminiConfig {
     pub user_agent: Option<String>,
     pub skip_tls_verify: bool,
     pub supports_vision: bool,
+    /// 稳定的配置/端点身份标识，用于构造 `gemini:<identity>::<model>` 作用域。
+    pub provider_identity: Option<String>,
+    /// 控制是否发送 temperature 等采样参数（`Some(false)` 时省略）。
+    pub send_sampling_params: Option<bool>,
+    /// 工具参数 Schema 投影方言覆盖（默认 Gemini 方言）。
+    pub tool_schema_sanitizer: Option<String>,
+    /// 通用自定义 HTTP Header。
+    pub extra_headers: Option<BTreeMap<String, String>>,
+    /// 通用自定义请求体顶层合并字段。
+    pub extra_body: Option<Value>,
 }
 
 impl GeminiConfig {
@@ -74,6 +93,11 @@ impl GeminiConfig {
             user_agent: None,
             skip_tls_verify: false,
             supports_vision: true,
+            provider_identity: None,
+            send_sampling_params: None,
+            tool_schema_sanitizer: None,
+            extra_headers: None,
+            extra_body: None,
         }
     }
 }
@@ -84,17 +108,22 @@ pub struct GeminiProvider {
     client: std::sync::Arc<SwappableClient>,
     url: String,
     session_id: std::sync::OnceLock<String>,
+    /// 跨协议无签名历史工具触发 400 时由内核切换的哨兵模式（None -> Base64 -> Plain）。
+    tool_sig_bypass: AtomicU8,
+    /// 会话级自适应降级：当旧版端点拒收 `functionCall.id`/`functionResponse.id` 时置 true。
+    omit_call_ids_override: AtomicBool,
 }
 
 impl GeminiProvider {
     pub fn new(cfg: GeminiConfig) -> Result<Self, ProviderError> {
-        let policy = cfg.reasoning_policy.unwrap_or_else(|| {
-            if cfg.reasoning_model == Some(false) {
+        // Gemini 协议默认需要回传思考与 `thoughtSignature`，不再错误调用 Chat 的 `ReasoningPolicy::derive`。
+        let policy = cfg
+            .reasoning_policy
+            .unwrap_or(if cfg.reasoning_model == Some(false) {
                 ReasoningPolicy::Exclude
             } else {
-                ReasoningPolicy::derive(&cfg.model, &cfg.base_url)
-            }
-        });
+                ReasoningPolicy::Include
+            });
         let connect_timeout = cfg.connect_timeout;
         let skip_tls_verify = cfg.skip_tls_verify;
         let user_agent = cfg.user_agent.clone();
@@ -106,14 +135,76 @@ impl GeminiProvider {
             user_agent,
             initial_tls12,
         )?);
+        let initial_bypass = default_tool_signature_bypass_mode(&cfg.model);
         Ok(Self {
             cfg,
             policy,
             client,
             url,
             session_id: std::sync::OnceLock::new(),
+            tool_sig_bypass: AtomicU8::new(initial_bypass as u8),
+            omit_call_ids_override: AtomicBool::new(false),
         })
     }
+
+    fn scope(&self) -> String {
+        gemini_provider_scope(&self.cfg)
+    }
+}
+
+fn gemini_provider_scope(cfg: &GeminiConfig) -> String {
+    super::build_provider_scope(
+        "gemini",
+        cfg.provider_identity.as_deref(),
+        &cfg.base_url,
+        &cfg.model,
+    )
+}
+
+/// Gemini 1.x / 2.x（含 `gemini-live-2.x`）统一省略 `functionCall.id` / `functionResponse.id`；
+/// Gemini 3+ 与非 Gemini 兼容端点保留 `id`（若陌生端点拒收 `id`，运行时仍会自动退避并记忆）。
+pub(crate) fn omits_function_call_ids(model: &str) -> bool {
+    jeikcode_config::config::provider::gemini_major_version(model).is_some_and(|v| v < 3)
+}
+
+/// 明确属于强验签世代的 Gemini 模型（2.5+ / 3+）首轮即预设官方明文跳过验签哨兵，
+/// 省去跨协议切换后的首次 400 往返；若上游 Proto3 网关仅认 Base64 哨兵，会在
+/// `chat_stream` 内原地自动切换为 `Base64Sentinel` 重试。
+/// 非 `gemini-*` 命名的通用兼容模型与 Gemini 1.x/2.0 保持 `None`（按需 400 自愈）。
+pub(crate) fn default_tool_signature_bypass_mode(model: &str) -> ToolSignatureBypassMode {
+    let enforces_signature = match jeikcode_config::config::provider::gemini_major_version(model) {
+        Some(v) if v >= 3 => true,
+        Some(2) => {
+            let lower = model.to_ascii_lowercase().replace('_', "-");
+            lower.contains("gemini-2.5") || lower.contains("gemini2.5")
+        }
+        _ => false,
+    };
+    if enforces_signature {
+        ToolSignatureBypassMode::PlainSentinel
+    } else {
+        ToolSignatureBypassMode::None
+    }
+}
+
+fn is_unknown_function_id_error(err: &ProviderError) -> bool {
+    if err.http_status != Some(400) {
+        return false;
+    }
+    let m = err.message.to_ascii_lowercase();
+    m.contains("unknown name \"id\"")
+        || (m.contains("cannot find field") && m.contains("id") && m.contains("function"))
+}
+
+fn is_signature_format_error(err: &ProviderError) -> bool {
+    if err.http_status != Some(400) {
+        return false;
+    }
+    let m = err.message.to_ascii_lowercase();
+    m.contains("thought_signature")
+        || m.contains("thoughtsignature")
+        || (m.contains("signature")
+            && (m.contains("base64") || m.contains("invalid") || m.contains("decode")))
 }
 
 #[async_trait]
@@ -130,8 +221,39 @@ impl LlmProvider for GeminiProvider {
         self.policy == ReasoningPolicy::Exclude
     }
 
+    fn provider_scope(&self) -> String {
+        self.scope()
+    }
+
+    fn supports_tool_signature_bypass_retry(&self) -> bool {
+        true
+    }
+
+    fn set_tool_signature_bypass_mode(&self, mode: ToolSignatureBypassMode) {
+        self.tool_sig_bypass.store(mode as u8, Ordering::Relaxed);
+        if let Some(sid) = self.session_id.get() {
+            let scope = self.scope();
+            super::update_session_compat(sid, &scope, |p| {
+                p.gemini_tool_sig_bypass = Some(mode);
+            });
+        }
+    }
+
+    fn tool_signature_bypass_mode(&self) -> ToolSignatureBypassMode {
+        ToolSignatureBypassMode::from_u8(self.tool_sig_bypass.load(Ordering::Relaxed))
+    }
+
     fn bind_session_id(&self, session_id: &str) {
-        let _ = self.session_id.set(session_id.to_string());
+        if self.session_id.set(session_id.to_string()).is_ok() {
+            if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
+                if profile.gemini_omit_call_ids {
+                    self.omit_call_ids_override.store(true, Ordering::Relaxed);
+                }
+                if let Some(mode) = profile.gemini_tool_sig_bypass {
+                    self.tool_sig_bypass.store(mode as u8, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     async fn chat_stream(
@@ -140,8 +262,7 @@ impl LlmProvider for GeminiProvider {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
-        let body = build_request_body(&self.cfg, messages, tools, options, self.policy);
-        super::wire_dump_request(&self.cfg.model, &body);
+        let scope = self.scope();
         let idle = self.cfg.idle_timeout;
         let open_timeout = self.cfg.open_timeout;
         let policy = self.cfg.retry.clone();
@@ -150,31 +271,125 @@ impl LlmProvider for GeminiProvider {
         let api_key = self.cfg.api_key.clone();
         let session_id = self.session_id.get().cloned().unwrap_or_default();
         let rate_limit_retry_owner = options.rate_limit_retry_owner;
+        let extra_headers = self.cfg.extra_headers.clone();
+
+        let mut omit_call_ids = omits_function_call_ids(&self.cfg.model)
+            || self.omit_call_ids_override.load(Ordering::Relaxed);
+        let mut bypass_mode = self.tool_signature_bypass_mode();
+
+        let mut body = build_request_body_full(
+            &self.cfg,
+            messages,
+            tools,
+            options,
+            self.policy,
+            &scope,
+            omit_call_ids,
+            bypass_mode,
+        );
+        super::wire_dump_request(&self.cfg.model, &body);
+
+        // 先在建流前完成 HTTP OPEN，使 400 超窗、429 限流与瞬时故障作为 `Err(ProviderError)`
+        // 返回给内核；同时支持 `Unknown name "id"` 与 Base64 -> Plain 双哨兵原地自适应重试。
+        let resp = match open_stream(
+            &client,
+            &url,
+            &body,
+            &api_key,
+            &session_id,
+            extra_headers.as_ref(),
+            &policy,
+            rate_limit_retry_owner,
+            open_timeout,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) if !omit_call_ids && is_unknown_function_id_error(&err) => {
+                self.omit_call_ids_override.store(true, Ordering::Relaxed);
+                super::update_session_compat(&session_id, &scope, |p| {
+                    p.gemini_omit_call_ids = true;
+                });
+                omit_call_ids = true;
+                body = build_request_body_full(
+                    &self.cfg,
+                    messages,
+                    tools,
+                    options,
+                    self.policy,
+                    &scope,
+                    omit_call_ids,
+                    bypass_mode,
+                );
+                super::wire_dump_request(&self.cfg.model, &body);
+                open_stream(
+                    &client,
+                    &url,
+                    &body,
+                    &api_key,
+                    &session_id,
+                    extra_headers.as_ref(),
+                    &policy,
+                    rate_limit_retry_owner,
+                    open_timeout,
+                )
+                .await?
+            }
+            Err(err)
+                if matches!(
+                    bypass_mode,
+                    ToolSignatureBypassMode::Base64Sentinel
+                        | ToolSignatureBypassMode::PlainSentinel
+                ) && is_signature_format_error(&err) =>
+            {
+                // Proto3 Base64 哨兵若遭 AI Studio REST 拒收则切明文哨兵；反之若明文哨兵遭 Proto3 网关拒收则切 Base64 哨兵。
+                bypass_mode = match bypass_mode {
+                    ToolSignatureBypassMode::Base64Sentinel => {
+                        ToolSignatureBypassMode::PlainSentinel
+                    }
+                    ToolSignatureBypassMode::PlainSentinel => {
+                        ToolSignatureBypassMode::Base64Sentinel
+                    }
+                    ToolSignatureBypassMode::None => ToolSignatureBypassMode::None,
+                };
+                self.set_tool_signature_bypass_mode(bypass_mode);
+                body = build_request_body_full(
+                    &self.cfg,
+                    messages,
+                    tools,
+                    options,
+                    self.policy,
+                    &scope,
+                    omit_call_ids,
+                    bypass_mode,
+                );
+                super::wire_dump_request(&self.cfg.model, &body);
+                open_stream(
+                    &client,
+                    &url,
+                    &body,
+                    &api_key,
+                    &session_id,
+                    extra_headers.as_ref(),
+                    &policy,
+                    rate_limit_retry_owner,
+                    open_timeout,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let s = async_stream::stream! {
-            // 重试调度已统一到内核；本层只发一次流并上报失败分类。
-            let resp = match open_stream(
-                &client.get(),
-                &url,
-                &body,
-                &api_key,
-                &session_id,
-                &policy,
-                rate_limit_retry_owner,
-                open_timeout,
-            ).await {
-                Ok(r) => r,
-                Err(e) => {
-                    yield StreamEvent::Error(e);
-                    return;
-                }
-            };
+            let mut current_resp = resp;
+            let mut continuation_hops = 0u32;
+            let mut dec = GeminiSseDecoder::with_scope(scope);
+            let mut emitted_replay_sensitive = false;
+            let mut pending_metadata = Vec::new();
 
             loop {
-                let mut dec = GeminiSseDecoder::default();
-                let mut emitted_replay_sensitive = false;
-                let mut pending_metadata = Vec::new();
-                let byte_stream = resp.bytes_stream();
+                let mut stream_done = false;
+                let byte_stream = current_resp.bytes_stream();
                 futures::pin_mut!(byte_stream);
                 loop {
                     match tokio::time::timeout(idle, byte_stream.next()).await {
@@ -187,20 +402,7 @@ impl LlmProvider for GeminiProvider {
                             return;
                         }
                         Ok(None) => {
-                            for ev in dec.finish() {
-                                if !emitted_replay_sensitive && retry::is_attempt_metadata_event(&ev) {
-                                    pending_metadata.push(ev);
-                                    continue;
-                                }
-                                if retry::is_replay_sensitive_event(&ev)
-                                    || matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
-                                {
-                                    for metadata in pending_metadata.drain(..) { yield metadata; }
-                                }
-                                emitted_replay_sensitive |= retry::is_replay_sensitive_event(&ev);
-                                yield ev;
-                            }
-                            return;
+                            break;
                         }
                         Ok(Some(Err(e))) => {
                             yield StreamEvent::Error(ProviderError {
@@ -219,7 +421,6 @@ impl LlmProvider for GeminiProvider {
                             return;
                         }
                         Ok(Some(Ok(chunk))) => {
-                            let mut saw_done = false;
                             for ev in dec.feed(chunk.as_ref()) {
                                 if !emitted_replay_sensitive && retry::is_attempt_metadata_event(&ev) {
                                     pending_metadata.push(ev);
@@ -231,41 +432,98 @@ impl LlmProvider for GeminiProvider {
                                     for metadata in pending_metadata.drain(..) { yield metadata; }
                                 }
                                 emitted_replay_sensitive |= retry::is_replay_sensitive_event(&ev);
-                                if matches!(ev, StreamEvent::Done { .. }) {
-                                    saw_done = true;
+                                if matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_)) {
+                                    stream_done = true;
                                 }
                                 yield ev;
                             }
-                            if saw_done { return; }
+                            if stream_done { return; }
                         }
                     }
                 }
+
+                // 若上游返回 `CONTINUATION` 且带 `continuationToken`，自动续拉后续分片。
+                if let Some(token) = dec.take_continuation_token() {
+                    if continuation_hops < MAX_CONTINUATION_HOPS {
+                        continuation_hops += 1;
+                        let mut next_body = body.clone();
+                        if let Some(obj) = next_body.as_object_mut() {
+                            obj.insert("continuationToken".into(), json!(token));
+                        }
+                        match open_stream(
+                            &client,
+                            &url,
+                            &next_body,
+                            &api_key,
+                            &session_id,
+                            extra_headers.as_ref(),
+                            &policy,
+                            rate_limit_retry_owner,
+                            open_timeout,
+                        )
+                        .await
+                        {
+                            Ok(next_resp) => {
+                                current_resp = next_resp;
+                                continue;
+                            }
+                            Err(err) => {
+                                yield StreamEvent::Error(err);
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                for ev in dec.finish() {
+                    if !emitted_replay_sensitive && retry::is_attempt_metadata_event(&ev) {
+                        pending_metadata.push(ev);
+                        continue;
+                    }
+                    if retry::is_replay_sensitive_event(&ev)
+                        || matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error(_))
+                    {
+                        for metadata in pending_metadata.drain(..) { yield metadata; }
+                    }
+                    emitted_replay_sensitive |= retry::is_replay_sensitive_event(&ev);
+                    yield ev;
+                }
+                return;
             }
         };
         Ok(s.boxed())
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_stream(
-    client: &reqwest::Client,
+    client: &SwappableClient,
     url: &str,
     body: &Value,
     api_key: &str,
     session_id: &str,
+    extra_headers: Option<&BTreeMap<String, String>>,
     policy: &RetryPolicy,
     rate_limit_retry_owner: jeikcode_kernel::provider::RateLimitRetryOwner,
     open_timeout: Duration,
 ) -> Result<reqwest::Response, ProviderError> {
     let mut attempt = 1u32;
+    let mut tls12_probe = false;
     loop {
-        let mut req = client
+        let http = client.get();
+        let mut req = http
             .post(url)
             .header("Content-Type", "application/json")
             .json(body);
-        if !api_key.is_empty() {
-            req = req.header("x-goog-api-key", api_key).bearer_auth(api_key);
+        let trimmed_key = api_key.trim();
+        if !trimmed_key.is_empty() {
+            req = req
+                .header("x-goog-api-key", trimmed_key)
+                .bearer_auth(trimmed_key);
         }
         req = super::apply_session_affinity(req, session_id);
+        req = super::apply_extra_headers(req, extra_headers);
+        let was_capped = tls12_probe || jeikcode_config::tls::should_cap_url(url);
         match super::retry::send_with_ttfb(req, open_timeout).await {
             super::retry::OpenSend::Timeout => {
                 if attempt < policy.max_attempts {
@@ -276,8 +534,17 @@ async fn open_stream(
                 return Err(super::retry::ttfb_timeout_error(open_timeout));
             }
             super::retry::OpenSend::Transport(e) => {
-                if retry::is_retryable_reqwest_error(&e) && attempt < policy.max_attempts {
-                    tokio::time::sleep(retry::compute_backoff(attempt, policy)).await;
+                if super::handle_open_transport_retry(
+                    client,
+                    url,
+                    &e,
+                    attempt,
+                    policy,
+                    was_capped,
+                    &mut tls12_probe,
+                )
+                .await?
+                {
                     attempt += 1;
                     continue;
                 }
@@ -288,6 +555,10 @@ async fn open_stream(
                 });
             }
             super::retry::OpenSend::Response(resp) => {
+                if tls12_probe {
+                    jeikcode_config::tls::latch_managed_tls12();
+                    tls12_probe = false;
+                }
                 let code = resp.status().as_u16();
                 if !resp.status().is_success() {
                     if retry::should_retry_open_status(code, rate_limit_retry_owner)
@@ -302,7 +573,8 @@ async fn open_stream(
                     let retry_after_secs =
                         retry::parse_retry_after(resp.headers()).map(|d| d.as_secs());
                     let text = resp.text().await.unwrap_or_default();
-                    let (detail, structured) = parse_gemini_error(&text);
+                    let detail = super::extract_http_error_detail(&text);
+                    let structured = super::extract_provider_error_code(&text);
                     return Err(ProviderError {
                         retryable: retry::is_retryable_status(code),
                         resumable: false,
@@ -315,39 +587,6 @@ async fn open_stream(
                 return Ok(resp);
             }
         }
-    }
-}
-
-fn parse_gemini_error(text: &str) -> (String, Option<String>) {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return (truncate_msg(text), None);
-    };
-    let err = v.get("error").unwrap_or(&v);
-    let msg = err
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or(text)
-        .trim();
-    let code = err
-        .get("status")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            err.get("code").and_then(|c| {
-                c.as_str()
-                    .map(str::to_string)
-                    .or_else(|| c.as_i64().map(|n| n.to_string()))
-            })
-        });
-    (truncate_msg(msg), code)
-}
-
-fn truncate_msg(s: &str) -> String {
-    const MAX: usize = 800;
-    if s.chars().count() <= MAX {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(MAX).collect::<String>())
     }
 }
 
@@ -372,7 +611,11 @@ fn normalize_gemini_base(base_url: &str) -> String {
     if b.is_empty() {
         return DEFAULT_BASE.to_string();
     }
-    if b.contains("/models/") || b.ends_with("/v1beta") || b.ends_with("/v1") {
+    if b.contains("/models/")
+        || b.contains(":streamGenerateContent")
+        || b.contains(":generateContent")
+        || jeikcode_config::config::provider_preset::ends_with_api_version(b)
+    {
         return b.to_string();
     }
     format!("{b}/v1beta")
@@ -416,16 +659,13 @@ fn thinking_is_on(cfg: &GeminiConfig, options: &ChatOptions) -> bool {
 fn thinking_level_for(effort: &ReasoningEffort) -> String {
     match effort {
         ReasoningEffort::Off => "OFF".to_string(),
+        ReasoningEffort::Minimal => "MINIMAL".to_string(),
         ReasoningEffort::Low => "LOW".to_string(),
         ReasoningEffort::Medium => "MEDIUM".to_string(),
-        ReasoningEffort::High | ReasoningEffort::Max | ReasoningEffort::XHigh => "HIGH".to_string(),
-        ReasoningEffort::Custom(s) => match s.to_ascii_uppercase().as_str() {
-            "MINIMAL" => "MINIMAL".to_string(),
-            "LOW" => "LOW".to_string(),
-            "MEDIUM" => "MEDIUM".to_string(),
-            "HIGH" | "MAX" | "XHIGH" => "HIGH".to_string(),
-            _ => s.to_ascii_uppercase(),
-        },
+        ReasoningEffort::High => "HIGH".to_string(),
+        ReasoningEffort::XHigh => "XHIGH".to_string(),
+        ReasoningEffort::Max => "MAX".to_string(),
+        ReasoningEffort::Custom(s) => s.to_ascii_uppercase(),
     }
 }
 
@@ -436,47 +676,61 @@ fn max_output_tokens(cfg: &GeminiConfig, options: &ChatOptions) -> u32 {
 pub(crate) fn thinking_config_value(cfg: &GeminiConfig, options: &ChatOptions) -> Value {
     let mut obj = Map::new();
     if !thinking_is_on(cfg, options) {
-        obj.insert("thinkingBudget".into(), json!(0));
         obj.insert("includeThoughts".into(), json!(false));
+        if jeikcode_config::config::provider::gemini_major_version(&cfg.model)
+            .is_some_and(|v| v >= 3)
+        {
+            obj.insert("thinkingLevel".into(), json!("LOW"));
+        } else {
+            obj.insert("thinkingBudget".into(), json!(0));
+        }
         return Value::Object(obj);
     }
     obj.insert("includeThoughts".into(), json!(true));
 
-    if matches!(
-        super::thinking::gemini_family(&cfg.model),
-        super::thinking::ThinkingFamily::Gemini3Plus
-    ) {
-        // Gemini 3+ is level-only. A configured numeric budget is intentionally
-        // ignored so the two mutually-exclusive control surfaces never mix.
-        let level = options
-            .reasoning_effort
-            .as_ref()
-            .map(thinking_level_for)
-            .unwrap_or_else(|| "HIGH".to_string());
-        obj.insert("thinkingLevel".into(), json!(level));
+    let family = super::thinking::gemini_family(&cfg.model);
+
+    // Explicit thinking_budget always takes precedence over thinkingLevel so
+    // the two mutually-exclusive control surfaces never mix.
+    if cfg.thinking_budget.is_some() || matches!(family, super::thinking::ThinkingFamily::Gemini25)
+    {
+        let budget_family = if matches!(family, super::thinking::ThinkingFamily::Gemini25) {
+            super::thinking::ThinkingFamily::Gemini25
+        } else {
+            // Non-Gemini-2.5 models with an explicit budget: preserve answer-room
+            // clamping without imposing Gemini 2.5's 32K ceiling.
+            super::thinking::ThinkingFamily::OpenAiChat
+        };
+        match super::thinking::resolve_budget(
+            budget_family,
+            cfg.thinking_budget,
+            options.reasoning_effort.as_ref(),
+            max_output_tokens(cfg, options),
+        ) {
+            Some(plan) => {
+                obj.insert("thinkingBudget".into(), json!(plan.tokens));
+            }
+            None => {
+                // Not enough output room for a legal budget + answer: disable
+                // thinking for this request rather than emit an invalid value.
+                obj.insert("thinkingBudget".into(), json!(0));
+                obj.insert("includeThoughts".into(), json!(false));
+            }
+        }
         return Value::Object(obj);
     }
 
-    // Gemini 2.5 is budget-only.
-    match super::thinking::resolve_budget(
-        super::thinking::ThinkingFamily::Gemini25,
-        cfg.thinking_budget,
-        options.reasoning_effort.as_ref(),
-        max_output_tokens(cfg, options),
-    ) {
-        Some(plan) => {
-            obj.insert("thinkingBudget".into(), json!(plan.tokens));
-        }
-        None => {
-            // Not enough output room for a legal budget + answer: disable
-            // thinking for this request rather than emit an invalid value.
-            obj.insert("thinkingBudget".into(), json!(0));
-            obj.insert("includeThoughts".into(), json!(false));
-        }
-    }
+    // Default strategy: send thinkingLevel without thinkingBudget.
+    let level = options
+        .reasoning_effort
+        .as_ref()
+        .map(thinking_level_for)
+        .unwrap_or_else(|| "HIGH".to_string());
+    obj.insert("thinkingLevel".into(), json!(level));
     Value::Object(obj)
 }
 
+#[cfg(test)]
 fn build_request_body(
     cfg: &GeminiConfig,
     messages: &[Message],
@@ -484,8 +738,39 @@ fn build_request_body(
     options: &ChatOptions,
     policy: ReasoningPolicy,
 ) -> Value {
+    let scope = gemini_provider_scope(cfg);
+    build_request_body_full(
+        cfg,
+        messages,
+        tools,
+        options,
+        policy,
+        &scope,
+        omits_function_call_ids(&cfg.model),
+        ToolSignatureBypassMode::None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request_body_full(
+    cfg: &GeminiConfig,
+    messages: &[Message],
+    tools: &[ToolDef],
+    options: &ChatOptions,
+    policy: ReasoningPolicy,
+    target_scope: &str,
+    omit_call_ids: bool,
+    bypass_mode: ToolSignatureBypassMode,
+) -> Value {
     let echo = matches!(policy, ReasoningPolicy::Include);
-    let (system_blocks, contents) = format_contents(messages, echo, cfg.supports_vision);
+    let (system_blocks, contents) = format_contents_full(
+        messages,
+        echo,
+        cfg.supports_vision,
+        target_scope,
+        omit_call_ids,
+        bypass_mode,
+    );
     let mut body = Map::new();
     body.insert("contents".into(), json!(contents));
     if !system_blocks.is_empty() {
@@ -496,12 +781,12 @@ fn build_request_body(
         body.insert("systemInstruction".into(), json!({ "parts": parts }));
     }
     let mut gen = Map::new();
-    // The kernel-resolved output budget is authoritative; thinking shrinks to
-    // fit inside it and never expands it.
     let max_tokens = max_output_tokens(cfg, options);
     gen.insert("maxOutputTokens".into(), json!(max_tokens));
-    if let Some(t) = options.temperature {
-        gen.insert("temperature".into(), json!(t));
+    if cfg.send_sampling_params != Some(false) {
+        if let Some(t) = options.temperature {
+            gen.insert("temperature".into(), json!(t));
+        }
     }
     if model_supports_thinking(&cfg.model)
         || cfg.thinking_enabled.is_some()
@@ -513,18 +798,18 @@ fn build_request_body(
     body.insert("generationConfig".into(), Value::Object(gen));
 
     if !tools.is_empty() {
+        let schema_family =
+            super::tool_schema::SchemaFamily::from_config(cfg.tool_schema_sanitizer.as_deref())
+                .unwrap_or(super::tool_schema::SchemaFamily::Gemini);
         let decls: Vec<Value> = tools
             .iter()
             .map(|td| {
                 json!({
                     "name": td.name,
                     "description": td.description,
-                    // Gemini accepts standard JSON Schema via `parametersJsonSchema`.
-                    // The old `parameters` field is an OpenAPI subset that rejects
-                    // unions and several standard keywords.
                     "parametersJsonSchema": super::tool_schema::project(
                         super::sanitize_schema_for_wire(&td.parameters),
-                        super::tool_schema::SchemaFamily::Gemini,
+                        schema_family,
                     ),
                 })
             })
@@ -548,27 +833,59 @@ fn build_request_body(
         }
         body.insert("toolConfig".into(), json!({ "functionCallingConfig": fcc }));
     }
-    Value::Object(body)
+    let mut val = Value::Object(body);
+    super::merge_extra_body(&mut val, cfg.extra_body.as_ref());
+    val
 }
 
+#[cfg(test)]
 fn format_contents(
     messages: &[Message],
     echo_thinking: bool,
     vision: bool,
 ) -> (Vec<String>, Vec<Value>) {
+    format_contents_full(
+        messages,
+        echo_thinking,
+        vision,
+        "gemini:default::gemini-3-flash",
+        false,
+        ToolSignatureBypassMode::None,
+    )
+}
+
+fn format_contents_full(
+    messages: &[Message],
+    echo_thinking: bool,
+    vision: bool,
+    target_scope: &str,
+    omit_call_ids: bool,
+    bypass_mode: ToolSignatureBypassMode,
+) -> (Vec<String>, Vec<Value>) {
     let mut system_blocks = Vec::new();
     let mut contents = Vec::new();
+    let mut seen_non_system = false;
     let mut i = 0;
     while i < messages.len() {
         let m = &messages[i];
         match m.role {
             Role::System => {
                 if !m.text.trim().is_empty() {
-                    system_blocks.push(m.text.clone());
+                    if !seen_non_system {
+                        system_blocks.push(m.text.clone());
+                    } else {
+                        // 对话中途的 System 保序下沉为 `<system-update>` user 轮，
+                        // 既不破坏前序 Prompt Cache，也不会与前面的 functionResponse 轮强并。
+                        contents.push(json!({
+                            "role": "user",
+                            "parts": [{ "text": super::wrap_system_update(&m.text) }],
+                        }));
+                    }
                 }
                 i += 1;
             }
             Role::User => {
+                seen_non_system = true;
                 contents.push(json!({
                     "role": "user",
                     "parts": user_parts(m, vision),
@@ -576,17 +893,12 @@ fn format_contents(
                 i += 1;
             }
             Role::Assistant => {
-                // An empty model round (a failed / interrupted stream that persisted nothing
-                // replayable) must NOT become a wire turn: Gemini rejects empty `parts`, and
-                // dropping it lets the surrounding user turns stay adjacent so the merge
-                // below reconstructs a single user block (the lost reply never happened).
-                // Drop BEFORE thought-part synthesis: `echo_thinking` can otherwise turn
-                // stored reasoning into a thought-only model turn with nothing to continue.
                 if m.text.is_empty() && m.tool_calls.is_empty() {
                     i += 1;
                     continue;
                 }
-                let parts = model_parts(m, echo_thinking);
+                seen_non_system = true;
+                let parts = model_parts(m, echo_thinking, target_scope, omit_call_ids, bypass_mode);
                 if !parts.is_empty() {
                     contents.push(json!({
                         "role": "model",
@@ -596,10 +908,11 @@ fn format_contents(
                 i += 1;
             }
             Role::Tool => {
+                seen_non_system = true;
                 let mut parts = Vec::new();
                 while i < messages.len() && messages[i].role == Role::Tool {
                     let name = tool_name_for(messages, i);
-                    parts.push(function_response_part(&messages[i], &name));
+                    parts.push(function_response_part(&messages[i], &name, omit_call_ids));
                     i += 1;
                 }
                 contents.push(json!({ "role": "user", "parts": parts }));
@@ -610,19 +923,24 @@ fn format_contents(
     (system_blocks, contents)
 }
 
+fn turn_has_function_response(item: &Value) -> bool {
+    item.get("parts")
+        .and_then(Value::as_array)
+        .is_some_and(|parts| parts.iter().any(|p| p.get("functionResponse").is_some()))
+}
+
 /// Merge consecutive `role:"user"` wire entries into ONE with concatenated discrete parts.
-/// Aligns with Anthropic's discrete block merging so that frozen synthetic user prefixes
-/// (project instructions, memory, skills) and user prompts stay as distinct parts
-/// within a single initial user turn.
+/// 关键约束：包含 `functionResponse` 的 `user` 轮只能与同为 `functionResponse` 的 `user` 轮合并，
+/// 绝不能与普通用户文本或 `<system-update>` 强并，否则 Gemini API 返回 400。
 fn merge_consecutive_user(contents: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(contents.len());
     for item in contents {
         let is_user = item.get("role").and_then(Value::as_str) == Some("user");
-        let prev_user = out
-            .last()
-            .and_then(|p| p.get("role").and_then(Value::as_str))
-            == Some("user");
-        if is_user && prev_user {
+        let prev_can_merge = out.last().is_some_and(|p| {
+            p.get("role").and_then(Value::as_str) == Some("user")
+                && turn_has_function_response(p) == turn_has_function_response(&item)
+        });
+        if is_user && prev_can_merge {
             let last = out.last_mut().unwrap();
             let mut last_parts = last
                 .get("parts")
@@ -683,49 +1001,172 @@ fn user_parts(m: &Message, vision: bool) -> Vec<Value> {
     parts
 }
 
-fn model_parts(m: &Message, echo_thinking: bool) -> Vec<Value> {
+fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
+    block
+        .raw_item
+        .as_ref()
+        .and_then(|v| v.get("kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|k| matches!(k, "text_signature" | "tool_signature" | "media_signature"))
+}
+
+fn model_parts(
+    m: &Message,
+    echo_thinking: bool,
+    target_scope: &str,
+    omit_call_ids: bool,
+    bypass_mode: ToolSignatureBypassMode,
+) -> Vec<Value> {
     let mut parts = Vec::new();
-    let mut leftover_sigs: Vec<String> = Vec::new();
+    let mut text_sig: Option<(bool, String)> = None;
+    let mut tool_sigs_by_id: HashMap<String, String> = HashMap::new();
+    let mut tool_sigs_by_index: HashMap<u32, String> = HashMap::new();
+    let mut legacy_tool_sigs: VecDeque<String> = VecDeque::new();
+    let mut legacy_first_tool_fallback_sig: Option<String> = None;
+    let mut media_parts: Vec<Value> = Vec::new();
+    let mut emitted_thought = false;
+
     if echo_thinking {
-        for b in m
-            .reasoning_blocks
-            .iter()
-            .filter(|b| b.provider.as_deref() == Some(PROVIDER))
-        {
-            let opaque = b.opaque.clone().unwrap_or_default();
-            if b.text.is_empty() {
-                if !opaque.is_empty() {
-                    leftover_sigs.push(opaque);
+        for b in &m.reasoning_blocks {
+            let is_same_gemini = b.provider.as_deref() == Some(target_scope)
+                || b.provider.as_deref() == Some(LEGACY_GEMINI_PROVIDER);
+            if is_same_gemini {
+                if let Some(raw) = &b.raw_item {
+                    let kind = raw.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let sig = raw
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .or_else(|| b.opaque.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    match kind {
+                        "text_signature" => {
+                            if let Some(sig) = sig {
+                                let empty_text = raw
+                                    .get("empty_text")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                text_sig = Some((empty_text, sig));
+                            }
+                            continue;
+                        }
+                        "tool_signature" => {
+                            if let Some(sig) = sig {
+                                if let Some(cid) = raw
+                                    .get("tool_call_id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    tool_sigs_by_id.insert(cid.to_string(), sig.clone());
+                                }
+                                if let Some(idx) = raw.get("tool_index").and_then(Value::as_u64) {
+                                    tool_sigs_by_index.insert(idx as u32, sig);
+                                }
+                            }
+                            continue;
+                        }
+                        "media_signature" => {
+                            if let Some(raw_part) = raw.get("raw_part") {
+                                media_parts.push(raw_part.clone());
+                            }
+                            continue;
+                        }
+                        "thought" => {
+                            if !b.text.is_empty() || sig.is_some() {
+                                let mut part = Map::new();
+                                part.insert("text".into(), json!(b.text));
+                                part.insert("thought".into(), json!(true));
+                                if let Some(sig) = sig {
+                                    part.insert("thoughtSignature".into(), json!(sig));
+                                }
+                                parts.push(Value::Object(part));
+                                emitted_thought = true;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-                continue;
+                // 向后兼容旧版无 raw_item 的 Gemini 快照。
+                let opaque = b.opaque.clone().unwrap_or_default();
+                if b.text.is_empty() {
+                    if !opaque.is_empty() {
+                        legacy_tool_sigs.push_back(opaque);
+                    }
+                    continue;
+                }
+                let mut part = Map::new();
+                part.insert("text".into(), json!(b.text));
+                part.insert("thought".into(), json!(true));
+                if !opaque.is_empty() {
+                    part.insert("thoughtSignature".into(), json!(opaque));
+                    legacy_first_tool_fallback_sig = Some(opaque);
+                }
+                parts.push(Value::Object(part));
+                emitted_thought = true;
+            } else {
+                // 跨来源思考块：跳过纯签名锚点与空文本块，仅转译真实可读思考（绝不附带外来签名）。
+                if is_pure_signature_anchor(b) || b.text.is_empty() {
+                    continue;
+                }
+                parts.push(json!({ "text": b.text, "thought": true }));
+                emitted_thought = true;
             }
-            let mut part = Map::new();
-            part.insert("text".into(), json!(b.text));
-            part.insert("thought".into(), json!(true));
-            if !opaque.is_empty() {
-                part.insert("thoughtSignature".into(), json!(opaque));
-            }
-            parts.push(Value::Object(part));
         }
-        if parts.is_empty() {
+        if !emitted_thought && m.reasoning_blocks.is_empty() {
             if let Some(text) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
                 parts.push(json!({ "text": text, "thought": true }));
             }
         }
     }
+
+    // 还原同源媒体签名部件（如生成图片携带的 thoughtSignature）。
+    parts.extend(media_parts);
+
+    // 还原可见正文，并在原锚点回填 text_signature（绝不张冠李戴贴回 thought:true）。
     if !m.text.is_empty() {
-        parts.push(json!({ "text": m.text }));
+        let mut text_part = Map::new();
+        text_part.insert("text".into(), json!(m.text));
+        if let Some((false, sig)) = text_sig.as_ref() {
+            text_part.insert("thoughtSignature".into(), json!(sig));
+        }
+        parts.push(Value::Object(text_part));
     }
-    let fallback_sig = echo_thinking
-        .then(|| {
-            m.reasoning_blocks
-                .iter()
-                .rev()
-                .filter(|b| b.provider.as_deref() == Some(PROVIDER))
-                .find_map(|b| b.opaque.clone().filter(|s| !s.is_empty()))
-        })
-        .flatten();
-    for tc in &m.tool_calls {
+    if let Some((empty_text, sig)) = text_sig {
+        if empty_text || m.text.is_empty() {
+            parts.push(json!({
+                "text": "",
+                "thoughtSignature": sig,
+            }));
+        }
+    }
+
+    // 还原 functionCall：严格按 tool_call_id / tool_index 精确附着，绝不群发广播给并发调用！
+    let mut resolved_tool_sigs: Vec<Option<String>> = Vec::with_capacity(m.tool_calls.len());
+    for (idx, tc) in m.tool_calls.iter().enumerate() {
+        let sig = tool_sigs_by_id
+            .remove(&tc.id)
+            .or_else(|| tool_sigs_by_index.remove(&(idx as u32)))
+            .or_else(|| legacy_tool_sigs.pop_front())
+            .or_else(|| {
+                if idx == 0 {
+                    legacy_first_tool_fallback_sig.take()
+                } else {
+                    None
+                }
+            });
+        resolved_tool_sigs.push(sig);
+    }
+
+    // 仅当本轮工具全部无原生签名且启用了跨协议哨兵模式时，在首个 functionCall 附着哨兵。
+    let any_native_tool_sig = resolved_tool_sigs.iter().any(Option::is_some);
+    let bypass_sentinel = match bypass_mode {
+        ToolSignatureBypassMode::None => None,
+        ToolSignatureBypassMode::Base64Sentinel => Some(GEMINI_THOUGHT_SIG_SENTINEL_BASE64),
+        ToolSignatureBypassMode::PlainSentinel => Some(GEMINI_THOUGHT_SIG_SENTINEL_PLAIN),
+    };
+
+    for (idx, tc) in m.tool_calls.iter().enumerate() {
         let args: Value = serde_json::from_str(tc.arguments.trim())
             .ok()
             .filter(Value::is_object)
@@ -734,17 +1175,16 @@ fn model_parts(m: &Message, echo_thinking: bool) -> Vec<Value> {
         let mut fc = Map::new();
         fc.insert("name".into(), json!(tc.name));
         fc.insert("args".into(), args);
-        if !tc.id.is_empty() {
+        if !omit_call_ids && !tc.id.is_empty() {
             fc.insert("id".into(), json!(tc.id));
         }
         part.insert("functionCall".into(), Value::Object(fc));
-        let sig = if leftover_sigs.is_empty() {
-            fallback_sig.clone()
-        } else {
-            Some(leftover_sigs.remove(0))
-        };
-        if let Some(sig) = sig.filter(|s| !s.is_empty()) {
+        if let Some(sig) = resolved_tool_sigs[idx].as_deref().filter(|s| !s.is_empty()) {
             part.insert("thoughtSignature".into(), json!(sig));
+        } else if idx == 0 && !any_native_tool_sig {
+            if let Some(sentinel) = bypass_sentinel {
+                part.insert("thoughtSignature".into(), json!(sentinel));
+            }
         }
         parts.push(Value::Object(part));
     }
@@ -763,8 +1203,8 @@ fn tool_name_for(messages: &[Message], idx: usize) -> String {
     "unknown".into()
 }
 
-fn function_response_part(m: &Message, name: &str) -> Value {
-    let model_text = super::strip_tool_result_diff_for_model(&m.text);
+fn function_response_part(m: &Message, name: &str, omit_call_ids: bool) -> Value {
+    let model_text = super::normalize_tool_result_text_for_wire(&m.text);
     let response: Value = serde_json::from_str(model_text.trim())
         .ok()
         .filter(Value::is_object)
@@ -772,14 +1212,16 @@ fn function_response_part(m: &Message, name: &str) -> Value {
     let mut fr = Map::new();
     fr.insert("name".into(), json!(name));
     fr.insert("response".into(), response);
-    if let Some(id) = m.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
-        fr.insert("id".into(), json!(id));
+    if !omit_call_ids {
+        if let Some(id) = m.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
+            fr.insert("id".into(), json!(id));
+        }
     }
     json!({ "functionResponse": fr })
 }
 
-#[derive(Default)]
 struct GeminiSseDecoder {
+    provider_scope: String,
     buf: Vec<u8>,
     truncated: bool,
     done: bool,
@@ -787,9 +1229,44 @@ struct GeminiSseDecoder {
     emitted_model: bool,
     last_usage: Option<TokenUsage>,
     tool_index: u32,
+    /// 记录本次响应流内已分配/见过的 tool_call_id，防供应商重复 ID 碰撞。
+    seen_call_ids: HashSet<String>,
+    continuation_token: Option<String>,
+    seen_continuation_finish: bool,
+}
+
+impl Default for GeminiSseDecoder {
+    fn default() -> Self {
+        Self::with_scope("gemini:default::gemini-3-flash".to_string())
+    }
 }
 
 impl GeminiSseDecoder {
+    fn with_scope(provider_scope: String) -> Self {
+        Self {
+            provider_scope,
+            buf: Vec::new(),
+            truncated: false,
+            done: false,
+            emitted_id: false,
+            emitted_model: false,
+            last_usage: None,
+            tool_index: 0,
+            seen_call_ids: HashSet::new(),
+            continuation_token: None,
+            seen_continuation_finish: false,
+        }
+    }
+
+    fn take_continuation_token(&mut self) -> Option<String> {
+        if self.seen_continuation_finish || self.continuation_token.is_some() {
+            self.seen_continuation_finish = false;
+            self.continuation_token.take()
+        } else {
+            None
+        }
+    }
+
     fn feed(&mut self, chunk: &[u8]) -> Vec<StreamEvent> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
@@ -816,10 +1293,15 @@ impl GeminiSseDecoder {
                 continue;
             }
             let payload = s.strip_prefix("data:").map(str::trim).unwrap_or(s);
-            if payload.is_empty() || payload == "[DONE]" {
+            if payload == "[DONE]" || super::is_sse_keepalive_or_null(payload) {
                 continue;
             }
             match serde_json::from_str::<Value>(payload) {
+                Ok(Value::Array(items)) => {
+                    for item in items {
+                        out.extend(self.ingest_chunk(&item));
+                    }
+                }
                 Ok(v) => out.extend(self.ingest_chunk(&v)),
                 Err(_) => out.push(StreamEvent::Malformed),
             }
@@ -842,38 +1324,39 @@ impl GeminiSseDecoder {
             }
         }
         if let Some(err) = v.get("error") {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("gemini stream error");
+            let detail = super::extract_http_error_detail(&json!({"error": err}).to_string());
+            let code = super::extract_provider_error_code_from_value(&json!({"error": err}));
             out.push(StreamEvent::Error(ProviderError {
                 retryable: false,
-                message: msg.to_string(),
+                message: if detail.is_empty() {
+                    "gemini stream error".to_string()
+                } else {
+                    detail
+                },
+                code,
                 ..Default::default()
             }));
             self.done = true;
             return out;
+        }
+        if let Some(token) = v
+            .get("continuationToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.continuation_token = Some(token.to_string());
         }
         if let Some(usage) = v.get("usageMetadata") {
             self.last_usage = Some(parse_usage(usage));
         }
         if let Some(cands) = v.get("candidates").and_then(Value::as_array) {
             if let Some(c) = cands.first() {
-                if let Some(reason) = c.get("finishReason").and_then(Value::as_str) {
-                    match reason {
-                        "MAX_TOKENS" => self.truncated = true,
-                        "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
-                            out.push(StreamEvent::Error(ProviderError {
-                                retryable: false,
-                                message: format!("gemini blocked the response ({reason})"),
-                                ..Default::default()
-                            }));
-                        }
-                        _ => {}
-                    }
-                    if reason != "FINISH_REASON_UNSPECIFIED" && !reason.is_empty() {
-                        self.done = true;
-                    }
+                if let Some(token) = c
+                    .get("continuationToken")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.continuation_token = Some(token.to_string());
                 }
                 if let Some(parts) = c
                     .get("content")
@@ -884,14 +1367,89 @@ impl GeminiSseDecoder {
                         out.extend(self.ingest_part(part));
                     }
                 }
+                if let Some(reason) = c.get("finishReason").and_then(Value::as_str) {
+                    let finish_msg = c
+                        .get("finishMessage")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match reason {
+                        "STOP" | "FINISH_REASON_UNSPECIFIED" | "" => {}
+                        "MAX_TOKENS" => self.truncated = true,
+                        "CONTINUATION" => {
+                            self.seen_continuation_finish = true;
+                        }
+                        // 对齐 OpenCode：格式畸形工具/响应归为可重试流错，由内核无缝重发。
+                        "MALFORMED_FUNCTION_CALL"
+                        | "UNEXPECTED_TOOL_CALL"
+                        | "MALFORMED_RESPONSE" => {
+                            let detail = finish_msg
+                                .map(|m| format!("gemini stream aborted ({reason}): {m}"))
+                                .unwrap_or_else(|| format!("gemini stream aborted ({reason})"));
+                            out.push(StreamEvent::Error(ProviderError {
+                                retryable: true,
+                                message: detail,
+                                code: Some(reason.to_string()),
+                                ..Default::default()
+                            }));
+                            self.done = true;
+                        }
+                        // 策略拦截或硬性协议终止：绝不静默当正常 Done 吞掉。
+                        "MISSING_THOUGHT_SIGNATURE"
+                        | "TOO_MANY_TOOL_CALLS"
+                        | "NO_IMAGE"
+                        | "RECITATION"
+                        | "SAFETY"
+                        | "BLOCKLIST"
+                        | "PROHIBITED_CONTENT"
+                        | "SPII"
+                        | "MODEL_ARMOR"
+                        | "IMAGE_SAFETY"
+                        | "IMAGE_PROHIBITED_CONTENT"
+                        | "IMAGE_RECITATION"
+                        | "LANGUAGE" => {
+                            let detail = finish_msg
+                                .map(|m| {
+                                    format!("gemini blocked or failed response ({reason}): {m}")
+                                })
+                                .unwrap_or_else(|| {
+                                    format!("gemini blocked or failed response ({reason})")
+                                });
+                            out.push(StreamEvent::Error(ProviderError {
+                                retryable: false,
+                                message: detail,
+                                code: Some(reason.to_string()),
+                                ..Default::default()
+                            }));
+                            self.done = true;
+                        }
+                        _ => {}
+                    }
+                    if reason != "FINISH_REASON_UNSPECIFIED"
+                        && reason != "CONTINUATION"
+                        && !reason.is_empty()
+                    {
+                        self.done = true;
+                    }
+                }
             }
         }
         if let Some(fb) = v.get("promptFeedback") {
             if let Some(reason) = fb.get("blockReason").and_then(Value::as_str) {
                 if reason != "BLOCK_REASON_UNSPECIFIED" && !reason.is_empty() {
+                    let extra = fb
+                        .get("blockReasonMessage")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let message = match extra {
+                        Some(m) => format!("gemini blocked the prompt ({reason}): {m}"),
+                        None => format!("gemini blocked the prompt ({reason})"),
+                    };
                     out.push(StreamEvent::Error(ProviderError {
                         retryable: false,
-                        message: format!("gemini blocked the prompt ({reason})"),
+                        message,
+                        code: Some(reason.to_string()),
                         ..Default::default()
                     }));
                     self.done = true;
@@ -912,25 +1470,23 @@ impl GeminiSseDecoder {
             .or_else(|| part.get("thought_signature"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
-        if let Some(text) = part.get("text").and_then(Value::as_str) {
-            if !text.is_empty() {
-                if thought {
-                    out.push(StreamEvent::Reasoning(text.to_string()));
-                } else {
-                    out.push(StreamEvent::TextDelta(text.to_string()));
-                }
-            }
-        }
+
         if let Some(fc) = part.get("functionCall") {
             let index = self.tool_index;
             self.tool_index += 1;
             let name = fc.get("name").and_then(Value::as_str).unwrap_or("unknown");
             let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-            let id = fc
+            let upstream_id = fc
                 .get("id")
                 .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("gemini_call_{index}"));
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            // 缺省 `fc.id` 或流内重复 ID 时生成跨请求全局唯一随机 ID，彻底根除多轮 `gemini_call_0` 撞车。
+            let id = match upstream_id {
+                Some(raw) if !self.seen_call_ids.contains(raw) => raw.to_string(),
+                _ => super::generate_random_call_id("gemini_call"),
+            };
+            self.seen_call_ids.insert(id.clone());
             let arguments = if args.is_object() {
                 args.to_string()
             } else {
@@ -943,16 +1499,99 @@ impl GeminiSseDecoder {
                 arguments: arguments.clone(),
             });
             out.push(StreamEvent::ToolCall(ToolCall {
-                id,
+                id: id.clone(),
                 name: name.to_string(),
                 arguments,
             }));
+            if let Some(opaque) = sig {
+                out.push(StreamEvent::ReasoningItem {
+                    text: None,
+                    opaque: Some(opaque.to_string()),
+                    provider: self.provider_scope.clone(),
+                    id: None,
+                    raw_item: Some(json!({
+                        "protocol": "gemini",
+                        "kind": "tool_signature",
+                        "tool_call_id": id,
+                        "tool_index": index,
+                        "signature": opaque,
+                    })),
+                });
+            }
+            return out;
         }
+
+        if part.get("inlineData").is_some() {
+            if let Some(opaque) = sig {
+                out.push(StreamEvent::ReasoningItem {
+                    text: None,
+                    opaque: Some(opaque.to_string()),
+                    provider: self.provider_scope.clone(),
+                    id: None,
+                    raw_item: Some(json!({
+                        "protocol": "gemini",
+                        "kind": "media_signature",
+                        "signature": opaque,
+                        "raw_part": part,
+                    })),
+                });
+            }
+            return out;
+        }
+
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            if thought {
+                if !text.is_empty() {
+                    out.push(StreamEvent::Reasoning(text.to_string()));
+                }
+                if let Some(opaque) = sig {
+                    out.push(StreamEvent::ReasoningItem {
+                        text: (!text.is_empty()).then(|| text.to_string()),
+                        opaque: Some(opaque.to_string()),
+                        provider: self.provider_scope.clone(),
+                        id: None,
+                        raw_item: Some(json!({
+                            "protocol": "gemini",
+                            "kind": "thought",
+                            "signature": opaque,
+                        })),
+                    });
+                }
+            } else {
+                if !text.is_empty() {
+                    out.push(StreamEvent::TextDelta(text.to_string()));
+                }
+                if let Some(opaque) = sig {
+                    out.push(StreamEvent::ReasoningItem {
+                        text: None,
+                        opaque: Some(opaque.to_string()),
+                        provider: self.provider_scope.clone(),
+                        id: None,
+                        raw_item: Some(json!({
+                            "protocol": "gemini",
+                            "kind": "text_signature",
+                            "empty_text": text.is_empty(),
+                            "signature": opaque,
+                        })),
+                    });
+                }
+            }
+            return out;
+        }
+
+        // 兜底：若某个 part 仅携带 thoughtSignature 而无 text/functionCall/inlineData，记作空正文锚点。
         if let Some(opaque) = sig {
-            out.push(StreamEvent::ReasoningSignature {
-                opaque: opaque.to_string(),
-                provider: PROVIDER.to_string(),
+            out.push(StreamEvent::ReasoningItem {
+                text: None,
+                opaque: Some(opaque.to_string()),
+                provider: self.provider_scope.clone(),
                 id: None,
+                raw_item: Some(json!({
+                    "protocol": "gemini",
+                    "kind": "text_signature",
+                    "empty_text": true,
+                    "signature": opaque,
+                })),
             });
         }
         out
@@ -1013,6 +1652,21 @@ mod tests {
             stream_endpoint_url("https://generativelanguage.googleapis.com", "gemini-3-flash"),
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"
         );
+        assert_eq!(
+            stream_endpoint_url("http://127.0.0.1:3425/v3", "gemini-3-flash"),
+            "http://127.0.0.1:3425/v3/models/gemini-3-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            stream_endpoint_url(
+                "https://generativelanguage.googleapis.com/v1alpha",
+                "gemini-3-flash"
+            ),
+            "https://generativelanguage.googleapis.com/v1alpha/models/gemini-3-flash:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            stream_endpoint_url("https://v2.example.com", "gemini-3-flash"),
+            "https://v2.example.com/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"
+        );
     }
 
     #[test]
@@ -1026,23 +1680,52 @@ mod tests {
     }
 
     #[test]
-    fn thinking_off_sends_budget_zero_on_gemini_3() {
+    fn thinking_off_sends_low_on_gemini_3_plus() {
         let mut c = cfg("gemini-3.1-pro");
         c.thinking_enabled = Some(false);
         let v = thinking_config_value(&c, &ChatOptions::default());
-        assert_eq!(v["thinkingBudget"], json!(0));
+        assert_eq!(v["thinkingLevel"], json!("LOW"));
         assert_eq!(v["includeThoughts"], json!(false));
-        assert!(v.get("thinkingLevel").is_none());
+        assert!(v.get("thinkingBudget").is_none());
     }
 
     #[test]
     fn effort_maps_to_thinking_level_on_gemini_3() {
         let c = cfg("gemini-3-flash");
         let mut opts = ChatOptions::default();
+        opts.reasoning_effort = Some(ReasoningEffort::Minimal);
+        let v_min = thinking_config_value(&c, &opts);
+        assert_eq!(v_min["thinkingLevel"], json!("MINIMAL"));
+        assert_eq!(v_min["includeThoughts"], json!(true));
+        assert!(v_min.get("thinkingBudget").is_none());
+
         opts.reasoning_effort = Some(ReasoningEffort::Low);
         let v = thinking_config_value(&c, &opts);
         assert_eq!(v["thinkingLevel"], json!("LOW"));
         assert_eq!(v["includeThoughts"], json!(true));
+        assert!(v.get("thinkingBudget").is_none());
+    }
+
+    #[test]
+    fn non_gemini_model_defaults_to_thinking_level_and_honors_explicit_budget() {
+        let mut c = cfg("openkodo/deepseek-v4.1-flash-1017");
+        let mut opts = ChatOptions::default();
+        opts.reasoning_effort = Some(ReasoningEffort::Max);
+        let v = thinking_config_value(&c, &opts);
+        assert_eq!(v["thinkingLevel"], json!("MAX"));
+        assert_eq!(v["includeThoughts"], json!(true));
+        assert!(v.get("thinkingBudget").is_none());
+
+        opts.reasoning_effort = Some(ReasoningEffort::XHigh);
+        let v_xhigh = thinking_config_value(&c, &opts);
+        assert_eq!(v_xhigh["thinkingLevel"], json!("XHIGH"));
+
+        c.thinking_budget = Some(65536);
+        opts.max_tokens = Some(131072);
+        let v_budget = thinking_config_value(&c, &opts);
+        assert_eq!(v_budget["thinkingBudget"], json!(65536));
+        assert_eq!(v_budget["includeThoughts"], json!(true));
+        assert!(v_budget.get("thinkingLevel").is_none());
     }
 
     #[test]
@@ -1104,8 +1787,10 @@ mod tests {
         assistant.reasoning_blocks = vec![ReasoningBlock {
             text: "plan".into(),
             opaque: Some("sig-1".into()),
-            provider: Some(PROVIDER.into()),
+            provider: Some(LEGACY_GEMINI_PROVIDER.into()),
             id: None,
+            raw_item: None,
+            rejected_for: vec![],
         }];
         let msgs = vec![
             Message::system("be concise"),
@@ -1370,8 +2055,10 @@ mod tests {
             .any(|e| matches!(e, StreamEvent::Reasoning(t) if t == "hmm")));
         assert!(ev.iter().any(|e| matches!(
             e,
-            StreamEvent::ReasoningSignature { opaque, provider, .. }
-                if opaque == "abc" && provider == "gemini"
+            StreamEvent::ReasoningItem { opaque, provider, raw_item, .. }
+                if opaque.as_deref() == Some("abc")
+                    && provider.starts_with("gemini:")
+                    && raw_item.as_ref().and_then(|v| v.get("kind")).and_then(Value::as_str) == Some("thought")
         )));
         assert!(ev
             .iter()
@@ -1444,14 +2131,18 @@ mod tests {
             ReasoningBlock {
                 text: String::new(),
                 opaque: Some("sig-a".into()),
-                provider: Some(PROVIDER.into()),
+                provider: Some(LEGACY_GEMINI_PROVIDER.into()),
                 id: None,
+                raw_item: None,
+                rejected_for: vec![],
             },
             ReasoningBlock {
                 text: String::new(),
                 opaque: Some("sig-b".into()),
-                provider: Some(PROVIDER.into()),
+                provider: Some(LEGACY_GEMINI_PROVIDER.into()),
                 id: None,
+                raw_item: None,
+                rejected_for: vec![],
             },
         ];
         let (_sys, contents) = format_contents(&[assistant], true, false);
@@ -1472,5 +2163,357 @@ mod tests {
         assert!(rest
             .iter()
             .any(|e| matches!(e, StreamEvent::Done { truncated: true })));
+    }
+
+    #[test]
+    fn gemini_provider_defaults_to_include_reasoning_history() {
+        let p = GeminiProvider::new(cfg("gemini-3-pro")).unwrap();
+        assert!(!p.excludes_reasoning_history());
+        assert!(p.supports_tool_signature_bypass_retry());
+        assert!(p.provider_scope().starts_with("gemini:"));
+    }
+
+    #[test]
+    fn text_anchor_and_parallel_tool_signatures_restore_at_exact_positions() {
+        let c = cfg("gemini-3-pro");
+        let scope = gemini_provider_scope(&c);
+
+        // 场景 A：thought 在前、正文在后、正文带 thoughtSignature -> 必须回填在正文 part 上，而不是 thought part 上。
+        let mut dec = GeminiSseDecoder::with_scope(scope.clone());
+        let evs = dec.feed(
+            b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"think\",\"thought\":true},{\"text\":\"answer\",\"thoughtSignature\":\"sig_text\"}]}}]}\n",
+        );
+        let text_sig_block = evs
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ReasoningItem {
+                    opaque,
+                    provider,
+                    raw_item,
+                    ..
+                } => Some(ReasoningBlock {
+                    text: String::new(),
+                    opaque: opaque.clone(),
+                    provider: Some(provider.clone()),
+                    id: None,
+                    raw_item: raw_item.clone(),
+                    rejected_for: vec![],
+                }),
+                _ => None,
+            })
+            .expect("must capture text_signature anchor");
+
+        let mut msg = Message::assistant("answer", vec![]);
+        msg.reasoning_blocks = vec![
+            ReasoningBlock {
+                text: "think".into(),
+                opaque: None,
+                provider: Some(scope.clone()),
+                id: None,
+                raw_item: Some(json!({"protocol":"gemini","kind":"thought"})),
+                rejected_for: vec![],
+            },
+            text_sig_block,
+        ];
+        let body = build_request_body(
+            &c,
+            &[Message::user("q"), msg],
+            &[],
+            &ChatOptions::default(),
+            ReasoningPolicy::Include,
+        );
+        let parts = body["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["thought"], json!(true));
+        assert!(
+            parts[0].get("thoughtSignature").is_none(),
+            "must not misattach text sig onto thought part"
+        );
+        assert_eq!(parts[1]["text"], json!("answer"));
+        assert_eq!(parts[1]["thoughtSignature"], json!("sig_text"));
+
+        // 场景 B：并行 functionCall 仅第一个携带原生签名 -> 绝不能群发复制给第二个 functionCall！
+        let mut parallel = Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "grep".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        );
+        parallel.reasoning_blocks = vec![ReasoningBlock {
+            text: String::new(),
+            opaque: Some("sig_first_only".into()),
+            provider: Some(scope),
+            id: None,
+            raw_item: Some(json!({
+                "protocol": "gemini",
+                "kind": "tool_signature",
+                "tool_call_id": "c1",
+                "tool_index": 0,
+                "signature": "sig_first_only",
+            })),
+            rejected_for: vec![],
+        }];
+        let p_body = build_request_body(
+            &c,
+            &[Message::user("q"), parallel],
+            &[],
+            &ChatOptions::default(),
+            ReasoningPolicy::Include,
+        );
+        let p_parts = p_body["contents"][1]["parts"].as_array().unwrap();
+        assert_eq!(p_parts[0]["thoughtSignature"], json!("sig_first_only"));
+        assert!(
+            p_parts[1].get("thoughtSignature").is_none(),
+            "parallel second tool call must not receive duplicated fallback signature"
+        );
+    }
+
+    #[test]
+    fn function_response_user_turn_never_merges_with_following_user_or_system_update() {
+        let c = cfg("gemini-3-flash");
+        let msgs = vec![
+            Message::system("lead"),
+            Message::user("q1"),
+            Message::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            Message::tool_result("c1", "", false),
+            Message::system("mid system update"),
+            Message::user("next question"),
+        ];
+        let body = build_request_body(
+            &c,
+            &msgs,
+            &[],
+            &ChatOptions::default(),
+            ReasoningPolicy::Include,
+        );
+        let contents = body["contents"].as_array().unwrap();
+        // contents[0]=user(q1), contents[1]=model(fc), contents[2]=user(functionResponse), contents[3]=user(<system-update>+next question)
+        assert_eq!(
+            contents.len(),
+            4,
+            "functionResponse turn must stay isolated from user turns: {contents:?}"
+        );
+        assert!(contents[2]["parts"][0].get("functionResponse").is_some());
+        assert_eq!(
+            contents[2]["parts"][0]["functionResponse"]["response"]["result"],
+            json!("(no tool output)")
+        );
+        assert!(contents[2]["parts"][0].get("thoughtSignature").is_none());
+        let trailing_parts = contents[3]["parts"].as_array().unwrap();
+        assert!(trailing_parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("<system-update>"));
+        assert_eq!(trailing_parts[1]["text"], json!("next question"));
+    }
+
+    #[test]
+    fn bypass_sentinel_attaches_to_first_unsigned_tool_and_gemini_2_0_omits_ids() {
+        let c20 = cfg("gemini-2.0-flash");
+        assert!(omits_function_call_ids("gemini-2.0-flash"));
+        assert!(omits_function_call_ids("gemini-2.5-flash"));
+        assert!(omits_function_call_ids("gemini-live-2.5-flash"));
+        assert!(!omits_function_call_ids("gemini-3-pro"));
+        assert!(!omits_function_call_ids("custom-model"));
+
+        let msgs = vec![
+            Message::user("q"),
+            Message::assistant(
+                "",
+                vec![
+                    ToolCall {
+                        id: "foreign_1".into(),
+                        name: "a".into(),
+                        arguments: "{}".into(),
+                    },
+                    ToolCall {
+                        id: "foreign_2".into(),
+                        name: "b".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            ),
+            Message::tool_result("foreign_1", "ok", false),
+        ];
+        let body_b64 = build_request_body_full(
+            &c20,
+            &msgs,
+            &[],
+            &ChatOptions::default(),
+            ReasoningPolicy::Include,
+            "gemini:default::gemini-2.0-flash",
+            true,
+            ToolSignatureBypassMode::Base64Sentinel,
+        );
+        let model_parts = body_b64["contents"][1]["parts"].as_array().unwrap();
+        assert!(
+            model_parts[0]["functionCall"].get("id").is_none(),
+            "gemini-2.0 omits functionCall.id"
+        );
+        assert_eq!(
+            model_parts[0]["thoughtSignature"],
+            json!(GEMINI_THOUGHT_SIG_SENTINEL_BASE64)
+        );
+        assert!(model_parts[1].get("thoughtSignature").is_none());
+        assert!(
+            body_b64["contents"][2]["parts"][0]["functionResponse"]
+                .get("id")
+                .is_none(),
+            "gemini-2.0 omits functionResponse.id"
+        );
+
+        let body_plain = build_request_body_full(
+            &cfg("gemini-3-pro"),
+            &msgs,
+            &[],
+            &ChatOptions::default(),
+            ReasoningPolicy::Include,
+            "gemini:default::gemini-3-pro",
+            false,
+            ToolSignatureBypassMode::PlainSentinel,
+        );
+        assert_eq!(
+            body_plain["contents"][1]["parts"][0]["thoughtSignature"],
+            json!(GEMINI_THOUGHT_SIG_SENTINEL_PLAIN)
+        );
+    }
+
+    #[test]
+    fn default_tool_signature_bypass_mode_targets_gemini_25_and_3_plus_only() {
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-3-flash"),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-3.5-pro-preview"),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-2.5-pro"),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-2.0-flash"),
+            ToolSignatureBypassMode::None
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("gemini-1.5-pro"),
+            ToolSignatureBypassMode::None
+        );
+        assert_eq!(
+            default_tool_signature_bypass_mode("openkodo/deepseek-v4.1-flash-1017"),
+            ToolSignatureBypassMode::None
+        );
+    }
+
+    #[test]
+    fn gemini_session_compat_restores_bypass_mode_across_model_swaps() {
+        let cfg = GeminiConfig::new("k", "https://gem.example/v1beta", "gemini-3-flash");
+        let g1 = GeminiProvider::new(cfg.clone()).unwrap();
+        g1.bind_session_id("sess-swap-gem");
+        assert_eq!(
+            g1.tool_signature_bypass_mode(),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+        g1.set_tool_signature_bypass_mode(ToolSignatureBypassMode::Base64Sentinel);
+
+        let g2 = GeminiProvider::new(cfg.clone()).unwrap();
+        g2.bind_session_id("sess-swap-gem");
+        assert_eq!(
+            g2.tool_signature_bypass_mode(),
+            ToolSignatureBypassMode::Base64Sentinel
+        );
+
+        let g3 = GeminiProvider::new(cfg).unwrap();
+        g3.bind_session_id("sess-other-gem");
+        assert_eq!(
+            g3.tool_signature_bypass_mode(),
+            ToolSignatureBypassMode::PlainSentinel
+        );
+    }
+
+    #[test]
+    fn decoder_generates_unique_call_ids_and_surfaces_malformed_and_prompt_block_reasons() {
+        let mut d1 = GeminiSseDecoder::default();
+        let mut d2 = GeminiSseDecoder::default();
+        let fc_chunk = b"data: null\ndata: : keepalive\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"echo\",\"args\":{}}}]}}]}\n";
+        let ev1 = d1.feed(fc_chunk);
+        let ev2 = d2.feed(fc_chunk);
+        assert!(!ev1.iter().any(|e| matches!(e, StreamEvent::Malformed)));
+        let id1 = ev1
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCall(tc) => Some(tc.id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let id2 = ev2
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::ToolCall(tc) => Some(tc.id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_ne!(
+            id1, id2,
+            "missing fc.id must generate unique IDs across turns"
+        );
+
+        let mut d3 = GeminiSseDecoder::default();
+        let ev3 =
+            d3.feed(b"data: {\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n");
+        assert!(ev3.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if err.retryable && err.code.as_deref() == Some("MALFORMED_FUNCTION_CALL")
+        )));
+
+        let mut d4 = GeminiSseDecoder::default();
+        let ev4 = d4.feed(b"data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"unsafe prompt detail\"}}\n");
+        assert!(ev4.iter().any(|e| matches!(
+            e,
+            StreamEvent::Error(err) if !err.retryable && err.message.contains("unsafe prompt detail")
+        )));
+    }
+
+    #[test]
+    fn workspace_migrated_reminder_survives_model_history_and_merges_into_gemini_user_parts() {
+        let mut convo = jeikcode_kernel::message::Conversation::new();
+        convo.push(Message::system("<environment>new env</environment>"));
+        convo.push(Message::user("first"));
+        convo.push(Message::assistant("reply", Vec::new()));
+        let mut migrated = Message::synthetic_user(
+            "<system-reminder>\nThe user has switched this session to a new working directory.\n</system-reminder>",
+        );
+        migrated.internal_origin =
+            Some(jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN.to_string());
+        convo.push(migrated);
+        convo.push(Message::user("现在呢"));
+
+        let wire = convo.model_history();
+        let (_sys, contents) = format_contents(&wire, false, false);
+        let tail = contents.last().expect("merged user content");
+        assert_eq!(tail["role"], json!("user"));
+        let parts = tail["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("switched this session to a new working directory"));
+        assert_eq!(parts[1]["text"], json!("现在呢"));
     }
 }

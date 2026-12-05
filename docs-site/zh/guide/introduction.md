@@ -85,15 +85,14 @@ JeikCode 聚焦于工程落地效率、极致上下文管理、严格工具纪�
 
 ---
 
-### 2.6 原生五大协议全栈兼容 <Badge type="info" text="多协议自适应" />
+### 2.6 原生四大协议全栈兼容 <Badge type="info" text="多协议自适应" />
 **无缝对接全球主流模型生态，解耦模型与提供商**
 
-- **五大主流大模型协议原生支持**：
+- **四大主流大模型协议原生支持**：
   1. **OpenAI Chat Completions**（行业通用标准）
   2. **OpenAI Responses**（新一代结构化与流式响应协议）
   3. **Anthropic Claude**（Messages 原生协议与 Prompt Caching）
   4. **Google Gemini**（原生超长上下文与多模态流）
-  5. **Ollama**（本地私有化开源大模型生态）
 - **账号与模型彻底解耦**：可在同一服务商账号下自由挂载多个不同特化配置的模型，支持自定义思考强度（Reasoning Effort）与多模态视觉代答降级。
 
 ---

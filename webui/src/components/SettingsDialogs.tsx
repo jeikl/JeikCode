@@ -11,6 +11,7 @@ import {
   ConfigInfo,
   ProviderInfo,
   AccountInfo,
+  createAccount,
   createOrUpdateAccount,
   deleteAccount,
   createProvider,
@@ -25,6 +26,16 @@ import { languageOptions, Lang } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Select } from './Select';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
+import { providerDisplayName } from '../lib/modelLabel';
+import { loadSettingsUiState, patchSettingsUiState } from '../lib/settingsUiState';
+import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
+import {
+  PROVIDER_TYPE_OPTIONS,
+  normalizeGeminiBaseUrl,
+  normalizeProviderType,
+  toPresetProviderId,
+  protocolTag,
+} from '../lib/providerProtocol';
 
 // 上下文窗口预设（计算机标准二进制 1024 进制：256K / 512K / 1M / 2M）。
 const CONTEXT_WINDOW_PRESETS = [262144, 524288, 1048576, 2097152];
@@ -45,28 +56,6 @@ function fmtMaxTokens(v: number): string {
   return String(v);
 }
 
-/** 与 TUI `/provider` 对齐的可自定义协议 + ollama。 */
-const PROVIDER_TYPE_OPTIONS = [
-  { value: 'openai', label: 'openai (Chat Completions)' },
-  { value: 'anthropic', label: 'anthropic (Messages)' },
-  { value: 'responses', label: 'responses (OpenAI Responses)' },
-  { value: 'gemini', label: 'gemini (generateContent)' },
-  { value: 'ollama', label: 'ollama' },
-];
-
-
-function normalizeProviderType(type: string | undefined): string {
-  const t = (type || 'openai').toLowerCase();
-  if (t === 'claude') return 'anthropic';
-  if (t === 'openai-compatible') return 'openai';
-  if (t === 'anthropic-compatible') return 'anthropic';
-  if (t === 'responses-compatible' || t === 'openai-responses') return 'responses';
-  if (t === 'gemini-compatible' || t === 'google-gemini') return 'gemini';
-  return t;
-}
-
-// Compact line glyphs for the provider/model manager. Kept inline so the
-// settings dialog does not pull a second icon dependency into its chunk.
 function PlusGlyph() {
   return (
     <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
@@ -144,24 +133,6 @@ function HistoryGlyph() {
       <path d="M8 5.4V8l1.8 1.1" />
     </svg>
   );
-}
-
-function protocolTag(type: string | undefined): { label: string; tone: string } | null {
-  const normalized = normalizeProviderType(type);
-  if (normalized === 'ollama') return null;
-  if (normalized === 'openai') return { label: 'completions', tone: 'green' };
-  if (normalized === 'responses') return { label: 'responses', tone: 'green' };
-  if (normalized === 'anthropic') return { label: 'anthropic', tone: 'amber' };
-  if (normalized === 'gemini') return { label: 'gemini', tone: 'blue' };
-  return { label: normalized || 'custom', tone: 'neutral' };
-}
-
-/** Persist account.provider as a curated preset id (align with TUI). */
-function toPresetProviderId(type: string | undefined): string {
-  const wire = normalizeProviderType(type);
-  // WebUI uses short wire name `responses`; registry key is `responses-compatible`.
-  if (wire === 'responses') return 'responses-compatible';
-  return wire;
 }
 
 /** 把 context_window 数值格式化为标准计算机 M/K 标签（杜绝 1.048576M 异常）：1048576 → "1M"，262144 → "256K"。 */
@@ -321,14 +292,12 @@ export function LanguageDialog({ onClose }: { onClose: () => void }) {
 /** 提供商账号编辑弹窗 */
 function AccountFormDialog({
   editing,
-  existingIds = [],
   onClose,
   onSaved,
 }: {
-  editing?: { id: string; type: string; base_url?: string; has_api_key: boolean; skip_tls_verify?: boolean };
-  existingIds?: string[];
+  editing?: AccountInfo;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (accountId?: string) => void;
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
@@ -340,6 +309,20 @@ function AccountFormDialog({
   const [skipTls, setSkipTls] = useState(Boolean(editing?.skip_tls_verify));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const ctrlSaveActionRef = useRef<() => void>(() => {});
+
+  const handleTypeChange = (nextType: string) => {
+    setType(nextType);
+    if (normalizeProviderType(nextType) === 'gemini') {
+      setBaseUrl((prev) => normalizeGeminiBaseUrl(prev));
+    }
+  };
+
+  const normalizeCurrentGeminiUrl = () => {
+    if (normalizeProviderType(type) === 'gemini') {
+      setBaseUrl((prev) => normalizeGeminiBaseUrl(prev));
+    }
+  };
 
   const handleSave = async () => {
     const trimmedId = id.trim();
@@ -347,34 +330,58 @@ function AccountFormDialog({
       setError(t('settings.nameModelRequired'));
       return;
     }
-    if (
-      existingIds.some(
-        (existing) =>
-          existing.toLowerCase() === trimmedId.toLowerCase() &&
-          (!isEdit || existing.toLowerCase() !== originalId.toLowerCase()),
-      )
-    ) {
-      setError(t('settings.nameExists'));
-      return;
+    const rawBaseUrl = baseUrl.trim();
+    const resolvedBaseUrl =
+      normalizeProviderType(type) === 'gemini'
+        ? normalizeGeminiBaseUrl(rawBaseUrl)
+        : rawBaseUrl;
+    if (resolvedBaseUrl !== baseUrl) {
+      setBaseUrl(resolvedBaseUrl);
     }
     setSaving(true);
     setError(null);
     try {
-      // 编辑时 path 用原 id；body.id 可换成新名以触发服务端重命名。
-      await createOrUpdateAccount(isEdit ? originalId : trimmedId, {
+      const payload = {
         id: trimmedId,
         type: toPresetProviderId(type),
-        base_url: baseUrl.trim() || undefined,
+        base_url: resolvedBaseUrl || undefined,
         api_key: apiKey.trim() || undefined,
         skip_tls_verify: skipTls,
-      });
-      onSaved();
+      };
+      if (isEdit) {
+        // 编辑时 path 用原 id；body.id 可换成新名以触发服务端重命名（重名自动加 `-2`）。
+        const saved = await createOrUpdateAccount(originalId, { ...payload, deduplicate: true });
+        onSaved(saved?.id || trimmedId);
+      } else {
+        // 新建统一走 POST，重名时由服务端自动生成 `-2`、`-3` 后缀，不覆盖已有账号。
+        const created = await createAccount(payload);
+        onSaved(created?.id || trimmedId);
+      }
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
   };
+
+  ctrlSaveActionRef.current = () => {
+    if (saving) return;
+    void handleSave();
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      e.preventDefault();
+      e.stopPropagation();
+      ctrlSaveActionRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return (
     <SettingsModal
@@ -400,7 +407,7 @@ function AccountFormDialog({
           <Select
             value={type}
             options={PROVIDER_TYPE_OPTIONS}
-            onChange={(v) => setType(v)}
+            onChange={handleTypeChange}
           />
         </div>
 
@@ -409,9 +416,14 @@ function AccountFormDialog({
           <input
             class="menu-input"
             type="text"
-            placeholder="https://api.openai.com/v1"
+            placeholder={
+              normalizeProviderType(type) === 'gemini'
+                ? 'https://generativelanguage.googleapis.com/v1beta'
+                : 'https://api.openai.com/v1'
+            }
             value={baseUrl}
             onInput={(e) => setBaseUrl((e.target as HTMLInputElement).value)}
+            onBlur={normalizeCurrentGeminiUrl}
           />
         </div>
 
@@ -432,8 +444,11 @@ function AccountFormDialog({
           <button class="btn" type="button" onClick={onClose} disabled={saving}>
             {t('settings.close')}
           </button>
-          <button class="btn btn-primary" type="button" onClick={handleSave} disabled={saving}>
-            {saving ? t('settings.saving') : t('settings.save')}
+          <button class="btn btn-primary settings-save-shortcut-btn" type="button" onClick={handleSave} disabled={saving}>
+            <span>{saving ? t('settings.saving') : t('settings.save')}</span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              Ctrl + S
+            </span>
           </button>
         </div>
       </div>
@@ -455,22 +470,25 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloading, setReloading] = useState(false);
 
-  // 折叠状态（按 accountId 控制，默认全部展开）
-  const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>({});
+  // 折叠状态（按 accountId 控制，默认全部展开；持久化至 localStorage 跨打开记忆）
+  const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>(
+    () => loadSettingsUiState().models?.collapsedAccounts || {},
+  );
 
   // 弹窗状态
   const [showAddModel, setShowAddModel] = useState(false);
   const [addModelDefaultAccount, setAddModelDefaultAccount] = useState<string | undefined>(undefined);
   const [editModelTarget, setEditModelTarget] = useState<ProviderInfo | null>(null);
-  const [deleteModelTarget, setDeleteModelTarget] = useState<string | null>(null);
+  const [deleteModelTarget, setDeleteModelTarget] = useState<ProviderInfo | null>(null);
 
-  const [editAccountTarget, setEditAccountTarget] = useState<{ id: string; type: string; base_url?: string; has_api_key: boolean; skip_tls_verify?: boolean } | null>(null);
+  const [editAccountTarget, setEditAccountTarget] = useState<AccountInfo | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [deleteAccountTarget, setDeleteAccountTarget] = useState<string | null>(null);
 
   const reload = (notify = false) => {
     setLoadError(null);
     setReloading(true);
+    invalidateConfigCache();
     return getConfig()
       .then((cfg) => {
         setConfig(cfg);
@@ -496,9 +514,9 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const refresh = () => {
+      invalidateConfigCache();
       getConfig()
         .then((cfg) => {
-          invalidateConfigCache();
           setConfig(cfg);
         })
         .catch(() => {});
@@ -510,6 +528,10 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const toggleCollapse = (accId: string) => {
     setCollapsedAccounts((prev) => ({ ...prev, [accId]: !prev[accId] }));
   };
+
+  useEffect(() => {
+    patchSettingsUiState({ models: { collapsedAccounts } });
+  }, [collapsedAccounts]);
 
   // 按提供商账号归类模型
   const accountGroups = useMemo(() => {
@@ -524,7 +546,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     const groupMap = new Map<
       string,
       {
-        account: { id: string; type: string; base_url?: string; has_api_key: boolean; skip_tls_verify?: boolean };
+        account: AccountInfo;
         models: ProviderInfo[];
       }
     >();
@@ -545,6 +567,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
             base_url: p.base_url,
             has_api_key: p.has_api_key,
             skip_tls_verify: p.skip_tls_verify,
+            last_used_at: p.last_used_at,
+            created_at: p.created_at,
           },
           models: [],
         });
@@ -552,16 +576,21 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       groupMap.get(accId)!.models.push(p);
     }
 
-    // 排序：有默认模型的账号在前，其余按名称字母排
-    return Array.from(groupMap.values()).sort((a, b) => {
-      const aHasDef = a.models.some((m) => m.is_default);
-      const bHasDef = b.models.some((m) => m.is_default);
-      if (aHasDef !== bHasDef) return aHasDef ? -1 : 1;
-      return a.account.id.localeCompare(b.account.id);
-    });
+    // 排序：选中模型的提供商优先 → 最近活跃顺序 → 最近添加时间 → 名称字典序
+    return sortProviderGroups(Array.from(groupMap.values()), (m) => m.name);
   }, [config]);
 
   const [searchQuery, setSearchQuery] = useState('');
+
+  const defaultModelDisplay = useMemo(() => {
+    if (!config?.default_provider) return t('settings.notSet');
+    const matched = config.providers.find((p) => p.name === config.default_provider);
+    if (!matched) return config.default_provider;
+    const label = providerDisplayName(matched);
+    return matched.account && matched.display_name
+      ? `${matched.account} · ${label}`
+      : label;
+  }, [config, t]);
 
   const filteredAccountGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -574,6 +603,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
           (group.account.base_url && group.account.base_url.toLowerCase().includes(q));
         const matchingModels = group.models.filter(
           (m) =>
+            providerDisplayName(m).toLowerCase().includes(q) ||
             m.name.toLowerCase().includes(q) ||
             m.model.toLowerCase().includes(q) ||
             m.type.toLowerCase().includes(q)
@@ -652,9 +682,12 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
               </div>
 
               <div class="model-config-overview-stats">
-                <div class="model-config-stat-chip default-provider" title={t('settings.activeDefaultModel')}>
+                <div
+                  class="model-config-stat-chip default-provider"
+                  title={config.default_provider || t('settings.activeDefaultModel')}
+                >
                   <StarGlyph filled />
-                  <strong>{config.default_provider || t('settings.notSet')}</strong>
+                  <strong>{defaultModelDisplay}</strong>
                 </div>
                 <div class="model-config-stat-chip">
                   <span>{t('settings.statsProviders', { n: accountGroups.length })}</span>
@@ -802,12 +835,10 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                             <span>{t('settings.noModels')}</span>
                           </div>
                         ) : (
-                          models
-                            .sort((a, b) => {
-                              if (a.is_default !== b.is_default) return a.is_default ? -1 : 1;
-                              return a.name.localeCompare(b.name);
-                            })
-                            .map((p) => (
+                          sortModelsForDisplay(models, (m) => m.name, providerDisplayName)
+                            .map((p) => {
+                              const modelTitle = providerDisplayName(p);
+                              return (
                               <div
                                 key={p.name}
                                 class={`model-card ${p.is_default ? 'default' : ''}${p.is_default ? '' : ' is-selectable'}`}
@@ -823,13 +854,13 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                               >
                                 <div class="model-card-head">
                                   <div class="model-card-name-row">
-                                    <span class="model-card-name">{p.name}</span>
+                                    <span class="model-card-name">{modelTitle}</span>
                                     {p.is_default && (
                                       <span class="model-card-default-star" title={t('settings.default')}>
                                         <StarGlyph filled />
                                       </span>
                                     )}
-                                    {p.model && p.model !== p.name && (
+                                    {p.model && p.model !== modelTitle && (
                                       <span class="model-card-id" title={p.model}>{p.model}</span>
                                     )}
                                   </div>
@@ -860,7 +891,7 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                     <button
                                       class="model-card-icon-btn danger"
                                       type="button"
-                                      onClick={() => setDeleteModelTarget(p.name)}
+                                      onClick={() => setDeleteModelTarget(p)}
                                       title={t('settings.delete')}
                                       aria-label={t('settings.delete')}
                                     >
@@ -899,7 +930,8 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                                   </div>
                                 )}
                               </div>
-                            ))
+                            );
+                            })
                         )}
                       </div>
                     )}
@@ -915,15 +947,17 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <ProviderFormDialog
         defaultAccount={addModelDefaultAccount}
         accounts={config?.accounts ?? []}
-        existingNames={config?.providers.map((p) => p.name) ?? []}
         onClose={() => {
           setShowAddModel(false);
           setAddModelDefaultAccount(undefined);
         }}
-        onSaved={() => {
+        onSaved={(savedAccountId) => {
           setShowAddModel(false);
           setAddModelDefaultAccount(undefined);
-          reload(true);
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          void reload(true);
         }}
       />
     )}
@@ -932,22 +966,26 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       <ProviderFormDialog
         editing={editModelTarget}
         accounts={config?.accounts ?? []}
-        existingNames={config?.providers.map((p) => p.name) ?? []}
         onClose={() => setEditModelTarget(null)}
-        onSaved={() => {
+        onSaved={(savedAccountId) => {
           setEditModelTarget(null);
-          reload(true);
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          void reload(true);
         }}
       />
     )}
 
     {showAddAccount && (
       <AccountFormDialog
-        existingIds={(config?.accounts ?? []).map((a) => a.id)}
         onClose={() => setShowAddAccount(false)}
-        onSaved={() => {
+        onSaved={(savedAccountId) => {
           setShowAddAccount(false);
-          reload(true);
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          void reload(true);
         }}
       />
     )}
@@ -955,11 +993,13 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     {editAccountTarget && (
       <AccountFormDialog
         editing={editAccountTarget}
-        existingIds={(config?.accounts ?? []).map((a) => a.id)}
         onClose={() => setEditAccountTarget(null)}
-        onSaved={() => {
+        onSaved={(savedAccountId) => {
           setEditAccountTarget(null);
-          reload(true);
+          if (savedAccountId) {
+            setCollapsedAccounts((prev) => ({ ...prev, [savedAccountId]: false }));
+          }
+          void reload(true);
         }}
       />
     )}
@@ -967,11 +1007,15 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
     {deleteModelTarget && (
       <ConfirmDialog
         title={t('settings.deleteTitle')}
-        body={t('settings.deleteConfirm', { name: deleteModelTarget })}
+        body={t('settings.deleteConfirm', {
+          name: deleteModelTarget.account && deleteModelTarget.display_name
+            ? `${deleteModelTarget.account} / ${providerDisplayName(deleteModelTarget)}`
+            : providerDisplayName(deleteModelTarget),
+        })}
         confirmLabel={t('settings.delete')}
         cancelLabel={t('common.cancel')}
         onConfirm={async () => {
-          await deleteProvider(deleteModelTarget);
+          await deleteProvider(deleteModelTarget.name);
           reload(true);
         }}
         onClose={() => setDeleteModelTarget(null)}
@@ -1013,16 +1057,14 @@ function ProviderFormDialog({
   editing,
   defaultAccount,
   accounts = [],
-  existingNames = [],
   onClose,
   onSaved,
 }: {
   editing?: ProviderInfo;
   defaultAccount?: string;
   accounts?: AccountInfo[];
-  existingNames?: string[];
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (accountId?: string) => void;
 }) {
   const { t } = useSettings();
   const isEdit = !!editing;
@@ -1030,6 +1072,7 @@ function ProviderFormDialog({
   const reasoningEffortOptions = [
     { value: '', label: t('settings.effortDefault') },
     { value: 'off', label: t('effort.off') },
+    { value: 'minimal', label: t('effort.minimal') },
     { value: 'low', label: t('effort.low') },
     { value: 'medium', label: t('effort.medium') },
     { value: 'high', label: t('effort.high') },
@@ -1045,7 +1088,7 @@ function ProviderFormDialog({
   const selectedAccount = accounts.find((a) => a.id === account);
 
   const [name] = useState(editing?.name ?? '');
-  const [nameInput, setNameInput] = useState(editing?.name ?? '');
+  const [nameInput, setNameInput] = useState(editing ? providerDisplayName(editing) : '');
   const [model, setModel] = useState(editing?.model ?? '');
   const [contextWindow, setContextWindow] = useState<number | ''>(
     editing?.context_window ?? 262144,
@@ -1068,6 +1111,7 @@ function ProviderFormDialog({
   const [setDefault, setSetDefault] = useState(editing?.is_default ?? false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const ctrlSaveActionRef = useRef<() => void>(() => {});
 
   const [candidates, setCandidates] = useState<string[]>([]);
   const [fetching, setFetching] = useState(false);
@@ -1188,14 +1232,6 @@ function ProviderFormDialog({
       setError(t('settings.allRequired'));
       return;
     }
-    if (
-      existingNames.some(
-        (n) => n.toLowerCase() !== name.toLowerCase() && n.toLowerCase() === newName.toLowerCase(),
-      )
-    ) {
-      setError(t('settings.nameExists'));
-      return;
-    }
     setSaving(true);
     setError(null);
     const isOff = reasoningEffort === 'off';
@@ -1220,8 +1256,9 @@ function ProviderFormDialog({
     const accountType = normalizeProviderType(selectedAccount.type);
     try {
       if (isEdit) {
-        await updateProvider(name, {
-          ...(newName !== name ? { name: newName } : {}),
+        const updated = await updateProvider(name, {
+          name: newName,
+          allow_duplicate: true,
           model: model.trim(),
           account: selectedAccount.id,
           context_window: cwVal,
@@ -1230,11 +1267,12 @@ function ProviderFormDialog({
           ...advanced,
         });
         if (setDefault && !editing?.is_default) {
-          await setDefaultProvider(newName);
+          await setDefaultProvider(updated.name || name);
         }
       } else {
         await createProvider({
           name: newName,
+          allow_duplicate: true,
           type: accountType,
           model: model.trim(),
           account: selectedAccount.id,
@@ -1244,13 +1282,32 @@ function ProviderFormDialog({
           ...advanced,
         });
       }
-      onSaved();
+      onSaved(selectedAccount.id);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
     }
   };
+
+  ctrlSaveActionRef.current = () => {
+    if (saving || accounts.length === 0) return;
+    void handleSave();
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      e.preventDefault();
+      e.stopPropagation();
+      ctrlSaveActionRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return (
     <SettingsModal
@@ -1345,7 +1402,7 @@ function ProviderFormDialog({
                 class={'model-probe-status ' + (probeResult.ok ? 'ok' : 'bad')}
                 title={probeResult.error || ''}
               >
-                {probeResult.ok ? `OK · ${probeResult.latencyMs} ms` : 'Failed'}
+                {probeResult.ok ? `OK · ${probeResult.latencyMs} ms` : t('settings.probeFailedShort')}
               </span>
             )}
           </div>
@@ -1526,6 +1583,7 @@ function ProviderFormDialog({
                           setThinkingBudget('');
                         } else if (budgetEnabled) {
                           const defaults: Record<string, number> = {
+                            minimal: 1024,
                             low: 2048,
                             medium: 8192,
                             high: 16384,
@@ -1546,6 +1604,7 @@ function ProviderFormDialog({
                         setBudgetEnabled(next);
                         if (next) {
                           const defaults: Record<string, number> = {
+                            minimal: 1024,
                             low: 2048,
                             medium: 8192,
                             high: 16384,
@@ -1612,18 +1671,23 @@ function ProviderFormDialog({
             {t('settings.close')}
           </button>
           <button
-            class="btn btn-primary btn-capsule-primary"
+            class="btn btn-primary btn-capsule-primary settings-save-shortcut-btn"
             type="button"
             disabled={saving || accounts.length === 0}
             onClick={() => void handleSave()}
           >
-            {isEdit
-              ? saving
-                ? t('settings.saving')
-                : t('settings.save')
-              : saving
-                ? t('settings.adding')
-                : t('settings.add')}
+            <span>
+              {isEdit
+                ? saving
+                  ? t('settings.saving')
+                  : t('settings.save')
+                : saving
+                  ? t('settings.adding')
+                  : t('settings.add')}
+            </span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              Ctrl + S
+            </span>
           </button>
         </div>
       </div>

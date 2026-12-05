@@ -102,15 +102,51 @@ pub fn unwrap_tag_blocks(text: &str, tag: &str) -> String {
     out
 }
 
-/// Strip assembly-layer `<system-reminder>…</system-reminder>` and `<strong-reminder>…</strong-reminder>`
-/// blocks from a user message for **UI display only**.
+const STEER_MARKER: &str = "[jeikcode-steer]";
+
+/// UI-only: extract the user query from a `<user-query>...</user-query>` + `[jeikcode-steer]`
+/// mid-turn steer envelope without altering regular messages.
+pub fn strip_steer_envelope_for_display(text: &str) -> String {
+    if !text.contains(STEER_MARKER) && !text.contains("<user-query>") {
+        return text.to_string();
+    }
+    if text.contains(STEER_MARKER) {
+        if let Some(start) = text.find("<user-query>") {
+            let after_open = start + "<user-query>".len();
+            if let Some(rel_end) = text[after_open..].find("</user-query>") {
+                let inner = text[after_open..after_open + rel_end].trim();
+                if inner == "(The user attached image(s))" || inner == "（用户附加了新的图片）"
+                {
+                    return String::new();
+                }
+                return inner.to_string();
+            }
+        }
+        if let Some(idx) = text.find(STEER_MARKER) {
+            let clean = text[..idx]
+                .replace("<user-query>", "")
+                .replace("</user-query>", "");
+            let clean = clean.trim();
+            if clean == "(The user attached image(s))" || clean == "（用户附加了新的图片）"
+            {
+                return String::new();
+            }
+            return clean.to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Strip assembly-layer `<system-reminder>…</system-reminder>`, `<strong-reminder>…</strong-reminder>`,
+/// and `[jeikcode-steer]`/`<user-query>` envelopes from a user message for **UI display only**.
 ///
 /// The date / session-keyword reminder is appended to the real user block so
 /// provider context stays one wire-level user turn (prefix-stable). Snapshot
 /// and the three protocol adapters keep that assembled text. TUI / WebUI
 /// replay must show only the user's own input.
 pub fn strip_injected_reminders_for_display(text: &str) -> String {
-    let without_sys = strip_tag_blocks(text, SYSTEM_REMINDER_TAG);
+    let without_steer = strip_steer_envelope_for_display(text);
+    let without_sys = strip_tag_blocks(&without_steer, SYSTEM_REMINDER_TAG);
     let without_strong = strip_tag_blocks(&without_sys, STRONG_REMINDER_TAG);
     collapse_display_whitespace(&without_strong)
 }
@@ -314,5 +350,21 @@ mod tests {
         assert_eq!(msgs[0].text, "first");
         assert!(msgs[2].synthetic);
         assert_eq!(msgs[3].text, "second");
+    }
+
+    #[test]
+    fn strip_injected_reminders_strips_steer_envelope() {
+        let steered =
+            "<user-query>\nuse sqlite instead\n</user-query>\n\n[jeikcode-steer]\n1. Acknowledge";
+        assert_eq!(
+            strip_injected_reminders_for_display(steered),
+            "use sqlite instead"
+        );
+        let img_only = "<user-query>\n(The user attached image(s))\n</user-query>\n\n[jeikcode-steer]\n1. Acknowledge";
+        assert_eq!(strip_injected_reminders_for_display(img_only), "");
+        assert_eq!(
+            strip_injected_reminders_for_display("explain <user-query> tag in xml"),
+            "explain <user-query> tag in xml"
+        );
     }
 }

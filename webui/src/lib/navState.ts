@@ -208,6 +208,8 @@ export interface SidebarSnapshot {
   sessions: SessionMetaWithProject[];
   projectSessions: Record<string, SessionMetaWithProject[]>;
   hidden: string[];
+  pinnedProjectsMap?: Record<string, number>;
+  pinnedSessionsMap?: Record<string, number>;
   /** 上次会话列表的滚动位置；缺省表示旧版快照，退回“居中选中行”。 */
   scrollTop?: number;
 }
@@ -235,6 +237,17 @@ function isSessionRow(value: unknown): value is SessionMetaWithProject {
     && typeof session.message_count === 'number';
 }
 
+function parsePinTimestampMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export function parseSidebarSnapshot(raw: string | null): SidebarSnapshot | null {
   if (!raw) return null;
   try {
@@ -245,6 +258,8 @@ export function parseSidebarSnapshot(raw: string | null): SidebarSnapshot | null
       sessions?: unknown;
       projectSessions?: unknown;
       hidden?: unknown;
+      pinnedProjectsMap?: unknown;
+      pinnedSessionsMap?: unknown;
       scrollTop?: unknown;
     } | null;
     if (!parsed || parsed.version !== SIDEBAR_SNAPSHOT_VERSION) return null;
@@ -263,6 +278,8 @@ export function parseSidebarSnapshot(raw: string | null): SidebarSnapshot | null
       hidden: Array.isArray(parsed.hidden)
         ? parsed.hidden.filter((hash): hash is string => typeof hash === 'string' && hash.length > 0)
         : [],
+      pinnedProjectsMap: parsePinTimestampMap(parsed.pinnedProjectsMap),
+      pinnedSessionsMap: parsePinTimestampMap(parsed.pinnedSessionsMap),
       ...(typeof parsed.scrollTop === 'number' && Number.isFinite(parsed.scrollTop)
         ? { scrollTop: Math.max(0, parsed.scrollTop) }
         : {}),
@@ -286,6 +303,8 @@ export function serializeSidebarSnapshot(snapshot: SidebarSnapshot): string {
     sessions: snapshot.sessions.slice(0, 80),
     projectSessions: capProjectSessions,
     hidden: snapshot.hidden.slice(0, 100),
+    pinnedProjectsMap: snapshot.pinnedProjectsMap ?? {},
+    pinnedSessionsMap: snapshot.pinnedSessionsMap ?? {},
     ...(typeof snapshot.scrollTop === 'number' && Number.isFinite(snapshot.scrollTop)
       ? { scrollTop: Math.max(0, snapshot.scrollTop) }
       : {}),

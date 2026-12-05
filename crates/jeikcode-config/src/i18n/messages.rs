@@ -1823,6 +1823,10 @@ pub enum Msg<'a> {
         round: u32,
         attempt: u32,
     },
+    /// Upstream rejected historical cross-model reasoning/signature payload; stripping and retrying.
+    AgentReasoningCompatFallback,
+    /// Stripped retry succeeded; foreign reasoning isolated for current model without modifying history.
+    AgentReasoningCompatRecovered,
     /// Stream went byte-idle; reconnecting.
     AgentStreamReconnecting {
         attempt: u32,
@@ -1928,5 +1932,78 @@ pub enum Msg<'a> {
     /// and the agent enters a tool-disabled soft-landing summary round.
     AgentMaxRoundsReached {
         cap: u32,
+    },
+
+    // ── Remote access HTTPS / TLS provisioning ──
+    RemoteTlsEmptyDomain,
+    RemoteTlsEmptyPath,
+    RemoteTlsLogSelfSignedInit,
+    RemoteTlsLogSelfSignedCa {
+        ips: &'a str,
+    },
+    RemoteTlsLogSelfSignedSaved,
+    RemoteTlsLogSelfSignedApply,
+    RemoteTlsLogAcmeInit,
+    RemoteTlsLogAcmeAccount {
+        domain: &'a str,
+    },
+    RemoteTlsLogAcmePort80,
+    RemoteTlsLogAcmePort80Fallback {
+        port: u16,
+        err: &'a str,
+    },
+    RemoteTlsLogAcmeTrigger,
+    RemoteTlsLogAcmeCsr {
+        domain: &'a str,
+    },
+    RemoteTlsLogAcmeApply,
+    RemoteTlsLogCustomInit,
+    RemoteTlsLogCustomRead {
+        cert: &'a str,
+        key: &'a str,
+    },
+    RemoteTlsLogCustomApply {
+        hosts: &'a str,
+    },
+    RemoteTlsLogSucceeded,
+    RemoteTlsLogStopped,
+    RemoteTlsLogRestartInterrupted,
+    RemoteTlsLogErrorLine {
+        detail: &'a str,
+    },
+    RemoteTlsErrRestartInterrupted,
+    RemoteTlsErrStopped,
+    RemoteTlsErrNoIps,
+    RemoteTlsErrCancelled,
+    RemoteTlsErrCustomPathsMissing,
+    RemoteTlsErrCustomNoHosts,
+    RemoteTlsErrInvalidDomain,
+    RemoteTlsErrAcmeTimeout {
+        domain: &'a str,
+    },
+    RemoteTlsErrAcmeFailed {
+        domain: &'a str,
+    },
+    RemoteTlsErrSavedVerify {
+        detail: &'a str,
+    },
+    RemoteTlsErrReadFile {
+        path: &'a str,
+        detail: &'a str,
+    },
+    RemoteTlsErrPemInvalid {
+        detail: &'a str,
+    },
+    RemoteTlsErrAcmeRequest {
+        detail: &'a str,
+    },
+    RemoteTlsErrNeedSelfSigned,
+    RemoteTlsErrMissingSelfSignedKey,
+    RemoteTlsErrNoDomainConfigured,
+    RemoteTlsErrNoAcmeCert {
+        domain: &'a str,
+    },
+    RemoteTlsErrMissingAcmeKey {
+        domain: &'a str,
     },
 }

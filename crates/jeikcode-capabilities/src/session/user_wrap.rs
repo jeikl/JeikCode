@@ -10,9 +10,9 @@
 //! ```
 //!
 //! # Resolution Hierarchy (Precedence)
-//! 1. Project-level: `<working_dir>/.jeikcode/user-wrap.md`
-//! 2. Project-level: `<working_dir>/user-wrap.md`
-//! 3. Global-level: `~/.jeikcode/user-wrap.md` (or `$JEIKCODE_HOME/user-wrap.md`)
+//! 1. Project-level: `<working_dir>/.jeikcode/preferences/user-wrap.md` (auto-migrated from `.jeikcode/user-wrap.md`)
+//! 2. Project-level fallback: `<working_dir>/user-wrap.md`
+//! 3. Global-level: `~/.jeikcode/preferences/user-wrap.md` (auto-migrated from `~/.jeikcode/user-wrap.md`)
 //!
 //! If a project-level file exists, it overrides the global configuration completely.
 //!
@@ -44,27 +44,38 @@ impl UserWrapHook {
         Self::resolve_wrap_file_for(&self.working_dir)
     }
 
-    /// Resolve the active `user-wrap.md` path for a given working directory.
-    pub fn resolve_wrap_file_for(working_dir: &Path) -> Option<PathBuf> {
-        // 1. Project-level: <working_dir>/.jeikcode/user-wrap.md
-        let p1_jeik = working_dir.join(".jeikcode").join("user-wrap.md");
-        if p1_jeik.is_file() {
-            return Some(p1_jeik);
+    /// Resolve the active `user-wrap.md` path for a given working directory and explicit config root.
+    pub fn resolve_wrap_file_for_in(working_dir: &Path, home: &Path) -> Option<PathBuf> {
+        // 1. 项目私有偏好目录：<working_dir>/.jeikcode/preferences/user-wrap.md（自动迁移 .jeikcode/user-wrap.md）
+        let p1_pref =
+            jeikcode_config::util::project_preferences_dir(working_dir).join("user-wrap.md");
+        let p1_legacy = working_dir.join(".jeikcode").join("user-wrap.md");
+        jeikcode_config::util::migrate_legacy_file(&p1_legacy, &p1_pref);
+        if p1_pref.is_file() {
+            return Some(p1_pref);
         }
 
-        // 2. Project-level: <working_dir>/user-wrap.md
+        // 2. 项目根目录兼容回退：<working_dir>/user-wrap.md
         let p2 = working_dir.join("user-wrap.md");
         if p2.is_file() {
             return Some(p2);
         }
 
-        // 3. Global-level: ~/.jeikcode/user-wrap.md
-        let global = crate::session::config_dir().join("user-wrap.md");
-        if global.is_file() {
-            return Some(global);
+        // 3. 全局偏好目录：~/.jeikcode/preferences/user-wrap.md（自动迁移 ~/.jeikcode/user-wrap.md）
+        let g_pref = jeikcode_config::util::preferences_dir_in(home).join("user-wrap.md");
+        let g_legacy = home.join("user-wrap.md");
+        jeikcode_config::util::migrate_legacy_file(&g_legacy, &g_pref);
+        if g_pref.is_file() {
+            return Some(g_pref);
         }
 
         None
+    }
+
+    /// Resolve the active `user-wrap.md` path for a given working directory.
+    pub fn resolve_wrap_file_for(working_dir: &Path) -> Option<PathBuf> {
+        let home = crate::session::config_dir();
+        Self::resolve_wrap_file_for_in(working_dir, &home)
     }
 
     /// Wrap the given user input text using the template from `user-wrap.md`.
@@ -87,13 +98,13 @@ impl UserWrapHook {
     }
 
     /// Extract the raw user input from a potentially wrapped message text
-    /// for a given working directory.
-    pub fn unwrap_input_for(working_dir: &Path, wrapped: &str) -> String {
+    /// using an explicit config root (isolated-test friendly).
+    pub fn unwrap_input_for_in(working_dir: &Path, home: &Path, wrapped: &str) -> String {
         // StatusReminderHook and CodeToolsFirstHook append reminders to the bottom
         // of the real user block. Strip internal reminder suffixes before restoring
         // history, titles, or UI text.
         let wrapped = strip_reminder_suffixes(wrapped);
-        let Some(path) = Self::resolve_wrap_file_for(working_dir) else {
+        let Some(path) = Self::resolve_wrap_file_for_in(working_dir, home) else {
             return wrapped.to_string();
         };
 
@@ -101,45 +112,68 @@ impl UserWrapHook {
             return wrapped.to_string();
         };
 
-        let template = content.as_str();
-        if template.is_empty() || template == "{{input}}" {
-            return wrapped.to_string();
-        }
+        unwrap_with_template(&content, wrapped)
+    }
 
-        if let Some((prefix, suffix)) = template.split_once("{{input}}") {
-            let mut text = wrapped;
-            if !prefix.is_empty() {
-                if let Some(rest) = text.strip_prefix(prefix) {
-                    text = rest;
-                } else if let Some(rest) = text.strip_prefix(prefix.trim_end()) {
-                    text = rest;
-                } else if let Some(rest) = text.strip_prefix(prefix.trim()) {
-                    text = rest;
-                } else {
-                    return wrapped.to_string();
-                }
-            }
-            if !suffix.is_empty() {
-                if let Some(rest) = text.strip_suffix(suffix) {
-                    text = rest;
-                } else if let Some(rest) = text.strip_suffix(suffix.trim_start()) {
-                    text = rest;
-                } else if let Some(rest) = text.strip_suffix(suffix.trim()) {
-                    text = rest;
-                } else {
-                    return wrapped.to_string();
-                }
-            }
-            text.to_string()
-        } else {
-            let prefix = format!("{template}\n\n");
-            if let Some(rest) = wrapped.strip_prefix(&prefix) {
-                rest.to_string()
-            } else if let Some(rest) = wrapped.strip_prefix(template) {
-                rest.trim_start().to_string()
+    /// Extract the raw user input from a potentially wrapped message text
+    /// for a given working directory.
+    pub fn unwrap_input_for(working_dir: &Path, wrapped: &str) -> String {
+        let home = crate::session::config_dir();
+        Self::unwrap_input_for_in(working_dir, &home, wrapped)
+    }
+}
+
+fn unwrap_with_template(template: &str, wrapped: &str) -> String {
+    if template.is_empty() || template == "{{input}}" {
+        return wrapped.to_string();
+    }
+
+    if template.contains("{{input}}") {
+        let parts: Vec<&str> = template.split("{{input}}").collect();
+        let prefix = parts[0];
+        let suffix = parts[parts.len() - 1];
+        let mut text = wrapped;
+        if !prefix.is_empty() {
+            if let Some(rest) = text.strip_prefix(prefix) {
+                text = rest;
+            } else if let Some(rest) = text.strip_prefix(prefix.trim_end()) {
+                text = rest;
+            } else if let Some(rest) = text.strip_prefix(prefix.trim()) {
+                text = rest;
             } else {
-                wrapped.to_string()
+                return wrapped.to_string();
             }
+        }
+        if !suffix.is_empty() {
+            if let Some(rest) = text.strip_suffix(suffix) {
+                text = rest;
+            } else if let Some(rest) = text.strip_suffix(suffix.trim_start()) {
+                text = rest;
+            } else if let Some(rest) = text.strip_suffix(suffix.trim()) {
+                text = rest;
+            } else {
+                return wrapped.to_string();
+            }
+        }
+        if parts.len() > 2 {
+            // Multiple `{{input}}` occurrences expand identically: extract the first segment
+            // separated by the first non-empty internal delimiter when present.
+            let sep = parts[1];
+            if !sep.is_empty() {
+                if let Some((first, _)) = text.split_once(sep) {
+                    return first.to_string();
+                }
+            }
+        }
+        text.to_string()
+    } else {
+        let prefix = format!("{template}\n\n");
+        if let Some(rest) = wrapped.strip_prefix(&prefix) {
+            rest.to_string()
+        } else if let Some(rest) = wrapped.strip_prefix(template) {
+            rest.trim_start().to_string()
+        } else {
+            wrapped.to_string()
         }
     }
 }
@@ -289,5 +323,37 @@ mod tests {
         assert_eq!(hook.wrap_input("hi"), "V1: hi");
         std::fs::write(&wrap_file, "V2: {{input}}").unwrap();
         assert_eq!(hook.wrap_input("hi"), "V2: hi");
+    }
+
+    #[test]
+    fn resolves_preferences_dir_and_migrates_legacy_user_wrap() {
+        let home = TempDir::new().unwrap();
+        let proj = TempDir::new().unwrap();
+
+        // 1. 全局旧路径 ~/.jeikcode/user-wrap.md 自动迁移至 ~/.jeikcode/preferences/user-wrap.md
+        let legacy_global = home.path().join("user-wrap.md");
+        std::fs::write(&legacy_global, "GLOBAL: [{{input}}]").unwrap();
+        let resolved = UserWrapHook::resolve_wrap_file_for_in(proj.path(), home.path())
+            .expect("global wrap resolves");
+        assert!(
+            resolved.ends_with("preferences/user-wrap.md")
+                || resolved.ends_with("preferences\\user-wrap.md")
+        );
+        assert!(!legacy_global.exists());
+        assert_eq!(
+            UserWrapHook::unwrap_input_for_in(proj.path(), home.path(), "GLOBAL: [hi]"),
+            "hi"
+        );
+
+        // 2. 项目 .jeikcode/user-wrap.md 自动迁移至 .jeikcode/preferences/user-wrap.md 并覆盖全局与根目录回退
+        let legacy_proj = proj.path().join(".jeikcode").join("user-wrap.md");
+        std::fs::create_dir_all(legacy_proj.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_proj, "PROJ_PREF: [{{input}}]").unwrap();
+        std::fs::write(proj.path().join("user-wrap.md"), "PROJ_ROOT: [{{input}}]").unwrap();
+
+        let resolved_proj = UserWrapHook::resolve_wrap_file_for_in(proj.path(), home.path())
+            .expect("project wrap resolves");
+        assert!(resolved_proj.starts_with(proj.path().join(".jeikcode").join("preferences")));
+        assert!(!legacy_proj.exists());
     }
 }

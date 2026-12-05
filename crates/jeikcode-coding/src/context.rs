@@ -29,11 +29,7 @@ pub(crate) fn estimate_text_block_tokens(text: &str) -> usize {
 /// Mirror [`Conversation::model_history`] filtering on a raw message slice
 /// without cloning every retained [`Message`].
 fn is_wire_history_message(message: &Message) -> bool {
-    !message.is_display_only()
-        && message.internal_origin.is_none()
-        && !(message.role == Role::Assistant
-            && message.text.is_empty()
-            && message.tool_calls.is_empty())
+    message.is_wire_forwarded()
 }
 
 /// Mirror [`Conversation::last_pressure`] on a raw snapshot slice so `/context`
@@ -105,7 +101,7 @@ pub fn compute_snapshot_context_stats<F>(
     observed_used_tokens: u32,
 ) -> RuntimeContextStats
 where
-    F: FnOnce() -> [String; 4],
+    F: FnOnce() -> Vec<String>,
 {
     let (
         system_prompt,
@@ -275,7 +271,7 @@ mod tests {
         let stats = compute_snapshot_context_stats(
             None,
             || {
-                [
+                vec![
                     "Persona block".to_string(),
                     "Tool rules".to_string(),
                     String::new(),

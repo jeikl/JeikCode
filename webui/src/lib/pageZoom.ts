@@ -137,9 +137,9 @@ export function initPageZoom() {
     { passive: false }
   );
 
-  // 2. 键盘快捷键 Ctrl + + / - / 0
+  // 2. 键盘快捷键 Ctrl + + / - / 0（已由上层弹窗如 UserInputCard 消费拦截时跳过缩放）
   window.addEventListener('keydown', (e: KeyboardEvent) => {
-    if (!e.ctrlKey && !e.metaKey) return;
+    if (e.defaultPrevented || (!e.ctrlKey && !e.metaKey)) return;
 
     if (e.key === '=' || e.key === '+') {
       e.preventDefault();

@@ -21,7 +21,7 @@ import type { MsgPart } from '../../lib/toolRows';
 
 /** Modern display-only chip: this assistant round runs on a model that was
  *  switched in at the round boundary. Never part of the model context. */
-function ModelSwitchBadge({ model }: { model: string }) {
+export function ModelSwitchBadge({ model }: { model: string }) {
   const t = useT();
   return (
     <div class="model-switch-badge notranslate" translate={false} role="note">
@@ -84,6 +84,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   search,
   isActiveSearchMatch,
   onRegenerate,
+  onFork,
   onDelete,
   cwd,
 }: {
@@ -105,6 +106,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   search: string;
   isActiveSearchMatch: boolean;
   onRegenerate?: () => void;
+  onFork?: (anchorEl: HTMLElement) => void;
   onDelete?: () => void;
   cwd?: string;
 }) {
@@ -140,8 +142,170 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   // Copy buttons: only shown on the last assistant message in a turn.
   // 1. 复制最后正文回答 (Copy final response)
   // 2. 复制所有正文 (Copy all responses)
+  const copyBtn = useTurnFooterActions({
+    visible: isLastInTurn && !isError && !streaming,
+    turnLastText,
+    turnAllText,
+    onRegenerate,
+    onFork,
+    onDelete,
+  });
+
+  const hasContent = msg.parts.some(
+    (p) => (p.kind === 'text' && p.text.trim().length > 0) || p.kind === 'tool' || p.kind === 'reasoning',
+  );
+
+  const showDoneTime = isLastInTurn && timeLabel && !streaming && !isError;
+  const showDoneFallbackTime =
+    isLastInTurn && !timeLabel && !streaming && turnTotalMs != null && !isError;
+  const showLiveTime =
+    isLastInTurn && streaming && (liveAnchorMs != null || liveElapsedMs != null);
+  const hasFooterRow = Boolean(
+    showDoneTime || showDoneFallbackTime || showLiveTime || msg.readOnly === true || copyBtn,
+  );
+
+  return (
+    <div class={cls + liveCls} ref={searchRef}>
+      {msg.switchTo ? <ModelSwitchBadge model={msg.switchTo} /> : null}
+      {/* Error turns are pure injected text — render flat. */}
+      {isError ? (
+        <div class="error-message-content">
+          {highlightText(text, search)}
+          {streaming && !hasContent && (
+            <span class="codex-shimmer-status" aria-live="polite">
+              {t('chat.statusWorking')}
+            </span>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Segments in chronological order: text→tool→text→tool,
+              matching the TUI. Consecutive tools share one tool-list. */}
+          {renderAssistantParts(msg.parts, search, cwd)}
+          {streaming && !hasContent && (
+            <span class="codex-shimmer-status" aria-live="polite">
+              {isCompacting ? t('chat.statusCompacting') : t('chat.statusWorking')}
+            </span>
+          )}
+          {streaming && hasContent && isCompacting && (
+            <span class="codex-shimmer-status" aria-live="polite" style={{ display: 'block', marginTop: '6px' }}>
+              {t('chat.statusCompacting')}
+            </span>
+          )}
+        </>
+      )}
+      {hasFooterRow && (
+        <AssistantTurnFooter
+          showDoneTime={Boolean(showDoneTime)}
+          showDoneFallbackTime={Boolean(showDoneFallbackTime)}
+          showLiveTime={Boolean(showLiveTime)}
+          timeLabel={timeLabel}
+          timeFull={timeFull}
+          turnTotalMs={turnTotalMs}
+          liveAnchorMs={liveAnchorMs}
+          liveElapsedMs={liveElapsedMs}
+          readOnly={msg.readOnly === true}
+          copyBtn={copyBtn}
+        />
+      )}
+    </div>
+  );
+}, assistantMessagePropsEqual);
+
+export function AssistantTurnFooter({
+  showDoneTime,
+  showDoneFallbackTime,
+  showLiveTime,
+  timeLabel,
+  timeFull,
+  turnTotalMs,
+  liveAnchorMs,
+  liveElapsedMs,
+  readOnly,
+  copyBtn,
+}: {
+  showDoneTime: boolean;
+  showDoneFallbackTime: boolean;
+  showLiveTime: boolean;
+  timeLabel?: string;
+  timeFull?: string;
+  turnTotalMs?: number;
+  liveAnchorMs?: number;
+  liveElapsedMs?: number;
+  readOnly?: boolean;
+  copyBtn?: VNode | null;
+}) {
+  const t = useT();
+  const visible = Boolean(showDoneTime || showDoneFallbackTime || showLiveTime || readOnly || copyBtn);
+  if (!visible) return null;
+  return (
+    <div class="msg-footer-row assistant-footer-row">
+      {/* 只在本轮最后一条助手消息上显示时刻和用时。中间的工具/思考/分段正文不渲染空脚栏，避免工具块下方留白过大。 */}
+      {showDoneTime && (
+        <span class="msg-time" title={timeFull}>
+          <span class="msg-clock">{timeLabel}</span>
+          {turnTotalMs != null && (
+            <ElapsedBadge
+              ms={turnTotalMs}
+              label={t('chat.turnElapsedDone', { time: formatTurnElapsed(turnTotalMs) })}
+            />
+          )}
+        </span>
+      )}
+      {showDoneFallbackTime && (
+        <span class="msg-time">
+          <ElapsedBadge
+            ms={turnTotalMs!}
+            label={t('chat.turnElapsedDone', { time: formatTurnElapsed(turnTotalMs!) })}
+          />
+        </span>
+      )}
+      {showLiveTime && (
+        liveAnchorMs != null ? (
+          <LiveElapsedText anchorMs={liveAnchorMs} />
+        ) : (
+          <span class="msg-time is-live">
+            <ElapsedBadge
+              ms={liveElapsedMs!}
+              live
+              label={t('chat.turnElapsedLive', { time: formatTurnElapsed(liveElapsedMs!) })}
+            />
+          </span>
+        )
+      )}
+      {readOnly === true && (
+        <span class="msg-readonly-badge" title={t('chat.readOnlyArchiveHint')}>
+          {t('chat.readOnlyArchive')}
+        </span>
+      )}
+      {copyBtn}
+    </div>
+  );
+}
+
+/** Shared turn copy/regenerate/delete buttons reused by full and key-details renderers. */
+export function useTurnFooterActions({
+  visible,
+  turnLastText,
+  turnAllText,
+  onRegenerate,
+  onFork,
+  onDelete,
+}: {
+  visible: boolean;
+  turnLastText: string;
+  turnAllText: string;
+  onRegenerate?: () => void;
+  onFork?: (anchorEl: HTMLElement) => void;
+  onDelete?: () => void;
+}): VNode | null {
+  const t = useT();
   const [copiedLast, setCopiedLast] = useState(false);
   const [copiedAll, setCopiedAll] = useState(false);
+
+  if (!visible || (!turnLastText && !turnAllText && !onRegenerate && !onFork && !onDelete)) {
+    return null;
+  }
 
   function handleCopyLast() {
     const target = turnLastText || turnAllText;
@@ -151,7 +315,6 @@ export const AssistantMessageView = memo(function AssistantMessageView({
         setCopiedLast(true);
         setTimeout(() => setCopiedLast(false), 2000);
       } else {
-        // Surface failure — silent .catch previously made the button look dead.
         showToast(t('copy.failed'), 'error');
       }
     });
@@ -170,7 +333,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
     });
   }
 
-  const copyBtn = isLastInTurn && !isError && !streaming && (turnLastText || turnAllText || onRegenerate || onDelete) ? (
+  return (
     <div class="msg-actions msg-actions-left assistant-footer-actions">
       {(turnLastText || turnAllText) && (
         <>
@@ -225,6 +388,23 @@ export const AssistantMessageView = memo(function AssistantMessageView({
           </svg>
         </button>
       )}
+      {onFork && (
+        <button
+          type="button"
+          class="msg-action-btn btn-fork"
+          onClick={(e) => onFork(e.currentTarget)}
+          title={t('chat.forkSession')}
+          aria-label={t('chat.forkSession')}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="18" r="3" />
+            <circle cx="6" cy="6" r="3" />
+            <circle cx="18" cy="6" r="3" />
+            <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+            <path d="M12 12v3" />
+          </svg>
+        </button>
+      )}
       {onDelete && (
         <button
           type="button"
@@ -240,97 +420,8 @@ export const AssistantMessageView = memo(function AssistantMessageView({
         </button>
       )}
     </div>
-  ) : null;
-
-  const hasContent = msg.parts.some(
-    (p) => (p.kind === 'text' && p.text.trim().length > 0) || p.kind === 'tool' || p.kind === 'reasoning',
   );
-
-  const showDoneTime = isLastInTurn && timeLabel && !streaming && !isError;
-  const showDoneFallbackTime =
-    isLastInTurn && !timeLabel && !streaming && turnTotalMs != null && !isError;
-  const showLiveTime =
-    isLastInTurn && streaming && (liveAnchorMs != null || liveElapsedMs != null);
-  const hasFooterRow = Boolean(
-    showDoneTime || showDoneFallbackTime || showLiveTime || msg.readOnly === true || copyBtn,
-  );
-
-  return (
-    <div class={cls + liveCls} ref={searchRef}>
-      {msg.switchTo ? <ModelSwitchBadge model={msg.switchTo} /> : null}
-      {/* Error turns are pure injected text — render flat. */}
-      {isError ? (
-        <div class="error-message-content">
-          {highlightText(text, search)}
-          {streaming && !hasContent && (
-            <span class="codex-shimmer-status" aria-live="polite">
-              {t('chat.statusWorking')}
-            </span>
-          )}
-        </div>
-      ) : (
-        <>
-          {/* Segments in chronological order: text→tool→text→tool,
-              matching the TUI. Consecutive tools share one tool-list. */}
-          {renderAssistantParts(msg.parts, search, cwd)}
-          {streaming && !hasContent && (
-            <span class="codex-shimmer-status" aria-live="polite">
-              {isCompacting ? t('chat.statusCompacting') : t('chat.statusWorking')}
-            </span>
-          )}
-          {streaming && hasContent && isCompacting && (
-            <span class="codex-shimmer-status" aria-live="polite" style={{ display: 'block', marginTop: '6px' }}>
-              {t('chat.statusCompacting')}
-            </span>
-          )}
-        </>
-      )}
-      {hasFooterRow && (
-        <div class="msg-footer-row assistant-footer-row">
-          {/* 只在本轮最后一条助手消息上显示时刻和用时。中间的工具/思考/分段正文不渲染空脚栏，避免工具块下方留白过大。 */}
-          {showDoneTime && (
-            <span class="msg-time" title={timeFull}>
-              <span class="msg-clock">{timeLabel}</span>
-              {turnTotalMs != null && (
-                <ElapsedBadge
-                  ms={turnTotalMs}
-                  label={t('chat.turnElapsedDone', { time: formatTurnElapsed(turnTotalMs) })}
-                />
-              )}
-            </span>
-          )}
-          {showDoneFallbackTime && (
-            <span class="msg-time">
-              <ElapsedBadge
-                ms={turnTotalMs!}
-                label={t('chat.turnElapsedDone', { time: formatTurnElapsed(turnTotalMs!) })}
-              />
-            </span>
-          )}
-          {showLiveTime && (
-            liveAnchorMs != null ? (
-              <LiveElapsedText anchorMs={liveAnchorMs} />
-            ) : (
-              <span class="msg-time is-live">
-                <ElapsedBadge
-                  ms={liveElapsedMs!}
-                  live
-                  label={t('chat.turnElapsedLive', { time: formatTurnElapsed(liveElapsedMs!) })}
-                />
-              </span>
-            )
-          )}
-          {msg.readOnly === true && (
-            <span class="msg-readonly-badge" title={t('chat.readOnlyArchiveHint')}>
-              {t('chat.readOnlyArchive')}
-            </span>
-          )}
-          {copyBtn}
-        </div>
-      )}
-    </div>
-  );
-}, assistantMessagePropsEqual);
+}
 
 function renderAssistantParts(parts: MsgPart[], search: string, cwd?: string): VNode[] {
   const out: VNode[] = [];

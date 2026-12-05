@@ -33,7 +33,8 @@ function getAppVersion(): string {
 }
 
 export default defineConfig({
-  plugins: [preact(), mockApiPlugin()],
+  // 禁用 prefresh 热补丁，避免 createPortal 弹窗在开发/MOCK 模式下重复挂载节点
+  plugins: [preact({ prefreshEnabled: false }), mockApiPlugin()],
   base: './',
   resolve: {
     alias: {

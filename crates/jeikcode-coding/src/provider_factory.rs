@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use jeikcode_capabilities::provider::{
-    AnthropicConfig, AnthropicProvider, ApplyTimeouts, GeminiConfig, GeminiProvider, OllamaConfig,
-    OllamaProvider, OpenAiCompatConfig, OpenAiCompatProvider, ReasoningPolicy, RequestSigner,
-    ResponsesConfig, ResponsesProvider,
+    AnthropicConfig, AnthropicProvider, ApplyTimeouts, GeminiConfig, GeminiProvider,
+    OpenAiCompatConfig, OpenAiCompatProvider, ReasoningPolicy, RequestSigner, ResponsesConfig,
+    ResponsesProvider,
 };
 use jeikcode_kernel::provider::LlmProvider;
 
@@ -85,8 +85,14 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
             .user_agent
             .clone()
             .unwrap_or_else(|| self.default_user_agent.clone());
-        let provider: Arc<dyn LlmProvider> = match cfg.provider_type.as_str() {
-            "responses" | "openai-responses" => {
+        let provider_identity =
+            (!cfg.provider_name.trim().is_empty()).then(|| cfg.provider_name.trim().to_string());
+        use jeikcode_config::config::provider_preset::{validate_supported_protocol, ProviderType};
+        if let Err(msg) = validate_supported_protocol(&cfg.provider_type) {
+            return Err(ProviderBuildError::Adapter(msg.to_string()));
+        }
+        let provider: Arc<dyn LlmProvider> = match ProviderType::from_alias(&cfg.provider_type) {
+            Some(ProviderType::Responses) => {
                 let mut rc = ResponsesConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 rc.context_window = cfg.context_window;
                 rc.apply_timeouts(&cfg.timeouts);
@@ -109,6 +115,13 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 }
                 rc.user_agent = Some(ua.clone());
                 rc.skip_tls_verify = cfg.skip_tls_verify;
+                rc.provider_identity = provider_identity.clone();
+                if let Some(strict) = cfg.compat.supports_strict_mode {
+                    rc.supports_strict_mode = strict;
+                }
+                rc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+                rc.extra_headers = cfg.compat.extra_headers.clone();
+                rc.extra_body = cfg.compat.extra_body.clone();
                 if let Some(authenticator) = &self.authenticator {
                     rc.request_signer = authenticator.request_signer(&cfg.base_url)?;
                 }
@@ -117,7 +130,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                         .map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
             }
-            "claude" | "anthropic" => {
+            Some(ProviderType::Anthropic) => {
                 let mut ac = AnthropicConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 ac.context_window = cfg.context_window;
                 ac.apply_timeouts(&cfg.timeouts);
@@ -143,27 +156,20 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                         .map_err(ProviderBuildError::Adapter)?;
                 ac.user_agent = Some(ua.clone());
                 ac.skip_tls_verify = cfg.skip_tls_verify;
+                ac.provider_identity = provider_identity.clone();
+                if let Some(send_sampling) = cfg.compat.send_sampling_params {
+                    ac.send_sampling_params = send_sampling;
+                }
+                ac.auth_mode = cfg.compat.auth_mode.clone();
+                ac.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+                ac.extra_headers = cfg.compat.extra_headers.clone();
+                ac.extra_body = cfg.compat.extra_body.clone();
                 Arc::new(
                     AnthropicProvider::new(ac)
                         .map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
             }
-            "ollama" => {
-                let mut oc = OllamaConfig::new(&cfg.base_url, &cfg.model);
-                oc.api_key = cfg.api_key.clone();
-                oc.context_window = cfg.context_window;
-                oc.apply_timeouts(&cfg.timeouts);
-                oc.max_tokens = Some(cfg.chat_options.max_tokens.unwrap_or(65536));
-                oc.think = cfg
-                    .thinking_enabled
-                    .unwrap_or_else(|| cfg.reasoning_model.unwrap_or(false));
-                oc.user_agent = Some(ua.clone());
-                oc.skip_tls_verify = cfg.skip_tls_verify;
-                Arc::new(
-                    OllamaProvider::new(oc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
-                )
-            }
-            "gemini" | "google-gemini" | "gemini-compatible" => {
+            Some(ProviderType::Gemini) => {
                 let mut gc = GeminiConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 gc.context_window = cfg.context_window;
                 gc.apply_timeouts(&cfg.timeouts);
@@ -184,11 +190,16 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 gc.supports_vision = cfg.supports_vision;
                 gc.user_agent = Some(ua.clone());
                 gc.skip_tls_verify = cfg.skip_tls_verify;
+                gc.provider_identity = provider_identity.clone();
+                gc.send_sampling_params = cfg.compat.send_sampling_params;
+                gc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+                gc.extra_headers = cfg.compat.extra_headers.clone();
+                gc.extra_body = cfg.compat.extra_body.clone();
                 Arc::new(
                     GeminiProvider::new(gc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
             }
-            _ => {
+            Some(ProviderType::OpenAi) | None => {
                 let mut pc = OpenAiCompatConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
                 pc.context_window = cfg.context_window;
                 pc.apply_timeouts(&cfg.timeouts);
@@ -205,6 +216,20 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 pc.thinking_budget = cfg.thinking_budget;
                 pc.user_agent = Some(ua);
                 pc.skip_tls_verify = cfg.skip_tls_verify;
+                pc.provider_identity = provider_identity;
+                if let Some(coalesce) = cfg.compat.coalesce_system {
+                    pc.coalesce_system = coalesce;
+                }
+                if let Some(strict) = cfg.compat.supports_strict_mode {
+                    pc.supports_strict_mode = Some(strict);
+                }
+                if let Some(stream_usage) = cfg.compat.stream_usage {
+                    pc.stream_usage = stream_usage;
+                }
+                pc.max_tokens_field = cfg.compat.max_tokens_field.clone();
+                pc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
+                pc.extra_headers = cfg.compat.extra_headers.clone();
+                pc.extra_body = cfg.compat.extra_body.clone();
                 if let Some(authenticator) = &self.authenticator {
                     pc.request_signer = authenticator.request_signer(&cfg.base_url)?;
                 }
@@ -253,6 +278,7 @@ pub fn derive_tier_config(
     tier.thinking_enabled = provider.thinking_enabled;
     tier.thinking_budget = provider.thinking_budget;
     tier.reasoning_model = provider.reasoning_model;
+    tier.compat = provider.compat.clone();
     tier.user_agent = provider.user_agent.clone();
     tier.skip_tls_verify = provider.skip_tls_verify;
     tier.supports_vision = provider.accepts_images();
@@ -302,6 +328,7 @@ pub fn derive_tier_config_from_resolved(
     tier.thinking_enabled = resolved.thinking_enabled;
     tier.thinking_budget = resolved.thinking_budget;
     tier.reasoning_model = resolved.reasoning_model;
+    tier.compat = resolved.compat.clone();
     tier.user_agent = resolved.user_agent.clone();
     tier.skip_tls_verify = resolved.skip_tls_verify;
     tier.supports_vision = resolved.accepts_images();
@@ -384,7 +411,7 @@ mod tests {
     fn config(provider_type: &str) -> CodingAgentConfig {
         let mut cfg = CodingAgentConfig::new(
             "key",
-            "http://localhost:11434/v1",
+            "http://127.0.0.1:8000/v1",
             "model",
             PathBuf::from("."),
         );
@@ -397,12 +424,14 @@ mod tests {
     #[test]
     fn dispatches_all_supported_provider_types() {
         let factory = DefaultCodingProviderFactory::new("fallback-agent");
-        for kind in ["openai", "claude", "ollama", "responses", "gemini"] {
+        for kind in ["openai", "claude", "responses", "gemini"] {
             assert!(
                 factory.build(&config(kind), None).is_ok(),
                 "provider type {kind}"
             );
         }
+        assert!(factory.build(&config("ollama"), None).is_err());
+        assert!(factory.build(&config("OLLAMA"), None).is_err());
     }
 
     #[test]

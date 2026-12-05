@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 pub mod hook;
 pub mod store;
-pub use hook::MemoryHook;
+pub use hook::{MemoryHook, MEMORY_HEADER};
 pub use store::MemoryStore;
 
 /// The jeikcode config/data root — delegates to the crate-shared

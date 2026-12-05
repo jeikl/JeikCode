@@ -30,6 +30,23 @@ pub(crate) enum SchemaFamily {
     Gemini,
     /// Moonshot/Kimi quirks.
     Moonshot,
+    /// 禁用协议方言改写，仅保留顶层 `type: "object"` 归一化。
+    None,
+}
+
+impl SchemaFamily {
+    /// 解析 `tool_schema_sanitizer` 配置字符串。
+    pub(crate) fn from_config(raw: Option<&str>) -> Option<Self> {
+        let s = raw?.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "" => None,
+            "default" | "standard" => Some(Self::Default),
+            "gemini" | "google" => Some(Self::Gemini),
+            "moonshot" | "kimi" => Some(Self::Moonshot),
+            "none" | "off" | "raw" => Some(Self::None),
+            _ => None,
+        }
+    }
 }
 
 /// Keys whose values are data, not nested schemas.
@@ -65,7 +82,7 @@ pub(crate) fn family_for(model: &str, explicit: Option<SchemaFamily>) -> SchemaF
 pub(crate) fn project(schema: Value, family: SchemaFamily) -> Value {
     let root = object_root(schema);
     match family {
-        SchemaFamily::Default => root,
+        SchemaFamily::Default | SchemaFamily::None => root,
         SchemaFamily::Gemini => gemini_normalize(root),
         SchemaFamily::Moonshot => moonshot_normalize(root),
     }

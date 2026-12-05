@@ -29,7 +29,9 @@ mod api_config;
 mod api_git;
 pub mod api_git_webhook;
 mod api_provider;
+pub use api_provider::fetch_upstream_model_ids;
 pub mod api_schedule;
+mod api_settings;
 mod api_update;
 pub mod approval_mode;
 mod commands;
@@ -42,10 +44,13 @@ pub mod legacy_convert;
 pub mod live_hub;
 pub mod logging;
 pub mod native_live;
+mod provider_activity;
+pub mod remote_tls;
 mod runtime_host;
 mod shell_open;
 mod sidebar_projects;
 mod steer_prompt;
+pub mod tls_server;
 mod watchdog;
 /// File-sink diagnostic trace (`ctrace!` macro), enabled via `JEIKCODE_TUIX_LOG`.
 /// Moved here from the retired `jeikcode-core` (daemon is its only consumer;
@@ -111,6 +116,9 @@ use jeikcode_telemetry::{
 };
 
 const CHAT_REQUEST_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+/// Align user-input image payloads with `/chat` so snapshots (`MAX_SNAPSHOT_BYTES` = 64 MiB)
+/// can always persist attached screenshots without silently failing `serialize_bounded`.
+const USER_INPUT_BODY_LIMIT_BYTES: usize = CHAT_REQUEST_BODY_LIMIT_BYTES;
 
 /// Build a `MessageInfo` with the additive display-metadata fields defaulted.
 /// Legacy call sites (tests, backfill helpers) keep the old behavior; the two
@@ -169,6 +177,10 @@ pub(crate) struct AccountInfo {
     pub base_url: Option<String>,
     pub has_api_key: bool,
     pub skip_tls_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// Sanitized provider view (no api_key).
@@ -199,6 +211,12 @@ pub(crate) struct ProviderInfo {
     pub reasoning_model: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// Create a structured JSON error response.
@@ -2248,6 +2266,7 @@ mod global_events_tests {
             stop_reason: None,
             message: None,
             message_id: None,
+            explained_by_event_id: None,
         })
         .expect("send Done");
         tx.send(ChatEvent::Stopped).expect("send Stopped");
@@ -2627,10 +2646,19 @@ fn append_snapshot_tail(
         messages.push(msg_info);
         appended += 1;
         if message.role == Role::User && !message.synthetic && !known_turn_ids.contains(id) {
-            let label = outline_label(&jeikcode_capabilities::session::user_text_for_display(
-                working_dir,
-                &message.text,
-            ));
+            let clean = message
+                .display_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    jeikcode_capabilities::session::user_text_for_display(
+                        working_dir,
+                        &message.text,
+                    )
+                });
+            let label = outline_label(&clean);
             if !label.is_empty() {
                 turns.push(SessionTurnOutline {
                     ordinal: turns.len(),
@@ -2788,22 +2816,33 @@ fn append_streaming_before_pending(
     working_dir: &std::path::Path,
     absolute_index_base: usize,
 ) {
-    // The live partial is the current round's assistant row. Project it BEFORE
-    // pending inputs: a queued steer belongs to the next round boundary, so a
-    // mid-turn refresh must render aq1, as1, steer1 — not aq1, steer1, as1.
-    // With no partial, pending steers stay after the last user row and the
-    // provider merges that same-round user run at the wire.
-    append_interrupted_partial(messages, session_id);
-    append_pending_inputs(
+    let all_inputs = jeikcode_capabilities::session::inputs::list_global(session_id);
+    // 严格保持因果顺序：
+    // 1. 当前回合尚未落盘的开场用户提问（delivery != "steer"）必须在助手半截回复之前，
+    //    避免读盘拼装产出 `[助手半截回复, 用户提问]` 倒灌顺序；
+    // 2. 当前轮次正在推流的助手半截回复紧随开场提问之后；
+    // 3. 回合中途已折叠的转向消息（promoted steer）排在当前轮助手半截回复之后，
+    //    保持 `aq1 -> as1 -> steer1` 的因果顺序。
+    append_pending_opening_prompts(
         messages,
         turns,
-        session_id,
+        &all_inputs,
+        operation_id,
+        working_dir,
+        absolute_index_base,
+    );
+    append_interrupted_partial(messages, session_id);
+    append_promoted_steers(
+        messages,
+        turns,
+        &all_inputs,
         operation_id,
         working_dir,
         absolute_index_base,
     );
 }
 
+#[cfg(test)]
 fn append_pending_inputs(
     messages: &mut Vec<MessageInfo>,
     turns: &mut Vec<SessionTurnOutline>,
@@ -2812,7 +2851,34 @@ fn append_pending_inputs(
     working_dir: &std::path::Path,
     absolute_index_base: usize,
 ) {
-    let mut existing: std::collections::HashSet<String> = messages
+    let all_inputs = jeikcode_capabilities::session::inputs::list_global(session_id);
+    append_pending_opening_prompts(
+        messages,
+        turns,
+        &all_inputs,
+        operation_id,
+        working_dir,
+        absolute_index_base,
+    );
+    append_promoted_steers(
+        messages,
+        turns,
+        &all_inputs,
+        operation_id,
+        working_dir,
+        absolute_index_base,
+    );
+}
+
+fn append_pending_opening_prompts(
+    messages: &mut Vec<MessageInfo>,
+    turns: &mut Vec<SessionTurnOutline>,
+    all_inputs: &[jeikcode_capabilities::session::SessionInput],
+    operation_id: Option<&str>,
+    working_dir: &std::path::Path,
+    absolute_index_base: usize,
+) {
+    let existing: std::collections::HashSet<String> = messages
         .iter()
         .filter_map(|message| message.id.clone())
         .collect();
@@ -2821,18 +2887,13 @@ fn append_pending_inputs(
         .filter_map(|message| message.seq)
         .max()
         .unwrap_or(0);
-    let all_inputs = jeikcode_capabilities::session::inputs::list_global(session_id);
     if let Some(operation_id) = operation_id {
         for input in all_inputs.iter().filter(|input| {
             input.status == "admitted"
                 && input.operation_id.as_deref() == Some(operation_id)
                 && (!input.text.trim().is_empty() || !input.images.is_empty())
         }) {
-            // Queued steers live in `/chat/queue` as cancellable cards until the
-            // kernel actually folds them at a round boundary (`Steered`). Projecting
-            // an un-folded steer into `messages` prematurely paints a user bubble
-            // below the in-flight assistant round while that round continues
-            // streaming above it.
+            // 尚未折叠的 steer 留在 `/chat/queue` 队列卡片中，不在开场阶段提前画成用户气泡。
             if input.delivery == "steer" {
                 continue;
             }
@@ -2891,10 +2952,29 @@ fn append_pending_inputs(
             });
         }
     }
+}
+
+fn append_promoted_steers(
+    messages: &mut Vec<MessageInfo>,
+    turns: &mut Vec<SessionTurnOutline>,
+    all_inputs: &[jeikcode_capabilities::session::SessionInput],
+    operation_id: Option<&str>,
+    working_dir: &std::path::Path,
+    absolute_index_base: usize,
+) {
+    let mut existing: std::collections::HashSet<String> = messages
+        .iter()
+        .filter_map(|message| message.id.clone())
+        .collect();
+    let mut next_seq = messages
+        .iter()
+        .filter_map(|message| message.seq)
+        .max()
+        .unwrap_or(0);
     // 只对仍属于当前活动回合（或最新未结算尾巴）的已折叠 steer 做补偿投影；
     // 会话已空闲且存在更新的主提问/回合时，绝不能把压缩前的历史 promoted steer 拉到会话末尾。
-    for input in &all_inputs {
-        if !promoted_steer_belongs_to_unsettled_tail(input, operation_id, &all_inputs, messages) {
+    for input in all_inputs {
+        if !promoted_steer_belongs_to_unsettled_tail(input, operation_id, all_inputs, messages) {
             continue;
         }
         let message_id = input
@@ -2953,7 +3033,7 @@ fn append_pending_inputs(
     append_folded_steer_outline(
         messages,
         turns,
-        &all_inputs,
+        all_inputs,
         operation_id,
         working_dir,
         absolute_index_base,
@@ -3767,8 +3847,8 @@ struct SessionChatShard {
     standby_watchers: HashMap<String, HashMap<String, mpsc::UnboundedSender<(u64, ChatEvent)>>>,
     /// Session-scoped event cursor surviving operation teardown.
     session_seq: HashMap<String, u64>,
-    /// Session-scoped last terminal frame `(seq, ChatEvent)` retained for late watchers.
-    session_terminal: HashMap<String, (u64, ChatEvent)>,
+    /// Session-scoped last terminal frame `(seq, ChatEvent, client_operation_id)` retained for late watchers.
+    session_terminal: HashMap<String, (u64, ChatEvent, Option<String>)>,
 }
 
 struct ActiveChatShards {
@@ -3960,16 +4040,25 @@ impl ActiveChatRegistry {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
 
-        for alias in aliases {
-            let target = active_chat_shard_idx(&alias);
+        for alias in &aliases {
+            let target = active_chat_shard_idx(alias);
             if let Some((_, map)) = alias_guards.iter_mut().find(|(id, _)| *id == target) {
-                map.insert(alias, operation_id.clone());
+                map.insert(alias.clone(), operation_id.clone());
             }
+            // 新回合被受理时立刻清除旧回合遗留的 `session_terminal` 缓存，
+            // 防止本回合快速失败或延迟挂载 `/chat/watch` 时错把上一轮的旧 `Done` 复播给前端。
+            let sess_shard = active_chat_shard_idx(alias);
+            self.shards.sessions[sess_shard]
+                .write()
+                .await
+                .session_terminal
+                .remove(alias);
         }
 
         if let Some(sid) = session_id.as_deref() {
             let sess_shard = active_chat_shard_idx(sid);
             let mut sess_guard = self.shards.sessions[sess_shard].write().await;
+            sess_guard.session_terminal.remove(sid);
             let drained = Self::drain_standby_locked(&mut sess_guard, sid, &bus_for_drain);
             if drained > 0 {
                 tracing::debug!(
@@ -4205,7 +4294,7 @@ impl ActiveChatRegistry {
         let sess_shard = active_chat_shard_idx(session_id);
         let mut sess = self.shards.sessions[sess_shard].write().await;
         if replay_terminal {
-            if let Some((seq, terminal)) = sess.session_terminal.get(session_id) {
+            if let Some((seq, terminal, _)) = sess.session_terminal.get(session_id) {
                 let _ = standby_tx.send((*seq, terminal.clone()));
             }
         }
@@ -4290,10 +4379,43 @@ impl ActiveChatRegistry {
             .and_then(|op| op.admitted_user.clone())
     }
 
+    /// 检查会话当前是否有未终结的运行回合，并返回其已受理的用户消息。
+    async fn active_running_user_for_session(
+        &self,
+        session_id: &str,
+    ) -> (bool, Option<AdmittedUser>) {
+        let Some(operation_id) = self.operation_for_session(session_id).await else {
+            return (false, None);
+        };
+        let op_shard = active_chat_shard_idx(&operation_id);
+        let ops = self.shards.operations[op_shard].read().await;
+        match ops.get(&operation_id) {
+            Some(op) if !op.terminal_reached && !op.stopped => (true, op.admitted_user.clone()),
+            _ => (false, None),
+        }
+    }
+
     /// Resolve an admitted user message directly by session id.
     async fn admitted_user_for_session(&self, session_id: &str) -> Option<AdmittedUser> {
         let op_id = self.operation_for_session(session_id).await?;
         self.admitted_user_message(&op_id).await
+    }
+
+    /// 获取该会话当前活动回合对应的客户端 `request_id`（在 `record_user_message` 落位前即可读取）。
+    async fn request_id_for_session(&self, session_id: &str) -> Option<String> {
+        let op_id = self.operation_for_session(session_id).await?;
+        let op_shard = active_chat_shard_idx(&op_id);
+        self.shards.operations[op_shard]
+            .read()
+            .await
+            .get(&op_id)
+            .and_then(|op| {
+                op.request_id.clone().or_else(|| {
+                    op.admitted_user
+                        .as_ref()
+                        .and_then(|u| u.client_input_id.clone())
+                })
+            })
     }
 
     async fn replay_admitted_user(
@@ -4381,6 +4503,7 @@ impl ActiveChatRegistry {
                                             "chat stream lagged by {skipped} events; reconnect"
                                         ),
                                         message_id: None,
+                                        event_id: None,
                                     },
                                 ));
                                 break;
@@ -4836,6 +4959,11 @@ impl ActiveChatRegistry {
             .high_water()
             .saturating_add(1);
         op.terminal_reached = true;
+        let client_op_id = op.request_id.clone().or_else(|| {
+            op.admitted_user
+                .as_ref()
+                .and_then(|u| u.client_input_id.clone())
+        });
         let aliases = op.aliases.clone();
         for alias in aliases {
             let sess_shard = active_chat_shard_idx(&alias);
@@ -4843,8 +4971,20 @@ impl ActiveChatRegistry {
                 .write()
                 .await
                 .session_terminal
-                .insert(alias, (seq, terminal.clone()));
+                .insert(alias, (seq, terminal.clone(), client_op_id.clone()));
         }
+    }
+
+    /// 读取该会话最近一条缓存终态对应的客户端 `operation_id`（即 `request_id`），
+    /// 供回合在 `/chat/watch` 建立前即快速结束时补全终态帧的 `operation_id` 身份。
+    async fn last_terminal_operation_id(&self, session_id: &str) -> Option<String> {
+        let sess_shard = active_chat_shard_idx(session_id);
+        self.shards.sessions[sess_shard]
+            .read()
+            .await
+            .session_terminal
+            .get(session_id)
+            .and_then(|(_, _, op_id)| op_id.clone())
     }
 
     /// Evict all in-memory tracking state when a session is deleted.
@@ -5147,6 +5287,14 @@ pub(crate) enum GlobalWireEvent {
     /// 全局配置热重载（如 CLI 执行 jeikcode ghimg 或后台变更）。
     #[serde(rename = "config_reloaded")]
     ConfigReloaded,
+    /// 侧栏项目可见性与独立置顶状态变更，跨实例实时广播对齐。
+    #[serde(rename = "sidebar_projects")]
+    SidebarProjects {
+        hidden: Vec<String>,
+        pinned: Vec<crate::sidebar_projects::PinnedProject>,
+        pinned_projects: std::collections::BTreeMap<String, u64>,
+        pinned_sessions: std::collections::BTreeMap<String, u64>,
+    },
     /// Git 仓库状态变更（discard / stage / commit / pull / fetch / checkout 等），跨设备全量广播。
     /// `fetch: true` 表示「分支/远端引用可能已变」：客户端除本地刷新外，还应（按自身节流）
     /// 补一次 `git fetch`（只更新 remote-tracking refs，绝不动工作区）。
@@ -5177,6 +5325,13 @@ pub(crate) enum GlobalWireEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         working_dir: Option<String>,
     },
+    /// Prompt 配置（`prompts/*.md`、`order.json`、`preferences/user-wrap.md`）变更广播。
+    #[serde(rename = "prompts_changed")]
+    PromptsChanged {
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_dir: Option<String>,
+    },
     /// 桌面/运行时设置（开机自启、快捷键、运行时模型切换、关闭动作、Agent 模式）
     /// 变更后跨实例广播，打开设置弹窗的其它实例立即对齐。
     #[serde(rename = "desktop_settings")]
@@ -5186,6 +5341,11 @@ pub(crate) enum GlobalWireEvent {
     /// 定时任务配置、开关或执行状态变更，通知所有前端实例刷新定时任务列表
     #[serde(rename = "schedules_updated")]
     SchedulesUpdated,
+    /// 远程访问监听配置或 HTTPS 证书申请/日志状态变更（跨实例实时同步）
+    #[serde(rename = "remote_access_updated")]
+    RemoteAccessUpdated {
+        status: crate::api_config::RemoteAccessStatus,
+    },
 }
 
 /// 一次模型参数变更里携带的思考强度/预算快照（两字段都序列化，`null` 即清空）。
@@ -5209,7 +5369,10 @@ pub(crate) struct SteerFoldedInputWire {
 impl SteerFoldedInputWire {
     pub(crate) fn from_kernel(input: &jeikcode_kernel::event::SteeredInput) -> Self {
         Self {
-            text: input.text.clone(),
+            text: input
+                .display_text
+                .clone()
+                .unwrap_or_else(|| input.text.clone()),
             message_id: input.message_id.clone(),
             has_images: !input.images.is_empty(),
         }
@@ -5314,6 +5477,13 @@ pub(crate) fn session_row_wire_in_bucket(
 /// 推送一条会话行的增量快照（读 meta 失败即静默跳过：下次事件/冷启动收敛）。
 pub(crate) fn publish_session_upsert(working_dir: &std::path::Path, session_id: &str) {
     if let Some(session) = session_row_wire(working_dir, session_id) {
+        publish_global(GlobalWireEvent::SessionUpsert { session });
+    }
+}
+
+/// 按项目桶推送会话行增量快照（编辑/删除/截断/自动命名等已有 bucket 的场景复用）。
+pub(crate) fn publish_session_upsert_in_bucket(project_bucket: &str, session_id: &str) {
+    if let Some(session) = session_row_wire_in_bucket(project_bucket, session_id) {
         publish_global(GlobalWireEvent::SessionUpsert { session });
     }
 }
@@ -5766,6 +5936,63 @@ mod folded_steer_outline_tests {
                 .collect::<Vec<_>>(),
             vec![("user", Some("q-1")), ("user", Some("steer-1"))]
         );
+
+        jeikcode_capabilities::session::inputs::clear_global(&session_id);
+        jeikcode_capabilities::session::partial::clear_global(&session_id);
+        jeikcode_capabilities::session::partial::clear_archived_global(&session_id);
+    }
+
+    #[test]
+    fn opening_prompt_projects_before_partial_assistant_without_inversion() {
+        let _guard = crate::jeikcode_home_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(dir.path());
+        let session_id = format!("pending-order-{}", uuid::Uuid::new_v4());
+
+        let mut opening = jeikcode_capabilities::session::SessionInput {
+            id: "op-open-1".into(),
+            seq: 0,
+            session_id: session_id.clone(),
+            delivery: "prompt".into(),
+            status: "admitted".into(),
+            text: "用户开场提问".into(),
+            images: Vec::new(),
+            created_at: 1_700_000_001_000,
+            message_id: Some("op-open-1".into()),
+            operation_id: Some("op-open-1".into()),
+            anchor_message_id: None,
+            turn_id: None,
+        };
+        jeikcode_capabilities::session::inputs::append_global(&mut opening).unwrap();
+        jeikcode_capabilities::session::partial::save_global(
+            &jeikcode_capabilities::session::PartialStream {
+                session_id: session_id.clone(),
+                message_id: Some("m-as-open".into()),
+                part_id: Some("m-as-open:1:text".into()),
+                text: "助手半截回复".into(),
+                updated_at: 1_700_000_001_200,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut messages = Vec::new();
+        let mut turns = Vec::new();
+        append_streaming_before_pending(
+            &mut messages,
+            &mut turns,
+            &session_id,
+            Some("op-open-1"),
+            std::path::Path::new("/project"),
+            0,
+        );
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].id.as_deref(), Some("op-open-1"));
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].id.as_deref(), Some("m-as-open"));
 
         jeikcode_capabilities::session::inputs::clear_global(&session_id);
         jeikcode_capabilities::session::partial::clear_global(&session_id);
@@ -6655,6 +6882,10 @@ pub struct AppState {
     pub http_router: Arc<std::sync::OnceLock<axum::Router>>,
     /// The extra listener, if the WebUI opened one.
     pub extra_remote: Arc<std::sync::Mutex<Option<ExtraRemoteBind>>>,
+    /// 实时热切换 HTTPS 状态与 ACME HTTP-01 令牌表（主监听与额外监听共用）。
+    pub live_tls: Arc<tls_server::LiveTlsState>,
+    /// 远程访问证书申请、持久化状态与恢复管理器。
+    pub remote_tls: Arc<remote_tls::RemoteTlsManager>,
 }
 
 /// A second bind opened from the WebUI remote-access control.
@@ -7274,13 +7505,25 @@ impl MessageInfo {
                 .collect()
         });
         if msg.role == Role::User {
-            let cwd = working_dir.unwrap_or_else(|| std::path::Path::new("."));
-            content = jeikcode_capabilities::session::user_text_for_display(cwd, &content);
-            let (display, had_vision_marker) = strip_vision_marker(&content);
-            if had_vision_marker {
+            if let Some(raw) = msg.display_text.as_deref() {
+                let (display, had_vision_marker) = strip_vision_marker(raw);
                 content = display;
-                if images.is_none() {
+                if (had_vision_marker
+                    || msg.text.contains("[图片内容（由")
+                    || msg.text.contains("[图片识别失败]"))
+                    && images.is_none()
+                {
                     images = Some(vec![ImageData::missing_placeholder()]);
+                }
+            } else {
+                let cwd = working_dir.unwrap_or_else(|| std::path::Path::new("."));
+                content = jeikcode_capabilities::session::user_text_for_display(cwd, &content);
+                let (display, had_vision_marker) = strip_vision_marker(&content);
+                if had_vision_marker {
+                    content = display;
+                    if images.is_none() {
+                        images = Some(vec![ImageData::missing_placeholder()]);
+                    }
                 }
             }
         }
@@ -8209,12 +8452,14 @@ fn list_projects_from_entries(
             created_at = created_at.min(c);
             if u >= last_updated {
                 last_updated = u;
-                working_dir = entry.working_dir.clone();
-                name = entry
-                    .working_dir
+                // 历史旧目录可能保留了 `\\?\` 扩展前缀，展示与项目状态统一剥离（不改动物理 bucket 哈希）。
+                let clean_wd =
+                    jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir);
+                name = clean_wd
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "unknown".into());
+                working_dir = clean_wd;
             }
         }
         if created_at == u64::MAX {
@@ -8315,7 +8560,7 @@ fn catalog_entry_to_session_summary(
     SessionSummary {
         id: entry.id.clone(),
         name: entry.name.clone(),
-        working_dir: entry.working_dir.clone(),
+        working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir),
         created_at: u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000,
         updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
         message_count: entry.message_count,
@@ -8607,8 +8852,14 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 /// localhost/LAN, where a `Secure` cookie would never be sent.
 async fn serve_webui_index(
     State(state): State<AppState>,
-    uri: axum::http::Uri,
+    req: axum::extract::Request,
 ) -> axum::response::Response {
+    let uri = req.uri().clone();
+    let is_tls = req
+        .extensions()
+        .get::<tls_server::IsTlsConnection>()
+        .map(|flag| flag.0)
+        .unwrap_or(false);
     if state.is_token_enforced() {
         if let Some(query) = uri.query() {
             if let Some(token) = first_query_value(query, "token") {
@@ -8616,10 +8867,17 @@ async fn serve_webui_index(
                     // SameSite=Lax: set on top-level navigations (QR / shared
                     // link / chat app open) and sent on same-site fetches.
                     // Strict blocked some in-app WebView → LAN flows.
-                    let cookie = format!(
-                        "{}={}; Path=/; HttpOnly; SameSite=Lax",
-                        state.webui_cookie_name, token
-                    );
+                    let cookie = if is_tls {
+                        format!(
+                            "{}={}; Path=/; HttpOnly; SameSite=Lax; Secure",
+                            state.webui_cookie_name, token
+                        )
+                    } else {
+                        format!(
+                            "{}={}; Path=/; HttpOnly; SameSite=Lax",
+                            state.webui_cookie_name, token
+                        )
+                    };
                     let mut response = webui::serve_webui(uri).await;
                     if let Ok(value) = HeaderValue::from_str(&cookie) {
                         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -9653,7 +9911,9 @@ fn build_session_detail_response(
             let detail = SessionDetail {
                 id: session.meta.id,
                 name: session.meta.name,
-                working_dir: PathBuf::from(session.meta.working_dir),
+                working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                    std::path::Path::new(&session.meta.working_dir),
+                ),
                 created_at: u64::try_from(session.meta.created_at.max(0)).unwrap_or(0),
                 updated_at: u64::try_from(session.meta.updated_at.max(0)).unwrap_or(0),
                 message_count,
@@ -9690,6 +9950,7 @@ fn build_session_detail_response(
         Ok(None) if crate::native_live::is_session_draft(&id) => {
             // OpenCode draft: allocated via POST /sessions but not catalog-persisted yet.
             let working_dir = crate::native_live::session_draft_working_dir(&id)
+                .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(&p))
                 .unwrap_or_else(|| PathBuf::from("."));
             let detail = SessionDetail {
                 cursor: SessionCursor {
@@ -10240,6 +10501,30 @@ impl DisplayLogCache {
             }
         }
     }
+
+    fn invalidate_session(&mut self, session_id: &str) {
+        let keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| k.contains(session_id))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(removed.log_len.saturating_add(removed.meta_len));
+            }
+            self.order.retain(|item| item != &key);
+        }
+    }
+}
+
+/// 主动失效指定会话的后端 display 缓存，避免同秒覆写且字节数巧合相同时命中旧记录。
+pub(crate) fn invalidate_display_log_cache(session_id: &str) {
+    if let Ok(mut guard) = display_log_cache_shard(session_id).lock() {
+        guard.invalidate_session(session_id);
+    }
 }
 
 const DISPLAY_CACHE_SHARDS: usize = 16;
@@ -10607,6 +10892,8 @@ fn display_prefix_from_transcript_with_inputs(
             } else {
                 turn.user.clone()
             };
+            let clean_display =
+                jeikcode_capabilities::session::user_text_for_display(working_dir, &turn.user);
             rows.push(message_info! {
                 seq: None,
                 turn_id: turn_id_opt,
@@ -10617,6 +10904,9 @@ fn display_prefix_from_transcript_with_inputs(
                 reasoning: None,
                 synthetic: false,
                 internal_origin: Some(DISPLAY_ORIGIN.into()),
+                display_text: Some(clean_display),
+                internal: Some(false),
+                editable: Some(false),
                 tool_calls: None,
                 tool_result: None,
                 artifacts: None,
@@ -10814,6 +11104,10 @@ fn display_prefix_from_transcript_with_inputs(
                         .clone()
                         .filter(|id| !id.trim().is_empty())
                         .unwrap_or_else(|| format!("{ID_PREFIX}-{}-user", split_turn.turn_id));
+                    let clean_display = jeikcode_capabilities::session::user_text_for_display(
+                        working_dir,
+                        &split_turn.user,
+                    );
                     rows.push(message_info! {
                         seq: None,
                         turn_id: boundary_turn_id,
@@ -10824,6 +11118,9 @@ fn display_prefix_from_transcript_with_inputs(
                         reasoning: None,
                         synthetic: false,
                         internal_origin: Some(DISPLAY_ORIGIN.into()),
+                        display_text: Some(clean_display),
+                        internal: Some(false),
+                        editable: Some(false),
                         tool_calls: None,
                         tool_result: None,
                         artifacts: None,
@@ -11645,6 +11942,7 @@ struct BootstrapResponse {
     active_chat_ids: Vec<String>,
     runtime_sessions: Vec<RuntimeSessionRow>,
     approval_mode: live_api::ApprovalModeResp,
+    desktop_settings: crate::api_config::DesktopSettingsPayload,
     models: Vec<ModelInfo>,
     health: HealthResponse,
 }
@@ -11696,7 +11994,9 @@ fn collect_runtime_session_rows() -> Vec<RuntimeSessionRow> {
         .into_iter()
         .map(|entry| RuntimeSessionRow {
             session_id: entry.session_id,
-            working_dir: entry.working_dir.to_string_lossy().into_owned(),
+            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir)
+                .to_string_lossy()
+                .into_owned(),
             activity: activity_label(entry.activity).to_string(),
             last_terminal: entry.last_terminal,
             terminal_seq: entry.terminal_seq,
@@ -11724,7 +12024,8 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
             .unwrap_or_default();
         let runtime_rows = collect_runtime_session_rows();
         let binary_hash = executable_sha256();
-        (sidebar, models, runtime_rows, binary_hash)
+        let desktop_settings = crate::api_config::load_desktop_settings_payload();
+        (sidebar, models, runtime_rows, binary_hash, desktop_settings)
     });
 
     let project_fut = async {
@@ -11758,17 +12059,16 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
     );
 
     let (projects, sessions) = catalog_res.unwrap_or_default();
-    let (sidebar, models, runtime_sessions, binary_hash) = cfg_res.unwrap_or_else(|_| {
-        (
-            sidebar_projects::SidebarView {
-                hidden: Vec::new(),
-                pinned: Vec::new(),
-            },
-            Vec::new(),
-            Vec::new(),
-            "unknown",
-        )
-    });
+    let (sidebar, models, runtime_sessions, binary_hash, desktop_settings) = cfg_res
+        .unwrap_or_else(|_| {
+            (
+                sidebar_projects::SidebarView::default(),
+                Vec::new(),
+                Vec::new(),
+                "unknown",
+                crate::api_config::DesktopSettingsPayload::default(),
+            )
+        });
 
     Json(BootstrapResponse {
         project,
@@ -11782,6 +12082,7 @@ async fn bootstrap_handler(State(state): State<AppState>) -> impl IntoResponse {
             mode: live_api::live_session_approval_mode(None),
             global: live_api::live_global_mode_enabled(),
         },
+        desktop_settings,
         models,
         health: HealthResponse {
             status: "ok",
@@ -11801,6 +12102,9 @@ async fn create_session(
     // Determine working directory
     let mut working_dir = match req.working_dir {
         Some(dir) => {
+            let dir = normalize_working_dir_case(
+                jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir),
+            );
             let mut proj = state.project.write().await;
             update_project_state(&mut proj, &dir);
             dir
@@ -11858,7 +12162,9 @@ async fn append_session_messages(
     Json(req): Json<AppendSessionMessagesRequest>,
 ) -> impl IntoResponse {
     let working_dir = match req.working_dir {
-        Some(dir) => dir,
+        Some(dir) => {
+            normalize_working_dir_case(jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir))
+        }
         None => {
             let project = state.project.read().await;
             project.working_dir.clone()
@@ -11914,6 +12220,12 @@ async fn append_session_messages(
 
     // The manager writes UI-only presentation rows into the v4 display log at
     // the anchor turn (or invalidates it itself when the anchor is legacy).
+
+    crate::invalidate_display_log_cache(&session_id);
+    publish_global(GlobalWireEvent::DisplayAppended {
+        session_id: session_id.clone(),
+    });
+    publish_session_upsert_in_bucket(&project_hash, &session_id);
 
     let response = AppendSessionMessagesResponse {
         success: true,
@@ -11976,6 +12288,73 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
     }
 }
 
+/// 释放待删除/迁移会话的空闲运行态（若仍在执行回合则 fail-closed 返回 409）。
+async fn release_session_for_delete_or_error(
+    project_bucket: &str,
+    session_id: &str,
+) -> Result<(), axum::response::Response> {
+    // ViewBinding (WebUI/TUI 正在看哪个会话) is not ownership. Release the
+    // idle execution runtime or registry runner that actually holds the
+    // lease. Active turns stay fail-closed as SESSION_IN_USE.
+    match crate::native_live::release_idle_session_for_delete(session_id).await {
+        Ok(()) => Ok(()),
+        Err(crate::live_hub::HubError::ActiveTurn) => Err(delete_session_api_error(
+            StatusCode::CONFLICT,
+            "SESSION_IN_USE",
+            "This session has an active turn. Stop it, then try again.",
+        )
+        .into_response()),
+        Err(crate::live_hub::HubError::StaleBinding)
+        | Err(crate::live_hub::HubError::RuntimeGenerationChanged { .. })
+        | Err(crate::live_hub::HubError::Unbound) => Ok(()),
+        Err(error) => {
+            tracing::warn!(
+                project_bucket = %project_bucket,
+                session_id = %session_id,
+                error = ?error,
+                "failed to release current session before delete"
+            );
+            Err(delete_session_api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DELETE_FAILED",
+                "Failed to release the current session before deleting it.",
+            )
+            .into_response())
+        }
+    }
+}
+
+/// 清理已删除或已迁出源会话的全局 sidecar 状态、后台任务、MCP 会话池与临时日志。
+async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
+    // Global sidecars are session-id keyed and are not under the
+    // project bucket; delete them with the session.
+    jeikcode_capabilities::session::inputs::clear_global(session_id);
+    jeikcode_capabilities::session::partial::clear_global(session_id);
+    let working_dir = state.project.read().await.working_dir.clone();
+    let id_for_cleanup = session_id.to_string();
+    let active_chats_cleanup = state.active_chats.clone();
+    // Session files are already gone. Reap MCP, kill session background tasks,
+    // and clean up session background log files asynchronously.
+    tokio::spawn(async move {
+        let pool = jeikcode_capabilities::mcp::SessionMcpPool::global();
+        pool.retire_session(&working_dir, &id_for_cleanup).await;
+        pool.retire_session_id(&id_for_cleanup).await;
+
+        // Cascade terminate all background services owned by this session
+        jeikcode_capabilities::tools::task::cancel_subagents_for_session(&id_for_cleanup);
+        jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&id_for_cleanup);
+
+        // Delete all ephemeral log files matching jeikcode-back-{session_id}-*.log
+        jeikcode_capabilities::tools::cleanup_session_logs(&id_for_cleanup).await;
+
+        // Release session-scoped approval mode override
+        crate::live_api::live_clear_session_approval_mode(&id_for_cleanup);
+
+        // Clean up active chat registry state (session seq, terminal frames, standby watchers)
+        active_chats_cleanup.clear_session(&id_for_cleanup).await;
+    });
+}
+
 /// Delete one inactive session aggregate.
 ///
 /// Keep the typed storage error in the anyhow chain: the HTTP boundary must
@@ -11984,6 +12363,7 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
 /// `io::Error::other` made that distinction impossible.
 fn delete_session_file(project_hash: &str, session_id: &str) -> anyhow::Result<()> {
     crate::legacy_convert::delete_catalog_session_in_project(project_hash, session_id)?;
+    sidebar_projects::remove_pinned_session(session_id);
     // 跨实例增量：删行 + 让客户端丢弃该 id 的本地缓存。
     publish_global(GlobalWireEvent::SessionDeleted {
         session_id: session_id.to_string(),
@@ -12078,10 +12458,25 @@ fn repair_session_file(
 ) -> Result<RepairSessionResponse, RepairSessionFailure> {
     let manager =
         NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(project_hash));
-    repair_session_with_manager(&manager, session_id, apply).map_err(|error| RepairSessionFailure {
-        transcript: transcript_state(&manager, session_id),
-        error,
-    })
+    let response = repair_session_with_manager(&manager, session_id, apply).map_err(|error| {
+        RepairSessionFailure {
+            transcript: transcript_state(&manager, session_id),
+            error,
+        }
+    })?;
+    if response.applied {
+        invalidate_display_log_cache(session_id);
+        if let Ok(snap) = manager.load_snapshot(session_id) {
+            publish_global(GlobalWireEvent::SessionMutated {
+                session_id: session_id.to_string(),
+                revision: snap.cache_epoch,
+            });
+        }
+        publish_global(GlobalWireEvent::DisplayAppended {
+            session_id: session_id.to_string(),
+        });
+    }
+    Ok(response)
 }
 
 #[derive(Debug)]
@@ -12290,36 +12685,8 @@ async fn delete_session(
             )
             .into_response();
         }
-        // ViewBinding (WebUI/TUI 正在看哪个会话) is not ownership. Release the
-        // idle execution runtime or registry runner that actually holds the
-        // lease. Active turns stay fail-closed as SESSION_IN_USE.
-        match crate::native_live::release_idle_session_for_delete(&id).await {
-            Ok(()) => {}
-            Err(crate::live_hub::HubError::ActiveTurn) => {
-                return delete_session_api_error(
-                    StatusCode::CONFLICT,
-                    "SESSION_IN_USE",
-                    "This session has an active turn. Stop it, then try again.",
-                )
-                .into_response();
-            }
-            Err(crate::live_hub::HubError::StaleBinding)
-            | Err(crate::live_hub::HubError::RuntimeGenerationChanged { .. })
-            | Err(crate::live_hub::HubError::Unbound) => {}
-            Err(error) => {
-                tracing::warn!(
-                    project_bucket = %hash,
-                    session_id = %id,
-                    error = ?error,
-                    "failed to release current session before delete"
-                );
-                return delete_session_api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "DELETE_FAILED",
-                    "Failed to release the current session before deleting it.",
-                )
-                .into_response();
-            }
+        if let Err(resp) = release_session_for_delete_or_error(&hash, &id).await {
+            return resp;
         }
 
         let delete_hash = hash.clone();
@@ -12329,35 +12696,7 @@ async fn delete_session(
                 .await;
         match deleted {
             Ok(Ok(())) => {
-                // Global sidecars are session-id keyed and are not under the
-                // project bucket; delete them with the session.
-                jeikcode_capabilities::session::inputs::clear_global(&id);
-                jeikcode_capabilities::session::partial::clear_global(&id);
-                let working_dir = state_clone.project.read().await.working_dir.clone();
-                let id_for_cleanup = id.clone();
-                let active_chats_cleanup = state_clone.active_chats.clone();
-                // Session files are already gone. Reap MCP, kill session background tasks,
-                // and clean up session background log files asynchronously.
-                tokio::spawn(async move {
-                    let pool = jeikcode_capabilities::mcp::SessionMcpPool::global();
-                    pool.retire_session(&working_dir, &id_for_cleanup).await;
-                    pool.retire_session_id(&id_for_cleanup).await;
-
-                    // Cascade terminate all background services owned by this session
-                    jeikcode_capabilities::tools::task::cancel_subagents_for_session(
-                        &id_for_cleanup,
-                    );
-                    jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&id_for_cleanup);
-
-                    // Delete all ephemeral log files matching jeikcode-back-{session_id}-*.log
-                    jeikcode_capabilities::tools::cleanup_session_logs(&id_for_cleanup).await;
-
-                    // Release session-scoped approval mode override
-                    crate::live_api::live_clear_session_approval_mode(&id_for_cleanup);
-
-                    // Clean up active chat registry state (session seq, terminal frames, standby watchers)
-                    active_chats_cleanup.clear_session(&id_for_cleanup).await;
-                });
+                cleanup_deleted_session_sidecars(&state_clone, &id).await;
                 state_clone.telemetry.track(Event::UseCommand {
                     type_: "delete_session".into(),
                     success: Some(true),
@@ -12511,6 +12850,13 @@ pub struct ForkSessionRequest {
     pub inclusive: Option<bool>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub exclude_active_reply: Option<bool>,
+    /// 分叉动作模式：`"copy"`（默认，保留原会话）或 `"move"`（迁移后删除并清理原会话）。
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Response for a forked session
@@ -12526,6 +12872,73 @@ pub struct ForkSessionResponse {
     pub message_count: u32,
     pub turn_count: u32,
     pub created_at: u64,
+    /// 服务端是否已删除并清理源会话（`mode == "move"` 成功时为 `true`）。
+    #[serde(default)]
+    pub source_deleted: bool,
+}
+
+/// 判定目标消息 id 是否属于“尚未写入 canonical snapshot 的最新尾部用户提问”。
+///
+/// 只有当目标确实排在 `snapshot.messages` 所有存续消息之后（早停 / 尚未落盘尾部），
+/// 才允许 `truncate_session(inclusive=false)` 在不改动 snapshot 的前提下清理尾部 display/inputs；
+/// 若目标早于任意存续快照消息（即已被上下文压缩移出 snapshot 的历史消息），返回 `false`，
+/// 强制 fail-closed，彻底杜绝“假截断 snapshot + 真截断 display.jsonl”导致的双账本分裂与历史销毁。
+fn is_unpersisted_tail_prompt(
+    manager: &NativeSessionManager,
+    session_id: &str,
+    snapshot_messages: &[jeikcode_kernel::message::Message],
+    target_id: &str,
+) -> bool {
+    let target_id = target_id.trim();
+    if target_id.is_empty() {
+        return false;
+    }
+    let surviving_ids: std::collections::HashSet<&str> = snapshot_messages
+        .iter()
+        .filter_map(|message| message.id.as_deref())
+        .collect();
+    if let Some((_meta, records)) = manager.read_display(session_id).ok().flatten() {
+        if let Some(target_pos) = records
+            .iter()
+            .position(|record| record.id.as_deref() == Some(target_id))
+        {
+            if !records[target_pos].role.eq_ignore_ascii_case("user") {
+                return false;
+            }
+            let last_snap_pos = records.iter().rposition(|record| {
+                record
+                    .id
+                    .as_deref()
+                    .is_some_and(|rid| surviving_ids.contains(rid))
+            });
+            return last_snap_pos.map_or(true, |last| target_pos > last);
+        }
+    }
+    jeikcode_capabilities::session::inputs::list_global(session_id)
+        .into_iter()
+        .any(|input| {
+            input.id == target_id && input.status == "admitted" && input.delivery != "steer"
+        })
+}
+
+/// 判定目标消息 id 是否仍存在于展示账本中（说明它属于已被压缩移出工作集的历史消息）。
+fn target_compacted_in_display(
+    manager: &NativeSessionManager,
+    session_id: &str,
+    target_id: Option<&str>,
+) -> bool {
+    let Some(tid) = target_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    manager
+        .read_display(session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|(_meta, records)| {
+            records
+                .iter()
+                .any(|record| record.id.as_deref() == Some(tid))
+        })
 }
 
 fn resolve_target_message_index(
@@ -12779,28 +13192,34 @@ async fn patch_session_message(
             req.expected_role.as_deref(),
             req.expected_message_id.as_deref(),
         );
-        let real_index = match target_idx {
-            Some(idx) => idx,
-            None => {
-                if req.expected_role.as_deref() == Some("user") || req.expected_message_id.is_some() {
-                    let mut user_msg = jeikcode_kernel::message::Message::user(req.expected_text.as_deref().unwrap_or(""));
-                    user_msg.id = req.expected_message_id.clone();
-                    snapshot.messages.push(user_msg);
-                    snapshot.messages.len() - 1
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "message not found" })),
-                    )
+        let Some(real_index) = target_idx else {
+            // 严禁在 snapshot 中找不到目标时往末尾伪造假消息：若目标仍在 display.jsonl 中，
+            // 说明它已被上下文压缩移出工作集，必须 fail-closed 保护历史数据完整性。
+            if target_compacted_in_display(&manager, &id, req.expected_message_id.as_deref()) {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "compacted": true,
+                        "error": "target message was compacted out of context"
+                    })),
+                )
                     .into_response();
-                }
             }
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "success": false, "error": "message not found" })),
+            )
+                .into_response();
         };
         let display_target_id = snapshot.messages[real_index]
             .id
             .clone()
             .or_else(|| req.expected_message_id.clone());
         snapshot.messages[real_index].text = req.text.clone();
+        if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::User {
+            snapshot.messages[real_index].display_text = Some(req.text.clone());
+        }
         if let Some(imgs) = req.images.as_ref() {
             snapshot.messages[real_index].images = imgs
                 .iter()
@@ -12907,6 +13326,8 @@ async fn patch_session_message(
         if !rewritten {
             let _ = manager.invalidate_display(&id);
         }
+        invalidate_display_log_cache(&id);
+        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -12934,6 +13355,7 @@ async fn patch_session_message(
             session_id: id.clone(),
             revision: snapshot.cache_epoch,
         });
+        publish_session_upsert_in_bucket(&bucket, &id);
 
         (
             StatusCode::OK,
@@ -13121,6 +13543,8 @@ async fn delete_session_message(
         if !rewritten {
             let _ = manager.invalidate_display(&id);
         }
+        invalidate_display_log_cache(&id);
+        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -13146,6 +13570,7 @@ async fn delete_session_message(
             session_id: id.clone(),
             revision: snapshot.cache_epoch,
         });
+        publish_session_upsert_in_bucket(&bucket, &id);
 
         (
             StatusCode::OK,
@@ -13212,34 +13637,48 @@ async fn truncate_session(
             req.expected_role.as_deref(),
             req.target_message_id.as_deref(),
         );
-        let real_index = match target_idx {
-            Some(idx) => idx,
-            None => {
-                if req.expected_role.as_deref() == Some("user") || req.target_message_id.is_some() {
-                    let mut user_msg = jeikcode_kernel::message::Message::user(req.expected_text.as_deref().unwrap_or(""));
-                    user_msg.id = req.target_message_id.clone();
-                    snapshot.messages.push(user_msg);
-                    snapshot.messages.len() - 1
+        let (real_index, display_target_id, keep_count) = match target_idx {
+            Some(idx) => {
+                let display_id = snapshot.messages[idx]
+                    .id
+                    .clone()
+                    .or_else(|| req.target_message_id.clone());
+                let keep = if req.inclusive.unwrap_or(false) {
+                    (idx + 1).min(snapshot.messages.len())
                 } else {
+                    idx.min(snapshot.messages.len())
+                };
+                (Some(idx), display_id, keep)
+            }
+            None => {
+                // 仅允许对“尚未落盘 snapshot 的最新尾部用户提问”做排他回滚（早停 / Esc 撤回场景）；
+                // 已被压缩移出 snapshot 的历史消息严禁伪造尾插或单独截断 display.jsonl，
+                // 必须直接返回 `notFound: true` 保护 `snapshot` 与 `display.jsonl` 强一致。
+                let can_clean_unpersisted_tail = !req.inclusive.unwrap_or(false)
+                    && req.target_message_id.as_deref().is_some_and(|tid| {
+                        is_unpersisted_tail_prompt(&manager, &id, &snapshot.messages, tid)
+                    });
+                if !can_clean_unpersisted_tail {
+                    let compacted = target_compacted_in_display(
+                        &manager,
+                        &id,
+                        req.target_message_id.as_deref(),
+                    );
                     return (
                         StatusCode::OK,
-                        Json(serde_json::json!({ "success": true, "notFound": true })),
+                        Json(serde_json::json!({
+                            "success": true,
+                            "notFound": true,
+                            "compacted": compacted
+                        })),
                     )
-                    .into_response();
+                        .into_response();
                 }
+                (None, req.target_message_id.clone(), snapshot.messages.len())
             }
         };
 
-        let display_target_id = snapshot.messages[real_index]
-            .id
-            .clone()
-            .or_else(|| req.target_message_id.clone());
-        let keep_count = if req.inclusive.unwrap_or(false) {
-            (real_index + 1).min(snapshot.messages.len())
-        } else {
-            real_index.min(snapshot.messages.len())
-        };
-
+        let _ = real_index;
         snapshot.messages.truncate(keep_count);
         let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
         let (turn_c, req_c) =
@@ -13304,6 +13743,8 @@ async fn truncate_session(
         if !rewritten {
             let _ = manager.invalidate_display(&id);
         }
+        invalidate_display_log_cache(&id);
+        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -13329,6 +13770,7 @@ async fn truncate_session(
             session_id: id.clone(),
             revision: snapshot.cache_epoch,
         });
+        publish_session_upsert_in_bucket(&bucket, &id);
 
         (
             StatusCode::OK,
@@ -13393,39 +13835,203 @@ async fn fork_session(
                 .into_response();
         };
 
-        let target_message_count = req.target_index.map(|target_index| {
-            if let Some(real_index) = resolve_target_message_index(
+        let has_explicit_target = req.target_index.is_some()
+            || req
+                .target_message_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+        let target_message_count = if has_explicit_target {
+            let target_index = req.target_index.unwrap_or(0);
+            let inclusive = req.inclusive.unwrap_or(true);
+            let Some(real_index) = resolve_target_message_index(
                 &source.snapshot.messages,
                 target_index,
                 req.expected_text.as_deref(),
                 req.expected_role.as_deref(),
                 req.target_message_id.as_deref(),
-            ) {
-                if req.inclusive.unwrap_or(true) {
-                    (real_index + 1).min(source.snapshot.messages.len())
-                } else {
-                    real_index.min(source.snapshot.messages.len())
-                }
-            } else {
-                target_index.min(source.snapshot.messages.len())
-            }
-        });
-
-        let new_id = uuid::Uuid::new_v4().to_string();
-        let now = jeikcode_capabilities::session::now_ms();
-        let (mut forked, _lease) =
-            match manager.fork_native_session_at(&source_id, &new_id, target_message_count, now) {
-                Ok(res) => res,
-                Err(e) => {
+            ) else {
+                // 与 patch/truncate 共用严格 fail-closed 契约：显式目标在工作集 snapshot 中找不到时，
+                // 绝不做模糊重写或按 display 坐标硬截断（避免压缩/陈旧视图截到错误回合）。
+                if target_compacted_in_display(&manager, &source_id, req.target_message_id.as_deref()) {
                     return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "success": false,
+                            "compacted": true,
+                            "error": "target message was compacted out of context"
+                        })),
                     )
                         .into_response();
                 }
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "success": false, "error": "target message not found" })),
+                )
+                    .into_response();
+            };
+            Some(if inclusive {
+                (real_index + 1).min(source.snapshot.messages.len())
+            } else {
+                real_index.min(source.snapshot.messages.len())
+            })
+        } else {
+            None
+        };
+
+        let resolved_target_dir = req
+            .working_dir
+            .as_ref()
+            .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(p))
+            .map(|p| normalize_working_dir_case(p))
+            .filter(|p| !p.as_os_str().is_empty());
+
+        if let Some(target_dir) = resolved_target_dir.as_ref() {
+            if !target_dir.is_dir() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "error": format!("Working directory does not exist: {}", target_dir.display()),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+
+        let (dest_project_hash, dest_manager, target_wd_str) =
+            if let Some(target_dir) = resolved_target_dir.as_ref() {
+                let target_hash = project_bucket_for_path_in_root(&sessions_root, target_dir);
+                let mgr = NativeSessionManager::with_root(sessions_root.join(&target_hash));
+                (
+                    target_hash,
+                    mgr,
+                    Some(target_dir.to_string_lossy().to_string()),
+                )
+            } else {
+                (
+                    project_hash.clone(),
+                    NativeSessionManager::with_root(sessions_root.join(&project_hash)),
+                    None,
+                )
             };
 
+        let is_move = req
+            .mode
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| m.eq_ignore_ascii_case("move"));
+
+        if is_move {
+            // 移动会话前先校验并释放源会话空闲句柄；若仍有活跃回合则 fail-closed 返回 409，避免克隆出孤儿副本。
+            if let Err(err_resp) =
+                release_session_for_delete_or_error(&project_hash, &source_id).await
+            {
+                return err_resp;
+            }
+        }
+
+        let custom_messages = if req.target_index.is_none()
+            && req.target_message_id.is_none()
+            && req.exclude_active_reply.unwrap_or(false)
+        {
+            use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
+
+            let (active_running, admitted_user) = state_clone
+                .active_chats
+                .active_running_user_for_session(&source_id)
+                .await;
+            let runtime_running = SessionRuntimeRegistry::global()
+                .lookup(&source_id)
+                .is_some_and(|r| {
+                    matches!(
+                        r.activity,
+                        RuntimeActivity::Starting
+                            | RuntimeActivity::Running
+                            | RuntimeActivity::WaitingApproval
+                            | RuntimeActivity::WaitingUserInput
+                            | RuntimeActivity::Reconfiguring
+                    )
+                });
+            let mut working_source = source.clone();
+            manager.overlay_inflight_for_display(&source_id, &mut working_source);
+            Some(select_sidebar_fork_messages(
+                working_source.snapshot.messages,
+                active_running || runtime_running,
+                admitted_user.as_ref(),
+            ))
+        } else {
+            None
+        };
+
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let now = jeikcode_capabilities::session::now_ms();
+        let (mut forked, lease) = match manager.fork_native_session_with_messages_into(
+            &dest_manager,
+            &source_id,
+            &new_id,
+            custom_messages,
+            target_message_count,
+            target_wd_str.as_deref(),
+            now,
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+
+        let source_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(
+            std::path::Path::new(&source.meta.working_dir),
+        );
+        let dest_dir = resolved_target_dir.unwrap_or_else(|| {
+            jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(
+                &forked.meta.working_dir,
+            ))
+        });
+        let dir_changed = jeikcode_capabilities::pathnorm::path_case_key(&source_dir)
+            != jeikcode_capabilities::pathnorm::path_case_key(&dest_dir);
+        let cfg = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .map(|s| s.config)
+            .unwrap_or_else(|_| Config::load(&Config::default_path()).unwrap_or_default());
+        let model_selection = forked
+            .meta
+            .preferred_model
+            .as_deref()
+            .filter(|s| cfg.selection_exists(s))
+            .map(str::to_string)
+            .or_else(|| cfg.effective_model_selection());
+        let model_name = model_selection
+            .as_deref()
+            .and_then(|sel| cfg.provider_config_for_selection(sel))
+            .map(|p| p.model.clone())
+            .unwrap_or_default();
+        let plugin_skill_dirs = crate::gather_plugin_skill_dirs_for(&dest_dir);
+        let dest_mcp_registry = state_clone.mcp_pool.cached_registry(&dest_dir).await;
+        jeikcode_coding::reconcile_forked_snapshot_for_workspace(
+            &mut forked.snapshot,
+            &dest_dir,
+            &new_id,
+            dir_changed,
+            &model_name,
+            cfg.language,
+            cfg.tools.todo.enabled,
+            &plugin_skill_dirs,
+            dest_mcp_registry.as_ref(),
+            None,
+        )
+        .await;
+
         forked.meta.updated_at = now.saturating_add(1);
+        forked.meta.message_count = u32::try_from(forked.snapshot.messages.len()).unwrap_or(0);
+        // 用户通过 /fork 创建的是独立对话分支，不得被自动恢复分叉的侧栏折叠或 GC 清理隐藏。
+        if let Some(ref mut fork_info) = forked.meta.fork_info {
+            fork_info.independent = true;
+        }
         // A fork is a new manual conversation. It must never steal the source
         // session's protocol key (or its protocol origin), otherwise a later
         // `/v1/*` request could resume the fork instead of the original.
@@ -13440,9 +14046,90 @@ async fn fork_session(
             forked.meta.name = title.to_string();
             forked.meta.user_renamed = true;
         }
-        let _ = manager.write_meta(&forked.meta);
+        let next_meta = forked.meta.clone();
+        let write_res = dest_manager.commit_native_runtime_mutation(
+            &lease,
+            &forked.snapshot,
+            |_, meta, _| {
+                *meta = next_meta;
+                Ok(())
+            },
+        );
+        drop(lease);
+        if let Err(e) = write_res {
+            let rollback_hash = dest_project_hash.clone();
+            let rollback_id = new_id.clone();
+            let _ = spawn_blocking_isolated(move || {
+                crate::legacy_convert::delete_catalog_session_in_project(
+                    &rollback_hash,
+                    &rollback_id,
+                )
+            })
+            .await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        if is_move {
 
-        if let Some(session) = session_row_wire_in_bucket(&project_hash, &new_id) {
+            let delete_hash = project_hash.clone();
+            let delete_id = source_id.clone();
+            let pin_dest_id = new_id.clone();
+            let deleted = spawn_blocking_isolated(move || -> anyhow::Result<bool> {
+                let source_was_pinned = sidebar_projects::is_session_pinned(&delete_id);
+                delete_session_file(&delete_hash, &delete_id)?;
+                if source_was_pinned {
+                    sidebar_projects::set_session_pinned_and_publish(&pin_dest_id, true);
+                }
+                Ok(true)
+            })
+            .await;
+
+            match deleted {
+                Ok(Ok(_)) => {
+                    cleanup_deleted_session_sidecars(&state_clone, &source_id).await;
+                }
+                Ok(Err(e)) => {
+                    let rollback_hash = dest_project_hash.clone();
+                    let rollback_id = new_id.clone();
+                    let _ = spawn_blocking_isolated(move || {
+                        crate::legacy_convert::delete_catalog_session_in_project(
+                            &rollback_hash,
+                            &rollback_id,
+                        )
+                    })
+                    .await;
+                    return classify_delete_session_error(&e).into_response();
+                }
+                Err(error) => {
+                    let rollback_hash = dest_project_hash.clone();
+                    let rollback_id = new_id.clone();
+                    let _ = spawn_blocking_isolated(move || {
+                        crate::legacy_convert::delete_catalog_session_in_project(
+                            &rollback_hash,
+                            &rollback_id,
+                        )
+                    })
+                    .await;
+                    tracing::error!(
+                        project_bucket = %project_hash,
+                        session_id = %source_id,
+                        error = %error,
+                        "session move source delete task failed"
+                    );
+                    return delete_session_api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "DELETE_FAILED",
+                        "Failed to remove the source session after moving it.",
+                    )
+                    .into_response();
+                }
+            }
+        }
+
+        if let Some(session) = session_row_wire_in_bucket(&dest_project_hash, &new_id) {
             publish_global(GlobalWireEvent::SessionUpsert { session });
         }
 
@@ -13466,16 +14153,86 @@ async fn fork_session(
             name: forked.meta.name,
             parent_id: source_id,
             root_id,
-            working_dir: PathBuf::from(&forked.meta.working_dir),
-            project_hash,
+            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                std::path::Path::new(&forked.meta.working_dir),
+            ),
+            project_hash: dest_project_hash,
             message_count: forked.meta.message_count,
             turn_count: forked.meta.turn_count,
             created_at: u64::try_from(forked.meta.created_at.max(0)).unwrap_or(0) / 1_000,
+            source_deleted: is_move,
         };
 
         (StatusCode::OK, Json(response)).into_response()
     })
     .await
+}
+
+/// 侧栏“复制或移动”默认截断点选择：
+/// - 模型正在回复时，截断到当前正在回复的上一条真实用户提问，排除中间思考与工具调用；
+/// - 会话空闲时，截断到最后一条真实用户提问或模型最终文本回答，排除尾部的未终结中间过程。
+fn select_sidebar_fork_messages(
+    mut msgs: Vec<jeikcode_kernel::message::Message>,
+    is_replying: bool,
+    admitted_user: Option<&AdmittedUser>,
+) -> Vec<jeikcode_kernel::message::Message> {
+    use jeikcode_kernel::message::{ImageContent, Message, Role};
+
+    let is_real_user = |m: &Message| -> bool {
+        m.role == Role::User
+            && !m.synthetic
+            && !jeikcode_capabilities::reminder::is_system_reminder(&m.text)
+    };
+    if is_replying {
+        if let Some(admitted) = admitted_user {
+            let already_in_msgs = admitted
+                .client_input_id
+                .as_deref()
+                .is_some_and(|cid| msgs.iter().any(|m| m.id.as_deref() == Some(cid)))
+                || msgs.iter().rposition(&is_real_user).is_some_and(|uidx| {
+                    !msgs[uidx + 1..].iter().any(|m| {
+                        m.role == Role::Assistant
+                            && m.tool_calls.is_empty()
+                            && !m.text.trim().is_empty()
+                    })
+                });
+            if !already_in_msgs {
+                let mut user_msg = if admitted.images.is_empty() {
+                    Message::user(admitted.content.clone())
+                } else {
+                    Message::user_with_images(
+                        admitted.content.clone(),
+                        admitted
+                            .images
+                            .iter()
+                            .map(|i| ImageContent {
+                                media_type: i.media_type.clone(),
+                                data: i.data.clone(),
+                            })
+                            .collect(),
+                    )
+                };
+                user_msg.id = admitted.client_input_id.clone();
+                user_msg.created_at_ms = admitted.created_at.unwrap_or(0);
+                msgs.push(user_msg);
+            }
+        }
+        if let Some(last_user_idx) = msgs.iter().rposition(&is_real_user) {
+            msgs.truncate(last_user_idx + 1);
+        } else {
+            msgs.clear();
+        }
+    } else if let Some(last_stable_idx) = msgs.iter().rposition(|m| {
+        !m.synthetic
+            && m.internal_origin.is_none()
+            && (is_real_user(m)
+                || (m.role == Role::Assistant
+                    && m.tool_calls.is_empty()
+                    && !m.text.trim().is_empty()))
+    }) {
+        msgs.truncate(last_stable_idx + 1);
+    }
+    msgs
 }
 
 /// POST /sessions/:id/fork - Fork (branch) a session by id across projects
@@ -13499,12 +14256,15 @@ async fn fork_session_by_id(
 pub struct ModelInfo {
     /// Selection id (config key / alias). Often `account/alias`.
     pub provider: String,
+    /// Optional user-facing model display name (kept distinct from selection id when cross-account duplicates exist).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// Wire model identifier sent to the upstream API.
     pub model: String,
     /// Parent provider-account id when this row comes from `[models.*]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// Provider type (claude, openai, ollama)
+    /// Provider type (chat-completions, responses, anthropic, gemini)
     pub provider_type: String,
     /// Whether this is the default provider
     pub is_default: bool,
@@ -13527,6 +14287,12 @@ pub struct ModelInfo {
     /// Model's configured max output tokens cap, if set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<usize>,
+    /// 最近活跃时间戳（毫秒，未记录时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<i64>,
+    /// 最近添加时间戳（毫秒，未记录时省略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 /// Build the `/models` list from the UNIFIED model catalog (`logical_models`)
@@ -13537,13 +14303,17 @@ pub struct ModelInfo {
 fn models_from_config(config: &Config) -> Vec<ModelInfo> {
     let default_selection = config.effective_model_selection().unwrap_or_default();
     let logical_models = config.logical_models();
-    let mut ids: Vec<String> = logical_models.keys().cloned().collect();
-    ids.sort();
-    ids.iter()
+    let activity = crate::provider_activity::snapshot();
+    let mut models: Vec<ModelInfo> = logical_models
+        .keys()
         .filter_map(|id| {
-            let account = logical_models.get(id).map(|m| m.account.clone());
+            let model_entry = logical_models.get(id);
+            let account = model_entry.map(|m| m.account.clone());
+            let display_name = model_entry.and_then(|m| m.display_name.clone());
+            let (last_used_at, created_at) = crate::provider_activity::model_times(&activity, id);
             config.provider_config_for_selection(id).map(|p| ModelInfo {
                 provider: id.clone(),
+                display_name,
                 model: p.model.clone(),
                 account,
                 provider_type: p.provider_type.clone(),
@@ -13559,9 +14329,24 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
                 context_window: Some(p.context_window).filter(|w| *w > 0),
                 thinking_budget: p.thinking_budget,
                 max_tokens: p.max_tokens,
+                last_used_at,
+                created_at,
             })
         })
-        .collect()
+        .collect();
+    models.sort_by(|a, b| {
+        crate::provider_activity::compare_activity_order(
+            a.is_default,
+            a.last_used_at,
+            a.created_at,
+            a.display_name.as_deref().unwrap_or(&a.provider),
+            b.is_default,
+            b.last_used_at,
+            b.created_at,
+            b.display_name.as_deref().unwrap_or(&b.provider),
+        )
+    });
+    models
 }
 
 /// GET /models - List all selectable models from the unified catalog.
@@ -13624,17 +14409,20 @@ pub fn resolve_chat_provider(
         return Ok((requested, provider));
     }
 
-    // Public id: first '/' splits account from wire model (wire may itself contain '/').
-    if let Some((account, model)) = requested.split_once('/') {
-        let account = account.trim();
-        let model = model.trim();
-        if !account.is_empty() && !model.is_empty() {
-            let mut entries: Vec<(String, _)> = config.logical_models().into_iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (id, profile) in entries {
+    // Public id: `account/wire_model` where either `account` or `wire_model` may contain '/'.
+    if requested.contains('/') {
+        let mut entries: Vec<(String, _)> = config.logical_models().into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (slash_idx, _) in requested.match_indices('/') {
+            let account = requested[..slash_idx].trim();
+            let model = requested[slash_idx + 1..].trim();
+            if account.is_empty() || model.is_empty() {
+                continue;
+            }
+            for (id, profile) in &entries {
                 if profile.account == account && profile.model == model {
-                    if let Some(provider) = config.provider_config_for_selection(&id) {
-                        return Ok((id, provider));
+                    if let Some(provider) = config.provider_config_for_selection(id) {
+                        return Ok((id.clone(), provider));
                     }
                 }
             }
@@ -13951,6 +14739,10 @@ pub enum ChatEvent {
         /// tail of turn N+1's answer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        /// 本回合内已完整结算的终态系统通知精确 `event_id`（供前端按精确 ID 去重，
+        /// 替代文案包含与 `eventId` 前缀猜测）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        explained_by_event_id: Option<String>,
     },
     /// A tool requires user approval. The browser must POST the decision back
     /// to `/chat/permission`, correlated by `session_id` and `approval_id`.
@@ -13984,6 +14776,10 @@ pub enum ChatEvent {
         /// own turn instead of the newest assistant bubble.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        /// 若同回合已通过已结算的 Error `SystemNotice` 呈现过该故障，则携带其精确 `event_id`，
+        /// 供前端按精确 ID 去重而不依赖文本比对。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
     },
     /// Non-fatal advisory (e.g. "conversation compacted"). A distinct severity from
     /// `Error` so clients render a muted notice instead of a red error.
@@ -14826,6 +15622,7 @@ mod chat_event_type_tests {
                     text: "next instruction".into(),
                     images: Vec::new(),
                     message_id: Some("m-steer-1".into()),
+                    display_text: None,
                 }],
             },
             "test-session",
@@ -15079,6 +15876,64 @@ mod chat_event_type_tests {
                 message_id: Some(anchor),
                 ..
             }] if anchor == "m-error-anchor"
+        ));
+    }
+
+    #[test]
+    fn terminal_done_carries_exact_explained_by_event_id_without_prefix_or_text_heuristics() {
+        let mut projector = ChatRuntimeProjector::default();
+        let _ = projector.project_runtime(
+            jeikcode_coding::CodingRuntimeEvent::Agent(
+                jeikcode_kernel::event::AgentEvent::AssistantMessage {
+                    message_id: "m-round-3".into(),
+                },
+            ),
+            "session-1",
+        );
+        let notice_events = projector.project_runtime(
+            jeikcode_coding::CodingRuntimeEvent::Agent(
+                jeikcode_kernel::event::AgentEvent::SystemNotice(
+                    jeikcode_kernel::event::SystemNotice {
+                        event_id: "custom-opaque-notice-id-42".into(),
+                        part_id: "custom-opaque-notice-id-42:1:notice".into(),
+                        kind: jeikcode_kernel::event::NoticeKind::Warning,
+                        severity: jeikcode_kernel::event::NoticeSeverity::Warning,
+                        status: jeikcode_kernel::event::NoticeStatus::Settled,
+                        revision: 1,
+                        text: "localized warning".into(),
+                        anchor_message_id: Some("m-round-3".into()),
+                        anchor_part_id: None,
+                        turn_id: Some(3),
+                        persist: true,
+                    },
+                ),
+            ),
+            "session-1",
+        );
+        assert_eq!(notice_events.len(), 1);
+        let done = projector.project_runtime(
+            jeikcode_coding::CodingRuntimeEvent::TurnFinished(
+                jeikcode_coding::TurnCompletion::Completed {
+                    turn_id: 3,
+                    reason: jeikcode_kernel::event::StopReason::MaxRounds,
+                    snapshot: std::sync::Arc::new(jeikcode_kernel::message::SessionSnapshot::new(
+                        Vec::new(),
+                    )),
+                    stats: jeikcode_coding::RuntimeTurnStats::default(),
+                },
+            ),
+            "session-1",
+        );
+        assert!(matches!(
+            done.as_slice(),
+            [ChatEvent::Done {
+                stop_reason: Some(reason),
+                explained_by_event_id: Some(eid),
+                message_id: Some(anchor),
+                ..
+            }] if reason == "max_rounds"
+                && eid == "custom-opaque-notice-id-42"
+                && anchor == "m-round-3"
         ));
     }
 
@@ -15958,8 +16813,10 @@ struct ChatRuntimeProjector {
     partial_last_save: Option<std::time::Instant>,
     partial_bytes_since_save: usize,
     partial_tools: Vec<jeikcode_capabilities::session::PartialToolCall>,
-    /// 最近一次已通过 `SystemNotice` 收口终态错误的文本，避免伴随 `Agent::Error` 重复成卡。
-    last_settled_error_notice_text: Option<String>,
+    /// 本轮已通过 `SystemNotice` 收口终态错误的精确 `event_id`，用于按身份抑制伴随 `Agent::Error` 重复成卡。
+    last_settled_error_notice_id: Option<String>,
+    /// 本回合已结算的终态说明通知精确 `event_id`，随 `ChatEvent::Done` 下发供前端按 ID 精确去重。
+    last_settled_terminal_notice_id: Option<String>,
     pending_rate_limit_notice: Option<(String, Option<String>)>,
 }
 
@@ -15989,7 +16846,8 @@ impl Default for ChatRuntimeProjector {
             partial_last_save: None,
             partial_bytes_since_save: 0,
             partial_tools: Vec::new(),
-            last_settled_error_notice_text: None,
+            last_settled_error_notice_id: None,
+            last_settled_terminal_notice_id: None,
             pending_rate_limit_notice: None,
         }
     }
@@ -16009,23 +16867,32 @@ pub(crate) fn ensure_v4_display_for_session(
         .map(|stat| stat.turn_id)
         .max()
         .unwrap_or(0);
-    let already_valid = manager
-        .read_display(&loaded.meta.id)
-        .ok()
-        .flatten()
-        .is_some_and(|(meta, records)| {
-            matches!(meta.v, 4 | jeikcode_capabilities::session::DISPLAY_VERSION)
-                && meta.complete
-                && v4_display_covers_completed_user_turns(
+    if let Some((meta, records)) = manager.read_display(&loaded.meta.id).ok().flatten() {
+        let covered = meta.complete
+            && if matches!(meta.v, 4 | jeikcode_capabilities::session::DISPLAY_VERSION) {
+                v4_display_covers_completed_user_turns(
                     &meta,
                     &display_record_ids(&records),
                     &loaded.snapshot.messages,
                     &loaded.meta.turn_stats,
                     snapshot_last_turn,
                 )
-        });
-    if already_valid {
-        return;
+            } else {
+                meta.last_turn_id >= snapshot_last_turn
+                    && display_covers_completed_user_rows(
+                        &records,
+                        &loaded.snapshot.messages,
+                        &loaded.meta.turn_stats,
+                        snapshot_last_turn,
+                    )
+            };
+        if covered {
+            // 若盘面仍是 v2/v3/v4，先就地升版至 v5 并重建索引，避免后续通知被拒或压缩重建丢历史。
+            if meta.v != jeikcode_capabilities::session::DISPLAY_VERSION {
+                let _ = manager.ensure_display_index(&loaded.meta.id);
+            }
+            return;
+        }
     }
     let view = crate::legacy_convert::CatalogSessionView {
         snapshot: loaded.snapshot.clone(),
@@ -16039,6 +16906,24 @@ pub(crate) fn ensure_v4_display_for_session(
         return;
     }
     mint_legacy_message_ids(&mut messages);
+    if let Some(anchor) = messages.iter().position(is_compaction_anchor_message) {
+        if let Ok(turns) = manager.read_transcript_turns(&loaded.meta.id) {
+            let boundary = messages[anchor + 1..]
+                .iter()
+                .find(|message| message.role.eq_ignore_ascii_case("user") && !message.synthetic);
+            let inputs = jeikcode_capabilities::session::inputs::list_global(&loaded.meta.id);
+            let prefix = display_prefix_from_transcript_with_inputs(
+                &turns,
+                &inputs,
+                std::path::Path::new(&loaded.meta.working_dir),
+                boundary.and_then(|message| message.created_at),
+                boundary.map(|message| message.content.as_str()),
+            );
+            messages = splice_compacted_display(messages, prefix);
+            propagate_contiguous_turn_ids(&mut messages);
+            stamp_turn_elapsed_on_last_assistants(&mut messages, &loaded.meta.turn_stats);
+        }
+    }
     let records: Vec<_> = messages
         .iter()
         .enumerate()
@@ -16322,6 +17207,7 @@ impl ChatRuntimeProjector {
                     ChatEvent::Error {
                         message: format!("compact failed: {error}"),
                         message_id: self.notice_anchor(),
+                        event_id: None,
                     },
                     ChatEvent::SessionStatus {
                         session_id: permission_session_id.to_string(),
@@ -16362,6 +17248,13 @@ impl ChatRuntimeProjector {
                 if let Some(event) = self.finish() {
                     events.push(event);
                 }
+                let explained_by_event_id = (!matches!(
+                    reason,
+                    jeikcode_kernel::event::StopReason::Stopped
+                        | jeikcode_kernel::event::StopReason::Cancelled
+                ))
+                .then(|| self.last_settled_terminal_notice_id.clone())
+                .flatten();
                 events.push(ChatEvent::Done {
                     tokens: self.total_tokens,
                     tool_calls: self.tool_call_count,
@@ -16369,6 +17262,7 @@ impl ChatRuntimeProjector {
                     stop_reason: Some(stop_reason_wire(reason).to_string()),
                     message: self.last_error.clone(),
                     message_id: self.notice_anchor(),
+                    explained_by_event_id,
                 });
                 if reason == jeikcode_kernel::event::StopReason::Cancelled {
                     // Legacy clients still understand `stopped`; typed clients latch
@@ -16401,6 +17295,7 @@ impl ChatRuntimeProjector {
                 events.push(ChatEvent::Error {
                     message: error.message,
                     message_id: self.notice_anchor(),
+                    event_id: self.last_settled_error_notice_id.clone(),
                 });
                 events
             }
@@ -16589,6 +17484,7 @@ impl ChatRuntimeProjector {
                 self.part_seq = 0;
                 self.part_rev = 0;
                 self.last_part_kind = None;
+                self.last_settled_error_notice_id = None;
                 self.reset_partial_stream();
                 self.partial_message_id = Some(message_id);
                 Vec::new()
@@ -16606,6 +17502,8 @@ impl ChatRuntimeProjector {
                 // 否则会挂到上一轮回答底部 / 下一条 loop 下面。
                 self.current_user_message_id = Some(message_id.clone());
                 self.current_message_id = None;
+                self.last_settled_error_notice_id = None;
+                self.last_settled_terminal_notice_id = None;
                 self.note_activity();
                 // A new turn starts: the previous turn's partial must have been
                 // committed/cleared; drop any stale checkpoint.
@@ -16879,14 +17777,23 @@ impl ChatRuntimeProjector {
                 if notice.kind == jeikcode_kernel::event::NoticeKind::RateLimit {
                     // 限流由紧随其后的 Agent::RateLimited 结合 WebUI 本地化文案统一出卡，
                     // 在此暂存 event_id 与因果锚点，避免实时阶段出现两张卡。
+                    self.last_settled_terminal_notice_id = Some(notice.event_id.clone());
                     self.pending_rate_limit_notice =
                         Some((notice.event_id, notice.anchor_message_id));
                     return Vec::new();
                 }
-                if notice.status == jeikcode_kernel::event::NoticeStatus::Settled
-                    && notice.severity == jeikcode_kernel::event::NoticeSeverity::Error
-                {
-                    self.last_settled_error_notice_text = Some(notice.text.trim().to_string());
+                if notice.status == jeikcode_kernel::event::NoticeStatus::Settled {
+                    if notice.severity == jeikcode_kernel::event::NoticeSeverity::Error {
+                        self.last_settled_error_notice_id = Some(notice.event_id.clone());
+                        self.last_settled_terminal_notice_id = Some(notice.event_id.clone());
+                    } else if matches!(
+                        notice.kind,
+                        jeikcode_kernel::event::NoticeKind::Warning
+                            | jeikcode_kernel::event::NoticeKind::Timeout
+                            | jeikcode_kernel::event::NoticeKind::RateLimit
+                    ) {
+                        self.last_settled_terminal_notice_id = Some(notice.event_id.clone());
+                    }
                 }
                 vec![ChatEvent::SystemNotice {
                     session_id: session_id.to_string(),
@@ -16905,8 +17812,8 @@ impl ChatRuntimeProjector {
             Agent::Error { message, .. } => {
                 self.last_error = Some(message.clone());
                 // Agent errors are diagnostics until the runtime emits TurnFinished.
-                // 若前面已有同文 Settled Error SystemNotice 收口，则不再额外发第二张 Warning 卡。
-                if self.last_settled_error_notice_text.as_deref() == Some(message.trim()) {
+                // 若本轮已通过已结算的 Error SystemNotice（精确 event_id）收口，则不再额外发第二张 Warning 卡。
+                if self.last_settled_error_notice_id.is_some() {
                     return Vec::new();
                 }
                 vec![ChatEvent::Warning {
@@ -16974,6 +17881,8 @@ impl ChatRuntimeProjector {
                 self.part_seq = 0;
                 self.part_rev = 0;
                 self.last_part_kind = None;
+                self.last_settled_error_notice_id = None;
+                self.last_settled_terminal_notice_id = None;
                 self.reset_partial_stream();
                 events.push(ChatEvent::Steered {
                     count,
@@ -17130,6 +18039,48 @@ pub(crate) struct AdmittedChatTurn {
     pub terminal_sent: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// 为已受理的用户提问解析权威项目桶：
+/// 1. 草稿会话优先使用 `POST /sessions` 绑定时的工作目录；
+/// 2. 已有会话若客户端竞态传入了其他项目的 `working_dir`，通过 `resolve_session_by_id`
+///    校正到该会话真实归属的项目桶，避免提问被写入错误项目的 `display.jsonl`；
+/// 3. 全新会话则按请求目录建桶。
+fn resolve_admitted_session_bucket(
+    session_id: &str,
+    working_dir: Option<&std::path::Path>,
+) -> String {
+    if let Some(draft_dir) = crate::native_live::session_draft_working_dir(session_id) {
+        return NativeSessionManager::project_hash(&draft_dir);
+    }
+    if let Some(dir) = working_dir {
+        let candidate = NativeSessionManager::project_hash(dir);
+        let candidate_mgr =
+            NativeSessionManager::with_root(NativeSessionManager::sessions_root().join(&candidate));
+        let exists_in_candidate = candidate_mgr
+            .meta_path(session_id)
+            .ok()
+            .is_some_and(|p| p.exists())
+            || candidate_mgr
+                .snapshot_path(session_id)
+                .ok()
+                .is_some_and(|p| p.exists())
+            || candidate_mgr
+                .legacy_path(session_id)
+                .ok()
+                .is_some_and(|p| p.exists());
+        if exists_in_candidate {
+            return candidate;
+        }
+        if let Ok(Some(resolved)) = resolve_session_by_id(session_id) {
+            return resolved.project_hash;
+        }
+        return candidate;
+    }
+    if let Ok(Some(resolved)) = resolve_session_by_id(session_id) {
+        return resolved.project_hash;
+    }
+    String::new()
+}
+
 /// Persist the admitted prompt before any model request. This is the exact
 /// behavior of a WebUI send: the prompt gets an identity, an input-log row and
 /// a display admission row even if the client disconnects before the first frame.
@@ -17170,13 +18121,7 @@ fn persist_admitted_user_fields(
         );
     }
 
-    let bucket = if let Some(dir) = working_dir {
-        NativeSessionManager::project_hash(dir)
-    } else if let Ok(Some(resolved)) = resolve_session_by_id(session_id) {
-        resolved.project_hash
-    } else {
-        String::new()
-    };
+    let bucket = resolve_admitted_session_bucket(session_id, working_dir);
     if bucket.is_empty() {
         return;
     }
@@ -17349,10 +18294,15 @@ async fn chat_stream(
     Json(mut req): Json<ChatRequest>,
 ) -> axum::response::Response {
     // Use current project working directory if not specified
-    if req.working_dir.is_none() {
-        let project = state.project.read().await;
-        req.working_dir = Some(project.working_dir.clone());
-    }
+    req.working_dir = match req.working_dir {
+        Some(dir) => Some(normalize_working_dir_case(
+            jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir),
+        )),
+        None => {
+            let project = state.project.read().await;
+            Some(project.working_dir.clone())
+        }
+    };
 
     // Expand user-invoked command templates (`/name args`) before the message is
     // persisted or sent to the model. Skills are never expanded here.
@@ -17595,10 +18545,18 @@ pub(crate) async fn finalize_chat_task(
     match inner.await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            let _ = event_tx.send(ChatEvent::Error {
+            let err_event = ChatEvent::Error {
                 message: e.to_string(),
                 message_id: None,
-            });
+                event_id: None,
+            };
+            // 在 `complete()` 清理 operation 之前登记会话级终态缓存，确保 RPC 模式
+            // （202 Accepted 后异步挂载 `/chat/watch`）不会漏收早错或复播上一轮旧终态。
+            terminal_sent.store(true, std::sync::atomic::Ordering::Release);
+            cleanup_chats
+                .mark_terminal(cleanup_operation_id, &err_event)
+                .await;
+            let _ = event_tx.send(err_event);
         }
         Err(join_error) => {
             tracing::error!(
@@ -17607,10 +18565,15 @@ pub(crate) async fn finalize_chat_task(
                 cancelled = join_error.is_cancelled(),
                 "chat task failed"
             );
-            let _ = event_tx.send(ChatEvent::Error {
+            let err_event = ChatEvent::Error {
                 message: "chat task failed".into(),
                 message_id: None,
-            });
+                event_id: None,
+            };
+            cleanup_chats
+                .mark_terminal(cleanup_operation_id, &err_event)
+                .await;
+            let _ = event_tx.send(err_event);
             if !terminal_sent.swap(true, std::sync::atomic::Ordering::AcqRel) {
                 let session_id = cleanup_chats
                     .session_id(cleanup_operation_id)
@@ -17623,6 +18586,7 @@ pub(crate) async fn finalize_chat_task(
                     session_id,
                     stop_reason: Some("internal_error".into()),
                     message: Some("chat task failed".into()),
+                    explained_by_event_id: None,
                 });
             }
         }
@@ -17708,6 +18672,11 @@ pub(crate) async fn process_chat_request(
     // Determine the unified model selection. CodingPlan/new-schema selections live in
     // `[models.*]`, not the retired per-model `[providers.*]` projection.
     let (provider_name, provider_config) = resolve_chat_provider(&config, req.provider)?;
+    let chat_account = config
+        .logical_models()
+        .get(&provider_name)
+        .map(|m| m.account.clone());
+    crate::provider_activity::record_model_used(chat_account.as_deref(), &provider_name);
     // The provider config's existence is validated above; the native runtime
     // builds (and validates) its own kernel provider for the actual turn and
     // surfaces a clean error there. No core-provider preflight is needed — the
@@ -17718,10 +18687,15 @@ pub(crate) async fn process_chat_request(
         model: provider_config.model.clone(),
     });
 
-    // Get working directory
+    // Get working directory（统一剥离 Windows `\\?\` 扩展前缀，避免传入提示词或会话元数据）
     let mut working_dir = req
         .working_dir
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(&p))
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(&p))
+                .unwrap_or_default()
+        });
 
     let (session_id, initial_messages, is_new_session) =
         if let Some(ref session_id_str) = req.session_id {
@@ -17730,7 +18704,7 @@ pub(crate) async fn process_chat_request(
             // 快速切换或存在前端竞态导致传了其他项目的 req.working_dir，
             // 草稿注册时的 working directory 具有绝对权威，绝不能穿透或归入其他项目桶！
             if let Some(draft_dir) = crate::native_live::session_draft_working_dir(session_id_str) {
-                working_dir = draft_dir;
+                working_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(&draft_dir);
             }
             let project_bucket = NativeSessionManager::project_hash(&working_dir);
             match crate::legacy_convert::load_catalog_session_view_in_project(
@@ -17746,7 +18720,9 @@ pub(crate) async fn process_chat_request(
                     // 如果在该 project_bucket 未找到，跨项目尝试解析该会话真实的归属项目，
                     // 自动校正 working_dir，避免因客户端传错目录导致报错或落盘错乱。
                     if let Ok(Some(resolved)) = resolve_session_by_id(session_id_str) {
-                        let resolved_dir = PathBuf::from(&resolved.meta.working_dir);
+                        let resolved_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                            std::path::Path::new(&resolved.meta.working_dir),
+                        );
                         let resolved_bucket = &resolved.project_hash;
                         if let Ok(Some(session)) =
                             crate::legacy_convert::load_catalog_session_view_in_project(
@@ -18174,6 +19150,7 @@ pub(crate) async fn process_chat_request(
                             text: steered_input.text,
                             images: steered_input.images,
                             message_id: Some(message_id.clone()),
+                            display_text: None,
                         };
                         let inputs_slice = std::slice::from_ref(&k_input);
                         let (ids, ts) = active_chats
@@ -18267,7 +19244,8 @@ pub(crate) async fn process_chat_request(
             .unwrap_or_else(|| "coding runtime event stream closed before turn terminal".into());
         let fallback_error = ChatEvent::Error {
             message,
-            message_id: None,
+            message_id: projector.notice_anchor(),
+            event_id: projector.last_settled_error_notice_id.clone(),
         };
         terminal_sent.store(true, std::sync::atomic::Ordering::Release);
         active_chats
@@ -18595,6 +19573,7 @@ mod chat_watch_frame_tests {
                 stop_reason: Some("cancelled".into()),
                 message: None,
                 message_id: None,
+                explained_by_event_id: None,
             },
             "s-1",
             None,
@@ -18986,11 +19965,15 @@ async fn prepare_chat_watch(
     // Client correlation id of the running turn (= persisted user message id).
     // Stamped on terminal frames so a late terminal for a displaced turn is
     // ignorable by the reattached browser.
-    let watch_operation_id = state
-        .active_chats
-        .admitted_user_for_session(&session_id)
-        .await
-        .and_then(|user| user.client_input_id);
+    let watch_operation_id = match state.active_chats.request_id_for_session(&session_id).await {
+        Some(id) => Some(id),
+        None => {
+            state
+                .active_chats
+                .last_terminal_operation_id(&session_id)
+                .await
+        }
+    };
     // live 与 replay 共用同一个 session 级 seq；replay 布尔只描述送达路径。
     // 前端按 seq 只应用一次，live 追加、replay 替换。
     let replay_len = replay_head.len();
@@ -19046,6 +20029,7 @@ fn spawn_chat_watch_bus_pump(
                         ChatEvent::Error {
                             message: format!("chat stream lagged by {skipped} events; reconnect"),
                             message_id: None,
+                            event_id: None,
                         },
                     ));
                     break;
@@ -20370,6 +21354,7 @@ mod chat_queue_tests {
                 data: "BASE64-BODY-SHOULD-STAY-LOCAL".into(),
             }],
             message_id: Some("m-steer".into()),
+            display_text: Some("看这张图".into()),
         };
         let event = GlobalWireEvent::SteerFolded {
             session_id: "s-1".into(),
@@ -20427,10 +21412,7 @@ struct RevealPathRequest {
     cwd: Option<String>,
 }
 
-async fn reveal_file_or_folder(
-    State(state): State<AppState>,
-    Json(req): Json<RevealPathRequest>,
-) -> impl IntoResponse {
+fn resolve_shell_path(state: &AppState, req: &RevealPathRequest) -> std::path::PathBuf {
     let raw = req.path.trim();
     let mut p = std::path::PathBuf::from(raw);
     if !p.is_absolute() {
@@ -20452,7 +21434,18 @@ async fn reveal_file_or_folder(
         }
     }
     let p = p.canonicalize().unwrap_or(p);
-    let p = jeikcode_capabilities::pathnorm::strip_verbatim_path(&p);
+    jeikcode_capabilities::pathnorm::strip_verbatim_path(&p)
+}
+
+fn native_shell_open_available() -> bool {
+    !is_ssh_session() && shell_open::is_available()
+}
+
+async fn reveal_file_or_folder(
+    State(state): State<AppState>,
+    Json(req): Json<RevealPathRequest>,
+) -> impl IntoResponse {
+    let p = resolve_shell_path(&state, &req);
 
     if !p.exists() {
         return (
@@ -20461,6 +21454,17 @@ async fn reveal_file_or_folder(
         );
     }
     let is_dir = p.is_dir();
+    if !native_shell_open_available() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "success": false,
+                "unavailable": true,
+                "is_dir": is_dir,
+                "error": shell_open::SHELL_OPEN_UNAVAILABLE,
+            })),
+        );
+    }
     // 异步派发到一次性后台线程，接口立即返回；线程内失败只记日志，由前端静默忽略。
     if let Err(err) = shell_open::reveal(&p) {
         tracing::warn!(
@@ -20483,33 +21487,22 @@ async fn open_file_with_os(
     State(state): State<AppState>,
     Json(req): Json<RevealPathRequest>,
 ) -> impl IntoResponse {
-    let raw = req.path.trim();
-    let mut p = std::path::PathBuf::from(raw);
-    if !p.is_absolute() {
-        if let Some(ref cwd_str) = req.cwd {
-            let candidate_cwd = std::path::PathBuf::from(cwd_str).join(raw);
-            if candidate_cwd.exists() {
-                p = candidate_cwd;
-            } else {
-                let candidate = state.bind_working_dir.join(raw);
-                if candidate.exists() {
-                    p = candidate;
-                }
-            }
-        } else {
-            let candidate = state.bind_working_dir.join(raw);
-            if candidate.exists() {
-                p = candidate;
-            }
-        }
-    }
-    let p = p.canonicalize().unwrap_or(p);
-    let p = jeikcode_capabilities::pathnorm::strip_verbatim_path(&p);
+    let p = resolve_shell_path(&state, &req);
 
     if !p.exists() {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "success": false, "error": shell_open::PATH_NOT_FOUND })),
+        );
+    }
+    if !native_shell_open_available() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "success": false,
+                "unavailable": true,
+                "error": shell_open::SHELL_OPEN_UNAVAILABLE,
+            })),
         );
     }
     // 异步派发到一次性后台线程，接口立即返回；线程内失败只记日志，由前端静默忽略。
@@ -20896,14 +21889,42 @@ struct FsStatQuery {
     cwd: Option<String>,
 }
 
-/// `/fs/read` 与 `/fs/stat` 共用的路径解析：相对路径依次尝试显式 cwd、绑定工作目录、进程当前目录。
+pub(crate) fn expand_tilde_path(raw_path: &str) -> std::path::PathBuf {
+    let trimmed = raw_path.trim();
+    if trimmed == "~/.jeikcode" || trimmed == "~\\.jeikcode" {
+        return jeikcode_config::Config::config_dir();
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/.jeikcode/")
+        .or_else(|| trimmed.strip_prefix("~/.jeikcode\\"))
+        .or_else(|| trimmed.strip_prefix("~\\.jeikcode/"))
+        .or_else(|| trimmed.strip_prefix("~\\.jeikcode\\"))
+    {
+        return jeikcode_config::Config::config_dir().join(rest);
+    }
+    if trimmed == "~" {
+        if let Some(home) = jeikcode_config::util::real_home_dir() {
+            return home;
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(home) = jeikcode_config::util::real_home_dir() {
+            return home.join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+/// `/fs/read` 与 `/fs/stat` 共用的路径解析：支持 `~/` 与 `~/.jeikcode/` 展开，相对路径依次尝试显式 cwd、绑定工作目录、进程当前目录。
 fn resolve_fs_target(
     raw_path: &str,
     cwd: Option<&str>,
     bind_working_dir: &std::path::Path,
 ) -> std::path::PathBuf {
     let raw = raw_path.trim().trim_start_matches("./");
-    let mut p = std::path::PathBuf::from(raw);
+    let mut p = expand_tilde_path(raw);
     if !p.is_absolute() {
         let existing = |candidate: std::path::PathBuf| candidate.exists().then_some(candidate);
         let mut resolved =
@@ -21038,7 +22059,7 @@ async fn fs_write(
     Json(body): Json<FsWritePayload>,
 ) -> impl IntoResponse {
     let raw = body.path.trim();
-    let mut p = std::path::PathBuf::from(raw);
+    let mut p = expand_tilde_path(raw);
     if !p.is_absolute() {
         p = state.bind_working_dir.join(raw);
     }
@@ -21361,6 +22382,9 @@ struct TerminalWsQuery {
     shell: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    protocol: Option<u8>,
+    epoch: Option<u64>,
+    since: Option<u64>,
 }
 
 async fn terminal_ws_handler(
@@ -21416,11 +22440,27 @@ async fn handle_terminal_socket(
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
-    // 先取已有输出再订阅，避免把历史再播一遍；中间没有 await，窗口极短。
-    let history = terminal_session::output_snapshot(&proc);
-    let mut rx = terminal_session::subscribe(&proc);
-    if !history.is_empty() {
-        if ws_sender.send(Message::Text(history)).await.is_err() {
+    // 在同一把锁内订阅 broadcast 并按 (epoch, since) 切出增量/快照，保证不漏不重。
+    let use_v2 = q.protocol == Some(2);
+    let (snapshot, mut rx) = terminal_session::subscribe_with_snapshot(
+        &proc,
+        if use_v2 { q.epoch } else { None },
+        if use_v2 { q.since } else { None },
+    );
+    if use_v2 {
+        let meta = serde_json::json!({
+            "type": "snapshot_meta",
+            "epoch": snapshot.epoch,
+            "reset": snapshot.reset,
+            "base_offset": snapshot.base_offset,
+        })
+        .to_string();
+        if ws_sender.send(Message::Text(meta)).await.is_err() {
+            return;
+        }
+    }
+    if !snapshot.data.is_empty() {
+        if ws_sender.send(Message::Text(snapshot.data)).await.is_err() {
             return;
         }
     }
@@ -22810,13 +23850,20 @@ struct ChatUserInputAnswerRequest {
 async fn chat_user_input(
     State(state): State<AppState>,
     Json(req): Json<ChatUserInputAnswerRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if let Err(err) = req.answer.validate_image_budget() {
+        return (
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "accepted": false, "error": err })),
+        )
+            .into_response();
+    }
     let request_id = req.answer.request_id;
     let value = req.answer.into_response_value();
     let accepted = state
         .pending_user_inputs
         .deliver(&req.session_id, request_id, value);
-    Json(serde_json::json!({ "accepted": accepted }))
+    Json(serde_json::json!({ "accepted": accepted })).into_response()
 }
 
 // --- MCP API handlers ---
@@ -22863,10 +23910,17 @@ fn merge_configured_mcp_statuses(
     by_name.into_iter().collect()
 }
 
-async fn mcp_status(
+pub(crate) async fn mcp_status(
     State(state): State<AppState>,
     Query(query): Query<CapQuery>,
 ) -> Json<McpStatusResponse> {
+    if query
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("global"))
+    {
+        return Json(build_global_mcp_status(&state).await);
+    }
     let working_dir = resolve_capability_project(&state, query.working_dir.as_deref()).await;
     Json(build_mcp_status_for(&state, working_dir).await)
 }
@@ -22875,19 +23929,24 @@ async fn mcp_status(
 /// project of the session it is VIEWING rather than the daemon's last `cd`
 /// target — after a restart those differ (the daemon starts in its process cwd),
 /// and the panel would otherwise list/edit another project's MCP + skills.
+/// `scope = "global"` evaluates `$JEIKCODE_HOME/mcp.json` without binding any project dir.
 #[derive(serde::Deserialize, Default)]
 struct CapQuery {
     working_dir: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// Resolve the project a capability request is about. An explicitly requested,
 /// existing directory wins; otherwise fall back to the daemon's current project.
-async fn resolve_capability_project(
+pub(crate) async fn resolve_capability_project(
     state: &AppState,
     requested: Option<&str>,
 ) -> std::path::PathBuf {
     if let Some(dir) = requested.map(str::trim).filter(|dir| !dir.is_empty()) {
-        let path = std::path::PathBuf::from(dir);
+        let path = normalize_working_dir_case(
+            jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(dir)),
+        );
         if path.is_dir() {
             return path;
         }
@@ -22901,19 +23960,64 @@ async fn build_mcp_status(state: &AppState) -> McpStatusResponse {
     build_mcp_status_for(state, working_dir).await
 }
 
+async fn flush_pending_mcp_cache_reload(state: &AppState, project_dir: Option<&std::path::Path>) {
+    // Agent `jeikcode_config_reload` dirties the daemon MCP cache; rebuild it
+    // here so the WebUI reflects newly written mcp.json. Live-runtime
+    // remount happens at TurnFinished (reload_capabilities is Busy mid-turn).
+    if !jeikcode_capabilities::config_reload::take_pending_mcp_cache_reload() {
+        return;
+    }
+    let daemon_dir = { state.project.read().await.working_dir.clone() };
+    let target_dir = project_dir.unwrap_or(daemon_dir.as_path());
+    let _ = state.mcp_pool.reload_global().await;
+    let registry = state.mcp_pool.reload_all(target_dir).await;
+    if target_dir == daemon_dir.as_path() {
+        *state.mcp_registry.write().await = registry;
+    }
+}
+
+/// 构建纯全局 MCP 状态快照（仅读取 `$JEIKCODE_HOME/mcp.json`，不绑定工作目录，
+/// 也不受任意工作区 `.mcp.json` / `.jeikcode/mcp.json` 的 `disabled`、同名覆盖或信任门控干扰）。
+pub(crate) async fn build_global_mcp_status(state: &AppState) -> McpStatusResponse {
+    flush_pending_mcp_cache_reload(state, None).await;
+    let registry = state.mcp_pool.global_registry().await;
+    let all_cfgs = jeikcode_capabilities::mcp::load_global_mcp_config().unwrap_or_default();
+    let has_session_servers = all_cfgs
+        .iter()
+        .any(|c| c.scope == jeikcode_capabilities::mcp::McpScope::Session);
+    let session_schema = match jeikcode_capabilities::mcp::cached_global_session_mcp_schema().await
+    {
+        Some(snapshot) => snapshot,
+        None => {
+            if has_session_servers {
+                tokio::spawn(async {
+                    let _ = jeikcode_capabilities::mcp::ensure_global_session_mcp_schema().await;
+                });
+            }
+            jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot::default()
+        }
+    };
+    let mut statuses = registry.server_statuses().await;
+    statuses.extend(session_schema.statuses.clone());
+    assemble_mcp_status_response(
+        registry,
+        None,
+        statuses,
+        &all_cfgs,
+        Vec::new(),
+        true,
+        &session_schema,
+    )
+    .await
+}
+
 /// Build the full MCP status response for ONE project. Shared by `GET /mcp/status`
 /// and the MCP half of `GET /capabilities`.
-async fn build_mcp_status_for(
+pub(crate) async fn build_mcp_status_for(
     state: &AppState,
     working_dir: std::path::PathBuf,
 ) -> McpStatusResponse {
-    // Agent `jeikcode_config_reload` dirties the daemon MCP cache; rebuild it
-    // here so the WebUI sidebar reflects newly written mcp.json. Live-runtime
-    // remount happens at TurnFinished (reload_capabilities is Busy mid-turn).
-    if jeikcode_capabilities::config_reload::take_pending_mcp_cache_reload() {
-        let registry = state.mcp_pool.reload_full(&working_dir).await;
-        *state.mcp_registry.write().await = registry;
-    }
+    flush_pending_mcp_cache_reload(state, Some(&working_dir)).await;
     // The per-project pool is the source of truth. `registry()` initializes a
     // project that has no cached slot yet (the caller is viewing it, so its
     // servers are about to be needed anyway).
@@ -22948,14 +24052,34 @@ async fn build_mcp_status_for(
             .map(|c| c.name)
             .collect();
 
-    // Surface configured-but-not-yet-connected servers as `connecting` so a slow
-    // handshake (especially remote HTTP) renders as "connecting", not an empty
-    // panel. Names come from the same user + project mcp.json the registry loads.
-    // Blocked servers are excluded: they aren't "connecting", they're withheld, and they
-    // already appear in the `blocked[]` list above.
+    assemble_mcp_status_response(
+        registry,
+        session_registry,
+        statuses,
+        &all_cfgs,
+        blocked,
+        trusted,
+        &session_schema,
+    )
+    .await
+}
+
+async fn assemble_mcp_status_response(
+    registry: Arc<McpRegistry>,
+    session_registry: Option<Arc<McpRegistry>>,
+    statuses: Vec<(String, jeikcode_capabilities::mcp::ServerStatus)>,
+    all_cfgs: &[jeikcode_capabilities::mcp::McpServerConfig],
+    blocked: Vec<String>,
+    trusted: bool,
+    session_schema: &jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot,
+) -> McpStatusResponse {
+    // Surface configured-but-not-yet-connected global/project servers as `connecting` so
+    // a slow handshake (especially remote HTTP) renders as "connecting", not an empty
+    // panel. Blocked (untrusted-project) servers are excluded because they already appear
+    // in `blocked[]` above.
     let configured_names: Vec<String> = all_cfgs
         .iter()
-        .filter(|config| config.scope == jeikcode_capabilities::mcp::McpScope::Project)
+        .filter(|config| config.scope != jeikcode_capabilities::mcp::McpScope::Session)
         .map(|c| c.name.clone())
         .filter(|n| !blocked.contains(n))
         .collect();
@@ -22991,7 +24115,7 @@ async fn build_mcp_status_for(
     if let Some(session_registry) = session_registry {
         tools.extend(session_registry.list_all_tools_cached().await);
     } else {
-        tools.extend(session_schema.tools);
+        tools.extend(session_schema.tools.clone());
     }
     let servers = build_mcp_server_rows(statuses, &tools);
     McpStatusResponse {
@@ -23085,39 +24209,100 @@ pub(crate) async fn replace_project_mcp_registry(
 /// those projects until the process restarts. Evicted slots rebuild from the new
 /// on-disk config on their next lookup (no eager re-spawn storm). Skill toggles
 /// pass `false` — they must not touch other projects' MCP registries at all.
-pub(crate) async fn reload_mcp_and_live_runtime(
+async fn reload_mcp_and_live_runtime_status(
     state: &AppState,
     all_projects: bool,
-    target: Option<std::path::PathBuf>,
-) -> bool {
-    let daemon_dir = state.project.read().await.working_dir.clone();
-    let project_dir = target
-        .filter(|path| path.is_dir())
-        .unwrap_or_else(|| daemon_dir.clone());
-    let registry = if all_projects {
-        state.mcp_pool.reload_all(&project_dir).await
-    } else {
-        state.mcp_pool.reload_full(&project_dir).await
-    };
-    // `state.mcp_registry` is the legacy fallback for the daemon's OWN project;
-    // never point it at a project the caller merely happens to be viewing (and do
-    // not rebuild the daemon project just to refresh a fallback nobody reads).
-    if project_dir == daemon_dir {
-        *state.mcp_registry.write().await = registry;
+    target: Option<PathBuf>,
+) -> (bool, bool) {
+    reload_capabilities_and_live_runtime_status(state, true, all_projects, target).await
+}
+
+async fn reload_capabilities_and_live_runtime_status(
+    state: &AppState,
+    reload_mcp: bool,
+    all_projects: bool,
+    target: Option<PathBuf>,
+) -> (bool, bool) {
+    if reload_mcp {
+        let daemon_dir = { state.project.read().await.working_dir.clone() };
+        let project_dir = target
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| daemon_dir.clone());
+        let registry = if all_projects {
+            let _ = state.mcp_pool.reload_global().await;
+            state.mcp_pool.reload_all(&project_dir).await
+        } else {
+            state.mcp_pool.reload_full(&project_dir).await
+        };
+        // `state.mcp_registry` is the legacy fallback for the daemon's OWN project;
+        // never point it at a project the caller merely happens to be viewing (and do
+        // not rebuild the daemon project just to refresh a fallback nobody reads).
+        if project_dir == daemon_dir {
+            *state.mcp_registry.write().await = registry;
+        }
     }
     match crate::native_live::binding() {
-        Ok(_) => crate::native_live::reload_capabilities().await.is_ok(),
-        Err(_) => true,
+        Ok(_) => match crate::native_live::reload_capabilities().await {
+            Ok(_) => (true, false),
+            Err(crate::live_hub::HubError::ActiveTurn) => {
+                jeikcode_capabilities::config_reload::request_config_reload();
+                (false, true)
+            }
+            Err(_) => (false, false),
+        },
+        Err(_) => (true, false),
     }
 }
 
-async fn mcp_reload(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let runtime_reloaded = reload_mcp_and_live_runtime(&state, true, None).await;
-    crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged { working_dir: None });
+pub(crate) async fn reload_skills_and_live_runtime(state: &AppState) -> bool {
+    reload_capabilities_and_live_runtime_status(state, false, false, None)
+        .await
+        .0
+}
+
+pub(crate) async fn reload_mcp_and_live_runtime(
+    state: &AppState,
+    all_projects: bool,
+    target: Option<PathBuf>,
+) -> bool {
+    reload_mcp_and_live_runtime_status(state, all_projects, target)
+        .await
+        .0
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct McpReloadTargetReq {
+    #[serde(default)]
+    working_dir: Option<String>,
+}
+
+async fn mcp_reload(
+    State(state): State<AppState>,
+    Query(q): Query<McpReloadTargetReq>,
+    body: axum::body::Bytes,
+) -> Json<serde_json::Value> {
+    let body_wd = serde_json::from_slice::<McpReloadTargetReq>(&body)
+        .ok()
+        .and_then(|b| b.working_dir);
+    let requested = body_wd.or(q.working_dir);
+    let target = match requested.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(resolve_capability_project(&state, Some(raw)).await),
+        None => None,
+    };
+    let all_projects = target.is_none();
+    let working_dir_wire = target
+        .as_ref()
+        .map(|p| jeikcode_capabilities::pathnorm::to_display(p));
+    let (runtime_reloaded, deferred) =
+        reload_mcp_and_live_runtime_status(&state, all_projects, target).await;
+    crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
+        working_dir: working_dir_wire,
+    });
     Json(serde_json::json!({
-        "ok": runtime_reloaded,
-        "status": "reloading",
+        "ok": runtime_reloaded || deferred,
+        "status": if deferred { "deferred" } else { "reloading" },
         "runtime_reloaded": runtime_reloaded,
+        "deferred": deferred,
     }))
 }
 
@@ -23163,7 +24348,7 @@ async fn mcp_add(
     let path = if is_global {
         Config::config_dir().join("mcp.json")
     } else {
-        project_dir.join(".mcp.json")
+        jeikcode_capabilities::mcp::resolve_project_mcp_path(&project_dir)
     };
 
     let transport_lower = payload
@@ -23235,10 +24420,11 @@ async fn mcp_add(
             .into_response();
     }
 
-    let runtime_reloaded =
-        reload_mcp_and_live_runtime(&state, true, Some(project_dir.clone())).await;
+    let reload_project = (!is_global).then(|| project_dir.clone());
+    let runtime_reloaded = reload_mcp_and_live_runtime(&state, true, reload_project).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-        working_dir: Some(project_dir.to_string_lossy().to_string()),
+        working_dir: (!is_global)
+            .then(|| jeikcode_capabilities::pathnorm::to_display(&project_dir)),
     });
 
     (
@@ -23288,24 +24474,35 @@ async fn mcp_remove_internal(
         .filter(|p| p.is_dir())
         .unwrap_or(daemon_dir);
 
-    let remove_result = match global {
+    let (remove_result, touched_global) = match global {
         Some(true) => {
             let path = Config::config_dir().join("mcp.json");
-            jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&path, name)
+            (
+                jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&path, name),
+                true,
+            )
         }
         Some(false) => {
-            let path = project_dir.join(".mcp.json");
-            jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&path, name)
+            let path = jeikcode_capabilities::mcp::resolve_project_mcp_path(&project_dir);
+            (
+                jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&path, name),
+                false,
+            )
         }
         None => {
-            let proj_path = project_dir.join(".mcp.json");
+            let proj_path = jeikcode_capabilities::mcp::resolve_project_mcp_path(&project_dir);
             match jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&proj_path, name) {
-                Ok(true) => Ok(true),
+                Ok(true) => (Ok(true), false),
                 Ok(false) => {
                     let glob_path = Config::config_dir().join("mcp.json");
-                    jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(&glob_path, name)
+                    (
+                        jeikcode_capabilities::mcp::remove_mcp_server_from_json_file(
+                            &glob_path, name,
+                        ),
+                        true,
+                    )
                 }
-                Err(e) => Err(e),
+                Err(e) => (Err(e), false),
             }
         }
     };
@@ -23334,10 +24531,11 @@ async fn mcp_remove_internal(
             .into_response();
     }
 
-    let runtime_reloaded =
-        reload_mcp_and_live_runtime(state, true, Some(project_dir.clone())).await;
+    let reload_project = (!touched_global).then(|| project_dir.clone());
+    let runtime_reloaded = reload_mcp_and_live_runtime(state, true, reload_project).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-        working_dir: Some(project_dir.to_string_lossy().to_string()),
+        working_dir: (!touched_global)
+            .then(|| jeikcode_capabilities::pathnorm::to_display(&project_dir)),
     });
 
     (
@@ -23390,15 +24588,15 @@ struct CapItemResponse {
     dir: Option<String>,
     /// Skills only: TRUE when the project's skill-state file IS the global one
     /// (the active project is the user's home directory, so
-    /// `<project>/.jeikcode/skills.json` == `$JEIKCODE_HOME/skills.json`).
+    /// `<project>/.jeikcode/skills/disabled.json` == `$JEIKCODE_HOME/skills/disabled.json`).
     /// The WebUI hides the project toggle then — both scopes would edit one file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     project_scope_shared: bool,
 }
 
-/// TRUE when `<working_dir>/.jeikcode/skills.json` resolves to the GLOBAL skills
+/// TRUE when `<working_dir>/.jeikcode/skills/disabled.json` resolves to the GLOBAL skills
 /// file. Happens when the active project is the user's home directory.
-fn skills_project_scope_shared(working_dir: &std::path::Path) -> bool {
+pub(crate) fn skills_project_scope_shared(working_dir: &std::path::Path) -> bool {
     use jeikcode_capabilities::skills::controls;
     let project = controls::project_state_path(working_dir);
     let global = controls::global_state_path();
@@ -23410,7 +24608,13 @@ fn skills_project_scope_shared(working_dir: &std::path::Path) -> bool {
         std::fs::canonicalize(&global),
     ) {
         (Ok(project), Ok(global)) => project == global,
-        _ => false,
+        _ => match (
+            project.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+            global.parent().and_then(|g| std::fs::canonicalize(g).ok()),
+        ) {
+            (Some(pd), Some(gd)) => pd == gd,
+            _ => false,
+        },
     }
 }
 
@@ -23515,16 +24719,20 @@ async fn capabilities_toggle(
         )
             .into_response();
     }
-    let runtime_reloaded = reload_mcp_and_live_runtime(
+    let is_mcp = matches!(req.kind, jeikcode_capabilities::control::CapKind::Mcp);
+    let runtime_reloaded = reload_capabilities_and_live_runtime_status(
         &state,
-        matches!(req.kind, jeikcode_capabilities::control::CapKind::Mcp),
+        is_mcp,
+        is_mcp,
         Some(working_dir.clone()),
     )
-    .await;
-    // 能力开关是项目级持久化设置：广播给所有实例，其他 WebUI/TUI 面板立即刷新，
-    // 而不是等下一次手动打开或整页刷新。
+    .await
+    .0;
+    // 能力开关是持久化设置：全局开关向全端广播，项目开关按工作区广播。
+    let event_wd = matches!(req.scope, jeikcode_capabilities::control::CapScope::Project)
+        .then(|| jeikcode_capabilities::pathnorm::to_display(&working_dir));
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-        working_dir: Some(working_dir.to_string_lossy().to_string()),
+        working_dir: event_wd,
     });
     (
         StatusCode::OK,
@@ -23540,7 +24748,7 @@ async fn capabilities_toggle(
 /// After the first signal, arm a **force-exit** path: a second Ctrl+C or a 10s
 /// timeout kills the process. Large monorepos / stuck tool tasks used to make
 /// graceful drain hang so Ctrl+C appeared to do nothing.
-async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
+pub(crate) async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c().await.ok();
     };
@@ -23601,7 +24809,7 @@ async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
 fn install_panic_hook(telemetry: Arc<Telemetry>) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let home = jeikcode_telemetry::identity::real_home_dir();
+        let home = jeikcode_config::util::real_home_dir();
         let cwd = std::env::current_dir().ok();
         let loc = info
             .location()
@@ -24592,9 +25800,12 @@ pub struct SkillInfo {
     pub description: String,
 }
 
-/// GET /skills - List user-invocable skills for the current project.
-async fn get_skills(State(state): State<AppState>) -> impl IntoResponse {
-    let working_dir = { state.project.read().await.working_dir.clone() };
+/// GET /skills - List user-invocable skills for the requested or current project.
+async fn get_skills(
+    State(state): State<AppState>,
+    Query(query): Query<CapQuery>,
+) -> impl IntoResponse {
+    let working_dir = resolve_capability_project(&state, query.working_dir.as_deref()).await;
     // Standard home/project skill dirs, then installed-plugin skill dirs.
     // Keep this composition in the plugin integration layer so the shared
     // SkillRegistry remains independent of plugin storage.
@@ -24623,9 +25834,12 @@ pub struct CommandInfo {
     pub args_requirement: String,
 }
 
-/// GET /commands - List user-invoked slash-command templates for the current project.
-async fn get_commands(State(state): State<AppState>) -> impl IntoResponse {
-    let working_dir = { state.project.read().await.working_dir.clone() };
+/// GET /commands - List user-invoked slash-command templates for the requested or current project.
+async fn get_commands(
+    State(state): State<AppState>,
+    Query(query): Query<CapQuery>,
+) -> impl IntoResponse {
+    let working_dir = resolve_capability_project(&state, query.working_dir.as_deref()).await;
     let registry = jeikcode_capabilities::commands::UserCommandRegistry::load(&working_dir);
     let commands: Vec<CommandInfo> = registry
         .list()
@@ -24787,12 +26001,20 @@ pub fn list_system_shortcuts() -> Vec<FsShortcut> {
 
 /// 列出某目录下的直接子目录名（不含文件、不递归、跳过隐藏目录）。
 pub fn list_subdirs(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    list_subdirs_with_hidden(dir, false)
+}
+
+/// 列出某目录下的直接子目录名；`include_hidden` 为 true 时保留 `.jeikcode`/`.skills` 等隐藏目录。
+pub fn list_subdirs_with_hidden(
+    dir: &std::path::Path,
+    include_hidden: bool,
+) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') {
+            if include_hidden || !name.starts_with('.') {
                 out.push(name);
             }
         }
@@ -24823,6 +26045,8 @@ pub fn list_files(dir: &std::path::Path) -> anyhow::Result<Vec<String>> {
 #[derive(serde::Deserialize)]
 pub struct FsListQuery {
     pub path: String,
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 async fn fs_list(
@@ -24832,10 +26056,15 @@ async fn fs_list(
     // canonicalize 消解 `..`/符号链接；失败时退回展开后的路径。
     // Windows 上 canonicalize 会加 `\\?\` 扩展长度前缀，剥掉它，否则 webui
     // 拿到 `\\?\D:\path` 回传给 /cd，会与 TUI 的 `D:\path` 落进不同的会话 hash 桶。
-    let expanded = normalize_dir_arg(&q.path);
+    let raw_path = if q.path.trim().is_empty() {
+        "~"
+    } else {
+        q.path.as_str()
+    };
+    let expanded = normalize_dir_arg(raw_path);
     let dir = expanded.canonicalize().unwrap_or(expanded);
     let dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir);
-    match list_subdirs(&dir) {
+    match list_subdirs_with_hidden(&dir, q.include_hidden) {
         Ok(dirs) => Json(serde_json::json!({
             "path": dir.to_string_lossy(),
             "dirs": dirs,
@@ -24872,11 +26101,118 @@ async fn fs_mkdir(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum NativePickResult {
     Selected(String),
     Canceled,
     Unavailable,
+}
+
+fn validate_picked_dir(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = std::path::Path::new(trimmed);
+    if p.is_dir() {
+        let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(p);
+        return Some(clean.to_string_lossy().to_string());
+    }
+    None
+}
+
+fn is_ssh_session() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("SSH_TTY").is_some_and(|v| !v.is_empty())
+}
+
+fn decode_success_dialog_stdout(stdout: &[u8]) -> NativePickResult {
+    if let Some(valid) = decode_native_picked_path(stdout)
+        .as_deref()
+        .and_then(validate_picked_dir)
+    {
+        return NativePickResult::Selected(valid);
+    }
+    NativePickResult::Canceled
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_dialog_parts(
+    success: bool,
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> NativePickResult {
+    if success {
+        return decode_success_dialog_stdout(stdout);
+    }
+
+    let stderr_text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    const DISPLAY_ERRORS: &[&str] = &[
+        "cannot open display",
+        "failed to open display",
+        "unable to init server",
+        "could not connect",
+        "cannot connect to x server",
+        "no $display",
+        "no protocol specified",
+        "no wayland display",
+    ];
+    if DISPLAY_ERRORS
+        .iter()
+        .any(|needle| stderr_text.contains(needle))
+    {
+        return NativePickResult::Unavailable;
+    }
+
+    // zenity: 1 = 取消/关闭，5 = 超时；kdialog: 1 = 取消。其他错误码视为工具不可用。
+    match code {
+        Some(1 | 5) => NativePickResult::Canceled,
+        _ => NativePickResult::Unavailable,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn classify_linux_dialog_output(output: &std::process::Output) -> NativePickResult {
+    classify_linux_dialog_parts(
+        output.status.success(),
+        output.status.code(),
+        &output.stdout,
+        &output.stderr,
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_dialog_parts(success: bool, stdout: &[u8], stderr: &[u8]) -> NativePickResult {
+    if success {
+        return decode_success_dialog_stdout(stdout);
+    }
+
+    let stderr_text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if stderr_text.contains("-128") || stderr_text.contains("user canceled") {
+        NativePickResult::Canceled
+    } else {
+        NativePickResult::Unavailable
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn classify_macos_dialog_output(output: &std::process::Output) -> NativePickResult {
+    classify_macos_dialog_parts(output.status.success(), &output.stdout, &output.stderr)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_windows_powershell_parts(success: bool, stdout: &[u8]) -> NativePickResult {
+    if success {
+        decode_success_dialog_stdout(stdout)
+    } else {
+        NativePickResult::Unavailable
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn classify_windows_powershell_output(output: &std::process::Output) -> NativePickResult {
+    classify_windows_powershell_parts(output.status.success(), &output.stdout)
 }
 
 #[cfg(target_os = "windows")]
@@ -24985,21 +26321,27 @@ fn pick_directory_modern() -> NativePickResult {
     }
 }
 
-pub fn pick_directory_native() -> Option<String> {
+fn pick_directory_native_outcome() -> NativePickResult {
+    // 通过 SSH 登录启动的服务进程不尝试在宿主机弹出原生窗口，避免盲弹到远端显示器或卡死；
+    // 让浏览器直接回退到网页版目录浏览器。
+    if is_ssh_session() {
+        tracing::info!("fs/pick_dir: SSH session detected; falling back to web directory picker");
+        return NativePickResult::Unavailable;
+    }
+
     #[cfg(target_os = "windows")]
     {
         // 1. 优先尝试现代 Windows IFileOpenDialog（资源管理器同款，支持快速访问、地址栏、搜索、UTF-16 零乱码）
         match pick_directory_modern() {
             NativePickResult::Selected(path) => {
-                let p = std::path::Path::new(&path);
-                if p.is_dir() {
-                    let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(p);
-                    return Some(clean.to_string_lossy().to_string());
+                if let Some(valid) = validate_picked_dir(&path) {
+                    return NativePickResult::Selected(valid);
                 }
+                return NativePickResult::Unavailable;
             }
             NativePickResult::Canceled => {
                 // 用户主动点击取消，直接退出，绝不 fallback 二次弹窗
-                return None;
+                return NativePickResult::Canceled;
             }
             NativePickResult::Unavailable => {
                 tracing::info!(
@@ -25025,79 +26367,81 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         cmd.stdin(std::process::Stdio::null());
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        let output = cmd.output().ok()?;
-        if output.status.success() {
-            if let Some(path) = decode_native_picked_path(&output.stdout) {
-                let p = std::path::Path::new(&path);
-                if p.is_dir() {
-                    let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(p);
-                    return Some(clean.to_string_lossy().to_string());
-                }
+        return match cmd.output() {
+            Ok(output) => classify_windows_powershell_output(&output),
+            Err(e) => {
+                tracing::info!(error = %e, "fs/pick_dir: powershell fallback unavailable");
+                NativePickResult::Unavailable
             }
-        }
+        };
     }
 
     #[cfg(target_os = "macos")]
     {
         let script = r#"POSIX path of (choose folder with prompt "选择项目目录 / Select Project Directory")"#;
-        let output = std::process::Command::new("osascript")
+        return match std::process::Command::new("osascript")
             .args(["-e", script])
             .output()
-            .ok()?;
-        if output.status.success() {
-            if let Some(path) = decode_native_picked_path(&output.stdout) {
-                let p = std::path::Path::new(&path);
-                if p.is_dir() {
-                    return Some(path);
-                }
+        {
+            Ok(output) => classify_macos_dialog_output(&output),
+            Err(e) => {
+                tracing::info!(error = %e, "fs/pick_dir: osascript unavailable");
+                NativePickResult::Unavailable
             }
-        }
+        };
     }
 
     #[cfg(target_os = "linux")]
     {
-        // 若处于 Headless（无图形界面环境），快速返回，不产生无效外部进程调用延迟
-        let has_display =
-            std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
-        if has_display {
-            if let Ok(output) = std::process::Command::new("zenity")
-                .args([
+        // 若处于 Headless（无图形界面环境），快速返回 Unavailable 触发网页端目录浏览器兜底
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return NativePickResult::Unavailable;
+        }
+
+        let candidates: [(&str, &[&str]); 2] = [
+            (
+                "zenity",
+                &[
                     "--file-selection",
                     "--directory",
                     "--title=选择项目目录 / Select Project Directory",
-                ])
-                .output()
-            {
-                if output.status.success() {
-                    if let Some(path) = decode_native_picked_path(&output.stdout) {
-                        let p = std::path::Path::new(&path);
-                        if p.is_dir() {
-                            return Some(path);
-                        }
-                    }
-                }
-            }
-            if let Ok(output) = std::process::Command::new("kdialog")
-                .args([
+                ],
+            ),
+            (
+                "kdialog",
+                &[
                     "--getexistingdirectory",
                     "--title",
                     "选择项目目录 / Select Project Directory",
-                ])
-                .output()
-            {
-                if output.status.success() {
-                    if let Some(path) = decode_native_picked_path(&output.stdout) {
-                        let p = std::path::Path::new(&path);
-                        if p.is_dir() {
-                            return Some(path);
-                        }
+                ],
+            ),
+        ];
+
+        for (program, args) in candidates {
+            match std::process::Command::new(program).args(args).output() {
+                Ok(output) => {
+                    let outcome = classify_linux_dialog_output(&output);
+                    if outcome != NativePickResult::Unavailable {
+                        return outcome;
                     }
                 }
+                Err(_) => continue,
             }
         }
+        return NativePickResult::Unavailable;
     }
 
-    None
+    #[allow(unreachable_code)]
+    NativePickResult::Unavailable
+}
+
+pub fn pick_directory_native() -> Option<String> {
+    match pick_directory_native_outcome() {
+        NativePickResult::Selected(path) => Some(path),
+        NativePickResult::Canceled | NativePickResult::Unavailable => None,
+    }
 }
 
 fn decode_native_picked_path(raw: &[u8]) -> Option<String> {
@@ -25133,6 +26477,31 @@ impl Drop for PickDirFlightGuard {
     }
 }
 
+fn fs_pick_dir_json(result: NativePickResult) -> serde_json::Value {
+    match result {
+        NativePickResult::Selected(path) => {
+            let p = PathBuf::from(&path);
+            let canon = p.canonicalize().unwrap_or(p);
+            let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(&canon);
+            serde_json::json!({
+                "path": clean.to_string_lossy(),
+                "canceled": false,
+                "unavailable": false
+            })
+        }
+        NativePickResult::Canceled => serde_json::json!({
+            "path": null,
+            "canceled": true,
+            "unavailable": false
+        }),
+        NativePickResult::Unavailable => serde_json::json!({
+            "path": null,
+            "canceled": false,
+            "unavailable": true
+        }),
+    }
+}
+
 async fn fs_pick_dir() -> impl IntoResponse {
     if PICK_DIR_IN_FLIGHT
         .compare_exchange(
@@ -25148,29 +26517,17 @@ async fn fs_pick_dir() -> impl IntoResponse {
         );
         return Json(serde_json::json!({
             "path": null,
-            "canceled": true
+            "canceled": true,
+            "unavailable": false,
+            "in_flight": true
         }));
     }
     let _guard = PickDirFlightGuard;
-    let result = tokio::task::spawn_blocking(pick_directory_native)
+    let result = tokio::task::spawn_blocking(pick_directory_native_outcome)
         .await
-        .unwrap_or(None);
+        .unwrap_or(NativePickResult::Unavailable);
 
-    match result {
-        Some(path) => {
-            let p = PathBuf::from(&path);
-            let canon = p.canonicalize().unwrap_or(p);
-            let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(&canon);
-            Json(serde_json::json!({
-                "path": clean.to_string_lossy(),
-                "canceled": false
-            }))
-        }
-        None => Json(serde_json::json!({
-            "path": null,
-            "canceled": true
-        })),
-    }
+    Json(fs_pick_dir_json(result))
 }
 
 /// Options controlling how [`run_server`] builds and runs the API server.
@@ -25387,7 +26744,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         token_optional: Arc::new(std::sync::atomic::AtomicBool::new(inherited_no_token)),
         http_router: Arc::new(std::sync::OnceLock::new()),
         extra_remote: Arc::new(std::sync::Mutex::new(None)),
+        live_tls: Arc::new(tls_server::LiveTlsState::new()),
+        remote_tls: Arc::new(remote_tls::RemoteTlsManager::new()),
     };
+    state.remote_tls.hydrate_on_startup(&state.live_tls);
 
     // Crash recovery before accepting traffic: no active turn survives a daemon
     // restart, so orphaned steering/steer queue cards must be reconciled here,
@@ -25415,6 +26775,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // does the one-time-token → HttpOnly-cookie handoff (CWE-598); the
         // fallback serves SPA routes/assets and never carries a token.
         .route("/", axum::routing::get(serve_webui_index))
+        .route(
+            "/.well-known/acme-challenge/:token",
+            get(tls_server::acme_challenge_handler),
+        )
         .route("/robots.txt", get(robots_txt))
         .fallback(serve_webui_fallback);
 
@@ -25448,6 +26812,14 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/projects/sidebar/reveal",
             post(sidebar_projects::reveal_sidebar_project),
+        )
+        .route(
+            "/projects/sidebar/pin-project",
+            post(sidebar_projects::pin_sidebar_project),
+        )
+        .route(
+            "/projects/sidebar/pin-session",
+            post(sidebar_projects::pin_sidebar_session),
         )
         .route("/projects/:hash/sessions", get(get_project_sessions))
         .route("/sessions/:id/messages", post(append_session_messages))
@@ -25535,7 +26907,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         // 经 helper 挂载：与路由级测试共用同一份定义。
         .merge(with_global_events_route(Router::<AppState>::new()))
         .route("/chat/permission", post(chat_permission))
-        .route("/chat/user-input", post(chat_user_input))
+        .route(
+            "/chat/user-input",
+            post(chat_user_input).layer(DefaultBodyLimit::max(USER_INPUT_BODY_LIMIT_BYTES)),
+        )
         // OpenAI / Anthropic compatible surface (same token gate as /chat).
         .route("/v1/models", get(compat_api::openai_list_models))
         // Catch-all so public ids like `JeikCode/GLM-5.2` work (not only one path segment).
@@ -25577,7 +26952,11 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         )
         .route("/live/stop", post(live_api::live_stop))
         .route("/live/permission", post(live_api::live_permission))
-        .route("/live/user-input", post(live_api::live_user_input))
+        .route(
+            "/live/user-input",
+            post(live_api::live_user_input)
+                .layer(DefaultBodyLimit::max(USER_INPUT_BODY_LIMIT_BYTES)),
+        )
         .route("/live/provider", post(live_api::live_provider))
         .route("/live/mode", post(live_api::live_mode))
         .route("/live/cancel", post(live_api::live_cancel))
@@ -25599,7 +26978,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/commands", get(get_commands))
         .route("/api/commands", get(get_commands))
         // Filesystem API
-        .route("/fs/list", get(fs_tree))
+        .route("/fs/list", get(fs_list))
         .route("/fs/mkdir", post(fs_mkdir))
         .route("/fs/pick_dir", post(fs_pick_dir))
         .route(
@@ -25658,6 +27037,14 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             get(api_config::get_remote_access).post(api_config::post_remote_access),
         )
         .route(
+            "/api/remote-access/tls/cancel",
+            post(api_config::post_remote_tls_cancel),
+        )
+        .route(
+            "/api/remote-access/tls/retry",
+            post(api_config::post_remote_tls_retry),
+        )
+        .route(
             "/api/system/desktop-settings",
             get(api_config::get_desktop_settings).post(api_config::post_desktop_settings),
         )
@@ -25712,16 +27099,17 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/api/schedules/:id/run",
             post(api_schedule::run_schedule_now_api),
         );
-    let protected = api_update::register_update_routes(protected)
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token::require_webui_token,
-        ))
-        // App 远程访问 user_id 校验（仅 /app 模式启用）。
-        .route_layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token::require_app_user_id,
-        ));
+    let protected =
+        api_settings::register_settings_routes(api_update::register_update_routes(protected))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_webui_token,
+            ))
+            // App 远程访问 user_id 校验（仅 /app 模式启用）。
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_token::require_app_user_id,
+            ));
 
     let active_chats = state.active_chats.clone();
     let router_slot = state.http_router.clone();
@@ -25811,6 +27199,12 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         println!("  POST   /projects/sidebar/hide          - Hide a project from the sidebar");
         println!("  POST   /projects/sidebar/show          - Pin a directory into the sidebar");
         println!("  POST   /projects/sidebar/reveal        - Unhide a project (live activity)");
+        println!(
+            "  POST   /projects/sidebar/pin-project   - Pin or unpin a project in the sidebar"
+        );
+        println!(
+            "  POST   /projects/sidebar/pin-session   - Pin or unpin a session in the sidebar"
+        );
         println!("  GET    /projects/:hash/sessions        - List sessions in a project");
         println!("  GET    /projects/:hash/sessions/:id    - Get session detail");
         println!("  GET    /projects/:hash/sessions/:id/lineage - Get fork lineage and branches");
@@ -25967,6 +27361,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         state.active_chats.clone(),
         state.active_connections.clone(),
     );
+    let tls_renewal_abort = remote_tls::spawn_auto_renewal_task(state.clone());
 
     // Step 13: Serve with graceful shutdown (R10.1-R10.5).
     // Optional second listener for IPv6 when dual-stack was requested.
@@ -25975,29 +27370,34 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     // running while the process tears down.
     let v6_task = if let Some(v6_listener) = dual_stack_v6 {
         let app_v6 = app.clone();
+        let tls_v6 = state.live_tls.clone();
         let shutdown_rx_v6 = shutdown_rx.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) = axum::serve(v6_listener, app_v6)
-                .with_graceful_shutdown(shutdown_signal(shutdown_rx_v6))
-                .await
+            if let Err(e) = tls_server::serve_listener_with_tls(
+                v6_listener,
+                app_v6,
+                tls_v6,
+                Some(shutdown_rx_v6),
+            )
+            .await
             {
-                tracing::error!(?e, "axum::serve (IPv6) error");
+                tracing::error!(?e, "tls/http serve (IPv6) error");
             }
         }))
     } else {
         None
     };
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_rx))
+    tls_server::serve_listener_with_tls(listener, app, state.live_tls.clone(), Some(shutdown_rx))
         .await
-        .unwrap_or_else(|e| tracing::error!(?e, "axum::serve error"));
+        .unwrap_or_else(|e| tracing::error!(?e, "tls/http serve error"));
 
     if let Some(handle) = v6_task {
         handle.abort();
         let _ = handle.await;
     }
 
-    // Stop background Git platform polling engine and reactor watchdog
+    // Stop background Git platform polling engine, TLS renewal loop, and reactor watchdog
+    tls_renewal_abort.abort();
     polling_task.abort();
     let _ = polling_task.await;
     watchdog_task.abort();
@@ -26122,6 +27522,115 @@ mod fs_list_tests {
             normalize_dir_arg(r"/?/D:\桌面\项目"),
             PathBuf::from(r"D:\桌面\项目")
         );
+    }
+
+    #[test]
+    fn native_picker_classifiers_distinguish_cancel_from_unavailable() {
+        use base64::Engine;
+        let base = std::env::temp_dir().join(format!(
+            "jeikcode_pick_classify_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir_str = base.to_string_lossy().to_string();
+
+        // Linux: 无显示环境或异常退出码 -> Unavailable；取消退出码 -> Canceled
+        assert_eq!(
+            classify_linux_dialog_parts(
+                false,
+                Some(1),
+                b"",
+                b"Gtk-WARNING **: cannot open display:"
+            ),
+            NativePickResult::Unavailable
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(
+                false,
+                Some(1),
+                b"",
+                b"qt.qpa.xcb: could not connect to display"
+            ),
+            NativePickResult::Unavailable
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(false, Some(255), b"", b""),
+            NativePickResult::Unavailable
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(false, Some(1), b"", b""),
+            NativePickResult::Canceled
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(false, Some(5), b"", b""),
+            NativePickResult::Canceled
+        );
+        assert_eq!(
+            classify_linux_dialog_parts(true, Some(0), dir_str.as_bytes(), b""),
+            NativePickResult::Selected(validate_picked_dir(&dir_str).unwrap())
+        );
+
+        // macOS: (-128) User canceled -> Canceled；其他非 0 错误 -> Unavailable
+        assert_eq!(
+            classify_macos_dialog_parts(false, b"", b"execution error: User canceled. (-128)"),
+            NativePickResult::Canceled
+        );
+        assert_eq!(
+            classify_macos_dialog_parts(
+                false,
+                b"",
+                b"execution error: No user interaction allowed. (-1713)"
+            ),
+            NativePickResult::Unavailable
+        );
+
+        // Windows PowerShell: 正常退出空输出 -> Canceled；非 0 退出 -> Unavailable
+        let b64_dir = base64::engine::general_purpose::STANDARD.encode(dir_str.as_bytes());
+        assert_eq!(
+            classify_windows_powershell_parts(true, b64_dir.as_bytes()),
+            NativePickResult::Selected(validate_picked_dir(&dir_str).unwrap())
+        );
+        assert_eq!(
+            classify_windows_powershell_parts(true, b""),
+            NativePickResult::Canceled
+        );
+        assert_eq!(
+            classify_windows_powershell_parts(false, b""),
+            NativePickResult::Unavailable
+        );
+
+        // /fs/pick_dir JSON 载荷区分 canceled 与 unavailable
+        let canceled_json = fs_pick_dir_json(NativePickResult::Canceled);
+        assert_eq!(canceled_json["canceled"], true);
+        assert_eq!(canceled_json["unavailable"], false);
+        assert!(canceled_json["path"].is_null());
+
+        let unavailable_json = fs_pick_dir_json(NativePickResult::Unavailable);
+        assert_eq!(unavailable_json["canceled"], false);
+        assert_eq!(unavailable_json["unavailable"], true);
+        assert!(unavailable_json["path"].is_null());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn native_shell_open_is_unavailable_in_ssh_sessions() {
+        let prev_conn = std::env::var_os("SSH_CONNECTION");
+        let prev_tty = std::env::var_os("SSH_TTY");
+        std::env::set_var("SSH_CONNECTION", "10.0.0.2 51234 10.0.0.1 22");
+        assert!(is_ssh_session());
+        assert!(!native_shell_open_available());
+
+        match prev_conn {
+            Some(v) => std::env::set_var("SSH_CONNECTION", v),
+            None => std::env::remove_var("SSH_CONNECTION"),
+        }
+        match prev_tty {
+            Some(v) => std::env::set_var("SSH_TTY", v),
+            None => std::env::remove_var("SSH_TTY"),
+        }
     }
 }
 
@@ -26388,6 +27897,33 @@ mod tests {
             resolve_chat_provider(&config, Some("claude/claude-opus-4-7".into())).unwrap();
         assert_eq!(sel, "claude");
         assert_eq!(p.model, "claude-opus-4-7");
+    }
+
+    #[test]
+    fn resolve_public_id_supports_slashes_in_both_account_and_model() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "default_model": "ds-alias",
+            "provider_accounts": {
+                "org/newapi": {
+                    "provider": "chat-completions",
+                    "base_url": "https://newapi.example/v1"
+                }
+            },
+            "models": {
+                "ds-alias": {
+                    "account": "org/newapi",
+                    "model": "deepseek-ai/DeepSeek-V3",
+                    "context_window": 131072
+                }
+            }
+        }))
+        .unwrap();
+
+        let (sel, p) =
+            resolve_chat_provider(&config, Some("org/newapi/deepseek-ai/DeepSeek-V3".into()))
+                .unwrap();
+        assert_eq!(sel, "ds-alias");
+        assert_eq!(p.model, "deepseek-ai/DeepSeek-V3");
     }
 
     #[test]
@@ -26698,6 +28234,8 @@ mod tests {
             token_optional: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             http_router: Arc::new(std::sync::OnceLock::new()),
             extra_remote: Arc::new(std::sync::Mutex::new(None)),
+            live_tls: Arc::new(tls_server::LiveTlsState::new()),
+            remote_tls: Arc::new(remote_tls::RemoteTlsManager::new()),
         }
     }
 
@@ -26735,23 +28273,23 @@ mod tests {
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     }
 
+    fn encode_query_val(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(*b as char);
+            } else {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+        out
+    }
+
     #[tokio::test]
     async fn fs_tree_supports_workspaces_outside_bound_working_dir() {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt as _;
-
-        fn encode_query_val(s: &str) -> String {
-            let mut out = String::with_capacity(s.len());
-            for b in s.as_bytes() {
-                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                    out.push(*b as char);
-                } else {
-                    out.push_str(&format!("%{:02X}", b));
-                }
-            }
-            out
-        }
 
         let home = ScopedChatHome::new();
         let bound_dir = home._dir.path().join("source");
@@ -26862,6 +28400,84 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "AGENTS.md"));
+    }
+
+    #[tokio::test]
+    async fn fs_list_route_expands_tilde_and_returns_drives_and_shortcuts() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let home = ScopedChatHome::new();
+        let temp_root = home._dir.path().join("fs_list_case");
+        std::fs::create_dir_all(temp_root.join("visible_proj")).unwrap();
+        std::fs::create_dir_all(temp_root.join(".hidden_cfg")).unwrap();
+
+        let state = chat_test_state(&home);
+        let app = Router::new()
+            .route("/fs/list", axum::routing::get(crate::fs_list))
+            .with_state(state);
+
+        // 1. 临时目录验证：列举普通子目录、过滤点开头隐藏目录、返回 drives 与 shortcuts
+        let dir_uri = format!(
+            "/fs/list?path={}",
+            encode_query_val(&temp_root.to_string_lossy())
+        );
+        let dir_resp = app
+            .clone()
+            .oneshot(Request::builder().uri(dir_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(dir_resp.status(), StatusCode::OK);
+        let dir_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dir_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let dirs = dir_body["dirs"].as_array().unwrap();
+        assert!(dirs.iter().any(|d| d == "visible_proj"));
+        assert!(!dirs.iter().any(|d| d == ".hidden_cfg"));
+        assert!(!dir_body["drives"].as_array().unwrap().is_empty());
+        assert!(dir_body["shortcuts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "home"));
+
+        // 2. `~` 与空路径均可展开到真实用户主目录，不存在的 `~/...` 返回 400
+        if let Some(real_home) = jeikcode_config::util::real_home_dir() {
+            let canon_home = real_home.canonicalize().unwrap_or(real_home);
+            let expected_home = jeikcode_capabilities::pathnorm::strip_verbatim_path(&canon_home)
+                .to_string_lossy()
+                .to_string();
+            for uri in ["/fs/list?path=~", "/fs/list?path="] {
+                let tilde_resp = app
+                    .clone()
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(tilde_resp.status(), StatusCode::OK);
+                let tilde_body: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(tilde_resp.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(tilde_body["path"], expected_home);
+            }
+        }
+
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/fs/list?path=~/no_such_dir_xyz_999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -27063,7 +28679,7 @@ mod tests {
 
         let old_pending = jeikcode_capabilities::session::PendingPermission {
             session_id: session_id.into(),
-            call_id: "ollama_call_0".into(),
+            call_id: "call_0".into(),
             tool_name: tool_name.into(),
             reason: "Requires approval".into(),
             arguments: serde_json::json!({ "query": "old" }),
@@ -27288,7 +28904,7 @@ mod tests {
 
         let pending = PendingPermission {
             session_id: session_id.into(),
-            call_id: "ollama_call_0".into(),
+            call_id: "call_0".into(),
             tool_name: "mcp__srv__query".into(),
             reason: "Requires approval".into(),
             arguments: serde_json::json!({ "query": "current" }),
@@ -27593,6 +29209,7 @@ mod tests {
             stop_reason: Some("stopped".into()),
             message: None,
             message_id: None,
+            explained_by_event_id: None,
         }
     }
 
@@ -27714,6 +29331,97 @@ mod tests {
         assert!(
             rx2.try_recv().is_err(),
             "cleared session must not replay lingering terminal frames"
+        );
+    }
+
+    #[tokio::test]
+    async fn admit_clears_stale_terminal_and_finalize_preserves_early_error_with_op_id() {
+        let registry = ActiveChatRegistry::default();
+        let sid = "session-early-err";
+
+        // 1. 第一回合正常完成，留下 Done 终态缓存
+        let first = registry.admit(Some(sid), Some("req-1")).await.unwrap();
+        registry
+            .mark_terminal(&first.operation_id, &done_event(sid))
+            .await;
+        assert!(registry.complete(&first.operation_id).await);
+
+        // 2. 第二回合受理后必须立刻清掉旧 Done，防止新回合异常退出时复播旧 Done
+        let second = registry.admit(Some(sid), Some("req-2")).await.unwrap();
+        assert!(
+            registry.last_terminal_operation_id(sid).await.is_none(),
+            "admit must evict previous turn terminal cache"
+        );
+
+        // 3. 模拟 process_chat_request 早错进入 finalize_chat_task：
+        //    必须写入 Error 终态并保留 req-2 的 operation_id，供迟到的 /chat/watch 接收。
+        let (tx_ev, _rx_ev) = tokio::sync::mpsc::unbounded_channel();
+        let terminal_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing =
+            tokio::spawn(async { Err::<(), anyhow::Error>(anyhow::anyhow!("model not found")) });
+        finalize_chat_task(
+            failing,
+            &tx_ev,
+            &registry,
+            &second.operation_id,
+            sid,
+            &terminal_sent,
+        )
+        .await;
+
+        assert_eq!(
+            registry.last_terminal_operation_id(sid).await.as_deref(),
+            Some("req-2")
+        );
+        let (watch_tx, mut watch_rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = registry
+            .subscribe_or_standby(sid, None, &watch_tx, true)
+            .await;
+        assert!(matches!(outcome, WatchOutcome::Standby));
+        match watch_rx.try_recv().expect("early error must be replayed") {
+            (_, ChatEvent::Error { message, .. }) => assert!(message.contains("model not found")),
+            other => panic!("expected replayed ChatEvent::Error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compacted_historical_message_is_never_classified_as_unpersisted_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = NativeSessionManager::with_root(dir.path().to_path_buf());
+        let sid = "sess-compacted-guard";
+
+        // 展示账本包含 Turn 1..3，其中 Turn 2 (u-2) 已被上下文压缩移出 snapshot，
+        // snapshot 仅剩 Turn 1 (u-1) + Turn 3 (u-3, a-3)。
+        manager
+            .append_display_user(sid, "u-1", "q1", &[], Some(100))
+            .unwrap();
+        manager
+            .append_display_user(sid, "u-2", "q2-compacted", &[], Some(200))
+            .unwrap();
+        manager
+            .append_display_user(sid, "u-3", "q3-active", &[], Some(300))
+            .unwrap();
+        manager
+            .append_display_user(sid, "u-4-tail", "q4-unpersisted", &[], Some(400))
+            .unwrap();
+
+        let mut u1 = jeikcode_kernel::message::Message::user("q1");
+        u1.id = Some("u-1".into());
+        let mut u3 = jeikcode_kernel::message::Message::user("q3-active");
+        u3.id = Some("u-3".into());
+        let snapshot_messages = vec![u1, u3];
+
+        // u-2 位于存续消息 u-3 之前：绝不是未落盘尾巴，截断必须 fail-closed
+        assert!(
+            !is_unpersisted_tail_prompt(&manager, sid, &snapshot_messages, "u-2"),
+            "compacted turn u-2 must not be treated as unpersisted tail"
+        );
+        assert!(target_compacted_in_display(&manager, sid, Some("u-2")));
+
+        // u-4-tail 严格位于存续消息 u-3 之后：属于未落盘尾部提问，允许排他清理
+        assert!(
+            is_unpersisted_tail_prompt(&manager, sid, &snapshot_messages, "u-4-tail"),
+            "unpersisted tail prompt strictly after snapshot tail may be cleaned"
         );
     }
 
@@ -28069,6 +29777,7 @@ mod tests {
                     stop_reason: None,
                     message: None,
                     message_id: None,
+                    explained_by_event_id: None,
                 },
             )
             .await;
@@ -28430,6 +30139,7 @@ mod tests {
             skip_tls_verify: false,
             ephemeral: false,
             capable_model: None,
+            compat: Default::default(),
             pricing: None,
             supports_vision: Some(jeikcode_config::util::model_name_suggests_vision(model)),
             reasoning_model: None,
@@ -28719,6 +30429,64 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "only the physical bucket may list these sessions"
+        );
+    }
+
+    #[test]
+    fn list_projects_and_sessions_strip_verbatim_prefix_while_keeping_bucket() {
+        use jeikcode_capabilities::session::{CatalogLocation, SessionManager, SessionMeta};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_bucket = "7c1ce6c9b02ff508";
+        let manager = SessionManager::with_root(tmp.path().join(legacy_bucket));
+
+        // 模拟历史磁盘遗留的 `\\?\C:\Users\Administrator` 会话记录
+        let mut legacy_meta = SessionMeta::new("legacy-win-session", "/placeholder", 10);
+        legacy_meta.working_dir = r"\\?\C:\Users\Administrator".into();
+        legacy_meta.message_count = 2;
+        manager.write_meta(&legacy_meta).unwrap();
+
+        let legacy_slash_bucket = "8d2df7d0c1300619";
+        let slash_manager = SessionManager::with_root(tmp.path().join(legacy_slash_bucket));
+        let mut slash_meta = SessionMeta::new("legacy-slash-session", "/placeholder", 20);
+        slash_meta.working_dir = "//?/D:/repo/Demo".into();
+        slash_meta.message_count = 2;
+        slash_manager.write_meta(&slash_meta).unwrap();
+
+        let active = CatalogLocation {
+            id: "legacy-win-session".into(),
+            project_bucket: legacy_bucket.into(),
+        };
+        let projects = list_projects_in_root(tmp.path(), Some(&active)).unwrap();
+        assert_eq!(projects.len(), 2);
+        let win_proj = projects.iter().find(|p| p.hash == legacy_bucket).unwrap();
+        assert_eq!(
+            win_proj.working_dir,
+            std::path::PathBuf::from(r"C:\Users\Administrator")
+        );
+        // Unix 下 `\` 不是路径分隔符，`.file_name()` 会保留完整字符串；Windows 下拆出目录名。
+        let expected_win_name = if cfg!(windows) {
+            "Administrator"
+        } else {
+            r"C:\Users\Administrator"
+        };
+        assert_eq!(win_proj.name, expected_win_name);
+
+        let slash_proj = projects
+            .iter()
+            .find(|p| p.hash == legacy_slash_bucket)
+            .unwrap();
+        assert_eq!(
+            slash_proj.working_dir,
+            std::path::PathBuf::from("D:/repo/Demo")
+        );
+        assert_eq!(slash_proj.name, "Demo");
+
+        let sessions = list_sessions_in_root(tmp.path(), legacy_bucket, Some(&active)).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].working_dir,
+            std::path::PathBuf::from(r"C:\Users\Administrator")
         );
     }
 
@@ -30215,18 +31983,26 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         assert_eq!(loaded_trunc.snapshot.messages[0].text, "first question");
         assert_eq!(loaded_trunc.snapshot.messages[1].text, "first answer");
 
-        // 3. Source session immutability & first fork preserved
+        // 3. Source session immutability & first fork preserved & visible in project list
         let loaded_source = manager.load_native_session(source_id).unwrap();
         assert_eq!(loaded_source.snapshot.messages.len(), 4);
         assert_eq!(loaded_source.meta.message_count, 4);
         assert!(manager.load_native_session(&full_fork.id).is_ok());
 
+        let visible =
+            list_all_sessions_in_root(home._dir.path().join("sessions").as_path(), None).unwrap();
+        let visible_ids: std::collections::HashSet<&str> =
+            visible.iter().map(|s| s.meta.id.as_str()).collect();
+        assert!(visible_ids.contains(source_id));
+        assert!(visible_ids.contains(full_fork.id.as_str()));
+        assert!(visible_ids.contains(trunc_fork.id.as_str()));
+
         // 4. 404 on missing session
         let missing_resp = fork_session(
-            State(state),
+            State(state.clone()),
             axum::Extension(SessionMode::Ide),
             Path((
-                project_hash,
+                project_hash.clone(),
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
             )),
             None,
@@ -30234,6 +32010,516 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         .await
         .into_response();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // 5. User-bubble fork at q2 keeps [q1, r1, q2] and drops r2 in both snapshot and display
+        let source_rows: Vec<jeikcode_capabilities::session::DisplayRecord> = loaded_source
+            .snapshot
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let tid = m.meta.as_ref().map(|mm| mm.turn_id).unwrap_or(1);
+                jeikcode_capabilities::session::DisplayRecord::from_message(
+                    source_id,
+                    &working_dir,
+                    tid,
+                    idx as u32,
+                    m,
+                )
+            })
+            .collect();
+        manager
+            .rewrite_display_rows(source_id, &source_rows, 2, &[1, 2], false)
+            .unwrap();
+
+        let user_q2_resp = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((project_hash.clone(), source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_index: Some(99),
+                target_message_id: loaded_source.snapshot.messages[2].id.clone(),
+                expected_text: Some("second question".to_string()),
+                expected_role: Some("user".to_string()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(user_q2_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(user_q2_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let q2_fork: ForkSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        let loaded_q2_fork = manager.load_native_session(&q2_fork.id).unwrap();
+        let texts: Vec<&str> = loaded_q2_fork
+            .snapshot
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["first question", "first answer", "second question"]
+        );
+        let (_meta, q2_display_rows) = manager.read_display(&q2_fork.id).unwrap().unwrap();
+        let display_texts: Vec<&str> = q2_display_rows.iter().map(|r| r.content.as_str()).collect();
+        assert_eq!(
+            display_texts,
+            vec!["first question", "first answer", "second question"]
+        );
+
+        // 6. Missing explicit target_message_id fails closed instead of mis-truncating
+        let stale_resp = fork_session(
+            State(state),
+            axum::Extension(SessionMode::Ide),
+            Path((project_hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_index: Some(99),
+                target_message_id: Some("non-existent-msg-id".to_string()),
+                expected_role: Some("user".to_string()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(stale_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn fork_session_across_workspaces_rewrites_session_id_and_creates_project() {
+        use jeikcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use jeikcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let src_dir = home._dir.path().join("src_workspace");
+        let dst_dir = home._dir.path().join("dst_workspace");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let src_hash = NativeSessionManager::project_hash(&src_dir);
+        let dst_hash = NativeSessionManager::project_hash(&dst_dir);
+        let src_manager = NativeSessionManager::for_project(&src_dir);
+        let dst_manager = NativeSessionManager::for_project(&dst_dir);
+
+        let source_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let lease = src_manager.acquire_lease(source_id).unwrap();
+        let src_display = jeikcode_capabilities::pathnorm::to_display(&src_dir);
+        let m0 = Message::system(format!(
+            "<environment>\n## Runtime Environment\n- Platform: Windows 11.\n- Project working directory: `{src_display}`.\n- Git branch: main.\n</environment>"
+        ));
+        let m_legacy = Message::system(format!(
+            "=== SESSION BASELINE ===\nWorking directory: {src_display}\nPlatform: windows"
+        ));
+        let mut m1 = Message::user(format!(
+            "hello\n\n<system-reminder>\nCurrent session ID: {source_id} — Use this ONLY when needed.\n</system-reminder>"
+        ));
+        m1.meta = Some(MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let mut m2 = Message::assistant("world", Vec::new());
+        m2.meta = Some(MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let snapshot = SessionSnapshot::new(vec![m0, m_legacy, m1, m2]);
+        let mut meta = SessionMeta::new(source_id, src_dir.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.name = "Source Chat".into();
+        meta.user_renamed = true;
+        meta.message_count = 4;
+        meta.turn_count = 1;
+        src_manager
+            .commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        let resp = fork_session(
+            State(state),
+            axum::Extension(SessionMode::Ide),
+            Path((src_hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_index: Some(2),
+                inclusive: Some(true),
+                title: Some("Source Chat-a1b".into()),
+                working_dir: Some(dst_dir.clone()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let forked: ForkSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(forked.success);
+        assert_eq!(forked.name, "Source Chat-a1b");
+        assert_eq!(forked.project_hash, dst_hash);
+
+        let loaded = dst_manager.load_native_session(&forked.id).unwrap();
+        let norm_dst = normalize_working_dir_case(dst_dir);
+        let dst_display = jeikcode_capabilities::pathnorm::to_display(&norm_dst);
+        assert_eq!(
+            forked.message_count as usize,
+            loaded.snapshot.messages.len()
+        );
+        assert!(loaded.snapshot.messages[0]
+            .text
+            .contains(&format!("- Project working directory: `{dst_display}`.")));
+        assert!(!loaded
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains(&src_display) || m.text.contains("=== SESSION BASELINE")));
+        let first_real = loaded
+            .snapshot
+            .messages
+            .iter()
+            .find(|m| m.role == jeikcode_kernel::message::Role::User && !m.synthetic)
+            .unwrap();
+        assert!(!first_real.text.contains(source_id));
+        assert!(first_real
+            .text
+            .contains(&format!("Current session ID: {}", forked.id)));
+        let tail = loaded.snapshot.messages.last().unwrap();
+        assert!(tail.synthetic);
+        assert_eq!(
+            tail.internal_origin.as_deref(),
+            Some(jeikcode_coding::parts::WORKSPACE_MIGRATED_ORIGIN)
+        );
+        assert!(tail
+            .text
+            .contains("The user has switched this session to a new working directory."));
+        assert!(!tail.text.contains(&dst_display));
+        assert_eq!(loaded.meta.working_dir, norm_dst.to_string_lossy());
+        assert!(!forked.source_deleted);
+        assert!(src_manager.load_native_session(source_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn fork_session_same_workspace_and_move_handle_migration_reminder_and_scopes() {
+        use jeikcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use jeikcode_kernel::message::{Message, MessageMeta, Role, SessionSnapshot};
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let src_dir = home._dir.path().join("scope_src_ws");
+        let dst_dir = home._dir.path().join("scope_dst_ws");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(src_dir.join("AGENTS.md"), "source-only-rules").unwrap();
+        std::fs::write(dst_dir.join("AGENTS.md"), "target-only-rules").unwrap();
+
+        let src_hash = NativeSessionManager::project_hash(&src_dir);
+        let dst_hash = NativeSessionManager::project_hash(&dst_dir);
+        let src_manager = NativeSessionManager::for_project(&src_dir);
+        let dst_manager = NativeSessionManager::for_project(&dst_dir);
+
+        let source_id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let lease = src_manager.acquire_lease(source_id).unwrap();
+        let mut u1 = Message::user(format!(
+            "check setup\n\n<system-reminder>\nCurrent session ID: {source_id}\n</system-reminder>"
+        ));
+        u1.meta = Some(MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let a1 = Message::assistant("done", Vec::new());
+        let snap = SessionSnapshot::new(vec![
+            Message::synthetic_user(
+                "<project_instructions>\nsource-only-rules\n</project_instructions>",
+            ),
+            u1,
+            a1,
+        ]);
+        let mut meta = SessionMeta::new(source_id, src_dir.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.name = "Scope Test".into();
+        meta.user_renamed = true;
+        meta.message_count = 3;
+        meta.turn_count = 1;
+        src_manager
+            .commit_native_import(
+                &lease,
+                Some(&snap),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        // 1. 同目录复制（dir_changed = false）：更新 session ID 与规则，但绝不生成幽灵迁移提醒。
+        let same_resp = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((src_hash.clone(), source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                title: Some("Same Copy".into()),
+                working_dir: Some(src_dir.clone()),
+                mode: Some("copy".into()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(same_resp.status(), StatusCode::OK);
+        let same_bytes = axum::body::to_bytes(same_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let same_forked: ForkSessionResponse = serde_json::from_slice(&same_bytes).unwrap();
+        let same_loaded = src_manager.load_native_session(&same_forked.id).unwrap();
+        assert!(!same_loaded.snapshot.messages.iter().any(|m| {
+            m.internal_origin.as_deref() == Some(jeikcode_coding::parts::WORKSPACE_MIGRATED_ORIGIN)
+        }));
+        assert!(same_loaded
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && !m.synthetic && m.text.contains(&same_forked.id)));
+
+        // 2. 跨目录移动（mode = "move", dir_changed = true）：替换 AGENTS.md + session ID，追加迁移提醒，删除源会话。
+        let move_resp = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((src_hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                title: Some("Cross Move".into()),
+                working_dir: Some(dst_dir.clone()),
+                mode: Some("move".into()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(move_resp.status(), StatusCode::OK);
+        let move_bytes = axum::body::to_bytes(move_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let moved: ForkSessionResponse = serde_json::from_slice(&move_bytes).unwrap();
+        assert!(moved.source_deleted);
+        assert_eq!(moved.project_hash, dst_hash);
+        assert!(src_manager.load_native_session(source_id).is_err());
+
+        let move_loaded = dst_manager.load_native_session(&moved.id).unwrap();
+        assert!(move_loaded
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains("target-only-rules")));
+        assert!(!move_loaded
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains("source-only-rules")));
+        let tail = move_loaded.snapshot.messages.last().unwrap();
+        assert_eq!(
+            tail.internal_origin.as_deref(),
+            Some(jeikcode_coding::parts::WORKSPACE_MIGRATED_ORIGIN)
+        );
+        assert!(tail
+            .text
+            .contains("The user has switched this session to a new working directory."));
+        assert!(!tail.text.contains(&moved.id));
+
+        // 3. 验证 /skills 和 /commands 支持按 ?working_dir= 查询目标项目作用域。
+        std::fs::create_dir_all(dst_dir.join(".jeikcode/skills/dst-skill")).unwrap();
+        std::fs::write(
+            dst_dir.join(".jeikcode/skills/dst-skill/SKILL.md"),
+            "---\nname: dst-skill\ndescription: target skill\n---\nbody",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dst_dir.join(".jeikcode/commands")).unwrap();
+        std::fs::write(
+            dst_dir.join(".jeikcode/commands/dstcmd.md"),
+            "---\ndescription: target command\n---\nhi",
+        )
+        .unwrap();
+
+        let skills_resp = get_skills(
+            State(state.clone()),
+            Query(CapQuery {
+                working_dir: Some(dst_dir.to_string_lossy().into_owned()),
+                scope: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(skills_resp.status(), StatusCode::OK);
+        let skills_bytes = axum::body::to_bytes(skills_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let skills: Vec<serde_json::Value> = serde_json::from_slice(&skills_bytes).unwrap();
+        assert!(skills.iter().any(|s| {
+            s.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.ends_with("dst-skill"))
+        }));
+
+        let cmds_resp = get_commands(
+            State(state),
+            Query(CapQuery {
+                working_dir: Some(dst_dir.to_string_lossy().into_owned()),
+                scope: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(cmds_resp.status(), StatusCode::OK);
+        let cmds_bytes = axum::body::to_bytes(cmds_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cmds: Vec<serde_json::Value> = serde_json::from_slice(&cmds_bytes).unwrap();
+        assert!(cmds
+            .iter()
+            .any(|c| c.get("name").and_then(|v| v.as_str()) == Some("dstcmd")));
+    }
+
+    #[tokio::test]
+    async fn fork_session_move_mode_deletes_source_and_migrates_pin() {
+        use jeikcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use jeikcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let src_dir = home._dir.path().join("move_src_workspace");
+        let dst_dir = home._dir.path().join("move_dst_workspace");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let src_hash = NativeSessionManager::project_hash(&src_dir);
+        let dst_hash = NativeSessionManager::project_hash(&dst_dir);
+        let src_manager = NativeSessionManager::for_project(&src_dir);
+        let dst_manager = NativeSessionManager::for_project(&dst_dir);
+
+        let source_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let lease = src_manager.acquire_lease(source_id).unwrap();
+        let mut m1 = Message::user("move me".to_string());
+        m1.meta = Some(MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let snapshot = SessionSnapshot::new(vec![m1]);
+        let mut meta = SessionMeta::new(source_id, src_dir.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.name = "Source Move Chat".into();
+        meta.user_renamed = true;
+        meta.message_count = 1;
+        meta.turn_count = 1;
+        src_manager
+            .commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        let _ = crate::sidebar_projects::pin_session_id(source_id, true);
+        assert!(crate::sidebar_projects::is_session_pinned(source_id));
+
+        let resp = fork_session(
+            State(state),
+            axum::Extension(SessionMode::Ide),
+            Path((src_hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                title: Some("Moved Chat".into()),
+                working_dir: Some(dst_dir.clone()),
+                mode: Some("move".into()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let moved: ForkSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(moved.success);
+        assert!(moved.source_deleted);
+        assert_eq!(moved.name, "Moved Chat");
+        assert_eq!(moved.project_hash, dst_hash);
+        assert_ne!(moved.id, source_id);
+
+        assert!(dst_manager.load_native_session(&moved.id).is_ok());
+        assert!(src_manager.load_native_session(source_id).is_err());
+        assert!(!crate::sidebar_projects::is_session_pinned(source_id));
+        assert!(crate::sidebar_projects::is_session_pinned(&moved.id));
+    }
+
+    #[test]
+    fn fork_session_sidebar_breakpoint_excludes_active_process_and_stops_at_user() {
+        use jeikcode_kernel::message::{Message, Role};
+        use jeikcode_kernel::tool::ToolCall;
+
+        let u1 = Message::user("first question");
+        let a1 = Message::assistant("first final answer", Vec::new());
+        let mut u2 = Message::user("second question");
+        u2.id = Some("u2-id".into());
+        let a2_tool = Message::assistant(
+            "",
+            vec![ToolCall {
+                id: "tc1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            }],
+        );
+        let t2 = Message::tool_result("tc1", "file body", false);
+
+        // Idle with final answer at end -> keeps through final answer, drops nothing.
+        let idle_final = select_sidebar_fork_messages(vec![u1.clone(), a1.clone()], false, None);
+        assert_eq!(idle_final.len(), 2);
+        assert_eq!(idle_final[1].role, Role::Assistant);
+
+        // Idle after interrupted intermediate tool calls -> drops incomplete tool calls back to u2.
+        let idle_tool_tail = select_sidebar_fork_messages(
+            vec![
+                u1.clone(),
+                a1.clone(),
+                u2.clone(),
+                a2_tool.clone(),
+                t2.clone(),
+            ],
+            false,
+            None,
+        );
+        assert_eq!(idle_tool_tail.len(), 3);
+        assert_eq!(idle_tool_tail.last().unwrap().text, "second question");
+
+        // Replying in progress (tool loop already on disk) -> keeps through active turn's user bubble u2.
+        let active_mid_tool = select_sidebar_fork_messages(
+            vec![u1.clone(), a1.clone(), u2.clone(), a2_tool, t2],
+            true,
+            None,
+        );
+        assert_eq!(active_mid_tool.len(), 3);
+        assert_eq!(active_mid_tool.last().unwrap().text, "second question");
+
+        // Replying in round 1 before user prompt flushed -> appends admitted user prompt as tail breakpoint.
+        let admitted = AdmittedUser {
+            content: "live third question".into(),
+            display_text: "live third question".into(),
+            created_at: Some(12345),
+            client_input_id: Some("u3-id".into()),
+            images: Vec::new(),
+        };
+        let active_round1 = select_sidebar_fork_messages(vec![u1, a1], true, Some(&admitted));
+        assert_eq!(active_round1.len(), 3);
+        assert_eq!(active_round1.last().unwrap().text, "live third question");
+        assert_eq!(active_round1.last().unwrap().id.as_deref(), Some("u3-id"));
     }
 
     /// Real-session stability probe. Skipped by default; run with:
@@ -30876,6 +33162,7 @@ mod channel_mode_tests {
                 stop_reason: None,
                 message: None,
                 message_id: None,
+                explained_by_event_id: None,
             },
         ];
         let (perm, user) = pending_interactive_from_replay(&sequenced(&events));

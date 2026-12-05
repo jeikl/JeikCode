@@ -479,7 +479,7 @@ class JeikCodeChatPanel(
 
     private fun showCreateProviderDialog() {
         val name = JTextField("default")
-        val type = JComboBox(arrayOf("openai", "claude", "ollama"))
+        val type = JComboBox(arrayOf("chat-completions", "responses", "anthropic", "gemini"))
         val model = JTextField("gpt-4o-mini")
         val apiKey = JPasswordField()
         val baseUrl = JTextField()
@@ -519,7 +519,7 @@ class JeikCodeChatPanel(
     private fun showEditProviderDialog() {
         val selected = selectedProvider() ?: return
         val name = JTextField(selected.name)
-        val type = JComboBox(arrayOf("openai", "claude", "ollama")).apply { selectedItem = selected.type.ifBlank { "openai" } }
+        val type = JComboBox(arrayOf("chat-completions", "responses", "anthropic", "gemini")).apply { selectedItem = selected.type.ifBlank { "chat-completions" } }
         val model = JTextField(selected.model)
         val apiKey = JPasswordField()
         val clearApiKey = JCheckBox("Clear API key", false)

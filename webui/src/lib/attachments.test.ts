@@ -10,10 +10,14 @@ import {
   planLossyEncoders,
   parseImageDataUrl,
   looksLikeHeif,
+  adaptiveImageBudget,
+  appendImagesWithinBudget,
+  MAX_IMAGES,
   MAX_IMAGE_MB,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_DIMENSION,
   MAX_PANORAMA_DIMENSION,
+  MAX_TOTAL_IMAGE_BASE64_BYTES,
 } from './attachments.ts';
 
 test('formatUserMessageWithAttachments appends numbered absolute paths', () => {
@@ -139,4 +143,28 @@ test('countPending splits images and files', () => {
     { id: '3', kind: 'file', name: 'b.txt', size: 4, file: new File(['y'], 'b.txt') },
   ]);
   assert.deepEqual(counts, { images: 1, files: 2 });
+});
+
+test('MAX_IMAGES is 10 and adaptiveImageBudget tightens per-image caps for large batches', () => {
+  assert.equal(MAX_IMAGES, 10);
+  const single = adaptiveImageBudget(0, 0, 1);
+  assert.equal(single.lossyBudgetBytes, MAX_IMAGE_BYTES);
+  const tenAtOnce = adaptiveImageBudget(0, 0, 10);
+  assert.ok(tenAtOnce.lossyBudgetBytes <= Math.floor((MAX_TOTAL_IMAGE_BASE64_BYTES * 3) / 4 / 10) + 1);
+  assert.ok(tenAtOnce.maxDimension < MAX_IMAGE_DIMENSION);
+});
+
+test('appendImagesWithinBudget enforces both 10-image cap and total base64 budget', () => {
+  const small = { media_type: 'image/png', data: 'AAAA' };
+  const existing = Array.from({ length: 8 }, () => small);
+  const candidates = [small, small, small];
+  const resCount = appendImagesWithinBudget(existing, candidates);
+  assert.equal(resCount.accepted.length, 2);
+  assert.equal(resCount.skippedCountLimit, 1);
+  assert.equal(resCount.skippedByteBudget, 0);
+
+  const big = { media_type: 'image/png', data: 'A'.repeat(6 * 1024 * 1024) };
+  const resBudget = appendImagesWithinBudget([big, big], [big]);
+  assert.equal(resBudget.accepted.length, 0);
+  assert.equal(resBudget.skippedByteBudget, 1);
 });

@@ -244,12 +244,7 @@ pub fn iter_installed_plugin_assets() -> Vec<InstalledPluginAssets> {
     iter_installed_plugin_assets_for(&working_dir)
 }
 
-/// Iterate over installed plugins visible from `working_dir`.
-///
-/// User-scoped plugins are global. Project/local plugins are resolved from the
-/// supplied directory rather than the process current directory, so a driver
-/// can reload capabilities after `/cd` without discovering the wrong project.
-pub fn iter_installed_plugin_assets_for(working_dir: &Path) -> Vec<InstalledPluginAssets> {
+fn iter_installed_plugin_assets_opt(working_dir: Option<&Path>) -> Vec<InstalledPluginAssets> {
     let mut result = Vec::new();
 
     // User scope (global).
@@ -284,28 +279,31 @@ pub fn iter_installed_plugin_assets_for(working_dir: &Path) -> Vec<InstalledPlug
     }
 
     // Project and Local scopes.
-    for scope in [InstallScope::Project, InstallScope::Local] {
-        if let Some(project_root) = paths::project_plugins_root(working_dir, &scope) {
-            if let Some(state_path) = paths::project_installed_plugins_file(working_dir, &scope) {
-                if state_path.exists() {
-                    if let Ok(state) = load_installed_plugins_file(&state_path) {
-                        for e in state.plugins.into_values() {
-                            let abs = project_root.join(&e.plugin_dir);
-                            if !abs.exists() {
-                                continue;
+    if let Some(working_dir) = working_dir {
+        for scope in [InstallScope::Project, InstallScope::Local] {
+            if let Some(project_root) = paths::project_plugins_root(working_dir, &scope) {
+                if let Some(state_path) = paths::project_installed_plugins_file(working_dir, &scope)
+                {
+                    if state_path.exists() {
+                        if let Ok(state) = load_installed_plugins_file(&state_path) {
+                            for e in state.plugins.into_values() {
+                                let abs = project_root.join(&e.plugin_dir);
+                                if !abs.exists() {
+                                    continue;
+                                }
+                                let mut manifest = load_plugin_manifest(&abs).unwrap_or_default();
+                                if manifest.skills.is_none() && abs.join("SKILL.md").exists() {
+                                    manifest.skills =
+                                        Some(super::manifest::PathOrList::One("./".into()));
+                                }
+                                result.push(InstalledPluginAssets {
+                                    plugin: e.plugin,
+                                    marketplace: e.marketplace,
+                                    plugin_dir: abs,
+                                    manifest,
+                                    scope: e.scope,
+                                });
                             }
-                            let mut manifest = load_plugin_manifest(&abs).unwrap_or_default();
-                            if manifest.skills.is_none() && abs.join("SKILL.md").exists() {
-                                manifest.skills =
-                                    Some(super::manifest::PathOrList::One("./".into()));
-                            }
-                            result.push(InstalledPluginAssets {
-                                plugin: e.plugin,
-                                marketplace: e.marketplace,
-                                plugin_dir: abs,
-                                manifest,
-                                scope: e.scope,
-                            });
                         }
                     }
                 }
@@ -316,11 +314,20 @@ pub fn iter_installed_plugin_assets_for(working_dir: &Path) -> Vec<InstalledPlug
     result
 }
 
-/// Plugin skill directories visible from `working_dir`, paired with the
-/// namespace used by [`crate::skills::SkillRegistry::load_dir`].
-pub fn installed_plugin_skill_dirs(working_dir: &Path) -> Vec<(PathBuf, String)> {
+/// Iterate over installed plugins visible from `working_dir`.
+///
+/// User-scoped plugins are global. Project/local plugins are resolved from the
+/// supplied directory rather than the process current directory, so a driver
+/// can reload capabilities after `/cd` without discovering the wrong project.
+pub fn iter_installed_plugin_assets_for(working_dir: &Path) -> Vec<InstalledPluginAssets> {
+    iter_installed_plugin_assets_opt(Some(working_dir))
+}
+
+fn plugin_skill_dirs_from_assets(
+    assets_list: Vec<InstalledPluginAssets>,
+) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
-    for assets in iter_installed_plugin_assets_for(working_dir) {
+    for assets in assets_list {
         for dir in assets.skills_dirs() {
             if dir.exists() {
                 out.push((dir, assets.plugin.clone()));
@@ -328,6 +335,12 @@ pub fn installed_plugin_skill_dirs(working_dir: &Path) -> Vec<(PathBuf, String)>
         }
     }
     out
+}
+
+/// Plugin skill directories visible from `working_dir`, paired with the
+/// namespace used by [`crate::skills::SkillRegistry::load_dir`].
+pub fn installed_plugin_skill_dirs(working_dir: &Path) -> Vec<(PathBuf, String)> {
+    plugin_skill_dirs_from_assets(iter_installed_plugin_assets_for(working_dir))
 }
 
 /// Reload standard skills and then overlay installed-plugin skills.
@@ -343,6 +356,37 @@ pub fn reload_skill_registry(
         registry.load_dir(&dir, Some(&namespace));
     }
     warnings
+}
+
+/// 仅加载全局用户级 Skills 与用户级已安装插件 Skills，完全不绑定任何工作区目录。
+pub fn reload_global_skill_registry(registry: &mut crate::skills::SkillRegistry) -> Vec<String> {
+    let warnings = registry.reload_global();
+    for (dir, namespace) in plugin_skill_dirs_from_assets(iter_installed_plugin_assets_opt(None)) {
+        registry.load_dir(&dir, Some(&namespace));
+    }
+    warnings
+}
+
+/// 返回轻量 `/api/skills/stamp` 所需的插件安装状态文件与技能根目录列表（不读取任何 `SKILL.md`）。
+pub fn installed_plugin_skill_watch_targets(
+    working_dir: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut state_files = Vec::new();
+    if let Some(p) = paths::installed_plugins_file() {
+        state_files.push(p);
+    }
+    if let Some(wd) = working_dir {
+        for scope in [InstallScope::Project, InstallScope::Local] {
+            if let Some(p) = paths::project_installed_plugins_file(wd, &scope) {
+                state_files.push(p);
+            }
+        }
+    }
+    let skill_dirs = plugin_skill_dirs_from_assets(iter_installed_plugin_assets_opt(working_dir))
+        .into_iter()
+        .map(|(dir, _)| dir)
+        .collect();
+    (state_files, skill_dirs)
 }
 
 #[cfg(test)]

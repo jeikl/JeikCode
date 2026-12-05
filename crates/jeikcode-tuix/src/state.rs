@@ -339,6 +339,7 @@ impl UserInputPanel {
                     declined: false,
                     selected,
                     text: None,
+                    images: vec![],
                 })
             }
             Multiple => {
@@ -357,12 +358,14 @@ impl UserInputPanel {
                     declined: false,
                     selected,
                     text: None,
+                    images: vec![],
                 })
             }
             Text => Some(UserInputResponse {
                 declined: false,
                 selected: vec![],
                 text: Some(self.text.clone()),
+                images: vec![],
             }),
         }
     }
@@ -1853,7 +1856,12 @@ impl UiState {
     ) -> Vec<PendingSteer> {
         let mut confirmed = Vec::new();
         for input in inputs {
-            let input_clean = strip_steer_envelope_for_tui(&input.text);
+            let input_clean = input
+                .display_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| strip_steer_envelope_for_tui(&input.text));
             let found_idx = self.pending_steers.iter().position(|pending| {
                 let pending_clean = strip_steer_envelope_for_tui(&pending.message.text);
                 (pending_clean == input_clean
@@ -3338,6 +3346,7 @@ mod tests {
             text: "one".into(),
             images: Vec::new(),
             message_id: None,
+            display_text: Some("one".into()),
         }]); // kernel confirms one fold
         assert_eq!(
             confirmed
@@ -3357,6 +3366,7 @@ mod tests {
                 text: "remote".into(),
                 images: Vec::new(),
                 message_id: None,
+                display_text: None,
             }])
             .is_empty(),
             "a different client's fold cannot consume the local queue front"
@@ -3370,6 +3380,7 @@ mod tests {
                 text: "two".into(),
                 images: Vec::new(),
                 message_id: None,
+                display_text: Some("two".into()),
             }])[0]
                 .message
                 .text,
@@ -3381,6 +3392,7 @@ mod tests {
                 text: "remote".into(),
                 images: Vec::new(),
                 message_id: None,
+                display_text: None,
             }])
             .is_empty(),
             "spurious / cross-client fold cannot fabricate a local echo"

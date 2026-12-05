@@ -449,13 +449,42 @@ function getCacheTtlMs(input: RequestInfo | URL): number {
 }
 
 /** Invalidate cached GETs after a mutation or an authoritative event. */
-export function invalidateApiGetCache(): void {
+const CONFIG_MUTATION_PREFIXES = [
+  '/providers',
+  '/provider-accounts',
+  '/config',
+  '/live/provider',
+  '/live/reasoning_effort',
+];
+
+export function invalidateCapabilitiesCache(): void {
+  for (const key of [...getCache.keys()]) {
+    if (
+      key.includes('/capabilities') ||
+      key.includes('/mcp') ||
+      key.includes('/skills') ||
+      key.includes('/prompts')
+    ) {
+      getCache.delete(key);
+    }
+  }
+}
+
+export function invalidateApiGetCache(mutatedPath?: string): void {
   for (const key of [...getCache.keys()]) {
     if (key.includes('/projects') || key.includes('/sessions') || key.includes('/chat')) {
       getCache.delete(key);
     }
   }
   projectSessionsEtagCache.clear();
+  if (
+    mutatedPath &&
+    CONFIG_MUTATION_PREFIXES.some(
+      (prefix) => mutatedPath === prefix || mutatedPath.startsWith(`${prefix}/`),
+    )
+  ) {
+    invalidateConfigCache();
+  }
 }
 
 function requestUrlString(input: RequestInfo | URL): string {
@@ -575,7 +604,8 @@ async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promi
     if ((init.method ?? 'GET').toUpperCase() !== 'GET' && res.ok) {
       // `seen` only clears a badge; it does not change the session list.
       // Invalidating on every session switch would defeat the short TTL cache.
-      if (!requestPathname(input).endsWith('/seen')) invalidateApiGetCache();
+      const pathname = requestPathname(input);
+      if (!pathname.endsWith('/seen')) invalidateApiGetCache(pathname);
     }
     return res;
   }
@@ -738,10 +768,20 @@ export type SSEEvent =
   | { type: 'permission_request'; session_id: string; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: unknown }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
-  | { type: 'steered'; count: number; inputs: { text: string; images?: ImageData[]; message_id?: string }[]; client_input_ids?: Array<string | null>; timestamps?: Array<number | null>; anchor_message_id?: string }
-  | { type: 'done'; tokens: unknown; tool_calls: unknown; session_id: string; stop_reason?: string; message?: string; message_id?: string; operation_id?: string }
+  | { type: 'steered'; count: number; inputs: { text: string; display_text?: string; images?: ImageData[]; message_id?: string }[]; client_input_ids?: Array<string | null>; timestamps?: Array<number | null>; anchor_message_id?: string }
+  | {
+      type: 'done';
+      tokens: unknown;
+      tool_calls: unknown;
+      session_id: string;
+      stop_reason?: string;
+      message?: string;
+      message_id?: string;
+      operation_id?: string;
+      explained_by_event_id?: string;
+    }
   | { type: 'stopped'; session_id?: string; operation_id?: string }
-  | { type: 'error'; message: string; message_id?: string; operation_id?: string }
+  | { type: 'error'; message: string; message_id?: string; operation_id?: string; event_id?: string }
   /** 连上来的第一帧权威运行状态：不靠 replay/轮询收尾。 */
   | { type: 'state'; running: boolean; stop_reason?: string; message?: string }
   | { type: 'warning'; message: string; message_id?: string; /** Live path: committed compaction's post-context tokens. */ tokens_after?: number }
@@ -792,6 +832,8 @@ export type SSEEvent =
 export interface ModelInfo {
   /** Selection id / 模型别名（配置键）。 */
   provider: string;
+  /** 可选展示名（跨账号同名模型在界面保留一致名称，底层通过 selection id 绑定账号）。 */
+  display_name?: string | null;
   /** Wire model id（上游模型 ID）。 */
   model: string;
   /** 所属提供商账号 id。 */
@@ -809,6 +851,10 @@ export interface ModelInfo {
   thinking_budget?: number | null;
   /** Configured max output tokens, if any. */
   max_tokens?: number | null;
+  /** Last active timestamp (ms epoch), if recorded. */
+  last_used_at?: number | null;
+  /** Added/created timestamp (ms epoch), if recorded. */
+  created_at?: number | null;
 }
 
 export async function getModels(): Promise<ModelInfo[]> {
@@ -1039,30 +1085,62 @@ export async function cancelChatSteer(
   }
 }
 
-export async function revealInFileExplorer(path: string, cwd?: string): Promise<{ success: boolean; is_dir?: boolean }> {
-  const resp = await apiFetch('/fs/reveal', {
+export interface ShellOpenError extends Error {
+  unavailable?: boolean;
+}
+
+async function postShellPath(endpoint: '/fs/reveal' | '/fs/open', path: string, cwd?: string): Promise<any> {
+  const resp = await apiFetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ path, cwd }),
   });
   if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error((err as any).error || `HTTP ${resp.status}`);
+    const body = await resp.json().catch(() => ({}));
+    const err = new Error((body as any).error || `HTTP ${resp.status}`) as ShellOpenError;
+    if ((body as any).unavailable) err.unavailable = true;
+    throw err;
   }
   return resp.json();
 }
 
-export async function openFileWithOs(path: string, cwd?: string): Promise<{ success: boolean }> {
-  const resp = await apiFetch('/fs/open', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ path, cwd }),
-  });
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error((err as any).error || `HTTP ${resp.status}`);
+export async function revealInFileExplorer(path: string, cwd?: string): Promise<{ success: boolean; is_dir?: boolean }> {
+  return postShellPath('/fs/reveal', path, cwd);
+}
+
+/**
+ * 统一的资源管理器定位入口：仅在本机回环且服务端具备图形桌面环境时呼起；
+ * 异地 WebUI、SSH 隧道或无图形环境自动回退到前端预览逻辑。
+ */
+export async function revealInFileExplorerWithFallback(opts: {
+  isLoopback: boolean;
+  path: string;
+  cwd?: string;
+  onRevealed?: () => void;
+  onFallback: () => void;
+  onError?: (error: unknown) => void;
+  reveal?: (path: string, cwd?: string) => Promise<{ success: boolean; is_dir?: boolean }>;
+}): Promise<void> {
+  if (!opts.isLoopback) {
+    opts.onFallback();
+    return;
   }
-  return resp.json();
+  try {
+    await (opts.reveal ?? revealInFileExplorer)(opts.path, opts.cwd);
+    opts.onRevealed?.();
+  } catch (err: any) {
+    if (err?.unavailable) {
+      opts.onFallback();
+      return;
+    }
+    if (opts.onError) {
+      opts.onError(err);
+    }
+  }
+}
+
+export async function openFileWithOs(path: string, cwd?: string): Promise<{ success: boolean }> {
+  return postShellPath('/fs/open', path, cwd);
 }
 
 export function getFsRawUrl(filePath: string): string {
@@ -1181,13 +1259,44 @@ export interface RuntimeSessionInfo {
   terminal_seq?: number;
 }
 
+function cleanWorkingDirField(value: unknown): string {
+  return typeof value === 'string' ? stripExtendedPathPrefix(value) : '';
+}
+
+function normalizeProjectInfo(p: ProjectInfo): ProjectInfo {
+  const working_dir = cleanWorkingDirField(p?.working_dir);
+  return working_dir === p?.working_dir ? p : { ...p, working_dir };
+}
+
+function normalizeProjectState(p: ProjectState): ProjectState {
+  if (!p) return p;
+  const working_dir = cleanWorkingDirField(p.working_dir);
+  const previous_dir =
+    typeof p.previous_dir === 'string' ? stripExtendedPathPrefix(p.previous_dir) : p.previous_dir;
+  const recent_dirs = Array.isArray(p.recent_dirs)
+    ? p.recent_dirs.map((d) => cleanWorkingDirField(d))
+    : p.recent_dirs;
+  return { ...p, working_dir, previous_dir, recent_dirs };
+}
+
+function normalizeSessionRow<T extends { working_dir?: string }>(row: T): T {
+  if (!row || typeof row.working_dir !== 'string') return row;
+  const clean = stripExtendedPathPrefix(row.working_dir);
+  return clean === row.working_dir ? row : { ...row, working_dir: clean };
+}
+
+function normalizeRuntimeRow(row: RuntimeSessionInfo): RuntimeSessionInfo {
+  const clean = cleanWorkingDirField(row?.working_dir);
+  return clean === row?.working_dir ? row : { ...row, working_dir: clean };
+}
+
 /** Live runners across sessions, including the latest terminal label. */
 export async function getRuntimeSessions(): Promise<RuntimeSessionInfo[]> {
   const resp = await apiFetch('/runtime/sessions', { headers: authHeaders() });
   if (!resp.ok) throw new Error(`runtime sessions failed: ${resp.status}`);
   const body: unknown = await resp.json();
   if (!Array.isArray(body)) throw new Error('runtime sessions returned an invalid payload');
-  return body as RuntimeSessionInfo[];
+  return (body as RuntimeSessionInfo[]).map(normalizeRuntimeRow);
 }
 
 /** Session id and event version from a clicked OS toast, or null when unavailable. */
@@ -1834,7 +1943,7 @@ export async function listSessions(): Promise<SessionMetaWithProject[]> {
   if (!resp.ok) throw new Error(`list sessions failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('list sessions returned an invalid payload');
-  return data as SessionMetaWithProject[];
+  return (data as SessionMetaWithProject[]).map(normalizeSessionRow);
 }
 
 // A single project's sessions, UNCAPPED (reads one bucket directly). This is
@@ -1855,7 +1964,7 @@ export async function listProjectSessions(projectHash: string): Promise<SessionM
   if (!resp.ok) throw new Error(`list project sessions failed: ${resp.status}`);
   const list: unknown = await resp.json();
   if (!Array.isArray(list)) throw new Error('list project sessions returned an invalid payload');
-  const rows = (list as SessionMeta[]).map((m) => ({ ...m, project_hash: projectHash }));
+  const rows = (list as SessionMeta[]).map((m) => normalizeSessionRow({ ...m, project_hash: projectHash }));
   const etag = resp.headers.get('ETag');
   if (etag) projectSessionsEtagCache.set(projectHash, { etag, rows });
   return rows;
@@ -1883,7 +1992,7 @@ export async function searchSessions(q: string): Promise<SessionMetaWithProject[
   if (!resp.ok) throw new Error(`search sessions failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('search sessions returned an invalid payload');
-  return data as SessionMetaWithProject[];
+  return (data as SessionMetaWithProject[]).map(normalizeSessionRow);
 }
 
 // Resolve a (short) session id to its full record across all projects, UNCAPPED.
@@ -1895,7 +2004,8 @@ export async function resolveSession(id: string): Promise<SessionMetaWithProject
   });
   if (resp.status === 404) return null;
   if (!resp.ok) throw new Error(`resolve session failed: ${resp.status}`);
-  return resp.json();
+  const row = (await resp.json()) as SessionMetaWithProject;
+  return normalizeSessionRow(row);
 }
 
 export interface CreateSessionResponse {
@@ -1911,7 +2021,7 @@ export async function createSession(
   title?: string,
 ): Promise<CreateSessionResponse> {
   const body: Record<string, string> = {};
-  if (workingDir) body.working_dir = workingDir;
+  if (workingDir) body.working_dir = stripExtendedPathPrefix(workingDir);
   if (title) body.title = title;
   const resp = await apiFetch('/sessions', {
     method: 'POST',
@@ -1919,7 +2029,8 @@ export async function createSession(
     body: JSON.stringify(body),
   });
   if (!resp.ok) throw new Error(`create session failed: ${resp.status}`);
-  return resp.json();
+  const created = (await resp.json()) as CreateSessionResponse;
+  return normalizeSessionRow(created);
 }
 
 export async function renameSession(
@@ -2051,6 +2162,50 @@ export async function truncateSession(
   return readApiJson(resp);
 }
 
+export interface ForkSessionResult {
+  success: boolean;
+  id: string;
+  name: string;
+  parent_id: string;
+  root_id: string;
+  working_dir: string;
+  project_hash: string;
+  message_count: number;
+  turn_count: number;
+  created_at: number;
+  source_deleted?: boolean;
+}
+
+export async function forkSession(
+  projectHash: string,
+  sessionId: string,
+  params: {
+    target_index?: number;
+    target_message_id?: string;
+    expected_text?: string;
+    expected_role?: 'user' | 'assistant';
+    inclusive?: boolean;
+    title?: string;
+    working_dir?: string;
+    exclude_active_reply?: boolean;
+    mode?: 'copy' | 'move';
+  },
+): Promise<ForkSessionResult> {
+  const payload = params.working_dir
+    ? { ...params, working_dir: stripExtendedPathPrefix(params.working_dir) }
+    : params;
+  const resp = await apiFetch(
+    `/projects/${encodeURIComponent(projectHash)}/sessions/${encodeURIComponent(sessionId)}/fork`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(payload),
+    },
+  );
+  const res = await readApiJson<ForkSessionResult>(resp);
+  return normalizeSessionRow(res);
+}
+
 // --- Config types ---
 
 export interface AccountInfo {
@@ -2059,10 +2214,13 @@ export interface AccountInfo {
   base_url?: string;
   has_api_key: boolean;
   skip_tls_verify?: boolean;
+  last_used_at?: number | null;
+  created_at?: number | null;
 }
 
 export interface ProviderInfo {
   name: string;
+  display_name?: string | null;
   type: string;
   model: string;
   account?: string;
@@ -2081,6 +2239,8 @@ export interface ProviderInfo {
   skip_tls_verify?: boolean;
   supports_vision?: boolean | null;
   reasoning_model?: boolean | null;
+  last_used_at?: number | null;
+  created_at?: number | null;
 }
 
 export interface ConfigInfo {
@@ -2110,7 +2270,8 @@ export function invalidateConfigCache(): void {
   configSnapshotCache = null;
   for (const key of [...getCache.keys()]) {
     const urlPart = key.split('|')[0] ?? '';
-    if (requestPathname(urlPart) === '/config') {
+    const pathname = requestPathname(urlPart);
+    if (pathname === '/config' || pathname === '/models' || pathname === '/api/bootstrap') {
       getCache.delete(key);
     }
   }
@@ -2154,11 +2315,53 @@ export async function postAutoGitSync(enabled: boolean): Promise<void> {
   if (!resp.ok) throw new Error(`set auto git sync failed: ${resp.status}`);
 }
 
+export type RemoteAccessProtocol = 'http' | 'https';
+export type RemoteTlsMode = 'self_signed' | 'acme' | 'custom';
+export type RemoteTlsProvisioningStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+export type RemoteTlsLogLevel = 'info' | 'ok' | 'error' | 'stop';
+
+export interface RemoteTlsTextEntry {
+  key: string;
+  params?: Record<string, string>;
+  level?: RemoteTlsLogLevel | null;
+  detail_entry?: RemoteTlsTextEntry | null;
+  text: string;
+}
+
+export interface RemoteTlsProvisioningState {
+  job_id: string;
+  mode: RemoteTlsMode;
+  status: RemoteTlsProvisioningStatus;
+  target?: string | null;
+  target_key?: string | null;
+  logs: string[];
+  log_entries?: RemoteTlsTextEntry[];
+  started_at: number;
+  updated_at: number;
+  error?: string | null;
+  error_entry?: RemoteTlsTextEntry | null;
+}
+
+export interface RemoteTlsStatus {
+  mode: RemoteTlsMode;
+  ready: boolean;
+  domain?: string | null;
+  cert_path?: string | null;
+  key_path?: string | null;
+  hosts?: string[] | null;
+  expires_at?: string | null;
+  error?: string | null;
+  error_entry?: RemoteTlsTextEntry | null;
+  provisioning?: RemoteTlsProvisioningState | null;
+}
+
 export interface RemoteAccessStatus {
   host: string;
   port: number;
   no_token: boolean;
   active: boolean;
+  protocol?: RemoteAccessProtocol;
+  tls?: RemoteTlsStatus | null;
   token?: string | null;
   url?: string | null;
   urls?: string[] | null;
@@ -2172,16 +2375,34 @@ export interface RemoteAccessStatus {
   launch_mode?: string;
 }
 
+async function readRemoteAccessResponse(resp: Response, fallbackLabel: string): Promise<RemoteAccessStatus> {
+  if (!resp.ok) {
+    let detail = '';
+    try {
+      const payload = await resp.json();
+      detail = payload?.error || '';
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail || `${fallbackLabel}: ${resp.status}`);
+  }
+  return resp.json();
+}
+
 export async function getRemoteAccess(): Promise<RemoteAccessStatus> {
   const resp = await apiFetch('/api/remote-access', { headers: authHeaders() });
-  if (!resp.ok) throw new Error(`remote access status failed: ${resp.status}`);
-  return resp.json();
+  return readRemoteAccessResponse(resp, 'remote access status failed');
 }
 
 export async function postRemoteAccess(
   body: {
     host: string;
     port: number;
+    protocol?: RemoteAccessProtocol;
+    tls_mode?: RemoteTlsMode;
+    tls_domain?: string;
+    tls_cert_path?: string;
+    tls_key_path?: string;
     token?: string;
     no_token?: boolean;
     stop?: boolean;
@@ -2201,23 +2422,33 @@ export async function postRemoteAccess(
     body: JSON.stringify(body),
     signal,
   });
-  if (!resp.ok) {
-    let detail = '';
-    try {
-      const payload = await resp.json();
-      detail = payload?.error || '';
-    } catch {
-      /* ignore */
-    }
-    throw new Error(detail || `remote access failed: ${resp.status}`);
-  }
-  return resp.json();
+  return readRemoteAccessResponse(resp, 'remote access failed');
 }
+
+export async function postRemoteTlsCancel(): Promise<RemoteAccessStatus> {
+  const resp = await apiFetch('/api/remote-access/tls/cancel', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  return readRemoteAccessResponse(resp, 'tls provisioning cancel failed');
+}
+
+export async function postRemoteTlsRetry(): Promise<RemoteAccessStatus> {
+  const resp = await apiFetch('/api/remote-access/tls/retry', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  return readRemoteAccessResponse(resp, 'tls provisioning retry failed');
+}
+
+export type ProcessDisplayMode = 'key_details' | 'full';
 
 export interface DesktopSettings {
   close_action: 'ask' | 'tray' | 'quit';
   agent_mode_policy?: 'memory' | 'global';
   agent_global_mode?: ApprovalMode;
+  process_display_mode?: ProcessDisplayMode;
+  github_coauthor?: boolean;
   runtime_model_switch?: boolean;
   autostart?: boolean;
   hide_taskbar_icon?: boolean;
@@ -2235,6 +2466,8 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       close_action: 'ask',
       agent_mode_policy: 'memory',
       agent_global_mode: 'build',
+      process_display_mode: 'key_details',
+      github_coauthor: true,
       runtime_model_switch: false,
       autostart: false,
       hide_taskbar_icon: false,
@@ -2289,12 +2522,14 @@ export async function getProjects(): Promise<ProjectInfo[]> {
   if (!resp.ok) throw new Error(`list projects failed: ${resp.status}`);
   const body: unknown = await resp.json();
   if (!Array.isArray(body)) throw new Error('list projects returned an invalid payload');
-  return body as ProjectInfo[];
+  return (body as ProjectInfo[]).map(normalizeProjectInfo);
 }
 
 export interface SidebarProjects {
   hidden: string[];
   pinned: ProjectInfo[];
+  pinned_projects?: Record<string, number>;
+  pinned_sessions?: Record<string, number>;
 }
 
 let sidebarBroadcastChannel: BroadcastChannel | null = null;
@@ -2328,10 +2563,23 @@ export async function getSidebarProjects(): Promise<SidebarProjects> {
   return parseSidebarProjects(body);
 }
 
+function parsePinRecord(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k && typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 function parseSidebarProjects(body: Partial<SidebarProjects> | null | undefined): SidebarProjects {
   return {
     hidden: Array.isArray(body?.hidden) ? body.hidden.filter((h) => typeof h === 'string') : [],
-    pinned: Array.isArray(body?.pinned) ? body.pinned : [],
+    pinned: Array.isArray(body?.pinned) ? body.pinned.map(normalizeProjectInfo) : [],
+    pinned_projects: parsePinRecord(body?.pinned_projects),
+    pinned_sessions: parsePinRecord(body?.pinned_sessions),
   };
 }
 
@@ -2377,6 +2625,32 @@ export async function revealSidebarProject(hash: string): Promise<SidebarProject
   return parseSidebarProjects(body);
 }
 
+/** Pin or unpin a project in the shared sidebar (independent from session pins). */
+export async function pinSidebarProject(hash: string, pinned: boolean): Promise<SidebarProjects> {
+  const resp = await apiFetch('/projects/sidebar/pin-project', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ hash, pinned }),
+  });
+  if (!resp.ok) throw new Error(`pin project failed: ${resp.status}`);
+  const body = await resp.json() as Partial<SidebarProjects>;
+  broadcastSidebarProjects();
+  return parseSidebarProjects(body);
+}
+
+/** Pin or unpin a session in the shared sidebar (independent from project pins). */
+export async function pinSidebarSession(sessionId: string, pinned: boolean): Promise<SidebarProjects> {
+  const resp = await apiFetch('/projects/sidebar/pin-session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ session_id: sessionId, pinned }),
+  });
+  if (!resp.ok) throw new Error(`pin session failed: ${resp.status}`);
+  const body = await resp.json() as Partial<SidebarProjects>;
+  broadcastSidebarProjects();
+  return parseSidebarProjects(body);
+}
+
 // --- Current project state ---
 
 export interface ProjectState {
@@ -2393,7 +2667,7 @@ export interface ProjectState {
 export async function getProject(): Promise<ProjectState> {
   const resp = await apiFetch('/project', { headers: authHeaders() });
   if (!resp.ok) throw new Error(`get project failed: ${resp.status}`);
-  return resp.json();
+  return normalizeProjectState((await resp.json()) as ProjectState);
 }
 
 // --- MCP server status ---
@@ -2413,34 +2687,53 @@ export interface McpStatusInfo {
   blocked?: string[];
 }
 
-export async function getMcpStatus(workingDir?: string): Promise<McpStatusInfo> {
-  const q = workingDir ? `?working_dir=${encodeURIComponent(workingDir)}` : '';
-  const resp = await apiFetch(`/mcp/status${q}`, { headers: authHeaders() });
+export async function getMcpStatus(
+  workingDir?: string,
+  scope?: SettingsConfigScope,
+): Promise<McpStatusInfo> {
+  const params = new URLSearchParams();
+  if (scope) params.set('scope', scope);
+  if (workingDir && scope !== 'global') {
+    params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  }
+  const qs = params.toString();
+  const resp = await apiFetch(`/mcp/status${qs ? `?${qs}` : ''}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`mcp status failed: ${resp.status}`);
   return resp.json();
 }
 
 /** Re-read mcp.json and remount MCP servers (POST /mcp/reload). */
-export async function postMcpReload(): Promise<{ ok: boolean; status?: string; runtime_reloaded?: boolean }> {
+export async function postMcpReload(
+  workingDir?: string,
+): Promise<{ ok: boolean; status?: string; runtime_reloaded?: boolean; deferred?: boolean }> {
+  const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : undefined;
   const resp = await apiFetch('/mcp/reload', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: cleanWd ? { 'Content-Type': 'application/json', ...authHeaders() } : authHeaders(),
+    ...(cleanWd ? { body: JSON.stringify({ working_dir: cleanWd }) } : {}),
   });
-  if (!resp.ok) throw new Error(`mcp reload failed: ${resp.status}`);
-  return resp.json();
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `mcp reload failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data ?? { ok: true };
 }
 
-/** Trust the current project for MCP servers, then rebuild the MCP registry. */
-export async function postLiveMcpTrust(): Promise<{ ok: boolean; error?: string }> {
+/** Trust the target (or current) project for MCP servers, then rebuild the MCP registry. */
+export async function postLiveMcpTrust(
+  workingDir?: string,
+): Promise<{ ok: boolean; trusted?: boolean; reloaded?: boolean; deferred?: boolean; error?: string }> {
+  const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : undefined;
   const resp = await apiFetch('/live/mcp/trust', {
     method: 'POST',
-    headers: authHeaders(),
+    headers: cleanWd ? { 'Content-Type': 'application/json', ...authHeaders() } : authHeaders(),
+    ...(cleanWd ? { body: JSON.stringify({ working_dir: cleanWd }) } : {}),
   });
+  const data = await resp.json().catch(() => null);
   if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    return { ok: false, error: (err as any).error || `HTTP ${resp.status}` };
+    return { ok: false, error: data?.error || `HTTP ${resp.status}` };
   }
-  return resp.json();
+  invalidateCapabilitiesCache();
+  return data ?? { ok: true };
 }
 
 // --- User-invocable skills (for the input "+" attach menu) ---
@@ -2450,8 +2743,11 @@ export interface SkillInfo {
   description: string;
 }
 
-export async function getSkills(): Promise<SkillInfo[]> {
-  const resp = await apiFetch('/skills', { headers: authHeaders() });
+export async function getSkills(workingDir?: string): Promise<SkillInfo[]> {
+  const params = new URLSearchParams();
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const qs = params.toString();
+  const resp = await apiFetch(`/skills${qs ? `?${qs}` : ''}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`get skills failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('get skills returned an invalid payload');
@@ -2468,8 +2764,11 @@ export interface CommandInfo {
   args_requirement: CommandArgsRequirement;
 }
 
-export async function getCommands(): Promise<CommandInfo[]> {
-  const resp = await apiFetch('/commands', { headers: authHeaders() });
+export async function getCommands(workingDir?: string): Promise<CommandInfo[]> {
+  const params = new URLSearchParams();
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const qs = params.toString();
+  const resp = await apiFetch(`/commands${qs ? `?${qs}` : ''}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`get commands failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('get commands returned an invalid payload');
@@ -2513,7 +2812,8 @@ export interface CapabilityItem {
  * another project's servers and skills.
  */
 export async function getCapabilities(workingDir?: string): Promise<CapabilityItem[]> {
-  const q = workingDir ? `?working_dir=${encodeURIComponent(workingDir)}` : '';
+  const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : '';
+  const q = cleanWd ? `?working_dir=${encodeURIComponent(cleanWd)}` : '';
   const resp = await apiFetch(`/capabilities${q}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`capabilities failed: ${resp.status}`);
   const body = await resp.json() as { items?: CapabilityItem[] };
@@ -2531,12 +2831,310 @@ export async function toggleCapability(
   disabled: boolean,
   workingDir?: string,
 ): Promise<{ ok: boolean; error?: string; runtime_reloaded?: boolean }> {
+  const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : workingDir;
   const resp = await apiFetch('/capabilities/toggle', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ kind, id, scope, disabled, working_dir: workingDir }),
+    body: JSON.stringify({ kind, id, scope, disabled, working_dir: cleanWd }),
   });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) {
+    return { ok: false, error: data?.error || `toggle failed: ${resp.status}` };
+  }
+  invalidateCapabilitiesCache();
+  return data ?? { ok: true };
+}
+
+// --- Settings Visual Editors: MCP, Skills & Prompts ---
+
+export type SettingsConfigScope = 'global' | 'workspace';
+
+export interface McpServerConfigEntry {
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  auth?: unknown;
+  disabled?: boolean;
+  trust?: boolean;
+  autoApprove?: string[];
+  maxConcurrentCalls?: number;
+  scope?: 'project' | 'session' | 'global';
+  timeout_ms?: number;
+  extra?: Record<string, unknown>;
+}
+
+export interface McpConfigResponse {
+  scope: SettingsConfigScope;
+  path: string;
+  working_dir?: string;
+  stamp?: string;
+  exists: boolean;
+  raw_json: string;
+  servers: McpServerConfigEntry[];
+  statuses?: Record<string, { status: string; tool_count?: number; error?: string }>;
+  trusted?: boolean;
+  blocked?: string[];
+  parse_error?: string;
+}
+
+export async function getMcpStamp(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+): Promise<{ stamp: string }> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir && scope !== 'global') params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const resp = await apiFetch(`/api/mcp/stamp?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get mcp stamp failed: ${resp.status}`);
   return resp.json();
+}
+
+export async function getMcpConfig(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+  opts?: { defaults?: boolean },
+): Promise<McpConfigResponse> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir && scope !== 'global') params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  if (opts?.defaults) params.set('defaults', '1');
+  const resp = await apiFetch(`/api/mcp/config?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get mcp config failed: ${resp.status}`);
+  return resp.json();
+}
+
+export async function saveMcpConfig(
+  scope: SettingsConfigScope,
+  payload: { raw_json?: string; servers?: McpServerConfigEntry[] },
+  workingDir?: string,
+): Promise<{ ok: boolean; error?: string; config?: McpConfigResponse }> {
+  const resp = await apiFetch('/api/mcp/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      scope,
+      working_dir: workingDir ? stripExtendedPathPrefix(workingDir) : undefined,
+      ...payload,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `save mcp config failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export interface SkillFileInfo {
+  id: string;
+  name: string;
+  description: string;
+  dir: string;
+  skill_file: string;
+  source_scope: 'global' | 'workspace' | 'plugin';
+  editable: boolean;
+  content: string;
+  global_disabled: boolean;
+  project_disabled: boolean;
+  effective_disabled: boolean;
+}
+
+export interface SkillsConfigResponse {
+  scope: SettingsConfigScope;
+  path: string;
+  working_dir?: string;
+  stamp?: string;
+  project_scope_shared?: boolean;
+  exists: boolean;
+  raw_json: string;
+  disabled: string[];
+  skills: SkillFileInfo[];
+}
+
+export async function getSkillsStamp(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+): Promise<{ stamp: string }> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir && scope !== 'global') params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const resp = await apiFetch(`/api/skills/stamp?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get skills stamp failed: ${resp.status}`);
+  return resp.json();
+}
+
+export async function getSkillsConfig(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+  opts?: { defaults?: boolean },
+): Promise<SkillsConfigResponse> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir && scope !== 'global') params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  if (opts?.defaults) params.set('defaults', '1');
+  const resp = await apiFetch(`/api/skills/config?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get skills config failed: ${resp.status}`);
+  return resp.json();
+}
+
+export async function saveSkillsConfig(
+  scope: SettingsConfigScope,
+  payload: { raw_json?: string; disabled?: string[] },
+  workingDir?: string,
+): Promise<{ ok: boolean; error?: string; config?: SkillsConfigResponse }> {
+  const resp = await apiFetch('/api/skills/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      scope,
+      working_dir: workingDir ? stripExtendedPathPrefix(workingDir) : undefined,
+      ...payload,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `save skills config failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export async function saveSkillMarkdown(
+  payload: { scope: SettingsConfigScope; id?: string; name: string; content: string; working_dir?: string; create?: boolean },
+): Promise<{ ok: boolean; error?: string; config?: SkillsConfigResponse }> {
+  const resp = await apiFetch('/api/skills/file', {
+    method: payload.create ? 'POST' : 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      ...payload,
+      working_dir: payload.working_dir ? stripExtendedPathPrefix(payload.working_dir) : undefined,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `save skill file failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export async function deleteSkillFile(
+  payload: { scope: SettingsConfigScope; id: string; working_dir?: string },
+): Promise<{ ok: boolean; error?: string; config?: SkillsConfigResponse }> {
+  const resp = await apiFetch('/api/skills/file', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      ...payload,
+      working_dir: payload.working_dir ? stripExtendedPathPrefix(payload.working_dir) : undefined,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `delete skill failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export async function importSkillPackage(
+  payload: { source_dir: string; scope?: SettingsConfigScope; working_dir?: string },
+): Promise<{ ok: boolean; imported_name?: string; error?: string; config?: SkillsConfigResponse }> {
+  const resp = await apiFetch('/api/skills/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      ...payload,
+      source_dir: stripExtendedPathPrefix(payload.source_dir),
+      working_dir: payload.working_dir ? stripExtendedPathPrefix(payload.working_dir) : undefined,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `import skill failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export interface PromptBlockItem {
+  id: string;
+  label: string;
+  tag?: string;
+  role: 'system' | 'user';
+  kind: 'core_locked' | 'core_editable' | 'context_file' | 'runtime_readonly' | 'custom';
+  source: 'builtin' | 'global' | 'workspace' | 'runtime';
+  file_path?: string;
+  readonly: boolean;
+  deletable: boolean;
+  resettable?: boolean;
+  enabled: boolean;
+  content: string;
+  default_content?: string;
+}
+
+export interface UserInputWrapTemplate {
+  file_path: string;
+  source: 'global' | 'workspace' | 'builtin';
+  content: string;
+}
+
+export interface FirstUserQueryTemplate {
+  file_path: string;
+  source: 'global' | 'workspace' | 'builtin';
+  content?: string;
+  prefix: string;
+  suffix: string;
+  system_reminder_preview: string;
+}
+
+export interface PromptsConfigResponse {
+  scope: SettingsConfigScope;
+  working_dir?: string;
+  stamp?: string;
+  system_blocks: PromptBlockItem[];
+  user_input_wrap?: UserInputWrapTemplate;
+  user_blocks: PromptBlockItem[];
+  first_user_query: FirstUserQueryTemplate;
+}
+
+export async function getPromptsStamp(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+): Promise<{ stamp: string }> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const resp = await apiFetch(`/api/prompts/stamp?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get prompts stamp failed: ${resp.status}`);
+  return resp.json();
+}
+
+export async function getPromptsConfig(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+  opts?: { defaults?: boolean },
+): Promise<PromptsConfigResponse> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  if (opts?.defaults) params.set('defaults', '1');
+  const resp = await apiFetch(`/api/prompts/config?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get prompts config failed: ${resp.status}`);
+  return resp.json();
+}
+
+export async function savePromptsConfig(
+  scope: SettingsConfigScope,
+  payload: {
+    system_blocks: PromptBlockItem[];
+    user_input_wrap?: { content: string };
+    user_blocks: PromptBlockItem[];
+    first_user_query: { content?: string; prefix: string; suffix: string };
+  },
+  workingDir?: string,
+): Promise<{ ok: boolean; error?: string; config?: PromptsConfigResponse }> {
+  const resp = await apiFetch('/api/prompts/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      scope,
+      working_dir: workingDir ? stripExtendedPathPrefix(workingDir) : undefined,
+      ...payload,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `save prompts config failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
 }
 
 // --- Remote access (蒲公英 / Oray PGY) status ---
@@ -2568,9 +3166,10 @@ export async function getTunnelStatus(): Promise<TunnelStatus> {
 
 export interface CreateProviderBody {
   name: string;
-  type: string; // openai | anthropic | responses | ollama | claude
+  type: string; // chat-completions | responses | anthropic | gemini (plus legacy aliases)
   model: string;
   account?: string;
+  allow_duplicate?: boolean;
   api_key?: string;
   base_url?: string;
   context_window?: number;
@@ -2584,7 +3183,7 @@ export interface CreateProviderBody {
   set_default?: boolean;
 }
 
-export async function createProvider(body: CreateProviderBody): Promise<unknown> {
+export async function createProvider(body: CreateProviderBody): Promise<ProviderInfo> {
   const r = await apiFetch('/providers', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -2601,6 +3200,7 @@ export async function deleteProvider(name: string): Promise<void> {
 
 export interface UpdateProviderBody {
   name?: string;
+  allow_duplicate?: boolean;
   type?: string;
   model?: string;
   account?: string;
@@ -2618,7 +3218,7 @@ export interface UpdateProviderBody {
 }
 
 /** PATCH /providers/:name —— 部分更新已有 provider（可改名：body.name 传新名）。 */
-export async function updateProvider(name: string, body: UpdateProviderBody): Promise<unknown> {
+export async function updateProvider(name: string, body: UpdateProviderBody): Promise<ProviderInfo> {
   const r = await apiFetch(`/providers/${encodeURIComponent(name)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -2630,12 +3230,27 @@ export async function updateProvider(name: string, body: UpdateProviderBody): Pr
 
 export interface CreateOrUpdateAccountBody {
   id?: string;
+  deduplicate?: boolean;
   type?: string;
   base_url?: string;
   api_key?: string;
   clear_api_key?: boolean;
   clear_base_url?: boolean;
   skip_tls_verify?: boolean;
+}
+
+/** POST /provider-accounts —— 新建提供商账号，若同名已存在由服务端自动追加 `-2` 后缀。 */
+export async function createAccount(body: CreateOrUpdateAccountBody): Promise<AccountInfo> {
+  const r = await apiFetch('/provider-accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${r.status}`);
+  }
+  return r.json();
 }
 
 export async function createOrUpdateAccount(
@@ -2665,7 +3280,7 @@ export async function deleteAccount(id: string): Promise<void> {
   }
 }
 
-/** POST /providers/upstream-models — 拉取 openai/anthropic/responses/gemini/ollama 上游模型列表。 */
+/** POST /providers/upstream-models — 拉取 chat-completions/responses/anthropic/gemini 上游模型列表。 */
 export async function fetchUpstreamModels(body: {
   protocol?: string;
   base_url?: string;
@@ -2750,11 +3365,19 @@ export interface FsListResult {
   shortcuts?: FsShortcut[];
 }
 
-export async function listDir(path: string): Promise<FsListResult> {
+export async function listDir(
+  path: string,
+  opts?: { includeHidden?: boolean },
+): Promise<FsListResult> {
   const clean = stripExtendedPathPrefix(path);
-  const resp = await apiFetch('/fs/list?path=' + encodeURIComponent(clean), {
+  const hiddenParam = opts?.includeHidden ? '&include_hidden=1' : '';
+  const resp = await apiFetch('/fs/list?path=' + encodeURIComponent(clean) + hiddenParam, {
     headers: authHeaders(),
   });
+  if (!resp.ok) {
+    const e = await resp.json().catch(() => ({}));
+    throw new Error((e as any).error || `HTTP ${resp.status}`);
+  }
   const body = await resp.json() as FsListResult;
   if (body && typeof body.path === 'string') {
     body.path = stripExtendedPathPrefix(body.path);
@@ -2776,7 +3399,14 @@ export async function mkdir(path: string): Promise<{ path: string }> {
   return body;
 }
 
-export async function pickNativeDirectory(): Promise<{ path: string | null; canceled: boolean }> {
+export interface NativePickDirResult {
+  path: string | null;
+  canceled: boolean;
+  unavailable?: boolean;
+  in_flight?: boolean;
+}
+
+export async function pickNativeDirectory(): Promise<NativePickDirResult> {
   const r = await apiFetch('/fs/pick_dir', {
     method: 'POST',
     headers: { ...authHeaders() },
@@ -2789,7 +3419,7 @@ export async function pickNativeDirectory(): Promise<{ path: string | null; canc
 }
 
 /**
- * 统一的目录选择入口：本机回环呼起系统原生文件夹对话框，远端访问或原生接口报错时回退到网页端目录浏览器。
+ * 统一的目录选择入口：本机回环呼起系统原生文件夹对话框，远端访问、无图形环境或原生接口报错时回退到网页端目录浏览器。
  * 通过 `inFlightRef` 防止用户重复点击导致原生弹窗叠开。
  */
 export async function pickDirectoryWithFallback(opts: {
@@ -2797,7 +3427,7 @@ export async function pickDirectoryWithFallback(opts: {
   inFlightRef: { current: boolean };
   onPicked: (path: string) => void | Promise<void>;
   onFallback: () => void;
-  pickNative?: () => Promise<{ path: string | null; canceled: boolean }>;
+  pickNative?: () => Promise<NativePickDirResult>;
 }): Promise<void> {
   if (!opts.isLoopback) {
     opts.onFallback();
@@ -2807,6 +3437,10 @@ export async function pickDirectoryWithFallback(opts: {
   opts.inFlightRef.current = true;
   try {
     const res = await (opts.pickNative ?? pickNativeDirectory)();
+    if (res.unavailable) {
+      opts.onFallback();
+      return;
+    }
     if (!res.canceled && res.path) {
       await opts.onPicked(res.path);
     }
@@ -2891,7 +3525,7 @@ function uploadOneFile(
     xhr.onerror = () => reject(new Error('upload failed'));
     xhr.onabort = () => reject(new Error('upload aborted'));
     const body = new FormData();
-    body.append('working_dir', workingDir);
+    body.append('working_dir', stripExtendedPathPrefix(workingDir));
     body.append('files', file, file.name || 'upload.bin');
     xhr.send(body);
   });
@@ -2916,9 +3550,12 @@ export async function changeDir(path: string, setDefault = false): Promise<CdRes
       'Content-Type': 'application/json',
       ...authHeaders(),
     },
-    body: JSON.stringify({ path, set_default: setDefault }),
+    body: JSON.stringify({ path: stripExtendedPathPrefix(path), set_default: setDefault }),
   });
-  return resp.json();
+  const res = (await resp.json()) as CdResponse;
+  return typeof res?.current_dir === 'string'
+    ? { ...res, current_dir: stripExtendedPathPrefix(res.current_dir) }
+    : res;
 }
 
 /** Delete a historical project and its sessions catalog. */
@@ -3007,7 +3644,8 @@ export async function getSession(
   if (!resp.ok) {
     throw new Error(`getSession failed with status ${resp.status}`);
   }
-  const detail = normalizeSessionTodoSnapshot((await resp.json()) as SessionDetail);
+  const rawDetail = (await resp.json()) as SessionDetail;
+  const detail = normalizeSessionTodoSnapshot(normalizeSessionRow(rawDetail));
   const etag = resp.headers.get('ETag');
   if (cacheable && etag) {
     sessionDetailEtagCache.delete(requestPath);
@@ -3110,8 +3748,14 @@ export type GlobalWireEvent =
     }
   /** 全局配置热重载信号（如 CLI 执行 jeikcode ghimg 或后台配置更新）。 */
   | { type: 'config_reloaded' }
-  /** 侧栏项目可见性（隐藏/钉住/运行中自动恢复），跨实例就地对齐。 */
-  | { type: 'sidebar_projects'; hidden: string[]; pinned?: ProjectInfo[] }
+  /** 侧栏项目可见性与独立置顶状态变更，跨实例就地对齐。 */
+  | {
+      type: 'sidebar_projects';
+      hidden: string[];
+      pinned?: ProjectInfo[];
+      pinned_projects?: Record<string, number>;
+      pinned_sessions?: Record<string, number>;
+    }
   /** Git 仓库变更（discard / stage / commit / pull / fetch 等），跨实例全量广播 */
   | { type: 'git_updated'; cwd: string; fetch?: boolean }
   /** 终端会话变更（创建 / 关闭 / 清空），跨实例项目级全量广播 */
@@ -3122,10 +3766,14 @@ export type GlobalWireEvent =
   | { type: 'mode_global'; enabled: boolean; mode: ApprovalMode }
   /** MCP / 技能等能力开关或信任状态变更（跨实例广播）。 */
   | { type: 'capabilities_changed'; working_dir?: string | null }
+  /** Prompt 块 / order.json / preferences/user-wrap.md 变更（激活页即时同步）。 */
+  | { type: 'prompts_changed'; scope: string; working_dir?: string | null }
   /** Desktop/runtime settings changed in another instance. */
   | { type: 'desktop_settings'; settings: DesktopSettings }
   /** Scheduled task configs/status changed, notify all clients to refresh schedules. */
-  | { type: 'schedules_updated' };
+  | { type: 'schedules_updated' }
+  /** Remote access configuration or TLS provisioning state changed across instances. */
+  | { type: 'remote_access_updated'; status: RemoteAccessStatus };
 
 const GLOBAL_EVENTS_IDLE_TIMEOUT_MS = 30_000;
 
@@ -3392,7 +4040,7 @@ export async function postLiveReasoningEffort(
   thinkingBudget?: number | null,
   clearThinkingBudget?: boolean,
   sessionId?: string | null,
-): Promise<void> {
+): Promise<{ deferred?: boolean }> {
   const resp = await apiFetch('/live/reasoning_effort', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -3405,8 +4053,9 @@ export async function postLiveReasoningEffort(
     }),
   });
   if (!resp.ok) throw new Error(`set live reasoning effort failed: ${resp.status}`);
-  const body = await resp.json() as { ok?: boolean; error?: string };
+  const body = await resp.json() as { ok?: boolean; error?: string; deferred?: boolean };
   if (!body.ok) throw new Error(body.error ?? 'live runtime rejected reasoning effort');
+  return { deferred: body.deferred };
 }
 
 export interface UserInputQuestion {
@@ -3422,6 +4071,7 @@ export interface UserInputResponseBody {
   declined: boolean;
   selected: string[];
   text: string | null;
+  images?: ImageData[];
 }
 
 export interface UserInputRequestEvent {
@@ -3875,6 +4525,7 @@ export interface ConfigDiffItem {
   target_path: string;
   kind: 'new' | 'modified' | 'obsolete';
   selected: boolean;
+  unified_diff?: string;
 }
 
 export interface UpgradeDiffsResponse {
@@ -3892,6 +4543,7 @@ export interface BootstrapResponse {
   active_chat_ids: string[];
   runtime_sessions: RuntimeSessionInfo[];
   approval_mode: ApprovalModeResponse;
+  desktop_settings?: DesktopSettings;
   models: ModelInfo[];
   health: HealthInfo;
 }
@@ -3920,7 +4572,17 @@ export async function getBootstrap(opts?: { force?: boolean }): Promise<Bootstra
   const req = (async () => {
     const resp = await apiFetch('/api/bootstrap', { headers: authHeaders() });
     if (!resp.ok) throw new Error(`bootstrap failed: ${resp.status}`);
-    const data = (await resp.json()) as BootstrapResponse;
+    const raw = (await resp.json()) as BootstrapResponse;
+    const data: BootstrapResponse = {
+      ...raw,
+      project: normalizeProjectState(raw.project),
+      projects: Array.isArray(raw.projects) ? raw.projects.map(normalizeProjectInfo) : [],
+      sessions: Array.isArray(raw.sessions) ? raw.sessions.map(normalizeSessionRow) : [],
+      sidebar: parseSidebarProjects(raw.sidebar),
+      runtime_sessions: Array.isArray(raw.runtime_sessions)
+        ? raw.runtime_sessions.map(normalizeRuntimeRow)
+        : [],
+    };
     bootstrapCache = { at: Date.now(), data };
     return data;
   })().finally(() => {

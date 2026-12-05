@@ -1,7 +1,7 @@
 //! Real `LlmProvider` adapters (L1).
 //!
 //! The kernel's [`LlmProvider`](jeikcode_kernel::provider::LlmProvider) trait is the
-//! seam; these types implement it against real backends. Five adapters live here:
+//! seam; these types implement it against real backends. Four adapters live here:
 //!   - [`OpenAiCompatProvider`] — the **OpenAI-compatible** chat/completions surface
 //!     (GLM / DeepSeek / any OpenAI-shaped endpoint);
 //!   - [`ResponsesProvider`] — the **OpenAI Responses API** (`/v1/responses`), including
@@ -9,8 +9,7 @@
 //!   - [`AnthropicProvider`] — the **Anthropic Messages API** (`/v1/messages`, Claude),
 //!     including the signed extended-thinking round-trip;
 //!   - [`GeminiProvider`] — the **Google Gemini** `generateContent` /
-//!     `streamGenerateContent` surface (`thoughtSignature` + `thinkingConfig`);
-//!   - [`OllamaProvider`] — the **Ollama native** `/api/chat` (local models, NDJSON).
+//!     `streamGenerateContent` surface (`thoughtSignature` + `thinkingConfig`).
 //!
 //! Division of labour (mechanism vs policy):
 //!   - the kernel owns the *mechanism* — neutral `Message`/`StreamEvent`/`ChatOptions`
@@ -21,7 +20,6 @@
 
 mod anthropic;
 mod gemini;
-mod ollama;
 mod openai_compat;
 mod pricing_catalog;
 mod reasoning;
@@ -43,7 +41,7 @@ pub fn is_jeikcode_gateway(_base_url: &str) -> bool {
 /// Attach the product's OWN brand session headers to an outgoing provider request.
 ///
 /// One definition shared by EVERY transport (openai-compatible, responses,
-/// anthropic, gemini, ollama): a gateway pins/reuses a conversation by this id,
+/// anthropic, gemini): a gateway pins/reuses a conversation by this id,
 /// so a probe must send the same headers a real chat does. Keeping it in one
 /// place means a new protocol can never silently drop the session header, and
 /// only the product's own brand is advertised. Empty id ⇒ omitted (sub-agent /
@@ -58,8 +56,36 @@ pub(crate) fn apply_session_affinity(
     req.header("x-jeikcode-session-id", session_id)
         .header("x-session-id", session_id)
 }
+
+/// OPEN 阶段共享传输层重试：处理半开连接池重建与受管端点的 TLS 1.2 自适应降级探测。
+pub(crate) async fn handle_open_transport_retry(
+    client: &openai_compat::SwappableClient,
+    url: &str,
+    err: &reqwest::Error,
+    attempt: u32,
+    policy: &RetryPolicy,
+    was_capped: bool,
+    tls12_probe: &mut bool,
+) -> Result<bool, jeikcode_kernel::stream::ProviderError> {
+    if !retry::is_retryable_reqwest_error(err) || attempt >= policy.max_attempts {
+        return Ok(false);
+    }
+    let tls_corruption = retry::chain_has_tls_corruption(err);
+    let try_tls12 = jeikcode_config::tls::should_try_fallback(
+        url,
+        was_capped,
+        err.is_connect() || tls_corruption,
+    );
+    let wait = retry::compute_backoff(attempt, policy);
+    tokio::time::sleep(wait).await;
+    if try_tls12 || retry::is_stale_connection_error(err) || tls_corruption {
+        let capped = try_tls12 || was_capped;
+        client.rebuild(capped)?;
+        *tls12_probe = capped;
+    }
+    Ok(true)
+}
 pub use gemini::{model_supports_thinking, GeminiConfig, GeminiProvider};
-pub use ollama::{OllamaConfig, OllamaProvider};
 pub use openai_compat::{
     effort_control_applicable, model_suggests_vision, reason_effort_applicable,
     resolve_wire_effort, OpenAiCompatConfig, OpenAiCompatProvider,
@@ -75,6 +101,8 @@ pub use sign::{RequestSigner, RequestSigningError, SignedAuth};
 pub use timeouts::ApplyTimeouts;
 
 use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Fallback User-Agent when a provider config carries no explicit `user_agent`.
@@ -139,9 +167,8 @@ fn wire_dump_to(dir: &std::path::Path, model: &str, body: &Value) {
 /// The kernel's neutral history can carry SEVERAL `Role::System` messages (persona +
 /// `memory.md` + any future capability), but many OpenAI-compatible models / chat
 /// templates accept only a SINGLE system message — extra ones are rejected outright or
-/// silently honor just the first (dropping memory). Both `role:"system"`-on-the-wire
-/// adapters (OpenAI-compatible and Ollama) route their `Role::System` arm through here so
-/// a model never sees more than one. (The Anthropic adapter instead lifts+joins all System
+/// silently honor just the first (dropping memory). The OpenAI-compatible adapter
+/// routes its `Role::System` arm through here so a model never sees more than one. (The Anthropic adapter instead lifts+joins all System
 /// messages into the top-level `system` field — same guarantee, different wire shape.)
 ///
 /// Coalescing is over CONSECUTIVE system entries only; in practice every System message is
@@ -212,7 +239,7 @@ pub(crate) fn strip_tool_result_diff_for_model(text: &str) -> std::borrow::Cow<'
 /// Map an HTTP error status to a plain-language headline so the TUI shows the
 /// *cause*, not a bare `HTTP 401:` (which, when the server returns an empty
 /// body, carried no hint at all). Shared by every provider protocol
-/// (openai-compat, Anthropic/Claude, ollama, …) so the wording stays consistent
+/// (openai-compat, Responses, Anthropic/Claude, Gemini) so the wording stays consistent
 /// regardless of which wire format hit the error.
 ///
 /// 401/402 get a headline, and for those the provider's raw `detail` is
@@ -246,9 +273,779 @@ pub(crate) fn friendly_http_error(code: u16, detail: &str) -> String {
                 format!("{base} (HTTP {code}): {detail}")
             };
         }
-        _ => return format!("HTTP {code}: {detail}"),
+        _ => {
+            if code != 429 && detail.trim().is_empty() {
+                return format!("HTTP {code}");
+            }
+            return format!("HTTP {code}: {detail}");
+        }
     };
     format!("{headline} (HTTP {code})")
+}
+
+// ---------------------------------------------------------------------------
+// 跨协议共享 L1 基础设施（provider_scope / URL / 扩展字段 / 错误解析 / ID 清洗）
+// ---------------------------------------------------------------------------
+
+/// 构造稳定的内置协议来源作用域：`{protocol}:{endpoint_identity}::{model}`。
+/// `endpoint_identity` 优先使用配置中的 `provider_identity`（如 `provider_name`），
+/// 缺失时回退到规范化的 `base_url`（去末尾 `/` 并小写），均为空时回退 `"default"`。
+pub(crate) fn build_provider_scope(
+    protocol: &str,
+    provider_identity: Option<&str>,
+    base_url: &str,
+    model: &str,
+) -> String {
+    let identity = provider_identity
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let trimmed = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+            if trimmed.is_empty() {
+                "default".to_string()
+            } else {
+                trimmed
+            }
+        });
+    let scope = format!("{protocol}:{identity}::{model}");
+    if let Some(host) = extract_url_host(base_url) {
+        if let Ok(mut guard) = scope_host_store().lock() {
+            if guard.len() >= MAX_SESSION_COMPAT_ENTRIES && !guard.contains_key(&scope) {
+                guard.clear();
+            }
+            guard.insert(scope.clone(), host);
+        }
+    }
+    scope
+}
+
+/// 从 URL 中提取标准化的 `host[:port]`（剥离协议前缀与 `/v1`、`/v1beta` 等路径及查询串）。
+pub(crate) fn extract_url_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (_, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, h)| h)
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+fn scope_host_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn lookup_scope_host(scope: &str) -> Option<String> {
+    scope_host_store().lock().ok()?.get(scope).cloned()
+}
+
+fn parse_scope_parts(scope: &str) -> Option<(&str, &str, &str)> {
+    let (left, model) = scope.split_once("::")?;
+    let (protocol, identity) = left.split_once(':')?;
+    Some((protocol, identity, model))
+}
+
+/// 判断历史思考块与当前请求目标是否属于“同协议 + 同提供商 Host（忽略 `/v1` 等路径差异）”。
+/// 精确同模型匹配应由调用方优先判断；此函数用于识别同提供商同协议下的跨模型切换。
+pub(crate) fn is_same_host_same_protocol(
+    block_scope: Option<&str>,
+    target_scope: &str,
+    target_base_url: Option<&str>,
+) -> bool {
+    let Some(b_scope) = block_scope else {
+        return false;
+    };
+    let (Some((b_proto, b_ident, _)), Some((t_proto, t_ident, _))) =
+        (parse_scope_parts(b_scope), parse_scope_parts(target_scope))
+    else {
+        return false;
+    };
+    if b_proto != t_proto {
+        return false;
+    }
+    let host_a = extract_url_host(b_ident).or_else(|| lookup_scope_host(b_scope));
+    let host_b = target_base_url
+        .and_then(extract_url_host)
+        .or_else(|| extract_url_host(t_ident))
+        .or_else(|| lookup_scope_host(target_scope));
+    match (host_a, host_b) {
+        (Some(ha), Some(hb)) => ha == hb,
+        (None, None) => !b_ident.is_empty() && b_ident.eq_ignore_ascii_case(t_ident),
+        _ => false,
+    }
+}
+
+pub(crate) fn has_same_host_raw_reasoning(
+    messages: &[jeikcode_kernel::message::Message],
+    target_scope: &str,
+    target_base_url: Option<&str>,
+) -> bool {
+    messages.iter().any(|m| {
+        m.role == jeikcode_kernel::message::Role::Assistant
+            && m.reasoning_blocks.iter().any(|b| {
+                b.provider.as_deref() != Some(target_scope)
+                    && b.raw_item
+                        .as_ref()
+                        .is_some_and(serde_json::Value::is_object)
+                    && is_same_host_same_protocol(
+                        b.provider.as_deref(),
+                        target_scope,
+                        target_base_url,
+                    )
+            })
+    })
+}
+
+pub(crate) fn should_downgrade_same_host_raw(err: &jeikcode_kernel::stream::ProviderError) -> bool {
+    matches!(err.http_status, Some(400 | 422))
+        && !err.is_context_overflow()
+        && !err.is_auth_or_non_compat_client_error()
+}
+
+/// 会话级协议适配记忆（按 `(session_id, provider_scope)` 隔离保存，并持久化到 `$JEIKCODE_HOME/session-compat/`）。
+/// 同一会话内来回切换模型重建 Provider 或重启进程后，通过 `bind_session_id` 自动恢复已学到的
+/// 后端兼容偏好（无需跨实例广播，也不会污染其他会话）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionCompatProfile {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub responses_strict_unsupported: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub responses_foreign_sig_passthrough: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gemini_omit_call_ids: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_tool_sig_bypass: Option<jeikcode_kernel::provider::ToolSignatureBypassMode>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub same_host_raw_downgraded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chat_effort_unsupported: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub chat_max_tokens_field_override: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chat_stream_usage_unsupported: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub chat_strict_unsupported: bool,
+    /// 预留给新增厂商/定制适配器的通用扩展槽，按自定义键持久化任意兼容偏好。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_flags: BTreeMap<String, Value>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+impl SessionCompatProfile {
+    /// 读取自定义扩展兼容开关或配置值。
+    pub fn custom_flag(&self, key: &str) -> Option<&Value> {
+        self.custom_flags.get(key)
+    }
+
+    /// 写入自定义扩展兼容开关或配置值；传入 `Value::Null` 视为清除该键。
+    pub fn set_custom_flag(&mut self, key: impl Into<String>, value: Value) {
+        let key = key.into();
+        if value.is_null() {
+            self.custom_flags.remove(&key);
+        } else {
+            self.custom_flags.insert(key, value);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Default)]
+struct SessionCompatCache {
+    profiles: HashMap<(String, String), SessionCompatProfile>,
+    loaded_sessions: HashSet<String>,
+}
+
+fn session_compat_store() -> &'static std::sync::Mutex<SessionCompatCache> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<SessionCompatCache>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(SessionCompatCache::default()))
+}
+
+const MAX_SESSION_COMPAT_ENTRIES: usize = 2048;
+
+fn session_compat_dir() -> std::path::PathBuf {
+    crate::paths::config_dir().join("session-compat")
+}
+
+fn session_compat_file_path(dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    let prefix: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let label = if prefix.is_empty() {
+        "session"
+    } else {
+        prefix.as_str()
+    };
+    let hash = fnv1a_64(session_id, 0);
+    dir.join(format!("{label}-{hash:016x}.json"))
+}
+
+fn ensure_session_loaded(cache: &mut SessionCompatCache, dir: &std::path::Path, sid: &str) {
+    if cache.loaded_sessions.contains(sid) {
+        return;
+    }
+    let path = session_compat_file_path(dir, sid);
+    if let Ok(raw) = std::fs::read(&path) {
+        if let Ok(map) = serde_json::from_slice::<BTreeMap<String, SessionCompatProfile>>(&raw) {
+            if cache.profiles.len().saturating_add(map.len()) >= MAX_SESSION_COMPAT_ENTRIES {
+                cache.profiles.clear();
+                cache.loaded_sessions.clear();
+            }
+            for (scope, profile) in map {
+                if !profile.is_empty() {
+                    cache.profiles.insert((sid.to_string(), scope), profile);
+                }
+            }
+        }
+    }
+    cache.loaded_sessions.insert(sid.to_string());
+}
+
+fn persist_session_entries(cache: &SessionCompatCache, dir: &std::path::Path, sid: &str) {
+    let entries: BTreeMap<String, SessionCompatProfile> = cache
+        .profiles
+        .iter()
+        .filter(|((s, _), profile)| s == sid && !profile.is_empty())
+        .map(|((_, scope), profile)| (scope.clone(), profile.clone()))
+        .collect();
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(session_compat_file_path(dir, sid));
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(&entries) else {
+        return;
+    };
+    let path = session_compat_file_path(dir, sid);
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
+        use std::io::Write;
+        if tmp.write_all(&bytes).is_ok() && tmp.as_file_mut().sync_all().is_ok() {
+            let _ = tmp.persist(&path);
+        }
+    }
+}
+
+fn load_session_compat_in(
+    cache: &mut SessionCompatCache,
+    dir: &std::path::Path,
+    session_id: &str,
+    scope: &str,
+) -> Option<SessionCompatProfile> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    ensure_session_loaded(cache, dir, sid);
+    cache
+        .profiles
+        .get(&(sid.to_string(), scope.to_string()))
+        .cloned()
+}
+
+fn update_session_compat_in(
+    cache: &mut SessionCompatCache,
+    dir: &std::path::Path,
+    session_id: &str,
+    scope: &str,
+    f: impl FnOnce(&mut SessionCompatProfile),
+) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    ensure_session_loaded(cache, dir, sid);
+    let key = (sid.to_string(), scope.to_string());
+    if cache.profiles.len() >= MAX_SESSION_COMPAT_ENTRIES && !cache.profiles.contains_key(&key) {
+        cache.profiles.clear();
+        cache.loaded_sessions.clear();
+        ensure_session_loaded(cache, dir, sid);
+    }
+    let mut updated = cache.profiles.get(&key).cloned().unwrap_or_default();
+    let before = updated.clone();
+    f(&mut updated);
+    if updated == before {
+        return;
+    }
+    if updated.is_empty() {
+        cache.profiles.remove(&key);
+    } else {
+        cache.profiles.insert(key, updated);
+    }
+    persist_session_entries(cache, dir, sid);
+}
+
+/// 读取指定 `(session_id, scope)` 已记忆的后端兼容画像（先查内存缓存，缺失时按需从磁盘加载）。
+pub fn load_session_compat(session_id: &str, scope: &str) -> Option<SessionCompatProfile> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let dir = session_compat_dir();
+    let mut guard = session_compat_store().lock().ok()?;
+    load_session_compat_in(&mut guard, &dir, sid, scope)
+}
+
+/// 更新指定 `(session_id, scope)` 的后端兼容画像；仅在画像实际发生变化时原子落盘。
+pub fn update_session_compat(
+    session_id: &str,
+    scope: &str,
+    f: impl FnOnce(&mut SessionCompatProfile),
+) {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let dir = session_compat_dir();
+    let Ok(mut guard) = session_compat_store().lock() else {
+        return;
+    };
+    update_session_compat_in(&mut guard, &dir, sid, scope, f);
+}
+
+/// 幂等拼接协议端点路径，避免网关 `base_url` 已自带 `/chat/completions` 或 `/responses` 时重复拼接，
+/// 同时完整保留原 URL 的查询参数（例如 Azure `?api-version=...`）。
+pub(crate) fn append_endpoint_path_idempotent(base_url: &str, suffix: &str) -> String {
+    let (path_raw, query_opt) = match base_url.trim().split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (base_url.trim(), None),
+    };
+    let clean_base = path_raw.trim_end_matches('/');
+    let norm_suffix = if suffix.starts_with('/') {
+        suffix.to_string()
+    } else {
+        format!("/{suffix}")
+    };
+    let full_path = if clean_base
+        .to_ascii_lowercase()
+        .ends_with(&norm_suffix.to_ascii_lowercase())
+    {
+        clean_base.to_string()
+    } else {
+        format!("{clean_base}{norm_suffix}")
+    };
+    match query_opt {
+        Some(q) if !q.is_empty() => format!("{full_path}?{q}"),
+        _ => full_path,
+    }
+}
+
+/// 将通用配置中的自定义 Header 附加到出站请求（跳过空键）。
+pub(crate) fn apply_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    extra_headers: Option<&BTreeMap<String, String>>,
+) -> reqwest::RequestBuilder {
+    if let Some(headers) = extra_headers {
+        for (k, v) in headers {
+            let key = k.trim();
+            if !key.is_empty() {
+                req = req.header(key, v.as_str());
+            }
+        }
+    }
+    req
+}
+
+/// 将通用配置中的自定义 JSON 对象字段合并到请求体顶层。
+pub(crate) fn merge_extra_body(body: &mut Value, extra_body: Option<&Value>) {
+    if let (Some(dst), Some(Value::Object(src))) = (body.as_object_mut(), extra_body) {
+        for (k, v) in src {
+            if !k.trim().is_empty() {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+/// 剥离呈现层 diff 并将空工具输出归一化为 `"(no tool output)"`，
+/// 防止严格网关拒收空 `tool_result` 或空字符串 `content`。
+pub(crate) fn normalize_tool_result_text_for_wire(text: &str) -> Cow<'_, str> {
+    let stripped = strip_tool_result_diff_for_model(text);
+    if stripped.is_empty() {
+        Cow::Borrowed("(no tool output)")
+    } else {
+        stripped
+    }
+}
+
+/// 将对话中途出现的非首部 `Role::System` 包装为 XML 转义后的 `<system-update>` 用户提示，
+/// 保持消息时序且不破坏前序 Prompt Cache，亦不触发单首部 system 模板 400。
+pub(crate) fn wrap_system_update(text: &str) -> String {
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!("<system-update>\n{escaped}\n</system-update>")
+}
+
+/// 按 Unicode 标量字符数安全截断字符串（用于 `prompt_cache_key` ≤ 64 字符等约束）。
+pub(crate) fn truncate_unicode_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// 生成跨轮次无碰撞的随机工具调用 ID（基于 `getrandom`，失败时回退单调序号）。
+pub(crate) fn generate_random_call_id(prefix: &str) -> String {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 8];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        let mut hex = String::with_capacity(16);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        format!("{prefix}_{hex}")
+    } else {
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{prefix}_{ts:x}_{seq}")
+    }
+}
+
+/// 判断 SSE `data:` 负载是否为空白、`"null"` 或保活注释（如 `: keepalive`），应静默跳过。
+pub(crate) fn is_sse_keepalive_or_null(data: &str) -> bool {
+    let trimmed = data.trim();
+    trimmed.is_empty() || trimmed == "null" || trimmed.starts_with(':')
+}
+
+/// 统一修复出站历史中的工具参数 JSON 字符串（供 Chat / Responses 复用）。
+/// - 空白归为 `"{}"`；
+/// - 经 `argument_repair::repair_tool_args` 修复 Windows 路径、尾逗号等；
+/// - 若仍不可解析为 JSON，安全包裹为 `{"input": raw}` 避免网关拒收非法 JSON 字符串。
+pub(crate) fn repair_tool_arguments_for_wire(tool_name: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    let repaired = crate::argument_repair::repair_tool_args(tool_name, trimmed);
+    if serde_json::from_str::<Value>(&repaired).is_ok() {
+        return repaired;
+    }
+    json!({ "input": trimmed }).to_string()
+}
+
+fn truncate_error_text(s: &str) -> String {
+    const CAP: usize = 2048;
+    if s.len() <= CAP {
+        return s.to_string();
+    }
+    let mut end = CAP;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn looks_like_html_page(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
+        || trimmed
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<html"))
+}
+
+fn json_error_code_value(code: &Value) -> Option<String> {
+    match code {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn format_structured_error_obj(err: &Value) -> String {
+    let msg = err
+        .get("message")
+        .or_else(|| err.get("Message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let typ = err
+        .get("type")
+        .or_else(|| err.get("__type"))
+        .or_else(|| err.get("status"))
+        .or_else(|| err.pointer("/metadata/error_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let code = err
+        .get("code")
+        .and_then(json_error_code_value)
+        .or_else(|| {
+            err.pointer("/innererror/code")
+                .and_then(json_error_code_value)
+        })
+        .or_else(|| {
+            err.get("details")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|d| d.get("reason").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+        });
+    let tag = match (typ, code) {
+        (Some(t), Some(c)) if !t.eq_ignore_ascii_case(&c) => format!("[{t}/{c}] "),
+        (Some(t), _) => format!("[{t}] "),
+        (None, Some(c)) => format!("[{c}] "),
+        (None, None) => String::new(),
+    };
+    let combined = format!("{tag}{msg}");
+    if combined.trim().is_empty() {
+        truncate_error_text(&err.to_string())
+    } else {
+        truncate_error_text(combined.trim())
+    }
+}
+
+fn unwrap_error_envelope(v: &Value) -> &Value {
+    // Gemini 流式/HTTP 报错有时以单元素 JSON 数组 `[{"error": {...}}]` 返回。
+    if let Some(first) = v.as_array().and_then(|arr| arr.first()) {
+        first
+    } else {
+        v
+    }
+}
+
+/// 统一结构化 HTTP 错误体提取（OpenAI / Anthropic / Gemini / FastAPI / AWS / GLM / HTML 网关页）。
+/// HTML 错误页返回空串，避免把大段网页源码刷屏输出到终端。
+pub(crate) fn extract_http_error_detail(text: &str) -> String {
+    if looks_like_html_page(text) {
+        return String::new();
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+        let v = unwrap_error_envelope(&parsed);
+        if let Some(detail) = v.get("detail") {
+            if detail.is_object() {
+                return format_structured_error_obj(detail);
+            }
+            if let Some(s) = detail.as_str() {
+                return truncate_error_text(s.trim());
+            }
+        }
+        if let Some(err) = v.get("error") {
+            if err.is_object() {
+                return format_structured_error_obj(err);
+            }
+            if let Some(s) = err.as_str() {
+                return truncate_error_text(s.trim());
+            }
+        }
+        if let Some(first_err) = v
+            .get("errors")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            if first_err.is_object() {
+                return format_structured_error_obj(first_err);
+            }
+            if let Some(s) = first_err.as_str() {
+                return truncate_error_text(s.trim());
+            }
+        }
+        if v.get("message")
+            .or_else(|| v.get("Message"))
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            return format_structured_error_obj(v);
+        }
+    }
+    truncate_error_text(text.trim())
+}
+
+fn extract_code_from_obj(err: &Value) -> Option<String> {
+    err.pointer("/innererror/code")
+        .and_then(json_error_code_value)
+        .or_else(|| {
+            err.get("details")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find_map(|d| d.get("reason").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+        })
+        .or_else(|| {
+            err.pointer("/metadata/error_type")
+                .and_then(json_error_code_value)
+        })
+        .or_else(|| err.get("code").and_then(json_error_code_value))
+        .or_else(|| err.get("type").and_then(json_error_code_value))
+        .or_else(|| err.get("__type").and_then(json_error_code_value))
+        .or_else(|| err.get("status").and_then(json_error_code_value))
+}
+
+/// 从任意协议的错误 JSON 响应中提取结构化错误码（供 `ProviderError.code` 与分类器判定）。
+pub(crate) fn extract_provider_error_code(text: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(text.trim()).ok()?;
+    extract_provider_error_code_from_value(&parsed)
+}
+
+pub(crate) fn extract_provider_error_code_from_value(val: &Value) -> Option<String> {
+    let v = unwrap_error_envelope(val);
+    v.get("error")
+        .and_then(extract_code_from_obj)
+        .or_else(|| v.get("detail").and_then(extract_code_from_obj))
+        .or_else(|| {
+            v.get("errors")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(extract_code_from_obj)
+        })
+        .or_else(|| extract_code_from_obj(v))
+}
+
+/// 工具调用 ID 清洗方言（对齐 OpenCode 跨模型投影规范）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolIdScrubMode {
+    /// Anthropic / Claude：`^[a-zA-Z0-9_-]+$`（最长 64 字符）。
+    Anthropic,
+    /// OpenAI / Azure：最长 40 字符。
+    OpenAi40,
+    /// Mistral / Devstral / Codestral / Pixtral / Mixtral：严格 9 位 `[A-Za-z0-9]`。
+    Mistral9,
+}
+
+fn fnv1a_64(input: &str, salt: u32) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if salt > 0 {
+        for b in salt.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
+
+fn encode_base62_fixed(mut value: u64, len: usize) -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        out.push(ALPHABET[(value % 62) as usize] as char);
+        value /= 62;
+    }
+    out.into_iter().collect()
+}
+
+fn scrub_single_tool_id(raw: &str, mode: ToolIdScrubMode, salt: u32) -> String {
+    match mode {
+        ToolIdScrubMode::Mistral9 => {
+            if salt == 0 && raw.len() == 9 && raw.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return raw.to_string();
+            }
+            // 确定性 9 位 `[A-Za-z0-9]`（62^9 > 1.35e16，碰撞概率极低；salt 用于消歧）。
+            let h = fnv1a_64(raw, salt);
+            encode_base62_fixed(h, 9)
+        }
+        ToolIdScrubMode::Anthropic => {
+            let valid = !raw.is_empty()
+                && raw.len() <= 64
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if valid && salt == 0 {
+                return raw.to_string();
+            }
+            let mut cleaned: String = raw
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if cleaned.is_empty() {
+                cleaned.push_str("toolu");
+            }
+            let suffix = format!("_{:08x}", (fnv1a_64(raw, salt) & 0xffff_ffff) as u32);
+            let max_prefix = 64usize.saturating_sub(suffix.len());
+            cleaned.truncate(max_prefix);
+            format!("{cleaned}{suffix}")
+        }
+        ToolIdScrubMode::OpenAi40 => {
+            if !raw.is_empty() && raw.len() <= 40 && salt == 0 {
+                return raw.to_string();
+            }
+            let prefix: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_graphic())
+                .take(31)
+                .collect();
+            let prefix = if prefix.is_empty() {
+                "call".to_string()
+            } else {
+                prefix
+            };
+            let suffix = format!("_{:08x}", (fnv1a_64(raw, salt) & 0xffff_ffff) as u32);
+            let max_prefix = 40usize.saturating_sub(suffix.len());
+            let truncated: String = prefix.chars().take(max_prefix).collect();
+            format!("{truncated}{suffix}")
+        }
+    }
+}
+
+/// 为整段对话历史中的全部 `tool_call_id` 构造确定性、无碰撞的清洗映射表，
+/// 保证出站时 `tool_calls[].id` 与对应 `tool_results[].tool_call_id` 100% 对齐。
+pub(crate) fn scrub_tool_call_id_map(
+    messages: &[jeikcode_kernel::message::Message],
+    mode: ToolIdScrubMode,
+) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut register = |raw: &str| {
+        if map.contains_key(raw) {
+            return;
+        }
+        let mut salt = 0u32;
+        loop {
+            let candidate = scrub_single_tool_id(raw, mode, salt);
+            if used.insert(candidate.clone()) {
+                map.insert(raw.to_string(), candidate);
+                break;
+            }
+            salt = salt.wrapping_add(1);
+        }
+    };
+    for msg in messages {
+        for tc in &msg.tool_calls {
+            register(&tc.id);
+        }
+        if let Some(call_id) = &msg.tool_call_id {
+            register(call_id);
+        }
+    }
+    map
 }
 
 /// Recursively clean tool parameter schemas for universal LLM wire compatibility.
@@ -524,5 +1321,274 @@ mod wire_dump_tests {
             strip_tool_result_diff_for_model(created_with_failure_words),
             "Created src/x.rs (42 bytes, 2 lines)"
         );
+    }
+}
+
+#[cfg(test)]
+mod l1_shared_compat_tests {
+    use super::*;
+    use jeikcode_kernel::message::Message;
+    use jeikcode_kernel::tool::ToolCall;
+
+    #[test]
+    fn append_endpoint_path_idempotent_avoids_duplication_and_keeps_query() {
+        assert_eq!(
+            append_endpoint_path_idempotent("https://api.example.com/v1", "/chat/completions"),
+            "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent(
+                "https://api.example.com/v1/chat/completions/",
+                "/chat/completions"
+            ),
+            "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent(
+                "https://azure.example.com/openai/deployments/d1?api-version=2025-01-01",
+                "/chat/completions"
+            ),
+            "https://azure.example.com/openai/deployments/d1/chat/completions?api-version=2025-01-01"
+        );
+        assert_eq!(
+            append_endpoint_path_idempotent(
+                "https://api.example.com/v1/responses?api-version=preview",
+                "/responses"
+            ),
+            "https://api.example.com/v1/responses?api-version=preview"
+        );
+    }
+
+    #[test]
+    fn build_provider_scope_uses_identity_or_normalized_base_url() {
+        assert_eq!(
+            build_provider_scope("responses", Some("my-grok"), "https://x/v1", "grok-4"),
+            "responses:my-grok::grok-4"
+        );
+        assert_eq!(
+            build_provider_scope("chat", None, "https://API.Example.com/v1/", "gpt-5"),
+            "chat:https://api.example.com/v1::gpt-5"
+        );
+    }
+
+    #[test]
+    fn extract_http_error_detail_strips_html_and_parses_structured_envelopes() {
+        assert_eq!(
+            extract_http_error_detail("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"),
+            ""
+        );
+        assert_eq!(
+            extract_http_error_detail("<html><h1>404 Not Found</h1></html>"),
+            ""
+        );
+        assert_eq!(
+            extract_http_error_detail(
+                r#"{"error":{"message":"bad key","type":"invalid_request_error","code":"invalid_api_key"}}"#
+            ),
+            "[invalid_request_error/invalid_api_key] bad key"
+        );
+        assert_eq!(
+            extract_http_error_detail(
+                r#"[{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#
+            ),
+            "[INVALID_ARGUMENT/400] API key not valid"
+        );
+        assert_eq!(
+            extract_provider_error_code(
+                r#"[{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}]"#
+            )
+            .as_deref(),
+            Some("API_KEY_INVALID")
+        );
+        assert_eq!(
+            extract_http_error_detail(r#"{"errors":[{"message":"upstream failed"}]}"#),
+            "upstream failed"
+        );
+    }
+
+    #[test]
+    fn normalize_tool_output_and_system_update_wrap_properly() {
+        assert_eq!(normalize_tool_result_text_for_wire(""), "(no tool output)");
+        assert_eq!(normalize_tool_result_text_for_wire("ok"), "ok");
+        assert_eq!(
+            wrap_system_update("a < b & c > d"),
+            "<system-update>\na &lt; b &amp; c &gt; d\n</system-update>"
+        );
+        assert_eq!(truncate_unicode_chars("你好世界abcdef", 4), "你好世界");
+        assert!(is_sse_keepalive_or_null("null"));
+        assert!(is_sse_keepalive_or_null(": keepalive"));
+        assert!(is_sse_keepalive_or_null("   "));
+        assert!(!is_sse_keepalive_or_null(r#"{"id":"1"}"#));
+    }
+
+    #[test]
+    fn generate_random_call_id_is_unique_across_calls() {
+        let a = generate_random_call_id("gemini_call");
+        let b = generate_random_call_id("gemini_call");
+        assert!(a.starts_with("gemini_call_"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn scrub_tool_call_id_map_enforces_each_dialect_without_collisions() {
+        let m1 = Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "call:with.dots/and spaces".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                },
+                ToolCall {
+                    id: "call_with_dots_and_spaces".into(),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                },
+                ToolCall {
+                    id: "x".repeat(55),
+                    name: "read".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        );
+        let m2 = Message::tool_result("call:with.dots/and spaces", "ok", false);
+        let msgs = [m1, m2];
+
+        let anth = scrub_tool_call_id_map(&msgs, ToolIdScrubMode::Anthropic);
+        for v in anth.values() {
+            assert!(!v.is_empty() && v.len() <= 64);
+            assert!(v
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+        }
+        assert_ne!(
+            anth["call:with.dots/and spaces"],
+            anth["call_with_dots_and_spaces"]
+        );
+
+        let oai = scrub_tool_call_id_map(&msgs, ToolIdScrubMode::OpenAi40);
+        for v in oai.values() {
+            assert!(v.len() <= 40, "expected <= 40 chars, got {}", v.len());
+        }
+
+        let mis = scrub_tool_call_id_map(&msgs, ToolIdScrubMode::Mistral9);
+        let mut uniq = HashSet::new();
+        for v in mis.values() {
+            assert_eq!(v.len(), 9);
+            assert!(v.bytes().all(|b| b.is_ascii_alphanumeric()));
+            assert!(uniq.insert(v.clone()));
+        }
+    }
+
+    #[test]
+    fn extract_url_host_and_same_host_same_protocol_ignore_paths() {
+        assert_eq!(
+            extract_url_host("https://API.OpenKodo.top/v1/chat/completions?k=1").as_deref(),
+            Some("api.openkodo.top")
+        );
+        assert_eq!(
+            extract_url_host("http://127.0.0.1:8080/v1beta").as_deref(),
+            Some("127.0.0.1:8080")
+        );
+        assert!(extract_url_host("my-alias").is_none());
+
+        let scope_a = build_provider_scope(
+            "chat",
+            Some("alias-a"),
+            "https://gateway.example.com/v1",
+            "model-a",
+        );
+        let scope_b = build_provider_scope(
+            "chat",
+            Some("alias-b"),
+            "https://gateway.example.com/v2/extra",
+            "model-b",
+        );
+        let scope_resp = build_provider_scope(
+            "responses",
+            Some("alias-r"),
+            "https://gateway.example.com/v1",
+            "model-a",
+        );
+
+        assert!(is_same_host_same_protocol(
+            Some(&scope_a),
+            &scope_b,
+            Some("https://gateway.example.com/v2/extra")
+        ));
+        assert!(!is_same_host_same_protocol(
+            Some(&scope_a),
+            &scope_resp,
+            Some("https://gateway.example.com/v1")
+        ));
+        assert!(!is_same_host_same_protocol(
+            Some(&scope_a),
+            "chat:https://other.example.com/v1::model-b",
+            Some("https://other.example.com/v1")
+        ));
+    }
+
+    #[test]
+    fn session_compat_profile_persists_to_disk_and_reloads_on_cold_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache1 = SessionCompatCache::default();
+
+        update_session_compat_in(&mut cache1, dir.path(), "sess-disk-1", "chat:a::m1", |p| {
+            p.same_host_raw_downgraded = true;
+            p.chat_effort_unsupported = true;
+            p.chat_max_tokens_field_override = 2;
+            p.chat_stream_usage_unsupported = true;
+            p.chat_strict_unsupported = true;
+            p.set_custom_flag("vendor_quirk", json!("no_top_p"));
+        });
+        update_session_compat_in(
+            &mut cache1,
+            dir.path(),
+            "sess-disk-1",
+            "gemini:g::m2",
+            |p| {
+                p.gemini_omit_call_ids = true;
+                p.gemini_tool_sig_bypass =
+                    Some(jeikcode_kernel::provider::ToolSignatureBypassMode::PlainSentinel);
+            },
+        );
+
+        // Simulate daemon / CLI restart with a fresh empty RAM cache reading the same directory.
+        let mut cache2 = SessionCompatCache::default();
+        let chat = load_session_compat_in(&mut cache2, dir.path(), "sess-disk-1", "chat:a::m1")
+            .expect("chat profile should reload from disk");
+        assert!(chat.same_host_raw_downgraded);
+        assert!(chat.chat_effort_unsupported);
+        assert_eq!(chat.chat_max_tokens_field_override, 2);
+        assert!(chat.chat_stream_usage_unsupported);
+        assert!(chat.chat_strict_unsupported);
+        assert_eq!(chat.custom_flag("vendor_quirk"), Some(&json!("no_top_p")));
+
+        let gem = load_session_compat_in(&mut cache2, dir.path(), "sess-disk-1", "gemini:g::m2")
+            .expect("gemini profile should reload from disk");
+        assert!(gem.gemini_omit_call_ids);
+        assert_eq!(
+            gem.gemini_tool_sig_bypass,
+            Some(jeikcode_kernel::provider::ToolSignatureBypassMode::PlainSentinel)
+        );
+        assert!(
+            load_session_compat_in(&mut cache2, dir.path(), "sess-other", "chat:a::m1").is_none()
+        );
+
+        // Clearing custom flag persists cleanly too.
+        update_session_compat_in(&mut cache2, dir.path(), "sess-disk-1", "chat:a::m1", |p| {
+            p.set_custom_flag("vendor_quirk", Value::Null);
+        });
+        let mut cache3 = SessionCompatCache::default();
+        let reloaded =
+            load_session_compat_in(&mut cache3, dir.path(), "sess-disk-1", "chat:a::m1").unwrap();
+        assert!(reloaded.custom_flag("vendor_quirk").is_none());
+
+        // Path-traversal & delimiter characters never escape dir or collide.
+        let p_colon = session_compat_file_path(dir.path(), "../evil/sess:1");
+        let p_under = session_compat_file_path(dir.path(), "../evil/sess_1");
+        assert_eq!(p_colon.parent(), Some(dir.path()));
+        assert_eq!(p_under.parent(), Some(dir.path()));
+        assert_ne!(p_colon, p_under);
     }
 }

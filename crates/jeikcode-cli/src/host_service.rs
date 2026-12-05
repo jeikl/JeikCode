@@ -406,9 +406,11 @@ fn render_launchd_plist(label: &str, executable: &Path, args: &[String], workdir
         program_arguments.push_str(&format!("    <string>{}</string>\n", xml_escape(arg)));
     }
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
-    let home = dirs::home_dir()
+    // 使用工作区统一的 effective-user home 规则并固定 JEIKCODE_HOME，确保与 updater 和前台一致。
+    let home = jeikcode_config::util::real_home_dir()
         .map(|path| path.display().to_string())
         .unwrap_or_default();
+    let jeikcode_home = jeikcode_config::Config::config_dir().display().to_string();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -429,6 +431,8 @@ fn render_launchd_plist(label: &str, executable: &Path, args: &[String], workdir
     <string>{path}</string>
     <key>JEIKCODE_HOST_SERVICE</key>
     <string>{label}</string>
+    <key>JEIKCODE_HOME</key>
+    <string>{jeikcode_home}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -441,6 +445,7 @@ fn render_launchd_plist(label: &str, executable: &Path, args: &[String], workdir
         workdir = xml_escape(&workdir.display().to_string()),
         home = xml_escape(&home),
         path = xml_escape(&path),
+        jeikcode_home = xml_escape(&jeikcode_home),
     )
 }
 
@@ -497,7 +502,8 @@ fn prompt_launchd_setup(opts: &HostServiceSetupOptions<'_>) -> Result<bool> {
         );
     }
 
-    let home = dirs::home_dir().context("cannot resolve home directory for LaunchAgents")?;
+    let home = jeikcode_config::util::real_home_dir()
+        .context("cannot resolve home directory for LaunchAgents")?;
     let launch_agents = home.join("Library/LaunchAgents");
     std::fs::create_dir_all(&launch_agents)
         .with_context(|| format!("creating {}", launch_agents.display()))?;
@@ -585,7 +591,7 @@ fn prompt_launchd_setup(opts: &HostServiceSetupOptions<'_>) -> Result<bool> {
 fn scan_launchd() -> Vec<HostServiceEntry> {
     let mut entries = Vec::new();
 
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = jeikcode_config::util::real_home_dir() {
         let launch_agents = home.join("Library/LaunchAgents");
         if let Ok(read_dir) = std::fs::read_dir(&launch_agents) {
             for entry in read_dir.flatten() {
@@ -656,7 +662,7 @@ fn uninstall_launchd(label: &str) -> Result<()> {
         .output();
 
     // Remove the plist file
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = jeikcode_config::util::real_home_dir() {
         let plist_path = home
             .join("Library/LaunchAgents")
             .join(format!("{}.plist", label));
@@ -724,10 +730,15 @@ fn render_windows_launcher(
     body.push_str("cd /d ");
     body.push_str(&quote_windows_arg(&workdir.display().to_string()));
     body.push_str("\r\n");
-    // 标记自己由哪个登录自启项拉起，异地换端口/Token 时据此精确回写本文件
+    // 标记自己由哪个登录自启项拉起，并固定 JEIKCODE_HOME 保证重启后与前台使用同一数据根
     if let Some(name) = service_name {
         body.push_str(&format!("set \"JEIKCODE_HOST_SERVICE={name}\"\r\n"));
     }
+    let jeikcode_home = jeikcode_config::Config::config_dir()
+        .display()
+        .to_string()
+        .replace('%', "%%");
+    body.push_str(&format!("set \"JEIKCODE_HOME={jeikcode_home}\"\r\n"));
     body.push_str(&quote_windows_arg(&executable.display().to_string()));
     for arg in args {
         body.push(' ');
@@ -739,10 +750,21 @@ fn render_windows_launcher(
 
 #[cfg(target_os = "windows")]
 fn windows_service_dir() -> std::path::PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".jeikcode")
-        .join("services")
+    jeikcode_config::Config::config_dir().join("services")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_run_key_entry(line: &str) -> Option<(String, Option<std::path::PathBuf>)> {
+    let (left, right) = line
+        .split_once("REG_SZ")
+        .or_else(|| line.split_once("REG_EXPAND_SZ"))?;
+    let name = left.trim();
+    if name.is_empty() || !name.to_ascii_lowercase().starts_with("jeikcode-") {
+        return None;
+    }
+    let raw_cmd = right.trim().trim_matches('"').trim();
+    let path = (!raw_cmd.is_empty()).then(|| std::path::PathBuf::from(raw_cmd));
+    Some((name.to_string(), path))
 }
 
 /// Logon autostart that actually runs for a normal user.
@@ -994,17 +1016,16 @@ fn scan_run_keys() -> Vec<HostServiceEntry> {
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else { continue };
-        let lower = name.to_lowercase();
-        if !lower.starts_with("jeikcode-") {
+        let Some((name, reg_cmd_path)) = parse_run_key_entry(line) else {
             continue;
-        }
-        let cmd_path = windows_service_dir().join(format!("{name}.cmd"));
+        };
+        let cmd_path =
+            reg_cmd_path.unwrap_or_else(|| windows_service_dir().join(format!("{name}.cmd")));
+        let port = parse_port_from_name(&name).unwrap_or(0);
         entries.push(HostServiceEntry {
             id: 0,
-            service_name: name.to_string(),
-            port: parse_port_from_name(name).unwrap_or(0),
+            service_name: name,
+            port,
             status: ServiceStatus::Loaded,
             platform: "runkey",
             path: Some(cmd_path.display().to_string()),
@@ -1015,6 +1036,23 @@ fn scan_run_keys() -> Vec<HostServiceEntry> {
 
 #[cfg(target_os = "windows")]
 fn uninstall_run_key(task_name: &str) -> Result<()> {
+    // 删除注册表前先读取实际记录的 .cmd 路径，兼容非默认 JEIKCODE_HOME 或历史 ~/.jeikcode/services 目录
+    let reg_cmd_path = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            task_name,
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|line| parse_run_key_entry(line).and_then(|(_, p)| p))
+        });
+
     let output = std::process::Command::new("reg")
         .args([
             "delete",
@@ -1032,7 +1070,8 @@ fn uninstall_run_key(task_name: &str) -> Result<()> {
             stderr.trim()
         );
     }
-    let cmd_path = windows_service_dir().join(format!("{task_name}.cmd"));
+    let cmd_path =
+        reg_cmd_path.unwrap_or_else(|| windows_service_dir().join(format!("{task_name}.cmd")));
     if cmd_path.exists() {
         let _ = std::fs::remove_file(&cmd_path);
     }
@@ -1156,6 +1195,8 @@ mod tests {
 
     #[test]
     fn launchd_plist_escapes_values_and_keeps_program_arguments_distinct() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
         let args = vec!["--dir".into(), "/tmp/a & b".into()];
         let plist = render_launchd_plist(
             "com.jeikcode-4096",
@@ -1166,6 +1207,11 @@ mod tests {
         assert!(plist.contains("/Applications/Jeik &amp; Code/jeikcode"));
         assert!(plist.contains("<string>--dir</string>"));
         assert!(plist.contains("<string>/tmp/a &amp; b</string>"));
+        assert!(plist.contains("<key>JEIKCODE_HOME</key>"));
+        assert!(plist.contains(&format!(
+            "<string>{}</string>",
+            xml_escape(&home.path().display().to_string())
+        )));
     }
 
     #[test]
@@ -1182,6 +1228,8 @@ mod tests {
 
     #[test]
     fn windows_launcher_sets_workdir_and_keeps_token_argument() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
         let body = render_windows_launcher(
             Path::new(r"C:\Program Files\JeikCode\jeikcode.exe"),
             Path::new(r"E:\code\jeikcode"),
@@ -1197,8 +1245,26 @@ mod tests {
         );
         assert!(body.starts_with("@echo off\r\ncd /d E:\\code\\jeikcode\r\n"));
         assert!(body.contains("set \"JEIKCODE_HOST_SERVICE=JeikCode-4096\"\r\n"));
+        assert!(body.contains(&format!(
+            "set \"JEIKCODE_HOME={}\"\r\n",
+            home.path().display().to_string().replace('%', "%%")
+        )));
         assert!(body.contains(r#""C:\Program Files\JeikCode\jeikcode.exe""#));
         assert!(body.contains("--host 0.0.0.0 --port 4096 --token secret"));
+    }
+
+    #[test]
+    fn parse_run_key_entry_extracts_name_and_cmd_path() {
+        let line = r#"    JeikCode-4096    REG_SZ    "C:\Users\Alice Smith\.jeikcode\services\JeikCode-4096.cmd""#;
+        let (name, path) = parse_run_key_entry(line).unwrap();
+        assert_eq!(name, "JeikCode-4096");
+        assert_eq!(
+            path.as_deref(),
+            Some(Path::new(
+                r"C:\Users\Alice Smith\.jeikcode\services\JeikCode-4096.cmd"
+            ))
+        );
+        assert!(parse_run_key_entry("    OneDrive    REG_SZ    C:\\OneDrive.exe").is_none());
     }
 
     #[test]

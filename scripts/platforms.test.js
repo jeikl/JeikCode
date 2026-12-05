@@ -49,6 +49,29 @@ test('github matrix keeps the three build families together', () => {
   assert.equal(platforms.matrix('macos').include.length, 2);
 });
 
+test('githubMatrices attach runner and desktop bundle fields for runner reuse', () => {
+  const matrices = platforms.githubMatrices();
+  const linuxX64 = matrices.linux.include.find((item) => item.cli_id === 'linux-x64');
+  const linuxArm64 = matrices.linux.include.find((item) => item.cli_id === 'linux-arm64');
+  const winX64 = matrices.windows.include.find((item) => item.cli_id === 'windows-x64');
+  const winArm64 = matrices.windows.include.find((item) => item.cli_id === 'windows-arm64');
+  const macX64 = matrices.macos.include.find((item) => item.cli_id === 'darwin-x64');
+
+  assert.equal(linuxX64.runner, 'ubuntu-22.04');
+  assert.equal(linuxX64.desktop_key, 'linux-x64');
+  assert.equal(linuxX64.desktop_bundles, 'deb,appimage');
+  assert.equal(linuxArm64.runner, 'ubuntu-latest');
+  assert.equal(linuxArm64.desktop_key, '');
+
+  assert.equal(winX64.desktop_key, 'windows-x64');
+  assert.equal(winX64.desktop_bundles, 'nsis');
+  assert.equal(winArm64.desktop_key, '');
+
+  assert.equal(macX64.desktop_key, 'macos-x64');
+  assert.equal(macX64.desktop_rust_target, 'x86_64-apple-darwin');
+  assert.equal(macX64.desktop_mac_arch, 'x64');
+});
+
 test('installer rejects 32-bit and MIPS with explicit messages', { skip: process.platform === 'win32' }, () => {
   const cases = [
     ['armv7l', /32-bit ARM userland/],

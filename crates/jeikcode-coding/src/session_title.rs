@@ -152,7 +152,11 @@ pub fn first_exchange_text_in(messages: &[Message], working_dir: &Path) -> Optio
                 && !jeikcode_capabilities::reminder::is_system_reminder(&message.text)
         })
         .map(|message| {
-            jeikcode_capabilities::session::user_text_for_display(working_dir, &message.text)
+            if let Some(raw) = message.display_text.as_deref() {
+                raw.to_string()
+            } else {
+                jeikcode_capabilities::session::user_text_for_display(working_dir, &message.text)
+            }
         })
         .next()
         .map(|text| text.trim().to_string())

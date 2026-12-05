@@ -179,9 +179,13 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderUpdated { name } =>
             format!("Updated \"{name}\".").into(),
         Msg::ProviderStepName => "Provider name?".into(),
-        Msg::ProviderStepType => "Type? (openai / claude / ollama)".into(),
-        Msg::ProviderStepTypeWithHint { current } =>
-            format!("Type? [{current}] (openai / claude / ollama, blank to keep)").into(),
+        Msg::ProviderStepType => {
+            "Type? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "Type? [{current}] (chat-completions / responses / anthropic / gemini, blank to keep)"
+        )
+        .into(),
         Msg::ProviderStepBaseUrl =>
             "Base URL? (e.g. https://api.deepseek.com/v1)".into(),
         Msg::ProviderStepBaseUrlWithHint { current } =>
@@ -210,10 +214,13 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             "Pricing must be three finite non-negative numbers: input,output,cached-input.".into(),
         Msg::ProviderNameEmpty => "Name cannot be empty.".into(),
         Msg::ProviderBaseUrlEmpty => "Base URL cannot be empty.".into(),
-        Msg::ProviderUnknownType =>
-            "Unknown type. Choose openai / claude / ollama.".into(),
-        Msg::ProviderUnknownTypeEdit =>
-            "Unknown type. Choose openai / claude / ollama or leave blank.".into(),
+        Msg::ProviderUnknownType => {
+            "Unknown type. Choose chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "Unknown type. Choose chat-completions / responses / anthropic / gemini or leave blank."
+                .into()
+        }
         Msg::ProviderModelEmpty => "Model cannot be empty.".into(),
         Msg::ProviderEditKeep => "(keep)".into(),
         Msg::ProviderTypeInferred { type_name } =>
@@ -1364,6 +1371,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Context overflow on round {round} (attempt {attempt}); compacting and retrying").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "Current model rejected prior cross-model reasoning history; stripping incompatible blocks and retrying".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Retried without incompatible prior reasoning for this model; original history stays preserved".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Stream idle timeout — reconnecting ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Response truncated: finish_reason=length".into(),
@@ -1450,5 +1461,43 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             format!("stopped: the model repeated the same tool-call pattern for {rounds} consecutive rounds").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("Round limit ({cap}) reached; paused tool execution to summarize progress and next steps.").into(),
+        Msg::RemoteTlsEmptyDomain => "(domain not set)".into(),
+        Msg::RemoteTlsEmptyPath => "(path not set)".into(),
+        Msg::RemoteTlsLogSelfSignedInit => "[01/04] Initializing LAN self-signed certificate provisioning...".into(),
+        Msg::RemoteTlsLogSelfSignedCa { ips } => format!("[02/04] Preparing local root CA and LAN SAN addresses ({ips})...").into(),
+        Msg::RemoteTlsLogSelfSignedSaved => "[03/04] Issued ECDSA P-256 server certificate and saved to ~/.jeikcode/certs/self-signed/.".into(),
+        Msg::RemoteTlsLogSelfSignedApply => "[04/04] Certificate and private key verified; hot-reloading HTTPS listener...".into(),
+        Msg::RemoteTlsLogAcmeInit => "[01/05] Initializing Let's Encrypt domain certificate provisioning...".into(),
+        Msg::RemoteTlsLogAcmeAccount { domain } => format!("[02/05] Fetching Let's Encrypt ACME directory and registering email-less account ({domain})...").into(),
+        Msg::RemoteTlsLogAcmePort80 => "[03/05] Started temporary HTTP-01 challenge listener on port 80; waiting for CA verification...".into(),
+        Msg::RemoteTlsLogAcmePort80Fallback { port, err } => format!("[03/05] Note: could not bind port 80 directly ({err}); verification can still succeed if a reverse proxy forwards traffic to port {port}...").into(),
+        Msg::RemoteTlsLogAcmeTrigger => "[03/05] Registered HTTP-01 challenge token and notified Let's Encrypt to validate...".into(),
+        Msg::RemoteTlsLogAcmeCsr { domain } => format!("[04/05] Domain ownership verified; submitting CSR and downloading trusted certificate ({domain})...").into(),
+        Msg::RemoteTlsLogAcmeApply => "[05/05] Certificate verified and saved to ~/.jeikcode/certs/acme/; applying HTTPS listener...".into(),
+        Msg::RemoteTlsLogCustomInit => "[01/03] Initializing custom local certificate parser...".into(),
+        Msg::RemoteTlsLogCustomRead { cert, key } => format!("[02/03] Reading and verifying PEM certificate ({cert}) and private key ({key})...").into(),
+        Msg::RemoteTlsLogCustomApply { hosts } => format!("[03/03] Certificate verified (hosts: {hosts}); hot-reloading HTTPS listener...").into(),
+        Msg::RemoteTlsLogSucceeded => "[OK] Certificate issued and verified successfully; persisted and active.".into(),
+        Msg::RemoteTlsLogStopped => "[STOP] Certificate provisioning stopped by user.".into(),
+        Msg::RemoteTlsLogRestartInterrupted => "[STOP] Service restart detected; previous certificate provisioning did not finish. Click Retry.".into(),
+        Msg::RemoteTlsLogErrorLine { detail } => format!("[ERR] {detail}").into(),
+        Msg::RemoteTlsErrRestartInterrupted => "Previous certificate provisioning was interrupted by service restart; click Retry to continue.".into(),
+        Msg::RemoteTlsErrStopped => "Certificate provisioning stopped. Update settings or click Retry.".into(),
+        Msg::RemoteTlsErrNoIps => "No listen IP address detected; cannot issue a LAN self-signed certificate.".into(),
+        Msg::RemoteTlsErrCancelled => "Cancelled".into(),
+        Msg::RemoteTlsErrCustomPathsMissing => "Enter both certificate and private key file paths to parse the local certificate before showing access links.".into(),
+        Msg::RemoteTlsErrCustomNoHosts => "Certificate contains no SAN domain/IP or CN hostname; cannot determine access links.".into(),
+        Msg::RemoteTlsErrInvalidDomain => "Enter a valid public domain (e.g. ai.example.com); IP addresses or empty values are not allowed.".into(),
+        Msg::RemoteTlsErrAcmeTimeout { domain } => format!("Timed out waiting for HTTP-01 validation on {domain}. Confirm DNS points to this machine and port 80 is reachable.").into(),
+        Msg::RemoteTlsErrAcmeFailed { domain } => format!("ACME validation failed for {domain}; check DNS records and port 80 connectivity, then retry.").into(),
+        Msg::RemoteTlsErrSavedVerify { detail } => format!("Saved certificate validation failed: {detail}").into(),
+        Msg::RemoteTlsErrReadFile { path, detail } => format!("Failed to read file {path}: {detail}").into(),
+        Msg::RemoteTlsErrPemInvalid { detail } => format!("Invalid certificate/key PEM: {detail}").into(),
+        Msg::RemoteTlsErrAcmeRequest { detail } => format!("ACME request error: {detail}").into(),
+        Msg::RemoteTlsErrNeedSelfSigned => "LAN self-signed certificate has not been generated yet; click Apply to generate.".into(),
+        Msg::RemoteTlsErrMissingSelfSignedKey => "LAN self-signed private key file not found.".into(),
+        Msg::RemoteTlsErrNoDomainConfigured => "No domain configured yet.".into(),
+        Msg::RemoteTlsErrNoAcmeCert { domain } => format!("No Let's Encrypt certificate issued for {domain} yet; click Apply to issue.").into(),
+        Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("Private key file for domain {domain} not found.").into(),
     }
 }

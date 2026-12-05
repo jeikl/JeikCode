@@ -1,4 +1,4 @@
-# JeikCode uninstaller — PowerShell
+﻿# JeikCode uninstaller — PowerShell
 #
 #   irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/uninstall.ps1 | iex
 #
@@ -18,9 +18,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Group2Files = @("auth.toml","mcp.json","config.toml","JEIKCODE.md")
-$Group3Files = @("history","input_history.txt","recent_dirs.txt","codingplan_sync.json","device_id","config_teachs.md")
-$Group3Dirs  = @("staged","telemetry","plugins","commands","skills","prompts","thesaurus")
+$Group2Files = @("auth.toml","mcp_auth.toml","mcp.json","config.toml","JEIKCODE.md")
+$Group3Files = @("history","input_history.txt","recent_dirs.txt","codingplan_sync.json","device_id","config_teachs.md","cli-install.json","mcp_trust.json",".last_seen_version")
+$Group3Dirs  = @("staged","telemetry","plugins","commands","skills","prompts","thesaurus","teaches")
 $Group3Prefixes = @("notice.")
 
 if ($PrintManifest) {
@@ -33,8 +33,20 @@ if ($PrintManifest) {
 
 if ($Purge -and $KeepData) { Write-Error "-Purge conflicts with -KeepData"; exit 2 }
 
+$JeikcodeBinArtifacts = @("jeikcode.exe.bak",".jeikcode.rolling",".jeikcode.download",".jeikcode.writable-probe")
+$DefaultDedicatedDir = Join-Path $env:LOCALAPPDATA "JeikCode"
+$DefaultLocalBinDir  = Join-Path $HOME ".local\bin"
+
 # locate install dir
-$InstallDir = if ($env:JEIKCODE_PREFIX) { $env:JEIKCODE_PREFIX } elseif (Test-Path (Join-Path $env:LOCALAPPDATA "JeikCode")) { Join-Path $env:LOCALAPPDATA "JeikCode" } else { Join-Path $env:LOCALAPPDATA "JeikCode" }
+$InstallDir = if ($env:JEIKCODE_PREFIX) {
+    $env:JEIKCODE_PREFIX
+} elseif (Test-Path (Join-Path $DefaultDedicatedDir "jeikcode.exe")) {
+    $DefaultDedicatedDir
+} elseif (Test-Path (Join-Path $DefaultLocalBinDir "jeikcode.exe")) {
+    $DefaultLocalBinDir
+} else {
+    $DefaultDedicatedDir
+}
 $Binary = Join-Path $InstallDir "jeikcode.exe"
 
 $DataDir = if ($env:JEIKCODE_HOME) { $env:JEIKCODE_HOME } else { Join-Path $env:USERPROFILE ".jeikcode" }
@@ -42,7 +54,7 @@ $DataDir = if ($env:JEIKCODE_HOME) { $env:JEIKCODE_HOME } else { Join-Path $env:
 # plan
 Write-Host "Will remove (Group 1):"
 if (Test-Path $Binary) { Write-Host "  $Binary" }
-foreach ($f in @("jeikcode.exe.bak",".jeikcode.rolling",".jeikcode.download",".jeikcode.writable-probe")) {
+foreach ($f in $JeikcodeBinArtifacts) {
     $p = Join-Path $InstallDir $f
     if (Test-Path $p) { Write-Host "  $p" }
 }
@@ -94,31 +106,85 @@ if ($DoG3) {
 if ($DoG2) { foreach ($f in $Group2Files) { Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $DataDir $f) } }
 Remove-Item -Force -ErrorAction SilentlyContinue $DataDir   # only succeeds if empty
 
-# Windows User PATH cleanup
-$cur = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($cur) {
-    $entries = $cur -split ';'
-    $kept = $entries | Where-Object {
-        $_.TrimEnd('\').ToLower() -ne $InstallDir.TrimEnd('\').ToLower() -and
-        $_.TrimEnd('\').ToLower() -ne ($env:LOCALAPPDATA + '\JeikCode').ToLower()
+function Normalize-PathSegment([string]$Value) {
+    return [Environment]::ExpandEnvironmentVariables($Value.Trim().Trim('"')).TrimEnd('\', '/')
+}
+
+function Remove-UserPathEntries([string[]]$Dirs) {
+    if (-not $Dirs -or $Dirs.Count -eq 0) { return $false }
+    $targets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($d in $Dirs) {
+        if (-not [string]::IsNullOrWhiteSpace($d)) {
+            [void]$targets.Add((Normalize-PathSegment $d))
+        }
     }
-    if ($kept.Count -ne $entries.Count) {
-        [Environment]::SetEnvironmentVariable("Path", ($kept -join ';'), "User")
-        Write-Host "removed $InstallDir from User PATH"
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if (-not $key) { return $false }
+    try {
+        $valName = ($key.GetValueNames() | Where-Object { $_ -ieq "Path" } | Select-Object -First 1)
+        if (-not $valName) { return $false }
+        $raw = $key.GetValue($valName, "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $raw -or $raw -isnot [string]) { return $false }
+        $kind = $key.GetValueKind($valName)
+        if ($kind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+            return $false
+        }
+        $parts = @($raw -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $kept = @($parts | Where-Object { -not $targets.Contains((Normalize-PathSegment $_)) })
+        if ($kept.Count -eq $parts.Count) { return $false }
+        $key.SetValue($valName, ($kept -join ';'), $kind)
+        return $true
+    } finally {
+        $key.Dispose()
     }
 }
 
-# binary + install dir
+# binary + jeikcode-owned artifacts only (never recursively delete shared bin dirs)
 foreach ($bin in @($Binary)) {
     if (Test-Path $bin) {
         try {
             Remove-Item -Force $bin
         } catch {
-            Write-Error "could not remove $bin — close any running jeikcode/jeikcode and re-run."
+            Write-Error "could not remove $bin — close any running jeikcode and re-run."
             exit 4
         }
     }
 }
-Remove-Item -Recurse -Force $InstallDir -ErrorAction SilentlyContinue
+foreach ($f in $JeikcodeBinArtifacts) {
+    $p = Join-Path $InstallDir $f
+    if (Test-Path $p) { Remove-Item -Force -ErrorAction SilentlyContinue $p }
+}
+$installDirRemaining = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+if ((Test-Path $InstallDir) -and $installDirRemaining.Count -eq 0) {
+    Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+    $installDirRemaining = @()
+}
+
+# Windows User PATH cleanup (only drop shared dir from PATH if now empty)
+$pathCandidates = @()
+if ($installDirRemaining.Count -eq 0 -or ((Normalize-PathSegment $InstallDir) -ieq (Normalize-PathSegment $DefaultDedicatedDir))) {
+    $pathCandidates += $InstallDir
+} else {
+    Write-Host "kept $InstallDir on User PATH (other tools remain in directory)"
+}
+$dedicatedRemaining = @(Get-ChildItem -LiteralPath $DefaultDedicatedDir -Force -ErrorAction SilentlyContinue)
+if ($dedicatedRemaining.Count -eq 0) {
+    $pathCandidates += $DefaultDedicatedDir
+}
+if (Remove-UserPathEntries $pathCandidates) {
+    try {
+        if (-not ("JeikCode.NativeMethods" -as [type])) {
+            Add-Type -Namespace JeikCode -Name NativeMethods -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
+'@
+        }
+        $res = [UIntPtr]::Zero
+        [void][JeikCode.NativeMethods]::SendMessageTimeout([IntPtr]0xFFFF, 0x001A, [UIntPtr]::Zero, "Environment", 2, 1000, [ref]$res)
+    } catch {}
+    Write-Host "removed JeikCode directory from User PATH"
+}
 
 Write-Host "uninstall complete."

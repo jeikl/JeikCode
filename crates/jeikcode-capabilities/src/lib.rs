@@ -14,8 +14,8 @@
 //! A downstream embedder pulls in only what it needs, so e.g. a build that only
 //! wants providers never compiles the (future) MCP/skills transitive deps:
 //!   - `provider` (default): real [`LlmProvider`](jeikcode_kernel::provider::LlmProvider)
-//!     adapters — OpenAI-compatible (GLM / DeepSeek / …), Anthropic Messages (Claude),
-//!     and Ollama native (`/api/chat`).
+//!     adapters — OpenAI-compatible (GLM / DeepSeek / …), OpenAI Responses,
+//!     Anthropic Messages (Claude), and Google Gemini.
 //!   - (future) `tools`, `mcp`, `skills`, `codeintel`.
 
 // Redirect `JEIKCODE_HOME` to a throwaway temp dir before libtest spawns any thread,
@@ -167,7 +167,8 @@ pub mod provider;
 /// host UI instead of the tty. Unix-only — `sudo`/`ssh`'s `*_ASKPASS` mechanism does not
 /// exist on Windows. The host (TUI/daemon) drives [`askpass::server::start`] +
 /// [`askpass::set_env`]; the `bash` tool reads [`askpass::current_env`] to inject the env.
-#[cfg(unix)]
+/// 仅在启用 `tools` 时编译（与 `bash` 消费方一致），确保 `--no-default-features` 等精简构建不因可选依赖 `jeikcode-config` 缺失而失败。
+#[cfg(all(unix, feature = "tools"))]
 pub mod askpass;
 
 /// Desktop / terminal notifications: fires an OS-native or terminal-protocol notification

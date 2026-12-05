@@ -23,6 +23,9 @@ pub const DEFAULT_ANTHROPIC_BUDGET: u32 = 10_000;
 /// Gemini 2.5 default when thinking is enabled but no budget/effort is set.
 pub const DEFAULT_GEMINI_BUDGET: u32 = 8_192;
 
+/// Gemini 2.5 最小非零思考预算（Flash-Lite 要求 >= 512，Pro 要求 >= 128；取 512 统一兜底）。
+pub const MIN_GEMINI_25_BUDGET_TOKENS: u32 = 512;
+
 /// A conservative upper bound for Gemini 2.5 numeric budgets. Model-specific
 /// limits can be tightened once the catalog exposes them.
 pub const MAX_GEMINI_25_BUDGET: u32 = 32_768;
@@ -57,9 +60,9 @@ impl ThinkingFamily {
     pub fn min_budget(self) -> u32 {
         match self {
             Self::AnthropicLegacy => MIN_ANTHROPIC_BUDGET_TOKENS,
-            // Gemini 2.5 allows 0 (thinking off), but a *thinking* budget must
-            // leave at least one token.
-            Self::Gemini25 => 1,
+            // Gemini 2.5 allows 0 (thinking off); non-zero budgets must respect the
+            // 512-token Flash-Lite/Pro compatibility floor.
+            Self::Gemini25 => MIN_GEMINI_25_BUDGET_TOKENS,
             _ => 1,
         }
     }
@@ -107,6 +110,7 @@ pub fn budget_for(family: ThinkingFamily, effort: Option<&ReasoningEffort>) -> O
     match family {
         ThinkingFamily::AnthropicLegacy => Some(match effort {
             Some(ReasoningEffort::Off) => 0,
+            Some(ReasoningEffort::Minimal) => 1_024,
             Some(ReasoningEffort::Low) => 2_048,
             Some(ReasoningEffort::Medium) => 8_192,
             Some(ReasoningEffort::High) => 16_384,
@@ -119,6 +123,7 @@ pub fn budget_for(family: ThinkingFamily, effort: Option<&ReasoningEffort>) -> O
         }),
         ThinkingFamily::Gemini25 => Some(match effort {
             Some(ReasoningEffort::Off) => 0,
+            Some(ReasoningEffort::Minimal) => 1_024,
             Some(ReasoningEffort::Low) => 2_048,
             Some(ReasoningEffort::Medium) => 8_192,
             // Gemini 2.5's highest numeric tier is High; Max/XHigh collapse.
@@ -174,16 +179,10 @@ pub fn resolve_budget(
     })
 }
 
-/// Whether an Anthropic model requires adaptive thinking.
-///
-/// Claude 4.7+ and the 5.x family reject `thinking.type = "enabled"` with
-/// `budget_tokens` (HTTP 400) and require `thinking.type = "adaptive"` plus
-/// `output_config.effort`. Claude 4.6 and earlier keep the legacy manual mode.
-pub fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
+/// 解析模型 ID 中的 Claude `(major, minor)` 版本号（忽略如 `20250514` 等 8 位日期后缀）。
+pub fn parse_claude_version(model: &str) -> Option<(u32, u32)> {
     let model = model.trim().to_ascii_lowercase().replace('_', "-");
-    let Some(rest) = model.split("claude").nth(1) else {
-        return false;
-    };
+    let rest = model.split("claude").nth(1)?;
 
     let bytes = rest.as_bytes();
     let mut index = 0;
@@ -194,19 +193,9 @@ pub fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
     while index < bytes.len() && bytes[index].is_ascii_digit() {
         index += 1;
     }
-    let Ok(major) = rest[major_start..index].parse::<u32>() else {
-        return false;
-    };
+    let major = rest[major_start..index].parse::<u32>().ok()?;
 
-    if major >= 5 {
-        return true;
-    }
-    if major < 4 {
-        return false;
-    }
-
-    // Minor must be a 1-2 digit version component. A longer run such as the
-    // release date in `claude-opus-4-20250514` is not a minor version.
+    // Minor 必须是 1-2 位数字；类似 `claude-opus-4-20250514` 的日期后缀不视作 minor。
     let mut minor_start = index;
     if minor_start < bytes.len() && (bytes[minor_start] == b'.' || bytes[minor_start] == b'-') {
         minor_start += 1;
@@ -216,13 +205,32 @@ pub fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
         minor_end += 1;
     }
     let minor_len = minor_end - minor_start;
-    if minor_len == 1 || minor_len == 2 {
-        rest[minor_start..minor_end]
-            .parse::<u32>()
-            .map(|minor| minor >= 7)
-            .unwrap_or(false)
+    let minor = if minor_len == 1 || minor_len == 2 {
+        rest[minor_start..minor_end].parse::<u32>().unwrap_or(0)
     } else {
-        false
+        0
+    };
+    Some((major, minor))
+}
+
+/// Claude 3.7+（含 4.x / 5.x 全系列）支持扩展思考/强度控制。
+pub fn claude_supports_reasoning(model: &str) -> bool {
+    parse_claude_version(model)
+        .is_some_and(|(major, minor)| major >= 4 || (major == 3 && minor >= 7))
+}
+
+/// Whether an Anthropic-protocol model uses adaptive thinking by default.
+///
+/// Claude 4.7+, 5.x, unversioned Claude models, and unfamiliar/third-party
+/// models routed through the Anthropic protocol default to
+/// `thinking.type = "adaptive"` + `output_config.effort`. Claude 4.6 and
+/// earlier keep the legacy manual `budget_tokens` mode.
+pub fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
+    if model.to_ascii_lowercase().contains("claude") {
+        !parse_claude_version(model)
+            .is_some_and(|(major, minor)| major < 4 || (major == 4 && minor < 7))
+    } else {
+        true
     }
 }
 
@@ -258,6 +266,9 @@ mod tests {
             "claude-sonnet-5",
             "claude-4.7-opus",
             "claude-opus-5-5",
+            "deepseek-v4-pro",
+            "MiniMax-M3.1-Flash",
+            "gpt-4o",
         ] {
             assert!(
                 anthropic_uses_adaptive_thinking(model),
@@ -269,7 +280,6 @@ mod tests {
             "claude-opus-4-6",
             "claude-3-7-sonnet",
             "claude-opus-4-20250514",
-            "gpt-4o",
         ] {
             assert!(
                 !anthropic_uses_adaptive_thinking(model),

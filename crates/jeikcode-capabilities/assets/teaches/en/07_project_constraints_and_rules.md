@@ -2,17 +2,16 @@
 
 ---
 
-## 1. Three-Tier Project Instruction Hierarchy
+## 1. Two-Tier Project Instruction Hierarchy
 
 The system resolves and injects project instructions as **two independent blocks**: the global tier → `<user_preferences>`, the project tier → `<project_instructions>` (both are frozen synthetic-user blocks placed before the first real query, inside the compaction-protected floor):
 
 | Tier | File Path (First matching hit in order) | Inject Block | Purpose & Nuances |
 | :--- | :--- | :--- | :--- |
-| **1. Global Tier** | `~/.jeikcode/AGENTS.md`<br>`~/.jeikcode/JEIKCODE.md` | `<user_preferences>` | Universal cross-project personal preferences. |
-| **2. Project Tier** | `1. AGENTS.md`<br>`2. .jeikcode.md`<br>`3. JEIKCODE.md`<br>`4. CLAUDE.md`<br>`5. claude.md` | `<project_instructions>` | **Core project standards** (architecture boundaries, coding style, commit rules). Recommended to commit to Git for team sharing. |
+| **1. Global Tier** | `~/.jeikcode/preferences/AGENTS.md`<br>`~/.jeikcode/preferences/JEIKCODE.md` (auto-migrated from root) | `<user_preferences>` | Universal cross-project personal preferences. |
+| **2. Project Tier** | `1. AGENTS.md`<br>`2. .jeikcode.md`<br>`3. JEIKCODE.md`<br>`4. CLAUDE.md`<br>(matched case-insensitively across all platforms; `AGENTS.md` recommended) | `<project_instructions>` | **Core project standards** (architecture boundaries, coding style, commit rules). Recommended to commit to Git for team sharing. |
 
-> Precedence: non-conflicting rule sets (global preferences / project instructions / system defaults) all apply together; on conflict **project instructions >> memory > user preferences > system rules**. The precedence policy and review boundary are owned by sys-1; the two instruction blocks no longer repeat a leading precedence note.
-> (The former `.jeikcode.user.md` tier was removed; core safety gates and destructive-operation confirmation gates remain non-overridable.)
+> Core safety gates and destructive-operation confirmation gates remain non-overridable.
 
 ---
 
@@ -35,8 +34,8 @@ The system supports 3 specialized domain knowledge files within the project, che
 | Extension | Path Location |
 | :--- | :--- |
 | **Project Skills** | `<workspace>/.skills/<skill-name>/SKILL.md` or `<workspace>/.jeikcode/skills/<skill-name>/SKILL.md` |
-| **Prompt Wrap** | `<workspace>/.jeikcode/user-wrap.md` or `<workspace>/user-wrap.md` |
-| **Project MCP** | `<workspace>/.mcp.json` |
+| **Prompt Wrap** | `<workspace>/.jeikcode/preferences/user-wrap.md`, `<workspace>/.jeikcode/user-wrap.md`, or `<workspace>/user-wrap.md` |
+| **Project MCP** | `<workspace>/.jeikcode/mcp.json` (preferred) or legacy `<workspace>/.mcp.json` |
 | **Project Thesaurus** | `<workspace>/.jeikcode/thesaurus/*.txt` |
 | **Index/Search Ignore** | `<workspace>/.codegraphignore` (Noise rules for code graph and the default glob/grep filter; `include_ignored=true` opens them) |
 | **Sensitive Credential Rules (Graph + Default Search Exclusion)** | `<workspace>/.codegraphignore.graph` (`.env`, secrets, SSH keys are hidden from graph indexing and excluded from glob/grep by default; `include_sensitive=true` enables approved search) |
@@ -49,21 +48,25 @@ The system supports 3 specialized domain knowledge files within the project, che
 my-project/
 ├── AGENTS.md                 # Project architecture boundaries & development constraints
 ├── .jeikcode/
-│   ├── user-wrap.md          # Project-specific prompt wrapper
+│   ├── mcp.json              # Preferred project-specific MCP config (legacy .mcp.json fallback)
+│   ├── preferences/
+│   │   ├── memory.md         # Project long-term memory
+│   │   └── user-wrap.md      # Project-specific prompt wrapper
+│   ├── skills/
+│   │   └── disabled.json     # Project disabled skills list
 │   ├── rules.md              # Business logic & state machine rules
 │   ├── glossary.md           # Business terminology glossary
 │   ├── dbwords.md            # Database schema dictionary
 │   └── thesaurus/
 │       └── biz.txt           # Project bilingual thesaurus
-├── .skills/
-│   └── deploy-check/
-│       └── SKILL.md          # Project-specific deployment skill
-└── .mcp.json                 # Project-specific MCP servers
+└── .skills/
+    └── deploy-check/
+        └── SKILL.md          # Project-specific deployment skill
 ```
 
 ---
 
 ## 5. Reload & Effective Semantics
 
-- **Automatic Hot-Reload**: `AGENTS.md`, `JEIKCODE.md`, `rules.md`, `glossary.md`, `dbwords.md`, `user-wrap.md`, and `thesaurus/*.txt` are read fresh at the start of every turn, **never requiring a restart or reload**.
-- **Active Reload Required**: Modifying project-level `.mcp.json` or `.skills/` requires calling `jeikcode_config(action="reload")` or entering `/mcp reload` or `/reload`.
+- **Automatic Hot-Reload**: `AGENTS.md`, `preferences/AGENTS.md`, `JEIKCODE.md`, `rules.md`, `glossary.md`, `dbwords.md`, `preferences/user-wrap.md`, and `thesaurus/*.txt` are read fresh at the start of every turn, **never requiring a restart or reload**.
+- **Active Reload Required**: Modifying project-level `.jeikcode/mcp.json`, `.mcp.json`, `skills/disabled.json`, or `.skills/` requires calling `jeikcode_config(action="reload")` or entering `/mcp reload` or `/reload` (WebUI saves reload automatically).

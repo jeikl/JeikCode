@@ -1,4 +1,93 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// 通用协议兼容旋钮（面向未选择内置提供商预设的第三方网关与自建代理）。
+/// 在配置文件中以扁平键挂载在 `[providers.*]`、`[provider_accounts.*]` 或 `[models.*]` 下；
+/// 账号级与模型级同时存在时，模型级覆盖账号级，`extra_headers`/`extra_body` 按键合并。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderCompatOptions {
+    /// OpenAI Chat：是否合并连续首部 system 消息。`None` 时沿用适配器默认（false）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coalesce_system: Option<bool>,
+    /// OpenAI Chat / Responses：是否在工具定义上发送 `strict: false`。`None` 时沿用适配器默认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_strict_mode: Option<bool>,
+    /// Anthropic：是否发送 temperature 等采样参数。`None` 时沿用适配器默认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_sampling_params: Option<bool>,
+    /// OpenAI Chat：是否在流式请求上发送 `stream_options.include_usage = true`。`None` 时默认 true。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_usage: Option<bool>,
+    /// OpenAI Chat：显式指定输出上限字段（`"max_tokens"` | `"max_completion_tokens"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_field: Option<String>,
+    /// Anthropic 鉴权模式（`"x-api-key"` | `"bearer"` | `"both"` | `"none"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    /// 工具参数 Schema 投影方言（`"default"` | `"gemini"` | `"moonshot"` | `"none"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_schema_sanitizer: Option<String>,
+    /// 额外附加到 HTTP 请求的自定义 Header（键大小写原样透传）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_headers: Option<BTreeMap<String, String>>,
+    /// 额外合并到请求体顶层的自定义 JSON 字段（仅对象值参与合并）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Value>,
+}
+
+impl ProviderCompatOptions {
+    /// 将当前选项作为基底，并用 `override_opts` 中的非空项覆盖/合并。
+    pub fn merged_with(&self, override_opts: &Self) -> Self {
+        let extra_headers = match (&self.extra_headers, &override_opts.extra_headers) {
+            (None, None) => None,
+            (Some(base), None) => (!base.is_empty()).then(|| base.clone()),
+            (None, Some(over)) => (!over.is_empty()).then(|| over.clone()),
+            (Some(base), Some(over)) => {
+                let mut merged = base.clone();
+                for (k, v) in over {
+                    merged.insert(k.clone(), v.clone());
+                }
+                (!merged.is_empty()).then_some(merged)
+            }
+        };
+        let extra_body = match (&self.extra_body, &override_opts.extra_body) {
+            (Some(serde_json::Value::Object(base)), Some(serde_json::Value::Object(over))) => {
+                let mut merged = base.clone();
+                for (k, v) in over {
+                    merged.insert(k.clone(), v.clone());
+                }
+                Some(serde_json::Value::Object(merged))
+            }
+            (_, Some(over)) => Some(over.clone()),
+            (Some(base), None) => Some(base.clone()),
+            (None, None) => None,
+        };
+        Self {
+            coalesce_system: override_opts.coalesce_system.or(self.coalesce_system),
+            supports_strict_mode: override_opts
+                .supports_strict_mode
+                .or(self.supports_strict_mode),
+            send_sampling_params: override_opts
+                .send_sampling_params
+                .or(self.send_sampling_params),
+            stream_usage: override_opts.stream_usage.or(self.stream_usage),
+            max_tokens_field: override_opts
+                .max_tokens_field
+                .clone()
+                .or_else(|| self.max_tokens_field.clone()),
+            auth_mode: override_opts
+                .auth_mode
+                .clone()
+                .or_else(|| self.auth_mode.clone()),
+            tool_schema_sanitizer: override_opts
+                .tool_schema_sanitizer
+                .clone()
+                .or_else(|| self.tool_schema_sanitizer.clone()),
+            extra_headers,
+            extra_body,
+        }
+    }
+}
 
 /// Optional local estimate in USD per million tokens. Absence means pricing is
 /// unknown; an explicitly configured all-zero value means the model is free.
@@ -59,10 +148,9 @@ pub struct ProviderConfig {
     pub thinking_keep: Option<String>,
     /// Override the history-echo policy for `reasoning_content` on
     /// historical assistant tool_call messages. `"include"` = always echo
-    /// the stored reasoning back (required by Moonshot Kimi K2 thinking,
-    /// DeepSeek V4 thinking mode); `"exclude"` = never echo (required by
-    /// DeepSeek V3 R1, safe default for plain OpenAI). Unset = use the
-    /// built-in auto-detect heuristic based on model name / base_url.
+    /// the stored reasoning back (default for DeepSeek, Moonshot Kimi, MiMo, Grok);
+    /// `"exclude"` = never echo (safe default for plain OpenAI / GLM). Unset =
+    /// use the built-in auto-detect heuristic based on model name / base_url.
     /// Lets users work around new provider quirks without a code change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_history: Option<String>,
@@ -106,9 +194,6 @@ pub struct ProviderConfig {
     /// tier; fewer than 2 (or a non-participating host) ⇒ the subagent uses the current model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capable_model: Option<i64>,
-    /// Optional price snapshot used for local `/cost` estimates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<ProviderPricing>,
     /// Whether this model accepts image inputs on the wire (OpenAI
     /// `image_url` / Anthropic base64 `image` blocks). `None` = unset —
     /// resolved by [`resolve_supports_vision`] (opt-in: openai/claude/anthropic
@@ -136,6 +221,12 @@ pub struct ProviderConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_model: Option<bool>,
+    /// 通用协议兼容旋钮（标量字段位于 TOML 表之前，避免 value-after-table 错误）。
+    #[serde(flatten, default)]
+    pub compat: ProviderCompatOptions,
+    /// Optional price snapshot used for local `/cost` estimates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ProviderPricing>,
 }
 
 /// Resolve whether image bytes should be encoded for a model selection.
@@ -144,7 +235,7 @@ pub struct ProviderConfig {
 /// 1. Explicit `image_input` / `supports_vision` in config (`Some(true|false)`)
 /// 2. OpenAI-compatible / Anthropic Messages protocol → `false` (opt-in;
 ///    avoids pure-text gateways 400ing on accidental multimodal payloads)
-/// 3. Other provider types (e.g. ollama) → model-name heuristic
+/// 3. Gemini → `true`; other / unrecognized types → model-name heuristic
 ///
 /// When the main model accepts images, paste/send go straight to it and VL
 /// preprocessing is skipped — even if `vision_preprocessor_provider` is set.
@@ -152,16 +243,20 @@ pub fn resolve_supports_vision(explicit: Option<bool>, provider_type: &str, mode
     if let Some(v) = explicit {
         return v;
     }
-    match provider_type {
-        "openai" | "claude" | "anthropic" | "responses" | "openai-responses" => false,
-        "gemini" | "google-gemini" | "gemini-compatible" => true,
+    match super::provider_preset::ProviderType::from_alias(provider_type) {
+        Some(
+            super::provider_preset::ProviderType::OpenAi
+            | super::provider_preset::ProviderType::Anthropic
+            | super::provider_preset::ProviderType::Responses,
+        ) => false,
+        Some(super::provider_preset::ProviderType::Gemini) => true,
         _ => crate::util::model_name_suggests_vision(model),
     }
 }
 
 /// Major Gemini generation from a model id (`gemini-2.5-flash` → 2,
-/// `gemini-3.8-flash` → 3, `gemini-4-pro` → 4). `None` when the name is not a
-/// versioned Gemini id (e.g. `gemini-exp-1206`).
+/// `gemini-live-2.5-flash` → 2, `gemini-3.8-flash` → 3, `gemini-4-pro` → 4).
+/// `None` when the name is not a versioned Gemini id (e.g. `gemini-exp-1206`).
 pub fn gemini_major_version(model: &str) -> Option<u32> {
     let raw = model.trim();
     let stem = raw.rsplit(['/', ':']).next().unwrap_or(raw).trim();
@@ -171,7 +266,8 @@ pub fn gemini_major_version(model: &str) -> Option<u32> {
         .to_ascii_lowercase()
         .replace('_', "-");
     let rest = stem
-        .strip_prefix("gemini-")
+        .strip_prefix("gemini-live-")
+        .or_else(|| stem.strip_prefix("gemini-"))
         .or_else(|| stem.strip_prefix("gemini"))
         .map(|s| s.trim_start_matches('-'))?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -190,9 +286,14 @@ pub fn gemini_defaults_thinking(model: &str) -> bool {
     }
 }
 
-/// Gemini 3 and newer use `thinkingConfig.thinkingLevel`. 2.5 still uses `thinkingBudget`.
+/// Gemini 2.5 uses `thinkingBudget`; Gemini 3+ and non-Gemini models routed
+/// through the Gemini protocol default to `thinkingConfig.thinkingLevel`.
 pub fn gemini_uses_thinking_level(model: &str) -> bool {
-    gemini_major_version(model).is_some_and(|v| v >= 3)
+    if model.to_ascii_lowercase().contains("gemini") {
+        !gemini_major_version(model).is_some_and(|v| v < 3)
+    } else {
+        true
+    }
 }
 
 /// Resolve whether this model is treated as a reasoning / thinking model.
@@ -207,7 +308,8 @@ pub fn resolve_is_reasoning_model(explicit: Option<bool>, model: &str, base_url:
     let m = model.to_ascii_lowercase();
     let u = base_url.to_ascii_lowercase();
     m.contains("grok")
-        || m.contains("deepseek-v4")
+        || m.contains("deepseek")
+        || u.contains("deepseek.com")
         || gemini_defaults_thinking(model)
         || m.starts_with("kimi-")
         || m.starts_with("moonshot")
@@ -292,6 +394,9 @@ pub struct ProviderAccountConfig {
     /// (reserved; unused until an OAuth adapter lands).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enterprise_url: Option<String>,
+    /// 账号级通用协议兼容旋钮（如 `auth_mode`、`extra_headers`、`extra_body` 等，可被模型级覆盖）。
+    #[serde(flatten, default)]
+    pub compat: ProviderCompatOptions,
     /// Runtime-only account (e.g. OAuth `/login`); never persisted to disk.
     #[serde(skip)]
     pub ephemeral: bool,
@@ -335,8 +440,6 @@ pub struct ModelProfileConfig {
     pub thinking_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pricing: Option<ProviderPricing>,
     /// Whether this model accepts image inputs. TOML key: `image_input`
     /// (alias `supports_vision`). See [`ProviderConfig::supports_vision`].
     #[serde(
@@ -355,6 +458,11 @@ pub struct ModelProfileConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_model: Option<bool>,
+    /// 模型级通用协议兼容旋钮（覆盖账号级配置）。
+    #[serde(flatten, default)]
+    pub compat: ProviderCompatOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ProviderPricing>,
 }
 
 /// One flattened, immutable resolution of a model selection (design §3.4). This
@@ -392,6 +500,8 @@ pub struct ResolvedModelConfig {
     pub supports_vision: Option<bool>,
     /// Explicit config value (may be `None` when unset).
     pub reasoning_model: Option<bool>,
+    /// 合并账号级与模型级后的通用协议兼容旋钮。
+    pub compat: ProviderCompatOptions,
 }
 
 impl std::fmt::Debug for ResolvedModelConfig {
@@ -439,6 +549,7 @@ impl ResolvedModelConfig {
             pricing: self.pricing,
             supports_vision: self.supports_vision,
             reasoning_model: self.reasoning_model,
+            compat: self.compat.clone(),
         }
     }
 
@@ -497,7 +608,7 @@ impl ProviderConfig {
     ///    b. If it matches an existing environment variable name (e.g. `api_key = "MY_KEY_VAR"`), return its value.
     ///    c. Otherwise, return the configured string as a literal key.
     /// 2. If `api_key` is `None` or empty (or expanded to empty):
-    ///    a. Check provider-type specific environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_API_KEY`).
+    ///    a. Check provider-type specific environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`).
     ///    b. Check general environment variable `JEIKCODE_API_KEY`.
     pub fn resolved_api_key(&self) -> Option<String> {
         if let Some(key_str) = self.api_key.as_deref() {
@@ -518,14 +629,14 @@ impl ProviderConfig {
             }
         }
 
-        let env_var = match self.provider_type.as_str() {
-            "openai" | "openai-compat" | "openai_compat" | "responses" | "openai-responses" => {
-                "OPENAI_API_KEY"
-            }
-            "claude" | "anthropic" => "ANTHROPIC_API_KEY",
-            "ollama" => "OLLAMA_API_KEY",
-            "gemini" | "google-gemini" | "gemini-compatible" => "GEMINI_API_KEY",
-            _ => "",
+        let env_var = match super::provider_preset::ProviderType::from_alias(&self.provider_type) {
+            Some(
+                super::provider_preset::ProviderType::OpenAi
+                | super::provider_preset::ProviderType::Responses,
+            ) => "OPENAI_API_KEY",
+            Some(super::provider_preset::ProviderType::Anthropic) => "ANTHROPIC_API_KEY",
+            Some(super::provider_preset::ProviderType::Gemini) => "GEMINI_API_KEY",
+            None => "",
         };
 
         if !env_var.is_empty() {
@@ -616,9 +727,8 @@ fn default_context_window() -> usize {
 }
 
 pub fn default_context_window_for(provider_type: &str) -> usize {
-    match provider_type {
-        "ollama" => 8000,
-        "gemini" | "google-gemini" | "gemini-compatible" => 1_048_576,
+    match super::provider_preset::ProviderType::from_alias(provider_type) {
+        Some(super::provider_preset::ProviderType::Gemini) => 1_048_576,
         _ => 128000,
     }
 }
@@ -704,9 +814,9 @@ output_per_million = 0
 
     #[test]
     fn accepts_images_true_via_heuristic_on_known_vision_model() {
-        // Non-OpenAI/Anthropic types still use the model-name heuristic.
+        // Non-OpenAI/Anthropic types fall back to the model-name heuristic.
         let toml_str = r#"
-            type = "ollama"
+            type = "custom-vision-endpoint"
             model = "llava"
             api_key = "sk-test"
         "#;
@@ -785,9 +895,9 @@ output_per_million = 0
             "anthropic",
             "any-custom-model"
         ));
-        // Ollama falls back to the name heuristic.
-        assert!(!resolve_supports_vision(None, "ollama", "llama3"));
-        assert!(resolve_supports_vision(None, "ollama", "llava"));
+        // Unrecognized types fall back to the name heuristic.
+        assert!(!resolve_supports_vision(None, "custom-provider", "llama3"));
+        assert!(resolve_supports_vision(None, "custom-provider", "llava"));
     }
 
     #[test]
@@ -855,6 +965,7 @@ output_per_million = 0
             pricing: None,
             supports_vision: None,
             reasoning_model: None,
+            compat: Default::default(),
         };
         let serialized = toml::to_string(&cfg).expect("serialize");
         assert!(
@@ -887,6 +998,7 @@ output_per_million = 0
             pricing: None,
             supports_vision: None,
             reasoning_model: None,
+            compat: Default::default(),
         };
         let serialized = toml::to_string(&cfg).expect("serialize");
         assert!(
@@ -962,6 +1074,11 @@ output_per_million = 0
         ));
         assert!(resolve_is_reasoning_model(
             None,
+            "deepseek-chat",
+            "https://api.deepseek.com/v1"
+        ));
+        assert!(resolve_is_reasoning_model(
+            None,
             "deepseek-v4-flash",
             "https://api.deepseek.com/v1"
         ));
@@ -999,7 +1116,9 @@ output_per_million = 0
     #[test]
     fn gemini_major_version_reads_3_plus_and_2_5() {
         assert_eq!(gemini_major_version("gemini-2.5-flash"), Some(2));
+        assert_eq!(gemini_major_version("gemini-live-2.5-flash"), Some(2));
         assert_eq!(gemini_major_version("gemini-3"), Some(3));
+        assert_eq!(gemini_major_version("gemini-live-3.0-flash"), Some(3));
         assert_eq!(gemini_major_version("gemini-3.8-flash"), Some(3));
         assert_eq!(gemini_major_version("models/gemini-4-pro"), Some(4));
         assert_eq!(gemini_major_version("gemini-exp-1206"), None);
@@ -1007,6 +1126,10 @@ output_per_million = 0
         assert!(gemini_defaults_thinking("gemini-4-pro"));
         assert!(gemini_uses_thinking_level("gemini-4-pro"));
         assert!(!gemini_uses_thinking_level("gemini-2.5-flash"));
+        assert!(gemini_uses_thinking_level("gemini-exp-1206"));
+        assert!(gemini_uses_thinking_level(
+            "openkodo/deepseek-v4.1-flash-1017"
+        ));
         assert!(!gemini_defaults_thinking("gemini-2.0-flash"));
     }
 
@@ -1041,6 +1164,7 @@ output_per_million = 0
             pricing: None,
             supports_vision: None,
             reasoning_model: None,
+            compat: Default::default(),
         };
         assert_eq!(
             cfg.effective_reasoning_levels(),
@@ -1096,6 +1220,7 @@ output_per_million = 0
             pricing: None,
             supports_vision: None,
             reasoning_model: None,
+            compat: Default::default(),
         };
 
         assert_eq!(cfg.resolved_api_key(), Some("sk-from-env-var".to_string()));
@@ -1127,6 +1252,7 @@ output_per_million = 0
             pricing: None,
             supports_vision: None,
             reasoning_model: None,
+            compat: Default::default(),
         };
 
         assert_eq!(cfg.resolved_api_key(), Some("sk-custom-123".to_string()));
@@ -1158,8 +1284,146 @@ output_per_million = 0
             pricing: None,
             supports_vision: None,
             reasoning_model: None,
+            compat: Default::default(),
         };
 
         assert_eq!(cfg.resolved_api_key(), Some("sk-openai-std".to_string()));
+    }
+
+    #[test]
+    fn compat_options_round_trip_with_pricing_and_aliases_in_toml() {
+        let toml_str = r#"
+            type = "openai"
+            model = "custom-model"
+            base_url = "https://proxy.example/v1"
+            supports_vision = true
+            is_reasoning_model = true
+            coalesce_system = false
+            supports_strict_mode = false
+            send_sampling_params = false
+            stream_usage = false
+            max_tokens_field = "max_completion_tokens"
+            auth_mode = "bearer"
+            tool_schema_sanitizer = "gemini"
+
+            [extra_headers]
+            X-Custom = "abc"
+            HTTP-Referer = "https://jeikcode.dev"
+
+            [extra_body]
+            service_tier = "auto"
+
+            [pricing]
+            input_per_million = 1.5
+            output_per_million = 6.0
+        "#;
+        let cfg: ProviderConfig = toml::from_str(toml_str).expect("parse compat toml");
+        assert_eq!(cfg.supports_vision, Some(true));
+        assert_eq!(cfg.reasoning_model, Some(true));
+        assert_eq!(cfg.compat.coalesce_system, Some(false));
+        assert_eq!(cfg.compat.supports_strict_mode, Some(false));
+        assert_eq!(cfg.compat.send_sampling_params, Some(false));
+        assert_eq!(cfg.compat.stream_usage, Some(false));
+        assert_eq!(
+            cfg.compat.max_tokens_field.as_deref(),
+            Some("max_completion_tokens")
+        );
+        assert_eq!(cfg.compat.auth_mode.as_deref(), Some("bearer"));
+        assert_eq!(cfg.compat.tool_schema_sanitizer.as_deref(), Some("gemini"));
+        assert_eq!(
+            cfg.compat
+                .extra_headers
+                .as_ref()
+                .and_then(|h| h.get("X-Custom"))
+                .map(String::as_str),
+            Some("abc")
+        );
+        assert_eq!(
+            cfg.compat
+                .extra_body
+                .as_ref()
+                .and_then(|b| b.get("service_tier"))
+                .and_then(|v| v.as_str()),
+            Some("auto")
+        );
+        assert!(cfg.pricing.is_some());
+
+        // 确保序列化回 TOML 不会触发 value-after-table 错误，且能完整反序列化回来。
+        let serialized = toml::to_string(&cfg).expect("serialize compat + pricing toml");
+        let reparsed: ProviderConfig = toml::from_str(&serialized).expect("reparse");
+        assert_eq!(reparsed.compat, cfg.compat);
+        assert_eq!(reparsed.pricing, cfg.pricing);
+        assert_eq!(reparsed.supports_vision, Some(true));
+        assert_eq!(reparsed.reasoning_model, Some(true));
+    }
+
+    #[test]
+    fn compat_options_merge_prefers_model_and_merges_maps() {
+        let mut acc = ProviderCompatOptions {
+            auth_mode: Some("bearer".into()),
+            stream_usage: Some(false),
+            extra_headers: Some(BTreeMap::from([
+                ("X-Shared".into(), "from-account".into()),
+                ("X-Acc".into(), "1".into()),
+            ])),
+            extra_body: Some(serde_json::json!({"a": 1, "b": "acc"})),
+            ..Default::default()
+        };
+        let model = ProviderCompatOptions {
+            stream_usage: Some(true),
+            max_tokens_field: Some("max_completion_tokens".into()),
+            extra_headers: Some(BTreeMap::from([
+                ("X-Shared".into(), "from-model".into()),
+                ("X-Model".into(), "2".into()),
+            ])),
+            extra_body: Some(serde_json::json!({"b": "model", "c": true})),
+            ..Default::default()
+        };
+        let merged = acc.merged_with(&model);
+        assert_eq!(merged.auth_mode.as_deref(), Some("bearer"));
+        assert_eq!(merged.stream_usage, Some(true));
+        assert_eq!(
+            merged.max_tokens_field.as_deref(),
+            Some("max_completion_tokens")
+        );
+        let headers = merged.extra_headers.as_ref().unwrap();
+        assert_eq!(
+            headers.get("X-Shared").map(String::as_str),
+            Some("from-model")
+        );
+        assert_eq!(headers.get("X-Acc").map(String::as_str), Some("1"));
+        assert_eq!(headers.get("X-Model").map(String::as_str), Some("2"));
+        assert_eq!(
+            merged.extra_body,
+            Some(serde_json::json!({"a": 1, "b": "model", "c": true}))
+        );
+        acc.extra_headers = None;
+        assert_eq!(
+            acc.merged_with(&ProviderCompatOptions::default())
+                .extra_headers,
+            None
+        );
+    }
+
+    #[test]
+    fn protocol_helpers_accept_new_and_case_insensitive_aliases() {
+        assert!(!resolve_supports_vision(None, "chat-completions", "gpt-4o"));
+        assert!(!resolve_supports_vision(None, "CHAT", "gpt-4o"));
+        assert!(!resolve_supports_vision(
+            None,
+            "ANTHROPIC-COMPATIBLE",
+            "claude-4"
+        ));
+        assert!(!resolve_supports_vision(
+            None,
+            "Responses-Compatible",
+            "gpt-5"
+        ));
+        assert!(resolve_supports_vision(None, "GEMINI", "custom-model"));
+
+        assert_eq!(default_context_window_for("GEMINI"), 1_048_576);
+        assert_eq!(default_context_window_for("Gemini-Compatible"), 1_048_576);
+        assert_eq!(default_context_window_for("chat-completions"), 128_000);
+        assert_eq!(default_context_window_for("custom-provider"), 128_000);
     }
 }

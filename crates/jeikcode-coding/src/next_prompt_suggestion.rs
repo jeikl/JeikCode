@@ -141,12 +141,14 @@ fn structured_history_groups(messages: &[&Message]) -> Option<Vec<HistoryGroup>>
         let message = messages[index];
         match message.role {
             Role::User => {
-                if !message.text.trim().is_empty() {
+                let clean = message
+                    .display_text
+                    .as_deref()
+                    .unwrap_or(&message.text)
+                    .trim();
+                if !clean.is_empty() {
                     groups.push(HistoryGroup {
-                        text: message_record(
-                            "user",
-                            truncate_tail_chars(message.text.trim(), MAX_MESSAGE_CHARS),
-                        ),
+                        text: message_record("user", truncate_tail_chars(clean, MAX_MESSAGE_CHARS)),
                         has_user: true,
                     });
                 }

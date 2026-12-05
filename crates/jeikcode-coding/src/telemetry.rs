@@ -515,6 +515,24 @@ impl LlmProvider for MeteredProvider {
     fn excludes_reasoning_history(&self) -> bool {
         self.inner.excludes_reasoning_history()
     }
+    fn effective_chat_options(&self) -> Option<ChatOptions> {
+        self.inner.effective_chat_options()
+    }
+    fn provider_scope(&self) -> String {
+        self.inner.provider_scope()
+    }
+    fn supports_tool_signature_bypass_retry(&self) -> bool {
+        self.inner.supports_tool_signature_bypass_retry()
+    }
+    fn set_tool_signature_bypass_mode(
+        &self,
+        mode: jeikcode_kernel::provider::ToolSignatureBypassMode,
+    ) {
+        self.inner.set_tool_signature_bypass_mode(mode);
+    }
+    fn tool_signature_bypass_mode(&self) -> jeikcode_kernel::provider::ToolSignatureBypassMode {
+        self.inner.tool_signature_bypass_mode()
+    }
     fn bind_session_id(&self, session_id: &str) {
         self.inner.bind_session_id(session_id);
     }

@@ -10,6 +10,7 @@ import {
   parseFilePathAndLines,
   pathBasename,
   stripExtendedPathPrefix,
+  toWorkspaceDisplayPath,
 } from './displayPath.ts';
 
 test('strips Windows extended path prefix', () => {
@@ -193,4 +194,27 @@ test('parseFilePathAndLines robustly extracts file paths and single/range line n
     startLine: undefined,
     endLine: undefined,
   });
+});
+
+test('toWorkspaceDisplayPath folds workspace paths to relative without matching sibling prefixes', () => {
+  assert.equal(
+    toWorkspaceDisplayPath('E:/code/jeikcode/.mcp.json', 'E:\\code\\jeikcode\\'),
+    '.mcp.json',
+  );
+  assert.equal(
+    toWorkspaceDisplayPath('\\\\?\\E:\\code\\jeikcode\\.jeikcode\\skills.json', 'E:/code/jeikcode'),
+    '.jeikcode/skills.json',
+  );
+  assert.equal(
+    toWorkspaceDisplayPath('E:/code/jeikcode/.jeikcode/prompts/custom-1.md', 'e:/code/jeikcode'),
+    '.jeikcode/prompts/custom-1.md',
+  );
+  assert.equal(
+    toWorkspaceDisplayPath('E:/code/jeikcode-other/.mcp.json', 'E:/code/jeikcode'),
+    'E:/code/jeikcode-other/.mcp.json',
+  );
+  assert.equal(
+    toWorkspaceDisplayPath('~/.jeikcode/prompts/rules.yaml'),
+    '~/.jeikcode/prompts/rules.yaml',
+  );
 });

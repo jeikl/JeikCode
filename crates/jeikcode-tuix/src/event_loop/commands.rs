@@ -2113,7 +2113,7 @@ fn execute_slash_command_impl(
             .into_owned();
             // Body: one minimal runnable example + pointer to the full
             // reference so users know where to get Claude / OpenAI /
-            // Ollama variants without flooding the terminal here.
+            // other protocol variants without flooding the terminal here.
             txt.push_str(
                 "  Example:\n\
                  \n\
@@ -2143,6 +2143,10 @@ fn execute_slash_command_impl(
             let result = jeikcode_coding::config_sync::apply_all_bundled_assets(&config_dir, force);
             match result {
                 Ok(applied_count) => {
+                    let _ = jeikcode_coding::config_sync::set_last_seen_version(
+                        &config_dir,
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    );
                     let _ = reload_persisted_config(ctx);
                     let (skills_loaded, _) = super::reload_plugins(ctx);
                     renderer.render(UiLine::CommandOutput(
@@ -4758,7 +4762,8 @@ pub(crate) fn complete_session_transition_effect(
         SessionTransitionEffect::None | SessionTransitionEffect::EnterWorktree { .. } => {}
         SessionTransitionEffect::CdCommand { echo } => {
             renderer.render(UiLine::User(echo));
-            let path = ctx.working_dir.display().to_string();
+            let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(&ctx.working_dir);
+            let path = clean.display().to_string();
             renderer.render(UiLine::CommandOutput(
                 t(Msg::DirChanged { path: &path }).into_owned(),
             ));
@@ -4768,7 +4773,8 @@ pub(crate) fn complete_session_transition_effect(
             original_dir,
             branch,
         } => {
-            let path = original_dir.display().to_string();
+            let clean = jeikcode_capabilities::pathnorm::strip_verbatim_path(&original_dir);
+            let path = clean.display().to_string();
             renderer.render(UiLine::CommandOutput(
                 t(Msg::WorktreeDoneBack { path: &path }).into_owned(),
             ));
@@ -5279,9 +5285,10 @@ fn assemble_status(body: &str, proxy: Option<&str>, instructions: &str) -> Strin
 /// `/status` report text shared by TUI and remote command surfaces.
 /// `proxy` = interactive `/status` Proxy line; remote view passes `None`.
 pub(super) fn build_status_text(ctx: &LoopCtx, proxy: Option<&str>) -> String {
+    let clean_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(&ctx.working_dir);
     let body = t(Msg::StatusBody {
         model: &ctx.model_name,
-        dir: &ctx.working_dir.display().to_string(),
+        dir: &clean_dir.display().to_string(),
         config: &ctx.config_store.path().display().to_string(),
     })
     .into_owned();

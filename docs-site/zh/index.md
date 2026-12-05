@@ -33,6 +33,6 @@ features:
     title: 类 Git 状态机并发原子保护
     details: 多文件并发编辑严格原子性保护，杜绝脏写。无论强模型还是轻量弱模型均能稳定执行，支持一键 Undo 历史检查点回滚。
   - icon: 🔄
-    title: 原生五大协议全栈兼容
-    details: 自适应支持 OpenAI Chat/Responses、Anthropic Claude、Google Gemini 与 Ollama 格式，账号与模型配置彻底解耦。
+    title: 原生四大协议全栈兼容
+    details: 自适应支持 OpenAI Chat/Responses、Anthropic Claude 与 Google Gemini 格式，账号与模型配置彻底解耦。
 ---

@@ -174,9 +174,13 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderUpdated { name } =>
             format!("Đã cập nhật \"{name}\".").into(),
         Msg::ProviderStepName => "Tên nhà cung cấp?".into(),
-        Msg::ProviderStepType => "Loại? (openai / claude / ollama)".into(),
-        Msg::ProviderStepTypeWithHint { current } =>
-            format!("Loại? [{current}] (openai / claude / ollama, để trống để giữ nguyên)").into(),
+        Msg::ProviderStepType => {
+            "Loại? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "Loại? [{current}] (chat-completions / responses / anthropic / gemini, để trống để giữ nguyên)"
+        )
+        .into(),
         Msg::ProviderStepBaseUrl =>
             "URL gốc? (ví dụ https://api.deepseek.com/v1)".into(),
         Msg::ProviderStepBaseUrlWithHint { current } =>
@@ -205,10 +209,13 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
             "Giá phải gồm ba số hữu hạn không âm: input,output,cached-input.".into(),
         Msg::ProviderNameEmpty => "Tên không được để trống.".into(),
         Msg::ProviderBaseUrlEmpty => "URL gốc không được để trống.".into(),
-        Msg::ProviderUnknownType =>
-            "Loại không xác định. Chọn openai / claude / ollama.".into(),
-        Msg::ProviderUnknownTypeEdit =>
-            "Loại không xác định. Chọn openai / claude / ollama hoặc để trống.".into(),
+        Msg::ProviderUnknownType => {
+            "Loại không xác định. Chọn chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "Loại không xác định. Chọn chat-completions / responses / anthropic / gemini hoặc để trống."
+                .into()
+        }
         Msg::ProviderModelEmpty => "Mô hình không được để trống.".into(),
         Msg::ProviderEditKeep => "(giữ nguyên)".into(),
         Msg::ProviderTypeInferred { type_name } =>
@@ -1294,6 +1301,10 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Tràn ngữ cảnh ở vòng {round} (lần thử {attempt}); đang thu gọn và thử lại").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "Mô hình hiện tại từ chối lịch sử suy luận từ mô hình khác; đang lược bỏ khối không tương thích và thử lại".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Đã thử lại thành công sau khi tách biệt suy luận không tương thích cho mô hình này; lịch sử gốc vẫn được giữ nguyên".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Luồng phản hồi quá thời gian chờ — đang kết nối lại ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Phản hồi bị cắt ngắn: finish_reason=length".into(),
@@ -1376,5 +1387,43 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             format!("đã dừng: mô hình lặp lại cùng một mẫu gọi công cụ trong {rounds} vòng liên tiếp").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("Đã đạt giới hạn số vòng ({cap}); đã tạm dừng gọi công cụ để tóm tắt tiến độ và đề xuất bước tiếp theo.").into(),
+        Msg::RemoteTlsEmptyDomain => "(chưa nhập tên miền)".into(),
+        Msg::RemoteTlsEmptyPath => "(chưa nhập đường dẫn)".into(),
+        Msg::RemoteTlsLogSelfSignedInit => "[01/04] Đang khởi tạo tác vụ cấp chứng chỉ tự ký LAN...".into(),
+        Msg::RemoteTlsLogSelfSignedCa { ips } => format!("[02/04] Đang chuẩn bị CA gốc cục bộ và địa chỉ SAN LAN ({ips})...").into(),
+        Msg::RemoteTlsLogSelfSignedSaved => "[03/04] Đã cấp chứng chỉ máy chủ ECDSA P-256 và lưu tại ~/.jeikcode/certs/self-signed/.".into(),
+        Msg::RemoteTlsLogSelfSignedApply => "[04/04] Đã xác minh chứng chỉ và khóa riêng; đang nạp nóng trình lắng nghe HTTPS...".into(),
+        Msg::RemoteTlsLogAcmeInit => "[01/05] Đang khởi tạo tác vụ cấp chứng chỉ tên miền Let's Encrypt...".into(),
+        Msg::RemoteTlsLogAcmeAccount { domain } => format!("[02/05] Đang lấy danh mục Let's Encrypt ACME và đăng ký tài khoản không cần email ({domain})...").into(),
+        Msg::RemoteTlsLogAcmePort80 => "[03/05] Đã bật trình phản hồi HTTP-01 tạm thời trên cổng 80; đang chờ CA xác minh...".into(),
+        Msg::RemoteTlsLogAcmePort80Fallback { port, err } => format!("[03/05] Lưu ý: không thể gắn trực tiếp cổng 80 ({err}); vẫn có thể xác minh nếu proxy ngược chuyển tiếp về cổng {port}...").into(),
+        Msg::RemoteTlsLogAcmeTrigger => "[03/05] Đã đăng ký mã xác thực HTTP-01 và thông báo Let's Encrypt bắt đầu kiểm tra...".into(),
+        Msg::RemoteTlsLogAcmeCsr { domain } => format!("[04/05] Đã xác minh tên miền; đang gửi CSR và tải chứng chỉ tin cậy ({domain})...").into(),
+        Msg::RemoteTlsLogAcmeApply => "[05/05] Đã xác minh và lưu chứng chỉ tại ~/.jeikcode/certs/acme/; đang áp dụng HTTPS...".into(),
+        Msg::RemoteTlsLogCustomInit => "[01/03] Đang khởi tạo trình phân tích chứng chỉ cục bộ tùy chỉnh...".into(),
+        Msg::RemoteTlsLogCustomRead { cert, key } => format!("[02/03] Đang đọc và xác minh chứng chỉ PEM ({cert}) và khóa riêng ({key})...").into(),
+        Msg::RemoteTlsLogCustomApply { hosts } => format!("[03/03] Đã xác minh chứng chỉ (máy chủ: {hosts}); đang nạp nóng HTTPS...").into(),
+        Msg::RemoteTlsLogSucceeded => "[OK] Đã cấp và xác minh chứng chỉ thành công; đã lưu và kích hoạt.".into(),
+        Msg::RemoteTlsLogStopped => "[STOP] Người dùng đã dừng tác vụ cấp chứng chỉ.".into(),
+        Msg::RemoteTlsLogRestartInterrupted => "[STOP] Phát hiện khởi động lại dịch vụ; tác vụ cấp chứng chỉ trước đã bị gián đoạn. Nhấn Thử lại.".into(),
+        Msg::RemoteTlsLogErrorLine { detail } => format!("[ERR] {detail}").into(),
+        Msg::RemoteTlsErrRestartInterrupted => "Tác vụ cấp chứng chỉ trước bị gián đoạn do khởi động lại dịch vụ; nhấn Thử lại để tiếp tục.".into(),
+        Msg::RemoteTlsErrStopped => "Đã dừng cấp chứng chỉ. Hãy chỉnh sửa cấu hình hoặc nhấn Thử lại.".into(),
+        Msg::RemoteTlsErrNoIps => "Không phát hiện địa chỉ IP lắng nghe khả dụng để cấp chứng chỉ tự ký LAN.".into(),
+        Msg::RemoteTlsErrCancelled => "Đã hủy".into(),
+        Msg::RemoteTlsErrCustomPathsMissing => "Vui lòng nhập đầy đủ đường dẫn tệp chứng chỉ và khóa riêng để phân tích trước khi hiển thị liên kết.".into(),
+        Msg::RemoteTlsErrCustomNoHosts => "Chứng chỉ không chứa tên miền/IP SAN hoặc CN nên không thể xác định liên kết truy cập.".into(),
+        Msg::RemoteTlsErrInvalidDomain => "Vui lòng nhập tên miền công cộng hợp lệ (ví dụ ai.example.com); không dùng địa chỉ IP hoặc để trống.".into(),
+        Msg::RemoteTlsErrAcmeTimeout { domain } => format!("Hết thời gian chờ xác thực HTTP-01 cho {domain}. Kiểm tra DNS trỏ về máy này và cổng 80 mở từ Internet.").into(),
+        Msg::RemoteTlsErrAcmeFailed { domain } => format!("Xác thực ACME thất bại cho {domain}; hãy kiểm tra DNS và kết nối cổng 80 rồi thử lại.").into(),
+        Msg::RemoteTlsErrSavedVerify { detail } => format!("Xác minh chứng chỉ đã lưu thất bại: {detail}").into(),
+        Msg::RemoteTlsErrReadFile { path, detail } => format!("Không thể đọc tệp {path}: {detail}").into(),
+        Msg::RemoteTlsErrPemInvalid { detail } => format!("Chứng chỉ hoặc khóa PEM không hợp lệ: {detail}").into(),
+        Msg::RemoteTlsErrAcmeRequest { detail } => format!("Lỗi yêu cầu ACME: {detail}").into(),
+        Msg::RemoteTlsErrNeedSelfSigned => "Chưa tạo chứng chỉ tự ký LAN; nhấn Áp dụng để tạo.".into(),
+        Msg::RemoteTlsErrMissingSelfSignedKey => "Không tìm thấy tệp khóa riêng tự ký LAN.".into(),
+        Msg::RemoteTlsErrNoDomainConfigured => "Chưa cấu hình tên miền riêng.".into(),
+        Msg::RemoteTlsErrNoAcmeCert { domain } => format!("Chưa cấp chứng chỉ Let's Encrypt cho {domain}; nhấn Áp dụng để cấp.").into(),
+        Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("Không tìm thấy tệp khóa riêng cho tên miền {domain}.").into(),
     }
 }

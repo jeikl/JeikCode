@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
 use jeikcode_kernel::message::Message;
-use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ToolSignatureBypassMode};
 use jeikcode_kernel::stream::{ProviderError, StreamEvent, TokenUsage};
 use jeikcode_kernel::tool::ToolDef;
 
@@ -35,6 +35,26 @@ impl LlmProvider for UsageRecordingProvider {
 
     fn excludes_reasoning_history(&self) -> bool {
         self.inner.excludes_reasoning_history()
+    }
+
+    fn effective_chat_options(&self) -> Option<ChatOptions> {
+        self.inner.effective_chat_options()
+    }
+
+    fn provider_scope(&self) -> String {
+        self.inner.provider_scope()
+    }
+
+    fn supports_tool_signature_bypass_retry(&self) -> bool {
+        self.inner.supports_tool_signature_bypass_retry()
+    }
+
+    fn set_tool_signature_bypass_mode(&self, mode: ToolSignatureBypassMode) {
+        self.inner.set_tool_signature_bypass_mode(mode);
+    }
+
+    fn tool_signature_bypass_mode(&self) -> ToolSignatureBypassMode {
+        self.inner.tool_signature_bypass_mode()
     }
 
     fn bind_session_id(&self, session_id: &str) {

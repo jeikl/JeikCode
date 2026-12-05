@@ -2055,19 +2055,24 @@ pub fn sync_host_service_on_restart(
         LaunchMode::WindowsLogon | LaunchMode::Foreground => {
             // Foreground 仅用于兼容早期未写入 JEIKCODE_HOST_SERVICE 标记的登录自启项：
             // 同一端口不可能同时被两个进程监听，端口精确命中即视为同一服务。
-            let dir = jeikcode_config::util::real_home_dir()?
-                .join(".jeikcode")
-                .join("services");
-            let path = locate_service_file(
-                &dir,
-                marker.map(|m| format!("{m}.cmd")),
-                None,
-                |n| {
-                    let lower = n.to_ascii_lowercase();
-                    lower.starts_with("jeikcode-") && lower.ends_with(".cmd")
-                },
-                old_port,
-            )?;
+            // 优先检查当前 Config::config_dir()/services，找不到再回退默认 <real_home>/.jeikcode/services。
+            let primary_dir = jeikcode_config::Config::config_dir().join("services");
+            let fallback_dir = jeikcode_config::util::real_home_dir()
+                .map(|h| h.join(".jeikcode").join("services"));
+            let marker_file = marker.map(|m| format!("{m}.cmd"));
+            let is_cmd = |n: &str| {
+                let lower = n.to_ascii_lowercase();
+                lower.starts_with("jeikcode-") && lower.ends_with(".cmd")
+            };
+            let path =
+                locate_service_file(&primary_dir, marker_file.clone(), None, is_cmd, old_port)
+                    .or_else(|| {
+                        let fb = fallback_dir.as_ref()?;
+                        if fb == &primary_dir {
+                            return None;
+                        }
+                        locate_service_file(fb, marker_file, None, is_cmd, old_port)
+                    })?;
             let content = std::fs::read_to_string(&path).ok()?;
             let updated =
                 rewrite_windows_cmd_content(&content, new_host, new_port, new_token, no_token);

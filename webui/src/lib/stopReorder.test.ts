@@ -84,3 +84,93 @@ for (const offset of [38, 0]) {
     assert.ok(ids.indexOf('m-prev') < ids.indexOf('q2'), 'the old answer must stay before q2');
   });
 }
+
+test('compacted or tail replay places earlier rounds R1/R2 before disk-resident assistant anchor R3 and before R4', () => {
+  const canvas = [
+    { ...user('q1', 'q1'), sourceIndex: 10 },
+    { ...assistant('m-r3', 'r3'), sourceIndex: 11 },
+  ];
+  const fold = createReplayFold();
+  const onCanvas = (event: SSEEvent) => replayFrameOnCanvas(canvas, event);
+  const replayFrames = [
+    frame({ type: 'text', content: 'r1', message_id: 'm-r1', seq: 1, replay: true }),
+    frame({ type: 'tool_start', id: 't-r2', name: 'read_file', arguments: '{}', message_id: 'm-r2', seq: 2, replay: true }),
+    frame({ type: 'text', content: 'r3', message_id: 'm-r3', seq: 3, replay: true }),
+    frame({ type: 'text', content: 'r4', message_id: 'm-r4', seq: 4, replay: false }),
+  ];
+
+  let rows: any[] = canvas;
+  for (const event of replayFrames) {
+    const accepted = acceptReplayFrame(fold, event, 10, onCanvas);
+    const beforeMessageId = accepted.before?.messageId ?? accepted.before?.toolId;
+    for (const painted of accepted.paint) {
+      if (painted.type === 'text') {
+        rows = reduceCanvasEvent(rows, {
+          type: 'text',
+          content: painted.content,
+          messageId: painted.message_id,
+          beforeMessageId,
+        });
+      } else if (painted.type === 'tool_start') {
+        rows = reduceCanvasEvent(rows, {
+          type: 'tool_start',
+          tool: { id: painted.id, name: painted.name, args: '{}', status: 'pending' },
+          messageId: painted.message_id,
+          beforeMessageId,
+          recordSeq: (painted as { seq?: number }).seq,
+        });
+      }
+    }
+  }
+  assert.deepEqual(
+    rows.map((row: any) => row.id),
+    ['q1', 'm-r1', 'm-r2', 'm-r3', 'm-r4'],
+  );
+});
+
+test('replay overlapping on tool_result anchors earlier held rounds before the owning assistant tool card', () => {
+  const canvas: any[] = [
+    { ...user('q1', 'q1'), sourceIndex: 10 },
+    {
+      role: 'assistant',
+      id: 'm-r3',
+      sourceIndex: 11,
+      parts: [{ kind: 'tool', tool: { id: 't-r3', name: 'bash', args: '{}', status: 'success' } }],
+    },
+  ];
+  const fold = createReplayFold();
+  const onCanvas = (event: SSEEvent) => replayFrameOnCanvas(canvas, event);
+  const replayFrames = [
+    frame({ type: 'text', content: 'r1', message_id: 'm-r1', seq: 1, replay: true }),
+    frame({ type: 'tool_start', id: 't-r2', name: 'read_file', arguments: '{}', message_id: 'm-r2', seq: 2, replay: true }),
+    frame({ type: 'tool_result', id: 't-r3', name: 'bash', success: true, output: 'ok', seq: 3, replay: true }),
+  ];
+
+  let rows: any[] = canvas;
+  for (const event of replayFrames) {
+    const accepted = acceptReplayFrame(fold, event, 10, onCanvas);
+    const beforeMessageId = accepted.before?.messageId ?? accepted.before?.toolId;
+    for (const painted of accepted.paint) {
+      if (painted.type === 'text') {
+        rows = reduceCanvasEvent(rows, {
+          type: 'text',
+          content: painted.content,
+          messageId: painted.message_id,
+          beforeMessageId,
+        });
+      } else if (painted.type === 'tool_start') {
+        rows = reduceCanvasEvent(rows, {
+          type: 'tool_start',
+          tool: { id: painted.id, name: painted.name, args: '{}', status: 'pending' },
+          messageId: painted.message_id,
+          beforeMessageId,
+          recordSeq: (painted as { seq?: number }).seq,
+        });
+      }
+    }
+  }
+  assert.deepEqual(
+    rows.map((row: any) => row.id),
+    ['q1', 'm-r1', 'm-r2', 'm-r3'],
+  );
+});

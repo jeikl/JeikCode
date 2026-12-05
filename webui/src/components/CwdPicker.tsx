@@ -16,13 +16,15 @@ interface CwdPickerProps {
   title?: string;
   /** 若设为 true，确认时只回调 onPick 而不调用 changeDir 切换当前全局工作目录 */
   skipChangeDir?: boolean;
+  /** 是否在 `/fs/list` 中展示以 `.` 开头的隐藏目录（如导入技能时需浏览 `.jeikcode`/`.skills`） */
+  includeHidden?: boolean;
   /** 可选自定义副标题说明 */
   subtitle?: string;
   /** 可选外层遮罩附加样式类（如嵌套弹窗层级置顶） */
   overlayClass?: string;
 }
 
-export function CwdPicker({ current, onPick, onClose, title, skipChangeDir, subtitle, overlayClass }: CwdPickerProps) {
+export function CwdPicker({ current, onPick, onClose, title, skipChangeDir, includeHidden, subtitle, overlayClass }: CwdPickerProps) {
   const t = useT();
   // 遮罩空白处点击关闭：避免弹窗内拖拽划词（左滑选中）时被误判为外部点击而秒关。
   const backdropDismiss = useBackdropDismiss(onClose);
@@ -46,7 +48,7 @@ export function CwdPicker({ current, onPick, onClose, title, skipChangeDir, subt
     setDirLoading(true);
     setDirError(null);
     setFilterQuery(''); // Reset filter when navigating into a new folder
-    listDir(browsePath)
+    listDir(browsePath, includeHidden ? { includeHidden: true } : undefined)
       .then((result) => {
         const path = stripExtendedPathPrefix(result.path);
         setBrowsePath(path); // server may normalize the path
@@ -64,7 +66,7 @@ export function CwdPicker({ current, onPick, onClose, title, skipChangeDir, subt
         setDirs([]);
       })
       .finally(() => setDirLoading(false));
-  }, [browsePath]);
+  }, [browsePath, includeHidden]);
 
   // Load recent projects once
   useEffect(() => {
@@ -351,14 +353,15 @@ export function CwdPicker({ current, onPick, onClose, title, skipChangeDir, subt
               <span class="modal-label">{t('cwd.recentProjects')}</span>
               <div class="cwd-recent-list">
                 {projects.slice(0, 6).map((p) => {
-                  const isCurrent = p.working_dir === browsePath;
+                  const cleanDir = stripExtendedPathPrefix(p.working_dir || '');
+                  const isCurrent = cleanDir === browsePath;
                   return (
                     <div
                       key={p.hash}
                       class={'list-row' + (isCurrent ? ' active' : '')}
-                      onClick={() => handleProjectClick(p.working_dir)}
+                      onClick={() => handleProjectClick(cleanDir)}
                     >
-                      <span class="mono" style="flex:1;min-width:0">{p.working_dir}</span>
+                      <span class="mono" style="flex:1;min-width:0">{cleanDir}</span>
                       {isCurrent && <span class="badge">● {t('cwd.current')}</span>}
                       <button
                         type="button"

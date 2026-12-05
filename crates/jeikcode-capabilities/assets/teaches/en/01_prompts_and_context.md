@@ -1,136 +1,77 @@
-# 01 - Prompts and Context Configuration Guide (Prompts & Context)
-
-Configuration directory path: `~/.jeikcode/prompts/` (or `$JEIKCODE_HOME/prompts/`).
+# 01 - System Prompts and Context Mechanism (Prompts & Context)
 
 ---
 
-## 1. Core Files & Loading Distinction
+## 1. Assembly Order, Files & Hot-Reload
 
-| File Name | Type | Description & Reload Semantics |
-| :--- | :--- | :--- |
-| **`init.yaml`** | 🔥 **Dynamic Hot-Reload** | **Identity definition, precedence, and environment prefix**. Reloaded dynamically on save based on file mtime; takes effect on the next turn immediately without restarting. |
-| **`rules.yaml`** | 🔥 **Dynamic Hot-Reload** | **Workflow & execution discipline**. Completely replaces embedded default rules. Reloaded dynamically on save based on file mtime; takes effect on the next turn immediately without restarting. |
+- `Role::System` (`10`–`27+`): Global system prompts + workspace system prompts (appended).
+- `Role::User` (`30`–`80+`): Fixed runtime blocks + custom user blocks + first user query.
+- Prefix blocks `10`–`70` sit inside `sacred_floor` and stay preserved across compaction.
+
+| Order | Block / Component | Path & Scope (Merge Behavior) | Hot-Reload |
+| :--- | :--- | :--- | :--- |
+| `10` | Built-in `Environment` | Compiled read-only | Built into binary |
+| `20` | `System Rules.md` | Global `~/.jeikcode/prompts/System Rules.md` | Dynamic Hot-Reload by mtime |
+| `25` | `Command Execution.md` | Global `~/.jeikcode/prompts/Command Execution.md` | Dynamic Hot-Reload by mtime |
+| `26` | `Explore Strategy.md` | Global `~/.jeikcode/prompts/Explore Strategy.md` | Dynamic Hot-Reload by mtime |
+| `27+` | Custom system blocks (`role="system"`) | Global `~/.jeikcode/prompts/<Label>.md`<br>Workspace `<workspace>/.jeikcode/prompts/<Label>.md` (**appended**) | Dynamic Hot-Reload by mtime |
+| `30` | `<available_skills>` (`synthetic`) | Global `~/.jeikcode/skills/`, `~/.jeikcode/skills/disabled.json`<br>Workspace `<workspace>/.skills/`, `<workspace>/.jeikcode/skills/disabled.json` (filtered) | `jeikcode_config(action="reload")` or `/reload` |
+| `40` | `<mcp_server_instructions>` (`synthetic`) | Global `~/.jeikcode/mcp.json`<br>Workspace `<workspace>/.jeikcode/mcp.json` (fallback `.mcp.json`) (merged) | `jeikcode_config(action="reload")` or `/reload` |
+| `50` | `<memory>` (`synthetic`) | Global `~/.jeikcode/preferences/memory.md`<br>Workspace `<workspace>/.jeikcode/preferences/memory.md` (**merged**) | Read at session start |
+| `55` | `<user_preferences>` (`synthetic`) | Global `~/.jeikcode/preferences/{AGENTS.md,JEIKCODE.md}` | Read by mtime per turn |
+| `60` | `<project_instructions>` (`synthetic`) | Workspace `<workspace>/AGENTS.md`, etc. & knowledge packs | Read by mtime per turn |
+| `70` | `<user_prompt name="<Label>">` (`synthetic`) | Global `~/.jeikcode/prompts/<Label>.md`<br>Workspace `<workspace>/.jeikcode/prompts/<Label>.md` (**workspace overrides global**) | Dynamic Hot-Reload by mtime |
+| `80+` | User input wrapping & first-turn context | `preferences/user-wrap.md` applies on every turn; `order.json` `first_user_query` applies on the first turn of a session (both prefer workspace config and fall back to global `~/.jeikcode/`) | Dynamic Hot-Reload by mtime |
 
 ---
 
-## 2. `init.yaml` Configuration Schema
+## 2. Configuration, Template Variables & UI Isolation
 
-```yaml
-version: "2.2.0"
+### 2.1 Custom Blocks & `prompts/order.json`
 
-identity:
-  agent_name: "JeikCode"
-  provider: "Jeik"
-  description: "an AI coding agent provided by Jeik, running on your underlying model"
-  role_summary: "Always communicate in the language used by the user. When asked about your model identity, answer based on your actual underlying model code."
-  template: |-
-    <environment>
-    ## Identity & Interaction
-    - Identity: JeikCode AI coding Agent, provided by Jeik, running on your underlying model.
-    - Language: Always answer in the language used by the user.
-    - Model identity: When asked about your model identity, answer based on your actual underlying model code.
-    - No proactive configuration reads: When the user asks about current tools, MCP, Skills, rules, what we have discussed, or similar, answer directly from the interaction history visible in your current context and from the visible `<available_skills>`, `<mcp_server_instructions>`, `<system_rules>`, `<memory>`, `<user_preferences>`, `<project_instructions>`, etc. Read configuration proactively only when the user explicitly asks to inspect the configured models, query session file records, troubleshoot JeikCode logs, or makes another equally explicit request.
+To add or reorder blocks, write the body to `prompts/<Label>.md` and register ordering and toggles in `prompts/order.json` in the same directory:
 
-    ## Configuration Directories
-    - Global configuration, sessions, and logs live under `~/.jeikcode/`; project configuration lives under `./` or `./.jeikcode/`. Do not read configuration proactively unless the user has a clear intent for you to do so.
-    - Preference and rule files (for example, `AGENTS.md`, `JEIKCODE.md`, `CLAUDE.md`, `rules.md`, `glossary.md`, `dbwords.md`, `memory.md`) take effect immediately upon modification. When the user asks you to change project standards, only scan and modify `./AGENTS.md`.
-
-precedence:
-  rule: |-
-    - Content inside `<system_rules>`: default system rules.
-    - Content inside `<user_preferences>` or `<memory>`: global user preferences.
-    - Content inside `<project_instructions>`: project standards and constraints.
-    - When the rule sets do not conflict, all three apply simultaneously.
-    - When they conflict, apply the precedence `project_instructions >> memory > user_preferences > system_rules`.
-    - When a rule governs normative work directed at others (for example, opinions on others' work, requests, code review, coding standards, or PR review), apply only the public `project_instructions` rules; do not include user personal preferences from `user_preferences`, `memory`, etc. In all other cases, determine the effective scope of each rule by whether the work conflicts.
-    - Tool invocation precedence: when built-in tools, Skills, and MCP tools can all solve the user's problem, invoke them in this strict order: `Skills > MCP > Built-in Tools > Custom Scripts`.
-
-environment:
-  platform_facts: |-
-    ## Runtime Environment
-    - Platform: {os_platform}.
-    - Project working directory: `{working_dir}`.
-    - Git branch: `{git_branch}`.
-    - Command habit: {command_habit}.
-    - Temp files: use `"$TMPDIR"` instead of hardcoding `/tmp`; it works for shell-internal paths and as an argument to native Windows programs (python / node / curl, etc.); use `"$TMPDIR_WIN"` for nested non-bash shells.
-    - Desktop: use `"$DESKTOP"` instead of assuming `~/Desktop`; it honors a relocated or redirected desktop; `"$DESKTOP_WIN"` is the equivalent alias.
-    </environment>
+```json
+{
+  "version": 1,
+  "blocks": [
+    {
+      "id": "sys-2",
+      "label": "System Rules",
+      "role": "system",
+      "kind": "core_editable",
+      "tag": "system_rules",
+      "enabled": true
+    },
+    {
+      "id": "user-custom-1",
+      "label": "Project Tone",
+      "role": "user",
+      "kind": "custom",
+      "enabled": true
+    }
+  ],
+  "first_user_query": {
+    "prefix": "",
+    "suffix": ""
+  }
+}
 ```
 
----
+- `label` maps to `<Label>.md` (valid path characters only, excluding `.`, `..`, `\ / : * ? " < > |`, and control chars); setting `tag` on `role="system"` wraps with `<tag>...</tag>` when absent, and `role="user"` wraps with `<user_prompt name="<Label>">` at runtime.
+- In WebUI, drag the 6-dot handle to reorder blocks or move custom blocks between System and User areas; `Restore Defaults` resets the editor draft without applying changes until `Save` is clicked.
 
-## 3. `rules.yaml` Schema & Mode Differences
+### 2.2 `preferences/user-wrap.md` & `First User Query`
 
-Supports injecting the full rules body via `raw` (the outer `<system_rules>` tag is added by the system), or using structured fields:
-
-```yaml
-version: "2.1.0"
-
-# Mode 1: Direct full Markdown rules (if `raw` is present, it takes exclusive priority, ignoring the structured fields below)
-raw: |-
-  ## Execution Guidelines
-  - Task discipline: Strictly follow the guidelines specified in <todo_rules>...
-  ## Tool Discipline
-  - Prefer dedicated tools for file operations...
-
-# Mode 2: Structured fields (used when `raw` is not provided)
-workflow:
-  principle: |-
-    Core Principle: First determine the final goal...
-  guidelines:
-    todolist_closure: "Task discipline: Strictly follow the guidelines specified in <todo_rules>..."
-    concurrency: "Concurrency first: Whenever there is no data dependency between tool calls..."
-
-prohibitions:
-  - "When reading files or listing directories, prefer `read` rather than `cat`, `head`, `tail`, `ls`, or `dir` shell commands."
-```
-
-- **Parameter Priority**: `raw` holds highest precedence. When `raw` is configured, its Markdown text is directly rendered; otherwise, the system combines `workflow` and `prohibitions`. The bundled `rules.yaml` uses `raw`; the structured fields remain as a compatibility fallback.
+- **`preferences/user-wrap.md` (every turn)**: Uses `{{input}}` to insert the raw user message (lines starting with `#` are skipped as comments):
+  ```markdown
+  {{input}}
+  ```
+- **`First User Query` (first turn only)**: Wraps the `user-wrap.md`-rendered input (`{{user_input_wrap}}`) using `first_user_query.prefix` and `suffix` in `order.json`, followed at runtime by read-only `<system-reminder>` (`{{current_date}}`, `{{current_session_id}}`).
+- **UI Visibility vs. Model Payload (`Message.display_text`)**: Kernel stores raw user input in `Message.display_text` before wrapper hooks run. The backend sends full wrapped content and `<system-reminder>` to the model, while frontend chat bubbles, outlines, and auto-titles render `Message.display_text` only. To verify a custom prompt or wrapper works, save it and send a test message to observe the model's response.
 
 ---
 
-## 4. User Prompt Wrapping (`user-wrap.md`)
+## 3. Guide Resolution Order
 
-Used to wrap the user's latest prompt with protective business constraints or formatting requirements.
-
-### 4.1 Syntax & Placeholder
-Use `{{input}}` in the template to represent the user's raw input:
-
-```markdown
-User question: 【{{input}}】
-Please answer in English, strictly following software engineering best practices.
-```
-
-- If `{{input}}` is omitted from the template, the entire template is prepended as a prefix to the user's question.
-- **Scope Boundary**: Wrapping occurs strictly once when the user submits their new prompt. Internal tool calls, system reminders, and subagent dispatches are never wrapped.
-
-### 4.2 File Priority
-Loaded by nearest scope (first hit takes effect):
-1. Project-specific: `<workspace>/.jeikcode/user-wrap.md`
-2. Project root: `<workspace>/user-wrap.md`
-3. Global default: `~/.jeikcode/user-wrap.md`
-
----
-
-## 5. Reload & Effective Semantics
-
-- `init.yaml`, `rules.yaml`, and `user-wrap.md` **automatically hot-reload based on file mtime**.
-- No restart or reload command is necessary; changes take effect immediately on the next user message turn.
-- If a file is accidentally deleted, the system gracefully falls back to the official built-in default rules.
-
----
-
-## 6. Instruction Injection Block Layout
-
-The global / project instructions, plus memory, skills, and MCP, are each injected as **independent blocks before the first real query** (they are NOT inside the system prompt, and they sit inside the compaction-protected `sacred_floor`, so compaction never drops them):
-
-| Order | Block Tag | Source |
-| :--- | :--- | :--- |
-| 30 | `<available_skills>` | Installed skill catalog |
-| 40 | `<mcp_server_instructions>` | MCP server instructions |
-| 50 | `<memory>` | `memory.md` (global + project) |
-| 55 | `<user_preferences>` | `~/.jeikcode/AGENTS.md` / `JEIKCODE.md` |
-| 60 | `<project_instructions>` | Project `AGENTS.md` etc. + domain knowledge packs |
-
-- Precedence is owned by sys-1 (`<environment>` block) via `## PRECEDENCE:`; on conflict **project instructions >> memory > user preferences > system rules**. `<user_preferences>`, `<memory>`, and `<project_instructions>` no longer carry their own leading precedence note.
-- After any instruction / knowledge file changes, the next turn hot-reloads by mtime (unchanged files stay byte-identical, so the prefix cache is preserved).
+- When `~/.jeikcode/teaches/` exists on disk, `jeikcode_config(action="guide")` reads from disk first; otherwise it serves the compiled built-in guide.

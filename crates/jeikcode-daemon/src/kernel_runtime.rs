@@ -519,6 +519,7 @@ mod tests {
                     id: None,
                     text: format!("recognized: {text}"),
                     images: Vec::new(),
+                    display_text: None,
                 },
                 None,
             )
@@ -625,6 +626,7 @@ mod tests {
                         media_type: "image/png".into(),
                         data: "AAAA".into(),
                     }],
+                    display_text: None,
                 },
             ))
             .unwrap();

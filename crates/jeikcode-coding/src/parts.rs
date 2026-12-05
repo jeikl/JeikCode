@@ -280,6 +280,8 @@ pub struct CodingParts {
     /// [`CodingAgentConfig`].
     /// `None` when the `JEIKCODE_SUBAGENT` env gate is off.
     pub subagent_provider: Option<SharedReviewProvider>,
+    /// 热切换兼容：与运行中 `ReadFileTool` 共享的实时视觉能力标记。
+    pub(crate) supports_vision: Arc<std::sync::atomic::AtomicBool>,
     /// Hot-swap slot for the PRIMARY provider. Reused across `assemble`/respawn so
     /// the runtime can queue a provider change for the next kernel round without
     /// stopping the in-flight turn (`runtime model switch` setting).
@@ -510,7 +512,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
 
     // Skills: standard home+project precedence unless the caller supplied dirs.
     let skill_dirs = opts.skill_dirs.clone().unwrap_or_else(|| {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        // Effective user's home (shared rule) — see jeikcode_config::util::real_home_dir.
+        let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
         runtime_skill_dirs(&home, &cfg.working_dir)
     });
     // Plugin-contributed skills: each (dir, namespace) pair registered as
@@ -705,7 +708,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         SessionContextHook::new(&cfg.working_dir)
             .with_extra_append(cfg.extra_system_append.clone()),
     ));
+    hooks.push(Arc::new(crate::custom_prompts::CustomUserPromptsHook::new(
+        &cfg.working_dir,
+    )));
     hooks.push(Arc::new(jeikcode_capabilities::session::UserWrapHook::new(
+        &cfg.working_dir,
+    )));
+    hooks.push(Arc::new(crate::custom_prompts::FirstUserQueryHook::new(
         &cfg.working_dir,
     )));
     if opts.memory {
@@ -889,6 +898,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         review_provider,
         subagent_provider,
         primary_provider_swap: None,
+        supports_vision: Arc::new(std::sync::atomic::AtomicBool::new(cfg.supports_vision)),
         cc_external_hooks: cc_external,
         rate_limit_source: opts.rate_limit_source,
     })
@@ -1038,7 +1048,9 @@ impl CodingParts {
             // Persist the raw user turn so catalog/message_count > 0 immediately.
             // turn_start inflight / turn_complete overwrite with the full
             // (possibly wrap-expanded) conversation for the model.
-            snapshot = SessionSnapshot::new(vec![Message::user(raw)]);
+            let mut first_msg = Message::user(raw);
+            first_msg.display_text = Some(raw.to_string());
+            snapshot = SessionSnapshot::new(vec![first_msg]);
             presentation.entries.push(PresentationEntry {
                 anchor: DisplayAnchor::AtStart,
                 role: PresentationRole::User,
@@ -1182,16 +1194,15 @@ impl CodingParts {
         self.runtime_resume.as_ref()
     }
 
-    pub(crate) fn baseline_system_blocks(&self, cfg: &CodingAgentConfig) -> [String; 4] {
-        let (b1, b2, b3, b4) = crate::persona::coding_persona_blocks_with_context(
+    pub(crate) fn baseline_system_blocks(&self, cfg: &CodingAgentConfig) -> Vec<String> {
+        crate::persona::coding_persona_ordered_system_blocks(
             &cfg.model,
             cfg.preferred_language,
             self.todo_enabled,
             self.request_user_input_enabled,
             self.review_provider.is_some(),
             Some(&cfg.working_dir),
-        );
-        [b1, b2, b3, b4]
+        )
     }
 
     /// Fail-closed cutover used before a capability reload reads mutable MCP
@@ -1351,8 +1362,12 @@ pub fn assemble(
     // tool whose behavior depends on the model. Same model-swap-refresh pattern as the
     // `review_provider` slot below.
     parts
-        .registry
-        .register(Arc::new(ReadFileTool::new(cfg.supports_vision)));
+        .supports_vision
+        .store(cfg.supports_vision, std::sync::atomic::Ordering::Release);
+    parts.registry.register(Arc::new(
+        ReadFileTool::new(cfg.supports_vision)
+            .with_shared_vision(Arc::clone(&parts.supports_vision)),
+    ));
 
     // Runtime model switch: the primary provider lives in a stable hot-swap slot.
     // A normal `/model` reassembly replaces the inner provider immediately; a
@@ -1363,12 +1378,14 @@ pub fn assemble(
         Some(swap) => {
             // A full reassembly is an explicit authority: it clears any stale
             // queued next-round switch and installs this provider immediately.
-            swap.replace_now(provider, &cfg.model);
+            swap.replace_now_with_options(provider, &cfg.model, Some(cfg.chat_options.clone()));
             swap
         }
         None => {
-            let swap = Arc::new(crate::provider_swap::SwappableProvider::new(
-                provider, &cfg.model,
+            let swap = Arc::new(crate::provider_swap::SwappableProvider::new_with_options(
+                provider,
+                &cfg.model,
+                Some(cfg.chat_options.clone()),
             ));
             parts.primary_provider_swap = Some(swap.clone());
             swap
@@ -1496,13 +1513,15 @@ pub fn assemble(
             .map(|dir| Arc::new(ArtifactStore::new(dir)))
     });
     parts.registry.register(Arc::new(
-        ReadFileTool::new(cfg.supports_vision).with_optional_artifact_store(artifact_store.clone()),
+        ReadFileTool::new(cfg.supports_vision)
+            .with_shared_vision(Arc::clone(&parts.supports_vision))
+            .with_optional_artifact_store(artifact_store.clone()),
     ));
 
     // Must pass cfg.working_dir: the live/WebUI path never std::env::set_current_dir,
     // so falling back to process cwd leaves Block 1 stuck on the launch directory
     // after a path-picker /cd (tools follow the new workspace, the model does not).
-    let (block_1, block_2, block_3, block_4) = crate::persona::coding_persona_blocks_with_context(
+    let system_blocks = crate::persona::coding_persona_ordered_system_blocks(
         &cfg.model,
         cfg.preferred_language,
         parts.todo_enabled,
@@ -1513,7 +1532,7 @@ pub fn assemble(
     let mut builder = Agent::builder()
         .provider(provider)
         .tools(parts.mount())
-        .personas([block_1, block_2, block_3, block_4])
+        .personas(system_blocks)
         // Repair model-produced arguments before any observer or policy gate reads them.
         // Approval must inspect the same bytes that the tool executes.
         .middleware(Arc::new(RepairToolArgsMiddleware));
@@ -1883,7 +1902,7 @@ fn reconcile_coding_persona(
     request_user_input_enabled: bool,
     review_enabled: bool,
 ) {
-    let (block_1, block_2, block_3, block_4) = crate::persona::coding_persona_blocks_with_context(
+    let mut expected = crate::persona::coding_persona_ordered_system_blocks(
         &cfg.model,
         cfg.preferred_language,
         todo_enabled,
@@ -1913,37 +1932,44 @@ fn reconcile_coding_persona(
         None
     });
 
-    let full_block_1 = if let Some(previous_model) = previous_model
-        .as_ref()
-        .filter(|previous| *previous != &cfg.model)
-    {
-        format!(
-            "{block_1}\n\n{MODEL_CHANGE_CONTEXT_PREFIX}\nThe active model changed from {previous_model} to {model}. From this point onward, {model} is the current model. Treat any earlier assistant claim about its model identity as historical context, not the current runtime identity.",
-            model = cfg.model
-        )
-    } else if let Some(retained) = &existing_transition {
-        format!("{block_1}\n\n{retained}")
-    } else {
-        block_1
+    if let Some(block_1) = expected.first_mut() {
+        if let Some(previous_model) = previous_model
+            .as_ref()
+            .filter(|previous| *previous != &cfg.model)
+        {
+            *block_1 = format!(
+                "{block_1}\n\n{MODEL_CHANGE_CONTEXT_PREFIX}\nThe active model changed from {previous_model} to {model}. From this point onward, {model} is the current model. Treat any earlier assistant claim about its model identity as historical context, not the current runtime identity.",
+                model = cfg.model
+            );
+        } else if let Some(retained) = &existing_transition {
+            *block_1 = format!("{block_1}\n\n{retained}");
+        }
+    }
+
+    expected.retain(|block| !block.is_empty());
+
+    let lead_sys = snapshot
+        .messages
+        .iter()
+        .take_while(|m| m.role == Role::System)
+        .count();
+    let is_legacy_unmanaged = |m: &Message| {
+        m.text == "SESSION CONTEXT"
+            || m.text.starts_with("=== SESSION CONTEXT")
+            || m.text.starts_with("=== SESSION BASELINE")
     };
-
-    // A gated-off persona block is empty; never materialize it as an empty system
-    // message (providers reject it, and it cannot be recognized as a persona block).
-    let expected: Vec<String> = [full_block_1, block_2, block_3, block_4]
-        .into_iter()
-        .filter(|block| !block.is_empty())
+    let current_managed: Vec<&str> = snapshot.messages[..lead_sys]
+        .iter()
+        .filter(|m| !is_legacy_unmanaged(m))
+        .map(|m| m.text.as_str())
         .collect();
+    let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
 
-    let already_current = snapshot.messages.len() >= expected.len()
+    let already_current = current_managed == expected_refs
         && snapshot
             .messages
             .iter()
-            .zip(&expected)
-            .all(|(message, block)| message.role == Role::System && message.text == *block)
-        && snapshot
-            .messages
-            .iter()
-            .skip(expected.len())
+            .skip(lead_sys)
             .all(|message| !is_persona(message))
         && snapshot
             .messages
@@ -1955,13 +1981,19 @@ fn reconcile_coding_persona(
         return;
     }
 
+    let legacy_tail: Vec<Message> = snapshot.messages[..lead_sys]
+        .iter()
+        .filter(|m| is_legacy_unmanaged(m))
+        .cloned()
+        .collect();
+    let mut tail = snapshot.messages.split_off(lead_sys);
+    tail.retain(|message| !is_persona(message) && !is_model_change(message));
+    snapshot.messages.clear();
     snapshot
         .messages
-        .retain(|message| !is_persona(message) && !is_model_change(message));
-
-    for block in expected.iter().rev() {
-        snapshot.messages.insert(0, Message::system(block.clone()));
-    }
+        .extend(expected.into_iter().map(Message::system));
+    snapshot.messages.extend(legacy_tail);
+    snapshot.messages.extend(tail);
     snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
 }
 
@@ -2007,6 +2039,221 @@ pub fn subagent_runtime_knobs(
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(cfg.max_rounds);
     (cfg.max_concurrent, max_rounds)
+}
+
+pub use jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN;
+
+fn build_workspace_migration_reminder() -> Message {
+    let body = "The user has switched this session to a new working directory. System prompts, \
+        project instructions, and related context blocks may have been updated. Treat these \
+        updated context blocks as established ground truth without repeatedly re-confirming \
+        whether a directory switch occurred, and follow the new workspace rules and environment \
+        for all subsequent tasks.";
+    let mut msg = Message::synthetic_user(jeikcode_capabilities::reminder::system_reminder(body));
+    msg.internal_origin = Some(WORKSPACE_MIGRATED_ORIGIN.to_string());
+    msg
+}
+
+fn is_stray_workspace_prefix_message(message: &Message) -> bool {
+    const SYSTEM_HEADERS: &[&str] = &[
+        "<environment>",
+        "<system_rules>",
+        "<command_execution>",
+        "<explore_strategy>",
+        "=== SESSION BASELINE",
+        "=== SESSION CONTEXT",
+    ];
+    const FROZEN_USER_HEADERS: &[&str] = &[
+        jeikcode_capabilities::skills::render::CATALOG_HEADER,
+        crate::mcp_instructions::MCP_INSTRUCTIONS_HEADER,
+        jeikcode_capabilities::memory::MEMORY_HEADER,
+        jeikcode_capabilities::session::instructions::INSTRUCTIONS_HEADER,
+        jeikcode_capabilities::session::instructions::USER_PREFERENCES_HEADER,
+        "<user_prompt",
+        "=== AVAILABLE SKILLS",
+        "=== MCP SERVER INSTRUCTIONS",
+        "=== MEMORY ===",
+        "=== AUTHORITATIVE PROJECT INSTRUCTIONS",
+        "=== SESSION BASELINE",
+        "=== SESSION CONTEXT",
+    ];
+    if message.role == Role::System {
+        return SYSTEM_HEADERS.iter().any(|h| message.text.starts_with(h))
+            || FROZEN_USER_HEADERS
+                .iter()
+                .any(|h| message.text.starts_with(h));
+    }
+    if message.role == Role::User && message.synthetic && message.internal_origin.is_none() {
+        return FROZEN_USER_HEADERS
+            .iter()
+            .any(|h| message.text.starts_with(h));
+    }
+    false
+}
+
+/// 复制或移动会话（含跨工作区迁移）后，一次性把 `.snapshot` 内依赖工作目录与会话 ID 的
+/// 全部提示词与作用域前缀收敛为目标工作区状态，确保落盘快照与下次恢复/对话完全一致：
+/// 1. 清理误落在首条真实用户消息之后的残留旧前缀系统/合成消息；
+/// 2. 重建前导系统消息（`<environment>`、`<system_rules>` 及目标工作区 system 提示词，无 `Git branch:`）；
+/// 3. 重建冻结合成前缀（`<available_skills>`、`<mcp_server_instructions>`、`<memory>`、
+///    `<project_instructions>`/`AGENTS.md`、`<user_preferences>` 与 `<user_prompt>`）；
+/// 4. 将用户消息 `<system-reminder>` 中的 `Current session ID:` 替换为 `dest_session_id`；
+/// 5. 仅当确实切换到新目录（`dir_changed == true`）且会话已有历史对话时，在上下文尾部追加透明的
+///    `<system-reminder>` 迁移提醒，供后续对话在现有/下一轮用户消息块中感知环境已切换，
+///    同目录复制/移动不插入，避免幽灵提醒。
+#[allow(clippy::too_many_arguments)]
+pub async fn reconcile_forked_snapshot_for_workspace(
+    snapshot: &mut SessionSnapshot,
+    dest_dir: &std::path::Path,
+    dest_session_id: &str,
+    dir_changed: bool,
+    model: &str,
+    preferred_language: Option<jeikcode_config::locale::Locale>,
+    todo_configured: bool,
+    plugin_skill_dirs: &[(PathBuf, String)],
+    dest_mcp_registry: Option<&Arc<McpRegistry>>,
+    extra_system_append: Option<&str>,
+) {
+    if snapshot.messages.is_empty() {
+        return;
+    }
+
+    let todo_enabled = crate::persona::todo_switch_enabled_for(todo_configured);
+    let request_user_input_enabled = crate::persona::request_user_input_switch_enabled();
+    let review_enabled = false;
+
+    let mut convo = jeikcode_kernel::message::Conversation {
+        messages: std::mem::take(&mut snapshot.messages),
+        cache_epoch: snapshot.cache_epoch,
+    };
+
+    let has_dialogue_history = convo
+        .messages
+        .iter()
+        .any(|m| !m.synthetic && matches!(m.role, Role::User | Role::Assistant));
+
+    let lead_system_end = convo
+        .messages
+        .iter()
+        .take_while(|m| m.role == Role::System)
+        .count();
+    let first_real_user = convo
+        .messages
+        .iter()
+        .position(|m| m.role == Role::User && !m.synthetic);
+    let prefix_end = first_real_user.unwrap_or(convo.messages.len());
+    let has_workspace_prefix = lead_system_end > 0
+        || convo.messages[..prefix_end]
+            .iter()
+            .any(is_stray_workspace_prefix_message);
+
+    if dir_changed || has_workspace_prefix {
+        // 1. 清理非前导系统消息或误落到首条真实用户消息之后的旧工作区冻结块，
+        //    避免后续 `reconcile_frozen_user_block` 只扫描前缀而漏删尾部幽灵块。
+        let mut idx = 0usize;
+        convo.messages.retain(|msg| {
+            let cur = idx;
+            idx += 1;
+            if msg.role == Role::System
+                && cur >= lead_system_end
+                && is_stray_workspace_prefix_message(msg)
+            {
+                return false;
+            }
+            if first_real_user.is_some_and(|u_idx| cur > u_idx)
+                && is_stray_workspace_prefix_message(msg)
+            {
+                return false;
+            }
+            true
+        });
+
+        // 2. 重建前导 Role::System（含 <environment> 新工作目录、系统规则与目标工作区 system 提示词）。
+        let mut system_blocks = crate::persona::coding_persona_ordered_system_blocks(
+            model,
+            preferred_language,
+            todo_enabled,
+            request_user_input_enabled,
+            review_enabled,
+            Some(dest_dir),
+        );
+        let existing_transition = convo.messages.iter().find_map(|m| {
+            if m.role == Role::System {
+                if let Some(pos) = m.text.find("=== MODEL CHANGE ===") {
+                    return Some(m.text[pos..].to_string());
+                }
+            }
+            None
+        });
+        if let (Some(block_1), Some(transition)) = (system_blocks.first_mut(), existing_transition)
+        {
+            block_1.push_str("\n\n");
+            block_1.push_str(&transition);
+        }
+        convo.reconcile_leading_system_blocks(&system_blocks);
+
+        // 3. 按规范顺序调用各生产 Hook 重建冻结用户前缀块。
+        let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let skill_dirs = runtime_skill_dirs(&home, dest_dir);
+        let mut skills = SkillRegistry::load(&skill_dirs);
+        for (dir, ns) in plugin_skill_dirs {
+            skills.load_dir(dir, Some(ns));
+        }
+        skills.retain_enabled(&jeikcode_capabilities::skills::controls::load_disabled(
+            dest_dir,
+        ));
+        let skill_hook = SkillCatalogHook::new(skills.render_catalog());
+        skill_hook.session_start(&mut convo, true).await;
+
+        let mcp_hook = if let Some(reg) = dest_mcp_registry {
+            let mounted = Arc::new(std::sync::RwLock::new(reg.connected_tool_aliases()));
+            McpInstructionsHook::new(vec![Arc::clone(reg)], mounted)
+        } else {
+            McpInstructionsHook::new(Vec::new(), Arc::new(std::sync::RwLock::new(Vec::new())))
+        };
+        mcp_hook.session_start(&mut convo, true).await;
+
+        let memory_hook = MemoryHook::for_project(dest_dir);
+        memory_hook.refresh_in_place(&mut convo);
+
+        let ctx_hook = SessionContextHook::new(dest_dir)
+            .with_extra_append(extra_system_append.map(ToOwned::to_owned));
+        ctx_hook.session_start(&mut convo, true).await;
+
+        let custom_user_hook = crate::custom_prompts::CustomUserPromptsHook::new(dest_dir);
+        custom_user_hook.session_start(&mut convo, true).await;
+    }
+
+    // 4. 统一替换残留/继承的 Current session ID（包含任意合成/真实用户消息及 <system-reminder>）。
+    let status_hook = StatusReminderHook::new().with_session_id(dest_session_id);
+    status_hook.session_start(&mut convo, true).await;
+    let sid_prefix = jeikcode_capabilities::session::status_reminder::SESSION_ID_PREFIX;
+    for msg in &mut convo.messages {
+        if (msg.role == Role::User || msg.synthetic || msg.text.contains("<system-reminder>"))
+            && msg.text.contains(sid_prefix)
+        {
+            let updated = jeikcode_capabilities::session::rewrite_session_id_in_text(
+                &msg.text,
+                dest_session_id,
+            );
+            if updated != msg.text {
+                msg.text = updated;
+            }
+        }
+    }
+
+    // 5. 跨目录复制或移动且存在历史对话时，在上下文尾部挂入透明合成 user 迁移提醒；
+    //    若末尾已有未消费的同类迁移提醒（连续跨目录迁移未发新消息），就地替换而非叠加。
+    if dir_changed && has_dialogue_history {
+        while convo.messages.last().is_some_and(|m| {
+            m.synthetic && m.internal_origin.as_deref() == Some(WORKSPACE_MIGRATED_ORIGIN)
+        }) {
+            convo.messages.pop();
+        }
+        convo.messages.push(build_workspace_migration_reminder());
+    }
+
+    snapshot.messages = convo.messages;
 }
 
 #[cfg(test)]
@@ -2108,15 +2355,9 @@ mod tests {
     #[serial_test::serial(jeikcode_home)]
     fn reconcile_persona_embeds_config_working_dir_not_process_cwd() {
         let home = tempfile::tempdir().unwrap();
-        // 线程级 home 覆盖（不再全局写 env）；并行测试互不干扰，且满足“解析一次”契约。
         let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
         let prompts = home.path().join("prompts");
         std::fs::create_dir_all(&prompts).unwrap();
-        std::fs::write(
-            prompts.join("init.yaml"),
-            include_str!("../assets/prompts/init.yaml"),
-        )
-        .unwrap();
 
         let process_cwd = std::env::current_dir().expect("process cwd");
         let switched = std::path::PathBuf::from("E:/switched-workspace");
@@ -3497,5 +3738,232 @@ mod tests {
             read_result.content.contains("1→Line 1: dummy text"),
             "read content must include line numbers"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_forked_snapshot_updates_all_workspace_scopes_and_migration_reminder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("proj-alpha");
+        let dir_b = tmp.path().join("proj-beta");
+        let dir_c = tmp.path().join("proj-gamma-no-agents");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        std::fs::write(dir_a.join("AGENTS.md"), "alpha-agent-rule").unwrap();
+        std::fs::write(dir_b.join("AGENTS.md"), "beta-agent-rule").unwrap();
+
+        std::fs::create_dir_all(dir_a.join(".jeikcode/skills/skill-alpha")).unwrap();
+        std::fs::write(
+            dir_a.join(".jeikcode/skills/skill-alpha/SKILL.md"),
+            "---\nname: skill-alpha\ndescription: alpha skill\n---\nalpha body",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir_b.join(".jeikcode/skills/skill-beta")).unwrap();
+        std::fs::write(
+            dir_b.join(".jeikcode/skills/skill-beta/SKILL.md"),
+            "---\nname: skill-beta\ndescription: beta skill\n---\nbeta body",
+        )
+        .unwrap();
+
+        let mem_a = jeikcode_capabilities::memory::MemoryStore::project(&dir_a);
+        mem_a.append("alpha-secret-memory").unwrap();
+        let mem_b = jeikcode_capabilities::memory::MemoryStore::project(&dir_b);
+        mem_b.append("beta-project-memory").unwrap();
+
+        std::fs::create_dir_all(dir_a.join(".jeikcode/prompts")).unwrap();
+        std::fs::write(
+            dir_a.join(".jeikcode/prompts/alpha_sys.md"),
+            "alpha-workspace-system-prompt",
+        )
+        .unwrap();
+        std::fs::write(
+            dir_a.join(".jeikcode/prompts/alpha_usr.md"),
+            "alpha-workspace-user-prompt",
+        )
+        .unwrap();
+        std::fs::write(
+            dir_a.join(".jeikcode/prompts/order.json"),
+            serde_json::json!({
+                "version": 1,
+                "blocks": [
+                    { "id": "ws-a-sys", "label": "alpha_sys", "role": "system", "kind": "custom", "enabled": true },
+                    { "id": "ws-a-usr", "label": "alpha_usr", "role": "user", "kind": "custom", "enabled": true }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(dir_b.join(".jeikcode/prompts")).unwrap();
+        std::fs::write(
+            dir_b.join(".jeikcode/prompts/beta_sys.md"),
+            "beta-workspace-system-prompt",
+        )
+        .unwrap();
+        std::fs::write(
+            dir_b.join(".jeikcode/prompts/beta_usr.md"),
+            "beta-workspace-user-prompt",
+        )
+        .unwrap();
+        std::fs::write(
+            dir_b.join(".jeikcode/prompts/order.json"),
+            serde_json::json!({
+                "version": 1,
+                "blocks": [
+                    { "id": "ws-b-sys", "label": "beta_sys", "role": "system", "kind": "custom", "enabled": true },
+                    { "id": "ws-b-usr", "label": "beta_usr", "role": "user", "kind": "custom", "enabled": true }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut snapshot = SessionSnapshot::new(vec![
+            Message::system("<environment>\n- Project working directory: `C:/old-alpha`.\n</environment>"),
+            Message::system("alpha-workspace-system-prompt"),
+            Message::synthetic_user("<available_skills>\n- skills:skill-alpha\n</available_skills>"),
+            Message::synthetic_user("<mcp_server_instructions>\nold alpha mcp guide\n</mcp_server_instructions>"),
+            Message::synthetic_user("<memory>\n# proj-alpha\n- alpha-secret-memory\n</memory>"),
+            Message::synthetic_user("<project_instructions>\nalpha-agent-rule\n</project_instructions>"),
+            Message::synthetic_user("<user_prompt name=\"alpha_usr\">\nalpha-workspace-user-prompt\n</user_prompt>"),
+            Message::user("first task\n\n<system-reminder>\nCurrent session ID: ancestor-000\n</system-reminder>"),
+            Message::assistant("done in alpha", Vec::new()),
+        ]);
+
+        // 1. 跨目录迁移到 B
+        reconcile_forked_snapshot_for_workspace(
+            &mut snapshot,
+            &dir_b,
+            "sid-beta-1",
+            true,
+            "deepseek-chat",
+            None,
+            true,
+            &[],
+            None,
+            None,
+        )
+        .await;
+
+        let joined_sys: String = snapshot
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::System)
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let disp_b = jeikcode_capabilities::pathnorm::to_display(&dir_b);
+        assert!(joined_sys.contains(&disp_b));
+        assert!(joined_sys.contains("beta-workspace-system-prompt"));
+        assert!(!joined_sys.contains("alpha-workspace-system-prompt"));
+        assert!(!joined_sys.contains("C:/old-alpha"));
+
+        let joined_syn: String = snapshot
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User && m.synthetic)
+            .map(|m| m.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined_syn.contains("skill-beta"));
+        assert!(!joined_syn.contains("skill-alpha"));
+        assert!(!joined_syn.contains("old alpha mcp guide"));
+        assert!(joined_syn.contains("beta-project-memory"));
+        assert!(!joined_syn.contains("alpha-secret-memory"));
+        assert!(joined_syn.contains("beta-agent-rule"));
+        assert!(!joined_syn.contains("alpha-agent-rule"));
+        assert!(joined_syn.contains("beta-workspace-user-prompt"));
+        assert!(!joined_syn.contains("alpha-workspace-user-prompt"));
+
+        let first_real = snapshot
+            .messages
+            .iter()
+            .find(|m| m.role == Role::User && !m.synthetic)
+            .unwrap();
+        assert!(!first_real.text.contains("ancestor-000"));
+        assert!(first_real.text.contains("Current session ID: sid-beta-1"));
+
+        let last = snapshot.messages.last().unwrap();
+        assert_eq!(last.role, Role::User);
+        assert!(last.synthetic);
+        assert_eq!(
+            last.internal_origin.as_deref(),
+            Some(WORKSPACE_MIGRATED_ORIGIN)
+        );
+        assert!(last.text.starts_with("<system-reminder>"));
+        assert!(last
+            .text
+            .contains("The user has switched this session to a new working directory."));
+        assert!(!last.text.contains(&disp_b));
+        assert!(!last.text.contains("sid-beta-1"));
+
+        // 2. 尚未发新消息前再次迁移到无 AGENTS.md 的 C：替换唯一迁移提醒并清空旧 AGENTS/prompts
+        reconcile_forked_snapshot_for_workspace(
+            &mut snapshot,
+            &dir_c,
+            "sid-gamma-2",
+            true,
+            "deepseek-chat",
+            None,
+            true,
+            &[],
+            None,
+            None,
+        )
+        .await;
+        let migration_count = snapshot
+            .messages
+            .iter()
+            .filter(|m| m.internal_origin.as_deref() == Some(WORKSPACE_MIGRATED_ORIGIN))
+            .count();
+        assert_eq!(
+            migration_count, 1,
+            "consecutive migrations before next turn keep single reminder"
+        );
+        assert!(!snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains("beta-agent-rule")));
+        assert!(!snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains("beta-workspace-user-prompt")));
+        let tail_after = snapshot.messages.last().unwrap();
+        assert!(tail_after
+            .text
+            .contains("The user has switched this session to a new working directory."));
+        assert!(!tail_after.text.contains("sid-gamma-2"));
+
+        // 3. 同目录复制/移动（dir_changed = false）不新增任何幽灵迁移提醒
+        let before_same = snapshot.messages.len();
+        reconcile_forked_snapshot_for_workspace(
+            &mut snapshot,
+            &dir_c,
+            "sid-gamma-copy",
+            false,
+            "deepseek-chat",
+            None,
+            true,
+            &[],
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(snapshot.messages.len(), before_same);
+        assert!(!snapshot
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("sid-gamma-copy"));
+        let first_real_after_same = snapshot
+            .messages
+            .iter()
+            .find(|m| m.role == Role::User && !m.synthetic)
+            .unwrap();
+        assert!(first_real_after_same
+            .text
+            .contains("Current session ID: sid-gamma-copy"));
     }
 }

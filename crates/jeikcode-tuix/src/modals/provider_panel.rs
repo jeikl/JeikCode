@@ -30,20 +30,6 @@ enum Tab {
     Models,
 }
 
-/// A unique account id derived from a preset id, avoiding collisions with
-/// existing accounts or legacy provider names.
-fn unique_account_id(base: &str, config: &Config) -> String {
-    let taken =
-        |id: &str| config.provider_accounts.contains_key(id) || config.providers.contains_key(id);
-    if !taken(base) {
-        return base.to_string();
-    }
-    (2..)
-        .map(|n| format!("{base}-{n}"))
-        .find(|candidate| !taken(candidate))
-        .unwrap_or_else(|| base.to_string())
-}
-
 /// Which add-form field has focus.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FormField {
@@ -146,6 +132,9 @@ impl AddForm {
 
     fn cycle_preset(&mut self, forward: bool) {
         self.preset_idx = compat_preset_idx(cycle_compat_preset_id(self.preset().id, forward));
+        if self.preset().provider_type == provider_preset::ProviderType::Gemini {
+            self.base_url = provider_preset::normalize_gemini_base_url(&self.base_url);
+        }
         if !self.fields().contains(&self.focus) {
             self.focus = FormField::Name;
         }
@@ -236,6 +225,9 @@ impl EditForm {
             return; // managed/curated vendor — protocol not editable
         }
         self.preset_idx = compat_preset_idx(cycle_compat_preset_id(self.preset().id, forward));
+        if self.preset().provider_type == provider_preset::ProviderType::Gemini {
+            self.base_url = provider_preset::normalize_gemini_base_url(&self.base_url);
+        }
         if !self.fields().contains(&self.focus) {
             self.focus = FormField::Preset;
         }
@@ -955,14 +947,21 @@ impl ProviderPanel {
                     return None; // custom endpoint requires a URL
                 }
                 None
-            } else if Some(b) == preset.default_base_url {
-                None // equals the preset default — keep config clean
             } else {
-                Some(b.to_string())
+                let normalized = if preset.provider_type == provider_preset::ProviderType::Gemini {
+                    provider_preset::normalize_gemini_base_url(b)
+                } else {
+                    b.to_string()
+                };
+                if Some(normalized.as_str()) == preset.default_base_url {
+                    None // equals the preset default — keep config clean
+                } else {
+                    Some(normalized)
+                }
             }
         };
         let account = ProviderAccountConfig {
-            provider: preset.id.to_string(),
+            provider: preset.provider_type.config_protocol().to_string(),
             display_name: None,
             api_key: {
                 let k = form.api_key.trim();
@@ -973,13 +972,14 @@ impl ProviderPanel {
             skip_tls_verify: false,
             enterprise_url: None,
             ephemeral: false,
+            compat: Default::default(),
         };
         update_config_and_reload(
             ctx,
             renderer,
             ConfigReloadSelection::KeepCurrent,
             move |persisted| {
-                let account_id = unique_account_id(&base_id, persisted);
+                let account_id = persisted.unique_account_id(&base_id, None);
                 persisted
                     .provider_accounts
                     .insert(account_id.clone(), account);
@@ -1075,6 +1075,15 @@ impl ProviderPanel {
         let api_key = form.api_key.trim();
         let base_url = form.base_url.trim();
         let preset = form.preset();
+        let normalize_for = |protocol: &str, raw: &str| -> String {
+            if provider_preset::ProviderType::from_alias(protocol)
+                == Some(provider_preset::ProviderType::Gemini)
+            {
+                provider_preset::normalize_gemini_base_url(raw)
+            } else {
+                raw.to_string()
+            }
+        };
         // Only rewrite the vendor when the user actually changed it (and the
         // account isn't gateway-locked) — a no-op edit must not normalize a
         // `deepseek`/custom provider to the fallback preset, and a CodingPlan
@@ -1088,8 +1097,8 @@ impl ProviderPanel {
         if form.is_legacy {
             if let Some(p) = desired.providers.get_mut(&form.id) {
                 if vendor_changed {
-                    // Legacy dispatches on the wire `type`; store the preset's wire.
-                    p.provider_type = preset.provider_type.wire().to_string();
+                    // 新配置统一保存标准协议名（chat-completions / responses / anthropic / gemini）。
+                    p.provider_type = preset.provider_type.config_protocol().to_string();
                 }
                 if clear_key {
                     p.api_key = None;
@@ -1097,13 +1106,13 @@ impl ProviderPanel {
                     p.api_key = Some(api_key.to_string());
                 }
                 if !base_url.is_empty() {
-                    p.base_url = Some(base_url.to_string());
+                    p.base_url = Some(normalize_for(&p.provider_type, base_url));
                 }
             }
         } else if let Some(a) = desired.provider_accounts.get_mut(&form.id) {
             if vendor_changed {
-                // New-schema stores the preset id.
-                a.provider = preset.id.to_string();
+                // 新配置统一保存四大标准协议名（chat-completions / responses / anthropic / gemini）。
+                a.provider = preset.provider_type.config_protocol().to_string();
             }
             if clear_key {
                 a.api_key = None;
@@ -1111,15 +1120,17 @@ impl ProviderPanel {
                 a.api_key = Some(api_key.to_string());
             }
             if !base_url.is_empty() {
+                let normalized = normalize_for(&a.provider, base_url);
                 let default = provider_preset::preset(&a.provider).and_then(|p| p.default_base_url);
-                a.base_url = (Some(base_url) != default).then(|| base_url.to_string());
+                a.base_url = (Some(normalized.as_str()) != default).then_some(normalized);
             }
         } else if let Some(original_provider) = &form.materialize_provider {
             let provider = if vendor_changed {
-                preset.id.to_string()
+                preset.provider_type.config_protocol().to_string()
             } else {
                 original_provider.clone()
             };
+            let normalized = normalize_for(&provider, base_url);
             let provider_default =
                 provider_preset::preset(&provider).and_then(|p| p.default_base_url);
             desired.provider_accounts.insert(
@@ -1128,12 +1139,14 @@ impl ProviderPanel {
                     provider,
                     display_name: None,
                     api_key: (!api_key.is_empty()).then(|| api_key.to_string()),
-                    base_url: (!base_url.is_empty() && Some(base_url) != provider_default)
-                        .then(|| base_url.to_string()),
+                    base_url: (!normalized.is_empty()
+                        && Some(normalized.as_str()) != provider_default)
+                        .then_some(normalized),
                     user_agent: None,
                     skip_tls_verify: false,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: Default::default(),
                 },
             );
         }
@@ -1203,6 +1216,7 @@ impl ProviderPanel {
                             skip_tls_verify: false,
                             enterprise_url: None,
                             ephemeral: false,
+                            compat: Default::default(),
                         },
                     );
                 }
@@ -1273,19 +1287,7 @@ impl ProviderPanel {
                     // name (or a repeat add) never silently overwrites a
                     // different model profile.
                     let base = format!("{account_id}/{model_name}");
-                    let model_id = if persisted.models.contains_key(&base)
-                        || persisted.providers.contains_key(&base)
-                    {
-                        (2..)
-                            .map(|n| format!("{base}-{n}"))
-                            .find(|candidate| {
-                                !persisted.models.contains_key(candidate)
-                                    && !persisted.providers.contains_key(candidate)
-                            })
-                            .unwrap_or(base)
-                    } else {
-                        base
-                    };
+                    let model_id = persisted.unique_selection_id(&base, None);
                     let grok = model_name.to_ascii_lowercase().contains("grok");
                     let gemini =
                         jeikcode_capabilities::provider::model_supports_thinking(&model_name);
@@ -1310,6 +1312,7 @@ impl ProviderPanel {
                                 .then(|| default_reasoning_levels_for(&model_name)),
                             thinking_enabled: None,
                             thinking_budget: None,
+                            compat: Default::default(),
                             pricing: None,
                             supports_vision: Some(supports_vision),
                             reasoning_model: Some(signed_thinking || reasoning_model),
@@ -2380,6 +2383,36 @@ mod tests {
         assert_eq!(f.preset().id, "gemini-compatible");
         f.cycle_preset(true);
         assert_eq!(f.protocol_label(), "OpenAI");
+
+        // 切换为 Gemini 时，`/v1` 自动替换为 `/v1beta`，纯主机名自动补齐 `/v1beta`。
+        f.base_url = "http://127.0.0.1:3425/v1".into();
+        f.cycle_preset(false);
+        assert_eq!(f.protocol_label(), "Gemini");
+        assert_eq!(f.base_url, "http://127.0.0.1:3425/v1beta");
+
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": {
+                "local": { "provider": "chat-completions", "base_url": "http://127.0.0.1:3425" }
+            }
+        }))
+        .unwrap();
+        let mut edit = ProviderPanel::open_edit(&cfg, "local");
+        edit.cycle_preset(false);
+        assert_eq!(edit.protocol_label(), "Gemini");
+        assert_eq!(edit.base_url, "http://127.0.0.1:3425/v1beta");
+        ProviderPanel::apply_account_edit(&edit, &mut cfg);
+        assert_eq!(
+            cfg.provider_accounts["local"].base_url.as_deref(),
+            Some("http://127.0.0.1:3425/v1beta")
+        );
+
+        // 自定义版本后缀（如 `/v3`）切换为 Gemini 时保持原样，不追加 `/v1beta`
+        f.cycle_preset(true);
+        assert_eq!(f.protocol_label(), "OpenAI");
+        f.base_url = "http://127.0.0.1:3425/v3".into();
+        f.cycle_preset(false);
+        assert_eq!(f.protocol_label(), "Gemini");
+        assert_eq!(f.base_url, "http://127.0.0.1:3425/v3");
     }
 
     #[test]

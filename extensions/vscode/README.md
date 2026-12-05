@@ -23,7 +23,7 @@ JeikCode 提供面向开发流程的辅助能力，包括代码理解、上下�
 
 **🔍 上下文感知分析** — 结合当前文件与工作区信息提供局部分析结果，用于辅助决策。
 
-**🔌 多模型接入（用户配置）** — 支持接入不同的模型服务提供方（由用户自行配置 API Key 与服务地址），包括 Claude、OpenAI、DeepSeek、GLM、Qwen、Ollama 及任意 OpenAI 兼容 API。
+**🔌 多模型接入（用户配置）** — 支持接入不同的模型服务提供方（由用户自行配置 API Key 与服务地址），包括 Claude、OpenAI、Gemini、DeepSeek、GLM、Qwen 及任意 OpenAI 兼容 API。
 
 **📄 修改对比预览** — 所有代码变更均以差异对比形式展示，由用户确认后生效。
 

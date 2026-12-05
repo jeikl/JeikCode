@@ -5,10 +5,19 @@
 import { createContext, ComponentChildren } from 'preact';
 import { useContext, useEffect, useRef, useState } from 'preact/hooks';
 import { messages, ensureLocaleLoaded, Lang, MsgKey } from './i18n';
-import { getConfig, postLanguage, postAutoGitSync } from './api';
+import {
+  getBootstrap,
+  getConfig,
+  getDesktopSettings,
+  postAutoGitSync,
+  postDesktopSettings,
+  postLanguage,
+  type DesktopSettings,
+  type ProcessDisplayMode,
+} from './api';
 import { Theme, EffectiveTheme, resolveEffectiveTheme } from './lib/theme';
 
-export type { Theme, EffectiveTheme };
+export type { Theme, EffectiveTheme, ProcessDisplayMode };
 export { resolveEffectiveTheme };
 
 /** Default action when clicking a changed file link in a model answer. */
@@ -37,6 +46,12 @@ interface SettingsCtx {
   /** 模型回答中的已修改文件默认动作：预览或直接查看差异（默认预览）。 */
   chatModifiedFileAction: ChatModifiedFileAction;
   setChatModifiedFileAction: (v: ChatModifiedFileAction) => void;
+  /** 是否在窄屏与手机端把顶栏快捷按钮收纳进更多菜单（默认关闭：外显纯图标）。 */
+  headerFoldEnabled: boolean;
+  setHeaderFoldEnabled: (v: boolean) => void;
+  /** 工作过程展示模式：'key_details'（关键细节）或 'full'（完整过程）。 */
+  processDisplayMode: ProcessDisplayMode;
+  setProcessDisplayMode: (mode: ProcessDisplayMode) => Promise<void>;
 }
 
 const Ctx = createContext<SettingsCtx | null>(null);
@@ -45,6 +60,8 @@ const THEME_KEY = 'jeikcode.theme';
 const LANG_KEY = 'jeikcode.lang';
 const ESC_UNDO_KEY = 'jeikcode.escUndo';
 const CHAT_MODIFIED_FILE_ACTION_KEY = 'jeikcode.chatModifiedFileAction';
+const HEADER_FOLD_KEY = 'jeikcode.headerFold';
+const PROCESS_DISPLAY_MODE_KEY = 'jeikcode.processDisplayMode';
 
 function readTheme(): Theme {
   try {
@@ -94,6 +111,36 @@ function readChatModifiedFileAction(): ChatModifiedFileAction {
   }
   // Safe default: unchanged file-opening behavior; diff is opt-in.
   return 'preview';
+}
+
+function readHeaderFold(): boolean {
+  try {
+    const v = localStorage.getItem(HEADER_FOLD_KEY);
+    if (v === '1' || v === 'true') return true;
+  } catch {
+    /* ignore */
+  }
+  // 模型选择器移至输入框后，默认外显顶栏纯图标以节省空间；需要时可切回折叠模式。
+  return false;
+}
+
+export function normalizeProcessDisplayMode(value: unknown): ProcessDisplayMode | null {
+  if (typeof value !== 'string') return null;
+  const norm = value.trim().toLowerCase();
+  if (norm === 'full') return 'full';
+  if (norm === 'key_details' || norm === 'standard') return 'key_details';
+  return null;
+}
+
+function readProcessDisplayMode(): ProcessDisplayMode {
+  try {
+    const v = localStorage.getItem(PROCESS_DISPLAY_MODE_KEY);
+    const normalized = normalizeProcessDisplayMode(v);
+    if (normalized) return normalized;
+  } catch {
+    /* ignore */
+  }
+  return 'key_details';
 }
 
 function readLang(): Lang {
@@ -146,6 +193,8 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
   const [autoGitSync, setAutoGitSyncState] = useState<boolean>(true);
   const [escUndoEnabled, setEscUndoEnabledState] = useState<boolean>(readEscUndo);
   const [chatModifiedFileAction, setChatModifiedFileActionState] = useState<ChatModifiedFileAction>(readChatModifiedFileAction);
+  const [headerFoldEnabled, setHeaderFoldEnabledState] = useState<boolean>(readHeaderFold);
+  const [processDisplayMode, setProcessDisplayModeState] = useState<ProcessDisplayMode>(readProcessDisplayMode);
   const [, setLocaleRevision] = useState<number>(0);
 
   // 若选用按需拆分的非默认语种，后台拉取对应分包并在到达后平滑刷新文案
@@ -164,6 +213,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
   }, [lang]);
 
   const selectionVersion = useRef(0);
+  const processDisplayVersion = useRef(0);
   const pendingSave = useRef(Promise.resolve());
 
   // The config file is the global switch. A missing choice stays English.
@@ -246,6 +296,112 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }
 
+  function setHeaderFoldEnabled(next: boolean): void {
+    setHeaderFoldEnabledState(next);
+    try {
+      localStorage.setItem(HEADER_FOLD_KEY, next ? '1' : '0');
+    } catch {
+      /* private mode / quota */
+    }
+  }
+
+  function applyProcessDisplayMirror(mode: ProcessDisplayMode): void {
+    setProcessDisplayModeState(mode);
+    try {
+      localStorage.setItem(PROCESS_DISPLAY_MODE_KEY, mode);
+    } catch {
+      /* private mode / quota */
+    }
+  }
+
+  // 全局工作过程展示模式：冷启动从 bootstrap/desktop-settings 对齐，变更后写盘并广播全端。
+  useEffect(() => {
+    let cancelled = false;
+    const version = processDisplayVersion.current;
+
+    const applyRemoteSettings = (settings?: Partial<DesktopSettings> | null) => {
+      if (cancelled || !settings) return;
+      const normalized = normalizeProcessDisplayMode(settings.process_display_mode);
+      if (!normalized) return;
+      applyProcessDisplayMirror(normalized);
+    };
+
+    if (typeof getBootstrap === 'function') {
+      getBootstrap()
+        .then((boot) => {
+          if (cancelled || version !== processDisplayVersion.current) return;
+          if (boot?.desktop_settings) {
+            applyRemoteSettings(boot.desktop_settings);
+            return;
+          }
+          if (typeof getDesktopSettings === 'function') {
+            return getDesktopSettings().then((settings) => {
+              if (!cancelled && version === processDisplayVersion.current) {
+                applyRemoteSettings(settings);
+              }
+            });
+          }
+        })
+        .catch(() => {
+          if (cancelled || version !== processDisplayVersion.current) return;
+          if (typeof getDesktopSettings === 'function') {
+            void getDesktopSettings()
+              .then((settings) => {
+                if (!cancelled && version === processDisplayVersion.current) {
+                  applyRemoteSettings(settings);
+                }
+              })
+              .catch(() => {});
+          }
+        });
+    } else if (typeof getDesktopSettings === 'function') {
+      getDesktopSettings()
+        .then((settings) => {
+          if (!cancelled && version === processDisplayVersion.current) {
+            applyRemoteSettings(settings);
+          }
+        })
+        .catch(() => {});
+    }
+
+    const onDesktopSettings = (event: Event) => {
+      const settings = (event as CustomEvent<{ settings?: Partial<DesktopSettings> }>).detail?.settings;
+      if (!settings) return;
+      processDisplayVersion.current += 1;
+      applyRemoteSettings(settings);
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('jeikcode:desktop_settings_changed', onDesktopSettings);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('jeikcode:desktop_settings_changed', onDesktopSettings);
+      }
+    };
+  }, []);
+
+  function setProcessDisplayMode(next: ProcessDisplayMode): Promise<void> {
+    processDisplayVersion.current += 1;
+    applyProcessDisplayMirror(next);
+    if (typeof postDesktopSettings !== 'function') {
+      return Promise.resolve();
+    }
+    const save = pendingSave.current
+      .then(() => postDesktopSettings({ process_display_mode: next }))
+      .then((saved) => {
+        if (typeof window !== 'undefined' && saved) {
+          window.dispatchEvent(
+            new CustomEvent('jeikcode:desktop_settings_changed', {
+              detail: { settings: saved },
+            }),
+          );
+        }
+      });
+    pendingSave.current = save.catch(() => {});
+    return save;
+  }
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onStorage = (event: StorageEvent) => {
@@ -275,6 +431,14 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     const onStorage = (event: StorageEvent) => {
       if (event.key === THEME_KEY) {
         setThemeState(readTheme());
+        return;
+      }
+      if (event.key === HEADER_FOLD_KEY) {
+        setHeaderFoldEnabledState(readHeaderFold());
+        return;
+      }
+      if (event.key === PROCESS_DISPLAY_MODE_KEY) {
+        setProcessDisplayModeState(readProcessDisplayMode());
         return;
       }
       if (event.key === LANG_KEY) {
@@ -330,12 +494,12 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }, [theme]);
 
-  // Apply document direction (RTL for Arabic, LTR for others) and record active app language.
+  // 保持应用外壳始终为 LTR 空间布局（不随阿拉伯语翻转侧栏/工具栏），同时记录当前应用语言供双向文本自然排版。
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : lang);
-      document.documentElement.setAttribute('dir', lang === 'ar' ? 'rtl' : 'ltr');
-      document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+      document.documentElement.setAttribute('dir', 'ltr');
+      document.documentElement.dir = 'ltr';
       document.documentElement.setAttribute('data-app-lang', lang);
     }
     try {
@@ -359,7 +523,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
 
   return (
     <Ctx.Provider
-      value={{ theme, effectiveTheme, setTheme: setThemeState, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction }}
+      value={{ theme, effectiveTheme, setTheme: setThemeState, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction, headerFoldEnabled, setHeaderFoldEnabled, processDisplayMode, setProcessDisplayMode }}
     >
       {children}
     </Ctx.Provider>

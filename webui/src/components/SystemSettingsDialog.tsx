@@ -1,17 +1,35 @@
+import type { VNode } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
+import {
+  Blocks,
+  Cpu,
+  FileText,
+  Info,
+  Settings2,
+  SlidersHorizontal,
+  Terminal,
+  X,
+} from 'lucide-react';
 import {
   getDesktopSettings,
   postDesktopSettings,
   getHealth,
+  getProjects,
   invalidateBootstrapCache,
   type ApprovalMode,
   type DesktopSettings,
+  type ProcessDisplayMode,
+  type ProjectInfo,
 } from '../api';
 import { bakedAppVersion, normalizeAppVersion } from '../lib/appVersion';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
-import { useSettings } from '../settings';
+import { loadSettingsUiState, patchSettingsUiState, type SystemSettingsTabKey } from '../lib/settingsUiState';
+import { normalizeProcessDisplayMode, useSettings } from '../settings';
+import { ConfirmDialog } from './ConfirmDialog';
 import { ModelConfigView } from './SettingsDialogs';
+import { McpSkillsSettingsPane } from './McpSkillsSettingsPane';
+import { PromptsSettingsPane } from './PromptsSettingsPane';
 import { ShortcutRecorder } from './ShortcutRecorder';
 import { TerminalCheckCard } from './TerminalCheckCard';
 
@@ -19,23 +37,47 @@ interface SystemSettingsDialogProps {
   onClose: () => void;
   initialTab?: TabKey;
   focusSection?: 'agent_mode';
+  projects?: ProjectInfo[];
+  currentCwd?: string;
 }
 
-type TabKey = 'models' | 'desktop' | 'about';
+type TabKey = SystemSettingsTabKey;
 
 interface ModuleTab {
   key: TabKey;
   labelKey: string;
   defaultLabel: string;
-  icon: string;
+  icon: VNode;
 }
 
-export function SystemSettingsDialog({ onClose, initialTab, focusSection }: SystemSettingsDialogProps) {
-  const { t, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction } = useSettings();
-  const [activeTab, setActiveTab] = useState<TabKey>(initialTab || 'models');
+export function SystemSettingsDialog({
+  onClose,
+  initialTab,
+  focusSection,
+  projects: propProjects,
+  currentCwd = '',
+}: SystemSettingsDialogProps) {
+  const {
+    t,
+    escUndoEnabled,
+    setEscUndoEnabled,
+    chatModifiedFileAction,
+    setChatModifiedFileAction,
+    headerFoldEnabled,
+    setHeaderFoldEnabled,
+    processDisplayMode: globalProcessDisplayMode,
+  } = useSettings();
+  const [activeTab, setActiveTab] = useState<TabKey>(
+    () => initialTab || loadSettingsUiState().activeTab || 'desktop',
+  );
+  const [fallbackProjects, setFallbackProjects] = useState<ProjectInfo[]>([]);
   const [closeAction, setCloseAction] = useState<'ask' | 'tray' | 'quit'>('ask');
   const [agentModePolicy, setAgentModePolicy] = useState<'memory' | 'global'>('memory');
   const [agentGlobalMode, setAgentGlobalMode] = useState<ApprovalMode>('build');
+  const [processDisplayMode, setProcessDisplayMode] = useState<ProcessDisplayMode>(
+    () => globalProcessDisplayMode,
+  );
+  const [githubCoauthor, setGithubCoauthor] = useState(true);
   const [runtimeModelSwitch, setRuntimeModelSwitch] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [hideTaskbarIcon, setHideTaskbarIcon] = useState(false);
@@ -48,14 +90,91 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [appVersion, setAppVersion] = useState(bakedAppVersion());
   const agentModeBoxRef = useRef<HTMLDivElement>(null);
+  const desktopSaveActionRef = useRef<() => void>(() => {});
+  const hasUnsavedChangesRef = useRef<() => boolean>(() => false);
+  const [pendingExitAction, setPendingExitAction] = useState<(() => void) | null>(null);
 
-  // 遮罩空白处点击关闭：避免弹窗内拖拽划词时被误判为外部点击而秒关。
-  const backdropDismiss = useBackdropDismiss(onClose);
+  const runGuarded = (action: () => void) => {
+    if (hasUnsavedChangesRef.current()) {
+      setPendingExitAction(() => action);
+      return;
+    }
+    action();
+  };
+
+  const selectTab = (tab: SystemSettingsTabKey) => {
+    if (tab === activeTab) return;
+    runGuarded(() => {
+      setActiveTab(tab);
+      patchSettingsUiState({ activeTab: tab });
+    });
+  };
+
+  const requestClose = () => runGuarded(onClose);
+
+  useEffect(() => {
+    if (activeTab !== 'mcp_skills' && activeTab !== 'prompts') {
+      hasUnsavedChangesRef.current = () => false;
+    }
+  }, [activeTab]);
+
+  // 遮罩空白处点击关闭：避免弹窗内拖拽划词时被误判为外部点击而秒关，并在关闭前检查未保存改动。
+  const backdropDismiss = useBackdropDismiss(requestClose);
+
+  const projects = propProjects && propProjects.length > 0 ? propProjects : fallbackProjects;
+
+  useEffect(() => {
+    if ((activeTab !== 'mcp_skills' && activeTab !== 'prompts') || (propProjects && propProjects.length > 0)) {
+      return;
+    }
+    let cancelled = false;
+    getProjects()
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setFallbackProjects(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, propProjects]);
 
   const tabs: ModuleTab[] = [
-    { key: 'models', labelKey: 'settings.tabModels', defaultLabel: '提供商与模型', icon: '⚡' },
-    { key: 'desktop', labelKey: 'settings.tabDesktop', defaultLabel: '系统设置', icon: '⌨️' },
-    { key: 'about', labelKey: 'settings.tabAbout', defaultLabel: '关于与版本', icon: 'ℹ️' },
+    {
+      key: 'desktop',
+      labelKey: 'settings.tabDesktop',
+      defaultLabel: '系统设置',
+      icon: <Settings2 size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
+    {
+      key: 'models',
+      labelKey: 'settings.tabModels',
+      defaultLabel: '提供商与模型',
+      icon: <Cpu size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
+    {
+      key: 'mcp_skills',
+      labelKey: 'settings.tabMcpSkills',
+      defaultLabel: 'MCP & Skills',
+      icon: <Blocks size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
+    {
+      key: 'prompts',
+      labelKey: 'settings.tabPrompts',
+      defaultLabel: '提示词',
+      icon: <FileText size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
+    {
+      key: 'terminal',
+      labelKey: 'settings.tabTerminal',
+      defaultLabel: '终端检测',
+      icon: <Terminal size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
+    {
+      key: 'about',
+      labelKey: 'settings.tabAbout',
+      defaultLabel: '关于与版本',
+      icon: <Info size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
   ];
 
   // 仅当用户切换到桌面设置页签时再拉取，打开模型配置时零多余请求
@@ -69,6 +188,9 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
           if (res.close_action) setCloseAction(res.close_action);
           if (res.agent_mode_policy) setAgentModePolicy(res.agent_mode_policy);
           if (res.agent_global_mode) setAgentGlobalMode(res.agent_global_mode);
+          const nextProcessMode = normalizeProcessDisplayMode(res.process_display_mode);
+          if (nextProcessMode) setProcessDisplayMode(nextProcessMode);
+          if (typeof res.github_coauthor === 'boolean') setGithubCoauthor(res.github_coauthor);
           if (typeof res.runtime_model_switch === 'boolean') setRuntimeModelSwitch(res.runtime_model_switch);
           if (typeof res.autostart === 'boolean') setAutostart(res.autostart);
           if (typeof res.hide_taskbar_icon === 'boolean') setHideTaskbarIcon(res.hide_taskbar_icon);
@@ -115,16 +237,35 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
     setSaving(true);
     setSavedSuccess(false);
     try {
-      await postDesktopSettings({
+      const saved = await postDesktopSettings({
         close_action: closeAction,
         agent_mode_policy: agentModePolicy,
         agent_global_mode: agentGlobalMode,
+        process_display_mode: processDisplayMode,
+        github_coauthor: githubCoauthor,
         runtime_model_switch: runtimeModelSwitch,
         autostart,
         hide_taskbar_icon: hideTaskbarIcon,
         toggle_shortcut: toggleShortcut,
       });
       invalidateBootstrapCache();
+      window.dispatchEvent(
+        new CustomEvent('jeikcode:desktop_settings_changed', {
+          detail: {
+            settings: saved ?? {
+              close_action: closeAction,
+              agent_mode_policy: agentModePolicy,
+              agent_global_mode: agentGlobalMode,
+              process_display_mode: processDisplayMode,
+              github_coauthor: githubCoauthor,
+              runtime_model_switch: runtimeModelSwitch,
+              autostart,
+              hide_taskbar_icon: hideTaskbarIcon,
+              toggle_shortcut: toggleShortcut,
+            },
+          },
+        }),
+      );
       window.dispatchEvent(
         new CustomEvent('jeikcode:mode_global_changed', {
           detail: {
@@ -154,6 +295,11 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
       if (settings.close_action) setCloseAction(settings.close_action);
       if (settings.agent_mode_policy) setAgentModePolicy(settings.agent_mode_policy);
       if (settings.agent_global_mode) setAgentGlobalMode(settings.agent_global_mode);
+      const nextProcessMode = normalizeProcessDisplayMode(settings.process_display_mode);
+      if (nextProcessMode) setProcessDisplayMode(nextProcessMode);
+      if (typeof settings.github_coauthor === 'boolean') {
+        setGithubCoauthor(settings.github_coauthor);
+      }
       if (typeof settings.runtime_model_switch === 'boolean') {
         setRuntimeModelSwitch(settings.runtime_model_switch);
       }
@@ -171,6 +317,33 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
     return () => window.removeEventListener('jeikcode:desktop_settings_changed', onSettings);
   }, []);
 
+  desktopSaveActionRef.current = () => {
+    if (activeTab !== 'desktop' || loading || saving) return;
+    void handleSaveDesktopSettings();
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.key === 'Escape' && !pendingExitAction) {
+        e.preventDefault();
+        requestClose();
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.shortcut-recorder.is-recording')) return;
+      if (activeTab === 'desktop') {
+        e.preventDefault();
+        desktopSaveActionRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, pendingExitAction]);
+
   const modal = (
     <div
       class="modal-overlay system-settings-modal-overlay"
@@ -185,18 +358,18 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
         {/* Header */}
         <div class="modal-header system-settings-header">
           <div class="system-settings-header-title">
-            <span class="system-settings-header-icon" aria-hidden="true">⚙️</span>
+            <span class="system-settings-header-icon" aria-hidden="true">
+              <SlidersHorizontal size={16} strokeWidth={1.9} />
+            </span>
             <h3>{t('settings.systemSettings') || '系统设置'}</h3>
           </div>
           <button
             type="button"
             class="modal-close btn btn-ghost"
-            onClick={onClose}
+            onClick={requestClose}
             aria-label="Close"
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
+            <X size={15} strokeWidth={2} aria-hidden="true" />
           </button>
         </div>
 
@@ -213,7 +386,7 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
                   role="tab"
                   aria-selected={active}
                   class={'system-settings-tab-btn' + (active ? ' active' : '')}
-                  onClick={() => setActiveTab(tab.key)}
+                  onClick={() => selectTab(tab.key)}
                 >
                   <span class="tab-icon" aria-hidden="true">{tab.icon}</span>
                   <span class="tab-label">{t(tab.labelKey as any) || tab.defaultLabel}</span>
@@ -228,150 +401,128 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
             role="tabpanel"
           >
             {activeTab === 'models' && (
-              <ModelConfigView onDone={onClose} />
+              <ModelConfigView key="models" onDone={onClose} />
+            )}
+            {activeTab === 'mcp_skills' && (
+              <McpSkillsSettingsPane
+                key="mcp_skills"
+                projects={projects}
+                currentCwd={currentCwd}
+                onRegisterDirtyCheck={(fn) => {
+                  hasUnsavedChangesRef.current = fn;
+                }}
+              />
+            )}
+            {activeTab === 'prompts' && (
+              <PromptsSettingsPane
+                key="prompts"
+                projects={projects}
+                currentCwd={currentCwd}
+                onRegisterDirtyCheck={(fn) => {
+                  hasUnsavedChangesRef.current = fn;
+                }}
+              />
             )}
             {activeTab === 'desktop' && (
-              <div class="system-settings-pane">
-                <h4 class="system-settings-pane-title">
-                  {t('settings.tabDesktop') || '系统设置'}
-                </h4>
-
-                <TerminalCheckCard />
-
-                <div class="system-settings-card-box">
-                  <div class="system-settings-box-title">
-                    {t('settings.startupTitle')}
-                  </div>
-                  <div class="system-settings-box-desc">
-                    {t('settings.startupDesc')}
-                  </div>
-
-                  <label class="system-settings-radio-label system-settings-switch-row">
-                    <input
-                      type="checkbox"
-                      checked={autostart}
-                      onChange={(e) => setAutostart((e.target as HTMLInputElement).checked)}
-                    />
-                    <span class="system-settings-switch-copy">
-                      <span class="system-settings-switch-label">
-                        {t('settings.autostartLabel')}
+              <div class="system-settings-pane ds-settings-pane">
+                <div class="ds-pane-header">
+                  <h4 class="system-settings-pane-title">
+                    {t('settings.tabDesktop') || '系统设置'}
+                  </h4>
+                  <div class="ds-pane-header-actions">
+                    {savedSuccess && (
+                      <span class="system-settings-saved-hint" role="status">
+                        ✓ {t('settings.savedSuccess') || '设置已保存'}
                       </span>
-                      <span class="system-settings-inline-hint">
-                        {t('settings.autostartHint')}
+                    )}
+                    <button
+                      type="button"
+                      class="btn btn-primary system-settings-save-btn ds-top-save-btn"
+                      disabled={loading || saving}
+                      onClick={handleSaveDesktopSettings}
+                    >
+                      <span>
+                        {saving
+                          ? (t('settings.saving') || '正在保存…')
+                          : (t('settings.save') || '保存设置')}
                       </span>
-                    </span>
-                  </label>
-
-                  {hideTaskbarIconSupported && (
-                    <label class="system-settings-radio-label system-settings-switch-row">
-                      <input
-                        type="checkbox"
-                        checked={hideTaskbarIcon}
-                        onChange={(e) => setHideTaskbarIcon((e.target as HTMLInputElement).checked)}
-                      />
-                      <span class="system-settings-switch-copy">
-                        <span class="system-settings-switch-label">{t('settings.hideTaskbarIconLabel')}</span>
-                        <span class="system-settings-inline-hint">{t('settings.hideTaskbarIconHint')}</span>
+                      <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+                        Ctrl + S
                       </span>
-                    </label>
-                  )}
-
-                  <div class="system-settings-subtitle">
-                    {t('settings.shortcutTitle')}
-                  </div>
-                  <div class="system-settings-box-desc system-settings-box-desc-tight">
-                    {t('settings.shortcutDesc')}
-                  </div>
-                  <ShortcutRecorder value={toggleShortcut} onChange={setToggleShortcut} />
-                </div>
-
-                <div class="system-settings-card-box">
-                  <div class="system-settings-box-title">
-                    {t('settings.closeActionLabel') || '关闭主窗口时'}
-                  </div>
-                  <div class="system-settings-box-desc">
-                    {t('settings.closeActionDesc') || '配置点击窗口右上角关闭按钮 (X) 时的默认动作'}
-                  </div>
-
-                  <div class="system-settings-radio-group">
-                    <label class="system-settings-radio-label">
-                      <input
-                        type="radio"
-                        name="close_action"
-                        value="tray"
-                        checked={closeAction === 'tray'}
-                        onChange={() => setCloseAction('tray')}
-                      />
-                      <span>{t('settings.closeActionTray') || '最小化到系统托盘并在后台运行'}</span>
-                    </label>
-
-                    <label class="system-settings-radio-label">
-                      <input
-                        type="radio"
-                        name="close_action"
-                        value="quit"
-                        checked={closeAction === 'quit'}
-                        onChange={() => setCloseAction('quit')}
-                      />
-                      <span>{t('settings.closeActionQuit') || '直接退出程序并停止服务'}</span>
-                    </label>
-
-                    <label class="system-settings-radio-label">
-                      <input
-                        type="radio"
-                        name="close_action"
-                        value="ask"
-                        checked={closeAction === 'ask'}
-                        onChange={() => setCloseAction('ask')}
-                      />
-                      <span>{t('settings.closeActionAsk') || '每次询问我'}</span>
-                    </label>
+                    </button>
                   </div>
                 </div>
 
-                <div
-                  ref={agentModeBoxRef}
-                  class={
-                    'system-settings-card-box' +
-                    (focusSection === 'agent_mode' ? ' system-settings-box-highlight' : '')
-                  }
-                >
-                  <div class="system-settings-box-title">
-                    {t('settings.agentModeTitle')}
-                  </div>
-                  <div class="system-settings-box-desc">
-                    {t('settings.agentModeDesc')}
+                <div class="ds-settings-list">
+                  {/* 1. 开机自启 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.autostartLabel')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <label class="ds-switch">
+                        <input
+                          type="checkbox"
+                          class="ds-switch-input"
+                          aria-label={t('settings.autostartLabel')}
+                          checked={autostart}
+                          onChange={(e) => setAutostart((e.target as HTMLInputElement).checked)}
+                        />
+                        <span class="ds-switch-track" aria-hidden="true">
+                          <span class="ds-switch-thumb" />
+                        </span>
+                      </label>
+                    </div>
                   </div>
 
-                  <div class="system-settings-radio-group">
-                    <label
-                      class="system-settings-radio-label"
-                      title={t('settings.agentModeMemoryTooltip')}
-                    >
-                      <input
-                        type="radio"
-                        name="agent_mode_policy"
-                        value="memory"
-                        checked={agentModePolicy === 'memory'}
-                        onChange={() => setAgentModePolicy('memory')}
-                      />
-                      <span>{t('settings.agentModeMemory')}</span>
-                    </label>
-
-                    <label
-                      class="system-settings-radio-label system-settings-agent-global-row"
-                      title={t('settings.agentModeGlobalTooltip')}
-                    >
-                      <input
-                        type="radio"
-                        name="agent_mode_policy"
-                        value="global"
-                        checked={agentModePolicy === 'global'}
-                        onChange={() => setAgentModePolicy('global')}
-                      />
-                      <span>{t('settings.agentModeGlobal')}</span>
+                  {/* 2. Agent 模式 */}
+                  <div
+                    ref={agentModeBoxRef}
+                    class={
+                      'ds-setting-row' +
+                      (focusSection === 'agent_mode' ? ' is-highlight' : '')
+                    }
+                  >
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.agentModeTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.agentModeDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.agentModeTitle')}>
+                        <label
+                          class={'ds-seg-item' + (agentModePolicy === 'memory' ? ' active' : '')}
+                          title={t('settings.agentModeMemoryTooltip')}
+                        >
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="agent_mode_policy"
+                            value="memory"
+                            checked={agentModePolicy === 'memory'}
+                            onChange={() => setAgentModePolicy('memory')}
+                          />
+                          <span>{t('settings.agentModeMemory')}</span>
+                        </label>
+                        <label
+                          class={'ds-seg-item' + (agentModePolicy === 'global' ? ' active' : '')}
+                          title={t('settings.agentModeGlobalTooltip')}
+                        >
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="agent_mode_policy"
+                            value="global"
+                            checked={agentModePolicy === 'global'}
+                            onChange={() => setAgentModePolicy('global')}
+                          />
+                          <span>{t('settings.agentModeGlobal')}</span>
+                        </label>
+                      </div>
                       <select
-                        class="system-settings-mode-select"
+                        class={
+                          'system-settings-mode-select ds-mode-select' +
+                          (agentModePolicy !== 'global' ? ' is-muted' : '')
+                        }
                         aria-label={t('settings.agentModeGlobalSelectAria')}
                         title={t('settings.agentModeGlobalTooltip')}
                         value={agentGlobalMode}
@@ -389,106 +540,272 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
                         <option value="accept_edits">{t('mode.accept_edits')}</option>
                         <option value="bypass">{t('mode.auto')}</option>
                       </select>
-                    </label>
-                  </div>
-                </div>
-
-                <div class="system-settings-card-box">
-                  <div class="system-settings-box-title">
-                    {t('settings.chatModifiedFileTitle')}
-                  </div>
-                  <div class="system-settings-box-desc">
-                    {t('settings.chatModifiedFileDesc')}
+                    </div>
                   </div>
 
-                  <div class="system-settings-radio-group">
-                    <label class="system-settings-radio-label">
-                      <input
-                        type="radio"
-                        name="chat_modified_file_action"
-                        value="preview"
-                        checked={chatModifiedFileAction === 'preview'}
-                        onChange={() => setChatModifiedFileAction('preview')}
-                      />
-                      <span>{t('settings.chatModifiedFilePreview')}</span>
-                    </label>
+                  {/* 3. 工作过程展示模式 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.processDisplayTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.processDisplayDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.processDisplayTitle')}>
+                        <label
+                          class={'ds-seg-item' + (processDisplayMode === 'key_details' ? ' active' : '')}
+                          title={t('settings.processDisplayKeyDetailsHint')}
+                        >
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="process_display_mode"
+                            value="key_details"
+                            checked={processDisplayMode === 'key_details'}
+                            onChange={() => setProcessDisplayMode('key_details')}
+                          />
+                          <span>{t('settings.processDisplayKeyDetails')}</span>
+                        </label>
+                        <label
+                          class={'ds-seg-item' + (processDisplayMode === 'full' ? ' active' : '')}
+                          title={t('settings.processDisplayFullHint')}
+                        >
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="process_display_mode"
+                            value="full"
+                            checked={processDisplayMode === 'full'}
+                            onChange={() => setProcessDisplayMode('full')}
+                          />
+                          <span>{t('settings.processDisplayFull')}</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
 
-                    <label class="system-settings-radio-label">
-                      <input
-                        type="radio"
-                        name="chat_modified_file_action"
-                        value="diff"
-                        checked={chatModifiedFileAction === 'diff'}
-                        onChange={() => setChatModifiedFileAction('diff')}
-                      />
-                      <span>{t('settings.chatModifiedFileDiff')}</span>
-                    </label>
+                  {/* 4. 回答中的修改文件 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.chatModifiedFileTitle')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.chatModifiedFileTitle')}>
+                        <label class={'ds-seg-item' + (chatModifiedFileAction === 'preview' ? ' active' : '')}>
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="chat_modified_file_action"
+                            value="preview"
+                            checked={chatModifiedFileAction === 'preview'}
+                            onChange={() => setChatModifiedFileAction('preview')}
+                          />
+                          <span>{t('settings.chatModifiedFilePreview')}</span>
+                        </label>
+                        <label class={'ds-seg-item' + (chatModifiedFileAction === 'diff' ? ' active' : '')}>
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="chat_modified_file_action"
+                            value="diff"
+                            checked={chatModifiedFileAction === 'diff'}
+                            onChange={() => setChatModifiedFileAction('diff')}
+                          />
+                          <span>{t('settings.chatModifiedFileDiff')}</span>
+                        </label>
+                      </div>
+                    </div>
                   </div>
-                </div>
 
-                <div class="system-settings-card-box">
-                  <div class="system-settings-box-title">
-                    {t('settings.runtimeModelSwitchTitle')}
+                  {/* 5. 运行时切换模型 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.runtimeModelSwitchTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.runtimeModelSwitchDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <label class="ds-switch">
+                        <input
+                          type="checkbox"
+                          class="ds-switch-input"
+                          aria-label={t('settings.runtimeModelSwitchTitle')}
+                          checked={runtimeModelSwitch}
+                          onChange={(e) => setRuntimeModelSwitch((e.target as HTMLInputElement).checked)}
+                        />
+                        <span class="ds-switch-track" aria-hidden="true">
+                          <span class="ds-switch-thumb" />
+                        </span>
+                      </label>
+                    </div>
                   </div>
-                  <div class="system-settings-box-desc">
-                    {t('settings.runtimeModelSwitchDesc')}
-                  </div>
-                  <label class="system-settings-radio-label system-settings-switch-row">
-                    <input
-                      type="checkbox"
-                      checked={runtimeModelSwitch}
-                      onChange={(e) => setRuntimeModelSwitch((e.target as HTMLInputElement).checked)}
-                    />
-                    <span class="system-settings-switch-copy">
-                      <span class="system-settings-switch-label">
-                        {t('settings.runtimeModelSwitchLabel')}
+
+                  {/* 6. 仅 GitHub 提交携带 JeikCode 共创 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title-row">
+                        <span class="ds-setting-title">{t('settings.githubCoauthorTitle')}</span>
+                        <span class="ds-info-tip">
+                          <button
+                            type="button"
+                            class="ds-info-tip-trigger"
+                            aria-label={t('settings.githubCoauthorNoteAria')}
+                            aria-describedby="github-coauthor-tip"
+                          >
+                            <Info size={13} strokeWidth={2} aria-hidden="true" />
+                          </button>
+                          <span id="github-coauthor-tip" class="ds-info-tip-popover" role="tooltip">
+                            {t('settings.githubCoauthorNote')}
+                          </span>
+                        </span>
                       </span>
-                      <span class="system-settings-inline-hint">
-                        {t('settings.runtimeModelSwitchHint')}
-                      </span>
-                    </span>
-                  </label>
-                </div>
+                      <span class="ds-setting-desc">{t('settings.githubCoauthorDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <label class="ds-switch">
+                        <input
+                          type="checkbox"
+                          class="ds-switch-input"
+                          aria-label={t('settings.githubCoauthorTitle')}
+                          checked={githubCoauthor}
+                          onChange={(e) => setGithubCoauthor((e.target as HTMLInputElement).checked)}
+                        />
+                        <span class="ds-switch-track" aria-hidden="true">
+                          <span class="ds-switch-thumb" />
+                        </span>
+                      </label>
+                    </div>
+                  </div>
 
-                <div class="system-settings-card-box">
-                  <div class="system-settings-box-title">
-                    {t('settings.shortcutBehaviorTitle') || '快捷键行为'}
+                  {/* 7. ESC 快捷撤销 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.escUndoLabel')}</span>
+                      <span class="ds-setting-desc">{t('settings.escUndoDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <label class="ds-switch">
+                        <input
+                          type="checkbox"
+                          class="ds-switch-input"
+                          aria-label={t('settings.escUndoLabel')}
+                          checked={escUndoEnabled}
+                          onChange={(e) => setEscUndoEnabled((e.target as HTMLInputElement).checked)}
+                        />
+                        <span class="ds-switch-track" aria-hidden="true">
+                          <span class="ds-switch-thumb" />
+                        </span>
+                      </label>
+                    </div>
                   </div>
-                  <div class="system-settings-box-desc">
-                    {t('settings.escUndoDesc') || '开启后，ESC 可取消待发卡片、停止并回填上一条消息，或退出编辑状态。'}
-                  </div>
-                  <label class="system-settings-radio-label">
-                    <input
-                      type="checkbox"
-                      checked={escUndoEnabled}
-                      onChange={(e) =>
-                        setEscUndoEnabled((e.target as HTMLInputElement).checked)
-                      }
-                    />
-                    <span>{t('settings.escUndoLabel') || 'ESC 撤销上一条消息'}</span>
-                  </label>
-                  <div class="system-settings-esc-hint">
-                    {t('settings.escUndoImmediate') || '修改后立即生效'}
-                  </div>
-                </div>
 
-                <div class="system-settings-actions-row">
-                  <button
-                    type="button"
-                    class="btn btn-primary system-settings-save-btn"
-                    disabled={loading || saving}
-                    onClick={handleSaveDesktopSettings}
-                  >
-                    {saving
-                      ? (t('settings.saving') || '正在保存…')
-                      : (t('settings.save') || '保存设置')}
-                  </button>
-                  {savedSuccess && (
-                    <span class="system-settings-saved-hint">
-                      ✓ {t('settings.savedSuccess') || '设置已保存'}
-                    </span>
+                  {/* 7. 窄屏折叠顶栏 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.headerFoldTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.headerFoldHint')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <label class="ds-switch">
+                        <input
+                          type="checkbox"
+                          class="ds-switch-input"
+                          aria-label={t('settings.headerFoldTitle')}
+                          checked={headerFoldEnabled}
+                          onChange={(e) => setHeaderFoldEnabled((e.target as HTMLInputElement).checked)}
+                        />
+                        <span class="ds-switch-track" aria-hidden="true">
+                          <span class="ds-switch-thumb" />
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* 8. 关闭主窗口 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.closeActionLabel')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <div class="ds-seg-group" role="radiogroup" aria-label={t('settings.closeActionLabel')}>
+                        <label class={'ds-seg-item' + (closeAction === 'tray' ? ' active' : '')}>
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="close_action"
+                            value="tray"
+                            checked={closeAction === 'tray'}
+                            onChange={() => setCloseAction('tray')}
+                          />
+                          <span>{t('settings.closeActionTray')}</span>
+                        </label>
+                        <label class={'ds-seg-item' + (closeAction === 'quit' ? ' active' : '')}>
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="close_action"
+                            value="quit"
+                            checked={closeAction === 'quit'}
+                            onChange={() => setCloseAction('quit')}
+                          />
+                          <span>{t('settings.closeActionQuit')}</span>
+                        </label>
+                        <label class={'ds-seg-item' + (closeAction === 'ask' ? ' active' : '')}>
+                          <input
+                            type="radio"
+                            class="ds-sr-only"
+                            name="close_action"
+                            value="ask"
+                            checked={closeAction === 'ask'}
+                            onChange={() => setCloseAction('ask')}
+                          />
+                          <span>{t('settings.closeActionAsk')}</span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 9. 隐藏任务栏图标 */}
+                  {hideTaskbarIconSupported && (
+                    <div class="ds-setting-row">
+                      <div class="ds-setting-info">
+                        <span class="ds-setting-title">{t('settings.hideTaskbarIconLabel')}</span>
+                      </div>
+                      <div class="ds-setting-control">
+                        <label class="ds-switch">
+                          <input
+                            type="checkbox"
+                            class="ds-switch-input"
+                            aria-label={t('settings.hideTaskbarIconLabel')}
+                            checked={hideTaskbarIcon}
+                            onChange={(e) => setHideTaskbarIcon((e.target as HTMLInputElement).checked)}
+                          />
+                          <span class="ds-switch-track" aria-hidden="true">
+                            <span class="ds-switch-thumb" />
+                          </span>
+                        </label>
+                      </div>
+                    </div>
                   )}
+
+                  {/* 10. 全局快捷键 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.shortcutTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.shortcutHint')}</span>
+                    </div>
+                    <div class="ds-setting-control ds-shortcut-control">
+                      <ShortcutRecorder value={toggleShortcut} onChange={setToggleShortcut} hideHint />
+                    </div>
+                  </div>
                 </div>
+              </div>
+            )}
+
+            {activeTab === 'terminal' && (
+              <div class="system-settings-pane">
+                <h4 class="system-settings-pane-title">
+                  {t('settings.tabTerminal') || '终端检测'}
+                </h4>
+                <TerminalCheckCard />
               </div>
             )}
 
@@ -516,6 +833,22 @@ export function SystemSettingsDialog({ onClose, initialTab, focusSection }: Syst
           </div>
         </div>
       </div>
+      {pendingExitAction && (
+        <ConfirmDialog
+          title={t('settings.unsavedTitle')}
+          body={t('settings.unsavedDiscardConfirm')}
+          confirmLabel={t('settings.discardChanges')}
+          cancelLabel={t('common.cancel')}
+          danger={true}
+          onConfirm={() => {
+            const act = pendingExitAction;
+            setPendingExitAction(null);
+            hasUnsavedChangesRef.current = () => false;
+            act();
+          }}
+          onClose={() => setPendingExitAction(null)}
+        />
+      )}
     </div>
   );
 

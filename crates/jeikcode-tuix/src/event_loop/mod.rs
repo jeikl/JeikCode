@@ -75,6 +75,7 @@ fn runtime_user_input(text: String, images: Vec<ImageContent>) -> jeikcode_codin
         text,
         images,
         id: None,
+        display_text: None,
     }
 }
 
@@ -9610,6 +9611,7 @@ mod external_config_tests {
                 skip_tls_verify: false,
                 ephemeral,
                 capable_model: None,
+                compat: Default::default(),
                 pricing: None,
                 supports_vision: None,
                 reasoning_model: None,
@@ -10031,6 +10033,7 @@ mod external_config_tests {
                     skip_tls_verify: false,
                     enterprise_url: None,
                     ephemeral: false,
+                    compat: Default::default(),
                 },
             );
             Ok("new-account".to_string())
@@ -15962,6 +15965,7 @@ pub(crate) fn user_input_response_for(
                     declined: false,
                     selected: vec![],
                     text: Some(panel.text.clone()),
+                    images: vec![],
                 })
             }
         }
@@ -20313,6 +20317,8 @@ mod coding_runtime_event_tests {
             opaque: Some("sig".into()),
             provider: Some("anthropic".into()),
             id: None,
+            raw_item: None,
+            rejected_for: Vec::new(),
         }];
 
         // Verify the kernel message itself carries the reasoning blocks on its
@@ -22693,11 +22699,21 @@ pub(crate) fn apply_session_snapshot(
             .messages
             .iter()
             .filter(|m| matches!(m.role, Role::User) && !m.synthetic)
-            .map(|m| m.text.as_str())
-            .find(|t| !is_synthetic_user_text(t));
-        if let Some(text) = first_real_user {
-            let unwrapped =
-                jeikcode_capabilities::session::user_text_for_display(&session.working_dir, text);
+            .filter_map(|m| {
+                if let Some(raw) = m.display_text.as_deref() {
+                    let trimmed = raw.trim();
+                    (!trimmed.is_empty()).then_some(trimmed.to_string())
+                } else if !is_synthetic_user_text(&m.text) {
+                    Some(jeikcode_capabilities::session::user_text_for_display(
+                        &session.working_dir,
+                        &m.text,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .next();
+        if let Some(unwrapped) = first_real_user {
             let name: String = unwrapped
                 .lines()
                 .next()

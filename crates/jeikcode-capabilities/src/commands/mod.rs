@@ -97,12 +97,15 @@ impl UserCommandRegistry {
     /// Scan [`runtime_command_dirs`] plus installed plugin command dirs, merging
     /// results. Later entries win on name collision.
     pub fn load(project_root: &Path) -> Self {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        // Effective user's home (shared rule) — NOT a private `dirs::home_dir()`
+        // copy, so the `.claude` / `.agents` dirs scanned here sit beside the same
+        // home every other subsystem anchors on.
+        let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
         Self::load_with_home(project_root, &home)
     }
 
-    /// [`load`] with an explicit home dir (test seam; production uses
-    /// `dirs::home_dir()`).
+    /// [`load`] with an explicit home dir (test seam; production uses the shared
+    /// effective-home rule).
     fn load_with_home(project_root: &Path, home: &Path) -> Self {
         let mut commands = HashMap::new();
         for dir in runtime_command_dirs(home, project_root) {

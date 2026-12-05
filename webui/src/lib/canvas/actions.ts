@@ -89,7 +89,16 @@ export type CanvasEventAction =
         beforeMessageId?: string;
       }>;
     }
-  | { type: 'notice'; text: string; targetId?: string; id?: string }
+  | {
+      type: 'notice';
+      text: string;
+      targetId?: string;
+      id?: string;
+      eventId?: string;
+      severity?: NoticeSeverity;
+      status?: NoticeStatus;
+      noticeKind?: NoticeKind;
+    }
   | {
       type: 'system';
       text: string;
@@ -720,7 +729,12 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
       next = moveAssistantRowBefore(next, action.messageId, action.beforeMessageId);
       break;
     case 'notice':
-      next = paintAssistantNotice(rows, action.text, action.targetId, action.id);
+      next = paintAssistantNotice(rows, action.text, action.targetId, action.id, {
+        eventId: action.eventId,
+        severity: action.severity,
+        status: action.status,
+        noticeKind: action.noticeKind,
+      });
       break;
     case 'system': {
       let maxSeq = -1;
@@ -774,7 +788,7 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
     }
     case 'tool_start':
       next = upsertToolRow(rows, action.tool, action.messageId, action.recordSeq);
-      next = moveAssistantRowBefore(next, action.messageId, action.beforeMessageId);
+      next = moveAssistantRowBefore(next, action.messageId, action.beforeMessageId, action.tool.id);
       break;
     case 'tool_update':
       next = updateToolRow(rows, action.id, action.update, action.derive);
@@ -919,7 +933,16 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
               ...row,
               parts: (row.parts ?? []).map((part) =>
                 part.kind === 'rate_limited'
-                  ? { kind: 'rate_limited' as const, text: action.text, eventId: action.eventId }
+                  ? {
+                      kind: 'rate_limited' as const,
+                      text: action.text,
+                      eventId: action.eventId,
+                      ...(action.targetId
+                        ? { anchorMessageId: action.targetId }
+                        : part.anchorMessageId
+                          ? { anchorMessageId: part.anchorMessageId }
+                          : {}),
+                    }
                   : part,
               ),
             };
@@ -952,6 +975,7 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
                 kind: 'rate_limited',
                 text: action.text,
                 ...(action.eventId ? { eventId: action.eventId } : {}),
+                ...(action.targetId ? { anchorMessageId: action.targetId } : {}),
               },
             ],
           };
@@ -976,6 +1000,7 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
                 kind: 'rate_limited',
                 text: action.text,
                 ...(action.eventId ? { eventId: action.eventId } : {}),
+                ...(action.targetId ? { anchorMessageId: action.targetId } : {}),
               },
             ],
           } as unknown as T,

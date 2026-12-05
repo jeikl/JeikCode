@@ -69,10 +69,19 @@ function validate() {
     triples.add(entry.triple);
   }
 
+  const desktopCliTargets = new Set();
   for (const build of DESKTOP_BUILDS) {
-    if (!CLI_BY_ID.has(build.cliTarget)) {
+    const cliEntry = CLI_BY_ID.get(build.cliTarget);
+    if (!cliEntry) {
       fail(`platforms.json: desktop build ${build.key} points at unknown cli target ${build.cliTarget}`);
     }
+    if (desktopCliTargets.has(build.cliTarget)) {
+      fail(`platforms.json: duplicate desktop cliTarget ${build.cliTarget}`);
+    }
+    if (build.os !== cliEntry.runner) {
+      fail(`platforms.json: desktop build ${build.key} os (${build.os}) must match cli ${build.cliTarget} runner (${cliEntry.runner}) for runner reuse`);
+    }
+    desktopCliTargets.add(build.cliTarget);
   }
 
   const installerKeys = new Set();
@@ -404,17 +413,38 @@ function check() {
   console.log(`Platform consistency OK: ${CLI_TARGETS.length} CLI targets, ${DESKTOP_BUILDS.length} desktop bundles, ${NPM_PLATFORMS.length} npm platforms.`);
 }
 
-function emitGithubMatrix() {
+function githubMatrices() {
   validate();
+  const desktopByCli = new Map(DESKTOP_BUILDS.map((entry) => [entry.cliTarget, entry]));
   const families = {};
   for (const entry of CLI) {
     if (!families[entry.buildFamily]) families[entry.buildFamily] = [];
-    families[entry.buildFamily].push({ target: entry.triple, arch: entry.arch });
+    const desktop = desktopByCli.get(entry.id);
+    families[entry.buildFamily].push({
+      target: entry.triple,
+      arch: entry.arch,
+      runner: entry.runner,
+      cli_id: entry.id,
+      ext: entry.ext,
+      desktop_key: desktop ? desktop.key : '',
+      desktop_bundles: desktop ? desktop.bundles : '',
+      desktop_rust_target: desktop ? desktop.rust_target : '',
+      desktop_mac_arch: desktop ? desktop.mac_arch : '',
+    });
   }
+  const matrices = {};
   for (const [family, include] of Object.entries(families)) {
-    console.log(`${family}=${JSON.stringify({ include })}`);
+    matrices[family] = { include };
   }
-  console.log(`desktop=${JSON.stringify({ include: DESKTOP_BUILDS })}`);
+  matrices.desktop = { include: DESKTOP_BUILDS };
+  return matrices;
+}
+
+function emitGithubMatrix() {
+  const matrices = githubMatrices();
+  for (const [name, value] of Object.entries(matrices)) {
+    console.log(`${name}=${JSON.stringify(value)}`);
+  }
 }
 
 function main() {
@@ -441,6 +471,7 @@ module.exports = {
   collectErrors,
   check,
   writeBlocks,
+  githubMatrices,
   emitGithubMatrix,
   assetName(tag, target) {
     const entry = CLI_BY_ID.get(target);

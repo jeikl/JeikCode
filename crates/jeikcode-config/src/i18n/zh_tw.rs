@@ -172,6 +172,10 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("第 {round} 輪內容視窗溢位（第 {attempt} 次嘗試）；正在壓縮並重試").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "目前模型不相容先前其他模型的思考紀錄，正在略過不相容思考區塊並自動重試".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "已為目前模型隔離不相容的歷史思考並恢復請求（原始思考紀錄仍完整保留）".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("串流閒置逾時 — 正在重新連線（{attempt}/{max}）").into(),
         Msg::AgentResponseTruncated => "回應已截斷：finish_reason=length".into(),
@@ -250,6 +254,57 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             format!("已停止：模型連續 {rounds} 輪重複相同的工具呼叫模式").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("已達到最大輪次上限（{cap} 輪）；已停止呼叫工具並產生進度總結與後續建議。").into(),
+        Msg::ProviderStepType => {
+            "類型？（chat-completions / responses / anthropic / gemini）".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "類型？[{current}]（chat-completions / responses / anthropic / gemini，留空保持不變）"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "未知類型。請選擇 chat-completions / responses / anthropic / gemini。".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "未知類型。請選擇 chat-completions / responses / anthropic / gemini 或留空。".into()
+        }
+        Msg::RemoteTlsEmptyDomain => "(未填寫網域)".into(),
+        Msg::RemoteTlsEmptyPath => "(未填寫路徑)".into(),
+        Msg::RemoteTlsLogSelfSignedInit => "[01/04] 正在初始化區域網路自簽憑證申請任務...".into(),
+        Msg::RemoteTlsLogSelfSignedCa { ips } => format!("[02/04] 正在準備本地根 CA 與區域網路 SAN 位址 ({ips})...").into(),
+        Msg::RemoteTlsLogSelfSignedSaved => "[03/04] 已簽發 ECDSA P-256 伺服器憑證並安全儲存至 ~/.jeikcode/certs/self-signed/。".into(),
+        Msg::RemoteTlsLogSelfSignedApply => "[04/04] 憑證與私鑰驗證通過，正在熱載入 HTTPS 監聽...".into(),
+        Msg::RemoteTlsLogAcmeInit => "[01/05] 正在初始化 Let's Encrypt 網域憑證申請任務...".into(),
+        Msg::RemoteTlsLogAcmeAccount { domain } => format!("[02/05] 正在取得 Let's Encrypt ACME 目錄並註冊免信箱帳戶 ({domain})...").into(),
+        Msg::RemoteTlsLogAcmePort80 => "[03/05] 已在 80 連接埠啟動臨時 HTTP-01 驗證回應，等待 CA 回源驗證...".into(),
+        Msg::RemoteTlsLogAcmePort80Fallback { port, err } => format!("[03/05] 提示：未能獨佔綁定 80 連接埠（{err}）；若已由反向代理轉發至本機 {port} 連接埠仍可完成驗證...").into(),
+        Msg::RemoteTlsLogAcmeTrigger => "[03/05] 已註冊 HTTP-01 驗證權杖並通知 Let's Encrypt 開始驗證...".into(),
+        Msg::RemoteTlsLogAcmeCsr { domain } => format!("[04/05] 網域驗證通過，正在向 Let's Encrypt 提交 CSR 並下載受信任憑證 ({domain})...").into(),
+        Msg::RemoteTlsLogAcmeApply => "[05/05] 憑證驗證通過並已儲存至 ~/.jeikcode/certs/acme/，正在自動套用 HTTPS 監聽...".into(),
+        Msg::RemoteTlsLogCustomInit => "[01/03] 正在初始化本地自訂憑證解析任務...".into(),
+        Msg::RemoteTlsLogCustomRead { cert, key } => format!("[02/03] 正在讀取並驗證 PEM 憑證 ({cert}) 與私鑰 ({key})...").into(),
+        Msg::RemoteTlsLogCustomApply { hosts } => format!("[03/03] 憑證驗證通過（包含主機：{hosts}），正在熱載入 HTTPS 監聽...").into(),
+        Msg::RemoteTlsLogSucceeded => "[OK] 憑證申請並驗證成功，已持久化生效。".into(),
+        Msg::RemoteTlsLogStopped => "[STOP] 使用者已手動停止目前憑證申請任務。".into(),
+        Msg::RemoteTlsLogRestartInterrupted => "[STOP] 偵測到服務重啟，上次憑證申請未完成，請點擊重試。".into(),
+        Msg::RemoteTlsLogErrorLine { detail } => format!("[ERR] {detail}").into(),
+        Msg::RemoteTlsErrRestartInterrupted => "偵測到服務重啟，上次憑證申請已中斷，請點擊重試。".into(),
+        Msg::RemoteTlsErrStopped => "憑證申請已停止，可修改設定或點擊重試。".into(),
+        Msg::RemoteTlsErrNoIps => "未偵測到可用監聽 IP 位址，無法簽發區域網路自簽憑證。".into(),
+        Msg::RemoteTlsErrCancelled => "已取消".into(),
+        Msg::RemoteTlsErrCustomPathsMissing => "請填寫完整的憑證檔案與私鑰檔案路徑，解析本地憑證後將顯示存取連結。".into(),
+        Msg::RemoteTlsErrCustomNoHosts => "憑證未包含任何 SAN 網域/IP 或 CN 主機名稱，無法確定可存取連結。".into(),
+        Msg::RemoteTlsErrInvalidDomain => "請輸入有效的公網網域（例如 ai.example.com），不可填寫 IP 位址或空值。".into(),
+        Msg::RemoteTlsErrAcmeTimeout { domain } => format!("等待網域 {domain} HTTP-01 驗證逾時，請確認網域已解析至本機公網 IP 且 80 連接埠公網可達。").into(),
+        Msg::RemoteTlsErrAcmeFailed { domain } => format!("網域 {domain} ACME 驗證失敗，請檢查 DNS 解析與 80 連接埠連線性後重試。").into(),
+        Msg::RemoteTlsErrSavedVerify { detail } => format!("已儲存的憑證驗證失敗：{detail}").into(),
+        Msg::RemoteTlsErrReadFile { path, detail } => format!("讀取檔案 {path} 失敗：{detail}").into(),
+        Msg::RemoteTlsErrPemInvalid { detail } => format!("憑證或私鑰 PEM 無效：{detail}").into(),
+        Msg::RemoteTlsErrAcmeRequest { detail } => format!("ACME 請求例外：{detail}").into(),
+        Msg::RemoteTlsErrNeedSelfSigned => "尚未產生區域網路自簽憑證，請點擊「套用」產生。".into(),
+        Msg::RemoteTlsErrMissingSelfSignedKey => "找不到區域網路自簽私鑰檔案。".into(),
+        Msg::RemoteTlsErrNoDomainConfigured => "尚未設定自有網域。".into(),
+        Msg::RemoteTlsErrNoAcmeCert { domain } => format!("網域 {domain} 尚未簽發 Let's Encrypt 憑證，請點擊「套用」申請。").into(),
+        Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("找不到網域 {domain} 的私鑰檔案。").into(),
         _ => super::zh_cn::zh_cn(msg),
     }
 }

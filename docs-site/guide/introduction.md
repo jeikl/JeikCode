@@ -85,15 +85,14 @@ When exposed over local networks or public IP addresses, the backend strictly re
 
 ---
 
-### 2.6 Native Support for 5 Major LLM Protocols <Badge type="info" text="Decoupled Architecture" />
+### 2.6 Native Support for 4 Major LLM Protocols <Badge type="info" text="Decoupled Architecture" />
 **Seamless Integration Across Global Foundation Models**
 
-- **Native Compatibility with 5 Industry Protocols**:
+- **Native Compatibility with 4 Industry Protocols**:
   1. **OpenAI Chat Completions** (industry standard)
   2. **OpenAI Responses** (next-gen structured outputs and streaming)
   3. **Anthropic Claude** (native Messages protocol with Prompt Caching)
   4. **Google Gemini** (native multimodal streaming & ultra-long context)
-  5. **Ollama** (local self-hosted open-source model ecosystems)
 - **Decoupled Providers and Models**: Configure multiple distinct model variations (custom reasoning effort, context windows, vision fallback) under a single provider credential with effortless switching.
 
 ---

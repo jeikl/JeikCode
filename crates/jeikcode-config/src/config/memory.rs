@@ -17,7 +17,7 @@ fn project_memory_path(project_root: &Path, override_dir: Option<&str>) -> PathB
     if let Some(d) = override_dir.filter(|s| !s.is_empty()) {
         return project_root.join(d).join("memory.md");
     }
-    project_root.join(".jeikcode").join("memory.md")
+    crate::util::project_preferences_dir(project_root).join("memory.md")
 }
 
 impl MemoryStore {
@@ -25,15 +25,33 @@ impl MemoryStore {
         Self { path }
     }
 
-    pub fn global() -> Self {
-        let dir = super::Config::config_dir();
-        Self::new(dir.join("memory.md"))
+    /// 解析并自动迁移全局记忆文件（`~/.jeikcode/memory.md` -> `~/.jeikcode/preferences/memory.md`）。
+    pub fn global_in(config_dir: &Path) -> Self {
+        let legacy = config_dir.join("memory.md");
+        let target = crate::util::preferences_dir_in(config_dir).join("memory.md");
+        crate::util::migrate_legacy_file(&legacy, &target);
+        Self::new(target)
     }
 
-    /// Project-scope store. Honors `JEIKCODE_PROJECT_MEMORY_DIR`; defaults to `.jeikcode`.
+    pub fn global() -> Self {
+        let dir = super::Config::config_dir();
+        Self::global_in(&dir)
+    }
+
+    /// 解析并自动迁移项目记忆文件（`.jeikcode/memory.md` -> `.jeikcode/preferences/memory.md`）。
+    pub fn project_in(project_root: &Path, override_dir: Option<&str>) -> Self {
+        let target = project_memory_path(project_root, override_dir);
+        if override_dir.filter(|s| !s.is_empty()).is_none() {
+            let legacy = project_root.join(".jeikcode").join("memory.md");
+            crate::util::migrate_legacy_file(&legacy, &target);
+        }
+        Self::new(target)
+    }
+
+    /// Project-scope store. Honors `JEIKCODE_PROJECT_MEMORY_DIR`; defaults to `.jeikcode/preferences`.
     pub fn project(project_root: &Path) -> Self {
         let override_dir = std::env::var("JEIKCODE_PROJECT_MEMORY_DIR").ok();
-        Self::new(project_memory_path(project_root, override_dir.as_deref()))
+        Self::project_in(project_root, override_dir.as_deref())
     }
 
     pub fn path(&self) -> &Path {
@@ -241,11 +259,11 @@ mod tests {
         let root = Path::new("/proj");
         assert_eq!(
             super::project_memory_path(root, None),
-            Path::new("/proj/.jeikcode/memory.md")
+            Path::new("/proj/.jeikcode/preferences/memory.md")
         );
         assert_eq!(
             super::project_memory_path(root, Some("")),
-            Path::new("/proj/.jeikcode/memory.md")
+            Path::new("/proj/.jeikcode/preferences/memory.md")
         );
         assert_eq!(
             super::project_memory_path(root, Some(".myapp")),
@@ -255,6 +273,27 @@ mod tests {
             super::project_memory_path(root, Some("/opt/brand/mem")),
             Path::new("/opt/brand/mem/memory.md")
         );
+    }
+
+    #[test]
+    fn memory_stores_auto_migrate_legacy_paths() {
+        let home = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("memory.md"), "- global mem\n").unwrap();
+        fs::create_dir_all(proj.path().join(".jeikcode")).unwrap();
+        fs::write(proj.path().join(".jeikcode/memory.md"), "- proj mem\n").unwrap();
+
+        let g = MemoryStore::global_in(home.path());
+        let p = MemoryStore::project_in(proj.path(), None);
+        assert_eq!(g.load(), vec!["global mem"]);
+        assert_eq!(p.load(), vec!["proj mem"]);
+        assert!(!home.path().join("memory.md").exists());
+        assert!(!proj.path().join(".jeikcode/memory.md").exists());
+        assert!(home.path().join("preferences/memory.md").is_file());
+        assert!(proj
+            .path()
+            .join(".jeikcode/preferences/memory.md")
+            .is_file());
     }
 
     #[test]

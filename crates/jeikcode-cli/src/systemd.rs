@@ -86,7 +86,7 @@ pub fn resolve_service_exe() -> PathBuf {
         }
     }
 
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = jeikcode_config::util::real_home_dir() {
         let local_jeikcode = home.join(".local/bin/jeikcode");
         if local_jeikcode.exists() {
             return local_jeikcode;
@@ -99,13 +99,19 @@ pub fn resolve_service_exe() -> PathBuf {
 /// Capture the current user's complete environment, enriching PATH with
 /// common toolchain directories (nvm/node, cargo, bun, go, .local/bin) if present.
 pub fn capture_current_environment() -> CapturedEnv {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "root".to_string());
+    // 与 effective home（getpwuid_r(geteuid())）同源解析有效用户名，
+    // 避免 su -p / 精简容器等场景下 $USER 与 HOME/JEIKCODE_HOME 身份错配。
+    let user = jeikcode_config::util::effective_username()
+        .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "root".to_string());
 
-    let home = dirs::home_dir()
+    // The EFFECTIVE user's home (shared rule) — never a raw `$HOME` / `dirs::home_dir()`
+    // read, so `Environment=HOME=` in the generated unit names the same tree the
+    // service's own `Config::config_dir()` will resolve.
+    let home = jeikcode_config::util::real_home_dir()
         .map(|h| h.display().to_string())
-        .or_else(|| std::env::var("HOME").ok())
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "/root".to_string());
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
@@ -122,7 +128,7 @@ pub fn capture_current_environment() -> CapturedEnv {
         }
     }
 
-    if let Some(home_path) = dirs::home_dir() {
+    if let Some(home_path) = jeikcode_config::util::real_home_dir() {
         let mut candidates = vec![
             home_path.join(".local/bin"),
             home_path.join("bin"),
@@ -225,6 +231,9 @@ Environment=SHELL={shell}
 Environment=LANG={lang}
 Environment=PATH={path}
 Environment=JEIKCODE_HOST_SERVICE={service_name}
+# Pin the data root so the service uses the SAME tree as the foreground run it was
+# created from, instead of relying on the (launch-path-dependent) home fallback.
+Environment=JEIKCODE_HOME={jeikcode_home}
 
 [Install]
 WantedBy=multi-user.target
@@ -237,6 +246,7 @@ WantedBy=multi-user.target
         shell = env.shell,
         lang = env.lang,
         path = env.path,
+        jeikcode_home = jeikcode_config::Config::config_dir().display(),
     )
 }
 
@@ -621,4 +631,33 @@ pub fn prompt_systemd_setup(
     );
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_systemd_unit_pins_jeikcode_home_from_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(dir.path());
+        let opts = SystemdServiceOpts {
+            service_name: "jeikcode-4096".to_string(),
+            host: "0.0.0.0".to_string(),
+            port: 4096,
+            workdir: dir.path().to_path_buf(),
+            no_token: false,
+            fixed_token: Some("tok".to_string()),
+            yolo: false,
+            no_telemetry: false,
+        };
+        let env = capture_current_environment();
+        let unit = render_systemd_unit(&opts, &env);
+        assert!(unit.contains(&format!(
+            "Environment=JEIKCODE_HOME={}",
+            dir.path().display()
+        )));
+        assert!(unit.contains(&format!("User={}", env.user)));
+        assert!(unit.contains(&format!("Environment=HOME={}", env.home)));
+    }
 }

@@ -52,6 +52,10 @@ const PARSE_BATCH_FILES: usize = 256;
 const PERSIST_QUEUE_CAP: usize = 2048;
 /// A file taking this long is recorded as a stall candidate.
 const SLOW_PARSE: Duration = Duration::from_millis(250);
+/// 后台诊断日志记录的慢文件解析门槛（高于此值写入 Top-N 榜单，不影响主逻辑与进度展示）。
+const DIAG_SLOW_PARSE: Duration = Duration::from_millis(15);
+/// 缓存命中（无重解析/移除）但耗时达到该阈值时写入慢命中诊断。
+pub(crate) const DIAG_SLOW_HIT_MS: u64 = super::index_log::SLOW_CACHE_HIT_LOG_MS;
 /// Progress interval slower than this gets a stall footnote.
 const SLOW_INTERVAL: Duration = Duration::from_millis(800);
 /// SQLite upsert chunk. Sibling codegraph commits as results arrive; a single
@@ -96,6 +100,63 @@ pub fn normalize_index_path(p: &Path) -> PathBuf {
     {
         PathBuf::from(stripped)
     }
+}
+
+/// 判断路径是否严格位于工作区 `root` 目录树内（按路径段比较，兼容 Windows 大小写与斜杠差异）。
+fn path_within_root(root: &Path, path: &Path) -> bool {
+    let norm_root = normalize_index_path(root);
+    let norm_path = normalize_index_path(path);
+    #[cfg(windows)]
+    {
+        let rc: Vec<_> = norm_root.components().collect();
+        let pc: Vec<_> = norm_path.components().collect();
+        if rc.is_empty() || pc.len() < rc.len() {
+            return false;
+        }
+        pc.iter().zip(rc.iter()).all(|(p, r)| {
+            p.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&r.as_os_str().to_string_lossy())
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        norm_path.starts_with(&norm_root)
+    }
+}
+
+/// 剔除不属于工作区 `root` 的残留仓外单元与图谱符号，返回被清理的路径列表。
+fn strip_out_of_root_units(
+    root: &Path,
+    units: &mut HashMap<PathBuf, FileUnit>,
+    mut graph: Option<&mut CodeGraph>,
+) -> Vec<PathBuf> {
+    let mut purged: Vec<PathBuf> = units
+        .keys()
+        .filter(|p| !path_within_root(root, p))
+        .cloned()
+        .collect();
+    for p in &purged {
+        units.remove(p);
+    }
+    if let Some(g) = graph.as_deref_mut() {
+        let graph_ext: Vec<PathBuf> = g
+            .file_symbols
+            .keys()
+            .chain(g.file_mtimes.keys())
+            .filter(|p| !path_within_root(root, p))
+            .cloned()
+            .collect();
+        for p in graph_ext {
+            if !purged.contains(&p) {
+                purged.push(p);
+            }
+        }
+        for p in &purged {
+            g.remove_file(p);
+        }
+    }
+    purged
 }
 
 /// In-memory unit schema version carried on [`DiskCache`]. Bump when AST
@@ -1210,6 +1271,16 @@ fn parent_name_is_bin_or_obj(comps: &[std::path::Component<'_>], index: usize) -
     index > 0 && (is_bin_or_obj(index - 1) || (index > 1 && is_bin_or_obj(index - 2)))
 }
 
+fn is_codegraph_internal_dir(comps: &[std::path::Component<'_>], index: usize) -> bool {
+    let cur = comps.get(index).and_then(|c| c.as_os_str().to_str());
+    let prev = index
+        .checked_sub(1)
+        .and_then(|i| comps.get(i))
+        .and_then(|c| c.as_os_str().to_str());
+    cur.is_some_and(|n| n.eq_ignore_ascii_case("codegraph"))
+        && prev.is_some_and(|p| p.eq_ignore_ascii_case(".jeikcode"))
+}
+
 /// Prune a directory during an index walk.
 ///
 /// A directory named `bin` is kept: it is source for Rust, Ruby, and npm.
@@ -1222,11 +1293,10 @@ fn should_prune_index_dir(path: &Path) -> bool {
     if should_skip_dir_name(name) {
         return true;
     }
-    if !is_msbuild_config_name(name) {
-        return false;
-    }
     let comps: Vec<_> = path.components().collect();
-    parent_name_is_bin_or_obj(&comps, comps.len().saturating_sub(1))
+    let last = comps.len().saturating_sub(1);
+    is_codegraph_internal_dir(&comps, last)
+        || (is_msbuild_config_name(name) && parent_name_is_bin_or_obj(&comps, last))
 }
 
 fn path_under_skip_dir(p: &Path) -> bool {
@@ -1236,6 +1306,7 @@ fn path_under_skip_dir(p: &Path) -> bool {
             return false;
         };
         should_skip_dir_name(name)
+            || is_codegraph_internal_dir(&comps, i)
             || (is_msbuild_config_name(name) && parent_name_is_bin_or_obj(&comps, i))
     })
 }
@@ -1409,12 +1480,54 @@ fn collect_files_via_git_root(
     Some(out)
 }
 
+/// 预先收集全局及工作区 `.jeikcode` 下的附加忽略文件，避免对每个未索引子目录重复 stat。
+fn collect_extra_ignore_files(root: &Path) -> Vec<PathBuf> {
+    let mut ignores = Vec::new();
+    let global_config = crate::paths::config_dir();
+    for name in [
+        ".codegraphignore",
+        ".codegraignore",
+        ".codegraphignore.graph",
+        ".codegraignore.graph",
+    ] {
+        let p = global_config.join(name);
+        if p.is_file() {
+            ignores.push(p);
+        }
+    }
+    for name in [".codegraphignore", ".codegraphignore.graph"] {
+        let p = root.join(".jeikcode").join(name);
+        if p.is_file() {
+            ignores.push(p);
+        }
+    }
+    ignores
+}
+
 fn collect_files_fallback(root: &Path, policy: &IgnorePolicy) -> Vec<Walked> {
+    let extra_ignores = collect_extra_ignore_files(root);
+    collect_walkbuilder_files_counted(root, root, policy, &extra_ignores, None)
+        .0
+        .unwrap_or_default()
+}
+
+/// 统一 `WalkBuilder` 遍历辅助函数；设置 `stop_after = Some((max_valid, max_raw_entries))` 时
+/// 会在超出阈值瞬间提前终止迭代，避免扫完数万文件后再整包丢弃。
+fn collect_walkbuilder_files_counted(
+    workspace_root: &Path,
+    walk_dir: &Path,
+    policy: &IgnorePolicy,
+    extra_ignores: &[PathBuf],
+    stop_after: Option<(usize, usize)>,
+) -> (Option<Vec<Walked>>, usize) {
     let mut out = Vec::new();
     let policy_filter = policy.clone();
-    let mut builder = WalkBuilder::new(root);
+    let mut builder = WalkBuilder::new(walk_dir);
+    // 嵌套子仓库拥有独立 `.git`，不要向上继承外层 `.gitignore`（如 `/sub/`）导致漏索引。
+    let is_nested_git_repo = walk_dir != workspace_root && walk_dir.join(".git").exists();
     builder
         .hidden(true)
+        .parents(!is_nested_git_repo)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
@@ -1423,39 +1536,15 @@ fn collect_files_fallback(root: &Path, policy: &IgnorePolicy) -> Vec<Walked> {
         .add_custom_ignore_filename(".codegraphignore.graph")
         .add_custom_ignore_filename(".codegraignore.graph");
 
-    // Add global ignore files if present (~/.jeikcode/.codegraphignore, ~/.jeikcode/.codegraignore)
-    let global_config = crate::paths::config_dir();
-    let global_ignore1 = global_config.join(".codegraphignore");
-    if global_ignore1.is_file() {
-        builder.add_ignore(global_ignore1);
-    }
-    let global_ignore2 = global_config.join(".codegraignore");
-    if global_ignore2.is_file() {
-        builder.add_ignore(global_ignore2);
+    for ig in extra_ignores {
+        builder.add_ignore(ig);
     }
 
-    // Also check the project `.jeikcode` and sensitive scopes. The per-file
-    // policy check below is authoritative; these walker rules keep directory
-    // pruning cheap and cover nested `.codegraphignore` files.
-    let project_jeikcode_ignore = root.join(".jeikcode").join(".codegraphignore");
-    if project_jeikcode_ignore.is_file() {
-        builder.add_ignore(project_jeikcode_ignore);
-    }
-    let project_jeikcode_sensitive = root.join(".jeikcode").join(".codegraphignore.graph");
-    if project_jeikcode_sensitive.is_file() {
-        builder.add_ignore(project_jeikcode_sensitive);
-    }
-    for name in [".codegraphignore.graph", ".codegraignore.graph"] {
-        let path = global_config.join(name);
-        if path.is_file() {
-            builder.add_ignore(path);
-        }
-    }
-
+    let mut visited_files = 0usize;
     for entry in builder
         .filter_entry(move |e| {
             // Prune known build/vendor directories early (gitignore may be missing).
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if e.depth() > 0 && e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 !should_prune_index_dir(e.path()) && !policy_filter.is_ignored_for_graph(e.path())
             } else {
                 true
@@ -1467,6 +1556,12 @@ fn collect_files_fallback(root: &Path, policy: &IgnorePolicy) -> Vec<Walked> {
         let p = entry.path();
         if !p.is_file() {
             continue;
+        }
+        if let Some((_, max_raw)) = stop_after {
+            visited_files += 1;
+            if visited_files > max_raw {
+                return (None, visited_files);
+            }
         }
         let ext_ok = p
             .extension()
@@ -1481,7 +1576,7 @@ fn collect_files_fallback(root: &Path, policy: &IgnorePolicy) -> Vec<Walked> {
         }
         let md = entry.metadata().ok();
         let len = md.as_ref().map(|m| m.len()).unwrap_or(0);
-        if skip_index_file(root, p, len, policy) {
+        if skip_index_file(workspace_root, p, len, policy) {
             continue;
         }
         let mtime_ns = md
@@ -1495,9 +1590,17 @@ fn collect_files_fallback(root: &Path, policy: &IgnorePolicy) -> Vec<Walked> {
             mtime_ns,
             len,
         });
+        if let Some((max_valid, _)) = stop_after {
+            if out.len() > max_valid {
+                return (None, visited_files);
+            }
+        }
+    }
+    if stop_after.is_none() {
+        visited_files = out.len();
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    out
+    (Some(out), visited_files)
 }
 
 fn fingerprint(files: &[Walked]) -> u64 {
@@ -1723,29 +1826,64 @@ fn rekey_units(units: &mut HashMap<PathBuf, FileUnit>) {
     }
 }
 
+fn duration_ms_u64(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiskLoadTimings {
+    open_ms: u64,
+    units_ms: u64,
+    graph_ms: u64,
+    walk_fp_ms: u64,
+}
+
 fn load_disk_cache(root: &Path) -> Option<DiskCache> {
+    load_disk_cache_timed(root).0
+}
+
+fn load_disk_cache_timed(root: &Path) -> (Option<DiskCache>, DiskLoadTimings) {
+    let mut timings = DiskLoadTimings::default();
     let db_path = super::index_db::disk_cache_path_db(root);
     if !db_path.is_file() {
-        return None;
+        return (None, timings);
     }
-    let db = super::index_db::IndexDb::open_shared(root).ok()?;
+    let t_open = Instant::now();
+    let Ok(db) = super::index_db::IndexDb::open_shared(root) else {
+        timings.open_ms = duration_ms_u64(t_open.elapsed());
+        return (None, timings);
+    };
+    timings.open_ms = duration_ms_u64(t_open.elapsed());
+
+    let t_units = Instant::now();
     let units_map = db.load_units();
+    timings.units_ms = duration_ms_u64(t_units.elapsed());
     if units_map.is_empty() {
-        return None;
+        return (None, timings);
     }
     let mut unit_str_map = HashMap::with_capacity(units_map.len());
     for (p, u) in units_map {
         unit_str_map.insert(normalize_index_path(&p).to_string_lossy().into_owned(), u);
     }
+
+    let t_graph = Instant::now();
     let graph = db.load_graph().unwrap_or_else(CodeGraph::new);
+    timings.graph_ms = duration_ms_u64(t_graph.elapsed());
+
+    let t_fp = Instant::now();
     let walk_fp = db.get_walk_fp().unwrap_or(0);
-    Some(DiskCache {
-        version: DISK_CACHE_VERSION,
-        root: root.display().to_string(),
-        walk_fp,
-        units: unit_str_map,
-        graph,
-    })
+    timings.walk_fp_ms = duration_ms_u64(t_fp.elapsed());
+
+    (
+        Some(DiskCache {
+            version: DISK_CACHE_VERSION,
+            root: root.display().to_string(),
+            walk_fp,
+            units: unit_str_map,
+            graph,
+        }),
+        timings,
+    )
 }
 
 /// Persist only the dirty file-unit rows in SQLite.
@@ -1996,6 +2134,195 @@ pub fn init_workspace_index(
     })
 }
 
+/// 单次图谱修补调用的子阶段统计。
+#[derive(Debug, Clone, Default)]
+struct PatchFileMetrics {
+    nodes: usize,
+    calls: usize,
+    edges_added: usize,
+    remove: Duration,
+    add: Duration,
+    resolve: Duration,
+    total: Duration,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SlowPatchStat {
+    path: PathBuf,
+    nodes: usize,
+    calls: usize,
+    edges_added: usize,
+    remove_ms: u64,
+    add_ms: u64,
+    resolve_ms: u64,
+    total_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiscoverStats {
+    elapsed_ms: u64,
+    indexed_dirs: usize,
+    fallback_dirs_walked: usize,
+    fallback_files_found: usize,
+    focus_subtree_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SyncTimings {
+    parse_wall_ms: u64,
+    parse_threads: usize,
+    stream_persist: bool,
+    sqlite_stream_ms: u64,
+    persist_block_ms: u64,
+    flush_ms: u64,
+    wal_switch_ms: u64,
+    slow_parse_top: Vec<SlowParse>,
+}
+
+/// 索引对账与增量刷新的分段诊断耗时（仅写后台 JSONL 日志，不进入模型上下文）。
+#[derive(Debug, Clone, Default)]
+pub struct ReconcileDiagnostics {
+    pub wait_building_ms: u64,
+    pub ignore_load_ms: u64,
+    pub disk_open_ms: u64,
+    pub disk_units_ms: u64,
+    pub disk_graph_ms: u64,
+    pub disk_walk_fp_ms: u64,
+    pub disk_heal_ms: u64,
+    pub disk_cover_check_ms: u64,
+    pub disk_compose_ms: u64,
+    pub disk_save_snapshot_ms: u64,
+    pub restat_ms: u64,
+    pub discover_ms: u64,
+    pub discover_indexed_dirs: usize,
+    pub discover_fallback_dirs: usize,
+    pub discover_fallback_files: usize,
+    pub discover_focus_subtree_ms: u64,
+    pub parse_wall_ms: u64,
+    pub parse_threads: usize,
+    pub stream_persist: bool,
+    pub sqlite_stream_ms: u64,
+    pub persist_block_ms: u64,
+    pub flush_ms: u64,
+    pub wal_switch_ms: u64,
+    pub save_units_ms: u64,
+    pub graph_clone_ms: u64,
+    pub graph_patch_ms: u64,
+    pub graph_patch_remove_ms: u64,
+    pub graph_patch_add_ms: u64,
+    pub graph_patch_resolve_ms: u64,
+    pub graph_patch_calls: usize,
+    pub graph_patch_edges: usize,
+    pub compose_ms: u64,
+    pub save_meta_ms: u64,
+    pub dirindex_ms: u64,
+    pub total_ms: u64,
+    pub slow_parse_files: Vec<serde_json::Value>,
+    pub slow_patch_files: Vec<serde_json::Value>,
+}
+
+impl ReconcileDiagnostics {
+    /// 紧凑的各阶段数字摘要（用于 `tool_call` 与慢缓存命中日志）。
+    pub fn phases_summary_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "wait_building_ms": self.wait_building_ms,
+            "ignore_load_ms": self.ignore_load_ms,
+            "disk_open_ms": self.disk_open_ms,
+            "disk_units_ms": self.disk_units_ms,
+            "disk_graph_ms": self.disk_graph_ms,
+            "disk_walk_fp_ms": self.disk_walk_fp_ms,
+            "disk_heal_ms": self.disk_heal_ms,
+            "disk_cover_check_ms": self.disk_cover_check_ms,
+            "disk_compose_ms": self.disk_compose_ms,
+            "disk_save_snapshot_ms": self.disk_save_snapshot_ms,
+            "restat_ms": self.restat_ms,
+            "discover_ms": self.discover_ms,
+            "discover_indexed_dirs": self.discover_indexed_dirs,
+            "discover_fallback_dirs": self.discover_fallback_dirs,
+            "discover_fallback_files": self.discover_fallback_files,
+            "discover_focus_subtree_ms": self.discover_focus_subtree_ms,
+            "parse_wall_ms": self.parse_wall_ms,
+            "parse_threads": self.parse_threads,
+            "stream_persist": self.stream_persist,
+            "sqlite_stream_ms": self.sqlite_stream_ms,
+            "persist_block_ms": self.persist_block_ms,
+            "flush_ms": self.flush_ms,
+            "wal_switch_ms": self.wal_switch_ms,
+            "save_units_ms": self.save_units_ms,
+            "graph_clone_ms": self.graph_clone_ms,
+            "graph_patch_ms": self.graph_patch_ms,
+            "graph_patch_remove_ms": self.graph_patch_remove_ms,
+            "graph_patch_add_ms": self.graph_patch_add_ms,
+            "graph_patch_resolve_ms": self.graph_patch_resolve_ms,
+            "graph_patch_calls": self.graph_patch_calls,
+            "graph_patch_edges": self.graph_patch_edges,
+            "compose_ms": self.compose_ms,
+            "save_meta_ms": self.save_meta_ms,
+            "dirindex_ms": self.dirindex_ms,
+            "total_ms": self.total_ms,
+        })
+    }
+
+    /// 完整诊断对象（含慢文件解析 / 修补 Top-N）。
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "phases": self.phases_summary_json(),
+            "slow_parse_files": self.slow_parse_files,
+            "slow_patch_files": self.slow_patch_files,
+        })
+    }
+
+    fn apply_discover(&mut self, ds: &DiscoverStats) {
+        self.discover_ms = ds.elapsed_ms;
+        self.discover_indexed_dirs = ds.indexed_dirs;
+        self.discover_fallback_dirs = ds.fallback_dirs_walked;
+        self.discover_fallback_files = ds.fallback_files_found;
+        self.discover_focus_subtree_ms = ds.focus_subtree_ms;
+    }
+
+    fn apply_sync(&mut self, st: &SyncTimings) {
+        self.parse_wall_ms = st.parse_wall_ms;
+        self.parse_threads = st.parse_threads;
+        self.stream_persist = st.stream_persist;
+        self.sqlite_stream_ms = st.sqlite_stream_ms;
+        self.persist_block_ms = st.persist_block_ms;
+        self.flush_ms = st.flush_ms;
+        self.wal_switch_ms = st.wal_switch_ms;
+        self.slow_parse_files = st
+            .slow_parse_top
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "file": path_for_display(&s.path),
+                    "len_kb": s.len / 1024,
+                    "parse_ms": duration_ms_u64(s.parse),
+                    "persist_wait_ms": duration_ms_u64(s.persist_wait),
+                })
+            })
+            .collect();
+    }
+
+    fn maybe_log_slow_hit(&self, root: &Path, kind: &str, kept: usize, elapsed: Duration) {
+        if duration_ms_u64(elapsed) < DIAG_SLOW_HIT_MS {
+            return;
+        }
+        super::index_log::log_index_refresh(
+            root,
+            true,
+            kind,
+            elapsed,
+            0,
+            0,
+            kept,
+            &[],
+            &[],
+            serde_json::json!({
+                "diagnostics": self.to_json(),
+            }),
+        );
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RefreshStats {
     pub reparsed: usize,
@@ -2005,6 +2332,7 @@ pub struct RefreshStats {
     pub reparsed_files: Vec<PathBuf>,
     pub removed_files: Vec<PathBuf>,
     pub phases: IndexPhaseTimings,
+    pub diagnostics: Option<ReconcileDiagnostics>,
 }
 
 fn parse_unit(w: &Walked) -> Option<FileUnit> {
@@ -2122,13 +2450,32 @@ fn compose_graph(
 /// file, insert the new ones, resolve only this file's call sites. Avoids
 /// recomposing every call edge in the workspace ("branch index rebuild").
 fn patch_graph_with_unit(g: &mut CodeGraph, path: &Path, unit: &FileUnit, root: &Path) {
+    let _ = patch_graph_with_unit_timed(g, path, unit, root);
+}
+
+fn patch_graph_with_unit_timed(
+    g: &mut CodeGraph,
+    path: &Path,
+    unit: &FileUnit,
+    root: &Path,
+) -> PatchFileMetrics {
+    let t_total = Instant::now();
     let path = normalize_index_path(path);
+
+    let t_remove = Instant::now();
     g.remove_file(&path);
+    let remove = t_remove.elapsed();
+
+    let t_add = Instant::now();
     for n in &unit.nodes {
         g.add_symbol(n.clone());
     }
     g.file_mtimes
         .insert(path.clone(), (unit.mtime_ns / 1_000_000_000) as u64);
+    let add = t_add.elapsed();
+
+    let t_resolve = Instant::now();
+    let mut edges_added = 0usize;
     for rc in &unit.calls {
         let caller = CodeGraph::make_id(&path, &rc.caller_name, rc.caller_line);
         if g.node(caller).is_none() {
@@ -2143,7 +2490,19 @@ fn patch_graph_with_unit(g: &mut CodeGraph, path: &Path, unit: &FileUnit, root: 
                     line: rc.line,
                 },
             );
+            edges_added += 1;
         }
+    }
+    let resolve = t_resolve.elapsed();
+
+    PatchFileMetrics {
+        nodes: unit.nodes.len(),
+        calls: unit.calls.len(),
+        edges_added,
+        remove,
+        add,
+        resolve,
+        total: t_total.elapsed(),
     }
 }
 
@@ -2345,6 +2704,10 @@ fn git_ls_indexable(git_root: &Path) -> Vec<PathBuf> {
 /// to dump 2万+ "new" files onto every cold start (224s). Query path only
 /// looks at **direct children of already-indexed directories**.
 const MAX_DISCOVER_NEW_ON_QUERY: usize = 64;
+/// 查询期探测陌生未索引子目录的早停阈值：超过 16 个有效源码文件即视作大型独立模块并停止遍历。
+const UNINDEXED_SIBLING_FILE_LIMIT: usize = 16;
+/// 查询期单目录最多探查的非忽略文件条目数，防止遇到数万非源码静态资产（图片/二进制）空转。
+const MAX_RAW_ENTRIES_PER_UNINDEXED_DIR: usize = 512;
 
 /// Discover **new** source files (create) next to files we already index.
 /// Delete/modify of already-indexed files are handled by [`restat_known_units`].
@@ -2352,22 +2715,46 @@ const MAX_DISCOVER_NEW_ON_QUERY: usize = 64;
 /// Intentionally shallow: one `read_dir` of each known parent (and optional
 /// `focus`). No `WalkBuilder`, no `git ls-files` — those walk the whole
 /// monorepo and turn a SQLite hit into a full rebuild.
-fn discover_new_files(
+fn discover_new_files_timed(
     root: &Path,
     units: &HashMap<PathBuf, FileUnit>,
     focus: Option<&Path>,
     policy: &IgnorePolicy,
-) -> Vec<Walked> {
-    let known: HashSet<PathBuf> = units.keys().map(|p| normalize_index_path(p)).collect();
+    budget: ReparseBudget,
+) -> (Vec<Walked>, DiscoverStats) {
+    let t_total = Instant::now();
+    let mut stats = DiscoverStats::default();
+    let norm_root = normalize_index_path(root);
+    let known: HashSet<PathBuf> = units
+        .keys()
+        .map(|p| normalize_index_path(p))
+        .filter(|p| path_within_root(&norm_root, p))
+        .collect();
+    // 预构建所有已索引目录祖先集合，后续判断子目录是否已有索引只需 O(1) 查表。
+    let mut known_ancestors: HashSet<PathBuf> = HashSet::new();
+    for p in &known {
+        let mut cur = p.parent();
+        while let Some(dir) = cur {
+            if !path_within_root(&norm_root, dir) {
+                break;
+            }
+            if !known_ancestors.insert(dir.to_path_buf()) {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
     let mut new_files = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let cap_on_query = matches!(budget, ReparseBudget::Query);
 
     let mut push_new = |p: PathBuf| {
-        if new_files.len() >= MAX_DISCOVER_NEW_ON_QUERY {
+        if cap_on_query && new_files.len() >= MAX_DISCOVER_NEW_ON_QUERY {
             return;
         }
         let n = normalize_index_path(&p);
-        if known.contains(&n) || !seen.insert(n.clone()) {
+        if !path_within_root(&norm_root, &n) || known.contains(&n) || !seen.insert(n.clone()) {
             return;
         }
         if !path_in_focus(&n, focus) {
@@ -2384,21 +2771,30 @@ fn discover_new_files(
             continue;
         }
         if let Some(dir) = p.parent() {
-            indexed_dirs.insert(dir.to_path_buf());
+            if path_within_root(&norm_root, dir) {
+                indexed_dirs.insert(dir.to_path_buf());
+            }
         }
     }
     if let Some(focus) = focus {
         let f = normalize_index_path(focus);
-        if f.is_dir() {
-            indexed_dirs.insert(f.clone());
-        }
-        if let Some(parent) = f.parent() {
-            indexed_dirs.insert(parent.to_path_buf());
+        // 严禁当 `focus == root`（例如 `path: "."`）时把 `f.parent()` 加入扫描列表而越界到父工作区。
+        if path_within_root(&norm_root, &f) {
+            if f.is_dir() {
+                indexed_dirs.insert(f.clone());
+            }
+            if let Some(parent) = f.parent() {
+                if path_within_root(&norm_root, parent) {
+                    indexed_dirs.insert(parent.to_path_buf());
+                }
+            }
         }
     } else {
-        indexed_dirs.insert(normalize_index_path(root));
+        indexed_dirs.insert(norm_root.clone());
     }
+    stats.indexed_dirs = indexed_dirs.len();
 
+    let extra_ignores = collect_extra_ignore_files(root);
     for dir in &indexed_dirs {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
@@ -2409,22 +2805,54 @@ fn discover_new_files(
                 push_new(p);
                 continue;
             }
-            if !p.is_dir() || should_prune_index_dir(&p) {
+            if !p.is_dir() || should_prune_index_dir(&p) || policy.is_ignored_for_graph(&p) {
                 continue;
+            }
+            // 隐藏点目录（如 `.jeikcode`、`.cargo`、`.tmp`）若尚无已索引文件落入，不作兜底遍历。
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+            {
+                let pn_check = normalize_index_path(&p);
+                if !known_ancestors.contains(&pn_check) {
+                    continue;
+                }
             }
             let pn = normalize_index_path(&p);
-            if known.iter().any(|k| k.starts_with(&pn)) {
+            if !path_within_root(&norm_root, &pn) || !path_in_focus(&pn, focus) {
                 continue;
             }
-            // New folder next to indexed sources. Ingest only if it is a
-            // small package (e.g. `pkg/new.rs`). A large unindexed sibling
-            // project (20k files) is skipped — that was the 224s cold start.
-            let found = collect_files_with_policy(&pn, policy);
-            if found.len() > 16 {
+            if known_ancestors.contains(&pn) {
                 continue;
             }
-            for w in found {
-                push_new(w.path);
+            // 对陌生未索引子目录：查询期按上限早停，显式 `jeikcode init` 则完整收录仓内新包。
+            stats.fallback_dirs_walked += 1;
+            match budget {
+                ReparseBudget::Query => {
+                    let (found_opt, scanned) = collect_walkbuilder_files_counted(
+                        root,
+                        &pn,
+                        policy,
+                        &extra_ignores,
+                        Some((
+                            UNINDEXED_SIBLING_FILE_LIMIT,
+                            MAX_RAW_ENTRIES_PER_UNINDEXED_DIR,
+                        )),
+                    );
+                    stats.fallback_files_found += scanned;
+                    if let Some(found) = found_opt {
+                        for w in found {
+                            push_new(w.path);
+                        }
+                    }
+                }
+                ReparseBudget::Unlimited => {
+                    let found = collect_files_with_policy(&pn, policy);
+                    stats.fallback_files_found += found.len();
+                    for w in found {
+                        push_new(w.path);
+                    }
+                }
             }
         }
     }
@@ -2435,15 +2863,20 @@ fn discover_new_files(
     // `code_explore(path: jeikcode)` into an 8s Index miss.
     if let Some(focus) = focus {
         let f = normalize_index_path(focus);
-        let already_indexed = known.iter().any(|k| path_in_focus(k, Some(&f)));
-        if !already_indexed && f.is_dir() {
-            for w in collect_files_with_policy(&f, policy) {
-                push_new(w.path);
+        if path_within_root(&norm_root, &f) {
+            let already_indexed = known.iter().any(|k| path_in_focus(k, Some(&f)));
+            if !already_indexed && f.is_dir() {
+                let t_sub = Instant::now();
+                for w in collect_files_with_policy(&f, policy) {
+                    push_new(w.path);
+                }
+                stats.focus_subtree_ms = duration_ms_u64(t_sub.elapsed());
             }
         }
     }
 
-    new_files
+    stats.elapsed_ms = duration_ms_u64(t_total.elapsed());
+    (new_files, stats)
 }
 
 /// Rank dirty files so a scoped `code_explore(path: …)` still ingests that
@@ -2531,7 +2964,7 @@ fn resolve_parse_pool_size(cpu_count: usize) -> usize {
         .clamp(1, MAX_PARSE_THREADS)
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct SlowParse {
     path: PathBuf,
     len: u64,
@@ -2549,6 +2982,8 @@ struct PipelineProbe {
     peak_rss_mb: AtomicU64,
     window_slow: Mutex<Option<SlowParse>>,
     top_slow: Mutex<Vec<SlowParse>>,
+    /// 后台 JSONL 诊断使用的低门槛慢文件榜单（哪怕 `< 250ms` 也能抓到 Top-N）。
+    diag_top_slow: Mutex<Vec<SlowParse>>,
 }
 
 impl PipelineProbe {
@@ -2563,6 +2998,7 @@ impl PipelineProbe {
             peak_rss_mb: AtomicU64::new(0),
             window_slow: Mutex::new(None),
             top_slow: Mutex::new(Vec::new()),
+            diag_top_slow: Mutex::new(Vec::new()),
         })
     }
 
@@ -2599,6 +3035,14 @@ impl PipelineProbe {
             }
         }
         if let Ok(mut top) = self.top_slow.lock() {
+            top.push(slow);
+            top.sort_by(|a, b| b.parse.cmp(&a.parse));
+            top.truncate(8);
+        }
+    }
+
+    fn note_diag_slow(&self, slow: SlowParse) {
+        if let Ok(mut top) = self.diag_top_slow.lock() {
             top.push(slow);
             top.sort_by(|a, b| b.parse.cmp(&a.parse));
             top.truncate(8);
@@ -2685,6 +3129,7 @@ struct UnitSync {
     changed_paths: Vec<PathBuf>,
     deleted_paths: Vec<PathBuf>,
     units_flushed: bool,
+    sync_timings: SyncTimings,
 }
 
 /// Diff `walked` against `units`: re-parse dirty/new, drop deleted.
@@ -2733,6 +3178,7 @@ fn sync_units(
             changed_paths: Vec::new(),
             deleted_paths,
             units_flushed: false,
+            sync_timings: SyncTimings::default(),
         };
     }
 
@@ -2887,6 +3333,14 @@ fn sync_units(
                                     persist_wait,
                                 });
                             }
+                            if parse_d >= DIAG_SLOW_PARSE || persist_wait >= DIAG_SLOW_PARSE {
+                                probe.note_diag_slow(SlowParse {
+                                    path: w.path.clone(),
+                                    len: w.len,
+                                    parse: parse_d,
+                                    persist_wait,
+                                });
+                            }
                         },
                     );
                 };
@@ -3011,6 +3465,13 @@ fn sync_units(
     }
 
     let units_flushed = stream_persist && !persist_failed.load(Ordering::Relaxed);
+    let sqlite_stream_d = Duration::from_nanos(probe.sqlite_ns.load(Ordering::Relaxed));
+    let persist_block_d = Duration::from_nanos(probe.persist_block_ns.load(Ordering::Relaxed));
+    let slow_parse_top = probe
+        .diag_top_slow
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     UnitSync {
         reparsed,
         removed,
@@ -3018,6 +3479,16 @@ fn sync_units(
         changed_paths,
         deleted_paths,
         units_flushed,
+        sync_timings: SyncTimings {
+            parse_wall_ms: duration_ms_u64(parse_wall_d),
+            parse_threads: threads,
+            stream_persist,
+            sqlite_stream_ms: duration_ms_u64(sqlite_stream_d),
+            persist_block_ms: duration_ms_u64(persist_block_d),
+            flush_ms: duration_ms_u64(flush_d),
+            wal_switch_ms: duration_ms_u64(wal_d),
+            slow_parse_top,
+        },
     }
 }
 
@@ -3155,6 +3626,10 @@ impl CodeIndex {
         let Some(root) = guard.root.clone() else {
             return false;
         };
+        if !path_within_root(&root, &norm_path) {
+            // 禁止把工作区外的编辑（例如用户目录或并行打开的其他仓库）写入当前仓库图谱。
+            return false;
+        }
         if IgnorePolicy::is_ignored_at(&root, &norm_path) {
             // Ignore rules must also win over agent fast-path edits. Otherwise an
             // edit to a build/vendor/credential path silently re-enters the graph.
@@ -3424,17 +3899,22 @@ impl CodeIndex {
     /// `CodeIndex`) reuses it instead of re-scanning all symbols.
     pub fn get_idf_stats(&self, root: &Path) -> Option<Arc<super::retrieval::IdfStats>> {
         let root = super::canonical(root);
-        let mut guard = self.inner.lock().unwrap();
-        if guard.root.as_ref() != Some(&root) {
-            return None;
-        }
-        if let Some(stats) = guard.idf_stats.clone() {
-            return Some(stats);
-        }
-        let Some(g) = guard.graph.clone() else {
-            return None;
+        let (g, revision) = {
+            let guard = self.inner.lock().unwrap();
+            if guard.root.as_ref() != Some(&root) {
+                return None;
+            }
+            if let Some(stats) = guard.idf_stats.clone() {
+                return Some(stats);
+            }
+            let Some(g) = guard.graph.clone() else {
+                return None;
+            };
+            (g, guard.graph_revision)
         };
-        let stats = Arc::new(match load_idf_stats_sqlite(&root) {
+
+        // 释放互斥锁后再执行 SQLite 读取与并行构建，避免阻塞同工作区并行读取并支持并发预构建。
+        let built_stats = Arc::new(match load_idf_stats_sqlite(&root) {
             Some(loaded) if loaded.total_symbols as usize == g.node_count() => loaded,
             _ => {
                 let t_idf = Instant::now();
@@ -3449,8 +3929,16 @@ impl CodeIndex {
                 built
             }
         });
-        guard.idf_stats = Some(stats.clone());
-        Some(stats)
+
+        let mut guard = self.inner.lock().unwrap();
+        if guard.root.as_ref() != Some(&root) || guard.graph_revision != revision {
+            return Some(built_stats);
+        }
+        if let Some(existing) = guard.idf_stats.clone() {
+            return Some(existing);
+        }
+        guard.idf_stats = Some(built_stats.clone());
+        Some(built_stats)
     }
 
     /// Per-symbol concept vectors for `root`, lazily built once and cached in
@@ -3521,8 +4009,12 @@ impl CodeIndex {
         let root = super::canonical(root);
         let focus_canon = focus.map(super::canonical);
         let focus = focus_canon.as_deref();
-        let ignore_policy = IgnorePolicy::load_deep(&root);
         let started = Instant::now();
+        let mut diag = ReconcileDiagnostics::default();
+
+        let t_ignore = Instant::now();
+        let ignore_policy = IgnorePolicy::load_deep(&root);
+        diag.ignore_load_ms = duration_ms_u64(t_ignore.elapsed());
 
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -3534,16 +4026,25 @@ impl CodeIndex {
             // 1. Agent just patched this file — serve memory, do not walk.
             if same_root && guard.graph.is_some() && guard.fast_patch_pending {
                 guard.fast_patch_pending = false;
-                if guard.last_stats.is_none() {
+                let kept_hint = guard.units.len().saturating_sub(1);
+                let elapsed = started.elapsed();
+                diag.total_ms = duration_ms_u64(elapsed);
+                if let Some(stats) = guard.last_stats.as_mut() {
+                    stats.diagnostics = Some(diag.clone());
+                } else {
                     guard.last_stats = Some(RefreshStats {
                         reparsed: 1,
                         removed: 0,
-                        kept: guard.units.len().saturating_sub(1),
+                        kept: kept_hint,
                         cache_hit: false,
+                        diagnostics: Some(diag.clone()),
                         ..Default::default()
                     });
                 }
-                return guard.graph.clone().unwrap();
+                let g = guard.graph.clone().unwrap();
+                drop(guard);
+                diag.maybe_log_slow_hit(&root, "fast_patch_slow", kept_hint, elapsed);
+                return g;
             }
 
             // 2. Warm memory: re-stat known files only (no ignore-walk of the tree).
@@ -3552,7 +4053,9 @@ impl CodeIndex {
                     on_progress(
                         "Code graph: waiting for in-flight workspace index (shared with other tools)...",
                     );
+                    let t_wait = Instant::now();
                     guard = self.cv.wait(guard).unwrap();
+                    diag.wait_building_ms += duration_ms_u64(t_wait.elapsed());
                     continue;
                 }
                 let snapshot: Vec<(PathBuf, u128, u64)> = guard
@@ -3564,6 +4067,7 @@ impl CodeIndex {
                 let kept_hint = guard.units.len();
                 drop(guard);
 
+                let t_restat = Instant::now();
                 let (dirty, missing) = snapshot
                     .par_iter()
                     .filter(|(path, _, _)| path_in_focus(path, focus))
@@ -3585,6 +4089,7 @@ impl CodeIndex {
                         Err(_) => (0, 1),
                     })
                     .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                diag.restat_ms = duration_ms_u64(t_restat.elapsed());
 
                 if dirty == 0 && missing == 0 {
                     // Known files are clean. Still look for *created* files
@@ -3604,7 +4109,9 @@ impl CodeIndex {
                             )
                         })
                         .collect();
-                    let newcomers = discover_new_files(&root, &known_only, focus, &ignore_policy);
+                    let (newcomers, ds) =
+                        discover_new_files_timed(&root, &known_only, focus, &ignore_policy, budget);
+                    diag.apply_discover(&ds);
                     if newcomers.is_empty() {
                         let mut guard = match self.inner.lock() {
                             Ok(g) => g,
@@ -3613,29 +4120,64 @@ impl CodeIndex {
                         if guard.root.as_ref() == Some(&root) && guard.graph.is_some() {
                             if guard.fast_patch_pending {
                                 guard.fast_patch_pending = false;
-                                return guard.graph.clone().unwrap();
+                                let elapsed = started.elapsed();
+                                diag.total_ms = duration_ms_u64(elapsed);
+                                if let Some(stats) = guard.last_stats.as_mut() {
+                                    stats.diagnostics = Some(diag.clone());
+                                }
+                                let g = guard.graph.clone().unwrap();
+                                drop(guard);
+                                diag.maybe_log_slow_hit(
+                                    &root,
+                                    "fast_patch_slow",
+                                    kept_hint,
+                                    elapsed,
+                                );
+                                return g;
                             }
+                            if guard.dirindex.is_none() {
+                                let t_di = Instant::now();
+                                let di = Arc::new(super::retrieval::DirIndex::build(&warm_graph));
+                                persist_derived_sidecars(&root, Some(di.as_ref()), None);
+                                diag.dirindex_ms = duration_ms_u64(t_di.elapsed());
+                                guard.dirindex = Some(di);
+                            }
+                            let elapsed = started.elapsed();
+                            diag.total_ms = duration_ms_u64(elapsed);
                             guard.last_stats = Some(RefreshStats {
                                 reparsed: 0,
                                 removed: 0,
                                 kept: kept_hint,
                                 cache_hit: true,
+                                diagnostics: Some(diag.clone()),
                                 ..Default::default()
                             });
                             guard.last_update_instant = Some(Instant::now());
-                            if guard.dirindex.is_none() {
-                                let di = Arc::new(super::retrieval::DirIndex::build(&warm_graph));
-                                persist_derived_sidecars(&root, Some(di.as_ref()), None);
-                                guard.dirindex = Some(di);
-                            }
-                            return guard.graph.clone().unwrap_or(warm_graph);
+                            let g = guard.graph.clone().unwrap_or(warm_graph);
+                            drop(guard);
+                            diag.maybe_log_slow_hit(&root, "hit_slow", kept_hint, elapsed);
+                            return g;
                         }
                         drop(guard);
                     } else {
-                        return self.reconcile_known_files(&root, focus, on_progress, budget);
+                        return self.reconcile_known_files_with_diag(
+                            &root,
+                            focus,
+                            on_progress,
+                            budget,
+                            started,
+                            diag,
+                        );
                     }
                 } else {
-                    return self.reconcile_known_files(&root, focus, on_progress, budget);
+                    return self.reconcile_known_files_with_diag(
+                        &root,
+                        focus,
+                        on_progress,
+                        budget,
+                        started,
+                        diag,
+                    );
                 }
 
                 // Re-lock and continue into the cold path if the warm graph vanished.
@@ -3650,7 +4192,9 @@ impl CodeIndex {
                 on_progress(
                     "Code graph: waiting for in-flight workspace index (shared with other tools)...",
                 );
+                let t_wait = Instant::now();
                 guard = self.cv.wait(guard).unwrap();
+                diag.wait_building_ms += duration_ms_u64(t_wait.elapsed());
                 continue;
             }
             guard.building = true;
@@ -3668,17 +4212,38 @@ impl CodeIndex {
             // look like a guaranteed rebuild even when the db already existed.
             let mut prev_graph = prev_graph;
             if units.is_empty() {
-                if let Some(disk) = load_disk_cache(&root) {
+                let (disk_opt, disk_timings) = load_disk_cache_timed(&root);
+                diag.disk_open_ms = disk_timings.open_ms;
+                diag.disk_units_ms = disk_timings.units_ms;
+                diag.disk_graph_ms = disk_timings.graph_ms;
+                diag.disk_walk_fp_ms = disk_timings.walk_fp_ms;
+
+                if let Some(disk) = disk_opt {
                     let disk_fp = disk.walk_fp;
                     let mut loaded = units_from_disk(disk.units);
+                    let mut disk_graph = disk.graph;
+                    let purged_ext =
+                        strip_out_of_root_units(&root, &mut loaded, Some(&mut disk_graph));
+                    if !purged_ext.is_empty() {
+                        persist_units_incremental(&root, &[], &purged_ext);
+                    }
+
+                    let t_heal = Instant::now();
                     heal_empty_code_units(&mut loaded);
+                    diag.disk_heal_ms = duration_ms_u64(t_heal.elapsed());
+
+                    let t_cover = Instant::now();
                     let disk_graph_ok =
-                        disk.graph.node_count() > 0 && graph_covers_units(&loaded, &disk.graph);
-                    let disk_graph = disk.graph;
+                        disk_graph.node_count() > 0 && graph_covers_units(&loaded, &disk_graph);
+                    diag.disk_cover_check_ms = duration_ms_u64(t_cover.elapsed());
+
                     if !loaded.is_empty() {
                         let n_files = loaded.len();
+                        let t_restat = Instant::now();
                         let (mut walked_known, missing) =
                             restat_known_units(&loaded, focus, Some(&ignore_policy));
+                        diag.restat_ms = duration_ms_u64(t_restat.elapsed());
+
                         let focused_dirty = walked_known
                             .iter()
                             .filter(|w| {
@@ -3689,12 +4254,20 @@ impl CodeIndex {
                             })
                             .count()
                             + missing.iter().filter(|p| path_in_focus(p, focus)).count();
-                        let newcomers = discover_new_files(&root, &loaded, focus, &ignore_policy);
+                        let (newcomers, ds) =
+                            discover_new_files_timed(&root, &loaded, focus, &ignore_policy, budget);
+                        diag.apply_discover(&ds);
+
                         let g = if disk_graph_ok {
                             on_progress(&format!(
                                 "Code graph: loaded SQLite snapshot ({n_files} files, {} symbols) — skipped tree walk.",
                                 disk_graph.node_count()
                             ));
+                            if !purged_ext.is_empty() {
+                                if let Ok(db) = super::index_db::IndexDb::open_shared(&root) {
+                                    let _ = db.save_graph_only(disk_fp, &disk_graph);
+                                }
+                            }
                             // Graph already holds the symbols. Drop node/call
                             // payloads so a 15k-file restart is not 2× RSS.
                             for u in loaded.values_mut() {
@@ -3708,13 +4281,20 @@ impl CodeIndex {
                             on_progress(&format!(
                                 "Code graph: composing {n_files} units from SQLite (one-time, no tree walk)...",
                             ));
+                            let t_dc = Instant::now();
                             let composed = Arc::new(compose_graph(&root, &mut loaded, on_progress));
+                            diag.disk_compose_ms = duration_ms_u64(t_dc.elapsed());
+
+                            let t_ds = Instant::now();
                             if let Ok(db) = super::index_db::IndexDb::open_shared(&root) {
                                 let _ = db.save_graph_only(disk_fp, composed.as_ref());
                             }
+                            diag.disk_save_snapshot_ms = duration_ms_u64(t_ds.elapsed());
                             composed
                         };
                         if newcomers.is_empty() && focused_dirty == 0 {
+                            let elapsed = started.elapsed();
+                            diag.total_ms = duration_ms_u64(elapsed);
                             let mut guard = match self.inner.lock() {
                                 Ok(g) => g,
                                 Err(p) => p.into_inner(),
@@ -3729,10 +4309,13 @@ impl CodeIndex {
                                 removed: 0,
                                 kept: n_files,
                                 cache_hit: true,
+                                diagnostics: Some(diag.clone()),
                                 ..Default::default()
                             });
                             guard.building = false;
                             self.cv.notify_all();
+                            drop(guard);
+                            diag.maybe_log_slow_hit(&root, "hit_cold_slow", n_files, elapsed);
                             return g;
                         }
                         on_progress(&format!(
@@ -3745,7 +4328,7 @@ impl CodeIndex {
                         for p in &missing {
                             units.remove(p);
                         }
-                        let sync = sync_units(
+                        let mut sync = sync_units(
                             &mut units,
                             &walked_known,
                             on_progress,
@@ -3753,6 +4336,13 @@ impl CodeIndex {
                             focus,
                             &root,
                         );
+                        let changed_set: HashSet<&PathBuf> = sync.changed_paths.iter().collect();
+                        let truly_deleted: Vec<PathBuf> = missing
+                            .into_iter()
+                            .filter(|p| !changed_set.contains(p))
+                            .collect();
+                        sync.removed += truly_deleted.len();
+                        sync.deleted_paths.extend(truly_deleted);
                         return self.finish_reconcile(
                             &root,
                             disk_fp,
@@ -3762,9 +4352,10 @@ impl CodeIndex {
                             walked_known.len(),
                             on_progress,
                             started,
+                            diag,
                         );
                     }
-                    prev_graph = if disk_graph_ok {
+                    prev_graph = if disk_graph_ok && !loaded.is_empty() {
                         Some(Arc::new(disk_graph))
                     } else {
                         None
@@ -3804,12 +4395,14 @@ impl CodeIndex {
                 files.len(),
                 on_progress,
                 started,
+                diag,
             );
             return g;
         }
     }
 
     /// Incremental reconcile against already-known unit paths (no tree walk).
+    #[allow(dead_code)]
     fn reconcile_known_files(
         &self,
         root: &Path,
@@ -3817,15 +4410,43 @@ impl CodeIndex {
         on_progress: &dyn Fn(&str),
         budget: ReparseBudget,
     ) -> Arc<CodeGraph> {
-        let started = Instant::now();
+        self.reconcile_known_files_with_diag(
+            root,
+            focus,
+            on_progress,
+            budget,
+            Instant::now(),
+            ReconcileDiagnostics::default(),
+        )
+    }
+
+    fn reconcile_known_files_with_diag(
+        &self,
+        root: &Path,
+        focus: Option<&Path>,
+        on_progress: &dyn Fn(&str),
+        budget: ReparseBudget,
+        started: Instant,
+        mut diag: ReconcileDiagnostics,
+    ) -> Arc<CodeGraph> {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         if guard.building {
+            let t_wait = Instant::now();
             guard = self.cv.wait(guard).unwrap();
+            diag.wait_building_ms += duration_ms_u64(t_wait.elapsed());
             if guard.root.as_deref() == Some(root) {
                 if let Some(g) = guard.graph.clone() {
+                    let elapsed = started.elapsed();
+                    diag.total_ms = duration_ms_u64(elapsed);
+                    let kept_hint = guard.units.len();
+                    if let Some(stats) = guard.last_stats.as_mut() {
+                        stats.diagnostics = Some(diag.clone());
+                    }
+                    drop(guard);
+                    diag.maybe_log_slow_hit(root, "wait_hit_slow", kept_hint, elapsed);
                     return g;
                 }
             }
@@ -3842,12 +4463,22 @@ impl CodeIndex {
         drop(guard);
 
         rekey_units(&mut units);
+        let purged_ext = strip_out_of_root_units(root, &mut units, None);
+        let t_ign = Instant::now();
         let ignore_policy = IgnorePolicy::load_deep(root);
+        if diag.ignore_load_ms == 0 {
+            diag.ignore_load_ms = duration_ms_u64(t_ign.elapsed());
+        }
+
+        let t_restat = Instant::now();
         let (mut walked, missing) = restat_known_units(&units, focus, Some(&ignore_policy));
+        diag.restat_ms = duration_ms_u64(t_restat.elapsed());
+
         for p in &missing {
             units.remove(p);
         }
-        let newcomers = discover_new_files(root, &units, focus, &ignore_policy);
+        let (newcomers, ds) = discover_new_files_timed(root, &units, focus, &ignore_policy, budget);
+        diag.apply_discover(&ds);
         if !newcomers.is_empty() {
             on_progress(&format!(
                 "Code graph: discovered {} new sibling file(s).",
@@ -3856,8 +4487,14 @@ impl CodeIndex {
             walked.extend(newcomers);
         }
         let mut sync = sync_units(&mut units, &walked, on_progress, budget, focus, root);
-        sync.removed += missing.len();
-        sync.deleted_paths.extend(missing);
+        let changed_set: HashSet<&PathBuf> = sync.changed_paths.iter().collect();
+        let truly_deleted: Vec<PathBuf> = missing
+            .into_iter()
+            .chain(purged_ext)
+            .filter(|p| !changed_set.contains(p))
+            .collect();
+        sync.removed += truly_deleted.len();
+        sync.deleted_paths.extend(truly_deleted);
         if sync.reparsed == 0 && sync.removed == 0 {
             sync.changed_paths.clear();
         }
@@ -3871,6 +4508,7 @@ impl CodeIndex {
             walked.len(),
             on_progress,
             started,
+            diag,
         )
     }
 
@@ -3884,6 +4522,7 @@ impl CodeIndex {
         walked_len: usize,
         on_progress: &dyn Fn(&str),
         started: Instant,
+        mut diag: ReconcileDiagnostics,
     ) -> Arc<CodeGraph> {
         let UnitSync {
             reparsed,
@@ -3892,7 +4531,10 @@ impl CodeIndex {
             changed_paths,
             deleted_paths,
             units_flushed,
+            sync_timings,
         } = sync;
+        diag.apply_sync(&sync_timings);
+
         // If we already have a live graph, NEVER recompose all call edges.
         // Reparsing 2223 files used to still rebuild 38万 symbols — that is why
         // a "partial" increment cost the same as a full index.
@@ -3904,6 +4546,7 @@ impl CodeIndex {
         // parse already flushed large dirty sets; this covers the small-set
         // path and any leftover deletes.
         let mut save_dur = Duration::ZERO;
+        let t_save_units = Instant::now();
         if (reparsed > 0 || removed > 0) && !units_flushed {
             let t_save = Instant::now();
             if kept == 0 {
@@ -3915,6 +4558,7 @@ impl CodeIndex {
         } else if (reparsed > 0 || removed > 0) && units_flushed && !deleted_paths.is_empty() {
             persist_paths(root, &units, &[], &deleted_paths);
         }
+        diag.save_units_ms = duration_ms_u64(t_save_units.elapsed());
 
         let t_compose = Instant::now();
         let mut compose_dur = Duration::ZERO;
@@ -3922,15 +4566,172 @@ impl CodeIndex {
             on_progress(&format!(
                 "Code graph: incremental patch - reparsed {reparsed}, removed {removed}, kept {kept}."
             ));
+            let t_clone = Instant::now();
             let mut g = prev_graph.expect("can_patch => graph").as_ref().clone();
+            diag.graph_clone_ms = duration_ms_u64(t_clone.elapsed());
+
+            let t_patch = Instant::now();
+            let mut patch_remove_dur = Duration::ZERO;
+            let mut patch_add_dur = Duration::ZERO;
+            let mut patch_resolve_dur = Duration::ZERO;
+            let mut patch_calls_total = 0usize;
+            let mut patch_edges_total = 0usize;
+            let mut slow_patches: Vec<SlowPatchStat> = Vec::new();
+
             for p in &deleted_paths {
+                let tr = Instant::now();
                 g.remove_file(p);
+                patch_remove_dur += tr.elapsed();
             }
-            for path in &changed_paths {
-                if let Some(unit) = units.get(path) {
-                    patch_graph_with_unit(&mut g, path, unit, root);
+            if changed_paths.len() <= 1 {
+                for path in &changed_paths {
+                    if let Some(unit) = units.get(path) {
+                        let m = patch_graph_with_unit_timed(&mut g, path, unit, root);
+                        patch_remove_dur += m.remove;
+                        patch_add_dur += m.add;
+                        patch_resolve_dur += m.resolve;
+                        patch_calls_total += m.calls;
+                        patch_edges_total += m.edges_added;
+                        slow_patches.push(SlowPatchStat {
+                            path: path.clone(),
+                            nodes: m.nodes,
+                            calls: m.calls,
+                            edges_added: m.edges_added,
+                            remove_ms: duration_ms_u64(m.remove),
+                            add_ms: duration_ms_u64(m.add),
+                            resolve_ms: duration_ms_u64(m.resolve),
+                            total_ms: duration_ms_u64(m.total),
+                        });
+                        slow_patches.sort_by(|a, b| b.total_ms.cmp(&a.total_ms));
+                        slow_patches.truncate(5);
+                    }
                 }
+            } else {
+                // 批量增量修改先完成删改节点入图，再用 Rayon 并行解析跨文件调用边，速度提升数倍。
+                let mut per_file_prep: Vec<(PathBuf, usize, usize, Duration, Duration)> =
+                    Vec::with_capacity(changed_paths.len());
+                for path in &changed_paths {
+                    if let Some(unit) = units.get(path) {
+                        let norm_path = normalize_index_path(path);
+                        let t_rem = Instant::now();
+                        g.remove_file(&norm_path);
+                        let rem_dur = t_rem.elapsed();
+                        patch_remove_dur += rem_dur;
+
+                        let t_add = Instant::now();
+                        for n in &unit.nodes {
+                            g.add_symbol(n.clone());
+                        }
+                        g.file_mtimes
+                            .insert(norm_path, (unit.mtime_ns / 1_000_000_000) as u64);
+                        let add_dur = t_add.elapsed();
+                        patch_add_dur += add_dur;
+
+                        per_file_prep.push((
+                            path.clone(),
+                            unit.nodes.len(),
+                            unit.calls.len(),
+                            rem_dur,
+                            add_dur,
+                        ));
+                    }
+                }
+
+                let t_resolve_all = Instant::now();
+                let resolved_batches: Vec<(
+                    PathBuf,
+                    usize,
+                    usize,
+                    Duration,
+                    Duration,
+                    Duration,
+                    Vec<(SymbolId, Edge)>,
+                )> = per_file_prep
+                    .into_par_iter()
+                    .filter_map(|(path, nodes_len, calls_len, rem_dur, add_dur)| {
+                        let unit = units.get(&path)?;
+                        let norm_path = normalize_index_path(&path);
+                        let t_res = Instant::now();
+                        let ctx = ResolveContext::new(&norm_path, root);
+                        let mut edges = Vec::with_capacity(unit.calls.len());
+                        for rc in &unit.calls {
+                            let caller =
+                                CodeGraph::make_id(&norm_path, &rc.caller_name, rc.caller_line);
+                            if g.node(caller).is_none() {
+                                continue;
+                            }
+                            if let Some(callee) = resolve_callee_with_ctx(&g, &rc.callee_name, &ctx)
+                            {
+                                edges.push((
+                                    caller,
+                                    Edge {
+                                        to: callee,
+                                        kind: EdgeKind::Calls,
+                                        line: rc.line,
+                                    },
+                                ));
+                            }
+                        }
+                        Some((
+                            path,
+                            nodes_len,
+                            calls_len,
+                            rem_dur,
+                            add_dur,
+                            t_res.elapsed(),
+                            edges,
+                        ))
+                    })
+                    .collect();
+
+                for (path, nodes_len, calls_len, rem_dur, add_dur, res_dur, edges) in
+                    resolved_batches
+                {
+                    let edges_len = edges.len();
+                    patch_calls_total += calls_len;
+                    patch_edges_total += edges_len;
+                    for (caller, edge) in edges {
+                        g.add_edge(caller, edge);
+                    }
+                    let total_dur = rem_dur + add_dur + res_dur;
+                    slow_patches.push(SlowPatchStat {
+                        path,
+                        nodes: nodes_len,
+                        calls: calls_len,
+                        edges_added: edges_len,
+                        remove_ms: duration_ms_u64(rem_dur),
+                        add_ms: duration_ms_u64(add_dur),
+                        resolve_ms: duration_ms_u64(res_dur),
+                        total_ms: duration_ms_u64(total_dur),
+                    });
+                }
+                patch_resolve_dur = t_resolve_all.elapsed();
+                slow_patches.sort_by(|a, b| b.total_ms.cmp(&a.total_ms));
+                slow_patches.truncate(5);
             }
+            diag.graph_patch_ms = duration_ms_u64(t_patch.elapsed());
+            diag.graph_patch_remove_ms = duration_ms_u64(patch_remove_dur);
+            diag.graph_patch_add_ms = duration_ms_u64(patch_add_dur);
+            diag.graph_patch_resolve_ms = duration_ms_u64(patch_resolve_dur);
+            diag.graph_patch_calls = patch_calls_total;
+            diag.graph_patch_edges = patch_edges_total;
+            diag.slow_patch_files = slow_patches
+                .into_iter()
+                .filter(|s| s.total_ms > 0)
+                .map(|s| {
+                    serde_json::json!({
+                        "file": path_for_display(&s.path),
+                        "nodes": s.nodes,
+                        "calls": s.calls,
+                        "edges": s.edges_added,
+                        "remove_ms": s.remove_ms,
+                        "add_ms": s.add_ms,
+                        "resolve_ms": s.resolve_ms,
+                        "total_ms": s.total_ms,
+                    })
+                })
+                .collect();
+
             compose_dur = t_compose.elapsed();
             Arc::new(g)
         } else if need_compose {
@@ -3952,6 +4753,7 @@ impl CodeIndex {
             }
             let res = Arc::new(compose_graph(root, &mut units, on_progress));
             compose_dur = t_compose.elapsed();
+            diag.compose_ms = duration_ms_u64(compose_dur);
             res
         } else {
             prev_graph.expect("need_compose false => graph present")
@@ -3960,6 +4762,7 @@ impl CodeIndex {
         // Units are already on disk. The graph blob is a cold-start shortcut
         // written only after a full compose — never on a 1-file incremental
         // patch (serializing the whole CodeGraph is the multi-second stall).
+        let t_meta = Instant::now();
         if reparsed > 0 || removed > 0 {
             on_progress(&format!(
                 "Code graph: ready ({} symbols, {} files; reparsed {}, removed {}, kept {}).",
@@ -3994,10 +4797,13 @@ impl CodeIndex {
                 ));
             }
         }
+        diag.save_meta_ms = duration_ms_u64(t_meta.elapsed());
 
         let reparsed_files = changed_paths;
         // Time spent from `started` up to graph composition is the parse & scan phase
         let parse_dur = started.elapsed().saturating_sub(compose_dur);
+        diag.total_ms = duration_ms_u64(started.elapsed());
+
         let stats = RefreshStats {
             reparsed,
             removed,
@@ -4010,6 +4816,7 @@ impl CodeIndex {
                 compose_graph: compose_dur,
                 save_disk: save_dur,
             },
+            diagnostics: Some(diag.clone()),
         };
         let kind = if cache_hit {
             "hit"
@@ -4035,6 +4842,7 @@ impl CodeIndex {
                 "files": units.len(),
                 "walked": walked_len,
                 "derived_invalidated": need_compose && !can_patch,
+                "diagnostics": diag.to_json(),
             }),
         );
 
@@ -5825,6 +6633,232 @@ public class OrderController
         assert!(
             paths.iter().any(|p| p.ends_with("sub/sub_code.py")),
             "sub/sub_code.py must be collected even if /sub/ is gitignored in root: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn incremental_refresh_writes_phase_diagnostics_to_jsonl() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("lib.rs");
+        std::fs::write(&file, "pub fn callee() {}\npub fn caller() { callee(); }\n").unwrap();
+        init_workspace_index(d.path(), false, &|_| {}).expect("init");
+
+        // 触发增量路径：修改文件内容确保 mtime 与长度都发生变化
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &file,
+            "pub fn callee() {}\npub fn caller() { callee(); callee(); }\n",
+        )
+        .unwrap();
+
+        let idx = CodeIndex::new();
+        let _g = idx.get(d.path());
+        let stats = idx.last_stats(d.path()).expect("last_stats");
+        assert_eq!(stats.reparsed, 1);
+        let diag = stats.diagnostics.as_ref().expect("diagnostics");
+        assert!(diag.parse_threads >= 1);
+        assert!(diag.graph_patch_calls >= 2);
+        assert!(diag.discover_indexed_dirs >= 1);
+
+        let log_dir = crate::codeintel::index_log::log_dir(d.path());
+        let log_file = std::fs::read_dir(&log_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .next()
+            .expect("jsonl log written");
+        let body = std::fs::read_to_string(log_file).unwrap();
+        let last_line = body.lines().last().expect("log line");
+        let v: serde_json::Value = serde_json::from_str(last_line).expect("valid json");
+        let phases = &v["diagnostics"]["phases"];
+        assert!(phases["restat_ms"].is_u64());
+        assert!(phases["discover_ms"].is_u64());
+        assert!(phases["parse_wall_ms"].is_u64());
+        assert!(phases["graph_clone_ms"].is_u64());
+        assert!(phases["graph_patch_ms"].is_u64());
+        assert!(phases["save_units_ms"].is_u64());
+        assert!(phases["save_meta_ms"].is_u64());
+    }
+
+    #[test]
+    fn update_single_file_rejects_paths_outside_workspace_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        let outside = parent.path().join("other_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(repo.join("main.rs"), "pub fn in_repo() {}\n").unwrap();
+        let ext_file = outside.join("leak.rs");
+        std::fs::write(&ext_file, "pub fn external_leak_sym() {}\n").unwrap();
+
+        let idx = CodeIndex::new();
+        let _ = idx.build(&repo);
+        assert!(
+            !idx.update_single_file(&ext_file, Some("pub fn external_leak_sym() {}\n")),
+            "仓外路径编辑严禁写入当前仓库图谱"
+        );
+        let g = idx.get(&repo);
+        assert!(g.find_by_name("external_leak_sym").is_empty());
+        assert!(!g.find_by_name("in_repo").is_empty());
+    }
+
+    #[test]
+    fn discover_root_focus_does_not_walk_parent_workspace_siblings() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        let sibling = parent.path().join("sibling_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(repo.join("lib.rs"), "pub fn repo_root_fn() {}\n").unwrap();
+        for i in 0..25 {
+            std::fs::write(
+                sibling.join(format!("sib_{i}.rs")),
+                format!("pub fn sib_fn_{i}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        init_workspace_index(&repo, false, &|_| {}).expect("init");
+
+        // 模拟 `code_explore(path: ".")` 传入 `focus = Some(&repo)`：绝不能回退扫描 `repo.parent()`
+        let idx = CodeIndex::new();
+        let g = idx.get_scoped(&repo, Some(&repo));
+        assert!(!g.find_by_name("repo_root_fn").is_empty());
+        assert!(g.find_by_name("sib_fn_0").is_empty());
+        let stats = idx.last_stats(&repo).expect("last_stats");
+        let diag = stats.diagnostics.as_ref().expect("diagnostics");
+        assert_eq!(
+            diag.discover_fallback_dirs, 0,
+            "focus == root 时不应向外扫描父目录兄弟工程: {diag:?}"
+        );
+        assert_eq!(diag.discover_fallback_files, 0);
+    }
+
+    #[test]
+    fn disk_load_purges_out_of_root_units_and_graph_symbols() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(repo.join("keep.rs"), "pub fn keep_sym() {}\n").unwrap();
+        let ext_file = normalize_index_path(&outside.join("polluted.rs"));
+        std::fs::write(&ext_file, "pub fn stale_external_sym() {}\n").unwrap();
+
+        init_workspace_index(&repo, false, &|_| {}).expect("init");
+        {
+            let db = crate::codeintel::index_db::IndexDb::open_shared(&repo).unwrap();
+            let fp = db.get_walk_fp().unwrap_or(0);
+            let mut graph = db.load_graph().expect("graph");
+            let ext_id = CodeGraph::make_id(&ext_file, "stale_external_sym", 1);
+            let ext_node = SymbolNode {
+                id: ext_id,
+                name: "stale_external_sym".into(),
+                kind: SymbolKind::Function,
+                visibility: Visibility::Public,
+                file: ext_file.clone(),
+                start_line: 1,
+                end_line: 1,
+                ..Default::default()
+            };
+            graph.add_symbol(ext_node.clone());
+            graph.file_mtimes.insert(ext_file.clone(), 1);
+            let ext_unit = FileUnit {
+                mtime_ns: 1,
+                len: 30,
+                nodes: vec![ext_node],
+                calls: Vec::new(),
+                parse_failed: false,
+            };
+            db.sync_incremental(fp, &[(ext_file.clone(), ext_unit)], &[], &graph)
+                .expect("inject polluted external unit");
+        }
+        crate::codeintel::index_db::IndexDb::drop_shared(&repo);
+
+        let idx = CodeIndex::new();
+        let g = idx.get(&repo);
+        assert!(!g.find_by_name("keep_sym").is_empty());
+        assert!(
+            g.find_by_name("stale_external_sym").is_empty(),
+            "加载磁盘缓存时必须自动剔除仓外残留符号"
+        );
+        let db = crate::codeintel::index_db::IndexDb::open_shared(&repo).unwrap();
+        let persisted_units = db.load_units();
+        assert!(
+            !persisted_units.contains_key(&ext_file),
+            "SQLite 中历史污染的仓外记录必须被持久清理"
+        );
+        let persisted_graph = db.load_graph().expect("cleaned graph");
+        assert!(persisted_graph
+            .find_by_name("stale_external_sym")
+            .is_empty());
+    }
+
+    #[test]
+    fn query_discover_early_stops_on_large_dir_and_init_ingests_all() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("root.rs"), "pub fn root_entry() {}\n").unwrap();
+        init_workspace_index(d.path(), false, &|_| {}).expect("init");
+
+        // 新建包含 25 个源码文件（>16）的未索引子目录
+        let large_mod = d.path().join("new_large_mod");
+        std::fs::create_dir_all(&large_mod).unwrap();
+        for i in 0..25 {
+            std::fs::write(
+                large_mod.join(format!("m{i:02}.rs")),
+                format!("pub fn large_mod_fn_{i:02}() {{}}\n"),
+            )
+            .unwrap();
+        }
+
+        // 查询期应在计满 17 后立刻早停跳过
+        let idx = CodeIndex::new();
+        let g_query = idx.get(d.path());
+        assert!(g_query.find_by_name("large_mod_fn_00").is_empty());
+        let diag = idx
+            .last_stats(d.path())
+            .and_then(|s| s.diagnostics)
+            .expect("diagnostics");
+        assert_eq!(diag.discover_fallback_dirs, 1);
+        assert_eq!(
+            diag.discover_fallback_files,
+            UNINDEXED_SIBLING_FILE_LIMIT + 1,
+            "查询期早停应在计数超过 16（即第 17 个文件）后立刻中断遍历: {diag:?}"
+        );
+
+        // 显式 `jeikcode init`（即使不带 --force）应放开仓内新目录并完整收录这 25 个文件
+        let report = init_workspace_index(d.path(), false, &|_| {}).expect("incremental init");
+        assert_eq!(report.reparsed, 25);
+        let idx2 = CodeIndex::new();
+        let g_after = idx2.get(d.path());
+        assert!(!g_after.find_by_name("large_mod_fn_24").is_empty());
+    }
+
+    #[test]
+    fn batch_parallel_graph_patch_resolves_cross_file_calls_both_directions() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.rs");
+        let b = d.path().join("b.rs");
+        std::fs::write(&a, "pub fn fn_a() {}\n").unwrap();
+        std::fs::write(&b, "pub fn fn_b() {}\n").unwrap();
+        init_workspace_index(d.path(), false, &|_| {}).expect("init");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&a, "pub fn fn_a() { crate::b::fn_b(); }\n").unwrap();
+        std::fs::write(&b, "pub fn fn_b() { crate::a::fn_a(); }\n").unwrap();
+
+        let idx = CodeIndex::new();
+        let g = idx.get(d.path());
+        let sym_a = g.find_by_name("fn_a").into_iter().next().expect("fn_a");
+        let sym_b = g.find_by_name("fn_b").into_iter().next().expect("fn_b");
+        assert!(
+            g.callees(sym_a.id)
+                .is_some_and(|edges| edges.iter().any(|e| e.to == sym_b.id)),
+            "批量并行修补应建出 a -> b 调用边"
+        );
+        assert!(
+            g.callees(sym_b.id)
+                .is_some_and(|edges| edges.iter().any(|e| e.to == sym_a.id)),
+            "批量并行修补应建出 b -> a 调用边"
         );
     }
 }

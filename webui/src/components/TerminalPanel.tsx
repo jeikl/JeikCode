@@ -32,6 +32,13 @@ import {
   type ShellOption,
   type HostPlatform,
 } from '../lib/terminalStorage';
+import {
+  buildTerminalWsUrl,
+  createAttemptState,
+  createTerminalSyncCursor,
+  processTerminalFrame,
+  type TerminalSyncCursor,
+} from '../lib/terminalReconnect';
 
 export {
   SHELL_CONFIGS,
@@ -269,6 +276,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         layoutSync?: (immediate: boolean, force?: boolean) => void;
         lastSentCols?: number;
         lastSentRows?: number;
+        syncCursor?: TerminalSyncCursor;
       }
     >
   >(new Map());
@@ -438,7 +446,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
     }
   }, [isDark]);
 
-  // 建立或重新连接指定 Tab 的 WebSocket PTY 串流（支持休眠唤醒与意外断线自愈）
+  // 建立或重新连接指定 Tab 的 WebSocket PTY 串流（支持休眠唤醒与意外断线增量续传）
   const connectTabSocket = useCallback(
     (
       tab: TerminalTab,
@@ -449,6 +457,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         layoutSync?: (immediate: boolean, force?: boolean) => void;
         lastSentCols?: number;
         lastSentRows?: number;
+        syncCursor?: TerminalSyncCursor;
       },
       isInitial = false
     ) => {
@@ -457,6 +466,12 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         (record.ws.readyState === WebSocket.OPEN || record.ws.readyState === WebSocket.CONNECTING)
       ) {
         return;
+      }
+      if (record.ws) {
+        record.ws.onopen = null;
+        record.ws.onmessage = null;
+        record.ws.onclose = null;
+        record.ws.onerror = null;
       }
       try {
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -482,15 +497,18 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
             token = search.get('token') || '';
           } catch {}
         }
-        const wsUrl = `${protocol}//${window.location.host}/terminal/ws?id=${encodeURIComponent(tab.id)}&cwd=${encodeURIComponent(cwd || '')}&shell=${encodeURIComponent(tabShell)}&cols=${cols}&rows=${rows}${token ? `&token=${encodeURIComponent(token)}` : ''}`;
+        const syncCursor = (record.syncCursor ??= createTerminalSyncCursor());
+        const baseWsUrl = `${protocol}//${window.location.host}/terminal/ws?id=${encodeURIComponent(tab.id)}&cwd=${encodeURIComponent(cwd || '')}&shell=${encodeURIComponent(tabShell)}&cols=${cols}&rows=${rows}${token ? `&token=${encodeURIComponent(token)}` : ''}`;
+        const wsUrl = buildTerminalWsUrl(baseWsUrl, syncCursor);
         const ws = new WebSocket(wsUrl);
         record.lastSentCols = 0;
         record.lastSentRows = 0;
         record.ws = ws;
 
-        let receivedAnyData = false;
+        const attempt = createAttemptState(syncCursor, isInitial);
 
         ws.onopen = () => {
+          if (record.ws !== ws) return;
           record.layoutSync?.(true, true);
           if (isInitial) {
             const initialCmd = pendingCommandsRef.current.get(tab.id);
@@ -513,26 +531,31 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         };
 
         ws.onmessage = (event) => {
-          receivedAnyData = true;
-          // 防御性剔除 Windows ConPTY 残留的光标查询序列 (\x1b[6n / \x1b[?6n)，
-          // 彻底阻断 xterm.js 自动生成 CPR 响应（\x1b[1;1R）导致向终端敲入 1R1R。
-          const raw = event.data;
-          const clean = typeof raw === 'string' && raw.includes('\x1b[')
-            ? raw.replace(/\x1b\[\??6n/g, '')
-            : raw;
-          if (clean) {
-            record.term.write(clean);
+          if (record.ws !== ws) return;
+          const { shouldReset, output } = processTerminalFrame(event.data, syncCursor, attempt);
+          if (shouldReset) {
+            try {
+              record.term.reset();
+            } catch {}
+          }
+          if (output) {
+            record.term.write(output);
           }
         };
 
         ws.onclose = () => {
-          // 保留当前连接对象状态，等待唤醒重连
+          // 保留当前连接对象与 syncCursor 状态，等待唤醒增量重连
         };
 
         ws.onerror = () => {
-          // 兜底提示：如果未能收到 WebSocket 数据，显示就绪提示符，绝不呈现全黑死寂窗口
+          // 仅在从未收到过真实数据时显示兜底就绪提示符，避免断线重连失败时污染已有终端画面
           setTimeout(() => {
-            if (!receivedAnyData && (!record.ws || record.ws.readyState !== WebSocket.OPEN)) {
+            if (
+              record.ws === ws &&
+              !syncCursor.hasReceivedData &&
+              !attempt.receivedDataOnAttempt &&
+              ws.readyState !== WebSocket.OPEN
+            ) {
               const promptChar = tabShell.includes('powershell') ? 'PS ' : tabShell.includes('cmd') ? '' : '$ ';
               const cwdDisplay = (cwd || '.').replace(/\\/g, '/');
               record.term.write(`\r\n\x1b[32m[JeikCode Terminal - ${tabShell}]\x1b[0m\r\n${promptChar}${cwdDisplay}> `);
@@ -541,7 +564,7 @@ export function TerminalPanel({ cwd, active, onTabsCountChange }: TerminalPanelP
         };
       } catch {}
     },
-    [cwd]
+    [cwd, hostPlatform]
   );
 
   // 绑定或挂载 Terminal 实例到对应 DOM 容器，装配全套官方 Addons 并连接 WebSocket PTY 串流

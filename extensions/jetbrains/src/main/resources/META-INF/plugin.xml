@@ -6,7 +6,7 @@
   <description><![CDATA[
     JeikCode brings a local AI coding agent into JetBrains IDEs.
 
-    Use JeikCode from a dedicated tool window, editor context actions, and intentions to explain, fix, optimize, and review code while keeping the IDE workflow native. The plugin connects to a local JeikCode daemon on 127.0.0.1 by default and supports user-configured providers such as OpenAI, Claude, and Ollama through that daemon.
+    Use JeikCode from a dedicated tool window, editor context actions, and intentions to explain, fix, optimize, and review code while keeping the IDE workflow native. The plugin connects to a local JeikCode daemon on 127.0.0.1 by default and supports user-configured providers such as OpenAI, Claude, and Gemini through that daemon.
 
     Code, selected text, attached files, project metadata, provider settings, and API keys are sent only when needed to fulfill user actions and are handled by the local JeikCode daemon. See the privacy policy for details before configuring external model providers.
   ]]></description>

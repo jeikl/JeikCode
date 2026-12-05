@@ -152,6 +152,10 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("Dépassement du contexte au tour {round} (tentative {attempt}) ; compactage et nouvelle tentative").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "Le modèle actuel a rejeté l'historique de raisonnement d'un autre modèle ; filtrage des blocs incompatibles et nouvelle tentative".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "Requête rétablie après isolation du raisonnement incompatible pour ce modèle (historique d'origine conservé)".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("Délai d'inactivité du flux dépassé — reconnexion ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "Réponse tronquée : finish_reason=length".into(),
@@ -230,6 +234,58 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
             format!("arrêté : le modèle a répété le même motif d'appels d'outils pendant {rounds} tours consécutifs").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("Limite de tours atteinte ({cap}) ; exécution des outils arrêtée pour résumer l'avancement et les prochaines étapes.").into(),
+        Msg::ProviderStepType => {
+            "Type ? (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "Type ? [{current}] (chat-completions / responses / anthropic / gemini, vide pour conserver)"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "Type inconnu. Choisissez chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "Type inconnu. Choisissez chat-completions / responses / anthropic / gemini ou laissez vide."
+                .into()
+        }
+        Msg::RemoteTlsEmptyDomain => "(domaine non saisi)".into(),
+        Msg::RemoteTlsEmptyPath => "(chemin non saisi)".into(),
+        Msg::RemoteTlsLogSelfSignedInit => "[01/04] Initialisation de l'émission du certificat auto-signé LAN...".into(),
+        Msg::RemoteTlsLogSelfSignedCa { ips } => format!("[02/04] Préparation de l'AC racine locale et des SAN LAN ({ips})...").into(),
+        Msg::RemoteTlsLogSelfSignedSaved => "[03/04] Certificat serveur ECDSA P-256 émis et enregistré dans ~/.jeikcode/certs/self-signed/.".into(),
+        Msg::RemoteTlsLogSelfSignedApply => "[04/04] Certificat et clé privée vérifiés ; rechargement à chaud HTTPS...".into(),
+        Msg::RemoteTlsLogAcmeInit => "[01/05] Initialisation de l'émission du certificat Let's Encrypt...".into(),
+        Msg::RemoteTlsLogAcmeAccount { domain } => format!("[02/05] Récupération du répertoire ACME et création du compte sans e-mail ({domain})...").into(),
+        Msg::RemoteTlsLogAcmePort80 => "[03/05] Répondeur HTTP-01 temporaire démarré sur le port 80 ; attente de validation CA...".into(),
+        Msg::RemoteTlsLogAcmePort80Fallback { port, err } => format!("[03/05] Note : impossible d'ouvrir le port 80 directement ({err}) ; la validation reste possible via reverse proxy vers le port {port}...").into(),
+        Msg::RemoteTlsLogAcmeTrigger => "[03/05] Jeton HTTP-01 enregistré et validation Let's Encrypt déclenchée...".into(),
+        Msg::RemoteTlsLogAcmeCsr { domain } => format!("[04/05] Domaine validé ; envoi de la CSR et téléchargement du certificat ({domain})...").into(),
+        Msg::RemoteTlsLogAcmeApply => "[05/05] Certificat vérifié et enregistré dans ~/.jeikcode/certs/acme/ ; application HTTPS...".into(),
+        Msg::RemoteTlsLogCustomInit => "[01/03] Initialisation de l'analyse du certificat local personnalisé...".into(),
+        Msg::RemoteTlsLogCustomRead { cert, key } => format!("[02/03] Lecture et vérification du certificat PEM ({cert}) et de la clé ({key})...").into(),
+        Msg::RemoteTlsLogCustomApply { hosts } => format!("[03/03] Certificat vérifié (hôtes : {hosts}) ; rechargement à chaud HTTPS...").into(),
+        Msg::RemoteTlsLogSucceeded => "[OK] Certificat émis, vérifié et activé avec persistance.".into(),
+        Msg::RemoteTlsLogStopped => "[STOP] Émission du certificat arrêtée par l'utilisateur.".into(),
+        Msg::RemoteTlsLogRestartInterrupted => "[STOP] Redémarrage détecté ; l'émission précédente a été interrompue. Cliquez sur Réessayer.".into(),
+        Msg::RemoteTlsLogErrorLine { detail } => format!("[ERR] {detail}").into(),
+        Msg::RemoteTlsErrRestartInterrupted => "L'émission précédente a été interrompue par un redémarrage ; cliquez sur Réessayer.".into(),
+        Msg::RemoteTlsErrStopped => "Émission arrêtée. Modifiez la configuration ou cliquez sur Réessayer.".into(),
+        Msg::RemoteTlsErrNoIps => "Aucune adresse IP d'écoute détectée pour émettre le certificat auto-signé LAN.".into(),
+        Msg::RemoteTlsErrCancelled => "Annulé".into(),
+        Msg::RemoteTlsErrCustomPathsMissing => "Saisissez les chemins complets du certificat et de la clé privée avant d'afficher les liens.".into(),
+        Msg::RemoteTlsErrCustomNoHosts => "Le certificat ne contient aucun SAN ni CN ; impossible de déterminer les liens d'accès.".into(),
+        Msg::RemoteTlsErrInvalidDomain => "Saisissez un nom de domaine public valide (ex. ai.example.com), sans IP ni champ vide.".into(),
+        Msg::RemoteTlsErrAcmeTimeout { domain } => format!("Délai dépassé pour la validation HTTP-01 de {domain}. Vérifiez le DNS et l'accès au port 80.").into(),
+        Msg::RemoteTlsErrAcmeFailed { domain } => format!("Échec de validation ACME pour {domain} ; vérifiez le DNS et le port 80 puis réessayez.").into(),
+        Msg::RemoteTlsErrSavedVerify { detail } => format!("Échec de vérification du certificat enregistré : {detail}").into(),
+        Msg::RemoteTlsErrReadFile { path, detail } => format!("Échec de lecture du fichier {path} : {detail}").into(),
+        Msg::RemoteTlsErrPemInvalid { detail } => format!("PEM de certificat ou de clé invalide : {detail}").into(),
+        Msg::RemoteTlsErrAcmeRequest { detail } => format!("Erreur de requête ACME : {detail}").into(),
+        Msg::RemoteTlsErrNeedSelfSigned => "Certificat auto-signé LAN non encore généré ; cliquez sur Appliquer.".into(),
+        Msg::RemoteTlsErrMissingSelfSignedKey => "Clé privée auto-signée LAN introuvable.".into(),
+        Msg::RemoteTlsErrNoDomainConfigured => "Aucun domaine configuré.".into(),
+        Msg::RemoteTlsErrNoAcmeCert { domain } => format!("Aucun certificat Let's Encrypt émis pour {domain} ; cliquez sur Appliquer.").into(),
+        Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("Clé privée introuvable pour le domaine {domain}.").into(),
         _ => super::en::en(msg),
     }
 }

@@ -7,9 +7,9 @@
 //
 // 1. Global:  ~/.jeikcode/AGENTS.md or ~/.jeikcode/JEIKCODE.md — personal preferences
 //             across all projects
-// 2. Project: <project>/AGENTS.md (open standard), .jeikcode.md, JEIKCODE.md,
-//             CLAUDE.md, or claude.md (first match wins; CLAUDE.md/claude.md are
-//             accepted for compatibility with projects migrating from Claude Code)
+// 2. Project: <project>/AGENTS.md (open standard), .jeikcode.md, JEIKCODE.md, or
+//             CLAUDE.md (first match wins, case-insensitive across all platforms;
+//             CLAUDE.md is accepted for projects migrating from Claude Code)
 
 use std::path::{Path, PathBuf};
 
@@ -23,16 +23,77 @@ pub const GLOBAL_INSTRUCTION_FILES: [&str; 2] = ["AGENTS.md", "JEIKCODE.md"];
 
 /// Canonical PROJECT-tier instruction file names under the workspace root, highest
 /// precedence first: `AGENTS.md` (the open standard) wins, then the native JeikCode names,
-/// then the Claude Code compatibility names.
+/// then the Claude Code compatibility name. Lookup is case-insensitive across all platforms.
 ///
 /// SINGLE SOURCE OF TRUTH: shared with the ACTIVE prompt loader (see above).
-pub const PROJECT_INSTRUCTION_FILES: [&str; 5] = [
-    "AGENTS.md",
-    ".jeikcode.md",
-    "JEIKCODE.md",
-    "CLAUDE.md",
-    "claude.md",
-];
+pub const PROJECT_INSTRUCTION_FILES: [&str; 4] =
+    ["AGENTS.md", ".jeikcode.md", "JEIKCODE.md", "CLAUDE.md"];
+
+/// 在指定目录中按 `candidates` 优先级顺序查找规则文件，在 Windows / macOS / Linux
+/// 上保持一致的大小写不敏感匹配：
+/// - 同一候选名下优先匹配精确大小写，其次按实际文件名字典序返回其余大小写变体；
+/// - 先按名称筛选再检查 `is_file()`，避免对无关目录项触发额外元数据查询；
+/// - 若目录无法列出（不存在或仅可执行不可读），回退为精确路径探测。
+pub fn resolve_case_insensitive_files(dir: &Path, candidates: &[&str]) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return candidates
+            .iter()
+            .filter_map(|&name| {
+                let path = dir.join(name);
+                path.is_file().then(|| (name.to_string(), path))
+            })
+            .collect();
+    };
+    let mut dir_files: Vec<(String, PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let fname = entry.file_name().to_str()?.to_string();
+            if !candidates.iter().any(|c| fname.eq_ignore_ascii_case(c)) {
+                return None;
+            }
+            let path = entry.path();
+            path.is_file().then_some((fname, path))
+        })
+        .collect();
+    // 排序确保在区分大小写目录存在多个大小写变体时结果稳定确定，不依赖底层遍历顺序。
+    dir_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut matched = Vec::new();
+    for &candidate in candidates {
+        for (fname, path) in &dir_files {
+            if fname == candidate {
+                matched.push((fname.clone(), path.clone()));
+            }
+        }
+        for (fname, path) in &dir_files {
+            if fname != candidate && fname.eq_ignore_ascii_case(candidate) {
+                matched.push((fname.clone(), path.clone()));
+            }
+        }
+    }
+    matched
+}
+
+/// 将旧版根目录下的全局规则文件（支持大小写不敏感匹配）迁移到 `preferences/`，
+/// 若 `preferences/` 中已存在同候选名的任意大小写文件则跳过迁移。
+pub fn migrate_legacy_global_instruction_files(config_dir: &Path, prefs_dir: &Path) {
+    let existing_targets = resolve_case_insensitive_files(prefs_dir, &GLOBAL_INSTRUCTION_FILES);
+    for candidate in GLOBAL_INSTRUCTION_FILES {
+        if existing_targets
+            .iter()
+            .any(|(fname, _)| fname.eq_ignore_ascii_case(candidate))
+        {
+            continue;
+        }
+        let Some((_, legacy_path)) = resolve_case_insensitive_files(config_dir, &[candidate])
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        crate::util::migrate_legacy_file(&legacy_path, &prefs_dir.join(candidate));
+    }
+}
 
 #[derive(Debug)]
 pub struct InstructionFile {
@@ -68,23 +129,34 @@ pub struct LayeredInstructions {
 }
 
 impl LayeredInstructions {
-    /// Load both instruction tiers from disk.
+    /// Load both instruction tiers from disk using an explicit config root.
     ///
-    /// - Global:  `~/.jeikcode/AGENTS.md` → `~/.jeikcode/JEIKCODE.md`
+    /// - Global:  `<config_dir>/preferences/{AGENTS.md, JEIKCODE.md}` (migrating legacy root files)
     /// - Project: `<project_root>/AGENTS.md` (open standard), `.jeikcode.md`,
-    ///   `JEIKCODE.md`, `CLAUDE.md`, or `claude.md` (first match wins)
-    pub fn load(project_root: &Path) -> Self {
-        let config_dir = crate::config::Config::config_dir();
-        let global = GLOBAL_INSTRUCTION_FILES
-            .iter()
-            .find_map(|name| Self::try_load(&config_dir.join(name), InstructionLevel::Global));
+    ///   `JEIKCODE.md`, or `CLAUDE.md` (first match wins, case-insensitive across platforms)
+    pub fn load_with_config_dir(project_root: &Path, config_dir: &Path) -> Self {
+        let prefs_dir = crate::util::preferences_dir_in(config_dir);
+        migrate_legacy_global_instruction_files(config_dir, &prefs_dir);
+        let global = resolve_case_insensitive_files(&prefs_dir, &GLOBAL_INSTRUCTION_FILES)
+            .into_iter()
+            .find_map(|(_, path)| Self::try_load(&path, InstructionLevel::Global));
 
         // Lookup order matches the ACTIVE prompt loader (shared `PROJECT_INSTRUCTION_FILES`).
-        let project = PROJECT_INSTRUCTION_FILES
-            .iter()
-            .find_map(|name| Self::try_load(&project_root.join(name), InstructionLevel::Project));
+        let project = resolve_case_insensitive_files(project_root, &PROJECT_INSTRUCTION_FILES)
+            .into_iter()
+            .find_map(|(_, path)| Self::try_load(&path, InstructionLevel::Project));
 
         Self { global, project }
+    }
+
+    /// Load both instruction tiers from disk.
+    ///
+    /// - Global:  `~/.jeikcode/preferences/AGENTS.md` → `~/.jeikcode/preferences/JEIKCODE.md`
+    /// - Project: `<project_root>/AGENTS.md` (open standard), `.jeikcode.md`,
+    ///   `JEIKCODE.md`, or `CLAUDE.md` (first match wins, case-insensitive across platforms)
+    pub fn load(project_root: &Path) -> Self {
+        let config_dir = crate::config::Config::config_dir();
+        Self::load_with_config_dir(project_root, &config_dir)
     }
 
     fn try_load(path: &Path, level: InstructionLevel) -> Option<InstructionFile> {
@@ -130,7 +202,8 @@ impl LayeredInstructions {
             InstructionStatusLine::new(
                 InstructionLevel::Global,
                 self.global.as_ref(),
-                crate::config::Config::config_dir().join(GLOBAL_INSTRUCTION_FILES[0]),
+                crate::util::preferences_dir_in(&crate::config::Config::config_dir())
+                    .join(GLOBAL_INSTRUCTION_FILES[0]),
             ),
             InstructionStatusLine::new(
                 InstructionLevel::Project,
@@ -246,6 +319,28 @@ mod tests {
             .project
             .expect("claude.md should be loaded as project tier");
         assert!(project.content.contains("lowercase claude"));
+    }
+
+    #[test]
+    fn lowercase_and_mixed_case_rule_files_load_case_insensitively() {
+        let home = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("agents.md"), "global lowercase agents").unwrap();
+        fs::write(proj.path().join("agents.md"), "project lowercase agents").unwrap();
+
+        let instructions = LayeredInstructions::load_with_config_dir(proj.path(), home.path());
+        let global = instructions.global.expect("global agents.md loaded");
+        assert!(global.content.contains("global lowercase agents"));
+        let project = instructions.project.expect("project agents.md loaded");
+        assert!(project.content.contains("project lowercase agents"));
+        assert!(project.path.ends_with("agents.md"));
+
+        // 单数 agent.md 不应被误加载
+        let singular_proj = tempfile::tempdir().unwrap();
+        fs::write(singular_proj.path().join("agent.md"), "singular agent").unwrap();
+        let singular_loaded =
+            LayeredInstructions::load_with_config_dir(singular_proj.path(), home.path());
+        assert!(singular_loaded.project.is_none());
     }
 
     #[test]
@@ -400,5 +495,21 @@ mod tests {
         assert!(merged.contains("Only project rules"));
         assert!(!merged.contains("GLOBAL"));
         assert!(!merged.contains("USER"));
+    }
+
+    #[test]
+    fn global_tier_migrates_to_preferences_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        fs::write(home.path().join("AGENTS.md"), "global pref").unwrap();
+
+        let loaded = LayeredInstructions::load_with_config_dir(proj.path(), home.path());
+        let g = loaded.global.expect("global tier loaded");
+        assert!(
+            g.path.ends_with("preferences/AGENTS.md") || g.path.ends_with("preferences\\AGENTS.md")
+        );
+        assert_eq!(g.content, "global pref");
+        assert!(!home.path().join("AGENTS.md").exists());
+        assert!(home.path().join("preferences/AGENTS.md").is_file());
     }
 }

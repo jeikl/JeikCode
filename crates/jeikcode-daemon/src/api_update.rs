@@ -60,7 +60,7 @@ pub struct UpdateCheckQuery {
 /// Query strings come from multiple clients: the WebUI sends `summary=1`,
 /// while API clients may send `true`. Accept both without making the endpoint
 /// return 400 for a valid boolean intent.
-fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+pub(crate) fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -1533,7 +1533,10 @@ pub struct ApplyDiffsRequest {
 }
 
 /// POST /api/config/apply-diffs
-pub async fn apply_diffs(Json(req): Json<ApplyDiffsRequest>) -> impl IntoResponse {
+pub async fn apply_diffs(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    Json(req): Json<ApplyDiffsRequest>,
+) -> impl IntoResponse {
     let home = Config::config_dir();
     let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
 
@@ -1553,8 +1556,41 @@ pub async fn apply_diffs(Json(req): Json<ApplyDiffsRequest>) -> impl IntoRespons
         })
         .collect();
 
+    let mut prompts_touched = false;
+    let mut mcp_touched = false;
+    let mut skills_touched = false;
+    for it in &selected_items {
+        if !it.selected {
+            continue;
+        }
+        let rel = it.relative_path.replace('\\', "/");
+        if rel.starts_with("prompts/") || rel.starts_with("preferences/") || rel == "user-wrap.md" {
+            prompts_touched = true;
+        } else if rel == "mcp.json" {
+            mcp_touched = true;
+        } else if rel.starts_with("skills/") {
+            skills_touched = true;
+        }
+    }
+
     let applied_count = apply_selected_diffs(selected_items);
     let _ = set_last_seen_version(&home, &current_ver);
+
+    if applied_count > 0 {
+        if prompts_touched {
+            crate::publish_global(crate::GlobalWireEvent::PromptsChanged {
+                scope: "global".to_string(),
+                working_dir: None,
+            });
+        }
+        if mcp_touched || skills_touched {
+            let _ = crate::reload_mcp_and_live_runtime(&state, mcp_touched, None).await;
+            crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
+                working_dir: None,
+            });
+        }
+        crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+    }
 
     Json(serde_json::json!({
         "success": true,

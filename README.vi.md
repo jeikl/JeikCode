@@ -47,7 +47,7 @@
 - ⚡ **Prompt tối giản 9k và kỷ luật cao**: tránh prompt hệ thống phình 30–50k token. Một lượt tiêu chuẩn chỉ dùng ~9–11k token, dành tối đa ngữ cảnh cho mã nguồn; quy tắc được nạp lại nóng;
 - 📱 **Quy trình đa nền tảng và agent thống nhất**: TUI terminal, WebUI hiện đại, ứng dụng Tauri, daemon nền và router/gateway OpenWrt (x86_64 / aarch64). Trải nghiệm nhất quán trên Windows, macOS, Linux và OpenWrt;
 - 🔒 **Bảo vệ nguyên tử kiểu Git**: ranh giới chỉnh sửa đồng thời nghiêm ngặt loại bỏ ghi bẩn. Hoạt động ổn định với cả mô hình mạnh và nhẹ, kèm undo và điểm khôi phục một chạm;
-- 🔄 **Hỗ trợ gốc 5 giao thức**: `OpenAI Chat`, `OpenAI Responses`, `Anthropic Claude`, `Google Gemini` và `Ollama`, tách biệt hoàn toàn tài khoản và mô hình;
+- 🔄 **Hỗ trợ gốc 4 giao thức**: `OpenAI Chat`, `OpenAI Responses`, `Anthropic Claude` và `Google Gemini`, tách biệt hoàn toàn tài khoản và mô hình;
 - 🧩 **Gateway ba giao thức và hệ sinh thái mở**: cung cấp endpoint máy chủ tương thích OpenAI, Anthropic và Gemini, cho phép OpenClaw hoặc plugin dịch kết nối dễ dàng;
 - 🚀 **Lặp nhanh và review linh hoạt**: Issue và PR cộng đồng được review, merge với tốc độ cao, kèm các bản beta nhanh.
 

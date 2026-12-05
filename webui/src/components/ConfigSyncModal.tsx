@@ -1,5 +1,7 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
+import { createPortal } from 'preact/compat';
 import { applyUpgradeDiffs, dismissUpgradeDiffs, ConfigDiffItem } from '../api';
+import { DiffViewer } from './DiffViewer';
 import { useT } from '../settings';
 
 interface ConfigSyncModalProps {
@@ -18,6 +20,19 @@ export function ConfigSyncModal({ diffs, onDone, onSkip }: ConfigSyncModalProps)
     return initial;
   });
   const [submitting, setSubmitting] = useState(false);
+  const [previewDiffItem, setPreviewDiffItem] = useState<ConfigDiffItem | null>(null);
+
+  useEffect(() => {
+    if (!previewDiffItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setPreviewDiffItem(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [previewDiffItem]);
 
   const selectedCount = Object.values(selectedMap).filter(Boolean).length;
   const allSelected = selectedCount === diffs.length;
@@ -127,8 +142,22 @@ export function ConfigSyncModal({ diffs, onDone, onSkip }: ConfigSyncModalProps)
                       <span class="config-sync-item-path">
                         {item.relative_path}
                       </span>
-                      <span class={`config-sync-kind-badge ${kindBadgeClass}`}>
-                        {kindBadgeText}
+                      <span class="config-sync-item-badges">
+                        {item.kind !== 'obsolete' && item.unified_diff && (
+                          <button
+                            type="button"
+                            class="config-sync-view-diff-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPreviewDiffItem(item);
+                            }}
+                          >
+                            {t('configSync.viewDiff')}
+                          </button>
+                        )}
+                        <span class={`config-sync-kind-badge ${kindBadgeClass}`}>
+                          {kindBadgeText}
+                        </span>
                       </span>
                     </div>
                     <div class="config-sync-item-desc">
@@ -160,6 +189,44 @@ export function ConfigSyncModal({ diffs, onDone, onSkip }: ConfigSyncModalProps)
           </button>
         </div>
       </div>
+
+      {previewDiffItem &&
+        createPortal(
+          <div
+            class="modal-overlay config-sync-diff-overlay"
+            style={{ zIndex: 100080 }}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setPreviewDiffItem(null);
+            }}
+          >
+            <div
+              class="modal-card config-sync-diff-modal-card"
+              role="dialog"
+              aria-modal="true"
+              aria-label={previewDiffItem.relative_path}
+            >
+              <div class="modal-header">
+                <h3>{previewDiffItem.relative_path}</h3>
+                <button
+                  type="button"
+                  class="modal-close-btn"
+                  onClick={() => setPreviewDiffItem(null)}
+                  aria-label={t('preview.close')}
+                >
+                  ✕
+                </button>
+              </div>
+              <div class="config-sync-diff-body">
+                <DiffViewer
+                  diffText={previewDiffItem.unified_diff || ''}
+                  filePath={previewDiffItem.relative_path}
+                  commitMessage={previewDiffItem.description}
+                />
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

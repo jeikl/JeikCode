@@ -615,7 +615,9 @@ fn render_full_transcript(span: &[Message]) -> String {
     for (index, message) in span.iter().enumerate() {
         if message.is_compaction_turn_start() {
             let preview: String = message
-                .text
+                .display_text
+                .as_deref()
+                .unwrap_or(&message.text)
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -2491,6 +2493,8 @@ Dependencies verified.
             opaque: Some("SIGNATURE_PAYLOAD".into()),
             provider: Some("anthropic".into()),
             id: None,
+            raw_item: None,
+            rejected_for: Vec::new(),
         }];
         let span = vec![
             Message::user("please fix the build"),

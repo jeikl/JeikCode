@@ -62,7 +62,6 @@ fn default_host_for_vendor(vendor: &str) -> Option<String> {
     match vendor {
         "claude" => Some("api.anthropic.com".into()),
         "openai" => Some("api.openai.com".into()),
-        "ollama" => Some("localhost".into()),
         _ => None,
     }
 }
@@ -706,10 +705,6 @@ mod resolve_host_tests {
         assert_eq!(
             resolve_provider_host("openai", None),
             Some("api.openai.com".into())
-        );
-        assert_eq!(
-            resolve_provider_host("ollama", None),
-            Some("localhost".into())
         );
     }
 

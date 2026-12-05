@@ -130,9 +130,12 @@ fn restore_terminal_if_tui() {
 /// remains a TUI picker convenience only; it must never override cwd.
 fn resolve_working_dir(cli_dir: Option<PathBuf>) -> PathBuf {
     if let Some(d) = cli_dir {
-        std::fs::canonicalize(&d).unwrap_or(d)
+        jeikcode_capabilities::pathnorm::canonicalize(&d)
+            .unwrap_or_else(|_| jeikcode_capabilities::pathnorm::strip_verbatim_path(&d))
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        std::env::current_dir()
+            .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(&p))
+            .unwrap_or_else(|_| PathBuf::from("."))
     }
 }
 
@@ -141,7 +144,7 @@ fn resolve_serve_workdir(dir: Option<PathBuf>) -> Result<PathBuf, String> {
     if !path.is_dir() {
         return Err(format!("not a directory: {}", path.display()));
     }
-    Ok(std::fs::canonicalize(&path).unwrap_or(path))
+    Ok(jeikcode_capabilities::pathnorm::canonicalize(&path).unwrap_or(path))
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -2452,18 +2455,17 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 return Ok(0);
             }
             Commands::SyncConfig { auto } => {
-                if let Some(home) = dirs::home_dir().map(|h| h.join(".jeikcode")) {
-                    let diffs = jeikcode::config_sync::scan_jeikcode_config_diffs(&home);
-                    if auto {
-                        let _ = jeikcode::config_sync::apply_selected_diffs(diffs);
-                    } else if !diffs.is_empty() {
-                        let _ = jeikcode::config_sync::prompt_interactive_config_sync(diffs);
-                    }
-                    let _ = jeikcode::config_sync::set_last_seen_version(
-                        &home,
-                        env!("CARGO_PKG_VERSION"),
-                    );
+                let home = jeikcode_config::Config::config_dir();
+                let diffs = jeikcode::config_sync::scan_jeikcode_config_diffs(&home);
+                if auto {
+                    let _ = jeikcode::config_sync::apply_selected_diffs(diffs);
+                } else if !diffs.is_empty() {
+                    let _ = jeikcode::config_sync::prompt_interactive_config_sync(diffs);
                 }
+                let _ = jeikcode::config_sync::set_last_seen_version(
+                    &home,
+                    &format!("v{}", env!("CARGO_PKG_VERSION")),
+                );
                 return Ok(0);
             }
             other => {
@@ -3090,9 +3092,8 @@ fn redirect_stderr_to_log_file() {
 
 /// The persistent tracing log path: `<config_dir>/logs/jeikcode.log`. Pure so the
 /// join rule is unit-testable; the config dir is resolved by `Config::config_dir()`
-/// (which is `JEIKCODE_HOME`- AND sudo-aware via `real_home_dir`), so the log lands
-/// next to config/sessions instead of diverging under `sudo` — plain `dirs::home_dir()`
-/// there points at root's home, where the user would never find the log.
+/// (the single effective-user rule, `JEIKCODE_HOME` first), so the log always lands
+/// next to config/sessions.
 #[cfg(test)]
 fn jeikcode_log_path(config_dir: std::path::PathBuf) -> std::path::PathBuf {
     jeikcode_daemon::logging::process_log_path(&config_dir, "jeikcode.log")
@@ -3914,7 +3915,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let path = if global {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                jeikcode_capabilities::mcp::resolve_project_mcp_path(&base)
             };
             let program = command
                 .first()
@@ -3958,6 +3959,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
                 args.len(),
                 if trust { ", trusted" } else { "" }
             );
+            notify_daemon_config_reload();
             Ok(())
         }
         Commands::Mcp(McpCli::AddHttp {
@@ -3972,7 +3974,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let path = if global {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                jeikcode_capabilities::mcp::resolve_project_mcp_path(&base)
             };
             let mut header_map = std::collections::BTreeMap::new();
             for h in headers {
@@ -4017,6 +4019,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
                 url,
                 if trust { ", trusted" } else { "" }
             );
+            notify_daemon_config_reload();
             Ok(())
         }
         Commands::Mcp(McpCli::AddGithubOauth { name, global, dir }) => {
@@ -4024,7 +4027,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let path = if global {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                jeikcode_capabilities::mcp::resolve_project_mcp_path(&base)
             };
             merge_http_oauth_mcp_server_into_json_file(
                 &path,
@@ -4037,6 +4040,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
                 name,
                 path.display()
             );
+            notify_daemon_config_reload();
             Ok(())
         }
         Commands::Mcp(McpCli::Remove { name, global, dir }) => {
@@ -4044,11 +4048,12 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let path = if global {
                 Config::config_dir().join("mcp.json")
             } else {
-                base.join(".mcp.json")
+                jeikcode_capabilities::mcp::resolve_project_mcp_path(&base)
             };
             let removed = remove_mcp_server_from_json_file(&path, &name)?;
             if removed {
                 println!("  Removed MCP server {:?} from {}", name, path.display());
+                notify_daemon_config_reload();
             } else {
                 println!(
                     "  MCP server {:?} was not found in {}",
@@ -5063,18 +5068,17 @@ async fn run_upgrade_cli(
 
                 if spawned.is_err() {
                     // Fallback to in-process sync if spawning new binary fails
-                    if let Some(home) = dirs::home_dir().map(|h| h.join(".jeikcode")) {
-                        let diffs = jeikcode::config_sync::scan_jeikcode_config_diffs(&home);
-                        if yes {
-                            let _ = jeikcode::config_sync::apply_selected_diffs(diffs);
-                        } else if !diffs.is_empty() {
-                            let _ = jeikcode::config_sync::prompt_interactive_config_sync(diffs);
-                        }
-                        let _ = jeikcode::config_sync::set_last_seen_version(
-                            &home,
-                            env!("CARGO_PKG_VERSION"),
-                        );
+                    let home = jeikcode_config::Config::config_dir();
+                    let diffs = jeikcode::config_sync::scan_jeikcode_config_diffs(&home);
+                    if yes {
+                        let _ = jeikcode::config_sync::apply_selected_diffs(diffs);
+                    } else if !diffs.is_empty() {
+                        let _ = jeikcode::config_sync::prompt_interactive_config_sync(diffs);
                     }
+                    let _ = jeikcode::config_sync::set_last_seen_version(
+                        &home,
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    );
                 }
             }
             // CLI path never spawns a rollback via this channel and the

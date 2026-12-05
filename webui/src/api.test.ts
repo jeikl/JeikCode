@@ -970,4 +970,152 @@ test('pickDirectoryWithFallback prevents re-entrant opens and only falls back on
   });
   assert.equal(errorFallback, 1);
   assert.equal(inFlightRef.current, false);
+
+  // 4. 服务端原生选择器不可用（无 GUI / SSH 会话 / 缺少弹窗工具）时自动回退到网页版浏览器
+  let unavailableFallback = 0;
+  let unavailablePicked: string | null = null;
+  await pickDirectoryWithFallback({
+    isLoopback: true,
+    inFlightRef,
+    onPicked: (p) => { unavailablePicked = p; },
+    onFallback: () => { unavailableFallback += 1; },
+    pickNative: async () => ({ path: null, canceled: false, unavailable: true }),
+  });
+  assert.equal(unavailableFallback, 1);
+  assert.equal(unavailablePicked, null);
+  assert.equal(inFlightRef.current, false);
+});
+
+test('listDir throws backend error message on non-ok response', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ success: false, error: 'Directory not found' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+
+  try {
+    const { listDir } = await import('./api.ts');
+    await assert.rejects(() => listDir('~/missing-dir'), /Directory not found/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('revealInFileExplorerWithFallback falls back on remote hosts and SSH unavailable responses', async () => {
+  const { revealInFileExplorerWithFallback, revealInFileExplorer } = await import('./api.ts');
+
+  // 1. 远端主机访问：不调用后端 /fs/reveal，直接走预览回退
+  let remoteFallback = 0;
+  let revealCalls = 0;
+  await revealInFileExplorerWithFallback({
+    isLoopback: false,
+    path: '/workspace/app.ts',
+    onFallback: () => { remoteFallback += 1; },
+    reveal: async () => {
+      revealCalls += 1;
+      return { success: true };
+    },
+  });
+  assert.equal(remoteFallback, 1);
+  assert.equal(revealCalls, 0);
+
+  // 2. 本机回环但后端返回 unavailable（如 SSH 隧道 / 无图形环境）：回退预览
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ success: false, unavailable: true, error: 'shell_open_unavailable' }), {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+    })) as typeof fetch;
+  let sshFallback = 0;
+  let errorCalls = 0;
+  try {
+    await revealInFileExplorerWithFallback({
+      isLoopback: true,
+      path: '/workspace/app.ts',
+      onFallback: () => { sshFallback += 1; },
+      onError: () => { errorCalls += 1; },
+      reveal: revealInFileExplorer,
+    });
+    assert.equal(sshFallback, 1);
+    assert.equal(errorCalls, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. 本机可用时触发 onRevealed
+  let revealed = 0;
+  await revealInFileExplorerWithFallback({
+    isLoopback: true,
+    path: '/workspace/app.ts',
+    onRevealed: () => { revealed += 1; },
+    onFallback: () => { sshFallback += 1; },
+    reveal: async () => ({ success: true, is_dir: false }),
+  });
+  assert.equal(revealed, 1);
+  assert.equal(sshFallback, 1);
+});
+
+
+test('user input transports images in flat and batch responses', async () => {
+  const bodies: any[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response('{"accepted":true}', { status: 200 });
+  }) as typeof fetch;
+  try {
+    const { postChatUserInput, postLiveUserInput } = await import('./api.ts');
+    const image = { media_type: 'image/png', data: 'QUJD' };
+    await postChatUserInput('session-1', { request_id: 1, declined: false, selected: [], text: 'look', images: [image] });
+    await postLiveUserInput({ request_id: 2, responses: [
+      { declined: false, selected: [], text: null, images: [image] },
+      { declined: false, selected: [], text: 'text only' },
+    ] });
+    assert.deepEqual(bodies[0].images, [image]);
+    assert.deepEqual(bodies[1].responses[0].images, [image]);
+    assert.equal(bodies[1].responses[1].images, undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('getSkills and getCommands forward clean working_dir query params', async () => {
+  const urls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: RequestInfo | URL) => {
+    urls.push(String(url));
+    return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    const { getSkills, getCommands } = await import('./api.ts');
+    await getSkills('\\\\?\\E:\\code\\proj-b');
+    await getCommands('\\\\?\\E:\\code\\proj-b');
+    await getSkills();
+    assert.equal(urls[0], '/skills?working_dir=E%3A%5Ccode%5Cproj-b');
+    assert.equal(urls[1], '/commands?working_dir=E%3A%5Ccode%5Cproj-b');
+    assert.equal(urls[2], '/skills');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('getDesktopSettings fallback defaults process_display_mode to key_details without overriding server value', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response('down', { status: 503 })) as typeof fetch;
+    const { getDesktopSettings } = await import('./api.ts');
+    const fallback = await getDesktopSettings();
+    assert.equal(fallback.process_display_mode, 'key_details');
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ close_action: 'tray', process_display_mode: 'full' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    const preserved = await getDesktopSettings();
+    assert.equal(preserved.process_display_mode, 'full');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

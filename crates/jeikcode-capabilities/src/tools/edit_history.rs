@@ -253,7 +253,8 @@ static RECENT_MODIFIED_FILES: LazyLock<Mutex<VecDeque<PathBuf>>> =
     LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 fn canonical_or_self(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    crate::pathnorm::canonicalize(path)
+        .unwrap_or_else(|_| crate::pathnorm::strip_verbatim_path(path))
 }
 
 /// Record a version snapshot for `path` under the selected policy.

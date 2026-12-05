@@ -78,7 +78,7 @@ impl BackgroundLogWriter {
     }
 
     pub fn path_display(&self) -> String {
-        self.path.to_string_lossy().replace('\\', "/")
+        crate::pathnorm::to_display(&self.path)
     }
 
     /// Append a chunk of stdout/stderr data to the log file.

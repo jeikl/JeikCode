@@ -1,0 +1,195 @@
+name: Build Desktop Installers
+description: Build and stage Tauri desktop installers using the CLI binary built on the current runner.
+
+inputs:
+  cli_path:
+    description: Path to the compiled CLI binary on this runner
+    required: true
+  runner_os:
+    description: Runner label (used for desktop Rust cache key parity)
+    required: true
+  bundles:
+    description: Comma-separated Tauri bundle targets
+    required: true
+  rust_target:
+    description: Optional Rust target triple for cross-compilation
+    required: false
+    default: ""
+  mac_arch:
+    description: Optional macOS arch suffix for updater tarballs
+    required: false
+    default: ""
+  rust_channel:
+    description: Pinned Rust toolchain channel
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux WebKit
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf pkg-config libsoup-3.0-dev javascriptcoregtk-4.1 libjavascriptcoregtk-4.1-dev zsync
+
+    - name: Add Rust target for desktop
+      if: inputs.rust_target != ''
+      shell: bash
+      run: rustup target add --toolchain "${{ inputs.rust_channel }}" "${{ inputs.rust_target }}"
+
+    - name: Desktop Rust Cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: desktop/src-tauri
+        key: desktop-${{ inputs.runner_os }}-${{ inputs.rust_target || 'default' }}
+        shared-key: "desktop-${{ inputs.runner_os }}-${{ inputs.rust_target || 'default' }}"
+        save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+    - name: Setup Node.js for desktop
+      uses: actions/setup-node@v4
+      with:
+        node-version-file: .node-version
+        cache: npm
+        cache-dependency-path: desktop/package-lock.json
+
+    - name: Stage CLI into the desktop bundle
+      shell: bash
+      run: |
+        mkdir -p desktop/src-tauri/resources
+        CLI_SRC="${{ inputs.cli_path }}"
+        if [[ ! -f "$CLI_SRC" ]]; then
+          echo "Missing CLI binary at $CLI_SRC" >&2
+          exit 1
+        fi
+        if [[ "${{ runner.os }}" == "Windows" ]]; then
+          cp "$CLI_SRC" desktop/src-tauri/resources/jeikcode.exe
+        else
+          cp "$CLI_SRC" desktop/src-tauri/resources/jeikcode
+          chmod +x desktop/src-tauri/resources/jeikcode || true
+        fi
+
+    - name: Sync desktop version and updater config from the tag
+      shell: bash
+      env:
+        VER: ${{ github.ref_name }}
+      run: |
+        if command -v python3 >/dev/null; then PY=python3; else PY=python; fi
+        "$PY" - <<'PY'
+        import json, os, pathlib, re
+        ver = os.environ["VER"]
+        if ver.startswith("v"):
+            ver = ver[1:]
+        conf = pathlib.Path("desktop/src-tauri/tauri.conf.json")
+        data = json.loads(conf.read_text())
+        data["version"] = ver
+
+        has_priv = bool(os.environ.get("TAURI_SIGNING_PRIVATE_KEY", "").strip())
+        pub_env = os.environ.get("TAURI_SIGNING_PUBLIC_KEY", "").strip()
+        if pub_env:
+            data.setdefault("plugins", {}).setdefault("updater", {})["pubkey"] = pub_env
+        has_pub = bool(data.get("plugins", {}).get("updater", {}).get("pubkey", "").strip())
+        data.setdefault("bundle", {})["createUpdaterArtifacts"] = bool(has_priv and has_pub)
+
+        conf.write_text(json.dumps(data, indent=2) + "\n")
+        cargo = pathlib.Path("desktop/src-tauri/Cargo.toml")
+        text = cargo.read_text()
+        text = re.sub(r'(?m)^version = ".*"', f'version = "{ver}"', text, count=1)
+        cargo.write_text(text)
+        PY
+
+    - name: Build desktop installers
+      shell: bash
+      working-directory: desktop
+      env:
+        LDAI_UPDATE_INFORMATION: "gh-releases-zsync|${{ github.repository_owner }}|JeikCode|latest|JeikCode.Desktop_*_amd64.AppImage.zsync"
+        UPDATE_INFORMATION: "gh-releases-zsync|${{ github.repository_owner }}|JeikCode|latest|JeikCode.Desktop_*_amd64.AppImage.zsync"
+      run: |
+        npm ci
+        if [[ -n "${{ inputs.rust_target }}" ]]; then
+          npm run tauri build -- --bundles "${{ inputs.bundles }}" --target "${{ inputs.rust_target }}"
+        else
+          npm run tauri build -- --bundles "${{ inputs.bundles }}"
+        fi
+
+    - name: Rename macOS updater bundles for architecture
+      if: inputs.mac_arch != ''
+      shell: bash
+      run: |
+        shopt -s nullglob
+        for tar_gz in desktop/src-tauri/target/*/release/bundle/macos/*.app.tar.gz; do
+          dir="$(dirname "$tar_gz")"
+          new_tar="${dir}/JeikCode.Desktop_${{ inputs.mac_arch }}.app.tar.gz"
+          mv -f "$tar_gz" "$new_tar"
+          if [[ -f "${tar_gz}.sig" ]]; then
+            mv -f "${tar_gz}.sig" "${new_tar}.sig"
+          fi
+        done
+
+    - name: Embed AppImage update info, generate zsync, and re-sign
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        REPO: ${{ github.repository }}
+        TAG: ${{ github.ref_name }}
+      run: |
+        chmod +x scripts/embed-appimage-update-info.sh
+        scripts/embed-appimage-update-info.sh
+        if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+          VER="${TAG#v}"
+          node -e '
+          const fs = require("fs");
+          const path = require("path");
+          const { execSync } = require("child_process");
+          function scan(dir) {
+            if (!fs.existsSync(dir)) return;
+            const bundleAppImageRoot = `${path.sep}release${path.sep}bundle${path.sep}appimage${path.sep}`;
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) scan(full);
+              else if (entry.isFile() && entry.name.endsWith(".AppImage") && full.includes(bundleAppImageRoot)) {
+                const sig = full + ".sig";
+                if (fs.existsSync(sig)) fs.unlinkSync(sig);
+                execSync(`npx --prefix desktop tauri signer sign --app-version "${process.env.VER}" "${full}"`, { stdio: "inherit" });
+              }
+            }
+          }
+          scan(path.resolve("desktop/src-tauri/target"));
+          '
+        fi
+
+    - name: Stage normalized desktop release files
+      shell: bash
+      run: |
+        node -e '
+        const fs = require("fs");
+        const path = require("path");
+        const outDir = path.resolve("desktop-release-files");
+        fs.rmSync(outDir, { recursive: true, force: true });
+        fs.mkdirSync(outDir, { recursive: true });
+
+        function scan(dir) {
+          if (!fs.existsSync(dir)) return;
+          // 只收集 Tauri 安装包输出目录，绝不能把 target/release/build/** 里的
+          // Rust build-script 可执行文件、裸的 app/sidecar 二进制当成发布资产。
+          const bundleRoot = `${path.sep}release${path.sep}bundle${path.sep}`;
+          for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+              scan(full);
+            } else if (entry.isFile() && full.includes(bundleRoot)) {
+              const name = entry.name;
+              const match = name.endsWith(".exe") || name.endsWith(".sig") ||
+                            name.endsWith(".dmg") || name.endsWith(".app.tar.gz") ||
+                            name.endsWith(".deb") || name.endsWith(".AppImage") ||
+                            name.endsWith(".zsync");
+              if (match) {
+                const clean = name.replace(/ /g, ".");
+                fs.copyFileSync(full, path.join(outDir, clean));
+              }
+            }
+          }
+        }
+        scan(path.resolve("desktop/src-tauri/target"));
+        '
+        ls -la desktop-release-files

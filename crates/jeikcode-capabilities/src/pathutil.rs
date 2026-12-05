@@ -245,52 +245,13 @@ fn tilde_rest(raw: &str) -> Option<&str> {
     })
 }
 
-/// The user's real home directory, resolving `SUDO_USER` first (so `jeikcode`
-/// launched under `sudo` still finds the invoking user's home, not root's).
-/// Falls back to `dirs::home_dir()`. Ported from `core::tool::real_home_dir`
-/// for the `plugin` feature (installer `~` expansion).
+/// The user's real home directory — the **effective** user's, delegated to the
+/// single workspace-wide rule in [`jeikcode_config::util::real_home_dir`] (never
+/// `SUDO_USER`). Kept as a thin alias for the `plugin` feature's installer `~`
+/// expansion so that path can never drift from `Config::config_dir()` again.
 #[cfg(feature = "plugin")]
 pub fn real_home_dir() -> Option<PathBuf> {
-    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        if let Some(home) = get_user_home(&sudo_user) {
-            return Some(home);
-        }
-    }
-    dirs::home_dir()
-}
-
-/// Look up a user's home via `getpwnam_r` (Unix). Returns `None` off-Unix.
-#[cfg(all(feature = "plugin", unix))]
-fn get_user_home(username: &str) -> Option<PathBuf> {
-    use std::ffi::CString;
-    use std::ptr;
-
-    let username_c = CString::new(username).ok()?;
-    // SAFETY: getpwnam_r is the thread-safe passwd lookup; buffers are sized and owned here.
-    unsafe {
-        let mut pwd: libc::passwd = std::mem::zeroed();
-        let mut buf = vec![0u8; 4096];
-        let mut result: *mut libc::passwd = ptr::null_mut();
-        let ret = libc::getpwnam_r(
-            username_c.as_ptr(),
-            &mut pwd,
-            buf.as_mut_ptr() as *mut libc::c_char,
-            buf.len(),
-            &mut result,
-        );
-        if ret == 0 && !result.is_null() {
-            let home = std::ffi::CStr::from_ptr(pwd.pw_dir)
-                .to_string_lossy()
-                .into_owned();
-            return Some(PathBuf::from(home));
-        }
-    }
-    None
-}
-
-#[cfg(all(feature = "plugin", not(unix)))]
-fn get_user_home(_username: &str) -> Option<PathBuf> {
-    None
+    jeikcode_config::util::real_home_dir()
 }
 
 #[cfg(test)]
@@ -375,13 +336,13 @@ mod tests {
 
     #[cfg(feature = "plugin")]
     #[test]
-    fn real_home_dir_without_sudo_matches_dirs_home() {
-        // In the normal (non-sudo) test process there is no SUDO_USER, so real_home_dir
-        // must equal dirs::home_dir(). (We do not mutate SUDO_USER — env is process-global
-        // and would race other tests.)
-        if std::env::var("SUDO_USER").is_err() {
-            assert_eq!(super::real_home_dir(), dirs::home_dir());
-        }
+    fn real_home_dir_delegates_to_the_shared_rule() {
+        // This alias exists ONLY to forward to the single workspace-wide rule, so
+        // assert exactly that — never a second implementation that can drift.
+        assert_eq!(
+            super::real_home_dir(),
+            jeikcode_config::util::real_home_dir()
+        );
     }
 
     fn fwd(p: &Path) -> String {

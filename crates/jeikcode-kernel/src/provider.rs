@@ -63,6 +63,7 @@ pub enum RateLimitRetryOwner {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReasoningEffort {
     Off,
+    Minimal,
     Low,
     Medium,
     High,
@@ -75,6 +76,7 @@ impl ReasoningEffort {
     pub fn as_str(&self) -> &str {
         match self {
             ReasoningEffort::Off => "off",
+            ReasoningEffort::Minimal => "minimal",
             ReasoningEffort::Low => "low",
             ReasoningEffort::Medium => "medium",
             ReasoningEffort::High => "high",
@@ -92,6 +94,7 @@ impl ReasoningEffort {
         }
         match val.to_ascii_lowercase().as_str() {
             "off" | "none" => Some(ReasoningEffort::Off),
+            "minimal" | "mini" => Some(ReasoningEffort::Minimal),
             "low" => Some(ReasoningEffort::Low),
             "medium" => Some(ReasoningEffort::Medium),
             "high" => Some(ReasoningEffort::High),
@@ -118,7 +121,30 @@ pub enum ToolChoice {
     None,
 }
 
-/// LLM backend abstraction. The turn loop never names Claude/OpenAI/Ollama — it
+/// 跨协议切入带有历史无签名工具调用的模型时（如 Gemini 3+），工具签名校验跳过哨兵模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ToolSignatureBypassMode {
+    /// 默认净载荷，不注入任何哨兵。
+    #[default]
+    None = 0,
+    /// Proto3 JSON 严格 `bytes` 字段兼容的 Base64 哨兵（`c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=`）。
+    Base64Sentinel = 1,
+    /// AI Studio / REST 兼容的明文哨兵（`skip_thought_signature_validator`）。
+    PlainSentinel = 2,
+}
+
+impl ToolSignatureBypassMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Base64Sentinel,
+            2 => Self::PlainSentinel,
+            _ => Self::None,
+        }
+    }
+}
+
+/// LLM backend abstraction. The turn loop never names a specific wire protocol — it
 /// only calls `chat_stream` once per turn and consumes the event stream.
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
@@ -131,6 +157,29 @@ pub trait LlmProvider: Send + Sync {
     /// 内核用它避免把不上线的 `reasoning` 计入 prompt 水位估算。
     fn excludes_reasoning_history(&self) -> bool {
         false
+    }
+    /// 返回当前已生效 provider 绑定的请求选项快照；静态 provider 返回 `None`，
+    /// 由 `RunningAgent::chat_options` 兜底；支持运行中热切换的包装器返回 `Some`
+    /// 以确保下一小轮同时拿到新模型的 `max_tokens`、思考档位与采样参数。
+    fn effective_chat_options(&self) -> Option<ChatOptions> {
+        None
+    }
+    /// 当前 provider 实例的稳定作用域标识（区分协议、端点身份与模型），
+    /// 用于内核按目标作用域隔离不兼容的历史思考块并在切回原端时自动恢复。
+    /// 非内置自定义提供商无需覆写即可直接使用默认 `generic:<model>` 兜底。
+    fn provider_scope(&self) -> String {
+        format!("generic:{}", self.model_name())
+    }
+    /// 当跨协议切入带历史无签名 `tool_calls` 的模型触发缺失工具签名 400 时，
+    /// 是否允许由适配器在重试帧上补充校验跳过哨兵（当前仅 Gemini 使用）。
+    fn supports_tool_signature_bypass_retry(&self) -> bool {
+        false
+    }
+    /// 设置当前会话在重发无签名历史工具调用时使用的哨兵模式（仅支持的适配器生效）。
+    fn set_tool_signature_bypass_mode(&self, _mode: ToolSignatureBypassMode) {}
+    /// 读取当前工具签名哨兵模式。
+    fn tool_signature_bypass_mode(&self) -> ToolSignatureBypassMode {
+        ToolSignatureBypassMode::None
     }
     /// Bind this provider to its owning Agent's session id, ONCE. The kernel calls
     /// this at spawn — the single point where the session id (allocated by the coding

@@ -16,6 +16,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use super::super::bilingual_nlp::{compact_ident, is_cjk, split_identifier, SearchTokens};
 use super::super::graph::{CodeGraph, SymbolId};
 use super::stats::{symbol_ascii_terms, symbol_cjk_phrases};
@@ -39,54 +41,106 @@ pub struct CandidateIndex {
 }
 
 impl CandidateIndex {
-    /// Build postings from the current graph. This is an offline/index-time
-    /// cost; query time only reads the maps. Symbols are processed sequentially
-    /// so peak memory stays bounded (the index is roughly one posting entry per
-    /// unique term per symbol).
-    pub fn build(graph: &CodeGraph) -> Self {
-        let mut index = Self {
-            cjk_bigrams: HashMap::new(),
-            ascii_terms: HashMap::new(),
-            total_symbols: graph.nodes.len(),
-        };
+    /// 单符号倒排词条插入辅助函数，供顺序构建与分片并行构建复用。
+    fn insert_symbol_postings(
+        id: SymbolId,
+        node: &super::super::graph::SymbolNode,
+        ascii_terms: &mut HashMap<String, Vec<SymbolId>>,
+        cjk_bigrams: &mut HashMap<String, Vec<SymbolId>>,
+    ) {
+        let mut seen: HashSet<String> = HashSet::new();
 
-        for (id, node) in &graph.nodes {
-            let mut seen: HashSet<String> = HashSet::new();
-
-            for term in symbol_ascii_terms(node)
-                .into_iter()
-                .take(MAX_TERMS_PER_SYMBOL)
-            {
-                if term.len() >= 2 && seen.insert(term.clone()) {
-                    index.ascii_terms.entry(term).or_default().push(*id);
-                }
+        for term in symbol_ascii_terms(node)
+            .into_iter()
+            .take(MAX_TERMS_PER_SYMBOL)
+        {
+            if term.len() >= 2 && seen.insert(term.clone()) {
+                ascii_terms.entry(term).or_default().push(id);
             }
-            let compact = compact_ident(&node.name);
-            if compact.len() >= 4 && seen.insert(compact.clone()) {
-                index.ascii_terms.entry(compact).or_default().push(*id);
-            }
-            // CamelCase/snake_case subwords are what users type ("double11",
-            // "promotion"); the full identifier alone would miss them.
-            for part in split_identifier(&node.name) {
-                let part = part.to_ascii_lowercase();
-                if part.len() >= 2 && seen.insert(part.clone()) {
-                    index.ascii_terms.entry(part).or_default().push(*id);
-                }
-            }
-
-            let mut cjk_seen: HashSet<String> = HashSet::new();
-            for phrase in symbol_cjk_phrases(node) {
-                let chars = phrase.chars().count();
-                if chars == 2 && cjk_seen.insert(phrase.clone()) {
-                    index.cjk_bigrams.entry(phrase).or_default().push(*id);
-                    if cjk_seen.len() >= MAX_TERMS_PER_SYMBOL {
-                        break;
-                    }
-                }
+        }
+        let compact = compact_ident(&node.name);
+        if compact.len() >= 4 && seen.insert(compact.clone()) {
+            ascii_terms.entry(compact).or_default().push(id);
+        }
+        // CamelCase/snake_case subwords are what users type ("double11",
+        // "promotion"); the full identifier alone would miss them.
+        for part in split_identifier(&node.name) {
+            let part = part.to_ascii_lowercase();
+            if part.len() >= 2 && seen.insert(part.clone()) {
+                ascii_terms.entry(part).or_default().push(id);
             }
         }
 
-        index
+        let mut cjk_seen: HashSet<String> = HashSet::new();
+        for phrase in symbol_cjk_phrases(node) {
+            let chars = phrase.chars().count();
+            if chars == 2 && cjk_seen.insert(phrase.clone()) {
+                cjk_bigrams.entry(phrase).or_default().push(id);
+                if cjk_seen.len() >= MAX_TERMS_PER_SYMBOL {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Build postings from the current graph. 大图场景下按有界线程分片（<= 8 片）
+    /// 并行构建后归并，既保持峰值内存受控，又显著缩短首次/增量重建耗时。
+    pub fn build(graph: &CodeGraph) -> Self {
+        let total_symbols = graph.nodes.len();
+        if total_symbols < 1024 {
+            let mut ascii_terms = HashMap::new();
+            let mut cjk_bigrams = HashMap::new();
+            for (&id, node) in &graph.nodes {
+                Self::insert_symbol_postings(id, node, &mut ascii_terms, &mut cjk_bigrams);
+            }
+            return Self {
+                cjk_bigrams,
+                ascii_terms,
+                total_symbols,
+            };
+        }
+
+        let nodes: Vec<(SymbolId, &super::super::graph::SymbolNode)> =
+            graph.nodes.iter().map(|(&id, node)| (id, node)).collect();
+        let workers = rayon::current_num_threads().clamp(1, 8);
+        let chunk_size = nodes.len().div_ceil(workers);
+        let shards: Vec<(
+            HashMap<String, Vec<SymbolId>>,
+            HashMap<String, Vec<SymbolId>>,
+        )> = nodes
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut local_ascii = HashMap::new();
+                let mut local_cjk = HashMap::new();
+                for &(id, node) in chunk {
+                    Self::insert_symbol_postings(id, node, &mut local_ascii, &mut local_cjk);
+                }
+                (local_ascii, local_cjk)
+            })
+            .collect();
+
+        let mut ascii_terms: HashMap<String, Vec<SymbolId>> = HashMap::new();
+        let mut cjk_bigrams: HashMap<String, Vec<SymbolId>> = HashMap::new();
+        for (shard_ascii, shard_cjk) in shards {
+            for (term, ids) in shard_ascii {
+                ascii_terms
+                    .entry(term)
+                    .and_modify(|existing| existing.extend(ids.iter().copied()))
+                    .or_insert(ids);
+            }
+            for (gram, ids) in shard_cjk {
+                cjk_bigrams
+                    .entry(gram)
+                    .and_modify(|existing| existing.extend(ids.iter().copied()))
+                    .or_insert(ids);
+            }
+        }
+
+        Self {
+            cjk_bigrams,
+            ascii_terms,
+            total_symbols,
+        }
     }
 
     pub fn total_symbols(&self) -> usize {
@@ -278,5 +332,29 @@ mod tests {
         let candidates = index.candidates(&graph, &tokens, None).unwrap_or_default();
         assert!(candidates.contains(&1), "{candidates:?}");
         assert!(!candidates.contains(&2), "{candidates:?}");
+    }
+
+    #[test]
+    fn parallel_chunk_build_matches_large_graph_recall() {
+        let mut graph = CodeGraph::new();
+        for i in 1..=1200u64 {
+            graph.add_symbol(node(
+                i,
+                &format!("WorkerService{i}"),
+                "background telemetry dispatcher",
+            ));
+        }
+        graph.add_symbol(node(
+            9999,
+            "UniquePhoenixInvoiceRouter",
+            "billing settlement pipeline",
+        ));
+        let index = CandidateIndex::build(&graph);
+        assert_eq!(index.total_symbols(), 1201);
+
+        let dt = DynamicThesaurus::default();
+        let tokens = parse_bilingual_query_with_thesaurus("PhoenixInvoice", &dt);
+        let candidates = index.candidates(&graph, &tokens, None).unwrap_or_default();
+        assert!(candidates.contains(&9999), "{candidates:?}");
     }
 }

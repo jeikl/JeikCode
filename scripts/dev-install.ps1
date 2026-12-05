@@ -1,4 +1,4 @@
-# JeikCode Self — 源码开发模式系统命令安装(Windows / PowerShell)
+﻿# JeikCode Self — 源码开发模式系统命令安装(Windows / PowerShell)
 #
 # 作用: 把本仓库的 cargo 构建结果注册为系统 `jeikcode` 命令,
 #       免去每次敲全量 target\release\jeikcode.exe 路径。
@@ -57,10 +57,50 @@ Write-Host "==> installed dev wrapper: $Wrapper"
 Write-Host "    alias: $AliasWrapper"
 Write-Host "    -> $Exe"
 
+function Normalize-PathSegment([string]$Value) {
+    return [Environment]::ExpandEnvironmentVariables($Value.Trim().Trim('"')).TrimEnd('\', '/')
+}
+
+function Add-UserPathEntry([string]$Dir) {
+    $targetNorm = Normalize-PathSegment $Dir
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+    if (-not $key) { throw "Cannot open HKCU:\Environment." }
+    try {
+        $valName = ($key.GetValueNames() | Where-Object { $_ -ieq "Path" } | Select-Object -First 1)
+        $hasVal = ($null -ne $valName)
+        if (-not $hasVal) { $valName = "Path" }
+        $raw = if ($hasVal) { $key.GetValue($valName, "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } else { "" }
+        if ($null -eq $raw) { $raw = "" }
+        if ($raw -isnot [string]) { throw "HKCU:\Environment\$valName has unexpected non-string type." }
+        $kind = if ($hasVal) { $key.GetValueKind($valName) } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        if ($kind -notin @([Microsoft.Win32.RegistryValueKind]::String, [Microsoft.Win32.RegistryValueKind]::ExpandString)) {
+            throw "HKCU:\Environment\$valName has unexpected registry kind $kind."
+        }
+        $parts = @($raw -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        foreach ($p in $parts) {
+            if ((Normalize-PathSegment $p) -ieq $targetNorm) { return $false }
+        }
+        $key.SetValue($valName, ((@($Dir) + $parts) -join ';'), $kind)
+        return $true
+    } finally {
+        $key.Dispose()
+    }
+}
+
 # --- PATH ---
-$currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($currentPath -notlike "*$Prefix*") {
-    [Environment]::SetEnvironmentVariable("Path", "$Prefix;$currentPath", "User")
+if (Add-UserPathEntry $Prefix) {
+    try {
+        if (-not ("JeikCode.NativeMethods" -as [type])) {
+            Add-Type -Namespace JeikCode -Name NativeMethods -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr SendMessageTimeout(
+    System.IntPtr hWnd, uint Msg, System.UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out System.UIntPtr lpdwResult);
+'@
+        }
+        $res = [UIntPtr]::Zero
+        [void][JeikCode.NativeMethods]::SendMessageTimeout([IntPtr]0xFFFF, 0x001A, [UIntPtr]::Zero, "Environment", 2, 1000, [ref]$res)
+    } catch {}
     Write-Host "Added $Prefix to user PATH (new shells will pick it up)."
 } else {
     Write-Host "$Prefix already on user PATH."

@@ -426,6 +426,9 @@ pub struct UserInput {
     /// 调用方铸造的持久消息 id（`u-…`）。`None` = 内核自行分配。
     /// 跨端一致性依赖它：同一个提问在 wire / 磁盘 / 大纲三处必须是同一个 id。
     pub id: Option<String>,
+    /// 用户原始输入原文（在 steer / local_context / VL 预处理前保留）。
+    #[allow(dead_code)]
+    pub display_text: Option<String>,
 }
 
 impl UserInput {
@@ -435,12 +438,19 @@ impl UserInput {
             text: text.into(),
             images: Vec::new(),
             id: None,
+            display_text: None,
         }
     }
 
     /// Attach the caller-minted identity (used by `/chat` and `/chat/steer`).
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Attach explicit pre-wrap user display text.
+    pub fn with_display_text(mut self, display_text: impl Into<String>) -> Self {
+        self.display_text = Some(display_text.into());
         self
     }
 }
@@ -489,6 +499,7 @@ impl From<String> for UserInput {
             text,
             images: Vec::new(),
             id: None,
+            display_text: None,
         }
     }
 }
@@ -3497,12 +3508,16 @@ fn spawn_runtime_owner_with_optional_agent(
                         // Skip an empty-text submit (e.g. an image-only steer): it carries no
                         // new intent and must not clear a restriction the user set earlier in
                         // this turn.
+                        let explicit_input_display = input.display_text.clone();
+                        let raw_display_text = explicit_input_display
+                            .clone()
+                            .unwrap_or_else(|| input.text.clone());
                         if let Some(runtime) = resources.as_ref() {
-                            if !input.text.trim().is_empty() {
+                            if !raw_display_text.trim().is_empty() {
                                 runtime
                                     .parts
                                     .turn_execution_policy
-                                    .update_from_user_text(&input.text);
+                                    .update_from_user_text(&raw_display_text);
                             }
                         }
                         // First real user message commits a staged fresh session to
@@ -3511,11 +3526,11 @@ fn spawn_runtime_owner_with_optional_agent(
                         // title/seed never includes wrap boilerplate. Protocol
                         // `user` titles stay pinned via user_renamed.
                         let starting_new_turn = active_turn.is_none();
-                        let title_seed_text = input.text.clone();
+                        let title_seed_text = raw_display_text.clone();
                         let mut is_fresh_staged_session = false;
                         if let Some(runtime) = resources.as_mut() {
-                            let seed_input = (!input.text.trim().is_empty())
-                                .then_some(input.text.as_str());
+                            let seed_input = (!title_seed_text.trim().is_empty())
+                                .then_some(title_seed_text.as_str());
                             match runtime
                                 .parts
                                 .publish_staged_session_with_first_input(seed_input)
@@ -3667,22 +3682,34 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                             }
                         }
-                        let command = match (recovery_context, input.id.clone()) {
-                            (Some(context), _) => AgentCommand::SendMessageWithContext {
+                        let command = if explicit_input_display.is_some()
+                            || input.text != raw_display_text
+                        {
+                            AgentCommand::SendUserPrompt {
                                 text: input.text,
                                 images: input.images,
-                                context,
-                            },
-                            // 身份契约：调用方给了 id 就用增量变体，内核原样落盘。
-                            (None, Some(message_id)) => AgentCommand::SendMessageWithId {
-                                text: input.text,
-                                images: input.images,
-                                message_id,
-                            },
-                            (None, None) => AgentCommand::SendMessage {
-                                text: input.text,
-                                images: input.images,
-                            },
+                                message_id: input.id,
+                                context: recovery_context,
+                                display_text: Some(raw_display_text),
+                            }
+                        } else {
+                            match (recovery_context, input.id.clone()) {
+                                (Some(context), _) => AgentCommand::SendMessageWithContext {
+                                    text: input.text,
+                                    images: input.images,
+                                    context,
+                                },
+                                // 身份契约：调用方给了 id 就用增量变体，内核原样落盘。
+                                (None, Some(message_id)) => AgentCommand::SendMessageWithId {
+                                    text: input.text,
+                                    images: input.images,
+                                    message_id,
+                                },
+                                (None, None) => AgentCommand::SendMessage {
+                                    text: input.text,
+                                    images: input.images,
+                                },
+                            }
                         };
                         if send_agent_command(&agent, command) {
                             let _ = done.send(Ok(receipt));
@@ -4670,14 +4697,22 @@ fn spawn_runtime_owner_with_optional_agent(
                             swap.set_event_sender(tx.clone());
                         }
                         let (snapshot_hook, trace_hook) = runtime.parts.clone_attribution_hooks();
+                        let supports_vision = Arc::clone(&runtime.parts.supports_vision);
+                        let next_supports_vision = next.supports_vision;
+                        let next_chat_options = next.chat_options.clone();
                         let attr_provider = provider_name.clone();
                         let attr_model = model.clone();
                         let attr_pricing = next.pricing;
-                        let requested_at = swap.swap_pending_with_hook(
+                        let requested_at = swap.swap_pending_with_options_and_hook(
                             candidate,
                             provider_name,
                             model,
+                            Some(next_chat_options),
                             Some(Box::new(move || {
+                                supports_vision.store(
+                                    next_supports_vision,
+                                    std::sync::atomic::Ordering::Release,
+                                );
                                 if let Some(hook) = snapshot_hook {
                                     hook.set_model_attribution(
                                         &attr_provider,
@@ -5254,6 +5289,27 @@ fn spawn_runtime_owner_with_optional_agent(
                                 observed_tokens = None;
                                 snapshot_in_flight = false;
                                 let snapshot = Arc::new(truncated);
+                                // 若旧快照未固化 display_text，利用真实 working_dir 剥离包装模板与注入尾部。
+                                let undone_msg = original.messages.get(snapshot.messages.len());
+                                let effective_restored_prompt = undone_msg
+                                    .and_then(|msg| msg.display_text.clone())
+                                    .or_else(|| {
+                                        undone_msg.map(|msg| {
+                                            jeikcode_capabilities::session::user_text_for_display(
+                                                &runtime.config.working_dir,
+                                                &msg.text,
+                                            )
+                                        })
+                                    })
+                                    .unwrap_or(restored_prompt);
+                                if let Some(binding) = runtime.parts.session.as_ref() {
+                                    let _ = binding.manager.sync_display_to_snapshot(
+                                        &binding.id,
+                                        &binding.id,
+                                        original.as_ref(),
+                                        snapshot.as_ref(),
+                                    );
+                                }
                                 latest_snapshot = Some(snapshot.clone());
                                 resources = Some(runtime);
                                 controls.state.store(
@@ -5268,7 +5324,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                 let _ = done.send(Ok(UndoResult {
                                     generation: RuntimeGeneration(generation),
                                     snapshot,
-                                    restored_prompt,
+                                    restored_prompt: effective_restored_prompt,
                                     target_n,
                                     prompts_before,
                                 }));
@@ -7380,7 +7436,12 @@ fn compute_runtime_undo(
     };
     Ok(RuntimeUndoPlan {
         truncated: messages[..index].to_vec(),
-        restored_prompt: messages[index].text.clone(),
+        restored_prompt: messages[index].display_text.clone().unwrap_or_else(|| {
+            jeikcode_capabilities::session::user_text_for_display(
+                std::path::Path::new(""),
+                &messages[index].text,
+            )
+        }),
         target_n: target,
         prompts_before: available,
     })
@@ -8492,6 +8553,7 @@ mod tests {
             skip_tls_verify: false,
             ephemeral: false,
             capable_model: Some(rank),
+            compat: Default::default(),
             pricing: None,
             supports_vision: None,
             reasoning_model: None,
@@ -11283,7 +11345,8 @@ mod tests {
         ));
         assert!(matches!(
             kernel_commands.recv().await,
-            Some(AgentCommand::SendMessage { text, .. }) if text.contains("steer")
+            Some(AgentCommand::SendUserPrompt { text, display_text, .. })
+                if text.contains("steer") && display_text.as_deref() == Some("steer")
         ));
 
         kernel_events.send(AgentEvent::TurnStarted).unwrap();
@@ -11468,6 +11531,7 @@ mod tests {
                     id: None,
                     text: format!("{text}\n\n[图片识别失败]"),
                     images: Vec::new(),
+                    display_text: None,
                 },
                 Some(VisionNotice::Failed {
                     reason: "boom".into(),
@@ -11497,6 +11561,7 @@ mod tests {
                     id: None,
                     text: format!("VL[{text}]"),
                     images: Vec::new(),
+                    display_text: None,
                 },
                 Some(VisionNotice::Recognised {
                     vl_model: "vl".into(),
@@ -11529,6 +11594,7 @@ mod tests {
                     text,
                     images,
                     id: None,
+                    display_text: None,
                 },
                 None,
             )
@@ -11614,22 +11680,33 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
                 }],
+                display_text: None,
             })
             .await
             .unwrap();
 
         match kernel_commands.recv().await {
-            Some(AgentCommand::SendMessage { text, images }) => {
+            Some(AgentCommand::SendUserPrompt {
+                text,
+                images,
+                display_text,
+                ..
+            }) => {
                 assert_eq!(
                     text, "VL[look at this]",
                     "preprocessor output must reach the kernel"
+                );
+                assert_eq!(
+                    display_text.as_deref(),
+                    Some("look at this"),
+                    "display_text must stay untouched before VL preprocessing"
                 );
                 assert!(
                     images.is_empty(),
                     "images must be cleared after preprocessing"
                 );
             }
-            other => panic!("expected SendMessage, got {other:?}"),
+            other => panic!("expected SendUserPrompt, got {other:?}"),
         }
         assert!(called.load(Ordering::Acquire), "preprocessor must have run");
 
@@ -11676,6 +11753,7 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
                 }],
+                display_text: None,
             })
             .await
             .unwrap();
@@ -11739,19 +11817,25 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
                 }],
+                display_text: None,
             })
             .await
             .unwrap();
 
         // Kernel receives text-only (images cleared for the non-vision model).
         match kernel_commands.recv().await {
-            Some(AgentCommand::SendMessage { images, .. }) => {
+            Some(AgentCommand::SendUserPrompt {
+                images,
+                display_text,
+                ..
+            }) => {
                 assert!(
                     images.is_empty(),
                     "failed VL must clear images for the model"
                 );
+                assert_eq!(display_text.as_deref(), Some("look"));
             }
-            other => panic!("expected SendMessage, got {other:?}"),
+            other => panic!("expected SendUserPrompt, got {other:?}"),
         }
 
         let mut saw_failed = false;
@@ -11818,13 +11902,19 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
                 }],
+                display_text: None,
             })
             .await
             .unwrap();
         assert!(matches!(receipt2, SubmitReceipt::Steered { .. }));
 
         match kernel_commands.recv().await {
-            Some(AgentCommand::SendMessage { text, images }) => {
+            Some(AgentCommand::SendUserPrompt {
+                text,
+                images,
+                display_text,
+                ..
+            }) => {
                 assert!(
                     images.is_empty(),
                     "steer on text-only model must drop images"
@@ -11832,8 +11922,9 @@ mod tests {
                 assert!(text.contains("<user-query>\nchange to sqlite\n</user-query>"));
                 assert!(text.contains("[jeikcode-steer]"));
                 assert!(text.contains("Acknowledge and Retain by Default"));
+                assert_eq!(display_text.as_deref(), Some("change to sqlite"));
             }
-            other => panic!("expected SendMessage for steer, got {other:?}"),
+            other => panic!("expected SendUserPrompt for steer, got {other:?}"),
         }
     }
 
@@ -11891,13 +11982,19 @@ mod tests {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
                 }],
+                display_text: None,
             })
             .await
             .unwrap();
         assert!(matches!(receipt2, SubmitReceipt::Steered { .. }));
 
         match kernel_commands.recv().await {
-            Some(AgentCommand::SendMessage { text, images }) => {
+            Some(AgentCommand::SendUserPrompt {
+                text,
+                images,
+                display_text,
+                ..
+            }) => {
                 assert_eq!(
                     images.len(),
                     1,
@@ -11905,8 +12002,9 @@ mod tests {
                 );
                 assert!(text.contains("<user-query>\nlook at screenshot\n</user-query>"));
                 assert!(text.contains("[jeikcode-steer]"));
+                assert_eq!(display_text.as_deref(), Some("look at screenshot"));
             }
-            other => panic!("expected SendMessage for steer, got {other:?}"),
+            other => panic!("expected SendUserPrompt for steer, got {other:?}"),
         }
     }
 

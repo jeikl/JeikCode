@@ -204,9 +204,8 @@ pub struct CodingAgentConfig {
     ///
     /// [`ReasoningPolicy::derive`]: jeikcode_capabilities::provider::ReasoningPolicy::derive
     pub reasoning_history: Option<String>,
-    /// Provider adapter kind: `"openai"` (default, OpenAI-compatible), `"claude"`
-    /// (Anthropic Messages API), or `"ollama"`. Selects which v2 provider adapter the
-    /// builder constructs — mirrors v1's `provider_type` dispatch. Empty/unknown ⇒ openai.
+    /// Provider adapter kind (`chat-completions`, `responses`, `anthropic`, `gemini`, or
+    /// legacy aliases such as `"openai"` / `"claude"`). Empty/unknown ⇒ OpenAI-compatible.
     pub provider_type: String,
     /// Extended-thinking toggle for the Anthropic adapter (`/think on|off`). `Some(true)`
     /// ⇒ `thinking: {type:"adaptive"}` on the wire. `None`/`Some(false)` ⇒ off. (v2 uses
@@ -251,6 +250,8 @@ pub struct CodingAgentConfig {
     pub skip_tls_verify: bool,
     /// Explicit reasoning model boolean; `Some(true)` ⇒ Include, `Some(false)` ⇒ Exclude.
     pub reasoning_model: Option<bool>,
+    /// 通用协议兼容旋钮（面向无内置预设的第三方网关与自建代理）。
+    pub compat: jeikcode_config::config::provider::ProviderCompatOptions,
     /// Whether the active model should receive image bytes on the wire
     /// (OpenAI `image_url` / Anthropic base64). Resolved from config
     /// `supports_vision` + protocol defaults (see
@@ -315,6 +316,7 @@ pub struct CodingRuntimeConfig {
     pub thinking_type: Option<String>,
     pub thinking_keep: Option<String>,
     pub reasoning_model: Option<bool>,
+    pub compat: jeikcode_config::config::provider::ProviderCompatOptions,
     pub dangerously_skip_permissions: bool,
     pub interactive: bool,
     pub keep_interrupted_context: bool,
@@ -403,7 +405,7 @@ impl CodingRuntimeConfig {
             )),
             todo: config.tools.todo.clone(),
             provider_name: r.map(|r| r.selection_id.clone()).unwrap_or_default(),
-            working_dir: working_dir.to_path_buf(),
+            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(working_dir),
             context_window: r.map(|r| r.context_window as u32).unwrap_or(128_000),
             max_tokens: r.and_then(|r| r.max_tokens).map(|value| value as u32),
             mcp: true,
@@ -419,6 +421,7 @@ impl CodingRuntimeConfig {
             thinking_type: r.and_then(|r| r.thinking_type.clone()),
             thinking_keep: r.and_then(|r| r.thinking_keep.clone()),
             reasoning_model: r.and_then(|r| r.reasoning_model),
+            compat: r.map(|r| r.compat.clone()).unwrap_or_default(),
             dangerously_skip_permissions,
             interactive,
             keep_interrupted_context: config.keep_interrupted_context,
@@ -503,6 +506,7 @@ impl CodingRuntimeConfig {
         config.thinking_type = self.thinking_type.clone();
         config.thinking_keep = self.thinking_keep.clone();
         config.reasoning_model = self.reasoning_model;
+        config.compat = self.compat.clone();
         config.user_agent = self.user_agent.clone();
         config.skip_tls_verify = self.skip_tls_verify;
         config.supports_vision = self.supports_vision;
@@ -558,6 +562,7 @@ pub fn apply_provider_config(
     config.thinking_type = provider.thinking_type.clone();
     config.thinking_keep = provider.thinking_keep.clone();
     config.reasoning_model = provider.reasoning_model;
+    config.compat = provider.compat.clone();
     config.user_agent = provider.user_agent.clone();
     config.skip_tls_verify = provider.skip_tls_verify;
     config.supports_vision = provider.accepts_images();
@@ -844,7 +849,7 @@ impl CodingAgentConfig {
             model,
             preferred_language: None,
             todo: Default::default(),
-            working_dir: working_dir.into(),
+            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&working_dir.into()),
             context_window: 128_000,
             timeouts: TimeoutPolicy::production(),
             first_token_timeout_retries: 6,
@@ -874,6 +879,7 @@ impl CodingAgentConfig {
             user_agent: None,
             skip_tls_verify: false,
             reasoning_model: None,
+            compat: Default::default(),
             // Opt-in multimodal (matches resolve_supports_vision protocol default).
             // Callers that load from config overwrite this via `accepts_images()`.
             supports_vision: false,

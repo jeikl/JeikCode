@@ -49,7 +49,6 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_mode::ApprovalMode;
@@ -62,7 +61,10 @@ use jeikcode_telemetry::{CurrentContext, SessionMode};
 
 #[path = "compat_stream.rs"]
 mod compat_stream;
-use compat_stream::{apply_artifact_event, close_open_artifact_fences, CompatProjector};
+use compat_stream::{
+    apply_artifact_event, close_open_artifact_fences, format_compat_error_response,
+    CompatErrorTracker, CompatProjector, SseChunk,
+};
 
 // ─── Shared turn intake ─────────────────────────────────────────────────────
 
@@ -531,7 +533,7 @@ fn list_project_sessions(working_dir: &std::path::Path) -> Vec<(String, SessionS
         let summary = SessionSummary {
             id: entry.id.clone(),
             name: entry.name.clone(),
-            working_dir: entry.working_dir.clone(),
+            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir),
             created_at: u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000,
             updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
             message_count: entry.message_count,
@@ -644,7 +646,9 @@ pub(crate) async fn list_sessions(
                 updated: s.updated_at,
                 message_count: s.message_count,
                 project_hash,
-                working_dir: s.working_dir.display().to_string(),
+                working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&s.working_dir)
+                    .display()
+                    .to_string(),
             })
             .collect::<Vec<_>>()
     })
@@ -678,7 +682,9 @@ pub(crate) async fn get_session(State(state): State<AppState>, Path(id): Path<St
                 updated: s.updated_at,
                 message_count: s.message_count,
                 project_hash,
-                working_dir: s.working_dir.display().to_string(),
+                working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&s.working_dir)
+                    .display()
+                    .to_string(),
             })
     })
     .await
@@ -1121,6 +1127,7 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
             let _ = err_tx.send(ChatEvent::Error {
                 message: e.to_string(),
                 message_id: None,
+                event_id: None,
             });
         }
         cleanup_chats.complete(&cleanup_op).await;
@@ -1175,6 +1182,7 @@ impl HttpDisconnectGuard {
         }
     }
 
+    #[cfg(test)]
     fn armed_flag(&self) -> Arc<AtomicBool> {
         self.armed.clone()
     }
@@ -1217,6 +1225,26 @@ fn is_terminal_chat_event(event: &ChatEvent) -> bool {
     )
 }
 
+fn sse_event_from_chunk(c: SseChunk) -> Event {
+    // axum Event::data panics on `\r` after splitting on `\n`, which
+    // would abort the SSE body mid-answer and look like dropped markdown.
+    let payload = c.data.replace('\r', "");
+    let mut ev = Event::default().data(payload);
+    if let Some(name) = c.event {
+        ev = ev.event(name);
+    }
+    ev
+}
+
+enum CompatStreamState {
+    Active {
+        rx: mpsc::UnboundedReceiver<ChatEvent>,
+        projector: CompatProjector,
+        guard: HttpDisconnectGuard,
+    },
+    Done,
+}
+
 async fn stream_compat_response(
     rx: mpsc::UnboundedReceiver<ChatEvent>,
     format: WireFormat,
@@ -1227,7 +1255,7 @@ async fn stream_compat_response(
 ) -> Response {
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = now_unix();
-    let mut projector = match format {
+    let projector = match format {
         WireFormat::OpenAiChat => CompatProjector::openai_chat(id, model, created, session_key),
         WireFormat::OpenAiResponses => {
             CompatProjector::openai_responses(id, model, created, session_key)
@@ -1236,30 +1264,55 @@ async fn stream_compat_response(
     };
 
     let guard = HttpDisconnectGuard::new(cancel, active_conns);
-    let armed = guard.armed_flag();
-    let stream = UnboundedReceiverStream::new(rx).map(move |event| {
-        if is_terminal_chat_event(&event) {
-            armed.store(false, Ordering::Release);
-        }
-        let chunks = projector.project(event);
-        stream::iter(chunks.into_iter().map(|c| {
-            // axum Event::data panics on `\r` after splitting on `\n`, which
-            // would abort the SSE body mid-answer and look like dropped markdown.
-            let payload = c.data.replace('\r', "");
-            let mut ev = Event::default().data(payload);
-            if let Some(name) = c.event {
-                ev = ev.event(name);
+    let stream = stream::unfold(
+        CompatStreamState::Active {
+            rx,
+            projector,
+            guard,
+        },
+        |state| async move {
+            match state {
+                CompatStreamState::Done => None,
+                CompatStreamState::Active {
+                    mut rx,
+                    mut projector,
+                    guard,
+                } => match rx.recv().await {
+                    Some(event) => {
+                        if is_terminal_chat_event(&event) {
+                            guard.disarm();
+                        }
+                        let events: Vec<Result<Event, std::convert::Infallible>> = projector
+                            .project(event)
+                            .into_iter()
+                            .map(|c| Ok(sse_event_from_chunk(c)))
+                            .collect();
+                        Some((
+                            stream::iter(events),
+                            CompatStreamState::Active {
+                                rx,
+                                projector,
+                                guard,
+                            },
+                        ))
+                    }
+                    None => {
+                        guard.disarm();
+                        let mut events: Vec<Result<Event, std::convert::Infallible>> = projector
+                            .finish_if_closed_abruptly()
+                            .into_iter()
+                            .map(|c| Ok(sse_event_from_chunk(c)))
+                            .collect();
+                        events.push(Ok(Event::default().comment("bye")));
+                        Some((stream::iter(events), CompatStreamState::Done))
+                    }
+                },
             }
-            Ok::<_, std::convert::Infallible>(ev)
-        }))
-    });
-    let flat = stream.flatten();
-    let guarded = flat.chain(stream::once(async move {
-        guard.disarm();
-        Ok(Event::default().comment("bye"))
-    }));
+        },
+    )
+    .flatten();
 
-    Sse::new(guarded)
+    Sse::new(stream)
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
@@ -1298,7 +1351,10 @@ async fn collect_compat_response(
     let mut reasoning = String::new();
     let mut tool_trace = String::new();
     let mut session_id = String::new();
-    let mut error: Option<String> = None;
+    let mut stop_reason: Option<String> = None;
+    let mut saw_done = false;
+    let mut saw_terminal = false;
+    let mut error_tracker = CompatErrorTracker::default();
     let mut tokens = 0usize;
     let mut last_tool_is_todo = false;
     let http_guard = HttpDisconnectGuard::new(cancel, active_conns);
@@ -1307,7 +1363,9 @@ async fn collect_compat_response(
     while let Some(event) = rx.recv().await {
         if is_terminal_chat_event(&event) {
             http_guard.disarm();
+            saw_terminal = true;
         }
+        error_tracker.observe(&event);
         // Still run projector for any side effects / ordering consistency.
         let _ = projector.project(event.clone());
         match event {
@@ -1369,21 +1427,17 @@ async fn collect_compat_response(
             ChatEvent::Done {
                 tokens: t,
                 session_id: sid,
-                message,
+                stop_reason: sr,
                 ..
             } => {
                 tokens = t;
                 session_id = sid;
+                stop_reason = sr;
+                saw_done = true;
                 current_block.push_str(&close_open_artifact_fences(&mut artifact_open));
-                if let Some(m) = message {
-                    if error.is_none() {
-                        error = Some(m);
-                    }
-                }
             }
-            ChatEvent::Error { message, .. } => {
+            ChatEvent::Error { .. } => {
                 current_block.push_str(&close_open_artifact_fences(&mut artifact_open));
-                error = Some(message);
             }
             _ => {}
         }
@@ -1433,15 +1487,31 @@ async fn collect_compat_response(
         }
     };
 
-    let final_text = if let Some(err_msg) = error {
-        if !chosen_text.trim().is_empty() {
-            format!("{chosen_text}\n\n[Error / Upstream Details]\n{err_msg}")
-        } else {
-            format!("[Error / Upstream Details]\n{err_msg}")
-        }
+    let final_error = if saw_done {
+        error_tracker.resolve_on_done(stop_reason.as_deref(), !chosen_text.trim().is_empty())
+    } else if let Some(err) = error_tracker.take_recorded_error() {
+        Some(err)
+    } else if !saw_terminal && chosen_text.trim().is_empty() {
+        Some("Chat stream closed unexpectedly before completing the response.".to_string())
     } else {
-        chosen_text
+        None
     };
+
+    let final_text = match final_error.as_deref() {
+        Some(err_msg) => format_compat_error_response(&chosen_text, err_msg),
+        None => chosen_text,
+    };
+
+    let mut jeikcode_meta = json!({
+        "session_id": session_id,
+        "user": session_key,
+    });
+    if let Some(ref reason) = stop_reason {
+        jeikcode_meta["stop_reason"] = json!(reason);
+    }
+    if let Some(ref err) = final_error {
+        jeikcode_meta["error"] = json!(err);
+    }
 
     match format {
         WireFormat::OpenAiChat => {
@@ -1470,10 +1540,7 @@ async fn collect_compat_response(
                     "completion_tokens": tokens,
                     "total_tokens": tokens
                 },
-                "jeikcode": {
-                    "session_id": session_id,
-                    "user": session_key,
-                }
+                "jeikcode": jeikcode_meta
             }))
             .into_response()
         }
@@ -1504,7 +1571,7 @@ async fn collect_compat_response(
                 "status": "completed",
                 "output": output,
                 "usage": { "total_tokens": tokens },
-                "jeikcode": { "session_id": session_id, "user": session_key }
+                "jeikcode": jeikcode_meta
             }))
             .into_response()
         }
@@ -1526,7 +1593,7 @@ async fn collect_compat_response(
                 "stop_reason": "end_turn",
                 "stop_sequence": null,
                 "usage": { "input_tokens": 0, "output_tokens": tokens },
-                "jeikcode": { "session_id": session_id, "user": session_key }
+                "jeikcode": jeikcode_meta
             }))
             .into_response()
         }
@@ -1999,5 +2066,313 @@ mod tests {
         tokio::time::sleep(HTTP_DISCONNECT_CANCEL_GRACE + Duration::from_millis(50)).await;
         assert!(!token.is_cancelled());
         assert!(!armed.load(Ordering::Acquire));
+    }
+
+    const SAMPLE_RATE_LIMIT_RAW: &str = r#"{"error":{"code":null,"message":"command: You've reached your weekly usage limit for your plan. Your limit resets at 2026-12-02T10:20:24.878Z. Please wait for the window to reset or upgrade your plan to continue. (out of its allowance: not asked again before 10:20 UTC+0)","param":null,"type":"rate_limit_error"}}"#;
+
+    async fn read_response_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn read_response_text(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn collect_compat_response_rate_limit_surfaces_raw_error_and_guidance_on_all_endpoints() {
+        let expected = format!(
+            "{SAMPLE_RATE_LIMIT_RAW}\n\n{}",
+            compat_stream::COMPAT_ERROR_GUIDANCE
+        );
+        for format in [
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::Anthropic,
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(ChatEvent::RateLimited {
+                reset_at_display: String::new(),
+                reset_label: String::new(),
+                secs_until_reset: None,
+                auto_resuming: false,
+                server_message: Some(SAMPLE_RATE_LIMIT_RAW.into()),
+                message_id: None,
+                event_id: None,
+            });
+            let _ = tx.send(ChatEvent::Done {
+                tokens: 0,
+                tool_calls: 0,
+                session_id: "sess-rl".into(),
+                stop_reason: Some("rate_limited".into()),
+                message: None,
+                message_id: None,
+                explained_by_event_id: None,
+            });
+            drop(tx);
+
+            let conns = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            let resp = collect_compat_response(
+                rx,
+                format,
+                "acc/m".into(),
+                Some("u-test".into()),
+                conns,
+                CancellationToken::new(),
+            )
+            .await;
+            let body = read_response_json(resp).await;
+            let content = match format {
+                WireFormat::OpenAiChat => body
+                    .pointer("/choices/0/message/content")
+                    .and_then(|v| v.as_str())
+                    .unwrap(),
+                WireFormat::OpenAiResponses => body
+                    .pointer("/output/0/content/0/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap(),
+                WireFormat::Anthropic => body
+                    .pointer("/content/0/text")
+                    .and_then(|v| v.as_str())
+                    .unwrap(),
+            };
+            assert_eq!(content, expected, "format={format:?} body={body}");
+            assert_eq!(
+                body.pointer("/jeikcode/stop_reason")
+                    .and_then(|v| v.as_str()),
+                Some("rate_limited")
+            );
+            assert_eq!(
+                body.pointer("/jeikcode/error").and_then(|v| v.as_str()),
+                Some(SAMPLE_RATE_LIMIT_RAW)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_compat_response_handles_policy_denied_partial_error_and_abrupt_close() {
+        // 1. policy_denied（仅 SystemNotice(Error) 无 Done.message）
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(ChatEvent::SystemNotice {
+            session_id: "sess-1".into(),
+            event_id: "err-policy:1".into(),
+            part_id: "err-policy:1:1:notice".into(),
+            kind: jeikcode_kernel::event::NoticeKind::Error,
+            severity: jeikcode_kernel::event::NoticeSeverity::Error,
+            status: jeikcode_kernel::event::NoticeStatus::Settled,
+            revision: 1,
+            text: "policy denied".into(),
+            anchor_message_id: None,
+            anchor_part_id: None,
+            created_at: None,
+        });
+        let _ = tx.send(ChatEvent::Done {
+            tokens: 0,
+            tool_calls: 0,
+            session_id: "sess-1".into(),
+            stop_reason: Some("policy_denied".into()),
+            message: None,
+            message_id: None,
+            explained_by_event_id: None,
+        });
+        drop(tx);
+        let body = read_response_json(
+            collect_compat_response(
+                rx,
+                WireFormat::OpenAiChat,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body.pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str()),
+            Some(format!("policy denied\n\n{}", compat_stream::COMPAT_ERROR_GUIDANCE).as_str())
+        );
+
+        // 2. 部分输出 + Error
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let _ = tx2.send(ChatEvent::TextDelta {
+            content: "partial".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        let _ = tx2.send(ChatEvent::Error {
+            message: "upstream reset".into(),
+            message_id: None,
+            event_id: None,
+        });
+        drop(tx2);
+        let body2 = read_response_json(
+            collect_compat_response(
+                rx2,
+                WireFormat::Anthropic,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body2.pointer("/content/0/text").and_then(|v| v.as_str()),
+            Some(
+                format!(
+                    "partial\n\nupstream reset\n\n{}",
+                    compat_stream::COMPAT_ERROR_GUIDANCE
+                )
+                .as_str()
+            )
+        );
+
+        // 3. 自动重试后恢复成功不应附带报错文案
+        let (tx3, rx3) = mpsc::unbounded_channel();
+        let _ = tx3.send(ChatEvent::RateLimited {
+            reset_at_display: String::new(),
+            reset_label: String::new(),
+            secs_until_reset: Some(1),
+            auto_resuming: true,
+            server_message: None,
+            message_id: None,
+            event_id: None,
+        });
+        let _ = tx3.send(ChatEvent::TextDelta {
+            content: "连通".into(),
+            message_id: None,
+            part_id: None,
+            part_seq: None,
+            part_rev: None,
+        });
+        let _ = tx3.send(ChatEvent::Done {
+            tokens: 2,
+            tool_calls: 0,
+            session_id: "sess-ok".into(),
+            stop_reason: Some("stopped".into()),
+            message: None,
+            message_id: None,
+            explained_by_event_id: None,
+        });
+        drop(tx3);
+        let body3 = read_response_json(
+            collect_compat_response(
+                rx3,
+                WireFormat::OpenAiResponses,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body3
+                .pointer("/output/0/content/0/text")
+                .and_then(|v| v.as_str()),
+            Some("连通")
+        );
+
+        // 4. 事件流未收任何终态即关闭，绝不返回空字符串
+        let (tx4, rx4) = mpsc::unbounded_channel::<ChatEvent>();
+        drop(tx4);
+        let body4 = read_response_json(
+            collect_compat_response(
+                rx4,
+                WireFormat::OpenAiChat,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+            )
+            .await,
+        )
+        .await;
+        let text4 = body4
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert!(
+            text4.contains(compat_stream::COMPAT_ERROR_GUIDANCE),
+            "{text4}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_compat_response_surfaces_rate_limit_and_abrupt_close_over_sse() {
+        for format in [
+            WireFormat::OpenAiChat,
+            WireFormat::OpenAiResponses,
+            WireFormat::Anthropic,
+        ] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(ChatEvent::RateLimited {
+                reset_at_display: String::new(),
+                reset_label: String::new(),
+                secs_until_reset: None,
+                auto_resuming: false,
+                server_message: Some(SAMPLE_RATE_LIMIT_RAW.into()),
+                message_id: None,
+                event_id: None,
+            });
+            let _ = tx.send(ChatEvent::Done {
+                tokens: 0,
+                tool_calls: 0,
+                session_id: "sess-sse".into(),
+                stop_reason: Some("rate_limited".into()),
+                message: None,
+                message_id: None,
+                explained_by_event_id: None,
+            });
+            drop(tx);
+
+            let resp = stream_compat_response(
+                rx,
+                format,
+                "acc/m".into(),
+                Some("u-sse".into()),
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+            )
+            .await;
+            let sse = read_response_text(resp).await;
+            assert!(
+                sse.contains("rate_limit_error")
+                    && sse.contains(compat_stream::COMPAT_ERROR_GUIDANCE),
+                "format={format:?} sse={sse}"
+            );
+        }
+
+        // 流意外断开时也要把错误与引导发给 SSE 客户端
+        let (tx_drop, rx_drop) = mpsc::unbounded_channel::<ChatEvent>();
+        drop(tx_drop);
+        let sse_drop = read_response_text(
+            stream_compat_response(
+                rx_drop,
+                WireFormat::OpenAiResponses,
+                "acc/m".into(),
+                None,
+                Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+                CancellationToken::new(),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            sse_drop.contains(compat_stream::COMPAT_ERROR_GUIDANCE),
+            "{sse_drop}"
+        );
+        assert!(sse_drop.contains("response.completed"), "{sse_drop}");
     }
 }

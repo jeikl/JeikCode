@@ -132,6 +132,46 @@ mod tests {
         assert!(body.contains("code_explore"));
         assert!(body.contains("\"query\":\"foo\""));
     }
+
+    #[test]
+    fn logs_slow_cache_hit_and_skips_fast_cache_hit() {
+        let d = tempfile::tempdir().unwrap();
+        log_index_refresh(
+            d.path(),
+            true,
+            "hit",
+            Duration::from_millis(15),
+            0,
+            0,
+            10,
+            &[],
+            &[],
+            json!({}),
+        );
+        assert!(!log_dir(d.path()).exists(), "快速 cache hit 不应写日志");
+
+        log_index_refresh(
+            d.path(),
+            true,
+            "hit_slow",
+            Duration::from_millis(SLOW_CACHE_HIT_LOG_MS),
+            0,
+            0,
+            10,
+            &[],
+            &[],
+            json!({ "diagnostics": { "restat_ms": 180, "discover_ms": 70 } }),
+        );
+        let dir = log_dir(d.path());
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let body = std::fs::read_to_string(files[0].path()).unwrap();
+        assert!(body.contains("\"kind\":\"hit_slow\""));
+        assert!(body.contains("\"restat_ms\":180"));
+    }
 }
 
 fn tool_fields() -> Value {
@@ -155,6 +195,9 @@ fn paths_json(paths: &[PathBuf]) -> Value {
     })
 }
 
+/// 缓存命中且无文件变更时，仅当耗时达到该阈值才记录慢命中诊断，避免常规命中刷屏。
+pub const SLOW_CACHE_HIT_LOG_MS: u64 = 250;
+
 /// Index refresh / miss / incremental rebuild.
 pub fn log_index_refresh(
     root: &Path,
@@ -168,7 +211,11 @@ pub fn log_index_refresh(
     removed_files: &[PathBuf],
     extra: Value,
 ) {
-    if cache_hit && reparsed == 0 && removed == 0 {
+    if cache_hit
+        && reparsed == 0
+        && removed == 0
+        && (elapsed.as_millis() as u64) < SLOW_CACHE_HIT_LOG_MS
+    {
         return;
     }
     let mut ev = json!({

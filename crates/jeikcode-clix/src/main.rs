@@ -203,9 +203,7 @@ async fn review(args: ReviewArgs) -> Result<()> {
             on_stdin.join(" and ")
         );
     }
-    let repo = args
-        .repo
-        .canonicalize()
+    let repo = jeikcode_capabilities::pathnorm::canonicalize(&args.repo)
         .with_context(|| format!("repo not found: {}", args.repo.display()))?;
 
     // Two modes: a CUSTOM task (chat/explain/summary — no diff) or the built-in diff review.
@@ -355,7 +353,7 @@ async fn review(args: ReviewArgs) -> Result<()> {
         .skill_dirs
         .iter()
         .map(|d| {
-            d.canonicalize()
+            jeikcode_capabilities::pathnorm::canonicalize(d)
                 .with_context(|| format!("--skill-dir not found: {}", d.display()))
         })
         .collect::<Result<Vec<_>, _>>()?;

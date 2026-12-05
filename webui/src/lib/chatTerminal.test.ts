@@ -28,6 +28,7 @@ import {
   unpaintedReplaySuffix,
   mergeDiskWithUnpersistedTail,
   mergeAuthoritativeTail,
+  reconcileUnpersistedLocalTail,
   findCausalGap,
   shouldClearCanvasOnSwitch,
   diskCoversCanvasTail,
@@ -47,6 +48,7 @@ import {
   userTextsMatch,
   findPendingSelfEchoIndex,
   isTerminalNoticeAlreadyExplained,
+  isErrorNoticeAlreadyRenderedForCurrentTurn,
   noticeAlreadyPresentInMessages,
   filterUnpersistedLocalNotices,
   mergeUnpersistedLocalNotices,
@@ -1193,16 +1195,16 @@ test('长会话切换回来：缓存尾部的无下标 steer 与流式工具行�
   );
 });
 
-test('多语言 done 终端识别：warn-max-rounds / err-tool-loop / rl 卡片按结构化前缀抑制重复兜底卡，/loop 未发卡仍兜底', () => {
-  // 1) 中文/日文等任意语言下的 warn-max-rounds Settled 警告卡，detail 仍是英文 slug "max_rounds"
+test('多语言 done 终端识别：按精确 explainedByEventId、严格锚点与结构化枚举去重，禁用前缀/文案启发式', () => {
+  // 1) 后端显式下发不透明 `explainedByEventId`（无任何固定前缀）+ 精确锚点即可命中
   const localizedWarnMsgs = [
     {
-      id: 'warn-max-rounds:3',
-      role: 'assistant',
+      id: 'opaque-notice-3',
+      role: 'system',
       parts: [
         {
           kind: 'notice',
-          eventId: 'warn-max-rounds:3',
+          eventId: 'opaque-notice-3',
           severity: 'warning',
           status: 'settled',
           anchorMessageId: 'a-anchor-3',
@@ -1214,62 +1216,105 @@ test('多语言 done 终端识别：warn-max-rounds / err-tool-loop / rl 卡片�
   assert.equal(
     isTerminalNoticeAlreadyExplained(localizedWarnMsgs, {
       stopReason: 'max_rounds',
-      detail: 'max_rounds',
+      explainedByEventId: 'opaque-notice-3',
       noticeAnchor: 'a-anchor-3',
     }),
     true,
   );
-  // 锚点属于旧回合时不得误抑制当前新锚点的兜底提示
+  // 锚点不匹配时，即使 eventId 相同也绝不误抑制新锚点的兜底提示
   assert.equal(
     isTerminalNoticeAlreadyExplained(localizedWarnMsgs, {
       stopReason: 'max_rounds',
-      detail: 'max_rounds',
+      explainedByEventId: 'opaque-notice-3',
       noticeAnchor: 'a-anchor-4',
     }),
     false,
   );
-
-  // 2) err-tool-loop Warning 卡同样抑制 ToolLoopDetected 的红色兜底重复卡
+  // 独立 system 通知缺少 anchorMessageId 时，面对带明确 noticeAnchor 的终态必须 fail-closed（不空锚点放行）
   assert.equal(
     isTerminalNoticeAlreadyExplained(
       [
         {
-          id: 'err-tool-loop:2',
-          role: 'assistant',
+          id: 'unanchored-err',
+          role: 'system',
           parts: [
             {
               kind: 'notice',
-              eventId: 'err-tool-loop:2',
-              severity: 'warning',
+              eventId: 'unanchored-err',
+              severity: 'error',
               status: 'settled',
-              text: 'ツールループを検出しました',
+              text: 'HTTP 400: context_length_exceeded',
             },
           ],
         },
       ],
-      { stopReason: 'tool_loop_detected', detail: 'tool_loop_detected' },
+      {
+        stopReason: 'provider_error',
+        noticeAnchor: 'a-anchor-5',
+      },
     ),
-    true,
+    false,
   );
 
-  // 3) rate_limited 卡片已存在时抑制重复兜底
+  // 2) 不依赖前缀匹配：未下发 explainedByEventId 的 warning 不会靠 `err-tool-loop:` 前缀猜中；
+  //    一旦后端下发精确 explainedByEventId，即可跨全语种精确去重。
+  const toolLoopWarn = [
+    {
+      id: 'err-tool-loop:2',
+      role: 'system',
+      parts: [
+        {
+          kind: 'notice',
+          eventId: 'err-tool-loop:2',
+          severity: 'warning',
+          status: 'settled',
+          anchorMessageId: 'a-loop-2',
+          text: 'ツールループを検出しました',
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    isTerminalNoticeAlreadyExplained(toolLoopWarn, {
+      stopReason: 'tool_loop_detected',
+      explainedByEventId: 'err-tool-loop:2',
+      noticeAnchor: 'a-loop-2',
+    }),
+    true,
+  );
+  assert.equal(
+    isTerminalNoticeAlreadyExplained(toolLoopWarn, {
+      stopReason: 'tool_loop_detected',
+      noticeAnchor: 'a-loop-2',
+    }),
+    false,
+  );
+
+  // 3) rate_limited 卡片已存在时抑制重复兜底（校验严格锚点）
   assert.equal(
     isTerminalNoticeAlreadyExplained(
       [
         {
-          id: 'rl:5',
+          id: 'a-rl-5',
           role: 'assistant',
-          parts: [{ kind: 'rate_limited', text: '限流中', eventId: 'rl:5:r1' }],
+          parts: [
+            {
+              kind: 'rate_limited',
+              text: '限流中',
+              eventId: 'rl:5:r1',
+              anchorMessageId: 'a-rl-5',
+            },
+          ],
         },
       ],
-      { stopReason: 'rate_limited', detail: 'rate_limited' },
+      { stopReason: 'rate_limited', explainedByEventId: 'rl:5:r1', noticeAnchor: 'a-rl-5' },
     ),
     true,
   );
 
   // 4) /loop 或 /goal 未发射 SystemNotice 触限停机：仍允许 chat.incomplete 兜底提示
   assert.equal(
-    isTerminalNoticeAlreadyExplained([], { stopReason: 'max_rounds', detail: 'max_rounds' }),
+    isTerminalNoticeAlreadyExplained([], { stopReason: 'max_rounds', noticeAnchor: 'a-6' }),
     false,
   );
 });
@@ -1409,5 +1454,135 @@ test('mergeUnpersistedLocalNotices 按锚点就位并丢弃窗口外历史通知
     ['u-14', 'a-14-msg', 'compact:epoch:16', 'a-14-tail', 'compact:local:current'],
   );
 });
+
+test('旧会话历史轮次的错误通知不得吞掉当前新回合的报错或未完成提示 (#106)', () => {
+  const msgs = [
+    { id: 'u-1', role: 'user', parts: [{ kind: 'text', text: '历史提问' }] },
+    {
+      id: 'err-old-1',
+      role: 'system',
+      parts: [
+        {
+          kind: 'notice',
+          eventId: 'err-old:1',
+          severity: 'error',
+          status: 'settled',
+          // 旧版无 anchorMessageId 的历史错误，或相同报错文本
+          text: 'HTTP 400: context_length_exceeded',
+        },
+      ],
+    },
+    { id: 'u-2', role: 'user', parts: [{ kind: 'text', text: '这个可以卸载吗?' }] },
+  ];
+
+  // 新回合 u-2 尚未渲染任何错误卡：绝不能因为 u-1 历史存在旧错误就把新报错静默屏蔽
+  assert.equal(
+    isErrorNoticeAlreadyRenderedForCurrentTurn(msgs, {
+      eventId: 'err-open:2:r1',
+      anchor: 'u-2',
+    }),
+    false,
+  );
+  assert.equal(
+    isTerminalNoticeAlreadyExplained(msgs, {
+      stopReason: 'provider_error',
+      explainedByEventId: 'err-open:2:r1',
+      noticeAnchor: 'u-2',
+    }),
+    false,
+  );
+
+  // 即使当前回合 u-2 存在文案恰好包含同样错误字符的 warning 通知，也不按文本 includes 吞掉真实错误
+  const withWarningSameText = [
+    ...msgs,
+    {
+      id: 'warn-cur-2',
+      role: 'system',
+      parts: [
+        {
+          kind: 'notice',
+          eventId: 'warn-retry:2',
+          severity: 'warning',
+          status: 'active',
+          anchorMessageId: 'u-2',
+          text: '正在重试：HTTP 400: context_length_exceeded',
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    isErrorNoticeAlreadyRenderedForCurrentTurn(withWarningSameText, {
+      eventId: 'err-open:2:r1',
+      anchor: 'u-2',
+    }),
+    false,
+  );
+
+  // 当前回合 u-2 自己渲染了已结算错误卡（同锚点/精确 eventId）后，才抑制同一回合的重复兜底提示
+  const withCurrentErr = [
+    ...msgs,
+    {
+      id: 'err-cur-2',
+      role: 'system',
+      parts: [
+        {
+          kind: 'notice',
+          eventId: 'err-open:2:r1',
+          severity: 'error',
+          status: 'settled',
+          anchorMessageId: 'u-2',
+          text: 'HTTP 400: context_length_exceeded',
+        },
+      ],
+    },
+  ];
+  assert.equal(
+    isErrorNoticeAlreadyRenderedForCurrentTurn(withCurrentErr, {
+      eventId: 'err-open:2:r1',
+      anchor: 'u-2',
+    }),
+    true,
+  );
+  assert.equal(
+    isTerminalNoticeAlreadyExplained(withCurrentErr, {
+      stopReason: 'provider_error',
+      explainedByEventId: 'err-open:2:r1',
+      noticeAnchor: 'u-2',
+    }),
+    true,
+  );
+});
+
+test('reconcileUnpersistedLocalTail never duplicates un-IDd disk user rows (mock/fork tail)', () => {
+  const diskUser = {
+    role: 'user',
+    parts: [{ kind: 'text', text: '把所有工具的关键参数、颜色、截断和对齐都展示一下。' }],
+    ts: 1796441608742,
+    sourceIndex: 0,
+    sourceIndexAuthority: 'disk',
+  };
+  // 1. 磁盘加载后二次对账：即使没有 id，带 sourceIndexAuthority='disk' 的气泡也不得重复追加
+  const reconciled = reconcileUnpersistedLocalTail([diskUser], [diskUser], [diskUser], false);
+  assert.equal(reconciled.length, 1);
+
+  // 2. 无 sourceIndexAuthority 且无 id / clientInputId 的旧缓存行没有本地发送身份，同样不得冒充新发送追加
+  const legacyCanvas = [{ ...diskUser, sourceIndexAuthority: undefined }];
+  const legacyDisk = [{ ...diskUser, sourceIndexAuthority: undefined }];
+  assert.equal(reconcileUnpersistedLocalTail(legacyDisk, legacyCanvas, legacyDisk, false).length, 1);
+
+  // 3. 真正的乐观新提问（具备客户端 id/clientInputId 且非 disk 来源，且尚未落盘）在 revision 同步时保留
+  const optimistic = {
+    role: 'user',
+    id: 'req-local-1',
+    clientInputId: 'req-local-1',
+    parts: [{ kind: 'text', text: '新提问' }],
+    ts: 1796449999999,
+  };
+  const kept = reconcileUnpersistedLocalTail([diskUser], [diskUser, optimistic], [diskUser], false);
+  assert.equal(kept.length, 2);
+  assert.equal(kept[1].id, 'req-local-1');
+  assert.equal(kept[1].parts[0].text, '新提问');
+});
+
 
 

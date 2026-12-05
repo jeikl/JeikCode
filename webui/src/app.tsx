@@ -18,7 +18,13 @@ import { resolvePendingAfterDecision } from './lib/pendingPermission';
 import { ToastHost, showToast } from './components/Toast';
 import { ConfirmModalHost } from './components/ConfirmDialog';
 import { parseFilePathAndLines } from './lib/displayPath';
+import { shouldDismissPopoverOnScroll } from './lib/scrollDismiss';
 import { dropEditorTabSnapshot, mainEditorStateKey } from './lib/editorTabState';
+import {
+  resolveNewSessionProjectHash,
+  shouldApplyBootstrapProject,
+  shouldApplyRestoredSession,
+} from './lib/projectDraftNav';
 import { languageOptions } from './i18n';
 
 // 设置类弹窗体积小且高频直达，静态导入可彻底消除首次冷启动点击左下角齿轮时的 Suspense 骨架切换闪动。
@@ -70,6 +76,7 @@ import {
   UpdateCheckResponse,
   ConfigDiffItem,
   SessionMetaWithProject,
+  ProjectInfo,
 } from './api';
 import { useT, useSettings, SettingsSection } from './settings';
 import { setStreamEpoch } from './lib/streamCursor';
@@ -116,7 +123,7 @@ function rememberedSessionToMeta(
 
 export function App() {
   const t = useT();
-  const { theme, setTheme, lang, setLang, updateDead } = useSettings();
+  const { theme, setTheme, lang, setLang, updateDead, headerFoldEnabled } = useSettings();
   // 刷新恢复优先级：URL 里的短 id（可分享/可直达）> 本浏览器上次选中的完整会话 id。
   // 跨设备/无痕冷启动两者都没有，才真正回到新建落地页。
   const urlSessionRef = useRef<string | null>(readSessionIdFromUrl());
@@ -165,6 +172,7 @@ export function App() {
   // 当后端列表出现同 id 的真实会话后，Sidebar 的 mergeOptimisticSessions 会自动以落盘条目为准去重。
   const [optimisticSessions, setOptimisticSessions] = useState<Record<string, SessionMetaWithProject>>({});
   const [cwd, setCwd] = useState(() => rememberedPreviewRef.current?.working_dir ?? '');
+  const [sidebarProjectsList, setSidebarProjectsList] = useState<ProjectInfo[]>([]);
   // Physical session-bucket hash of the current project. The sidebar scopes its
   // list by this (see Sidebar `projectHash`), not by the `cwd` string, so a
   // session whose stored `working_dir` was restamped by the daemon's global
@@ -187,9 +195,14 @@ export function App() {
           event.type === 'session_mutated' ||
           event.type === 'session_deleted' ||
           event.type === 'session_upsert' ||
-          event.type === 'display_appended'
+          event.type === 'display_appended' ||
+          event.type === 'config_reloaded' ||
+          event.type === 'model_config'
         ) {
           invalidateApiGetCache();
+          if (event.type !== 'display_appended') {
+            invalidateBootstrapCache();
+          }
         }
         if (event.type === 'sync') {
           const reconnect = ++globalSyncCountRef.current > 1;
@@ -244,6 +257,49 @@ export function App() {
                 );
               })
               .catch(() => {});
+          }
+          return;
+        }
+        if (event.type === 'desktop_settings') {
+          invalidateBootstrapCache();
+          return;
+        }
+        // 跨实例更新/删除：任意端变更会话元数据（标题/模型/思考强度等）或删除会话时同步更新，
+        // 全局覆盖开启时绝不让 session_upsert 里的磁盘 approval_mode 误覆盖全局模式。
+        if (event.type === 'session_upsert') {
+          const currentSid = sessionIdRef.current;
+          if (currentSid && event.session.id === currentSid) {
+            setActiveSession((prev) => {
+              if (!prev) return event.session;
+              if (prev.id === event.session.id || prev.id.startsWith('optimistic-')) {
+                return {
+                  ...event.session,
+                  approval_mode: prev.approval_mode ?? event.session.approval_mode,
+                };
+              }
+              return prev;
+            });
+          }
+          return;
+        }
+        if (event.type === 'model_config') {
+          if (!event.session_id) {
+            window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
+          }
+          if (event.session_id && event.session_id === sessionId) {
+            setActiveSession((prev) => {
+              if (!prev || prev.id !== event.session_id) return prev;
+              return {
+                ...prev,
+                ...(event.provider ? { preferred_model: event.provider } : {}),
+                ...(event.effort
+                  ? {
+                      reasoning_effort: event.effort.reasoning_effort ?? null,
+                      thinking_budget: event.effort.thinking_budget ?? null,
+                    }
+                  : {}),
+              };
+            });
           }
           return;
         }
@@ -539,6 +595,10 @@ export function App() {
   const isHeaderUltraCompact = headerWidth < 560;
 
   useEffect(() => {
+    if (!headerFoldEnabled) setTopNavMoreOpen(false);
+  }, [headerFoldEnabled]);
+
+  useEffect(() => {
     if (!topNavMoreOpen) return;
     const onClickOutside = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
@@ -612,9 +672,6 @@ export function App() {
       }
     }
   }, []);
-
-  // 右上角模型选择器插槽宿主 DOM 元素
-  const [topModelSlot, setTopModelSlot] = useState<HTMLElement | null>(null);
 
   const handleCloseDiffTab = (tabId: string) => {
     const closing = diffTabs.find((t) => t.id === tabId);
@@ -748,7 +805,8 @@ export function App() {
         // 全局兜底只处理舞台之外的拖放，否则同一份文件会被两边同时打开
         //（这就是 .md 同时出现在右侧预览和主会话区的根因之一）。
         const target = e.target as HTMLElement | null;
-        if (target?.closest?.('.chat-stage')) return;
+        if (target?.closest?.('.chat-stage, .modal-overlay')) return;
+        if (e.dataTransfer?.types?.includes('application/jeikcode-prompt-block')) return;
         const raw = e.dataTransfer?.getData('application/jeikcode-tab');
         const data = raw ? JSON.parse(raw) : (window as any).__jeikcode_dragged_tab;
         const targetPath = data?.filePath || e.dataTransfer?.getData('text/plain');
@@ -835,13 +893,18 @@ export function App() {
         setHeaderMenuOpen(false);
       }
     };
+    const onScroll = (e: Event) => {
+      if (shouldDismissPopoverOnScroll(e.target, headerMenuRef.current, headerMenuRef.current)) {
+        close();
+      }
+    };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('resize', close);
-    window.addEventListener('scroll', close, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('resize', close);
-      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
   }, [headerMenuOpen]);
 
@@ -863,8 +926,13 @@ export function App() {
     });
     // 只有仍在看这条 turn 归属的会话（或落地页）才把视图切过去；已切走时保持用户选择，
     // 新会话由侧栏列表与 /events 的 session_upsert 自行出现。
-    if (id !== sessionId && opts?.claimView !== false) {
-      setSessionId(id);
+    if (opts?.claimView !== false) {
+      setActiveSession((prev) =>
+        prev && prev.id.startsWith('optimistic-') ? { ...prev, id } : prev,
+      );
+      if (id !== sessionId) {
+        setSessionId(id);
+      }
     }
     // 关键触发：一旦服务端确认会话分配，立即刷新侧栏，确保切换会话后该会话稳固展示
     setSessionListVersion((v) => v + 1);
@@ -937,7 +1005,7 @@ export function App() {
       .then((boot) => boot.project)
       .catch(() => getProject())
       .then((p) => {
-        if (cancelled || !p) return;
+        if (!shouldApplyBootstrapProject(cancelled, p, navSeqRef.current) || !p) return;
         if (p.working_dir) setCwd((c) => c || p.working_dir);
         if (p.project_hash) setProjectHash((h) => h || p.project_hash!);
       })
@@ -1155,6 +1223,7 @@ export function App() {
   useEffect(() => {
     const candidates = restoreCandidatesRef.current;
     if (candidates.length === 0) return;
+    const navSeq = navSeqRef.current;
     let cancelled = false;
     void (async () => {
       let found: SessionMetaWithProject | null = null;
@@ -1168,10 +1237,10 @@ export function App() {
           transientError = true;
           found = null;
         }
-        if (cancelled) return;
+        if (!shouldApplyRestoredSession(cancelled, navSeq, navSeqRef.current)) return;
         if (found) break;
       }
-      if (cancelled) return;
+      if (!shouldApplyRestoredSession(cancelled, navSeq, navSeqRef.current)) return;
       if (found) {
         setSessionId(found.id);
         setActiveSession(found);
@@ -1265,10 +1334,13 @@ export function App() {
     }
   }
 
-  function handleNewSession(targetDir?: string) {
+  function handleNewSession(targetDir?: string, targetProjectHash?: string) {
     setSidebarOpen(false);
     setActiveMainTabId('chat');
     // Top-level 「新建对话」 stays in the current/serve workspace.
+    if (targetDir) {
+      setProjectHash((prev) => resolveNewSessionProjectHash(prev, targetDir, targetProjectHash));
+    }
     openNewSession(targetDir || cwd || undefined);
   }
 
@@ -1329,14 +1401,12 @@ export function App() {
 
   // 切换工作目录：侧栏按新目录过滤会话，并在该目录下新建一个会话（落地、侧栏可见）。
   // 也是「切换项目」下拉选中另一个项目时的入口（真正切进去，而非只浏览）。
-  function handlePickCwd(path: string) {
+  function handlePickCwd(path: string, targetProjectHash?: string) {
     navSeqRef.current++;
     setSidebarOpen(false);
     setCwd(path);
-    // We don't know the new dir's bucket hash until the daemon creates a session
-    // there; clear it so the sidebar falls back to filtering by `cwd` in the
-    // meantime, then openNewSession's response re-pins projectHash.
-    setProjectHash('');
+    // 目录与项目标识必须同步切换，未知标识时清空旧值
+    setProjectHash(targetProjectHash ?? '');
     openNewSession(path || undefined);
   }
 
@@ -1443,6 +1513,7 @@ export function App() {
         completedIds={Array.from(justCompletedIds)}
         onOpenFile={handleOpenFile}
         activeFilePath={diffTabs.find((t) => t.id === activeMainTabId)?.filePath}
+        onProjectsChange={setSidebarProjectsList}
       />
       <div
         class={'sidebar-backdrop' + (sidebarOpen ? ' show' : '')}
@@ -1456,7 +1527,8 @@ export function App() {
           class={
             'session-header' +
             (isHeaderCompact ? ' is-compact' : '') +
-            (isHeaderUltraCompact ? ' is-ultra-compact' : '')
+            (isHeaderUltraCompact ? ' is-ultra-compact' : '') +
+            (headerFoldEnabled ? ' is-collapsible' : '')
           }
           ref={headerMenuRef}
           onDragOver={(e) => {
@@ -1914,9 +1986,6 @@ export function App() {
               )}
             </div>
 
-            {/* 模型选择控件插槽（核心操作，内含思考档位与模型胶囊，齿轮已内置） */}
-            <div ref={setTopModelSlot} class="top-nav-model-slot" id="top-nav-model-slot" />
-
             {/* 更多收纳菜单（桌面宽屏隐藏；缩放窄屏或手机时动态显现并承载收纳项） */}
             <div class="top-nav-more-wrap" ref={topNavMoreRef}>
               <button
@@ -2054,6 +2123,8 @@ export function App() {
             sessionId={sessionId}
             onSessionId={handleSessionAssigned}
             cwd={cwd}
+            projects={sidebarProjectsList}
+            onSelectSession={handleSelectSession}
             onPermission={setPending}
             onPermissionResolved={(callId) =>
               setPending((cur: any) =>
@@ -2096,7 +2167,6 @@ export function App() {
             setDiffTabs={setDiffTabs}
             activeMainTabId={activeMainTabId}
             setActiveMainTabId={setActiveMainTabId}
-            topModelSlot={topModelSlot}
             onOpenModelConfig={() => setSettingsSection('model')}
             onOpenModeSettings={() => setSettingsSection('agent_mode')}
             onLiveReview={onLiveReview}
@@ -2120,15 +2190,26 @@ export function App() {
         <LanguageDialog onClose={() => setSettingsSection(null)} />
       )}
       {settingsSection === 'model' && (
-        <SystemSettingsDialog initialTab="models" onClose={() => setSettingsSection(null)} />
+        <SystemSettingsDialog
+          initialTab="models"
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
+          onClose={() => setSettingsSection(null)}
+        />
       )}
       {settingsSection === 'system' && (
-        <SystemSettingsDialog initialTab="models" onClose={() => setSettingsSection(null)} />
+        <SystemSettingsDialog
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
+          onClose={() => setSettingsSection(null)}
+        />
       )}
       {settingsSection === 'agent_mode' && (
         <SystemSettingsDialog
           initialTab="desktop"
           focusSection="agent_mode"
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
           onClose={() => setSettingsSection(null)}
         />
       )}
@@ -2192,6 +2273,7 @@ export function App() {
       <NotificationDock
         liveReview={liveReview}
         chatPermission={pending}
+        activeSessionId={sessionId}
         activeSession={activeSession}
         onDismissChatPermission={() => setPending(null)}
         onDismissLivePermission={(runtimeInstanceId, generation, requestId, callId) =>

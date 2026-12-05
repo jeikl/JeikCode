@@ -22,7 +22,7 @@ The JetBrains plugin does not intentionally send your code or project data direc
 
 ## External model providers
 
-If you configure providers such as OpenAI, Claude, Ollama, or a custom compatible endpoint, the local JeikCode daemon may send prompts, selected code, file context, project metadata, and related request data to that provider according to your configuration and the provider's terms.
+If you configure providers such as OpenAI, Claude, Gemini, or a custom compatible endpoint, the local JeikCode daemon may send prompts, selected code, file context, project metadata, and related request data to that provider according to your configuration and the provider's terms.
 
 API keys entered in the JetBrains plugin are sent to the local JeikCode daemon so the daemon can store or use them for provider requests. Do not enter API keys unless you trust the local daemon and the configured provider.
 

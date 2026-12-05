@@ -286,14 +286,8 @@ pub fn parse_plan_rebuild(
     }
 
     // Full rebuild: old tasks not present in the payload are intentionally dropped
-    // from the active list. Single in_progress: the latest plan-declared one wins.
-    if let Some(chosen) = out.iter().rposition(|t| t.status == TodoStatus::InProgress) {
-        for (i, item) in out.iter_mut().enumerate() {
-            if i != chosen && item.status == TodoStatus::InProgress {
-                item.status = TodoStatus::Pending;
-            }
-        }
-    }
+    // from the active list. Every plan-declared `in_progress` is preserved — several
+    // items may be in flight at once.
 
     Ok(out)
 }
@@ -329,7 +323,6 @@ pub fn apply_batch_updates(
 
     let mut applied_count = 0;
     let mut summaries = Vec::new();
-    let mut last_in_progress_idx: Option<usize> = None;
 
     for (item_seq, u) in update_items.iter().enumerate() {
         let is_explicit_delete = u.get("delete").and_then(|v| v.as_bool()).unwrap_or(false)
@@ -400,9 +393,6 @@ pub fn apply_batch_updates(
                 };
                 let landing = adjusted.min(list.len());
                 list.insert(landing, item);
-                if list[landing].status == TodoStatus::InProgress {
-                    last_in_progress_idx = Some(landing);
-                }
                 applied_count += 1;
                 summaries.push(format!("#{} Moved: {content}", landing + 1));
             } else {
@@ -416,9 +406,6 @@ pub fn apply_batch_updates(
                         status,
                     },
                 );
-                if status == TodoStatus::InProgress {
-                    last_in_progress_idx = Some(landing);
-                }
                 applied_count += 1;
                 summaries.push(format!("#{} Inserted: {content}", landing + 1));
             }
@@ -430,17 +417,13 @@ pub fn apply_batch_updates(
         let Some(idx) = target_idx else {
             if let Some(content) = raw_content {
                 let status = parsed_status.unwrap_or(TodoStatus::Pending);
-                let landing = list.len();
                 list.push(TodoItem {
                     id: Some(new_todo_id()),
                     content: content.clone(),
                     status,
                 });
-                if status == TodoStatus::InProgress {
-                    last_in_progress_idx = Some(landing);
-                }
                 applied_count += 1;
-                summaries.push(format!("#{} Added: {content}", landing + 1));
+                summaries.push(format!("#{} Added: {content}", list.len()));
                 continue;
             }
             if let Some(id) = json_id(u) {
@@ -473,9 +456,6 @@ pub fn apply_batch_updates(
                 list[idx].status = next_st;
                 changed_this_item = true;
             }
-            if next_st == TodoStatus::InProgress {
-                last_in_progress_idx = Some(idx);
-            }
         }
 
         if changed_this_item {
@@ -489,10 +469,6 @@ pub fn apply_batch_updates(
         }
     }
 
-    if let Some(in_prog_idx) = last_in_progress_idx {
-        ensure_single_in_progress(list, in_prog_idx);
-    }
-
     let summary = if summaries.is_empty() {
         "No changes applied.".to_string()
     } else {
@@ -502,9 +478,9 @@ pub fn apply_batch_updates(
     Ok((applied_count, summary))
 }
 
-/// Parse + validate the full-list args. Enforces: valid status enum, non-empty
-/// content, at most one `in_progress`. Returns a human-readable reason on failure
-/// (fed back to the model so it can correct and resend).
+/// Parse + validate the full-list args. Enforces: valid status enum and non-empty
+/// content. Returns a human-readable reason on failure (fed back to the model so it
+/// can correct and resend).
 pub fn parse_todos(args: &str) -> Result<Vec<TodoItem>, String> {
     let mut value: serde_json::Value = serde_json::from_str(args)
         .map_err(|e| format!("todowrite: invalid arguments: {e}. Expected {{\"todos\":[{{\"content\":\"…\",\"status\":\"pending|in_progress|completed\"}}]}}."))?;
@@ -572,9 +548,8 @@ pub fn todo_counts(todos: &[TodoItem]) -> (usize, usize, usize) {
 /// `id` is the 1-based position: `add` appends (existing ids stay), `update`
 /// patches in place, `insert`/`delete`/`remove` shift later ids. Malformed /
 /// unknown-id / illegal-mix calls are IGNORED (the tool already returned an
-/// error; derived state must stay consistent). `update` to `in_progress` first
-/// clears any OTHER in_progress, so the "exactly one in_progress" invariant
-/// holds regardless of the model.
+/// error; derived state must stay consistent). Several items may be `in_progress`
+/// at once, so marking one never clears another.
 pub fn apply_todo_action(list: &mut Vec<TodoItem>, args: &str) {
     let _ = try_apply_todo_args(list, args);
 }
@@ -977,14 +952,6 @@ fn find_todo_index(list: &[TodoItem], content: &str) -> Option<usize> {
     list.iter().position(|item| item.content == content)
 }
 
-fn ensure_single_in_progress(list: &mut [TodoItem], idx: usize) {
-    for (i, item) in list.iter_mut().enumerate() {
-        if i != idx && item.status == TodoStatus::InProgress {
-            item.status = TodoStatus::Pending;
-        }
-    }
-}
-
 fn unknown_task_id(id: u64, list: &[TodoItem]) -> String {
     let n = list.len();
     let mut msg = format!(
@@ -1019,9 +986,6 @@ fn upsert_todo(
         if position.is_none() {
             if let Some(next_status) = status {
                 list[old_idx].status = next_status;
-                if next_status == TodoStatus::InProgress {
-                    ensure_single_in_progress(list, old_idx);
-                }
             }
             return old_idx + 1;
         }
@@ -1031,9 +995,6 @@ fn upsert_todo(
         }
         let idx = destination_index(position, list.len());
         list.insert(idx, item);
-        if list[idx].status == TodoStatus::InProgress {
-            ensure_single_in_progress(list, idx);
-        }
         return idx + 1;
     }
     let status = status.unwrap_or(TodoStatus::Pending);
@@ -1046,9 +1007,6 @@ fn upsert_todo(
             status,
         },
     );
-    if status == TodoStatus::InProgress {
-        ensure_single_in_progress(list, idx);
-    }
     idx + 1
 }
 
@@ -1404,9 +1362,6 @@ fn apply_update(
                 // Title must stay unique: fold this row into the existing title.
                 if let Some(st) = status {
                     list[other].status = st;
-                    if st == TodoStatus::InProgress {
-                        ensure_single_in_progress(list, other);
-                    }
                 }
                 list.remove(idx);
                 return Ok(());
@@ -1416,9 +1371,6 @@ fn apply_update(
     }
     if let Some(st) = status {
         list[idx].status = st;
-        if st == TodoStatus::InProgress {
-            ensure_single_in_progress(list, idx);
-        }
     }
     Ok(())
 }
@@ -2096,7 +2048,7 @@ impl TodoTool {
     }
 }
 
-const TODOWRITE_DESCRIPTION: &str = "Track multi-step task checklists. Use `plan: [...]` for a full plan rebuild; `update: [...]` to tick progress or locally add, move, or remove tasks while preserving unmentioned tasks; pass an empty object, `plan: []`, or `update: []` to view current tasks; `clear: true` clears everything and must be used alone.";
+const TODOWRITE_DESCRIPTION: &str = "Track multi-step task checklists. Use `plan: [...]` for a full plan rebuild; `update: [...]` to tick progress or locally add, move, or remove tasks while preserving unmentioned tasks; pass an empty object, `plan: []`, or `update: []` to view current tasks; `clear: true` clears everything and must be used alone. Multiple items may be `in_progress` at once.";
 
 /// Absorb stringified / single-object / hybrid `actions` payloads. Idempotent.
 pub(crate) fn normalize_todo_write_args(args: &str) -> String {
@@ -2849,10 +2801,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_coalesces_two_in_progress_to_the_last_one() {
+    fn parse_keeps_multiple_in_progress() {
         let todos = parse_todos(r#"{"todos":[{"content":"a","status":"in_progress"},{"content":"b","status":"in_progress"}]}"#).unwrap();
         assert_eq!(todos.len(), 2);
-        assert_eq!(todos[0].status, TodoStatus::Pending);
+        assert_eq!(todos[0].status, TodoStatus::InProgress);
         assert_eq!(todos[1].status, TodoStatus::InProgress);
     }
 
@@ -3252,8 +3204,9 @@ mod tests {
     }
 
     #[test]
-    fn reduce_in_progress_clears_previous_in_progress() {
-        // Invariant enforced by the reducer: setting #3 in_progress clears #1.
+    fn reduce_in_progress_keeps_previous_in_progress() {
+        // Several items may be in flight at once: setting #3 in_progress must
+        // NOT clear #1.
         let msgs = vec![
             write_call("1", PLAN3),
             todo_call("2", r#"{"action":"update","id":1,"status":"in_progress"}"#),
@@ -3262,20 +3215,20 @@ mod tests {
         let todos = derive_current_todos(&msgs);
         assert_eq!(
             todos[0].status,
-            TodoStatus::Pending,
-            "#1 must revert to pending"
+            TodoStatus::InProgress,
+            "#1 must stay in_progress"
         );
         assert_eq!(
             todos[2].status,
             TodoStatus::InProgress,
-            "#3 is the only in_progress"
+            "#3 is in_progress too"
         );
         assert_eq!(
             todos
                 .iter()
                 .filter(|t| t.status == TodoStatus::InProgress)
                 .count(),
-            1
+            2
         );
     }
 
@@ -5017,7 +4970,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multiple_in_progress_self_heals_to_latest() {
+    async fn multiple_in_progress_are_all_kept() {
         let t = TodoTool::new();
         let r = t
             .execute(
@@ -5026,9 +4979,9 @@ mod tests {
             )
             .await;
         assert!(!r.is_error, "{}", r.content);
-        // Only Step 2 should be in_progress; Step 1 should demote to pending
-        assert!(r.content.contains("[ ] 1. Step 1"), "{}", r.content);
-        assert!(r.content.contains("2. Step 2"), "{}", r.content);
+        // Both stay in_progress — several items may be in flight at once.
+        assert!(r.content.contains("[~] 1. Step 1"), "{}", r.content);
+        assert!(r.content.contains("[~] 2. Step 2"), "{}", r.content);
     }
 
     #[tokio::test]

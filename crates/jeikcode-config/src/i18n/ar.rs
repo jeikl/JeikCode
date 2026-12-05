@@ -152,6 +152,10 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
             ).into(),
         Msg::AgentContextOverflow { round, attempt } =>
             format!("تجاوز السياق في الجولة {round} (المحاولة {attempt})؛ جارٍ الضغط وإعادة المحاولة").into(),
+        Msg::AgentReasoningCompatFallback =>
+            "رفض النموذج الحالي سجل التفكير من نموذج آخر؛ جارٍ استبعاد الكتل غير المتوافقة وإعادة المحاولة".into(),
+        Msg::AgentReasoningCompatRecovered =>
+            "تمت استعادة الطلب بعد عزل سجل التفكير غير المتوافق لهذا النموذج (يبقى السجل الأصلي محفوظاً)".into(),
         Msg::AgentStreamReconnecting { attempt, max } =>
             format!("انتهت مهلة سكون البث — جارٍ إعادة الاتصال ({attempt}/{max})").into(),
         Msg::AgentResponseTruncated => "تم اقتطاع الاستجابة: finish_reason=length".into(),
@@ -230,6 +234,58 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
             format!("تم الإيقاف: كرر النموذج نفس نمط استدعاءات الأدوات لمدة {rounds} جولات متتالية").into(),
         Msg::AgentMaxRoundsReached { cap } =>
             format!("تم بلوغ الحد الأقصى للجولات ({cap})؛ تم إيقاف استدعاء الأدوات لتلخيص التقدم والخطوات التالية.").into(),
+        Msg::ProviderStepType => {
+            "النوع؟ (chat-completions / responses / anthropic / gemini)".into()
+        }
+        Msg::ProviderStepTypeWithHint { current } => format!(
+            "النوع؟ [{current}] (chat-completions / responses / anthropic / gemini، اتركه فارغاً للإبقاء)"
+        )
+        .into(),
+        Msg::ProviderUnknownType => {
+            "نوع غير معروف. اختر chat-completions / responses / anthropic / gemini.".into()
+        }
+        Msg::ProviderUnknownTypeEdit => {
+            "نوع غير معروف. اختر chat-completions / responses / anthropic / gemini أو اتركه فارغاً."
+                .into()
+        }
+        Msg::RemoteTlsEmptyDomain => "(لم يتم إدخال نطاق)".into(),
+        Msg::RemoteTlsEmptyPath => "(لم يتم إدخال مسار)".into(),
+        Msg::RemoteTlsLogSelfSignedInit => "[01/04] جارٍ تهيئة مهمة إصدار شهادة الشبكة المحلية الموقّعة ذاتيًا...".into(),
+        Msg::RemoteTlsLogSelfSignedCa { ips } => format!("[02/04] جارٍ تجهيز المرجع الجذري المحلي وعناوين SAN ({ips})...").into(),
+        Msg::RemoteTlsLogSelfSignedSaved => "[03/04] تم إصدار شهادة خادم ECDSA P-256 وحفظها في ~/.jeikcode/certs/self-signed/.".into(),
+        Msg::RemoteTlsLogSelfSignedApply => "[04/04] تم التحقق من الشهادة والمفتاح؛ جارٍ إعادة تحميل HTTPS فوريًا...".into(),
+        Msg::RemoteTlsLogAcmeInit => "[01/05] جارٍ تهيئة مهمة إصدار شهادة Let's Encrypt...".into(),
+        Msg::RemoteTlsLogAcmeAccount { domain } => format!("[02/05] جارٍ جلب دليل ACME وتسجيل حساب بدون بريد إلكتروني ({domain})...").into(),
+        Msg::RemoteTlsLogAcmePort80 => "[03/05] تم تشغيل مستمع HTTP-01 مؤقت على المنفذ 80؛ بانتظار تحقق الجهة المُصدرة...".into(),
+        Msg::RemoteTlsLogAcmePort80Fallback { port, err } => format!("[03/05] ملاحظة: تعذر ربط المنفذ 80 مباشرة ({err})؛ يظل التحقق ممكنًا عبر الوكيل العكسي إلى المنفذ {port}...").into(),
+        Msg::RemoteTlsLogAcmeTrigger => "[03/05] تم تسجيل رمز التحقق HTTP-01 وإشعار Let's Encrypt لبدء التحقق...".into(),
+        Msg::RemoteTlsLogAcmeCsr { domain } => format!("[04/05] تم التحقق من ملكية النطاق؛ جارٍ إرسال CSR وتنزيل الشهادة ({domain})...").into(),
+        Msg::RemoteTlsLogAcmeApply => "[05/05] تم التحقق من الشهادة وحفظها في ~/.jeikcode/certs/acme/؛ جارٍ تفعيل HTTPS...".into(),
+        Msg::RemoteTlsLogCustomInit => "[01/03] جارٍ تهيئة محلل الشهادة المحلية المخصصة...".into(),
+        Msg::RemoteTlsLogCustomRead { cert, key } => format!("[02/03] جارٍ قراءة الشهادة ({cert}) والمفتاح الخاص ({key}) والتحقق منهما...").into(),
+        Msg::RemoteTlsLogCustomApply { hosts } => format!("[03/03] تم التحقق من الشهادة (المضيفون: {hosts})؛ جارٍ إعادة تحميل HTTPS...").into(),
+        Msg::RemoteTlsLogSucceeded => "[OK] تم إصدار الشهادة والتحقق منها وحفظها وتفعيلها بنجاح.".into(),
+        Msg::RemoteTlsLogStopped => "[STOP] أوقف المستخدم مهمة إصدار الشهادة.".into(),
+        Msg::RemoteTlsLogRestartInterrupted => "[STOP] تم رصد إعادة تشغيل الخدمة؛ انقطعت المهمة السابقة. انقر إعادة المحاولة.".into(),
+        Msg::RemoteTlsLogErrorLine { detail } => format!("[ERR] {detail}").into(),
+        Msg::RemoteTlsErrRestartInterrupted => "انقطعت مهمة إصدار الشهادة السابقة بسبب إعادة تشغيل الخدمة؛ انقر إعادة المحاولة للمتابعة.".into(),
+        Msg::RemoteTlsErrStopped => "تم إيقاف إصدار الشهادة. عدّل الإعدادات أو انقر إعادة المحاولة.".into(),
+        Msg::RemoteTlsErrNoIps => "لم يتم اكتشاف أي عنوان IP استماع متاح لإصدار شهادة LAN الموقّعة ذاتيًا.".into(),
+        Msg::RemoteTlsErrCancelled => "ملغى".into(),
+        Msg::RemoteTlsErrCustomPathsMissing => "أدخل مساري ملف الشهادة والمفتاح الخاص بالكامل قبل عرض روابط الوصول.".into(),
+        Msg::RemoteTlsErrCustomNoHosts => "الشهادة لا تحتوي على أسماء SAN أو CN؛ تعذر تحديد روابط الوصول.".into(),
+        Msg::RemoteTlsErrInvalidDomain => "أدخل نطاقًا عامًا صالحًا (مثل ai.example.com)، ولا يُسمح بعنوان IP أو بقيمة فارغة.".into(),
+        Msg::RemoteTlsErrAcmeTimeout { domain } => format!("انتهت مهلة تحقق HTTP-01 للنطاق {domain}. تأكد من指向 DNS إلى هذا الجهاز ووصول المنفذ 80.").into(),
+        Msg::RemoteTlsErrAcmeFailed { domain } => format!("فشل تحقق ACME للنطاق {domain}؛ تحقق من DNS والمنفذ 80 ثم أعد المحاولة.").into(),
+        Msg::RemoteTlsErrSavedVerify { detail } => format!("فشل التحقق من الشهادة المحفوظة: {detail}").into(),
+        Msg::RemoteTlsErrReadFile { path, detail } => format!("فشل قراءة الملف {path}: {detail}").into(),
+        Msg::RemoteTlsErrPemInvalid { detail } => format!("ملف PEM للشهادة أو المفتاح غير صالح: {detail}").into(),
+        Msg::RemoteTlsErrAcmeRequest { detail } => format!("خطأ في طلب ACME: {detail}").into(),
+        Msg::RemoteTlsErrNeedSelfSigned => "لم يتم إنشاء شهادة LAN الموقّعة ذاتيًا بعد؛ انقر تطبيق للإنشاء.".into(),
+        Msg::RemoteTlsErrMissingSelfSignedKey => "تعذر العثور على ملف المفتاح الخاص لشهادة LAN.".into(),
+        Msg::RemoteTlsErrNoDomainConfigured => "لم يتم تكوين نطاق بعد.".into(),
+        Msg::RemoteTlsErrNoAcmeCert { domain } => format!("لم يتم إصدار شهادة Let's Encrypt للنطاق {domain} بعد؛ انقر تطبيق للإصدار.").into(),
+        Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("ملف المفتاح الخاص للنطاق {domain} غير موجود.").into(),
         _ => super::en::en(msg),
     }
 }

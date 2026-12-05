@@ -43,6 +43,7 @@ export interface UserMessageViewProps {
   onCancelEdit?: () => void;
   onSaveRewrite?: (text: string, images: ImageData[]) => void;
   onRollbackSubmit?: (text: string, images: ImageData[], tempModel?: string) => void;
+  onFork?: (anchorEl: HTMLElement) => void;
   onDelete?: () => void;
   models?: ModelInfo[];
   currentModel?: string;
@@ -89,6 +90,7 @@ export const UserMessageView = memo(function UserMessageView({
   onCancelEdit,
   onSaveRewrite,
   onRollbackSubmit,
+  onFork,
   onDelete,
   models,
   currentModel,
@@ -239,6 +241,23 @@ export const UserMessageView = memo(function UserMessageView({
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
                 <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+              </svg>
+            </button>
+          )}
+          {onFork && !disabled && (
+            <button
+              type="button"
+              class="msg-action-btn btn-fork"
+              onClick={(e) => onFork(e.currentTarget as HTMLElement)}
+              title={t('chat.forkSession')}
+              aria-label={t('chat.forkSession')}
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="18" r="3" />
+                <circle cx="6" cy="6" r="3" />
+                <circle cx="18" cy="6" r="3" />
+                <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+                <path d="M12 12v3" />
               </svg>
             </button>
           )}

@@ -1,4 +1,4 @@
-import type { CapabilityItem, CapKind, CapScope } from '../api';
+import type { CapabilityItem, CapKind, CapScope, McpStatusInfo } from '../api';
 
 export interface PendingCapabilityToggle {
   kind: CapKind;
@@ -62,7 +62,75 @@ export function isCapabilityRefreshCurrent(
   return seq === latestSeq && requestProjectKey === currentProjectKey;
 }
 
-/** Cross-platform comparison for capability project directories. */
+/** Cross-platform comparison for capability project directories (stripping Windows verbatim prefix). */
 export function normalizeCapabilityDir(value: string): string {
-  return value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return value
+    .trim()
+    .replace(/^\\\\\?\\UNC\\/i, '//')
+    .replace(/^\\\\\?\\/i, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
+/**
+ * 与 Rust `jeikcode_capabilities::skills::controls::is_skill_disabled` 完全对齐的禁用匹配：
+ * 既支持完整命名空间 ID（`skills:foo` / `plugin:bar`），也兼容遗留裸名（`foo` <-> `skills:foo`）。
+ */
+export function isSkillDisabledId(disabledIds: ReadonlyArray<string>, skillId: string): boolean {
+  if (!disabledIds.length || !skillId.trim()) return false;
+  if (disabledIds.includes(skillId)) return true;
+  const colonIdx = skillId.indexOf(':');
+  if (colonIdx > 0) {
+    const ns = skillId.slice(0, colonIdx);
+    const bare = skillId.slice(colonIdx + 1);
+    return ns === 'skills' && disabledIds.includes(bare);
+  }
+  return disabledIds.includes(`skills:${skillId}`);
+}
+
+export function toggleSkillDisabledList(disabledIds: ReadonlyArray<string>, skillId: string): string[] {
+  const next = new Set(disabledIds);
+  if (isSkillDisabledId(disabledIds, skillId)) {
+    next.delete(skillId);
+    if (skillId.startsWith('skills:')) {
+      next.delete(skillId.slice('skills:'.length));
+    } else if (!skillId.includes(':')) {
+      next.delete(`skills:${skillId}`);
+    }
+  } else {
+    next.add(skillId);
+  }
+  return Array.from(next).sort();
+}
+
+export interface McpStatusMapEntry {
+  status: string;
+  tool_count?: number;
+  error?: string;
+}
+
+/** 是否存在已启用且仍处于 connecting 状态、需要轮询收敛指示灯的 MCP 服务。 */
+export function hasConnectingMcpServer(
+  servers: ReadonlyArray<{ name: string; disabled?: boolean }>,
+  statuses?: Record<string, McpStatusMapEntry>,
+): boolean {
+  if (!statuses) return false;
+  return servers.some((srv) => {
+    if (srv.disabled) return false;
+    return statuses[srv.name]?.status === 'connecting';
+  });
+}
+
+/** 将 `/mcp/status` 响应数组转换为按服务名索引的状态表，便于设置页无损局部更新指示灯。 */
+export function toMcpStatusMap(info: McpStatusInfo): Record<string, McpStatusMapEntry> {
+  const next: Record<string, McpStatusMapEntry> = {};
+  for (const row of info.servers || []) {
+    next[row.name] = {
+      status: row.status,
+      ...(row.tool_count !== undefined ? { tool_count: row.tool_count } : {}),
+      ...(row.error !== undefined ? { error: row.error } : {}),
+    };
+  }
+  return next;
 }

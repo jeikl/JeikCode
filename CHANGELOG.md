@@ -21,6 +21,240 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.9 (2026-12-06)
+
+- **[Code Graph & Retrieval] Strict Workspace Isolation, Early-Stop Discovery & Parallel Patching**:
+  - Blocked out-of-workspace file edits from entering the repository code graph, automatically purged legacy out-of-root records and symbols on load/reconcile, and fixed `code_explore` queries on `path: "."` so they no longer escape into parent directories or sibling repositories.
+  - Replaced full unindexed-directory walks on query paths with bounded early-stop discovery, skipped unindexed hidden dot-folders and `.jeikcode/codegraph`, and allowed explicit `jeikcode init` runs to ingest complete new in-repo modules beyond query caps.
+  - Parallelized multi-file incremental call resolution and large-graph candidate index building, enabled concurrent candidate/BM25 setup without holding the index mutex, and added phase-level background timing diagnostics (for misses and slow hits `>= 250ms`) recorded solely in `.jeikcode/codegraph/logs/index-YYYY-MM-DD.jsonl` without inflating model context.
+
+- **[Configuration, Services & Tools] Unified User Home Resolution & Parallel Todo Tracking**:
+  - Converged CLI, daemon, custom prompts, MCP, hooks, skills, updater, and host/schedule services (`systemd`, `procd`, `launchd`, Windows startup launchers) onto a single effective-user home resolution (`JEIKCODE_HOME` override preserved).
+  - Removed the single-item `in_progress` limit in the Todo board so multiple concurrent tasks remain active across updates, resumes, and session rewinds.
+
+---
+
+- **[代码图谱与检索] 严格工作区边界隔离、有界早停发现与并行增量构图**：
+  - 拦截工作区之外的文件编辑写入当前仓库图谱，在加载与对账时自动清除历史残留的仓外记录与符号，并修复 `code_explore` 查询 `path: "."` 时向上越界扫描父目录兄弟工程的问题。
+  - 将查询路径上的未索引子目录全盘扫描改为真·有界早停，跳过尚未索引的隐藏点目录与 `.jeikcode/codegraph`，同时放开显式执行 `jeikcode init` 时对仓内完整新模块的收录上限。
+  - 并行化多文件增量调用边解析与大图候选索引构建、解除 `BM25` 统计构建期间的全局锁占用并支持候选索引并发准备；同时补充仅写入 `.jeikcode/codegraph/logs/index-YYYY-MM-DD.jsonl` 的全阶段后台耗时诊断埋点（覆盖未命中与 `>= 250ms` 慢命中，不回传模型上下文）。
+
+- **[配置路径、后台服务与工具] 统一有效用户主目录解析与多任务并行看板**：
+  - 将 CLI、Daemon、自定义提示词、MCP、Hooks、Skills、自更新与系统托管/定时服务（`systemd`、`procd`、`launchd` 及 Windows 启动项）统一收敛至单一有效用户主目录解析（保留 `JEIKCODE_HOME` 最高优先级），消除不同启动入口导致的数据目录分裂。
+  - 解除 Todo 看板只能同时存在一项 `in_progress` 的限制，支持并行追踪多个进行中任务并在恢复与回溯后保持一致。
+
+## v7.5.6-beta.8 (2026-12-06)
+
+- **[WebUI & Chat Experience] Work Process Display Modes, Composer Model Selector & Sidebar Overhaul**:
+  - Added the **Work Process Display** setting (`Key Details` vs. `Full Process`) with global persistence and cross-instance sync; fresh installs and upgrades without an explicit preference default to `Key Details`, while existing user selections are preserved across future updates. In `Key Details` mode, intermediate reasoning steps and tool calls fold into compact single-level expandable summary rows with inline live progress, diff badges, and auto-expansion on errors, incomplete turns, pending approvals, or search hits.
+  - Relocated the model and reasoning-effort selector from the top bar into the chat composer footer, featuring an upward-anchored desktop popover (supporting arrow-key and `Enter` navigation), a streamlined mobile bottom drawer with keyboard-height tracking and single-row search/provider tabs, per-row live probe buttons sharing latency badges with batch testing, and an opt-in header overflow fold switch; polished light-mode styling across Model Config, `.ds-switch`, and the sidebar GitHub badge, and kept `ltr` layout direction intact when switching to Arabic (`ar`).
+  - Added message-level fork popovers (`ForkSessionPopover`) on chat bubbles and process cards alongside sidebar fork actions, automatically unhiding and expanding target projects on copy/move; refined sidebar rows with `ResizeObserver` adaptive `⋮` overflow menus, independent persistent project/session pinning, 2-item Project Copy and 3-item Session Copy menus, rightward-expanding menus, and synchronous HTTP clipboard fallback copying in `FileExplorer`, Markdown file links, and Git webhook dialogs.
+  - Routed active foreground permission and user-input dialogs to center stage while keeping background session requests in the bottom-right notification dock; raised per-message image attachments from 6 to 10 (with adaptive compression and 14 MiB / 24 MiB budgets), and added clipboard paste, drag-and-drop, and file-picker image uploads, persistent multi-step drafts, digit `1-9` toggling, `Enter` (next question), `Ctrl+Enter` (submit on last/single question), `Ctrl+-`/`Ctrl+'` (previous question), and `Esc` (skip question) shortcuts, plus separate `Skip question` and `Skip all` actions in `UserInputCard`.
+
+- **[Settings, MCP, Skills & Prompts] Visual Management Panels, Modular Prompts & Global Isolation**:
+  - Added **MCP & Skills** and **Prompts** management tabs inside System Settings (supporting Global/Workspace scope switching, workspace browsing including hidden directories, Form/JSON MCP editing, online Markdown skill creation/editing/import, drag-and-drop prompt reordering/toggling, `user-wrap` and first-turn previews, built-in config guides, unsaved-change warnings, `Ctrl+S`/`Cmd+S` shortcuts, and tab/group state memory), backed by `/api/mcp/*`, `/api/skills/*`, and `/api/prompts/*` APIs, live change watchers, and complete 11-locale WebUI translations.
+  - Replaced legacy monolithic `init.yaml` / `rules.yaml` prompts with modular Markdown blocks (`System Rules.md`, `Command Execution.md`, `Explore Strategy.md` with `order.json`) and consolidated personal preference files (`AGENTS.md`, `JEIKCODE.md`, `user-wrap.md`, `memory.md`) under `preferences/` with automatic migration; removed obsolete default thesaurus seeds and added a persistent `github_coauthor` switch (on by default) in System Settings.
+  - Isolated global MCP status and global Skills from workspace overrides and legacy `.mcp.json` shadows, validated MCP concurrency/timeouts/trust flags with BOM/JSONC tolerance, unlocked editable local/workspace skills, prevented duplicate/circular skill imports, fixed CJK IME composition breaks and disallowed system/user zone cross-drags in `PromptCodeEditor`, and stripped internal `<system-reminder>` / steer wrappers across history, replay, suggestions, auto-naming, and Markdown export.
+
+- **[Session Migration & Workspace Rules] Workspace Scope Convergence & Cross-Platform Case-Insensitive Rule Discovery**:
+  - Fixed session copying and moving (`copy` and `move` modes) across workspaces so all directory-dependent context updates cleanly for the target workspace: replaces multi-hop `Current session ID:` markers, rewrites `<environment>` working paths and system hardware/low-RAM specs, strips Windows verbatim path prefixes (`\\?\` / `//?/`) end-to-end across runtime/daemon/WebUI, rebuilds workspace custom prompts, `<available_skills>`, `<mcp_server_instructions>`, `<memory>`, and `AGENTS.md`, and scopes WebUI `/skills` & `/commands` queries to the target directory.
+  - Injects a transparent tail `<system-reminder>` directory-switch notice on cross-directory forks with dialogue history (and passes it cleanly through `model_history()` into Gemini `parts[]`, Anthropic `content[]`, OpenAI Responses `content[]`, and OpenAI Chat Completions user turns, without emitting ghost notices on same-directory copies/moves), while fixing `move` mode to atomically remove source sessions/sidecars and migrate pin state.
+  - Unified rule and knowledge-pack discovery (`AGENTS.md`, `.jeikcode.md`, `JEIKCODE.md`, `CLAUDE.md`, `rules.md`, etc.) to match case-insensitively across Windows, macOS, and Linux.
+
+- **[Kernel, Protocols & Desktop] Model Switching Sync, MiniMax Streaming Dedup, Terminal Check & Packaging**:
+  - Invalidates stale prompt/compaction anchors across model switches and compactions (`anchor_stale`), prevents diagnostic rows from masking pressure thresholds or clamping `max_tokens` to `1`, syncs `ChatOptions`, vision capabilities, and session-isolated deferred reasoning effort on the next round boundary, repairs WebUI message causal ordering and post-compaction/v2-v3 display log recovery, and drops duplicate end-of-stream full message snapshots and non-passthrough envelope fields on OpenAI-compatible gateways such as MiniMax.
+  - Added a standalone **Terminal Check** tab with live Windows Registry `PATH` diagnostics and one-click `--path-only` repair; kept silent `--minimized` duplicate desktop launches in the tray (#104); wired `NSIS_HOOK_POSTUNINSTALL` to clean `PATH` and startup registry overrides without affecting `/UPDATE` upgrades; embedded WebUI assets in debug builds (#121); finalized the Adaptive-Sentry 2.0 architecture document; fixed cross-platform unit tests on Linux/ARM64/macOS; and upgraded `dompurify` to `3.5.1` to address security advisories.
+
+---
+
+- **[WebUI 与对话体验] 工作过程展示模式、输入区模型选择器与侧栏全面升级**：
+  - 新增「工作过程展示」设置项（「关键细节」与「完整过程」双模式）并支持跨端同步；全新安装及无该配置的旧版升级用户默认开启「关键细节」，已主动配置过偏好的用户在后续更新中始终保留原选择不被覆盖；在「关键细节」模式下将中间思考与工具调用折叠为单层可展开摘要栏，实时呈现当前步骤与文件变更统计，并在出错、中断、待审批或搜索命中时自动展开。
+  - 将模型与思考强度选择器下移至输入区底栏，桌面端采用向上展开的轻量弹窗并支持方向键与 `Enter` 选型，移动端优化抽屉高度联动、单行搜索与全部分组标签，每行模型新增独立测活按钮并与批量测试共享延迟徽标；系统设置新增顶栏菜单折叠开关，修复亮色主题多处细节对比度与错行问题，并在切换阿拉伯语 `ar` 时保持常规 `ltr` 界面布局不反转。
+  - 在对话消息气泡、过程卡片及侧栏全面接入分叉与迁移入口，跨工作区复制/移动后自动取消隐藏并定位到目标项目；重构侧栏项目与会话操作栏，窄栏下通过 `ResizeObserver` 自动收起低优先级按钮进 `⋮` 菜单，支持项目与会话独立持久化置顶、「项目复制」2 项与「会话复制」3 项快捷菜单、菜单向右防裁切弹出，并修复远程非 HTTP/非安全上下文下资源管理器、Markdown 文件标签与 Webhook 弹窗复制失效的问题。
+  - 当前聚焦会话的审批与提问弹窗移至画面中央，后台会话收入右下角通知坞；单条消息图片附件上限由 `6` 张提升至 `10` 张（配合 `14 MiB` / `24 MiB` 预算与自适应压缩），并支持在用户输入弹窗内粘贴、拖拽、选图上传，保留多题草稿、数字键 `1-9` 快速切换、`Enter`（下一题）、`Ctrl+Enter`（最后一题或单题提交）、`Ctrl+-`/`Ctrl+'`（上一题）与 `Esc`（跳过本题）快捷键及「跳过本题 / 跳过全部」双模式。
+
+- **[设置中心、MCP、Skills 与提示词] 可视化管理面板、模块化提示词重构与全局隔离**：
+  - 在系统设置新增「MCP & Skills」与「提示词」独立页签（支持全局/工作区切换、隐藏目录选择、MCP 表单与 JSON 编辑、在线新建/编辑/导入本地 Markdown 技能、提示词块拖拽排序与开关、`user-wrap` 与首轮提示词预览、内置配置指南弹窗、未保存提醒、`Ctrl+S`/`Cmd+S` 保存快捷键与页签状态记忆），并补齐 `/api/mcp/*`、`/api/skills/*`、`/api/prompts/*` 服务端接口、实时变更监听与全部 11 套 WebUI 语言包。
+  - 将旧版 `init.yaml` / `rules.yaml` 重构为模块化 Markdown 提示词文件（`System Rules.md`、`Command Execution.md`、`Explore Strategy.md` 与 `order.json`），将个人偏好文件（`AGENTS.md`、`JEIKCODE.md`、`user-wrap.md`、`memory.md`）统一迁移收纳至 `preferences/`；移除冗余默认词库种子，并在系统设置新增默认开启的 `github_coauthor` 提交规范开关。
+  - 实现全局 MCP 与全局 Skills 与工作区覆盖及旧版 `.mcp.json` 的严格隔离，完善 MCP 并发限制、超时、信任开关与 UTF-8 BOM/JSONC 容错；解除本地/工作区技能误判只读限制、拦截循环目录或重复技能导入；修复提示词编辑器中文输入法打字中断与跨区拖拽限制；全面过滤界面回放、途中插话、自动命名、下一步建议及导出 Markdown 中的 `<system-reminder>` 与内部包裹文本。
+
+- **[会话迁移与项目规则] 工作区作用域完整收敛与跨平台规则文件大小写不敏感匹配**：
+  - 完整修复跨工作区复制与移动会话后的提示词及能力作用域一致问题：同步重写多跳会话 ID、`AGENTS.md`、工作区自定义提示词、`<available_skills>`、`<mcp_server_instructions>`、`<memory>`、`WebUI` 斜杠 `/skills`/`/commands` 作用域，全链路剥离 Windows `\\?\` / `//?/` 扩展路径前缀，并在 `<environment>` 中补充硬件规格与低于 `1 GB` 内存限制约束。
+  - 在发生跨目录切换且存在历史对话时自动在上下文尾部注入透明 `<system-reminder>` 切换提醒，打通内核 `model_history()` 转发链路以在 Gemini `parts[]`、Anthropic `content[]`、OpenAI Responses `content[]` 与 OpenAI Chat 协议正确送达（同目录复制/移动不产生幽灵提醒），并完善「移动至」模式下原会话/侧车文件清理及置顶状态迁移。
+  - 统一将规则文件与知识包查找（`AGENTS.md`、`.jeikcode.md`、`JEIKCODE.md`、`CLAUDE.md`、`rules.md` 等）升级为 Windows / macOS / Linux 全平台一致的大小写不敏感匹配。
+
+- **[内核、协议兼容与桌面安装] 模型切换锚点自愈、MiniMax 流式去重与桌面端/安装包加固**：
+  - 修复模型切换与压缩后旧基准锚点导致的 `max_tokens` 被误钳为 `1` 与诊断行遮蔽压缩水位的问题，实现下一轮边界同步切换 `ChatOptions`、视觉能力与会话级思考强度（不误改 `config.toml`），修复消息因果重排错位与压缩断点/`v2`~`v3` 显示日志恢复丢通知问题，并在 OpenAI 兼容端点正确丢弃 MiniMax 等网关流末全量重复快照与冗余信封累加字段。
+  - 新增独立「终端检测」设置页签支持 Windows 注册表 `PATH` 实时诊断与 `--path-only` 一键修复；修复 `--minimized` 静默自启时重复实例误唤醒托盘窗口（#104）；修正 Windows `NSIS_HOOK_POSTUNINSTALL` 钩子以在卸载时正确清理 `PATH` 与启动项且不误伤 `/UPDATE` 升级；修复 Debug 构建内嵌 WebUI 资源（#121）；完成 Adaptive-Sentry 2.0 架构白皮书归档；修复 Linux/ARM64/macOS 跨平台测试；并将 `dompurify` 升级至 `3.5.1` 修复安全漏洞公告。
+
+## v7.5.6-beta.7 (2026-12-03)
+
+- **[WebUI] Fix reasoning budget checkbox flickering on click**:
+  - Eliminates double-toggle state jitter when clicking the reasoning budget label by handling checkbox state strictly via native input change events and suppressing stale input blur commits while unchecking.
+
+---
+
+- **[WebUI] 修复点击思考预算复选框时的勾选状态连续抖动问题**：
+  - 将勾选切换改为仅响应复选框原生变更事件，消除点击 Budget 文字时触发双重翻转导致的反复选中/取消闪烁，并在取消勾选时屏蔽输入框失焦误提交。
+
+## v7.5.6-beta.6 (2026-12-03)
+
+- **[Release CI] Route macOS x86_64 builds to dedicated Intel runner pool**:
+  - Switches `darwin-x64` CLI and `macos-x64` desktop packaging from `macos-latest` (ARM64) to `macos-15-intel`, eliminating runner pool contention with `darwin-arm64` during release builds.
+
+---
+
+- **[发布流水线] 将 macOS x86_64 构建分流至 Intel 专用 Runner 池**：
+  - 将 `darwin-x64` CLI 与 `macos-x64` 桌面安装包构建 Runner 从 `macos-latest`（ARM64）切换为 `macos-15-intel`，避免与 `darwin-arm64` 同时争抢拥堵的 ARM64 机器池。
+
+## v7.5.6-beta.5 (2026-12-02)
+
+- **[Providers & Models] Fallback `/models` endpoint probing, smart sorting, and full output budgets**:
+  - Automatically probes fallback `/models` candidate paths and cross-protocol auth headers (Bearer, Anthropic, Gemini) when upstream endpoints such as `/anthropic` return 404 on the primary path.
+  - Sorts providers and models across Settings and Model Selector by active selection, recent usage, creation recency, and alphabetical order, and invalidates cached config/model lists on mutation so newly added models appear immediately.
+  - Removes the `window/8` soft output cap so large-context models (such as 1M-window models) can utilize their full configured or catalog max output token limits.
+
+- **[Terminal] Seamless WebSocket stream resume without duplicate replay**:
+  - Tracks per-process epoch and byte offsets on terminal output buffers so WebSocket reconnects resume missed bytes without replaying already-rendered history, and cleanly resets the terminal view on buffer rollover or process restart.
+
+---
+
+- **[提供商与模型] 上游 `/models` 回退探测、智能排序与解除输出软上限**：
+  - 拉取上游模型列表遇到 `/anthropic` 等子路径返回 404 时，自动逐级回退探测常见 `/models` 候选路径并自适应切换 Bearer、Anthropic 与 Gemini 鉴权头。
+  - 在设置面板与模型选择器中统一按「当前选中 → 最近使用 → 最近添加 → 名称排序」展示提供商与模型，并在配置变更时立即失效缓存，使新建模型无需重开弹窗即可实时显现。
+  - 移除 `window/8` 与默认输出软上限限制，确保 1M 等大上下文窗口模型能够正常发挥其配置或目录允许的最大输出长度。
+
+- **[终端] WebSocket 断线按字节游标无缝续传，消除重连重复绘制**：
+  - 为终端输出缓冲区维护进程 epoch 与字节偏移游标，断线重连时仅增量补全缺失输出、空闲重连零重放，并在缓冲区环形覆盖或进程重启时自动重置画布后再写入。
+
+## v7.5.6-beta.4 (2026-12-02)
+
+- **[Daemon & Compat API] Surface raw errors and agent guidance across OpenAI/Anthropic-compatible endpoints**:
+  - Fixes empty error responses across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` in both streaming and non-streaming modes, returning the original error message followed by clear agent guidance.
+  - Captures provider errors, non-auto-resuming rate-limit pauses, terminal notices, and abnormal stream completions cleanly, closes open thinking/tool blocks properly, and emits fallback error and terminal frames on abrupt channel closures.
+
+- **[Release CI] Reuse CLI build runners for desktop installer packaging**:
+  - Builds Windows, Linux x64, and macOS desktop installers directly on the same runners right after CLI artifacts are compiled and uploaded, eliminating the redundant second wave of desktop build runners while keeping CLI releases isolated from desktop packaging failures.
+
+- **[Remote Access & i18n] Full 11-locale localization for remote TLS provisioning**:
+  - Localizes remote TLS provisioning progress logs, target placeholders, status messages, and ACME/custom-certificate error notices across all 11 supported locales in both the daemon backend and WebUI frontend.
+
+---
+
+- **[服务端与兼容接口] 修复 OpenAI/Anthropic 兼容端点报错返回空内容的问题**：
+  - 修复 `/v1/chat/completions`、`/v1/responses` 与 `/v1/messages` 三个兼容接口在流式与非流式模式下报错返回空响应的问题，统一返回原始报错信息与可执行的引导说明。
+  - 完整捕获上游报错、暂停态限流（保留原始服务端报错）、终态通知与异常结束原因，规范闭合未结束的 `thinking` / `tool_use` 块，并在事件流意外断开时兜底输出错误与结束帧。
+
+- **[发布流水线] 复用 CLI 构建 Runner 打包桌面端安装器**：
+  - 在 Windows、Linux x64 与 macOS 的 CLI 编译上传完成后，直接在同机复用本地编译好的 CLI 产物打包桌面安装器，省去第二波独立桌面 Runner 排队耗时，并保证桌面打包异常不会阻塞 CLI 发版。
+
+- **[远程访问与多语言] 远程 HTTPS/TLS 证书签发全链路 11 语言本地化**：
+  - 为服务端和 WebUI 的远程 TLS 证书签发进度日志、占位目标、状态提示及 ACME / 自定义证书报错信息补齐全部 11 种语言支持。
+
+## v7.5.6-beta.3 (2026-12-02)
+
+- **[Remote Access & TLS] Persistent HTTPS/TLS provisioning, ACME auto-renewal, and live broadcast UI**:
+  - Adds persistent HTTPS/TLS support for remote access with three certificate modes (`self_signed` LAN CA, email-less `acme` HTTP-01 for custom domains, and `custom` PEM paths), zero-downtime certificate hot-reload, automatic `308` HTTP-to-HTTPS redirects on non-loopback traffic, and a 6-hour background renewal loop supporting RFC 9773 ARI.
+  - Redesigns the Remote Access modal with compact single-line controls, mode-isolated access links with click-to-copy, a persistent status bar with an active spinner, and a cross-instance live certificate provisioning log modal supporting cancel and retry.
+
+- **[Protocols & Thinking Routing] Mutually-exclusive thinking level vs. budget routing, `minimal` tier, and Gemini level passthrough**:
+  - Unifies thinking level (`thinkingLevel` / `reasoning_effort` / `output_config.effort`) and numeric `thinking_budget` routing across Gemini, OpenAI-compatible, and Anthropic protocols so mutually-exclusive parameters are never sent together.
+  - Defaults Gemini 3+, unversioned `gemini`, Claude 4.7+, unversioned `claude`, and unfamiliar third-party models to thinking-level / adaptive mode when `thinking_budget` is unset, while preserving numeric `thinking_budget` for legacy models or explicit overrides.
+  - Adds the `minimal` reasoning effort tier (between `off` and `low`, with a `1024` default budget for legacy budget-based models) across the kernel, provider adapters, and WebUI; passes all Gemini thinking levels through directly in uppercase without folding `Max`/`XHigh`, and sends `thinkingLevel: "LOW"` with `includeThoughts: false` when thinking is turned off on Gemini 3+ models.
+
+---
+
+- **[远程访问与 HTTPS] 持久化 HTTPS/TLS 证书签发、ARI 自动续期与跨端实时日志界面**：
+  - 为远程访问完整新增持久化 HTTPS/TLS 支持，提供局域网自签（`self_signed`）、免邮箱自有域名 ACME `HTTP-01` 申请（`acme`）与自定义 PEM 证书（`custom`）三种模式，支持零停机热切换与热替换、非回环明文流量自动 `308` 重定向至 HTTPS，以及每 6 小时一次的后台自动续期（兼容 RFC 9773 ARI）。
+  - 重构远程访问弹窗为紧凑单行布局，按证书模式隔离展示可点击复制的访问链接，并新增状态记忆条与跨实例同步的实时证书申请日志小窗，支持随时手动停止与重试。
+
+- **[协议与思考路由] 统一思考等级与思考预算互斥路由、新增 `minimal` 档位与 Gemini 档位透传**：
+  - 统一规范 Gemini、OpenAI 兼容与 Anthropic 协议的思考等级（`thinkingLevel` / `reasoning_effort` / `output_config.effort`）与数值 `thinking_budget` 路由逻辑，杜绝同时发送互斥字段。
+  - 在未显式配置 `thinking_budget` 时，让 Gemini 3+、无版本号 `gemini`、Claude 4.7+、无版本号 `claude` 及第三方未知模型默认走思考等级 / 自适应模式，同时为老版本模型与显式配置保留数值预算支持。
+  - 在内核、各协议适配器与 WebUI 中新增 `minimal` 思考等级（位于 `off` 与 `low` 之间，老版预算模型默认 `1024`）；移除 Gemini 对 `Max` / `XHigh` 档位的折叠以便全档位大写直接透传，并在 Gemini 3+ 关闭思考时发送 `thinkingLevel: "LOW"` 与 `includeThoughts: false`。
+
+## v7.5.6-beta.2 (2026-12-02)
+
+- **[Protocols & Multi-Model Switching] Lossless reasoning passthrough, 4-protocol gateway compatibility, and adaptive 400/422 self-healing**:
+  - Supports lossless reasoning passthrough across OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini, along with automatic blind capture of vendor-specific reasoning extensions and stripping of read-only status fields on replay.
+  - Adds tiered compatibility fallback when switching models under the same host and protocol, autonomous cross-protocol reasoning translation, and session-scoped compatibility memory so gateways never get stuck on repeated 400/422 signature or field errors.
+  - Retires legacy `deepseek-r1` / `deepseek-reasoner` special-casing and unifies DeepSeek, Claude (3.7 / 4.x / 5.x+), Gemini (1.x–3+ / `gemini-live-`), and Mistral tool-transition compatibility rules.
+
+- **[Provider Config & Protocol Convergence] Slash/duplicate naming, Gemini Base URL normalization, and Ollama protocol removal**:
+  - Supports `/` in provider account and model names as well as duplicate account/model display names (automatically disambiguated with `-2` within the same scope).
+  - Automatically normalizes Gemini `base_url` values (converting trailing `/v1` to `/v1beta`, appending `/v1beta` for unversioned prefixes, and preserving custom API version segments such as `/v2`, `/v3`, and `/v1alpha`) across WebUI, TUI, and daemon APIs.
+  - Standardizes protocol aliases (such as `chat-completions` / `chat`) and physically removes the deprecated Ollama native protocol implementation, rejecting legacy `ollama` configs with explicit validation errors.
+
+- **[WebUI & Chat Experience] Markdown local file reveal, new-chat project sync, and popover/notice stability (#117, #118)**:
+  - Preserves local `file:` links in Markdown messages: normal click opens the in-app preview, while `Ctrl/Cmd + Click` or the context menu reveals the file in the OS file manager on local hosts (falling back gracefully on remote/SSH sessions) (#118).
+  - Synchronizes the selected working directory and project identity when starting a new chat and prevents stale startup restore results from overriding user navigation (#117).
+  - Prevents unrelated chat stream auto-scrolls from closing open Skills, MCP, settings, or session popovers, and deduplicates terminal notices by exact event IDs instead of text heuristics.
+  - Streamlines redundant descriptions in System Settings and updates the About JeikCode page across all 11 locales to match the official documentation portal.
+
+- **[Desktop, Installer & Schedules] Windows shutdown safety, user PATH preservation, and schedule validation (#119)**:
+  - Prevents the desktop supervisor from restarting the backend process while Windows is shutting down (#119).
+  - Rewrites Windows installer/uninstaller and PowerShell `PATH` management to support arbitrary `PATH` lengths (>1023 chars), preserve `REG_EXPAND_SZ` variables, and avoid wiping other CLIs or shared bin directories.
+  - Surfaces missing models on scheduled tasks, stops silent fallback to default models, and validates task saves; upgrades `ws` to `8.23.1` in `webui` to resolve `GHSA-37g9-w4hg-h9qr`.
+
+---
+
+- **[协议与多模型切换] 全协议无损思考透传、网关兼容与 400/422 自适应自愈**：
+  - 打通 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini 四大协议的无损思考透传，支持非 Gemini 协议扩展字段自动盲捕与回放时只读状态字段剥离。
+  - 新增同主机同协议跨模型分级回退、异协议思考链路自治转译以及会话级兼容特征记忆，切换模型或对接第三方网关时可自动绕过 400/422 签名与字段校验报错。
+  - 移除已退役的 `deepseek-r1` / `deepseek-reasoner` 特判，统一收敛 DeepSeek、Claude（3.7 / 4.x / 5.x+）、Gemini（1.x–3+ 与 `gemini-live-`）及 Mistral 工具调用衔接的兼容规则。
+
+- **[提供商配置与协议收敛] 斜杠/重名支持、Gemini Base URL 规范化与移除 Ollama 协议**：
+  - 支持在提供商账号和模型名称中使用斜杠（`/`），并支持同层级账号或同账号下模型重名自动追加 `-2` 消歧，跨账号允许保留相同模型展示名。
+  - 在 WebUI、TUI 与服务端接口统一接入 Gemini `base_url` 自动规范化：将末尾 `/v1` 替换为 `/v1beta`、为无版本前缀自动补全 `/v1beta`，同时原样保留 `/v2`、`/v3`、`/v1alpha` 等自定义 API 版本路径。
+  - 统一规范协议别名（如 `chat-completions` / `chat`），并彻底移除已废弃的 Ollama 原生协议实现与预设，对遗留 `ollama` 配置改为显式校验报错拒绝。
+
+- **[WebUI 与交互体验] Markdown 本地文件定位、新建对话项目同步与界面稳定性（#117、#118）**：
+  - 在 Markdown 消息中保留本地 `file:` 链接：左键点击打开应用内预览，本机环境下按住 `Ctrl/Cmd + 点击` 或右键菜单可直接在系统文件管理器中定位文件，远程/SSH 环境自动回退为预览（#118）。
+  - 新建对话草稿时严格同步当前工作目录与项目标识，防止启动阶段过期的恢复请求覆盖用户最新选择的项目（#117）。
+  - 修复对话流自动滚动误关闭 Skills、MCP、设置或会话菜单的问题，并将终态系统通知去重改为基于精确事件 ID 关联。
+  - 精简系统设置中的冗余说明文案，并将“关于 JeikCode”页面同步更新为与官方文档站点一致的 11 种语言版本。
+
+- **[桌面端、安装包与定时任务] Windows 关机保护、用户 PATH 保留与任务校验（#119）**：
+  - 修复 Windows 关机结束会话期间桌面端误重启后台进程的问题（#119）。
+  - 重构 Windows 安装包与安装/卸载脚本的用户 `PATH` 处理，彻底解决 `PATH` 超过 1023 字符时误清空其他 CLI 的问题，完整保留 `REG_EXPAND_SZ` 环境变量与共享二进制目录。
+  - 在定时任务中显式提示缺失的模型配置、停止静默回退默认模型并校验保存输入；将 `webui` 的 `ws` 升级至 `8.23.1` 修复高危安全公告 `GHSA-37g9-w4hg-h9qr`。
+
+## v7.5.6-beta.1 (2026-12-01)
+
+- **[WebUI & Daemon] Headless / SSH-tunneled folder picker fallback and directory listing (#115)**:
+  - Automatically falls back to the built-in web directory browser when adding a project over SSH tunnels or on headless Linux servers without a native GUI folder dialog, while keeping the native OS folder picker unchanged for local Desktop and local GUI WebUI users.
+  - Restores full directory listing support for the project picker, file picker, and `@` directory completion, including home-directory expansion, drive/shortcut navigation, and hidden-directory filtering.
+
+- **[Multi-Project & Sessions] Concurrent workspace isolation, rollback safety, and compacted-message protection (#116)**:
+  - Prevents concurrent sessions across multiple project directories from cross-writing into the wrong project bucket, leaking project context across tabs, or getting stuck in a busy state after switching back.
+  - Protects compacted historical messages from accidentally deleting earlier retained turns during edit or rollback actions, and prevents pressing `Esc` from reverting an already completed turn.
+
+- **[Chat Timeline] Causal message ordering, stop-then-edit reliability, and modal/steer isolation (#89)**:
+  - Fixes message ordering inversion and missing replies when interrupted or in-flight turns reconcile with persisted history, keeping opening prompts, partial replies, and mid-turn steers in strict causal order.
+  - Serializes stop requests with immediate edit, rollback, delete, and regenerate actions so newly edited prompts are no longer dropped while an answer continues streaming, and isolates interactive input prompts and queued steers to the active session.
+
+- **[Models & Compaction] Seamless recovery and clear errors after switching to a smaller context window (#106)**:
+  - Restores automatic context-overflow compaction and retry when continuing a long session after switching from a large-context model (such as 1M) to a smaller-context model (such as 272K), including cross-provider reasoning cleanup and stream-level overflow errors.
+  - Ensures fast-failing turns always surface clear error notices instead of silently resetting to idle, without historical error cards suppressing new turn failures.
+
+---
+
+- **[WebUI 与服务端] 无界面 / SSH 隧道环境新增项目回退与目录浏览修复（#115）**：
+  - 在无桌面环境的 Linux 服务端或经 SSH 端口转发访问 WebUI 时，点击侧栏 `+` 新增项目会自动打开网页版目录浏览器，同时保持本机 Desktop 与本地桌面 WebUI 用户的原生系统文件夹选框体验不变。
+  - 恢复项目选框、文件选框与 `@` 目录补全依赖的目录列表能力，补齐主目录展开、快捷入口导航与隐藏目录过滤。
+
+- **[多项目与会话] 多工作区并行隔离、防误撤回与已压缩消息编辑保护（#116）**：
+  - 修复多项目并行运行时的跨项目会话落盘串桶、跨会话项目上下文残留以及切回页面后状态永久卡忙的问题。
+  - 编辑或回滚已被压缩出上下文的历史消息时直接拒绝破坏性截断，不再误删保留的中间轮次；同时阻止 `Esc` 撤回已完成的对话轮次。
+
+- **[对话时间线] 消息因果保序、停止后速改防丢气泡与跨会话交互隔离（#89）**：
+  - 修复中断或进行中回合与磁盘记录对齐时出现的回复倒灌、顺序错位及丢失回复问题，严格保持开场提问、半截回复与中途转向的因果顺序。
+  - 将停止请求与随后的编辑、回滚、删除和重试串行化，避免刚改完回车就丢失用户提问；同时将交互输入弹窗与队列转向严格隔离在当前会话内。
+
+- **[模型与上下文压缩] 切换更小上下文模型后的自动超窗恢复与报错可见性（#106）**：
+  - 修复从超大上下文模型（如 1M）切换至较小上下文模型（如 272K）继续旧会话时无回复、无报错直接回到发送态的问题，打通建流前与流内超窗自动压缩恢复，并清理跨厂商不兼容的历史思考块。
+  - 确保快速失败的回合稳定展示明确的错误提示，且不再被旧轮次的历史报错卡片误吞。
+
 ## v7.5.5 (2026-11-27)
 
 **v7.5.5 consolidates the v7.5.4 stable line (beta.1 through beta.5) with follow-up automatic compaction stability fixes. It streamlines model reasoning and code search with YAML-only prompt defaults, the `<command_execution>` tuning block, and fact-only `code_explore` output; stabilizes long agentic sessions with reasoning-aware, bounce-free compaction and compaction-protected session ID injection; enforces reversible desktop CLI ownership (#114); upgrades the WebUI editor, right preview/diff routing, elapsed badges, notice reconciliation, and folder pickers; and fixes multi-workspace file browsing on `--dir`-bound remote daemons.**
