@@ -1655,6 +1655,12 @@ mod tests {
         let other_bin = other_dir.join(bin_name);
         fs::write(&desktop_bin, b"desktop-dummy").unwrap();
         fs::write(&other_bin, b"other-dummy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&desktop_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&other_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let mismatch_path = std::env::join_paths([&other_dir, &desktop_dir]).unwrap();
         let mismatch = status_for_with_path(&home, &config, &desktop_bin, Some(mismatch_path));
