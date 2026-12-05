@@ -1584,7 +1584,19 @@ async fn terminal_check_status(
     ensure_authorized_webview(&webview, &app)?;
     let cli = bundled_cli(&app).ok_or_else(|| "安装包中缺少内置 CLI".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        run_bundle_cli_json(&cli, &["self", "status", "--json"])
+        let mut val = run_bundle_cli_json(&cli, &["self", "status", "--json"])?;
+        if let Some(obj) = val.as_object_mut() {
+            if let Ok(exe) = std::env::current_exe() {
+                obj.insert(
+                    "desktop_app".to_string(),
+                    serde_json::json!({
+                        "path": exe.display().to_string(),
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }),
+                );
+            }
+        }
+        Ok(val)
     })
     .await
     .map_err(|e| format!("终端检查任务失败: {e}"))?

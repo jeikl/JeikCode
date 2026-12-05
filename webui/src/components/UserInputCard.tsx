@@ -3,9 +3,11 @@
 //
 // Single question → post the answer directly. Multi-question batch (`req.questions`)
 // → a sequential stepper (one question at a time, reusing the same question body),
-// accumulating answers locally and posting ONE batched response at the end. This is
-// the webui fallback for the TUI's Tab-navigated batch form.
+// accumulating step drafts locally + in web storage and posting ONE batched response
+// at the end. Switching center <-> dock, switching sessions, or refreshing preserves
+// all filled steps, partial text, and attached images until accepted.
 
+import type { RefObject } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Dispatch, StateUpdater } from 'preact/hooks';
 import type { ImageData } from '../api';
@@ -22,6 +24,25 @@ import {
   MAX_IMAGE_MB,
   MAX_TOTAL_IMAGE_BASE64_BYTES,
 } from '../lib/attachments';
+import {
+  answerStateToStepDraft,
+  clearUserInputDraft,
+  emptyAnswerState,
+  emptyStepDraft,
+  isStepDraftReady,
+  isTextEditingTarget,
+  loadUserInputDraft,
+  OTHER_OPTION_SENTINEL,
+  resolveMaxStepImageBytes,
+  resolveUserInputActionShortcut,
+  resolveUserInputOptionIndex,
+  saveUserInputDraft,
+  stepDraftToAnswerState,
+  stepDraftToWireResponse,
+  toggleSingleOptionSelection,
+  type UserInputAnswerState,
+  type UserInputStepDraft,
+} from '../lib/userInputDraft';
 import { AttachmentTray } from './chat/AttachmentTray';
 import { convertPastedImages, pasteText } from './userInputImages';
 import { showToast } from './Toast';
@@ -30,6 +51,7 @@ import { useT } from '../settings';
 
 interface UserInputCardProps {
   req: UserInputRequestEvent;
+  sessionId?: string;
   onDone: () => void;
   submitAnswer: (body: UserInputAnswer) => Promise<{ accepted: boolean }>;
   /** Corner stack instead of a blocking overlay. */
@@ -38,90 +60,137 @@ interface UserInputCardProps {
   center?: boolean;
 }
 
-const OTHER_SENTINEL = '__other__';
-
-/** Local editing state for one question. */
-interface AnswerState {
-  singleSelected: string | null;
-  multiSelected: Set<string>;
-  otherChecked: boolean;
-  freeText: string;
-  images: ImageData[];
-  processing: boolean;
-}
-const emptyAnswer = (): AnswerState => ({
-  singleSelected: null,
-  multiSelected: new Set(),
-  otherChecked: false,
-  freeText: '',
-  images: [],
-  processing: false,
-});
-
-/** Build the wire answer for a question from its local state (pure). */
-function buildAnswer(q: UserInputQuestion, s: AnswerState): UserInputResponseBody {
-  const images = s.images.length ? { images: s.images } : {};
-  if (q.mode === 'text') {
-    return { declined: false, selected: [], text: s.freeText || null, ...images };
-  }
-  if (q.mode === 'single') {
-    const chosen =
-      s.singleSelected === OTHER_SENTINEL
-        ? (s.freeText.trim() ? [s.freeText.trim()] : [])
-        : s.singleSelected
-          ? [s.singleSelected]
-          : [];
-    return { declined: false, selected: chosen, text: null, ...images };
-  }
-  const chosen = Array.from(s.multiSelected);
-  if (s.otherChecked && s.freeText.trim()) chosen.push(s.freeText.trim());
-  return { declined: false, selected: chosen, text: null, ...images };
-}
-
-/** Whether the current state is a submittable answer (pure). */
-function answerReady(q: UserInputQuestion, s: AnswerState): boolean {
-  if (s.processing) return false;
-  if (s.images.length) return true;
-  if (q.mode === 'text') return s.freeText.trim() !== '';
-  if (q.mode === 'single') {
-    if (s.singleSelected === null) return false;
-    if (s.singleSelected === OTHER_SENTINEL) return s.freeText.trim() !== '';
-    return true;
-  }
-  return s.multiSelected.size > 0 || (s.otherChecked && s.freeText.trim() !== '');
-}
-
-/** Re-derive editing state from a previously-committed answer (for the Back button). */
-function hydrate(q: UserInputQuestion, a: UserInputResponseBody): AnswerState {
-  const s = emptyAnswer();
-  if (a.declined) return s;
-  s.images = a.images ?? [];
-  if (q.mode === 'text') {
-    s.freeText = a.text ?? '';
-    return s;
-  }
-  if (q.mode === 'single') {
-    const sel = a.selected[0];
-    if (sel === undefined) return s;
-    if (q.options.some((o) => o.label === sel)) s.singleSelected = sel;
-    else {
-      s.singleSelected = OTHER_SENTINEL;
-      s.freeText = sel;
-    }
-    return s;
-  }
-  const known = new Set(q.options.map((o) => o.label));
-  a.selected.forEach((l) => {
-    if (known.has(l)) s.multiSelected.add(l);
-    else {
-      s.otherChecked = true;
-      s.freeText = l;
-    }
-  });
-  return s;
-}
+type AnswerState = UserInputAnswerState;
 
 const declinedAnswer = (): UserInputResponseBody => ({ declined: true, selected: [], text: null });
+
+function shouldCardHandleKeyEvent(
+  cardEl: HTMLElement | null,
+  isCenter: boolean,
+  isStandaloneOverlay: boolean,
+  target: EventTarget | null,
+): boolean {
+  if (typeof document === 'undefined' || !cardEl) return false;
+  const topOverlays = document.querySelectorAll('.modal-overlay, .fork-popover, .img-lightbox, .cwd-picker-modal');
+  for (const overlay of topOverlays) {
+    if (!overlay.contains(cardEl)) {
+      return false;
+    }
+  }
+  const activeEl = document.activeElement;
+  if (activeEl && cardEl.contains(activeEl)) {
+    return true;
+  }
+  if (activeEl instanceof Element && activeEl.closest('.permission-card')) {
+    return false;
+  }
+  if (target instanceof Element && target.closest('.composer, .msg-search-float, [contenteditable="true"]')) {
+    return false;
+  }
+  if (isStandaloneOverlay || isCenter) {
+    return true;
+  }
+  return !document.querySelector('.center-stage .permission-card');
+}
+
+function useUserInputKeyboard(opts: {
+  cardRef: RefObject<HTMLDivElement>;
+  q: UserInputQuestion;
+  setState: Dispatch<StateUpdater<AnswerState>>;
+  canSubmitOrNext: boolean;
+  canSkip: boolean;
+  canGoBack: boolean;
+  center?: boolean;
+  dock?: boolean;
+  disabled: boolean;
+  onSubmitOrNext: () => void;
+  onSkip: () => void;
+  onBack: () => void;
+}) {
+  const latestRef = useRef(opts);
+  latestRef.current = opts;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const cur = latestRef.current;
+      if (!shouldCardHandleKeyEvent(cur.cardRef.current, Boolean(cur.center), !cur.dock && !cur.center, e.target)) {
+        return;
+      }
+
+      const action = resolveUserInputActionShortcut(e, { canGoBack: cur.canGoBack });
+      if (action === 'submit_or_next') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (cur.canSubmitOrNext) cur.onSubmitOrNext();
+        return;
+      }
+      if (action === 'skip') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (cur.canSkip) cur.onSkip();
+        return;
+      }
+      if (action === 'prev') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        if (cur.canGoBack && !cur.disabled) cur.onBack();
+        return;
+      }
+      if (action === 'prev_blocked') {
+        // On question 1 (or single question), Esc must remain a strict no-op without
+        // closing the modal or bubbling into chat's stop/rewind handler.
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        return;
+      }
+
+      if (cur.disabled) return;
+      const showOther = cur.q.custom !== false;
+      const optTarget = resolveUserInputOptionIndex(
+        e,
+        cur.q.options.length,
+        showOther,
+        isTextEditingTarget(e.target),
+      );
+      if (optTarget === null) return;
+
+      e.preventDefault();
+      if (cur.q.mode === 'single') {
+        const nextVal =
+          optTarget === 'other' ? OTHER_OPTION_SENTINEL : cur.q.options[optTarget]?.label ?? null;
+        if (nextVal !== null) {
+          cur.setState((prev) => ({
+            ...prev,
+            singleSelected: toggleSingleOptionSelection(prev.singleSelected, nextVal),
+          }));
+        }
+        return;
+      }
+      if (cur.q.mode === 'multiple') {
+        if (optTarget === 'other') {
+          cur.setState((prev) => ({ ...prev, otherChecked: !prev.otherChecked }));
+        } else {
+          const label = cur.q.options[optTarget]?.label;
+          if (!label) return;
+          cur.setState((prev) => {
+            const next = new Set(prev.multiSelected);
+            if (next.has(label)) next.delete(label);
+            else next.add(label);
+            return { ...prev, multiSelected: next };
+          });
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
+}
 
 /** The options/text body for one question. Reused by the single card and the batch stepper. */
 function QuestionBody({
@@ -140,13 +209,13 @@ function QuestionBody({
   maxTotalBase64Bytes?: number;
 }) {
   const t = useT();
-  const freeTextRef = useRef<HTMLInputElement>(null);
+  const freeTextRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const processingRef = useRef(false);
   const [isDragging, setIsDragging] = useState(false);
   // Offer the "type your own answer" row unless the question opts out (custom === false).
   const showOther = q.custom !== false;
-  const singleOtherActive = q.mode === 'single' && state.singleSelected === OTHER_SENTINEL;
+  const singleOtherActive = q.mode === 'single' && state.singleSelected === OTHER_OPTION_SENTINEL;
   const multiOtherActive = q.mode === 'multiple' && state.otherChecked;
   useEffect(() => {
     if ((singleOtherActive || multiOtherActive) && freeTextRef.current) freeTextRef.current.focus();
@@ -267,6 +336,9 @@ function QuestionBody({
     set({ multiSelected: next });
   };
 
+  const otherIndex = q.options.length;
+  const otherKeyHint = otherIndex < 9 ? String(otherIndex + 1) : null;
+
   return (
     <div
       class={`user-input-body${isDragging ? ' is-dragging' : ''}`}
@@ -283,16 +355,30 @@ function QuestionBody({
 
       {q.mode === 'single' && q.options.length > 0 && (
         <div class="field-group">
-          {q.options.map((opt) => (
-            <label key={opt.label} class="user-input-option">
+          {q.options.map((opt, idx) => (
+            <label
+              key={opt.label}
+              class="user-input-option"
+              onClick={(e) => {
+                e.preventDefault();
+                if (!disabled) {
+                  set({ singleSelected: toggleSingleOptionSelection(state.singleSelected, opt.label) });
+                }
+              }}
+            >
               <input
                 type="radio"
                 name={`uiq-${nameSuffix}`}
                 value={opt.label}
                 checked={state.singleSelected === opt.label}
-                onChange={() => set({ singleSelected: opt.label })}
+                onChange={() => {}}
                 disabled={disabled}
               />
+              {idx < 9 && (
+                <kbd class="user-input-opt-key notranslate" translate={false} aria-hidden="true">
+                  {idx + 1}
+                </kbd>
+              )}
               <span class="user-input-option-body">
                 <span class="user-input-option-label">{opt.label}</span>
                 {opt.description && <span class="user-input-option-desc">{opt.description}</span>}
@@ -300,27 +386,40 @@ function QuestionBody({
             </label>
           ))}
           {showOther && (
-            <label class="user-input-option">
+            <label
+              class="user-input-option"
+              onClick={(e) => {
+                e.preventDefault();
+                if (!disabled) {
+                  set({ singleSelected: toggleSingleOptionSelection(state.singleSelected, OTHER_OPTION_SENTINEL) });
+                }
+              }}
+            >
               <input
                 type="radio"
                 name={`uiq-${nameSuffix}`}
-                value={OTHER_SENTINEL}
-                checked={state.singleSelected === OTHER_SENTINEL}
-                onChange={() => set({ singleSelected: OTHER_SENTINEL })}
+                value={OTHER_OPTION_SENTINEL}
+                checked={state.singleSelected === OTHER_OPTION_SENTINEL}
+                onChange={() => {}}
                 disabled={disabled}
               />
+              {otherKeyHint && (
+                <kbd class="user-input-opt-key notranslate" translate={false} aria-hidden="true">
+                  {otherKeyHint}
+                </kbd>
+              )}
               <span class="user-input-option-body">
                 <span class="user-input-option-label">{t('userInput.other')}</span>
               </span>
             </label>
           )}
           {singleOtherActive && (
-            <input
+            <textarea
               ref={freeTextRef}
-              type="text"
-              class="user-input-text"
+              class="user-input-textarea"
+              rows={3}
               value={state.freeText}
-              onInput={(e) => set({ freeText: (e.target as HTMLInputElement).value })}
+              onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}
               disabled={disabled}
               placeholder={t('userInput.placeholder')}
             />
@@ -330,7 +429,7 @@ function QuestionBody({
 
       {q.mode === 'multiple' && q.options.length > 0 && (
         <div class="field-group">
-          {q.options.map((opt) => (
+          {q.options.map((opt, idx) => (
             <label key={opt.label} class="user-input-option">
               <input
                 type="checkbox"
@@ -339,6 +438,11 @@ function QuestionBody({
                 onChange={() => toggleMulti(opt.label)}
                 disabled={disabled}
               />
+              {idx < 9 && (
+                <kbd class="user-input-opt-key notranslate" translate={false} aria-hidden="true">
+                  {idx + 1}
+                </kbd>
+              )}
               <span class="user-input-option-body">
                 <span class="user-input-option-label">{opt.label}</span>
                 {opt.description && <span class="user-input-option-desc">{opt.description}</span>}
@@ -353,18 +457,23 @@ function QuestionBody({
                 onChange={() => set({ otherChecked: !state.otherChecked })}
                 disabled={disabled}
               />
+              {otherKeyHint && (
+                <kbd class="user-input-opt-key notranslate" translate={false} aria-hidden="true">
+                  {otherKeyHint}
+                </kbd>
+              )}
               <span class="user-input-option-body">
                 <span class="user-input-option-label">{t('userInput.other')}</span>
               </span>
             </label>
           )}
           {multiOtherActive && (
-            <input
+            <textarea
               ref={freeTextRef}
-              type="text"
-              class="user-input-text"
+              class="user-input-textarea"
+              rows={3}
               value={state.freeText}
-              onInput={(e) => set({ freeText: (e.target as HTMLInputElement).value })}
+              onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}
               disabled={disabled}
               placeholder={t('userInput.placeholder')}
             />
@@ -398,23 +507,27 @@ function QuestionBody({
           class="user-input-attach-btn"
           disabled={disabled || state.processing || state.images.length >= MAX_IMAGES}
           onClick={() => fileInputRef.current?.click()}
-          title={t('attach.image')}
+          title={`${t('attach.image')} (Ctrl+V)`}
           aria-label={t('attach.image')}
         >
           <svg
-            width="14"
-            height="14"
+            width="15"
+            height="15"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
-            stroke-width="2"
+            stroke-width="1.8"
             stroke-linecap="round"
             stroke-linejoin="round"
             aria-hidden="true"
           >
-            <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l7.88-7.88" />
+            <rect x="3" y="4" width="18" height="16" rx="2.5" />
+            <circle cx="8.5" cy="9.5" r="1.5" />
+            <path d="m21 15-4.5-4.5a1.5 1.5 0 0 0-2.12 0L7 18" />
           </svg>
-          <span>{t('attach.image')}</span>
+          <kbd class="user-input-attach-kbd notranslate" translate={false}>
+            Ctrl+V
+          </kbd>
         </button>
       </div>
       <AttachmentTray
@@ -436,6 +549,7 @@ function QuestionBody({
 
 /** Modal chrome shared by the single card and the batch stepper. */
 function CardShell({
+  cardRef,
   title,
   children,
   footer,
@@ -444,6 +558,7 @@ function CardShell({
   dock,
   center,
 }: {
+  cardRef?: RefObject<HTMLDivElement>;
   title: string;
   children: preact.ComponentChildren;
   footer: preact.ComponentChildren;
@@ -454,7 +569,7 @@ function CardShell({
 }) {
   const t = useT();
   const card = (
-      <div class="modal-card permission-card">
+      <div class="modal-card permission-card" ref={cardRef} data-user-input-card="true">
         <div class="modal-header permission-header">
           <span class="permission-logo" aria-hidden="true">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
@@ -495,11 +610,27 @@ function CardShell({
   );
 }
 
-function SingleCard({ req, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
   const t = useT();
+  const cardRef = useRef<HTMLDivElement>(null);
+  const doneRef = useRef(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [state, setState] = useState<AnswerState>(emptyAnswer());
+  const [state, setStateRaw] = useState<AnswerState>(() => {
+    const stored = loadUserInputDraft(sessionId, req);
+    return stored ? stepDraftToAnswerState(stored.steps[0]) : emptyAnswerState();
+  });
+
+  const setState: Dispatch<StateUpdater<AnswerState>> = (updater) => {
+    setStateRaw((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      if (!doneRef.current) {
+        saveUserInputDraft(sessionId, req, 0, [answerStateToStepDraft(next)]);
+      }
+      return next;
+    });
+  };
+
   const q: UserInputQuestion = {
     header: req.header,
     question: req.question,
@@ -507,15 +638,21 @@ function SingleCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPr
     options: req.options,
     custom: req.custom,
   };
-  const submitDisabled = loading || !answerReady(q, state);
+  const stepDraft = answerStateToStepDraft(state);
+  const submitDisabled = loading || state.processing || !isStepDraftReady(q, stepDraft);
 
   async function submit() {
     if (submitDisabled) return;
     setLoading(true);
     setError(null);
     try {
-      const result = await submitAnswer({ request_id: req.request_id, ...buildAnswer(q, state) });
+      const result = await submitAnswer({
+        request_id: req.request_id,
+        ...stepDraftToWireResponse(q, stepDraft),
+      });
       if (!result.accepted) throw new Error('user input response was not accepted');
+      doneRef.current = true;
+      clearUserInputDraft(sessionId, req);
       onDone();
     } catch {
       setLoading(false);
@@ -523,12 +660,14 @@ function SingleCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPr
     }
   }
   async function skip() {
-    if (loading) return;
+    if (loading || state.processing) return;
     setLoading(true);
     setError(null);
     try {
       const result = await submitAnswer({ request_id: req.request_id, ...declinedAnswer() });
       if (!result.accepted) throw new Error('user input response was not accepted');
+      doneRef.current = true;
+      clearUserInputDraft(sessionId, req);
       onDone();
     } catch {
       setLoading(false);
@@ -536,8 +675,24 @@ function SingleCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPr
     }
   }
 
+  useUserInputKeyboard({
+    cardRef,
+    q,
+    setState,
+    canSubmitOrNext: !submitDisabled,
+    canSkip: !loading && !state.processing,
+    canGoBack: false,
+    center,
+    dock,
+    disabled: loading,
+    onSubmitOrNext: () => void submit(),
+    onSkip: () => void skip(),
+    onBack: () => {},
+  });
+
   return (
     <CardShell
+      cardRef={cardRef}
       title={q.header}
       dock={dock}
       center={center}
@@ -545,11 +700,17 @@ function SingleCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPr
       onClose={() => void skip()}
       footer={
         <>
-          <button class="btn" disabled={loading} onClick={skip}>
-            {t('userInput.skip')}
+          <button class="btn" disabled={loading || state.processing} onClick={skip}>
+            <span>{t('userInput.skip')}</span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              {"Ctrl + '"}
+            </span>
           </button>
           <button class="btn btn-primary" disabled={submitDisabled} onClick={submit}>
-            {t('userInput.submit')}
+            <span>{t('userInput.submit')}</span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              Ctrl + Enter
+            </span>
           </button>
         </>
       }
@@ -560,38 +721,72 @@ function SingleCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPr
   );
 }
 
-function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
   const t = useT();
   const qs = req.questions as UserInputQuestion[];
-  const [step, setStep] = useState(0);
-  const [answers, setAnswers] = useState<UserInputResponseBody[]>(qs.map(declinedAnswer));
-  const [state, setState] = useState<AnswerState>(emptyAnswer());
+  const cardRef = useRef<HTMLDivElement>(null);
+  const doneRef = useRef(false);
+
+  const [initialDraft] = useState(() => loadUserInputDraft(sessionId, req));
+  const [step, setStep] = useState<number>(() =>
+    initialDraft ? Math.max(0, Math.min(qs.length - 1, initialDraft.step)) : 0,
+  );
+  const [steps, setSteps] = useState<UserInputStepDraft[]>(() =>
+    initialDraft
+      ? qs.map((_, i) => initialDraft.steps[i] ?? emptyStepDraft())
+      : qs.map(emptyStepDraft),
+  );
+  const [state, setStateRaw] = useState<AnswerState>(() =>
+    stepDraftToAnswerState(
+      initialDraft ? (initialDraft.steps[Math.max(0, Math.min(qs.length - 1, initialDraft.step))] ?? emptyStepDraft()) : emptyStepDraft(),
+    ),
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  const stepsRef = useRef(steps);
+  stepsRef.current = steps;
+
+  const setState: Dispatch<StateUpdater<AnswerState>> = (updater) => {
+    setStateRaw((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      const curStep = stepRef.current;
+      const nextSteps = stepsRef.current.slice();
+      nextSteps[curStep] = answerStateToStepDraft(next, false);
+      stepsRef.current = nextSteps;
+      setSteps(nextSteps);
+      if (!doneRef.current) {
+        saveUserInputDraft(sessionId, req, curStep, nextSteps);
+      }
+      return next;
+    });
+  };
 
   const q = qs[step];
   const isLast = step === qs.length - 1;
 
-  // Commit the current step's edits into the accumulated answers, returning the new array.
-  function commitCurrent(): UserInputResponseBody[] {
-    const a = answerReady(q, state) ? buildAnswer(q, state) : declinedAnswer();
-    const next = answers.slice();
-    next[step] = a;
-    setAnswers(next);
-    return next;
-  }
-
-  function goToStep(committed: UserInputResponseBody[], target: number) {
+  function goToStep(nextSteps: UserInputStepDraft[], target: number) {
+    stepRef.current = target;
+    stepsRef.current = nextSteps;
+    setSteps(nextSteps);
     setStep(target);
-    setState(hydrate(qs[target], committed[target]));
+    setStateRaw(stepDraftToAnswerState(nextSteps[target]));
+    if (!doneRef.current) {
+      saveUserInputDraft(sessionId, req, target, nextSteps);
+    }
   }
 
-  async function postAll(all: UserInputResponseBody[]) {
+  async function postAll(allSteps: UserInputStepDraft[]) {
     setLoading(true);
     setError(null);
     try {
-      const result = await submitAnswer({ request_id: req.request_id, responses: all });
+      const responses = qs.map((question, idx) => stepDraftToWireResponse(question, allSteps[idx]));
+      const result = await submitAnswer({ request_id: req.request_id, responses });
       if (!result.accepted) throw new Error('user input response was not accepted');
+      doneRef.current = true;
+      clearUserInputDraft(sessionId, req);
       onDone();
     } catch {
       setLoading(false);
@@ -600,31 +795,53 @@ function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPro
   }
 
   function next() {
-    if (loading) return;
-    const committed = commitCurrent();
-    if (isLast) void postAll(committed);
-    else goToStep(committed, step + 1);
+    if (loading || state.processing) return;
+    const nextSteps = stepsRef.current.slice();
+    nextSteps[step] = answerStateToStepDraft(state, false);
+    if (isLast) {
+      stepsRef.current = nextSteps;
+      setSteps(nextSteps);
+      void postAll(nextSteps);
+    } else {
+      goToStep(nextSteps, step + 1);
+    }
   }
   function back() {
-    if (loading || step === 0) return;
-    const committed = commitCurrent();
-    goToStep(committed, step - 1);
+    if (loading || state.processing || step === 0) return;
+    // Preserve the current step's full draft (including unsubmitted partial text or
+    // attached images) instead of discarding unready input on Back.
+    const nextSteps = stepsRef.current.slice();
+    const curWasDeclined = Boolean(nextSteps[step]?.declined);
+    const hasEdit =
+      state.singleSelected !== null ||
+      state.multiSelected.size > 0 ||
+      state.otherChecked ||
+      state.freeText.length > 0 ||
+      state.images.length > 0;
+    nextSteps[step] = answerStateToStepDraft(state, !hasEdit && curWasDeclined);
+    goToStep(nextSteps, step - 1);
   }
   function skipCurrent() {
     if (loading || state.processing) return;
-    const nextAnswers = answers.slice();
-    nextAnswers[step] = declinedAnswer();
-    setAnswers(nextAnswers);
-    if (isLast) void postAll(nextAnswers);
-    else goToStep(nextAnswers, step + 1);
+    const nextSteps = stepsRef.current.slice();
+    nextSteps[step] = { ...emptyStepDraft(), declined: true };
+    if (isLast) {
+      stepsRef.current = nextSteps;
+      setSteps(nextSteps);
+      void postAll(nextSteps);
+    } else {
+      goToStep(nextSteps, step + 1);
+    }
   }
   async function skipAll() {
-    if (loading) return;
+    if (loading || state.processing) return;
     setLoading(true);
     setError(null);
     try {
       const result = await submitAnswer({ request_id: req.request_id, responses: qs.map(declinedAnswer) });
       if (!result.accepted) throw new Error('user input response was not accepted');
+      doneRef.current = true;
+      clearUserInputDraft(sessionId, req);
       onDone();
     } catch {
       setLoading(false);
@@ -632,18 +849,27 @@ function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPro
     }
   }
 
-  const nextDisabled = loading || !answerReady(q, state);
-  const otherStepsBytes = answers.reduce(
-    (sum, item, idx) => (idx === step || !item.images?.length ? sum : sum + imageBase64Bytes(item.images)),
-    0,
-  );
-  const maxStepBase64Bytes = Math.min(
-    MAX_TOTAL_IMAGE_BASE64_BYTES,
-    Math.max(0, 24 * 1024 * 1024 - otherStepsBytes),
-  );
+  const nextDisabled = loading || state.processing || !isStepDraftReady(q, answerStateToStepDraft(state));
+  const maxStepBase64Bytes = resolveMaxStepImageBytes(steps, step);
+
+  useUserInputKeyboard({
+    cardRef,
+    q,
+    setState,
+    canSubmitOrNext: !nextDisabled,
+    canSkip: !loading && !state.processing,
+    canGoBack: step > 0,
+    center,
+    dock,
+    disabled: loading,
+    onSubmitOrNext: next,
+    onSkip: skipCurrent,
+    onBack: back,
+  });
 
   return (
     <CardShell
+      cardRef={cardRef}
       title={`${q.header} (${step + 1}/${qs.length})`}
       dock={dock}
       center={center}
@@ -651,19 +877,40 @@ function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPro
       onClose={() => void skipAll()}
       footer={
         <>
-          <button class="btn user-input-skip-all" disabled={loading} onClick={skipAll}>
+          <button class="btn user-input-skip-all" disabled={loading || state.processing} onClick={skipAll}>
             {t('userInput.skipAll')}
           </button>
           {step > 0 && (
-            <button class="btn" disabled={loading || state.processing} onClick={back}>
-              ←
+            <button
+              class="btn"
+              disabled={loading || state.processing}
+              onClick={back}
+              title={t('userInput.prevQuestion')}
+              aria-label={t('userInput.prevQuestion')}
+            >
+              <span>←</span>
+              <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+                Esc
+              </span>
             </button>
           )}
           <button class="btn" disabled={loading || state.processing} onClick={skipCurrent}>
-            {t('userInput.skipQuestion')}
+            <span>{t('userInput.skipQuestion')}</span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              {"Ctrl + '"}
+            </span>
           </button>
-          <button class="btn btn-primary" disabled={nextDisabled} onClick={next}>
-            {isLast ? t('userInput.submit') : '→'}
+          <button
+            class="btn btn-primary"
+            disabled={nextDisabled}
+            onClick={next}
+            title={isLast ? undefined : t('userInput.nextQuestion')}
+            aria-label={isLast ? undefined : t('userInput.nextQuestion')}
+          >
+            <span>{isLast ? t('userInput.submit') : '→'}</span>
+            <span class="save-shortcut-hint notranslate" translate={false} aria-hidden="true">
+              Ctrl + Enter
+            </span>
           </button>
         </>
       }
@@ -681,9 +928,9 @@ function BatchCard({ req, onDone, submitAnswer, dock, center }: UserInputCardPro
   );
 }
 
-export function UserInputCard({ req, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+export function UserInputCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
   const isBatch = isUserInputBatch(req);
   return isBatch
-    ? <BatchCard req={req} onDone={onDone} submitAnswer={submitAnswer} dock={dock} center={center} />
-    : <SingleCard req={req} onDone={onDone} submitAnswer={submitAnswer} dock={dock} center={center} />;
+    ? <BatchCard req={req} sessionId={sessionId} onDone={onDone} submitAnswer={submitAnswer} dock={dock} center={center} />
+    : <SingleCard req={req} sessionId={sessionId} onDone={onDone} submitAnswer={submitAnswer} dock={dock} center={center} />;
 }

@@ -225,11 +225,15 @@ function KeyValueEditor({
   entries,
   onChange,
   addLabel,
+  keyPlaceholder,
+  valuePlaceholder,
 }: {
   title: string;
   entries: Record<string, string>;
   onChange: (next: Record<string, string>) => void;
   addLabel: string;
+  keyPlaceholder: string;
+  valuePlaceholder: string;
 }) {
   const pairs = Object.entries(entries);
   return (
@@ -260,7 +264,7 @@ function KeyValueEditor({
             type="text"
             class="mcp-field-input is-mono"
             value={k}
-            placeholder="KEY"
+            placeholder={keyPlaceholder}
             onInput={(e) => {
               const newKey = (e.target as HTMLInputElement).value;
               const next: Record<string, string> = {};
@@ -274,7 +278,7 @@ function KeyValueEditor({
             type="text"
             class="mcp-field-input is-mono"
             value={v}
-            placeholder="VALUE"
+            placeholder={valuePlaceholder}
             onInput={(e) => {
               const newVal = (e.target as HTMLInputElement).value;
               onChange({ ...entries, [k]: newVal });
@@ -1271,7 +1275,15 @@ export function McpSkillsSettingsPane({
                         <span class={'mcp-status-dot ' + status} />
                         <strong class="notranslate" translate={false}>{srv.name}</strong>
                         <span class="settings-v2-tag">{srv.transport}</span>
-                        {srv.scope && <span class="settings-v2-tag is-subtle">{srv.scope}</span>}
+                        {srv.scope && (
+                          <span class="settings-v2-tag is-subtle">
+                            {srv.scope === 'global'
+                              ? t('settings.mcpScopeGlobal')
+                              : srv.scope === 'session'
+                                ? t('settings.mcpScopeSession')
+                                : t('settings.mcpScopeProject')}
+                          </span>
+                        )}
                         {!srv.disabled && status === 'connected' && live?.tool_count != null && (
                           <span
                             class="settings-v2-tag is-ok is-compact-num"
@@ -1341,7 +1353,7 @@ export function McpSkillsSettingsPane({
                           {srv.transport === 'stdio' ? (
                             <>
                               <label class="mcp-field">
-                                <span>command</span>
+                                <span>{t('settings.mcpCommand')}</span>
                                 <input
                                   type="text"
                                   class="mcp-field-input is-mono"
@@ -1355,7 +1367,7 @@ export function McpSkillsSettingsPane({
                                 />
                               </label>
                               <label class="mcp-field is-span-2">
-                                <span>args</span>
+                                <span>{t('settings.mcpArgs')}</span>
                                 <input
                                   type="text"
                                   class="mcp-field-input is-mono"
@@ -1372,7 +1384,7 @@ export function McpSkillsSettingsPane({
                             </>
                           ) : (
                             <label class="mcp-field">
-                              <span>url</span>
+                              <span>{t('settings.mcpUrl')}</span>
                               <input
                                 type="text"
                                 class="mcp-field-input is-mono"
@@ -1408,7 +1420,7 @@ export function McpSkillsSettingsPane({
                           </label>
 
                           <label class="mcp-field is-compact">
-                            <span>scope</span>
+                            <span>{t('settings.mcpScope')}</span>
                             <select
                               class="mcp-field-input is-compact-ctrl"
                               value={srv.scope || 'project'}
@@ -1419,14 +1431,14 @@ export function McpSkillsSettingsPane({
                                 );
                               }}
                             >
-                              <option value="project">project</option>
-                              <option value="session">session</option>
-                              <option value="global">global</option>
+                              <option value="project">{t('settings.mcpScopeProject')}</option>
+                              <option value="session">{t('settings.mcpScopeSession')}</option>
+                              <option value="global">{t('settings.mcpScopeGlobal')}</option>
                             </select>
                           </label>
 
                           <label class="mcp-field is-compact">
-                            <span>maxConcurrentCalls</span>
+                            <span>{t('settings.mcpMaxConcurrentCalls')}</span>
                             <input
                               type="number"
                               min={1}
@@ -1464,7 +1476,7 @@ export function McpSkillsSettingsPane({
                           </label>
 
                           <label class="mcp-field is-compact">
-                            <span>timeout_ms</span>
+                            <span>{t('settings.mcpTimeoutMs')}</span>
                             <input
                               type="number"
                               min={1000}
@@ -1500,13 +1512,13 @@ export function McpSkillsSettingsPane({
                         )}
 
                         <div class="mcp-field">
-                          <span>autoApprove</span>
+                          <span>{t('settings.mcpAutoApprove')}</span>
                           <div class="mcp-approve-row">
                             <input
                               type="text"
                               class="mcp-field-input is-mono"
                               disabled={Boolean(srv.trust)}
-                              placeholder={srv.trust ? '*' : 'toolA, toolB'}
+                              placeholder={srv.trust ? '*' : t('settings.mcpAutoApprovePlaceholder')}
                               value={srv.trust ? '*' : (srv.autoApprove || []).join(', ')}
                               onInput={(e) => {
                                 const raw = (e.target as HTMLInputElement).value;
@@ -1527,16 +1539,18 @@ export function McpSkillsSettingsPane({
                                   );
                                 }}
                               />
-                              <span>trust</span>
+                              <span>{t('settings.mcpTrustLabel')}</span>
                             </label>
                           </div>
                         </div>
 
                         {srv.transport === 'stdio' ? (
                           <KeyValueEditor
-                            title="env"
+                            title={t('settings.mcpEnv')}
                             entries={srv.env || {}}
                             addLabel={t('settings.add')}
+                            keyPlaceholder={t('settings.mcpKvKeyPlaceholder')}
+                            valuePlaceholder={t('settings.mcpKvValuePlaceholder')}
                             onChange={(env) =>
                               updateMcpServers((prev) =>
                                 prev.map((item, i) => (i === idx ? { ...item, env } : item)),
@@ -1545,9 +1559,11 @@ export function McpSkillsSettingsPane({
                           />
                         ) : (
                           <KeyValueEditor
-                            title="headers"
+                            title={t('settings.mcpHeaders')}
                             entries={srv.headers || {}}
                             addLabel={t('settings.add')}
+                            keyPlaceholder={t('settings.mcpKvKeyPlaceholder')}
+                            valuePlaceholder={t('settings.mcpKvValuePlaceholder')}
                             onChange={(headers) =>
                               updateMcpServers((prev) =>
                                 prev.map((item, i) => (i === idx ? { ...item, headers } : item)),

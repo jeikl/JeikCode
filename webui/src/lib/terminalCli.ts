@@ -30,9 +30,12 @@ export interface TerminalCliMarker {
   prefix: string;
 }
 
+export type TerminalMockScenario = 'matched' | 'mismatch' | 'terminal_newer' | 'missing';
+
 export interface TerminalCliStatus {
   platform: string;
   state: TerminalCliState | string;
+  desktop_app?: { path: string; version?: string | null } | null;
   desktop_cli: TerminalCliEntry;
   target_path: string;
   target?: TerminalCliEntry | null;
@@ -41,6 +44,12 @@ export interface TerminalCliStatus {
   active_on_path: boolean;
   entries: TerminalCliEntry[];
   path_has_target: boolean;
+  path_resolved?: string | null;
+  path_resolved_version?: string | null;
+  path_matches_desktop?: boolean;
+  active_newer_than_desktop?: boolean;
+  is_mock?: boolean;
+  mock_scenario?: TerminalMockScenario;
   shell: string;
   rc_files: string[];
   writable: boolean;
@@ -85,6 +94,37 @@ export function hasTerminalCliIpc(): boolean {
   return typeof tauriCore()?.invoke === 'function';
 }
 
+async function fetchMockJson<T>(url: string, init?: RequestInit): Promise<T> {
+  if (!import.meta.env.DEV) {
+    throw new Error('terminal CLI mock endpoints are disabled outside dev mode');
+  }
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers || {}),
+    },
+  });
+  const ct = res.headers.get('content-type') || '';
+  if (!res.ok || !ct.includes('application/json')) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+/** 检测当前环境中终端检查模块是否可用（桌面端 IPC 或本地 Vite dev mock 端点）。 */
+export async function probeTerminalCliAvailable(): Promise<boolean> {
+  if (hasTerminalCliIpc()) return true;
+  if (!import.meta.env.DEV) return false;
+  try {
+    const data = await fetchMockJson<Partial<TerminalCliStatus>>('/terminal-cli/status');
+    return Boolean(data && data.desktop_cli && data.is_mock);
+  } catch {
+    return false;
+  }
+}
+
 function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const core = tauriCore();
   if (!core || typeof core.invoke !== 'function') {
@@ -94,7 +134,10 @@ function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 }
 
 export function getTerminalCliStatus(): Promise<TerminalCliStatus> {
-  return invoke<TerminalCliStatus>('terminal_check_status');
+  if (hasTerminalCliIpc()) {
+    return invoke<TerminalCliStatus>('terminal_check_status');
+  }
+  return fetchMockJson<TerminalCliStatus>('/terminal-cli/status');
 }
 
 export function installTerminalCli(options: {
@@ -102,12 +145,47 @@ export function installTerminalCli(options: {
   ensurePath?: boolean;
   pathOnly?: boolean;
 }): Promise<TerminalCliInstallResult> {
-  return invoke<TerminalCliInstallResult>('terminal_install_cli', {
-    options: {
+  if (hasTerminalCliIpc()) {
+    return invoke<TerminalCliInstallResult>('terminal_install_cli', {
+      options: {
+        replace: options.replace ?? false,
+        ensurePath: options.ensurePath ?? true,
+        pathOnly: options.pathOnly ?? false,
+      },
+    });
+  }
+  return fetchMockJson<TerminalCliInstallResult>('/terminal-cli/install', {
+    method: 'POST',
+    body: JSON.stringify({
       replace: options.replace ?? false,
       ensurePath: options.ensurePath ?? true,
       pathOnly: options.pathOnly ?? false,
-    },
+    }),
+  });
+}
+
+export function repairTerminalPath(options?: {
+  replace?: boolean;
+}): Promise<TerminalCliInstallResult> {
+  if (hasTerminalCliIpc()) {
+    return installTerminalCli(
+      options?.replace
+        ? { replace: true, ensurePath: true, pathOnly: false }
+        : { replace: false, ensurePath: true, pathOnly: true },
+    );
+  }
+  return fetchMockJson<TerminalCliInstallResult>('/terminal-cli/repair', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function setMockTerminalScenario(
+  scenario: TerminalMockScenario,
+): Promise<TerminalCliStatus> {
+  return fetchMockJson<TerminalCliStatus>('/terminal-cli/scenario', {
+    method: 'POST',
+    body: JSON.stringify({ scenario }),
   });
 }
 

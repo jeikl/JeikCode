@@ -1746,6 +1746,19 @@ export function mockApiPlugin(): Plugin {
                 reasoning_effort: 'medium',
                 reasoning_levels: ['low', 'medium', 'high'],
               },
+              {
+                id: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                provider: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                type: 'openai',
+                supports_vision: true,
+                context_window: 1000000,
+                max_output_tokens: 65536,
+                effort_applicable: true,
+                reasoning_effort: 'max',
+                reasoning_levels: ['off', 'low', 'medium', 'high', 'max'],
+              },
             ],
             health: {
               status: 'ok',
@@ -1794,6 +1807,18 @@ export function mockApiPlugin(): Plugin {
                 context_window: 200000,
                 max_output_tokens: 100000,
                 reasoning_effort: 'high',
+                account: 'openai-default',
+              },
+              {
+                name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+                model_id: 'deepseek-v4.1-flash-0820-preview',
+                type: 'openai',
+                base_url: 'https://api.openai.com/v1',
+                context_window: 1000000,
+                max_output_tokens: 65536,
+                supports_vision: true,
+                reasoning_effort: 'max',
                 account: 'openai-default',
               },
             ],
@@ -1861,6 +1886,20 @@ export function mockApiPlugin(): Plugin {
               reasoning_effort: 'high',
               reasoning_levels: ['low', 'medium', 'high'],
             },
+            {
+              id: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              provider: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              display_name: 'openkodo/deepseek-v4.1-flash-0820-preview',
+              account: 'openai-default',
+              type: 'openai',
+              supports_vision: true,
+              context_window: 1000000,
+              max_output_tokens: 65536,
+              effort_applicable: true,
+              reasoning_effort: 'max',
+              reasoning_levels: ['off', 'low', 'medium', 'high', 'max'],
+            },
           ]);
         }
 
@@ -1913,6 +1952,20 @@ export function mockApiPlugin(): Plugin {
               : parsedUrl.searchParams.get('working_dir') || undefined;
             broadcastMockGlobalEvent({ type: 'capabilities_changed', ...(wd ? { working_dir: wd } : {}) });
             sendJson({ ok: true, status: 'reloading', runtime_reloaded: true, deferred: false });
+          });
+          return;
+        }
+
+        if (pathname === '/live/provider' && req.method === 'POST') {
+          void readJsonBody(req).catch(() => ({})).then((body: any) => {
+            sendJson({ ok: true, provider: body?.provider || 'gemini-2.5-pro' });
+          });
+          return;
+        }
+
+        if (pathname === '/live/reasoning_effort' && req.method === 'POST') {
+          void readJsonBody(req).catch(() => ({})).then(() => {
+            sendJson({ ok: true });
           });
           return;
         }
@@ -2083,6 +2136,25 @@ export function mockApiPlugin(): Plugin {
             return;
           }
           return sendJson(mockSettingsStore.desktopSettings);
+        }
+
+        if (pathname === '/terminal-cli/status') {
+          return sendJson(mockSettingsStore.getTerminalCliStatus());
+        }
+
+        if (pathname === '/terminal-cli/repair' && req.method === 'POST') {
+          return sendJson(mockSettingsStore.repairTerminalPath());
+        }
+
+        if (pathname === '/terminal-cli/install' && req.method === 'POST') {
+          return sendJson(mockSettingsStore.repairTerminalPath());
+        }
+
+        if (pathname === '/terminal-cli/scenario' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            sendJson(mockSettingsStore.setTerminalMockScenario(body?.scenario));
+          });
+          return;
         }
 
         const sidebarView = () => ({ hidden: [...sidebarHidden], pinned: sidebarPinned });

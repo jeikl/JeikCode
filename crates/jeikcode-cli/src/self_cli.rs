@@ -58,6 +58,10 @@ pub struct CliStatus {
     pub active_on_path: bool,
     pub entries: Vec<CliEntry>,
     pub path_has_target: bool,
+    pub path_resolved: Option<String>,
+    pub path_resolved_version: Option<String>,
+    pub path_matches_desktop: bool,
+    pub active_newer_than_desktop: bool,
     pub shell: String,
     pub rc_files: Vec<String>,
     pub writable: bool,
@@ -269,6 +273,16 @@ fn classify_state(input: &StateInput<'_>) -> &'static str {
 }
 
 pub fn status_for(home: &Path, config_dir: &Path, desktop_cli: &Path) -> CliStatus {
+    status_for_with_path(home, config_dir, desktop_cli, None)
+}
+
+fn status_for_with_path(
+    home: &Path,
+    config_dir: &Path,
+    desktop_cli: &Path,
+    path_override: Option<std::ffi::OsString>,
+) -> CliStatus {
+    let effective_path = fresh_effective_path_var(path_override);
     let platform = std::env::consts::OS.to_string();
     let target = target_path(home);
     let marker = read_marker(config_dir);
@@ -301,7 +315,13 @@ pub fn status_for(home: &Path, config_dir: &Path, desktop_cli: &Path) -> CliStat
         active: false,
     });
 
-    let entries = collect_path_entries(home, desktop_cli, &target, target_owned);
+    let entries = collect_path_entries(
+        home,
+        desktop_cli,
+        &target,
+        target_owned,
+        effective_path.as_ref(),
+    );
     let active = entries.first().cloned();
     let active_is_target = active
         .as_ref()
@@ -323,12 +343,22 @@ pub fn status_for(home: &Path, config_dir: &Path, desktop_cli: &Path) -> CliStat
             .map(|m| m.rc_files.clone())
             .unwrap_or_else(|| vec![rc_file_for_shell(home, &shell).display().to_string()])
     };
-    let proc_path_has_target = path_contains_dir(std::env::var_os("PATH"), target.parent());
+    let proc_path_has_target = path_contains_dir(effective_path.clone(), target.parent());
     let path_has_target = proc_path_has_target
         || (!managed_by_installer
             && target
                 .parent()
                 .is_some_and(|dir| rc_contains_path_block(&rc_files, dir, &shell)));
+    let resolved_path_entries = resolve_effective_path_entries(
+        &target,
+        &rc_files,
+        &shell,
+        managed_by_installer,
+        effective_path.as_ref(),
+    );
+    let path_resolved_path = resolved_path_entries.first().cloned();
+    let path_resolved = path_resolved_path.as_ref().map(|p| p.display().to_string());
+    let path_resolved_version = path_resolved_path.as_deref().and_then(probe_version);
     let active_on_path = active.as_ref().is_some_and(|a| {
         let path = Path::new(&a.path);
         if same_path(path, &target) {
@@ -340,7 +370,7 @@ pub fn status_for(home: &Path, config_dir: &Path, desktop_cli: &Path) -> CliStat
                 || a.source == "system"
                 || path
                     .parent()
-                    .is_some_and(|dir| path_contains_dir(std::env::var_os("PATH"), Some(dir)))
+                    .is_some_and(|dir| path_contains_dir(effective_path.clone(), Some(dir)))
         }
     });
     let writable = target.parent().is_some_and(is_dir_writable);
@@ -349,9 +379,19 @@ pub fn status_for(home: &Path, config_dir: &Path, desktop_cli: &Path) -> CliStat
     let desktop_newer_than_target = target_version.as_deref().map_or(true, |v| {
         jeikcode_updater::version_is_newer(&desktop_version, v)
     });
-    let active_newer_than_desktop = active_version
+    let effective_terminal_version = path_resolved_version
         .as_deref()
+        .or(active_version.as_deref());
+    let active_newer_than_desktop = effective_terminal_version
         .is_some_and(|v| jeikcode_updater::version_is_newer(v, &desktop_version));
+    let path_matches_desktop = path_resolved_path.as_deref().is_some_and(|resolved| {
+        if managed_by_installer {
+            same_path(resolved, desktop_cli)
+        } else {
+            same_path(resolved, desktop_cli)
+                || (target_owned && !desktop_newer_than_target && same_path(resolved, &target))
+        }
+    });
 
     let state = classify_state(&StateInput {
         target_owned,
@@ -379,7 +419,11 @@ pub fn status_for(home: &Path, config_dir: &Path, desktop_cli: &Path) -> CliStat
         && !active_is_desktop
         && writable
         && (active.is_some() || target_exists);
-    let can_repair_path = !managed_by_installer && target_exists && !path_has_target && writable;
+    let can_repair_path = if managed_by_installer {
+        desktop_cli.is_file() && !path_matches_desktop
+    } else {
+        desktop_cli.is_file() && !path_matches_desktop && writable
+    };
 
     CliStatus {
         platform,
@@ -392,6 +436,10 @@ pub fn status_for(home: &Path, config_dir: &Path, desktop_cli: &Path) -> CliStat
         active_on_path,
         entries,
         path_has_target,
+        path_resolved,
+        path_resolved_version,
+        path_matches_desktop,
+        active_newer_than_desktop,
         shell,
         rc_files,
         writable,
@@ -424,31 +472,38 @@ pub fn install_for(
     });
 
     if opts.path_only {
-        if !target_exists {
-            return install_err(&target, "target does not exist");
+        #[cfg(windows)]
+        {
+            return repair_windows_path(source);
         }
-        let shell = detect_shell();
-        let (rcs, added, already) = match ensure_path_block(home, marker.as_ref(), &shell) {
-            Ok(v) => v,
-            Err(e) => return install_err(&target, format!("cannot update PATH: {e}")),
-        };
-        let version = probe_version(&target).unwrap_or_default();
-        if let Some(mut m) = marker {
-            if !rcs.is_empty() {
-                m.rc_files = rcs.iter().map(|p| p.display().to_string()).collect();
-                let _ = write_marker(config_dir, &m);
+        #[cfg(not(windows))]
+        {
+            if !target_exists {
+                return install_err(&target, "target does not exist");
             }
+            let shell = detect_shell();
+            let (rcs, added, already) = match ensure_path_block(home, marker.as_ref(), &shell) {
+                Ok(v) => v,
+                Err(e) => return install_err(&target, format!("cannot update PATH: {e}")),
+            };
+            let version = probe_version(&target).unwrap_or_default();
+            if let Some(mut m) = marker {
+                if !rcs.is_empty() {
+                    m.rc_files = rcs.iter().map(|p| p.display().to_string()).collect();
+                    let _ = write_marker(config_dir, &m);
+                }
+            }
+            return InstallResult {
+                success: true,
+                path: target.display().to_string(),
+                version,
+                backed_up: None,
+                rc_files: rcs.iter().map(|p| p.display().to_string()).collect(),
+                path_added: added,
+                path_already_present: already,
+                error: None,
+            };
         }
-        return InstallResult {
-            success: true,
-            path: target.display().to_string(),
-            version,
-            backed_up: None,
-            rc_files: rcs.iter().map(|p| p.display().to_string()).collect(),
-            path_added: added,
-            path_already_present: already,
-            error: None,
-        };
     }
 
     if target_exists && !owned && !opts.replace {
@@ -629,6 +684,265 @@ pub fn uninstall_for(_home: &Path, config_dir: &Path) -> UninstallResult {
     }
 }
 
+#[cfg(windows)]
+fn repair_windows_path(source: &Path) -> InstallResult {
+    if !source.is_file() {
+        return install_err(source, "desktop CLI does not exist");
+    }
+    let Some(source_dir) = source.parent() else {
+        return install_err(source, "cannot resolve desktop CLI directory");
+    };
+    let added = match prepend_hkcu_path(source_dir) {
+        Ok(changed) => changed,
+        Err(e) => return install_err(source, format!("cannot update Windows PATH: {e}")),
+    };
+
+    let mut backed_up: Option<String> = None;
+    let effective_path = fresh_effective_path_var(None);
+    if let Ok(iter) = which::which_in_all("jeikcode", effective_path.as_deref(), Path::new(".")) {
+        if let Some(first) = iter.into_iter().find(|p| p.is_file()) {
+            if !same_path(&first, source) {
+                match replace_executable_from_source(source, &first) {
+                    Ok(b) => backed_up = b,
+                    Err(e) => {
+                        return install_err(
+                            &first,
+                            format!("cannot replace shadowing CLI at {}: {e}", first.display()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    InstallResult {
+        success: true,
+        path: source.display().to_string(),
+        version: probe_version(source).unwrap_or_else(|| DESKTOP_VERSION.to_string()),
+        backed_up,
+        rc_files: Vec::new(),
+        path_added: added,
+        path_already_present: !added,
+        error: None,
+    }
+}
+
+#[cfg(windows)]
+fn replace_executable_from_source(source: &Path, dst: &Path) -> io::Result<Option<String>> {
+    let tmp = temp_path(dst);
+    let _ = fs::remove_file(&tmp);
+    fs::copy(source, &tmp)?;
+    let bak = backup_path(dst);
+    let _ = fs::remove_file(&bak);
+    if let Err(e) = fs::rename(dst, &bak) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::rename(&bak, dst);
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(Some(bak.display().to_string()))
+}
+
+#[cfg(windows)]
+fn prepend_hkcu_path(dir: &Path) -> io::Result<bool> {
+    use winreg::enums::{RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::{RegKey, RegValue};
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (env, _) = hkcu
+        .create_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("open Environment key: {e}")))?;
+
+    let existing_type = env
+        .get_raw_value("Path")
+        .map(|v| v.vtype)
+        .unwrap_or(RegType::REG_EXPAND_SZ);
+    let cur: String = env.get_value("Path").unwrap_or_default();
+    let dir_str = dir.to_string_lossy().to_string();
+    let new = prepend_windows_path_entries(&cur, &dir_str, |k| find_env_var_ci(k));
+    if new == cur {
+        return Ok(false);
+    }
+    if existing_type == RegType::REG_EXPAND_SZ || new.contains('%') {
+        let mut wide: Vec<u16> = new.encode_utf16().collect();
+        wide.push(0);
+        let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
+        env.set_raw_value(
+            "Path",
+            &RegValue {
+                vtype: RegType::REG_EXPAND_SZ,
+                bytes,
+            },
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("write Path: {e}")))?;
+    } else {
+        env.set_value("Path", &new)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("write Path: {e}")))?;
+    }
+    crate::uninstall::actions::broadcast_setting_change();
+    Ok(true)
+}
+
+#[cfg(any(windows, test))]
+fn find_env_var_ci(key: &str) -> Option<String> {
+    std::env::vars_os()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+}
+
+#[cfg(any(windows, test))]
+fn expand_windows_percent_vars(input: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let name = &after_start[..end];
+            if !name.is_empty() {
+                if let Some(val) = lookup(name) {
+                    out.push_str(&val);
+                    rest = &after_start[end + 1..];
+                    continue;
+                }
+            }
+            out.push('%');
+            out.push_str(name);
+            out.push('%');
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_path_segment(seg: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    let unquoted = seg.trim().trim_matches('"');
+    let expanded = expand_windows_percent_vars(unquoted, lookup);
+    let trimmed = expanded.trim_end_matches(['\\', '/']);
+    let base = if trimmed.is_empty() {
+        &expanded
+    } else {
+        trimmed
+    };
+    base.to_ascii_lowercase()
+}
+
+#[cfg(any(windows, test))]
+fn prepend_windows_path_entries<F>(existing: &str, dir: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let target_norm = normalize_windows_path_segment(dir, &lookup);
+    let clean_dir = dir.trim().trim_end_matches(['\\', '/']);
+    let first = if clean_dir.is_empty() {
+        dir.trim().to_string()
+    } else {
+        clean_dir.to_string()
+    };
+    let mut out = vec![first];
+    for seg in existing.split(';') {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if normalize_windows_path_segment(s, &lookup) == target_norm {
+            continue;
+        }
+        out.push(s.to_string());
+    }
+    out.join(";")
+}
+
+fn fresh_effective_path_var(
+    path_override: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    if let Some(override_val) = path_override {
+        return Some(override_val);
+    }
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+        use winreg::RegKey;
+
+        let mut parts: Vec<String> = Vec::new();
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok(env) = hklm.open_subkey_with_flags(
+            "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+            KEY_READ,
+        ) {
+            if let Ok(raw) = env.get_value::<String, _>("Path") {
+                for seg in raw.split(';') {
+                    let expanded = expand_windows_percent_vars(seg.trim(), &find_env_var_ci);
+                    if !expanded.is_empty() {
+                        parts.push(expanded);
+                    }
+                }
+            }
+        }
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(env) = hkcu.open_subkey_with_flags("Environment", KEY_READ) {
+            if let Ok(raw) = env.get_value::<String, _>("Path") {
+                for seg in raw.split(';') {
+                    let expanded = expand_windows_percent_vars(seg.trim(), &find_env_var_ci);
+                    if !expanded.is_empty() {
+                        parts.push(expanded);
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(std::ffi::OsString::from(parts.join(";")));
+        }
+    }
+    std::env::var_os("PATH")
+}
+
+fn resolve_effective_path_entries(
+    target: &Path,
+    rc_files: &[String],
+    shell: &str,
+    managed_by_installer: bool,
+    effective_path: Option<&std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let dir_in_env_path = path_contains_dir(effective_path.cloned(), target.parent());
+    if !managed_by_installer
+        && !dir_in_env_path
+        && target.is_file()
+        && target
+            .parent()
+            .is_some_and(|dir| rc_contains_path_block(rc_files, dir, shell))
+    {
+        seen.insert(canonical_or_normalized(target));
+        out.push(target.to_path_buf());
+    }
+    if let Ok(iter) = which::which_in_all(
+        "jeikcode",
+        effective_path.map(|s| s.as_os_str()),
+        Path::new("."),
+    ) {
+        for path in iter {
+            if !path.is_file() {
+                continue;
+            }
+            if seen.insert(canonical_or_normalized(&path)) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
 fn ensure_path_block(
     home: &Path,
     marker: Option<&CliInstallMarker>,
@@ -691,10 +1005,15 @@ fn collect_path_entries(
     desktop_cli: &Path,
     target: &Path,
     target_owned: bool,
+    effective_path: Option<&std::ffi::OsString>,
 ) -> Vec<CliEntry> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg!(windows) {
-        if let Ok(iter) = which::which_all("jeikcode") {
+        if let Ok(iter) = which::which_in_all(
+            "jeikcode",
+            effective_path.map(|s| s.as_os_str()),
+            Path::new("."),
+        ) {
             candidates.extend(iter);
         }
     } else {
@@ -703,7 +1022,11 @@ fn collect_path_entries(
         // per-user and package-manager locations directly so the settings page
         // does not falsely report "not installed" for an existing CLI.
         candidates.push(home.join(".local").join("bin").join(cli_file_name()));
-        if let Ok(iter) = which::which_all("jeikcode") {
+        if let Ok(iter) = which::which_in_all(
+            "jeikcode",
+            effective_path.map(|s| s.as_os_str()),
+            Path::new("."),
+        ) {
             candidates.extend(iter);
         }
         #[cfg(target_os = "macos")]
@@ -1276,5 +1599,82 @@ mod tests {
         let uninstall = uninstall_for(&home, &config);
         assert!(!uninstall.success);
         assert!(target.exists());
+    }
+
+    #[test]
+    fn expands_windows_percent_vars_case_insensitively() {
+        let lookup = |k: &str| match k.to_ascii_lowercase().as_str() {
+            "userprofile" => Some(r"C:\Users\Alice".to_string()),
+            "localappdata" => Some(r"C:\Users\Alice\AppData\Local".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_windows_percent_vars(r"%USERPROFILE%\.local\bin;%MISSING%\bin", &lookup),
+            r"C:\Users\Alice\.local\bin;%MISSING%\bin"
+        );
+        assert_eq!(
+            expand_windows_percent_vars(r"%localappdata%\Programs\JeikCode", &lookup),
+            r"C:\Users\Alice\AppData\Local\Programs\JeikCode"
+        );
+    }
+
+    #[test]
+    fn prepend_windows_path_entries_dedupes_and_moves_to_front() {
+        let lookup = |k: &str| match k.to_ascii_lowercase().as_str() {
+            "userprofile" => Some(r"C:\Users\Alice".to_string()),
+            _ => None,
+        };
+        let existing = r"C:\Windows\System32;%USERPROFILE%\.local\bin\;D:\Tools\JeikCode\";
+        let updated = prepend_windows_path_entries(existing, r"d:\tools\jeikcode", lookup);
+        assert_eq!(
+            updated,
+            r"d:\tools\jeikcode;C:\Windows\System32;%USERPROFILE%\.local\bin\"
+        );
+        let dedup_expanded =
+            prepend_windows_path_entries(existing, r"C:\Users\Alice\.local\bin", lookup);
+        assert_eq!(
+            dedup_expanded,
+            r"C:\Users\Alice\.local\bin;C:\Windows\System32;D:\Tools\JeikCode\"
+        );
+    }
+
+    #[test]
+    fn status_for_with_path_reports_exact_resolved_binary_and_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let config = tmp.path().join("config");
+        let desktop_dir = tmp.path().join("desktop");
+        let other_dir = tmp.path().join("other");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        fs::create_dir_all(&desktop_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+
+        let bin_name = cli_file_name();
+        let desktop_bin = desktop_dir.join(bin_name);
+        let other_bin = other_dir.join(bin_name);
+        fs::write(&desktop_bin, b"desktop-dummy").unwrap();
+        fs::write(&other_bin, b"other-dummy").unwrap();
+
+        let mismatch_path = std::env::join_paths([&other_dir, &desktop_dir]).unwrap();
+        let mismatch = status_for_with_path(&home, &config, &desktop_bin, Some(mismatch_path));
+        assert_eq!(
+            mismatch.path_resolved.as_deref(),
+            Some(other_bin.to_string_lossy().as_ref())
+        );
+        assert!(!mismatch.path_matches_desktop);
+
+        let matched_path = std::env::join_paths([&desktop_dir, &other_dir]).unwrap();
+        let matched = status_for_with_path(&home, &config, &desktop_bin, Some(matched_path));
+        assert_eq!(
+            matched.path_resolved.as_deref(),
+            Some(desktop_bin.to_string_lossy().as_ref())
+        );
+        assert!(matched.path_matches_desktop);
+
+        let empty_path = std::ffi::OsString::from("");
+        let missing = status_for_with_path(&home, &config, &desktop_bin, Some(empty_path));
+        assert!(missing.path_resolved.is_none());
+        assert!(!missing.path_matches_desktop);
     }
 }

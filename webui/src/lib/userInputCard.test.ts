@@ -30,3 +30,20 @@ test('batch input modal separates skipping the current question from skipping al
   assert.match(card, /t\('userInput\.skipAll'\)/);
   assert.match(card, /function skipCurrent\(/);
 });
+
+test('user input modal persists multi-step drafts and displays option number + action shortcut badges', () => {
+  const card = readFileSync(join(root, 'src/components/UserInputCard.tsx'), 'utf8');
+  const dock = readFileSync(join(root, 'src/components/NotificationDock.tsx'), 'utf8');
+
+  assert.match(card, /loadUserInputDraft/);
+  assert.match(card, /saveUserInputDraft/);
+  assert.match(card, /clearUserInputDraft/);
+  assert.match(card, /class="user-input-opt-key/);
+  assert.match(card, /Ctrl \+ Enter/);
+  assert.match(card, /Esc/);
+  assert.match(card, /Ctrl \+ '/);
+  assert.match(card, /Ctrl\+V/);
+  assert.match(card, /toggleSingleOptionSelection/);
+  assert.match(card, /action === 'prev_blocked'/);
+  assert.match(dock, /<UserInputCard[\s\S]*?key=\{entry\.card\.key\}[\s\S]*?sessionId=\{entry\.card\.sessionId\}/);
+});

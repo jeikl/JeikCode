@@ -309,6 +309,7 @@ export class MockSettingsStore {
   private promptsRevision = 1;
   private mcpRevision = 1;
   private skillsRevision = 1;
+  private terminalMockScenario: 'matched' | 'mismatch' | 'terminal_newer' | 'missing' = 'mismatch';
   desktopSettings = {
     close_action: 'ask' as 'ask' | 'tray' | 'quit',
     agent_mode_policy: 'memory' as 'memory' | 'global',
@@ -431,6 +432,7 @@ export class MockSettingsStore {
         args: ['-y', '@modelcontextprotocol/server-filesystem', 'E:/code/jeikcode'],
         scope: 'project',
         maxConcurrentCalls: 8,
+        timeout_ms: 30000,
       },
       {
         name: 'playwright',
@@ -1265,6 +1267,200 @@ export class MockSettingsStore {
 
     this.promptsRevision += 1;
     return { ok: true, config: this.getPromptsConfig(scope, dir) };
+  }
+
+  getTerminalCliStatus() {
+    const desktopApp = {
+      path: 'D:\\EngSofeware\\JeikCode Desktop\\JeikCode Desktop.exe',
+      version: '7.5.6-beta.7',
+    };
+    const desktopPath = 'D:\\EngSofeware\\JeikCode Desktop\\resources\\jeikcode.exe';
+    const desktopVersion = '7.5.6-beta.7';
+    const targetPath = 'C:\\Users\\Demo\\.local\\bin\\jeikcode.exe';
+    const desktopEntry = {
+      path: desktopPath,
+      version: desktopVersion,
+      source: 'desktop',
+      owned: true,
+      active: this.terminalMockScenario === 'matched',
+    };
+
+    const scenario = this.terminalMockScenario;
+    if (scenario === 'matched') {
+      return {
+        platform: 'windows',
+        state: 'owned_current',
+        desktop_app: desktopApp,
+        desktop_cli: desktopEntry,
+        target_path: targetPath,
+        target: null,
+        active: { ...desktopEntry, active: true },
+        active_is_target: false,
+        active_on_path: true,
+        entries: [{ ...desktopEntry, active: true }],
+        path_has_target: false,
+        path_resolved: desktopPath,
+        path_resolved_version: desktopVersion,
+        path_matches_desktop: true,
+        active_newer_than_desktop: false,
+        is_mock: true,
+        mock_scenario: scenario,
+        shell: 'windows',
+        rc_files: [],
+        writable: true,
+        managed_by_installer: true,
+        marker: null,
+        can_install: false,
+        can_update: false,
+        can_replace: false,
+        can_switch: false,
+        can_repair_path: false,
+        error: null,
+      };
+    }
+
+    if (scenario === 'terminal_newer') {
+      const newerPath = 'D:\\dev\\jeikcode\\target\\release\\jeikcode.exe';
+      const newerVersion = '7.6.0-beta.1';
+      const newerEntry = {
+        path: newerPath,
+        version: newerVersion,
+        source: 'user',
+        owned: false,
+        active: true,
+      };
+      return {
+        platform: 'windows',
+        state: 'external_newer',
+        desktop_app: desktopApp,
+        desktop_cli: desktopEntry,
+        target_path: targetPath,
+        target: null,
+        active: newerEntry,
+        active_is_target: false,
+        active_on_path: true,
+        entries: [newerEntry, desktopEntry],
+        path_has_target: false,
+        path_resolved: newerPath,
+        path_resolved_version: newerVersion,
+        path_matches_desktop: false,
+        active_newer_than_desktop: true,
+        is_mock: true,
+        mock_scenario: scenario,
+        shell: 'windows',
+        rc_files: [],
+        writable: true,
+        managed_by_installer: true,
+        marker: null,
+        can_install: false,
+        can_update: false,
+        can_replace: false,
+        can_switch: false,
+        can_repair_path: true,
+        error: null,
+      };
+    }
+
+    if (scenario === 'missing') {
+      return {
+        platform: 'windows',
+        state: 'path_missing',
+        desktop_app: desktopApp,
+        desktop_cli: desktopEntry,
+        target_path: targetPath,
+        target: null,
+        active: null,
+        active_is_target: false,
+        active_on_path: false,
+        entries: [],
+        path_has_target: false,
+        path_resolved: null,
+        path_resolved_version: null,
+        path_matches_desktop: false,
+        active_newer_than_desktop: false,
+        is_mock: true,
+        mock_scenario: scenario,
+        shell: 'windows',
+        rc_files: [],
+        writable: true,
+        managed_by_installer: true,
+        marker: null,
+        can_install: false,
+        can_update: false,
+        can_replace: false,
+        can_switch: false,
+        can_repair_path: true,
+        error: null,
+      };
+    }
+
+    const olderPath = 'C:\\Users\\Demo\\.local\\bin\\jeikcode.exe';
+    const olderVersion = '7.4.0';
+    const olderEntry = {
+      path: olderPath,
+      version: olderVersion,
+      source: 'user',
+      owned: false,
+      active: true,
+    };
+    return {
+      platform: 'windows',
+      state: 'external',
+      desktop_app: desktopApp,
+      desktop_cli: desktopEntry,
+      target_path: targetPath,
+      target: olderEntry,
+      active: olderEntry,
+      active_is_target: true,
+      active_on_path: true,
+      entries: [olderEntry, desktopEntry],
+      path_has_target: true,
+      path_resolved: olderPath,
+      path_resolved_version: olderVersion,
+      path_matches_desktop: false,
+      active_newer_than_desktop: false,
+      is_mock: true,
+      mock_scenario: 'mismatch' as const,
+      shell: 'windows',
+      rc_files: [],
+      writable: true,
+      managed_by_installer: true,
+      marker: null,
+      can_install: false,
+      can_update: false,
+      can_replace: false,
+      can_switch: false,
+      can_repair_path: true,
+      error: null,
+    };
+  }
+
+  setTerminalMockScenario(scenario?: string) {
+    if (
+      scenario === 'matched' ||
+      scenario === 'mismatch' ||
+      scenario === 'terminal_newer' ||
+      scenario === 'missing'
+    ) {
+      this.terminalMockScenario = scenario;
+    }
+    return this.getTerminalCliStatus();
+  }
+
+  repairTerminalPath() {
+    const prev = this.getTerminalCliStatus();
+    this.terminalMockScenario = 'matched';
+    const next = this.getTerminalCliStatus();
+    return {
+      success: true,
+      path: next.desktop_cli.path,
+      version: next.desktop_cli.version || '7.5.6-beta.7',
+      backed_up: prev.path_resolved || null,
+      rc_files: [],
+      path_added: prev.mock_scenario !== 'matched',
+      path_already_present: prev.mock_scenario === 'matched',
+      error: null,
+    };
   }
 }
 

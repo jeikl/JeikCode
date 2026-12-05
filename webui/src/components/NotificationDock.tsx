@@ -921,6 +921,8 @@ export function NotificationDock({
           </button>
         )}
         <UserInputCard
+          key={entry.card.key}
+          sessionId={entry.card.sessionId}
           dock={!isCenter}
           center={isCenter}
           req={entry.card.req}

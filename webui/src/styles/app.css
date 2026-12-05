@@ -6398,6 +6398,7 @@ html[data-keyboard-open] .chat-landing {
 .btn-native-upload {
   width: 28px;
   height: 28px;
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -6518,8 +6519,12 @@ html[data-keyboard-open] .chat-landing {
 }
 .input-footer-primary .composer-model-controls > .model-selector:not(.effort-selector) {
   min-width: 56px;
-  max-width: 240px;
+  max-width: 100%;
   flex: 0 1 auto;
+}
+.input-footer-primary .composer-model-controls > .effort-selector {
+  flex: 0 0 auto;
+  max-width: none;
 }
 .input-footer-primary .composer-model-controls .model-capsule-trigger {
   max-width: 100% !important;
@@ -8819,6 +8824,10 @@ html[data-keyboard-open] .chat-landing {
 .permission-footer .btn {
   border-radius: 999px;
   padding: 0 18px;
+  gap: 6px;
+}
+.notify-card .permission-footer .btn {
+  padding: 0 12px;
 }
 /* Delivery failure that is still retryable: the card stays actionable, but the
    failure must be visible — a silent one reads as "the buttons are dead". */
@@ -8842,6 +8851,29 @@ html[data-keyboard-open] .chat-landing {
   transition: background 0.1s;
 }
 .user-input-option:hover { background: var(--app-list-hover-background); }
+.user-input-opt-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--app-input-border) 85%, transparent);
+  background: color-mix(in srgb, var(--app-input-background) 65%, transparent);
+  color: var(--app-secondary-foreground);
+  font-family: var(--app-monospace-font-family);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+.user-input-option input:checked + .user-input-opt-key {
+  border-color: color-mix(in srgb, var(--app-brand) 65%, var(--app-input-border));
+  background: color-mix(in srgb, var(--app-brand) 16%, transparent);
+  color: var(--app-brand);
+}
 .user-input-option input[type="radio"],
 .user-input-option input[type="checkbox"] {
   flex-shrink: 0;
@@ -8949,6 +8981,14 @@ html[data-keyboard-open] .chat-landing {
 .user-input-attach-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+.user-input-attach-kbd {
+  font-family: var(--app-monospace-font-family);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  color: inherit;
+  opacity: 0.88;
 }
 .user-input-skip-all {
   margin-right: auto;
@@ -11452,12 +11492,15 @@ html[data-keyboard-open] .chat-landing {
   gap: 6px;
   min-width: 0;
   flex: 1;
+  overflow: hidden;
 }
 
 .model-capsule-name {
   font-weight: 600;
   font-size: 12px;
   color: var(--app-primary-foreground);
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -13806,14 +13849,84 @@ html[data-keyboard-open] .chat-landing {
     font-size: 13px !important;
   }
   .ds-setting-row {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 12px 0;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 10px;
+    padding: 10px 2px;
+  }
+  .ds-setting-info {
+    flex: 1 1 100px;
+    min-width: 0;
   }
   .ds-setting-control {
-    flex-wrap: wrap;
+    flex: 0 1 auto;
     max-width: 100%;
+    margin-inline-start: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .ds-seg-item {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .ds-mode-select {
+    min-width: 0;
+    height: 28px;
+    padding: 0 22px 0 8px;
+    font-size: 12px;
+  }
+  .ds-shortcut-control .shortcut-recorder {
+    min-width: 0;
+    width: auto;
+  }
+  .save-shortcut-hint {
+    display: none !important;
+  }
+  .settings-v2-toolbar {
+    gap: 6px;
+  }
+  .settings-v2-toolbar-right {
+    gap: 6px;
+  }
+  .settings-v2-seg-btn {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .settings-v2-save-btn {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+  .prompt-guide-btn {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  .settings-v2-scope-bar {
+    gap: 6px 8px;
+  }
+  .settings-v2-ws-wrap {
+    flex: 1 1 200px;
+    min-width: 0;
+  }
+  .permission-card .permission-header {
+    padding: 14px 14px 4px;
+  }
+  .permission-card .modal-body {
+    padding: 10px 14px;
+  }
+  .permission-card .permission-footer {
+    padding: 8px 14px max(12px, env(safe-area-inset-bottom));
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .permission-footer .btn {
+    padding: 0 12px;
+    min-height: 34px;
+    font-size: 13px;
+    white-space: nowrap;
   }
 
   /* === Model picker sheet === */
@@ -22905,10 +23018,12 @@ select option {
 .terminal-check-refresh {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
   min-height: 30px;
-  padding: 4px 10px;
-  font-size: 12px;
+  padding: 0;
+  border-radius: 7px;
 }
 .terminal-check-state { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 .terminal-check-dot {
@@ -22958,24 +23073,111 @@ select option {
   cursor: pointer;
 }
 .terminal-check-copy:hover { background: color-mix(in srgb, var(--app-primary-foreground) 6%, transparent); }
+.terminal-check-copy.is-copied {
+  color: #10b981;
+  border-color: color-mix(in srgb, #10b981 45%, var(--app-menu-border));
+}
 .terminal-check-meta {
   display: grid;
-  grid-template-columns: 88px minmax(0, 1fr);
-  gap: 6px 12px;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px 14px;
   margin-top: 12px;
   font-size: 12px;
+  align-items: start;
 }
-.terminal-check-meta-label { color: var(--app-secondary-foreground); }
-.terminal-check-meta-value { color: var(--app-primary-foreground); overflow-wrap: anywhere; }
+.terminal-check-meta-label { color: var(--app-secondary-foreground); line-height: 24px; white-space: nowrap; }
+.terminal-check-meta-value { color: var(--app-primary-foreground); overflow-wrap: anywhere; line-height: 24px; min-width: 0; }
 .terminal-check-meta-hint { color: var(--app-secondary-foreground); }
-.terminal-check-actions {
+.terminal-check-path-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.terminal-check-inline-row {
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-top: 16px;
+  gap: 8px;
   flex-wrap: wrap;
+  min-height: 24px;
 }
-.terminal-check-last { margin-inline-start: auto; font-size: 11.5px; color: var(--app-secondary-foreground); }
+.terminal-check-path-text {
+  color: var(--app-primary-foreground);
+  overflow-wrap: anywhere;
+}
+.terminal-check-ver-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--app-secondary-foreground);
+  background: color-mix(in srgb, var(--app-primary-foreground) 7%, transparent);
+  border: 1px solid color-mix(in srgb, var(--app-primary-foreground) 12%, transparent);
+}
+.terminal-check-path-missing-text {
+  color: var(--app-secondary-foreground);
+}
+.terminal-check-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.terminal-check-badge.is-ok {
+  color: #10b981;
+  background: color-mix(in srgb, #10b981 12%, transparent);
+  border: 1px solid color-mix(in srgb, #10b981 30%, transparent);
+}
+.terminal-check-badge.is-warn {
+  color: #d97706;
+  background: color-mix(in srgb, #f59e0b 14%, transparent);
+  border: 1px solid color-mix(in srgb, #f59e0b 35%, transparent);
+}
+.terminal-check-wrench {
+  margin-inline-start: auto;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--app-menu-border);
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.terminal-check-wrench:hover:not(:disabled) {
+  color: var(--app-primary-foreground);
+  background: color-mix(in srgb, var(--app-primary-foreground) 7%, transparent);
+  border-color: color-mix(in srgb, var(--app-primary-foreground) 22%, var(--app-menu-border));
+}
+.terminal-check-wrench:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.terminal-check-subtip {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #10b981;
+}
+.terminal-check-subtip-muted {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--app-secondary-foreground);
+}
 .terminal-check-skeleton { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 .terminal-check-skeleton span {
   display: block;
@@ -23116,11 +23318,20 @@ select option {
 @keyframes terminal-install-spin { to { transform: rotate(360deg); } }
 
 @media (max-width: 768px) {
-  .terminal-check-head { align-items: flex-start; flex-direction: column; }
-  .terminal-check-refresh { width: 100%; justify-content: center; }
-  .terminal-check-meta { grid-template-columns: 1fr; gap: 4px; }
-  .terminal-check-meta-label { margin-top: 6px; }
-  .terminal-check-last { width: 100%; margin-inline-start: 0; }
+  .terminal-check-head {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .terminal-check-refresh {
+    width: 30px;
+    min-width: 30px;
+  }
+  .terminal-check-meta {
+    grid-template-columns: minmax(80px, max-content) minmax(0, 1fr);
+    gap: 8px 10px;
+  }
+  .terminal-check-meta-label { margin-top: 0; }
   .terminal-install-dialog {
     width: 100% !important;
     max-width: 100% !important;
@@ -23567,7 +23778,7 @@ select option {
   font-size: 12.5px;
 }
 .mcp-field-input.is-num-ctrl {
-  width: 58px;
+  width: 82px;
   height: 30px;
   padding: 4px 8px;
   font-size: 12.5px;
@@ -24498,14 +24709,57 @@ button.prompt-tag-chip.is-copyable.is-copied {
 }
 
 @media (max-width: 640px) {
+  .mcp-config-card-head {
+    padding: 9px 10px;
+    gap: 6px;
+  }
+  .mcp-config-card-title {
+    gap: 5px;
+  }
+  .mcp-config-card-title .settings-v2-tag {
+    padding: 1px 5px;
+    font-size: 10px;
+  }
+  .mcp-config-card-actions {
+    gap: 4px;
+  }
+  .mcp-config-card-body {
+    padding: 10px;
+    gap: 10px;
+  }
   .mcp-form-grid {
     grid-template-columns: 1fr;
   }
   .mcp-field.is-span-2 {
     grid-column: span 1;
   }
+  .mcp-compact-row {
+    gap: 8px 10px;
+  }
+  .mcp-field.is-compact {
+    flex: 1 1 auto;
+  }
+  .mcp-field-input.is-compact-ctrl {
+    min-width: 68px;
+  }
+  .mcp-field-input.is-num-ctrl {
+    width: 74px;
+  }
+  .mcp-approve-row {
+    gap: 8px;
+    flex-wrap: wrap;
+  }
   .mcp-kv-row {
-    grid-template-columns: 1fr 1fr auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    gap: 6px;
+  }
+  .skill-editor-card-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .skill-editor-card-head .mcp-field-input {
+    flex: 1 1 140px;
+    min-width: 0;
   }
 }
 

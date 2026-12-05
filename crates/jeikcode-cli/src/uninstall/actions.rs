@@ -250,7 +250,7 @@ pub fn apply_windows_path_cleanup(
 }
 
 #[cfg(windows)]
-fn broadcast_setting_change() {
+pub(crate) fn broadcast_setting_change() {
     use std::ffi::CString;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SendMessageTimeoutA, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
