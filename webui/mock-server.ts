@@ -1497,6 +1497,13 @@ export function mockApiPlugin(): Plugin {
     };
   };
 
+  const mockProjects = [
+    { hash: 'proj_jeikcode', name: 'jeikcode', working_dir: 'E:/code/jeikcode', session_count: 87 },
+    { hash: 'proj_antigravity', name: 'Antigravity-Engine', working_dir: 'E:/code/Antigravity', session_count: 117 },
+    { hash: 'proj_admin', name: 'Administrator-Tools', working_dir: 'E:/code/Administrator', session_count: 5 },
+    { hash: 'proj_fetch', name: 'Jeik-Web-Fetch', working_dir: 'E:/code/Jeik-Web-Fetch', session_count: 2 },
+  ];
+
   const findSession = (id: string) => mockSessions.find((s) => s.id === id);
 
   const createSessionRecord = (workingDir?: string, title?: string): MockSession => {
@@ -1600,15 +1607,18 @@ export function mockApiPlugin(): Plugin {
           pathname.startsWith('/terminal/') ||
           pathname.startsWith('/git/') ||
           pathname.startsWith('/chat/') ||
+          pathname === '/mcp' ||
           pathname.startsWith('/mcp/') ||
           pathname.startsWith('/skills/') ||
           pathname.startsWith('/prompts/') ||
           pathname.startsWith('/system/') ||
+          pathname.startsWith('/live/') ||
           pathname.startsWith('/capabilities') ||
           pathname === '/bootstrap' ||
           pathname === '/events' ||
           pathname === '/health' ||
           pathname === '/config' ||
+          pathname === '/config/reload' ||
           pathname === '/models' ||
           pathname === '/skills';
 
@@ -1666,6 +1676,7 @@ export function mockApiPlugin(): Plugin {
           res.setHeader('Cache-Control', 'no-cache');
           res.setHeader('Connection', 'keep-alive');
           res.write(':ok\n\n');
+          res.write('data: {"type":"sync"}\n\n');
           mockGlobalEventSubscribers.add(res);
           const heartbeat = setInterval(() => {
             try {
@@ -1702,12 +1713,7 @@ export function mockApiPlugin(): Plugin {
               name: 'jeikcode',
               project_hash: 'proj_jeikcode',
             },
-            projects: [
-              { hash: 'proj_jeikcode', name: 'jeikcode', working_dir: 'E:/code/jeikcode', session_count: 87 },
-              { hash: 'proj_antigravity', name: 'Antigravity-Engine', working_dir: 'E:/code/Antigravity', session_count: 117 },
-              { hash: 'proj_admin', name: 'Administrator-Tools', working_dir: 'E:/code/Administrator', session_count: 5 },
-              { hash: 'proj_fetch', name: 'Jeik-Web-Fetch', working_dir: 'E:/code/Jeik-Web-Fetch', session_count: 2 },
-            ],
+            projects: mockProjects,
             sessions: mockSessions.map(toMeta),
             sidebar: { hidden: [...sidebarHidden], pinned: sidebarPinned },
             active_chat_ids: Array.from(runningChats),
@@ -1860,11 +1866,14 @@ export function mockApiPlugin(): Plugin {
 
         // Skills
         if (pathname === '/skills') {
-          return sendJson([
-            { name: 'review', description: '审核代码变更与 Git Diff' },
-            { name: 'explain', description: '详细解释选中的代码或实现逻辑' },
-            { name: 'test', description: '运行单元测试并排查失败' },
-          ]);
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson(mockSettingsStore.getSkillsList(wd));
+        }
+
+        if (pathname === '/config/reload' && req.method === 'POST') {
+          broadcastMockGlobalEvent({ type: 'config_reloaded' });
+          broadcastMockGlobalEvent({ type: 'capabilities_changed' });
+          return sendJson({ ok: true });
         }
 
         // Capabilities & MCP & Skills & Prompts Config (Visual Settings Mock)
@@ -1876,7 +1885,10 @@ export function mockApiPlugin(): Plugin {
         if (pathname === '/capabilities/toggle' && req.method === 'POST') {
           void readJsonBody(req).then((body) => {
             const resBody = mockSettingsStore.toggleCapability(body);
-            broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body.working_dir });
+            broadcastMockGlobalEvent({
+              type: 'capabilities_changed',
+              ...(body?.scope === 'project' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+            });
             sendJson(resBody, resBody.ok ? 200 : 400);
           });
           return;
@@ -1884,7 +1896,14 @@ export function mockApiPlugin(): Plugin {
 
         if (pathname === '/mcp/status') {
           const wd = parsedUrl.searchParams.get('working_dir') || undefined;
-          return sendJson(mockSettingsStore.getMcpStatusPayload(wd));
+          const scope = parsedUrl.searchParams.get('scope') || undefined;
+          return sendJson(mockSettingsStore.getMcpStatusPayload(wd, scope));
+        }
+
+        if (pathname === '/mcp/stamp') {
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson({ stamp: mockSettingsStore.getMcpStamp(scope, wd) });
         }
 
         if (pathname === '/mcp/reload' && req.method === 'POST') {
@@ -1910,44 +1929,67 @@ export function mockApiPlugin(): Plugin {
         }
 
         if (pathname === '/mcp/config') {
-          const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
           const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          const defRaw = parsedUrl.searchParams.get('defaults');
+          const defaults = defRaw === '1' || defRaw === 'true';
           if (req.method === 'PUT') {
             void readJsonBody(req).then((body) => {
               const out = mockSettingsStore.saveMcpConfig(body);
               if (out.ok) {
-                broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body.working_dir });
+                const effScope = body?.scope === 'workspace' ? 'workspace' : 'global';
+                broadcastMockGlobalEvent({
+                  type: 'capabilities_changed',
+                  ...(effScope === 'workspace' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+                });
               }
               sendJson(out, out.ok ? 200 : 400);
             });
             return;
           }
-          return sendJson(mockSettingsStore.getMcpConfig(scope, wd));
+          return sendJson(mockSettingsStore.getMcpConfig(scope, wd, defaults));
+        }
+
+        if (pathname === '/skills/stamp') {
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
+          const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          return sendJson({ stamp: mockSettingsStore.getSkillsStamp(scope, wd) });
         }
 
         if (pathname === '/skills/config') {
-          const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
           const wd = parsedUrl.searchParams.get('working_dir') || undefined;
+          const defRaw = parsedUrl.searchParams.get('defaults');
+          const defaults = defRaw === '1' || defRaw === 'true';
           if (req.method === 'PUT') {
             void readJsonBody(req).then((body) => {
               const out = mockSettingsStore.saveSkillsConfig(body);
               if (out.ok) {
-                broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body.working_dir });
+                const effScope = body?.scope === 'workspace' ? 'workspace' : 'global';
+                broadcastMockGlobalEvent({
+                  type: 'capabilities_changed',
+                  ...(effScope === 'workspace' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+                });
               }
               sendJson(out, out.ok ? 200 : 400);
             });
             return;
           }
-          return sendJson(mockSettingsStore.getSkillsConfig(scope, wd));
+          return sendJson(mockSettingsStore.getSkillsConfig(scope, wd, defaults));
         }
 
-        if (pathname === '/skills/file' && (req.method === 'PUT' || req.method === 'POST')) {
+        if (pathname === '/skills/file' && (req.method === 'PUT' || req.method === 'POST' || req.method === 'DELETE')) {
           void readJsonBody(req).then((body) => {
-            const out = mockSettingsStore.saveSkillFile(req.method === 'POST', body);
+            const out = req.method === 'DELETE'
+              ? mockSettingsStore.deleteSkillFile(body)
+              : mockSettingsStore.saveSkillFile(req.method === 'POST', body);
             if (out.ok) {
-              broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body.working_dir });
+              broadcastMockGlobalEvent({
+                type: 'capabilities_changed',
+                ...(body?.scope === 'workspace' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+              });
             }
-            sendJson(out, out.conflict ? 409 : out.ok ? 200 : 400);
+            sendJson(out, (out as any).conflict ? 409 : out.ok ? 200 : 400);
           });
           return;
         }
@@ -1971,7 +2013,10 @@ export function mockApiPlugin(): Plugin {
               content,
             });
             if (out.ok) {
-              broadcastMockGlobalEvent({ type: 'capabilities_changed', working_dir: body?.working_dir });
+              broadcastMockGlobalEvent({
+                type: 'capabilities_changed',
+                ...(body?.scope === 'workspace' && body?.working_dir ? { working_dir: body.working_dir } : {}),
+              });
             }
             sendJson(out, out.conflict ? 409 : out.ok ? 200 : 400);
           });
@@ -1979,9 +2024,10 @@ export function mockApiPlugin(): Plugin {
         }
 
         if (pathname === '/prompts/config') {
-          const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
+          const scope = parsedUrl.searchParams.get('scope') === 'workspace' ? 'workspace' : 'global';
           const wd = parsedUrl.searchParams.get('working_dir') || undefined;
-          const defaults = parsedUrl.searchParams.get('defaults') === '1';
+          const defRaw = parsedUrl.searchParams.get('defaults');
+          const defaults = defRaw === '1' || defRaw === 'true';
           if (req.method === 'PUT') {
             void readJsonBody(req).then((body) => {
               const out = mockSettingsStore.savePromptsConfig(body);
@@ -2081,32 +2127,7 @@ export function mockApiPlugin(): Plugin {
 
         // Projects
         if (pathname === '/projects') {
-          return sendJson([
-            {
-              hash: 'proj_jeikcode',
-              name: 'jeikcode',
-              working_dir: 'E:/code/jeikcode',
-              session_count: 87,
-            },
-            {
-              hash: 'proj_antigravity',
-              name: 'Antigravity-Engine',
-              working_dir: 'E:/code/Antigravity',
-              session_count: 117,
-            },
-            {
-              hash: 'proj_admin',
-              name: 'Administrator-Tools',
-              working_dir: 'E:/code/Administrator',
-              session_count: 5,
-            },
-            {
-              hash: 'proj_fetch',
-              name: 'Jeik-Web-Fetch',
-              working_dir: 'E:/code/Jeik-Web-Fetch',
-              session_count: 2,
-            },
-          ]);
+          return sendJson(mockProjects);
         }
 
         // Current Project
@@ -2205,6 +2226,188 @@ export function mockApiPlugin(): Plugin {
               }
               sess.updated_at = mockNow();
               sendJson({ success: true, revision: sess.messages.length, target_index: targetIdx });
+            });
+            return;
+          }
+        }
+
+        {
+          const forkMatch = pathname.match(/^\/projects\/([^/]+)\/sessions\/([^/]+)\/fork$/);
+          if (forkMatch && req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              const source = findSession(decodeURIComponent(forkMatch[2]));
+              if (!source) {
+                res.statusCode = 404;
+                res.end();
+                return;
+              }
+              const expandForMatch = (msgs: MockMsg[]) => {
+                const out: Array<{ rawIdx: number; role: string; text: string; reasoning: string; id?: string }> = [];
+                msgs.forEach((m, rawIdx) => {
+                  out.push({
+                    rawIdx,
+                    id: m.id,
+                    role: m.role,
+                    text: String(m.content || ''),
+                    reasoning: String(m.reasoning || ''),
+                  });
+                  if (m.role === 'assistant' && m.tool_calls) {
+                    for (const tc of m.tool_calls) {
+                      if (tc.output !== undefined && tc.status !== 'running') {
+                        out.push({
+                          rawIdx,
+                          role: 'tool',
+                          text: String(tc.output || ''),
+                          reasoning: '',
+                        });
+                      }
+                    }
+                  }
+                });
+                return out;
+              };
+              const resolveMockForkKeepCount = (): number => {
+                const rawMsgs = source.messages;
+                if (rawMsgs.length === 0) return 0;
+                const hasExplicitTarget =
+                  typeof body.target_index === 'number' ||
+                  (typeof body.target_message_id === 'string' && body.target_message_id.trim().length > 0);
+                if (!hasExplicitTarget) {
+                  let rawIdx = rawMsgs.length - 1;
+                  if (body.exclude_active_reply) {
+                    const lastUserIdx = rawMsgs.map((m) => m.role).lastIndexOf('user');
+                    const lastMsg = rawMsgs[rawMsgs.length - 1];
+                    const activeReply =
+                      runningChats.has(source.id) ||
+                      (lastMsg &&
+                        ((lastMsg.role !== 'user' && lastMsg.role !== 'assistant') ||
+                          (lastMsg.role === 'assistant' &&
+                            Array.isArray(lastMsg.tool_calls) &&
+                            lastMsg.tool_calls.some((tc) => tc.status === 'running'))));
+                    if (activeReply && lastUserIdx >= 0) {
+                      rawIdx = lastUserIdx;
+                    }
+                  }
+                  return Math.max(0, Math.min(rawMsgs.length, rawIdx + 1));
+                }
+
+                const expanded = expandForMatch(rawMsgs);
+                const msgId = typeof body.target_message_id === 'string' ? body.target_message_id.trim() : '';
+                const expectedRole = typeof body.expected_role === 'string' ? body.expected_role.trim() : '';
+                const expectedText = typeof body.expected_text === 'string' ? body.expected_text.trim() : '';
+                const targetExpIdx =
+                  typeof body.target_index === 'number' ? body.target_index : expanded.length - 1;
+
+                let matchedRawIdx: number | null = null;
+                if (msgId) {
+                  const byId = rawMsgs.findIndex((m) => m.id === msgId);
+                  if (byId >= 0) matchedRawIdx = byId;
+                }
+                if (matchedRawIdx == null && expanded.length > 0) {
+                  const roleMatches = (r: string) => !expectedRole || r === expectedRole;
+                  const exactText = (e: (typeof expanded)[number]) => {
+                    if (!expectedText) return true;
+                    const c = e.text.trim();
+                    const r = e.reasoning.trim();
+                    const both = r ? `${r}\n${c}`.trim() : c;
+                    return c === expectedText || r === expectedText || both === expectedText;
+                  };
+                  const fuzzyText = (e: (typeof expanded)[number]) => {
+                    if (!expectedText) return true;
+                    const c = e.text.trim();
+                    const r = e.reasoning.trim();
+                    const both = r ? `${r}\n${c}`.trim() : c;
+                    return [c, r, both].some(
+                      (v) => v.length > 0 && (v.startsWith(expectedText) || v.includes(expectedText) || expectedText.includes(v)),
+                    );
+                  };
+                  const direct = expanded[targetExpIdx];
+                  if (direct && roleMatches(direct.role) && exactText(direct)) {
+                    matchedRawIdx = direct.rawIdx;
+                  } else if (expectedText) {
+                    let bestExact: { rawIdx: number; dist: number } | null = null;
+                    let bestFuzzy: { rawIdx: number; dist: number } | null = null;
+                    for (let i = 0; i < expanded.length; i++) {
+                      const e = expanded[i];
+                      if (!roleMatches(e.role)) continue;
+                      const dist = Math.abs(i - targetExpIdx);
+                      if (exactText(e) && (!bestExact || dist < bestExact.dist)) {
+                        bestExact = { rawIdx: e.rawIdx, dist };
+                      }
+                      if (fuzzyText(e) && (!bestFuzzy || dist < bestFuzzy.dist)) {
+                        bestFuzzy = { rawIdx: e.rawIdx, dist };
+                      }
+                    }
+                    if (bestExact) matchedRawIdx = bestExact.rawIdx;
+                    else if (bestFuzzy) matchedRawIdx = bestFuzzy.rawIdx;
+                  }
+                  if (matchedRawIdx == null && direct && roleMatches(direct.role)) {
+                    matchedRawIdx = direct.rawIdx;
+                  }
+                  if (matchedRawIdx == null && expectedRole) {
+                    let bestRole: { rawIdx: number; dist: number } | null = null;
+                    for (let i = 0; i < expanded.length; i++) {
+                      if (!roleMatches(expanded[i].role)) continue;
+                      const dist = Math.abs(i - targetExpIdx);
+                      if (!bestRole || dist < bestRole.dist) {
+                        bestRole = { rawIdx: expanded[i].rawIdx, dist };
+                      }
+                    }
+                    if (bestRole) matchedRawIdx = bestRole.rawIdx;
+                  }
+                  if (matchedRawIdx == null) {
+                    const clampedExp = Math.max(0, Math.min(expanded.length - 1, targetExpIdx));
+                    matchedRawIdx = expanded[clampedExp].rawIdx;
+                  }
+                }
+                const resolvedIdx = matchedRawIdx ?? Math.max(0, rawMsgs.length - 1);
+                return body.inclusive === false
+                  ? Math.max(0, Math.min(rawMsgs.length, resolvedIdx))
+                  : Math.max(0, Math.min(rawMsgs.length, resolvedIdx + 1));
+              };
+              const keepCount = resolveMockForkKeepCount();
+              const newId = `fork-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+              const targetDir = (typeof body.working_dir === 'string' && body.working_dir.trim())
+                ? body.working_dir.trim()
+                : source.working_dir;
+              const normDir = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+              let proj = mockProjects.find((p) => normDir(p.working_dir) === normDir(targetDir));
+              if (!proj) {
+                const hash = `proj_${Math.random().toString(36).slice(2, 8)}`;
+                const name = targetDir.split(/[\\/]/).filter(Boolean).pop() || targetDir;
+                proj = { hash, name, working_dir: targetDir, session_count: 0 };
+                mockProjects.push(proj);
+              }
+              const now = mockNow();
+              const clonedMsgs = source.messages.slice(0, keepCount).map((m) => ({ ...m }));
+              const forkName = (typeof body.title === 'string' && body.title.trim()) || `${source.name}-fork`;
+              const forkedSess: MockSession = {
+                id: newId,
+                name: forkName,
+                working_dir: proj.working_dir,
+                project_hash: proj.hash,
+                created_at: now,
+                updated_at: now,
+                messages: clonedMsgs,
+              };
+              mockSessions.unshift(forkedSess);
+              proj.session_count = mockSessions.filter((s) => s.project_hash === proj!.hash).length;
+              broadcastMockGlobalEvent({
+                type: 'session_upsert',
+                session: toMeta(forkedSess),
+              });
+              sendJson({
+                success: true,
+                id: newId,
+                name: forkName,
+                parent_id: source.id,
+                root_id: source.id,
+                working_dir: proj.working_dir,
+                project_hash: proj.hash,
+                message_count: clonedMsgs.length,
+                turn_count: Math.max(1, clonedMsgs.filter((m) => m.role === 'user').length),
+                created_at: Math.floor(now / 1000),
+              });
             });
             return;
           }

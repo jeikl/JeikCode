@@ -335,6 +335,9 @@ pub struct ForkInfo {
     pub forked_at_ms: i64,
     pub base_message_count: u32,
     pub base_turn_count: u32,
+    /// 用户主动分叉创建的独立会话分支，绝不在侧栏/项目列表中按血缘折叠或当作空闲自动分叉回收。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub independent: bool,
 }
 
 /// Child branch/fork descriptor in a conversation lineage tree.
@@ -1770,7 +1773,9 @@ impl SessionManager {
     fn write_meta_unlocked(&self, meta: &SessionMeta) -> SessionResult<()> {
         validate_meta(meta)?;
         let bytes = serialize_pretty_bounded(meta, "session meta", MAX_META_BYTES)?;
-        atomic_write(&self.meta_path(&meta.id)?, &bytes)
+        atomic_write(&self.meta_path(&meta.id)?, &bytes)?;
+        invalidate_catalog_cache_for_bucket(&self.root);
+        Ok(())
     }
 
     /// Atomically mutate an existing meta across threads and processes. The advisory
@@ -1938,6 +1943,7 @@ impl SessionManager {
                 });
             }
         }
+        invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
     }
 
@@ -2230,11 +2236,68 @@ impl SessionManager {
         target_message_count: Option<usize>,
         now_ms: i64,
     ) -> SessionResult<(LoadedSession, SessionLease)> {
+        self.fork_native_session_into(
+            self,
+            source_id,
+            destination_id,
+            target_message_count,
+            None,
+            now_ms,
+        )
+    }
+
+    /// 跨项目桶克隆原生会话（可截断到前 `target_message_count` 条并替换工作目录及首条提醒中的旧 session ID）。
+    pub fn fork_native_session_into(
+        &self,
+        destination_manager: &SessionManager,
+        source_id: &str,
+        destination_id: &str,
+        target_message_count: Option<usize>,
+        target_working_dir: Option<&str>,
+        now_ms: i64,
+    ) -> SessionResult<(LoadedSession, SessionLease)> {
+        self.fork_native_session_with_messages_into(
+            destination_manager,
+            source_id,
+            destination_id,
+            None,
+            target_message_count,
+            target_working_dir,
+            now_ms,
+        )
+    }
+
+    /// 跨项目桶克隆原生会话，支持传入已包含运行期未落盘尾部提问的自定义消息切片。
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_native_session_with_messages_into(
+        &self,
+        destination_manager: &SessionManager,
+        source_id: &str,
+        destination_id: &str,
+        custom_messages: Option<Vec<jeikcode_kernel::message::Message>>,
+        target_message_count: Option<usize>,
+        target_working_dir: Option<&str>,
+        now_ms: i64,
+    ) -> SessionResult<(LoadedSession, SessionLease)> {
         let mut source = self.load_native_session(source_id)?;
         let source_snapshot_full = source.snapshot.clone();
         self.reap_abandoned_forks(&source);
-        let destination_lease = self.acquire_lease(destination_id)?;
-        if let Some(count) = target_message_count {
+        let destination_lease = destination_manager.acquire_lease(destination_id)?;
+        if let Some(messages) = custom_messages {
+            source.snapshot.messages = messages;
+            if let Some(count) = target_message_count {
+                let keep = count.min(source.snapshot.messages.len());
+                source.snapshot.messages.truncate(keep);
+            }
+            let (turn_c, req_c) = jeikcode_kernel::message::SessionSnapshot::derive_counters(
+                &source.snapshot.messages,
+            );
+            source.snapshot.turn_counter = turn_c;
+            source.snapshot.request_counter = req_c;
+            source.snapshot.cache_epoch = source.snapshot.cache_epoch.saturating_add(1);
+            source.meta.message_count = u32::try_from(source.snapshot.messages.len()).unwrap_or(0);
+            source.meta.turn_count = u32::try_from(turn_c).unwrap_or(0);
+        } else if let Some(count) = target_message_count {
             let keep = count.min(source.snapshot.messages.len());
             source.snapshot.messages.truncate(keep);
             let (turn_c, req_c) = jeikcode_kernel::message::SessionSnapshot::derive_counters(
@@ -2246,6 +2309,20 @@ impl SessionManager {
             source.meta.message_count = u32::try_from(source.snapshot.messages.len()).unwrap_or(0);
             source.meta.turn_count = u32::try_from(turn_c).unwrap_or(0);
         }
+        // 将首次用户请求注入的 `Current session ID: <old>` 替换为新的分叉会话 ID
+        let old_sid_marker = format!(
+            "{}{source_id}",
+            crate::session::status_reminder::SESSION_ID_PREFIX
+        );
+        let new_sid_marker = format!(
+            "{}{destination_id}",
+            crate::session::status_reminder::SESSION_ID_PREFIX
+        );
+        for msg in &mut source.snapshot.messages {
+            if msg.text.contains(&old_sid_marker) {
+                msg.text = msg.text.replace(&old_sid_marker, &new_sid_marker);
+            }
+        }
         let source_name_was_placeholder =
             SessionMeta::name_needs_fallback(&source.meta.name, source_id);
         let root_id = source
@@ -2256,6 +2333,9 @@ impl SessionManager {
             .unwrap_or_else(|| source_id.to_string());
         let mut meta = source.meta.clone();
         meta.id = destination_id.to_string();
+        if let Some(wd) = target_working_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            meta.working_dir = wd.to_string();
+        }
         meta.name = if source_name_was_placeholder {
             format!("session-{destination_id}")
         } else {
@@ -2271,19 +2351,21 @@ impl SessionManager {
             forked_at_ms: now_ms,
             base_message_count: source.meta.message_count,
             base_turn_count: source.meta.turn_count,
+            independent: false,
         });
         let forked = LoadedSession {
             meta,
             snapshot: source.snapshot,
             presentation: source.presentation,
         };
-        self.commit_native_import(
+        destination_manager.commit_native_import(
             &destination_lease,
             Some(&forked.snapshot),
             Some(&forked.presentation),
             &forked.meta,
         )?;
-        let _ = self.sync_display_to_snapshot(
+        let _ = self.sync_display_to_snapshot_into(
+            destination_manager,
             source_id,
             destination_id,
             &source_snapshot_full,
@@ -2291,7 +2373,7 @@ impl SessionManager {
         );
         if let (Ok(src), Ok(dst)) = (
             self.bashkw_path(source_id),
-            self.bashkw_path(destination_id),
+            destination_manager.bashkw_path(destination_id),
         ) {
             if src.is_file() {
                 let _ = fs::copy(&src, &dst);
@@ -2299,7 +2381,7 @@ impl SessionManager {
         }
         if let (Ok(src), Ok(dst)) = (
             self.todo_board_path(source_id),
-            self.todo_board_path(destination_id),
+            destination_manager.todo_board_path(destination_id),
         ) {
             if src.is_file() {
                 let _ = fs::copy(&src, &dst);
@@ -2308,7 +2390,7 @@ impl SessionManager {
         if let Some(board) = crate::tools::read_todo_board(source_id) {
             crate::tools::restore_todo_board(destination_id, board);
         } else {
-            self.restore_todo_board(destination_id);
+            destination_manager.restore_todo_board(destination_id);
         }
         Ok((forked, destination_lease))
     }
@@ -2328,7 +2410,8 @@ impl SessionManager {
             let Some(lineage) = candidate.fork_info.as_ref() else {
                 continue;
             };
-            if lineage.root_id != root_id
+            if lineage.independent
+                || lineage.root_id != root_id
                 || candidate.message_count != lineage.base_message_count
                 || candidate.turn_count != lineage.base_turn_count
                 || candidate.updated_at != lineage.forked_at_ms
@@ -3473,6 +3556,7 @@ impl SessionManager {
             }
         }
         crate::tools::purge_todo_board(id);
+        invalidate_catalog_cache_for_bucket(&self.root);
         Ok(())
     }
 
@@ -3690,6 +3774,15 @@ fn save_disk_catalog(sessions_root: &Path, sig: u64, scan: &CatalogScan) {
 fn catalog_cache() -> &'static Mutex<HashMap<PathBuf, CachedCatalog>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCatalog>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_catalog_cache_for_bucket(bucket_dir: &Path) {
+    if let Some(sessions_root) = bucket_dir.parent() {
+        catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(sessions_root);
+    }
 }
 
 /// Drop the whole-root scan cache. Tests that mutate files under a root and
@@ -4351,7 +4444,11 @@ fn catalog_entry(
     match (sources.native, sources.legacy) {
         (Some(native), legacy) => Some(CatalogEntry {
             id,
-            fork_root_id: native.fork_info.as_ref().map(|fork| fork.root_id.clone()),
+            fork_root_id: native
+                .fork_info
+                .as_ref()
+                .filter(|fork| !fork.independent)
+                .map(|fork| fork.root_id.clone()),
             name: native.name,
             project_bucket,
             working_dir: PathBuf::from(native.working_dir),
@@ -5963,6 +6060,7 @@ mod tests {
                 forked_at_ms: 20,
                 base_message_count: 2,
                 base_turn_count: 2,
+                independent: false,
             })
         );
         assert_eq!(mgr.load_native_session("source").unwrap().meta, source_meta);
@@ -6042,6 +6140,7 @@ mod tests {
                 forked_at_ms: 30,
                 base_message_count: 2,
                 base_turn_count: 1,
+                independent: false,
             })
         );
         // Source session remains intact with all 4 messages
@@ -6133,6 +6232,7 @@ mod tests {
                 forked_at_ms: 15,
                 base_message_count: 1,
                 base_turn_count: 0,
+                independent: false,
             });
             mgr.commit_native_import(&lease, Some(&snapshot), Some(&presentation), &meta)
                 .unwrap();
@@ -6172,6 +6272,7 @@ mod tests {
                 forked_at_ms: updated_at,
                 base_message_count: 1,
                 base_turn_count: 0,
+                independent: false,
             });
             let lease = mgr.acquire_lease(id).unwrap();
             mgr.commit_native_import(
@@ -6233,6 +6334,7 @@ mod tests {
             forked_at_ms: 150,
             base_message_count: 5,
             base_turn_count: 2,
+            independent: false,
         });
         mgr.commit_native_import(
             &fork1_lease,
@@ -6255,6 +6357,7 @@ mod tests {
             forked_at_ms: 220,
             base_message_count: 5,
             base_turn_count: 2,
+            independent: false,
         });
         mgr.commit_native_import(
             &fork2_lease,

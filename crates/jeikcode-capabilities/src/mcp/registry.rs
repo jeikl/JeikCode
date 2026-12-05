@@ -10,7 +10,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, watch, Mutex, RwLock, Semaphore};
 
 use super::client::{McpClient, McpToolInfo};
-use super::config::{load_mcp_config, McpServerConfig};
+use super::config::{load_global_mcp_config, load_mcp_config, McpServerConfig};
 use super::tool::mcp_tool_full_name;
 use super::transport_http::HttpClient;
 use super::transport_stdio::StdioClient;
@@ -159,6 +159,10 @@ pub struct McpRegistry {
     /// Statuses that are not represented by a live client, or that must override
     /// a client's transport status (for example a failed `tools/list`).
     status_overrides: Arc<std::sync::RwLock<BTreeMap<String, ServerStatus>>>,
+    /// Shared `scope = "global"` server names borrowed from `GlobalMcpPool`.
+    /// Registry teardown must drop references to these instead of shutting down
+    /// the process-wide singleton transport out from under other registries.
+    global_pool_servers: Arc<std::sync::RwLock<HashSet<String>>>,
     /// Allowed configured servers, including those still inside initialize().
     configured_servers: Arc<std::sync::RwLock<HashSet<String>>>,
     /// Channel for connection status events (used by TUI to display in scrollback).
@@ -223,6 +227,7 @@ impl McpRegistry {
             server_call_limits: Arc::new(RwLock::new(BTreeMap::new())),
             failed_servers: Arc::new(RwLock::new(BTreeMap::new())),
             status_overrides: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            global_pool_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
             configured_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
             connect_events: None,
             initial_ready: watch::channel(false).0,
@@ -254,6 +259,7 @@ impl McpRegistry {
                 server_call_limits: Arc::new(RwLock::new(BTreeMap::new())),
                 failed_servers: Arc::new(RwLock::new(BTreeMap::new())),
                 status_overrides: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+                global_pool_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
                 configured_servers: Arc::new(std::sync::RwLock::new(HashSet::new())),
                 connect_events: Some(tx),
                 initial_ready: watch::channel(false).0,
@@ -530,12 +536,47 @@ impl McpRegistry {
         event_tx: Option<mpsc::UnboundedSender<McpConnectEvent>>,
         scope: super::config::McpScope,
     ) -> Self {
+        Self::from_loaded_configs_background(
+            load_mcp_config(project_dir),
+            Some(project_dir),
+            event_tx,
+            scope,
+        )
+    }
+
+    /// 仅从 `$JEIKCODE_HOME/mcp.json` 构建纯全局后台连接注册表（不包含 `scope = "session"`），
+    /// 不受任何工作区 `.mcp.json` 禁用、覆盖或项目信任影响。
+    pub fn from_global_config_background() -> Self {
+        Self::from_loaded_configs_background(
+            load_global_mcp_config(),
+            None,
+            None,
+            super::config::McpScope::Project,
+        )
+    }
+
+    /// 仅从 `$JEIKCODE_HOME/mcp.json` 构建用于探测 `scope = "session"` 的短生命周期注册表。
+    pub(crate) fn from_global_session_config_background() -> Self {
+        Self::from_loaded_configs_background(
+            load_global_mcp_config(),
+            None,
+            None,
+            super::config::McpScope::Session,
+        )
+    }
+
+    fn from_loaded_configs_background(
+        loaded: Result<Vec<McpServerConfig>>,
+        trust_dir: Option<&std::path::Path>,
+        event_tx: Option<mpsc::UnboundedSender<McpConnectEvent>>,
+        scope: super::config::McpScope,
+    ) -> Self {
         let mut registry = Self::new();
         // Merge external channel with internal one
         let combined_tx = event_tx.or(registry.connect_events.clone());
         registry.connect_events = combined_tx.clone();
 
-        let configs = match load_mcp_config(project_dir) {
+        let configs = match loaded {
             Ok(c) => c,
             Err(e) => {
                 let message = format!("Failed to load config: {}", e);
@@ -568,7 +609,10 @@ impl McpRegistry {
             .collect();
 
         // Gate: withhold project-source servers from untrusted projects.
-        let (configs, blocked) = Self::partition_by_trust(configs, project_dir);
+        let (configs, blocked) = match trust_dir {
+            Some(project_dir) => Self::partition_by_trust(configs, project_dir),
+            None => (configs, Vec::new()),
+        };
         for b in &blocked {
             registry
                 .status_overrides
@@ -602,6 +646,7 @@ impl McpRegistry {
             let server_call_limits = registry.server_call_limits.clone();
             let failed_servers = registry.failed_servers.clone();
             let status_overrides = registry.status_overrides.clone();
+            let global_pool_servers = registry.global_pool_servers.clone();
             let server_instructions = registry.server_instructions.clone();
             let initial_ready = registry.initial_ready.clone();
             let cancelled = registry.cancelled.clone();
@@ -617,6 +662,7 @@ impl McpRegistry {
                         let server_call_limits = server_call_limits.clone();
                         let failed_servers = failed_servers.clone();
                         let status_overrides = status_overrides.clone();
+                        let global_pool_servers = global_pool_servers.clone();
                         let server_instructions = server_instructions.clone();
                         let cancelled = cancelled.clone();
                         let transport_lifecycle = transport_lifecycle.clone();
@@ -642,6 +688,9 @@ impl McpRegistry {
                                         let _transport_lifecycle = transport_lifecycle.lock().await;
                                         if *cancelled.borrow() {
                                             return;
+                                        }
+                                        if let Ok(mut global_names) = global_pool_servers.write() {
+                                            global_names.insert(name.clone());
                                         }
                                         servers.write().await.insert(name.clone(), client);
                                         server_timeouts_ms
@@ -1157,6 +1206,9 @@ impl McpRegistry {
                     return Err(e);
                 }
             };
+            if let Ok(mut global_names) = self.global_pool_servers.write() {
+                global_names.insert(config.name.clone());
+            }
             self.servers
                 .write()
                 .await
@@ -1762,8 +1814,17 @@ impl McpRegistry {
     /// idle reaper (or process exit) to finish the job.
     pub fn kill_all_children_now(&self) {
         self.cancel_pending_work();
+        let global_names = self
+            .global_pool_servers
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         let servers: Vec<Arc<dyn McpClient>> = match self.servers.try_write() {
-            Ok(map) => map.values().cloned().collect(),
+            Ok(map) => map
+                .iter()
+                .filter(|(name, _)| !global_names.contains(*name))
+                .map(|(_, client)| client.clone())
+                .collect(),
             Err(_) => return,
         };
         for server in servers {
@@ -1775,9 +1836,17 @@ impl McpRegistry {
     pub async fn shutdown(&self) {
         self.cancel_pending_work();
         let _transport_lifecycle = self.transport_lifecycle.lock().await;
+        let global_names = match self.global_pool_servers.write() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
         let servers: Vec<Arc<dyn McpClient>> = {
             let mut map = self.servers.write().await;
-            let clients: Vec<_> = map.values().cloned().collect();
+            let clients: Vec<_> = map
+                .iter()
+                .filter(|(name, _)| !global_names.contains(*name))
+                .map(|(_, client)| client.clone())
+                .collect();
             map.clear();
             clients
         };
@@ -1819,6 +1888,7 @@ impl McpRegistry {
             server_call_limits: self.server_call_limits.clone(),
             failed_servers: self.failed_servers.clone(),
             status_overrides: self.status_overrides.clone(),
+            global_pool_servers: self.global_pool_servers.clone(),
             configured_servers: self.configured_servers.clone(),
             connect_events: self.connect_events.clone(),
             initial_ready: self.initial_ready.clone(),

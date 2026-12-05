@@ -945,13 +945,47 @@ fn load_prompts_dir_uncached(prompts_dir: &Path, is_global: bool) -> LoadedPromp
     }
 }
 
+fn dir_timestamps_stable(prompts_dir: &Path) -> bool {
+    const GRANULARITY: std::time::Duration = std::time::Duration::from_millis(1500);
+    let check_path = |p: &Path| -> bool {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return true;
+        };
+        if !meta.is_file() {
+            return true;
+        }
+        meta.modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= GRANULARITY)
+    };
+    if !prompts_dir.is_dir() {
+        return true;
+    }
+    if !check_path(&prompts_dir.join("order.json")) {
+        return false;
+    }
+    if let Ok(rd) = std::fs::read_dir(prompts_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("md")
+                && !check_path(&p)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn load_prompts_dir_cached(prompts_dir: &Path, is_global: bool) -> LoadedPromptsDir {
     // 若存在遗留 yaml 先触发一次轻量迁移再取指纹
     if prompts_dir.join("init.yaml").is_file() || prompts_dir.join("rules.yaml").is_file() {
         migrate_legacy_prompts_dir(prompts_dir);
     }
     let fp = dir_fingerprint(prompts_dir, None);
-    {
+    if dir_timestamps_stable(prompts_dir) {
         let r = dir_cache().read().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = r.get(prompts_dir) {
             if cached.fingerprint == fp {
@@ -1381,6 +1415,21 @@ fn resolve_scope_user_wrap_file(
             &wd.join(".jeikcode").join("user-wrap.md"),
             &pref,
         );
+        if pref.is_file() {
+            let display = format!(
+                "{}/.jeikcode/preferences/user-wrap.md",
+                jeikcode_capabilities::pathnorm::to_display(wd)
+            );
+            return (pref, display);
+        }
+        let root_fallback = wd.join("user-wrap.md");
+        if root_fallback.is_file() {
+            let display = format!(
+                "{}/user-wrap.md",
+                jeikcode_capabilities::pathnorm::to_display(wd)
+            );
+            return (root_fallback, display);
+        }
         let display = format!(
             "{}/.jeikcode/preferences/user-wrap.md",
             jeikcode_capabilities::pathnorm::to_display(wd)
@@ -1414,8 +1463,10 @@ fn to_block_dto(
     scope: &str,
     working_dir: Option<&Path>,
 ) -> PromptBlockDto {
-    let default_content =
-        builtin_default_content_for(&entry.id, &entry.label).map(ToOwned::to_owned);
+    let default_content = (scope == "global")
+        .then(|| builtin_default_content_for(&entry.id, &entry.label))
+        .flatten()
+        .map(ToOwned::to_owned);
     let is_core = default_content.is_some();
     PromptBlockDto {
         id: entry.id.clone(),
@@ -1722,10 +1773,16 @@ pub fn save_prompts_config_in(
     if let Some(wrap_in) = &req.user_input_wrap {
         let (wrap_path, _) =
             resolve_scope_user_wrap_file(scope_norm, home, working_dir_pb.as_deref());
-        let is_default_ws_placeholder = scope_norm == "workspace"
-            && !wrap_path.exists()
-            && wrap_in.content.trim() == "{{input}}";
-        if !is_default_ws_placeholder {
+        let is_default_ws = scope_norm == "workspace" && wrap_in.content.trim() == "{{input}}";
+        if is_default_ws {
+            // 若工作区已将包裹模板还原为默认值 `{{input}}`，清理私有覆盖文件以恢复继承全局模板
+            if let Some(wd) = working_dir_pb.as_deref() {
+                let pref = jeikcode_config::util::project_preferences_dir(wd).join("user-wrap.md");
+                if pref.is_file() {
+                    let _ = std::fs::remove_file(&pref);
+                }
+            }
+        } else {
             if let Some(parent) = wrap_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -2168,6 +2225,57 @@ mod tests {
             .contains("Co-Authored-By: jeikcode <code@jeikcode.top>"));
         assert!(!assemble_system_prompt_blocks(None, None)[0]
             .contains("Co-Authored-By: jeikcode <code@jeikcode.top>"));
+
+        invalidate_cache_for_test();
+    }
+
+    #[test]
+    #[serial_test::serial(jeikcode_home)]
+    fn workspace_block_named_like_builtin_stays_custom_and_wrap_reset_removes_override() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let ws = tempfile::tempdir().unwrap();
+        invalidate_cache_for_test();
+
+        let ws_prompts = ws.path().join(".jeikcode").join("prompts");
+        std::fs::create_dir_all(&ws_prompts).unwrap();
+        std::fs::write(
+            ws_prompts.join("System Rules.md"),
+            "Workspace custom rule\n",
+        )
+        .unwrap();
+        let ws_pref = ws.path().join(".jeikcode").join("preferences");
+        std::fs::create_dir_all(&ws_pref).unwrap();
+        std::fs::write(ws_pref.join("user-wrap.md"), "WS: {{input}}").unwrap();
+
+        let cfg = load_prompts_config_in(home.path(), "workspace", Some(ws.path()), false).unwrap();
+        let block = cfg
+            .system_blocks
+            .iter()
+            .find(|b| b.label == "System Rules")
+            .expect("workspace block should load");
+        assert_eq!(block.kind, "custom");
+        assert_eq!(block.source, "workspace");
+        assert!(block.deletable);
+        assert!(block.resettable.is_none());
+        assert_eq!(cfg.user_input_wrap.content, "WS: {{input}}");
+
+        // 将工作区 user-wrap.md 还原为默认 {{input}} 时应删除覆盖文件，使全局包裹重新生效
+        save_prompts_config_in(
+            home.path(),
+            SavePromptsConfigRequest {
+                scope: "workspace".to_string(),
+                working_dir: Some(ws.path().to_string_lossy().to_string()),
+                system_blocks: cfg.system_blocks,
+                user_input_wrap: Some(SaveUserInputWrapInput {
+                    content: "{{input}}".to_string(),
+                }),
+                user_blocks: cfg.user_blocks,
+                first_user_query: None,
+            },
+        )
+        .unwrap();
+        assert!(!ws_pref.join("user-wrap.md").exists());
 
         invalidate_cache_for_test();
     }

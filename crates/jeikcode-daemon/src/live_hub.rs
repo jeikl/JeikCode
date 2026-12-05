@@ -1073,7 +1073,7 @@ impl LiveViewHub {
                 &binding.working_dir,
             )))
             .await
-            .map_err(|error| HubError::RuntimeRejected(error.to_string()))?;
+            .map_err(map_session_transition_error)?;
         self.commit_changed_snapshot(&binding, &handle, &changed)
             .await?;
         Ok(changed)

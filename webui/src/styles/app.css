@@ -11963,6 +11963,211 @@ html[data-keyboard-open] .chat-landing {
 .msg-footer-row .msg-action-btn.btn-delete:hover {
   color: var(--app-error, #f87171) !important;
 }
+.msg-footer-row .msg-action-btn.btn-fork:hover {
+  color: var(--app-brand, #3b82f6) !important;
+}
+.fork-popover-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 8000;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.fork-popover {
+  position: fixed;
+  z-index: 8000;
+  width: min(610px, calc(100vw - 24px));
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--app-menu-border, rgba(255, 255, 255, 0.14));
+  background: var(--app-menu-background, #181a20);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+}
+:root[data-theme='light'] .fork-popover {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.06);
+}
+.fork-popover-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.fork-popover-menu {
+  order: 0;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--app-primary-foreground) 5%, transparent);
+  border: 1px solid var(--app-menu-border, rgba(255, 255, 255, 0.08));
+}
+:root[data-theme='light'] .fork-popover-menu {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+}
+.fork-popover-menu-item {
+  height: 27px;
+  min-width: 78px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-secondary-foreground, #9ca3af);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.fork-popover-menu-item:hover {
+  color: var(--app-primary-foreground);
+}
+.fork-popover-menu-item.active {
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 18%, transparent);
+  color: var(--app-brand, #60a5fa);
+  font-weight: 600;
+}
+:root[data-theme='light'] .fork-popover-menu-item.active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.fork-popover-controls {
+  order: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fork-popover-workspace {
+  order: 1;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.fork-popover-workspace .custom-select-dropdown {
+  max-height: 210px;
+}
+.fork-popover-title-input {
+  order: 2;
+  flex: 1 1 170px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--app-input-border, rgba(255, 255, 255, 0.16));
+  background: var(--app-input-background, var(--app-primary-background));
+  color: var(--app-primary-foreground);
+  font-size: 12.5px;
+  outline: none;
+}
+.fork-popover-title-input:focus {
+  border-color: var(--app-brand, #3b82f6);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-brand, #3b82f6) 22%, transparent);
+}
+:root[data-theme='light'] .fork-popover-title-input {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+.fork-popover-confirm-btn {
+  order: 3;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 8px;
+  background: var(--app-brand-button, #2563eb);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: filter 0.14s ease, opacity 0.14s ease;
+}
+/* 用户气泡向左展开：[会话名] [工作区+资源管理器] [✓] | [复制到/移动到] */
+.fork-popover.dir-left .fork-popover-controls {
+  order: 0;
+}
+.fork-popover.dir-left .fork-popover-menu {
+  order: 1;
+}
+.fork-popover.dir-left .fork-popover-title-input {
+  order: 1;
+}
+.fork-popover.dir-left .fork-popover-workspace {
+  order: 2;
+}
+.fork-popover.dir-left .fork-popover-confirm-btn {
+  order: 3;
+}
+.fork-popover-confirm-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.fork-popover-confirm-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.fork-popover.is-mobile {
+  position: relative;
+  top: auto;
+  left: auto;
+  width: min(360px, 100%);
+  padding: 12px;
+}
+.fork-popover.is-mobile .fork-popover-body {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.fork-popover.is-mobile .fork-popover-menu {
+  order: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+.fork-popover.is-mobile .fork-popover-menu-item {
+  height: 34px;
+  min-width: 0;
+  font-size: 13px;
+}
+.fork-popover.is-mobile .fork-popover-controls {
+  order: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 6px;
+}
+.fork-popover.is-mobile .fork-popover-workspace {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  flex: none;
+  width: 100%;
+}
+.fork-popover.is-mobile .fork-popover-title-input {
+  grid-column: 1;
+  grid-row: 2;
+  flex: none;
+  width: 100%;
+  height: 36px;
+  font-size: 14px;
+}
+.fork-popover.is-mobile .fork-popover-confirm-btn {
+  grid-column: 2;
+  grid-row: 2;
+  width: 36px;
+  height: 36px;
+}
 .user-footer-actions,
 .assistant-footer-actions {
   display: inline-flex;

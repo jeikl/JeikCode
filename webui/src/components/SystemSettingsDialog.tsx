@@ -26,6 +26,7 @@ import { bakedAppVersion, normalizeAppVersion } from '../lib/appVersion';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { loadSettingsUiState, patchSettingsUiState, type SystemSettingsTabKey } from '../lib/settingsUiState';
 import { normalizeProcessDisplayMode, useSettings } from '../settings';
+import { ConfirmDialog } from './ConfirmDialog';
 import { ModelConfigView } from './SettingsDialogs';
 import { McpSkillsSettingsPane } from './McpSkillsSettingsPane';
 import { PromptsSettingsPane } from './PromptsSettingsPane';
@@ -69,10 +70,6 @@ export function SystemSettingsDialog({
   const [activeTab, setActiveTab] = useState<TabKey>(
     () => initialTab || loadSettingsUiState().activeTab || 'desktop',
   );
-  const selectTab = (tab: SystemSettingsTabKey) => {
-    setActiveTab(tab);
-    patchSettingsUiState({ activeTab: tab });
-  };
   const [fallbackProjects, setFallbackProjects] = useState<ProjectInfo[]>([]);
   const [closeAction, setCloseAction] = useState<'ask' | 'tray' | 'quit'>('ask');
   const [agentModePolicy, setAgentModePolicy] = useState<'memory' | 'global'>('memory');
@@ -94,9 +91,35 @@ export function SystemSettingsDialog({
   const [appVersion, setAppVersion] = useState(bakedAppVersion());
   const agentModeBoxRef = useRef<HTMLDivElement>(null);
   const desktopSaveActionRef = useRef<() => void>(() => {});
+  const hasUnsavedChangesRef = useRef<() => boolean>(() => false);
+  const [pendingExitAction, setPendingExitAction] = useState<(() => void) | null>(null);
 
-  // 遮罩空白处点击关闭：避免弹窗内拖拽划词时被误判为外部点击而秒关。
-  const backdropDismiss = useBackdropDismiss(onClose);
+  const runGuarded = (action: () => void) => {
+    if (hasUnsavedChangesRef.current()) {
+      setPendingExitAction(() => action);
+      return;
+    }
+    action();
+  };
+
+  const selectTab = (tab: SystemSettingsTabKey) => {
+    if (tab === activeTab) return;
+    runGuarded(() => {
+      setActiveTab(tab);
+      patchSettingsUiState({ activeTab: tab });
+    });
+  };
+
+  const requestClose = () => runGuarded(onClose);
+
+  useEffect(() => {
+    if (activeTab !== 'mcp_skills' && activeTab !== 'prompts') {
+      hasUnsavedChangesRef.current = () => false;
+    }
+  }, [activeTab]);
+
+  // 遮罩空白处点击关闭：避免弹窗内拖拽划词时被误判为外部点击而秒关，并在关闭前检查未保存改动。
+  const backdropDismiss = useBackdropDismiss(requestClose);
 
   const projects = propProjects && propProjects.length > 0 ? propProjects : fallbackProjects;
 
@@ -303,6 +326,11 @@ export function SystemSettingsDialog({
     if (typeof window === 'undefined') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
+      if (e.key === 'Escape' && !pendingExitAction) {
+        e.preventDefault();
+        requestClose();
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
       if (e.key.toLowerCase() !== 's') return;
       const target = e.target as HTMLElement | null;
@@ -314,7 +342,7 @@ export function SystemSettingsDialog({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeTab]);
+  }, [activeTab, pendingExitAction]);
 
   const modal = (
     <div
@@ -338,7 +366,7 @@ export function SystemSettingsDialog({
           <button
             type="button"
             class="modal-close btn btn-ghost"
-            onClick={onClose}
+            onClick={requestClose}
             aria-label="Close"
           >
             <X size={15} strokeWidth={2} aria-hidden="true" />
@@ -376,13 +404,23 @@ export function SystemSettingsDialog({
               <ModelConfigView key="models" onDone={onClose} />
             )}
             {activeTab === 'mcp_skills' && (
-              <McpSkillsSettingsPane key="mcp_skills" projects={projects} currentCwd={currentCwd} />
+              <McpSkillsSettingsPane
+                key="mcp_skills"
+                projects={projects}
+                currentCwd={currentCwd}
+                onRegisterDirtyCheck={(fn) => {
+                  hasUnsavedChangesRef.current = fn;
+                }}
+              />
             )}
             {activeTab === 'prompts' && (
               <PromptsSettingsPane
                 key="prompts"
                 projects={projects}
                 currentCwd={currentCwd}
+                onRegisterDirtyCheck={(fn) => {
+                  hasUnsavedChangesRef.current = fn;
+                }}
               />
             )}
             {activeTab === 'desktop' && (
@@ -795,6 +833,22 @@ export function SystemSettingsDialog({
           </div>
         </div>
       </div>
+      {pendingExitAction && (
+        <ConfirmDialog
+          title={t('settings.unsavedTitle')}
+          body={t('settings.unsavedDiscardConfirm')}
+          confirmLabel={t('settings.discardChanges')}
+          cancelLabel={t('common.cancel')}
+          danger={true}
+          onConfirm={() => {
+            const act = pendingExitAction;
+            setPendingExitAction(null);
+            hasUnsavedChangesRef.current = () => false;
+            act();
+          }}
+          onClose={() => setPendingExitAction(null)}
+        />
+      )}
     </div>
   );
 

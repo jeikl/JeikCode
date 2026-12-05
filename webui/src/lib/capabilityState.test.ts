@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   capabilityPendingKey,
+  hasConnectingMcpServer,
   isCapabilityRefreshCurrent,
+  isSkillDisabledId,
   normalizeCapabilityDir,
+  toggleSkillDisabledList,
+  toMcpStatusMap,
   withPendingCapabilityOverrides,
   type PendingCapabilityToggle,
 } from './capabilityState.ts';
@@ -88,4 +92,62 @@ test('pending keys are stable per kind/id/scope', () => {
 
 test('directory comparison tolerates slashes, trailing slash, and case', () => {
   assert.equal(normalizeCapabilityDir('E:\\code\\JeikCode\\'), normalizeCapabilityDir('e:/code/jeikcode'));
+});
+
+test('hasConnectingMcpServer detects enabled connecting servers and ignores disabled ones', () => {
+  assert.equal(
+    hasConnectingMcpServer(
+      [
+        { name: 'ddg-search', disabled: false },
+        { name: 'brave-search', disabled: false },
+      ],
+      {
+        'ddg-search': { status: 'connecting' },
+        'brave-search': { status: 'connected', tool_count: 3 },
+      },
+    ),
+    true,
+  );
+  assert.equal(
+    hasConnectingMcpServer(
+      [
+        { name: 'ddg-search', disabled: true },
+        { name: 'brave-search', disabled: false },
+      ],
+      {
+        'ddg-search': { status: 'connecting' },
+        'brave-search': { status: 'connected', tool_count: 3 },
+      },
+    ),
+    false,
+  );
+  assert.equal(hasConnectingMcpServer([{ name: 'ddg-search' }], undefined), false);
+});
+
+test('toMcpStatusMap maps /mcp/status rows cleanly by server name', () => {
+  const mapped = toMcpStatusMap({
+    trusted: true,
+    blocked: [],
+    servers: [
+      { name: 'ddg-search', status: 'connected', tool_count: 2 },
+      { name: 'broken', status: 'error', error: 'timeout' },
+    ],
+  });
+  assert.deepEqual(mapped['ddg-search'], { status: 'connected', tool_count: 2 });
+  assert.deepEqual(mapped['broken'], { status: 'error', error: 'timeout' });
+});
+
+test('isSkillDisabledId and toggleSkillDisabledList align with Rust legacy bare-name rules', () => {
+  assert.equal(isSkillDisabledId(['foo'], 'skills:foo'), true);
+  assert.equal(isSkillDisabledId(['skills:foo'], 'foo'), true);
+  assert.equal(isSkillDisabledId(['bar'], 'myplugin:bar'), false);
+  assert.deepEqual(toggleSkillDisabledList(['foo'], 'skills:foo'), []);
+  assert.deepEqual(toggleSkillDisabledList([], 'skills:foo'), ['skills:foo']);
+});
+
+test('normalizeCapabilityDir strips Windows verbatim prefix before comparing', () => {
+  assert.equal(
+    normalizeCapabilityDir('\\\\?\\E:\\code\\jeikcode\\'),
+    normalizeCapabilityDir('e:/code/jeikcode'),
+  );
 });

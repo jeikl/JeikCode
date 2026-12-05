@@ -10,10 +10,17 @@ import {
   type SettingsConfigScope,
 } from '../api';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
+import { normalizeCapabilityDir } from '../lib/capabilityState';
 import { toWorkspaceDisplayPath } from '../lib/displayPath';
 import { onGlobalEvent } from '../lib/globalEvents';
 import { movePromptBlock } from '../lib/promptBlockOrder';
-import { createActivePromptsWatcher, validatePromptBlockName } from '../lib/promptsSync';
+import {
+  createActivePromptsWatcher,
+  findDuplicatePromptLabel,
+  PROMPT_NAME_MAX_LEN,
+  type PromptBlockNameIssue,
+  validatePromptBlockNameIssue,
+} from '../lib/promptsSync';
 import {
   loadSettingsUiState,
   patchSettingsUiState,
@@ -130,11 +137,13 @@ function splitFirstQueryText(text: string): { prefix: string; suffix: string } {
 export interface PromptsSettingsPaneProps {
   projects: ProjectInfo[];
   currentCwd: string;
+  onRegisterDirtyCheck?: (fn: () => boolean) => void;
 }
 
 export function PromptsSettingsPane({
   projects,
   currentCwd,
+  onRegisterDirtyCheck,
 }: PromptsSettingsPaneProps) {
   const t = useT();
   const initialUi = useMemo(() => loadSettingsUiState().prompts || {}, []);
@@ -149,8 +158,9 @@ export function PromptsSettingsPane({
     [currentCwd, projects],
   );
   const [selectedCwd, setSelectedCwd] = useState<string>(
-    () => initialUi.selectedCwd || defaultWorkspace,
+    () => currentCwd?.trim() || initialUi.selectedCwd || defaultWorkspace,
   );
+  const prevCurrentCwdRef = useRef((currentCwd || '').trim());
 
   const [systemBlocks, setSystemBlocks] = useState<PromptBlockItem[]>([]);
   const [userWrap, setUserWrap] = useState<{
@@ -206,11 +216,16 @@ export function PromptsSettingsPane({
   const loadSeqRef = useRef(0);
   const baselineStampRef = useRef('');
   const dirtyRef = useRef(dirty);
+  const savingRef = useRef(false);
   const ctrlSaveActionRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     dirtyRef.current = dirty;
   }, [dirty]);
+
+  useEffect(() => {
+    onRegisterDirtyCheck?.(() => dirtyRef.current);
+  }, [onRegisterDirtyCheck]);
 
   const confirmSwitch = (action: () => void) => {
     if (!dirtyRef.current) {
@@ -240,13 +255,28 @@ export function PromptsSettingsPane({
     });
   };
 
+  const translateBlockNameIssue = (issue: PromptBlockNameIssue): string => {
+    switch (issue) {
+      case 'emptyOrDot':
+        return t('settings.promptNameEmptyOrDot');
+      case 'tooLong':
+        return t('settings.promptNameTooLong', { max: PROMPT_NAME_MAX_LEN });
+      case 'trailingOrDoubleDot':
+        return t('settings.promptNameTrailingOrDoubleDot');
+      case 'reservedWindows':
+        return t('settings.promptNameReservedWindows');
+      case 'illegalChars':
+        return t('settings.promptNameIllegalChars');
+    }
+  };
+
   const commitRename = (block: PromptBlockItem) => {
     if (!renamingBlock || renamingBlock.id !== block.id) return;
     const trimmed = renamingBlock.draft.trim();
     if (trimmed && trimmed !== block.label) {
-      const err = validatePromptBlockName(trimmed);
-      if (err) {
-        showToast(err, 'error');
+      const issue = validatePromptBlockNameIssue(trimmed);
+      if (issue) {
+        showToast(translateBlockNameIssue(issue), 'error');
         setRenamingBlock(null);
         return;
       }
@@ -268,8 +298,35 @@ export function PromptsSettingsPane({
       targetIndex,
     );
     if (res.moved) {
-      setSystemBlocks(res.systemBlocks);
-      setUserBlocks(res.userBlocks);
+      // 跨区拖移自动转换前缀时，若与同作用域现有名称冲突，自动追加序号避免保存被重名校验拒绝
+      let nextSystem = res.systemBlocks;
+      let nextUser = res.userBlocks;
+      if (dragBlock.role !== targetRole) {
+        const destList = targetRole === 'system' ? nextSystem : nextUser;
+        const otherLabels = new Set(
+          [...nextSystem, ...nextUser]
+            .filter((b) => b.id !== dragBlock.id)
+            .map((b) => b.label.trim().toLowerCase()),
+        );
+        const movedIdx = destList.findIndex((b) => b.id === dragBlock.id);
+        if (movedIdx >= 0) {
+          const movedBlock = destList[movedIdx]!;
+          if (otherLabels.has(movedBlock.label.trim().toLowerCase())) {
+            let n = 2;
+            let candidate = `${movedBlock.label} ${n}`;
+            while (otherLabels.has(candidate.toLowerCase())) {
+              n++;
+              candidate = `${movedBlock.label} ${n}`;
+            }
+            const copy = [...destList];
+            copy[movedIdx] = { ...movedBlock, label: candidate };
+            if (targetRole === 'system') nextSystem = copy;
+            else nextUser = copy;
+          }
+        }
+      }
+      setSystemBlocks(nextSystem);
+      setUserBlocks(nextUser);
       setDirty(true);
     }
     setDragBlock(null);
@@ -281,8 +338,14 @@ export function PromptsSettingsPane({
   };
 
   useEffect(() => {
-    if (!selectedCwd && defaultWorkspace) setSelectedCwd(defaultWorkspace);
-  }, [defaultWorkspace, selectedCwd]);
+    const nextCurrent = (currentCwd || '').trim();
+    if (nextCurrent && nextCurrent !== prevCurrentCwdRef.current) {
+      prevCurrentCwdRef.current = nextCurrent;
+      setSelectedCwd(nextCurrent);
+    } else if (!selectedCwd && defaultWorkspace) {
+      setSelectedCwd(defaultWorkspace);
+    }
+  }, [currentCwd, defaultWorkspace, selectedCwd]);
 
   useEffect(() => {
     patchSettingsUiState({
@@ -305,6 +368,7 @@ export function PromptsSettingsPane({
 
   const loadPrompts = async () => {
     const reqSeq = ++loadSeqRef.current;
+    baselineStampRef.current = '';
     setLoading(true);
     try {
       const wd = scope === 'workspace' ? selectedCwd : undefined;
@@ -355,7 +419,6 @@ export function PromptsSettingsPane({
 
   useEffect(() => {
     if (subTab !== 'prompts') return;
-    const normPath = (p?: string | null) => (p || '').trim().replace(/\\/g, '/').toLowerCase();
     const wd = scope === 'workspace' ? selectedCwd : undefined;
     const watcher = createActivePromptsWatcher({
       isVisible: () => typeof document === 'undefined' || document.visibilityState === 'visible',
@@ -364,12 +427,13 @@ export function PromptsSettingsPane({
       matchesEvent: (ev) => {
         if (ev.type !== 'prompts_changed') return false;
         if (ev.scope && ev.scope !== scope) return false;
-        if (scope === 'workspace' && ev.working_dir) {
-          return normPath(ev.working_dir) === normPath(selectedCwd);
+        if (scope === 'workspace' && ev.working_dir && selectedCwd) {
+          return normalizeCapabilityDir(ev.working_dir) === normalizeCapabilityDir(selectedCwd);
         }
         return true;
       },
       onDiskStampChanged: (nextStamp) => {
+        if (savingRef.current) return;
         if (!dirtyRef.current) {
           void loadPrompts();
         } else {
@@ -461,13 +525,19 @@ export function PromptsSettingsPane({
   const handleSave = async () => {
     if (saving) return;
     for (const b of [...systemBlocks, ...userBlocks]) {
-      const nameErr = validatePromptBlockName(b.label);
-      if (nameErr) {
-        showToast(`${b.label}: ${nameErr}`, 'error');
+      const issue = validatePromptBlockNameIssue(b.label);
+      if (issue) {
+        showToast(`${b.label}: ${translateBlockNameIssue(issue)}`, 'error');
         return;
       }
     }
+    const dupLabel = findDuplicatePromptLabel([...systemBlocks, ...userBlocks].map((b) => b.label));
+    if (dupLabel) {
+      showToast(t('settings.promptNameDuplicate', { name: dupLabel }), 'error');
+      return;
+    }
     setSaving(true);
+    savingRef.current = true;
     try {
       const wd = scope === 'workspace' ? selectedCwd : undefined;
       const { prefix, suffix } = splitFirstQueryText(firstQueryText);
@@ -502,6 +572,7 @@ export function PromptsSettingsPane({
     } catch (err: any) {
       showToast(err?.message || t('settings.updateFailed'), 'error');
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -1154,6 +1225,16 @@ export function PromptsSettingsPane({
           </div>
 
           <div class="prompt-footer-actions">
+            {dirty && (
+              <button
+                type="button"
+                class="btn btn-ghost"
+                disabled={loading || saving || resettingDefaults}
+                onClick={() => confirmSwitch(() => { void loadPrompts(); })}
+              >
+                {t('settings.discardChanges')}
+              </button>
+            )}
             <button
               type="button"
               class="btn btn-ghost"

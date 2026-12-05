@@ -2210,17 +2210,43 @@ impl SessionManager {
         source_snapshot: &jeikcode_kernel::message::SessionSnapshot,
         target_snapshot: &jeikcode_kernel::message::SessionSnapshot,
     ) -> SessionResult<()> {
+        self.sync_display_to_snapshot_into(
+            self,
+            source_id,
+            dest_id,
+            source_snapshot,
+            target_snapshot,
+        )
+    }
+
+    /// 跨项目桶克隆并同步裁剪 `display.jsonl` 到目标 `NativeSessionManager`。
+    pub fn sync_display_to_snapshot_into(
+        &self,
+        dest_manager: &Self,
+        source_id: &str,
+        dest_id: &str,
+        source_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+        target_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+    ) -> SessionResult<()> {
         let Some((meta, records)) = self.read_display(source_id)? else {
             return Ok(());
         };
-        if source_id == dest_id && target_snapshot.messages.len() == source_snapshot.messages.len()
+        let same_bucket = std::ptr::eq(self, dest_manager) || self.root() == dest_manager.root();
+        if same_bucket
+            && source_id == dest_id
+            && target_snapshot.messages.len() == source_snapshot.messages.len()
         {
             return Ok(());
         }
         if target_snapshot.messages.is_empty() {
-            return self.rewrite_display_rows(dest_id, &[], 0, &[], false);
+            return dest_manager.rewrite_display_rows(dest_id, &[], 0, &[], false);
         }
 
+        let keep_ids: std::collections::HashSet<&str> = target_snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.as_deref())
+            .collect();
         let keep_len = target_snapshot
             .messages
             .len()
@@ -2248,8 +2274,48 @@ impl SessionManager {
             .filter(|&turn_id| turn_id > 0)
             .collect();
 
+        let last_kept = target_snapshot.messages.last();
+        let last_kept_turn = last_kept
+            .and_then(|msg| msg.meta.as_ref().map(|m| m.turn_id))
+            .filter(|&turn_id| turn_id > 0);
+        let expected_last_turn_matches = match (last_kept, last_kept_turn) {
+            (Some(msg), Some(turn_id))
+                if !dropped.is_empty()
+                    && msg.id.is_none()
+                    && (msg.role == Role::User || dropped_turns.contains(&turn_id)) =>
+            {
+                let role_str = match msg.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::System => "system",
+                    Role::Tool => "tool",
+                };
+                let count = target_snapshot
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        m.meta.as_ref().map(|mm| mm.turn_id) == Some(turn_id)
+                            && !m.synthetic
+                            && match m.role {
+                                Role::User => role_str == "user",
+                                Role::Assistant => role_str == "assistant",
+                                Role::System => role_str == "system",
+                                Role::Tool => role_str == "tool",
+                            }
+                    })
+                    .count();
+                Some((turn_id, role_str, count))
+            }
+            _ => None,
+        };
+        let mut seen_last_turn_matches = 0usize;
+
         let mut kept = Vec::with_capacity(records.len());
         for record in records {
+            let record_is_kept = record
+                .id
+                .as_deref()
+                .is_some_and(|rid| keep_ids.contains(rid));
             if record
                 .id
                 .as_deref()
@@ -2257,10 +2323,13 @@ impl SessionManager {
             {
                 break;
             }
-            if surviving_max_turn > 0 && record.turn_id > surviving_max_turn {
+            if !record_is_kept && surviving_max_turn > 0 && record.turn_id > surviving_max_turn {
                 break;
             }
-            if surviving_max_turn == 0 && min_dropped_turn.is_some_and(|dt| record.turn_id >= dt) {
+            if !record_is_kept
+                && surviving_max_turn == 0
+                && min_dropped_turn.is_some_and(|dt| record.turn_id >= dt)
+            {
                 break;
             }
             if record
@@ -2270,9 +2339,79 @@ impl SessionManager {
             {
                 continue;
             }
+            let cuts_at_this_record = if dropped.is_empty() {
+                false
+            } else if let Some(last_msg) = last_kept {
+                // 若截断点落在一个回合的用户提问处或同一回合中间步骤，必须在保留该记录后立即截断，
+                // 避免同 turn_id 的后续推理、工具调用与最终回答残留到分叉会话的 display.jsonl 中。
+                let stop_immediately =
+                    last_msg.role == Role::User || dropped_turns.contains(&record.turn_id);
+                if stop_immediately {
+                    if let Some(last_id) = last_msg.id.as_deref() {
+                        record.id.as_deref() == Some(last_id)
+                    } else if let Some((lt, role_str, expected_count)) = expected_last_turn_matches
+                    {
+                        if record.turn_id == lt && !record.synthetic && record.role == role_str {
+                            seen_last_turn_matches += 1;
+                            seen_last_turn_matches >= expected_count
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             let mut next = record;
             next.session_id = dest_id.to_string();
             kept.push(next);
+            if cuts_at_this_record {
+                break;
+            }
+        }
+
+        // 若目标快照末尾包含尚未写入源展示日志的真实用户消息（例如模型回复进行中从侧栏分叉），补写一条展示记录避免丢失最后提问。
+        if let Some(tail) = target_snapshot.messages.last() {
+            if tail.role == Role::User
+                && !tail.synthetic
+                && !crate::reminder::is_system_reminder(&tail.text)
+            {
+                let already_in_kept = tail
+                    .id
+                    .as_deref()
+                    .is_some_and(|tid| kept.iter().any(|r| r.id.as_deref() == Some(tid)))
+                    || kept.last().is_some_and(|last| {
+                        last.role == "user" && (!tail.text.is_empty() || !last.images.is_empty())
+                    });
+                if !already_in_kept {
+                    let next_turn = kept.iter().map(|r| r.turn_id).max().unwrap_or(0) + 1;
+                    let next_seq = kept.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+                    kept.push(DisplayRecord {
+                        session_id: dest_id.to_string(),
+                        turn_id: next_turn,
+                        index: 0,
+                        seq: next_seq,
+                        role: "user".to_string(),
+                        id: tail.id.clone(),
+                        content: super::user_text_for_display(std::path::Path::new(""), &tail.text),
+                        images: tail
+                            .images
+                            .iter()
+                            .map(|img| DisplayImage {
+                                media_type: img.media_type.clone(),
+                                data: img.data.clone(),
+                                missing: false,
+                            })
+                            .collect(),
+                        created_at: (tail.created_at_ms > 0).then_some(tail.created_at_ms),
+                        ..DisplayRecord::default()
+                    });
+                }
+            }
         }
 
         let last_turn_id = kept.iter().map(|r| r.turn_id).max().unwrap_or(0);
@@ -2283,7 +2422,7 @@ impl SessionManager {
                 !dropped_turns.contains(turn_id) && kept.iter().any(|r| r.turn_id == *turn_id)
             })
             .collect();
-        self.rewrite_display_rows(
+        dest_manager.rewrite_display_rows(
             dest_id,
             &kept,
             last_turn_id,
@@ -3301,6 +3440,65 @@ mod tests {
         assert_eq!(dst_rows[0].session_id, "dst");
         assert_eq!(dst_rows[0].content, "first question");
         assert_eq!(dst_rows[1].content, "first answer");
+    }
+
+    #[test]
+    fn sync_display_to_snapshot_cuts_at_user_bubble_without_keeping_same_turn_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let turn_meta = |turn_id: u64, request_id: u64| {
+            Some(jeikcode_kernel::message::MessageMeta {
+                turn_id,
+                request_id,
+                ..Default::default()
+            })
+        };
+        let mut q1 = Message::user("q1");
+        q1.id = Some("m-q1".into());
+        q1.meta = turn_meta(1, 1);
+        let mut r1 = Message::assistant("r1", vec![]);
+        r1.id = Some("m-r1".into());
+        r1.meta = turn_meta(1, 1);
+        let mut q2 = Message::user("q2");
+        q2.id = Some("m-q2".into());
+        q2.meta = turn_meta(2, 2);
+        let mut r2_step = Message::assistant("thinking/tool step", vec![]);
+        r2_step.meta = turn_meta(2, 2);
+        let mut r2 = Message::assistant("r2", vec![]);
+        r2.id = Some("m-r2".into());
+        r2.meta = turn_meta(2, 2);
+
+        let full_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            q1.clone(),
+            r1.clone(),
+            q2.clone(),
+            r2_step,
+            r2,
+        ]);
+        let mut rows: Vec<DisplayRecord> = full_snap
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let tid = m.meta.as_ref().map(|mm| mm.turn_id).unwrap_or(1);
+                DisplayRecord::from_message("src", dir.path(), tid, idx as u32, m)
+            })
+            .collect();
+        // 模拟运行期写盘的中途诊断/工具记录（无 snapshot message id，同属于 turn 2）
+        rows[3].id = None;
+        mgr.append_display_turn("src", 1, &rows[..2]).unwrap();
+        mgr.append_display_turn("src", 2, &rows[2..]).unwrap();
+
+        let forked_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![q1, r1, q2]);
+        mgr.sync_display_to_snapshot("src", "dst", &full_snap, &forked_snap)
+            .unwrap();
+
+        let (meta, dst_rows) = mgr.read_display("dst").unwrap().unwrap();
+        assert_eq!(dst_rows.len(), 3);
+        assert_eq!(dst_rows[0].content, "q1");
+        assert_eq!(dst_rows[1].content, "r1");
+        assert_eq!(dst_rows[2].content, "q2");
+        assert!(!meta.completed_turns.contains(&2));
     }
 
     #[tokio::test]

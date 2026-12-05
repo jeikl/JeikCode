@@ -77,7 +77,8 @@ const STEER_NATURAL_DRAIN_GRACE_MS = 1500;
  * （subscribe_live_with_replay），把已画完的正文/思考再落一遍。
  */
 const WATCH_REATTACH_AFTER_HIDDEN_MS = 60000;
-import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, type SessionMutationEvent } from '../api';
+import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent } from '../api';
+import { ForkSessionPopover, executeForkSession, type ForkActionMode } from './chat/ForkSessionPopover';
 import { pullSession } from '../lib/sessionPull';
 import { InlineBubbleEditor } from './InlineBubbleEditor';
 import {
@@ -337,6 +338,7 @@ import {
   isErrorNoticeAlreadyRenderedForCurrentTurn,
   filterUnpersistedLocalNotices,
   mergeUnpersistedLocalNotices,
+  reconcileUnpersistedLocalTail,
   type ChatRecoveryEvent,
   type ChatRecoveryState,
 } from '../lib/chatTerminal';
@@ -458,6 +460,8 @@ interface ChatProps {
    *  （用户在 POST 飞行期间已切到别的会话时必须用这个模式，否则视图会被拽回）。 */
   onSessionId: (id: string, opts?: { claimView?: boolean }) => void;
   cwd: string;
+  projects?: ProjectInfo[];
+  onSelectSession?: (session: SessionMetaWithProject) => void;
   onPermission: (req: PermissionRequestEvent) => void;
   /** 审批已被解决时通知 App 清掉 /chat 的审批卡片：传 call_id 仅在匹配时清（工具已执行），
    *  传 null 则无条件清（回合 done/stopped/error 或用户中止——此时不可能再有待批准项）。 */
@@ -525,6 +529,8 @@ export function Chat({
   sessionId,
   onSessionId,
   cwd,
+  projects = [],
+  onSelectSession,
   onPermission,
   onPermissionResolved,
   activeSession,
@@ -555,6 +561,14 @@ export function Chat({
   escUndoEnabledRef.current = escUndoEnabled;
   const [messages, setMessagesState] = useState<Message[]>([]);
   const [modelPickerOpenSignal, setModelPickerOpenSignal] = useState(0);
+  const [forkTarget, setForkTarget] = useState<{
+    anchorEl: HTMLElement;
+    sourceIndex: number;
+    messageId?: string;
+    expectedText?: string;
+    expectedRole: 'user' | 'assistant';
+  } | null>(null);
+  const [forkSubmitting, setForkSubmitting] = useState(false);
   const activeStoreRef = useRef<SessionStore<Message> | null>(null);
   if (!activeStoreRef.current) activeStoreRef.current = new SessionStore<Message>();
   /**
@@ -3291,48 +3305,11 @@ export function Chat({
       meta.revision > knownRevision;
     const hasCausalGap = revisionAdvanced || (canvas.length > 0 && !cachedHeadIsContiguous(canvas, diskOffset));
     const merged = hasCausalGap ? diskTail : mergeAuthoritativeTail(diskTail, canvas, diskOffset);
-    // 关键保全：若本地画布尾部持有尚未落盘的新回合（无论是刚画上的乐观提问，还是已经开始流式吐字的
-    // `[新提问, 在途助手回复]` 尾巴），即使上一回合因为停止/回溯/压缩引起 revision 跃迁，
-    // 也绝不能把属于新回合的未落盘尾部整体抹回上一轮结束态！
-    const unpersistedLocalTail: Message[] = (() => {
-      let lastUserIdx = -1;
-      for (let i = canvas.length - 1; i >= 0; i -= 1) {
-        if (canvas[i]?.role === 'user') {
-          lastUserIdx = i;
-          break;
-        }
-      }
-      if (lastUserIdx < 0) return [];
-      const lastUser = canvas[lastUserIdx]!;
-      const userCoveredOnDisk = diskTail.some(
-        (d) =>
-          (lastUser.id && (d.id === lastUser.id || d.clientInputId === lastUser.id)) ||
-          (lastUser.clientInputId &&
-            (d.id === lastUser.clientInputId || d.clientInputId === lastUser.clientInputId)),
-      );
-      if (userCoveredOnDisk) return [];
-      const trailing = canvas.slice(lastUserIdx);
-      const isTailUserOnly = trailing.length === 1;
-      if (isTailUserOnly || isLocalTurnInFlight(sid)) {
-        return trailing;
-      }
-      return [];
-    })();
-
     // 保全本地尚未在磁盘落盘的系统命令通知（如 /compact 本地回退或尚在当前窗口的实时通知）：
     // 按锚点归位，历史窗口外的旧通知绝不追加到对话结尾。
     const unpersistedLocalNotices = filterUnpersistedLocalNotices(canvas, diskTail);
 
-    let clean = merged;
-    for (const row of unpersistedLocalTail) {
-      const exists =
-        (row.id && clean.some((m) => m.id === row.id || m.clientInputId === row.id)) ||
-        (row.clientInputId &&
-          clean.some((m) => m.id === row.clientInputId || m.clientInputId === row.clientInputId));
-      if (!exists) {
-        clean = [...clean, row];
-      }
-    }
+    let clean = reconcileUnpersistedLocalTail(merged, canvas, diskTail, isLocalTurnInFlight(sid));
     clean = mergeUnpersistedLocalNotices(clean, unpersistedLocalNotices);
     messageCacheRef.current.set(sid, clean);
     noteCacheRevision(sid, meta.revision);
@@ -13166,6 +13143,89 @@ export function Chat({
     });
   }
 
+  function openForkForUserMessage(anchorEl: HTMLElement, sourceIndex: number, expectedText?: string, messageId?: string) {
+    if (busyRef.current) {
+      showToast(t('cmd.session.busy'), 'error');
+      return;
+    }
+    const targetMsg = messagesRef.current.find((m) =>
+      messageId
+        ? m.role === 'user' && (m.id === messageId || m.clientInputId === messageId)
+        : m.sourceIndex === sourceIndex,
+    );
+    const targetIndex = targetMsg?.sourceIndex ?? sourceIndex;
+    const expected = expectedText || (targetMsg ? messageText(targetMsg) : undefined);
+    setForkTarget({
+      anchorEl,
+      sourceIndex: targetIndex,
+      messageId: targetMsg?.id ?? messageId,
+      expectedText: expected,
+      expectedRole: 'user',
+    });
+  }
+
+  function openForkForAssistantMessage(anchorEl: HTMLElement, sourceIndex: number, origIdx: number, messageId?: string) {
+    if (busyRef.current) {
+      showToast(t('cmd.session.busy'), 'error');
+      return;
+    }
+    const targetMsg = messageId
+      ? messagesRef.current.find((m) => m.id === messageId)
+      : messagesRef.current[origIdx];
+    const targetIdx = targetMsg ? messagesRef.current.indexOf(targetMsg) : origIdx;
+    const mainText = targetMsg?.parts.filter((p) => p.kind === 'text').map((p) => p.text).join('\n').trim();
+    const expected = mainText || (targetMsg ? messageText(targetMsg).trim() : undefined);
+    let userSourceIndex: number | undefined;
+    for (let i = targetIdx - 1; i >= 0; i--) {
+      if (messagesRef.current[i]?.role === 'user') {
+        userSourceIndex = messagesRef.current[i]?.sourceIndex;
+        break;
+      }
+    }
+    const resolvedIndex = targetMsg?.sourceIndex ?? (userSourceIndex != null ? userSourceIndex + 1 : sourceIndex);
+    setForkTarget({
+      anchorEl,
+      sourceIndex: resolvedIndex,
+      messageId: targetMsg?.id ?? messageId,
+      expectedText: expected,
+      expectedRole: 'assistant',
+    });
+  }
+
+  async function handleForkSubmit(opts: { mode: ForkActionMode; workingDir: string; title: string }) {
+    if (!forkTarget || forkSubmitting) return;
+    const sid = activeIdRef.current || sessionId || activeSession?.id;
+    const effectiveHash =
+      projectHashBySessionRef.current.get(sid || '') ||
+      viewedProjectHashRef.current ||
+      activeSession?.project_hash ||
+      '';
+    if (!sid || !effectiveHash) return;
+    setForkSubmitting(true);
+    try {
+      await executeForkSession({
+        sourceProjectHash: effectiveHash,
+        sourceSessionId: sid,
+        mode: opts.mode,
+        workingDir: opts.workingDir || effectiveWorkingDir || cwd,
+        title: opts.title,
+        targetIndex: forkTarget.sourceIndex,
+        targetMessageId: forkTarget.messageId,
+        expectedText: forkTarget.expectedText,
+        expectedRole: forkTarget.expectedRole,
+        inclusive: true,
+        t,
+        onAfterFork: () => {
+          setForkTarget(null);
+          onTurnDone?.();
+        },
+        onSelectSession,
+      });
+    } finally {
+      setForkSubmitting(false);
+    }
+  }
+
   function handleDeleteAssistantMessage(sourceIndex: number, origIdx: number, messageId?: string) {
     if (busyRef.current) {
       showToast(t('cmd.session.busy'), 'error');
@@ -14676,7 +14736,7 @@ export function Chat({
             }}
           />
         )}
-        {confirmModal.open && (
+      {confirmModal.open && (
           <ConfirmDialog
             title={confirmModal.title}
             body={confirmModal.body}
@@ -14915,6 +14975,7 @@ export function Chat({
                 }}
                 onSaveRewrite={readOnlyBubble ? undefined : (newText, newImages) => void handleSaveRewrite(turnIndex, newText, newImages, msg.id)}
                 onRollbackSubmit={readOnlyBubble ? undefined : (newText, newImages, tempModel) => void handleRollbackSubmit(turnIndex, newText, newImages, tempModel, msg.id)}
+                onFork={readOnlyBubble ? undefined : (el) => openForkForUserMessage(el, turnIndex, messageText(msg), msg.id)}
                 onDelete={readOnlyBubble ? undefined : () => void handleDeleteUserMessage(turnIndex, messageText(msg), msg.id)}
                 models={modelCatalog}
                 currentModel={provider || defaultProviderName() || ''}
@@ -15009,6 +15070,7 @@ export function Chat({
                 search={search}
                 isActiveSearchMatch={isActiveSearchMatch}
                 onRegenerate={msg.readOnly !== true && isLastInTurn && !busy ? () => void handleRegenerateAssistant(msg.sourceIndex ?? origIdx, origIdx, msg.id) : undefined}
+                onFork={msg.readOnly !== true && isLastInTurn && !busy ? (el: HTMLElement) => openForkForAssistantMessage(el, msg.sourceIndex ?? origIdx, origIdx, msg.id) : undefined}
                 onDelete={msg.readOnly !== true && isLastInTurn && !busy ? () => void handleDeleteAssistantMessage(msg.sourceIndex ?? origIdx, origIdx, msg.id) : undefined}
                 cwd={effectiveWorkingDir || cwd}
               />
@@ -15066,6 +15128,11 @@ export function Chat({
                   onRegenerate={
                     footerMsg.readOnly !== true && isLastInTurn && !busy
                       ? () => void handleRegenerateAssistant(footerMsg.sourceIndex ?? footerOrigIdx, footerOrigIdx, footerMsg.id)
+                      : undefined
+                  }
+                  onFork={
+                    footerMsg.readOnly !== true && isLastInTurn && !busy
+                      ? (el) => openForkForAssistantMessage(el, footerMsg.sourceIndex ?? footerOrigIdx, footerOrigIdx, footerMsg.id)
                       : undefined
                   }
                   onDelete={
@@ -15353,6 +15420,20 @@ export function Chat({
             setGlobalPreviewImage(null);
             setPreviewGallery([]);
           }}
+        />
+      )}
+      {forkTarget && (
+        <ForkSessionPopover
+          anchorEl={forkTarget.anchorEl}
+          direction={forkTarget.expectedRole === 'user' ? 'left' : 'right'}
+          projects={projects}
+          currentCwd={effectiveWorkingDir || cwd}
+          defaultTitle={activeSession?.name || t('sidebar.newChat')}
+          submitting={forkSubmitting}
+          onClose={() => {
+            if (!forkSubmitting) setForkTarget(null);
+          }}
+          onSubmit={(opts) => void handleForkSubmit(opts)}
         />
       )}
       {confirmModal.open && (

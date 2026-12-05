@@ -138,7 +138,9 @@ fn read_host_away(window: &tauri::WebviewWindow) -> Option<bool> {
 }
 
 fn publish_host_away(window: &tauri::WebviewWindow, away: bool) {
-    let _ = window.eval(format!("window.__jeikcodeHostAway={away};"));
+    let _ = window.eval(format!(
+        "window.__jeikcodeHostAway={away};window.dispatchEvent(new CustomEvent('jeikcode:host-away'));"
+    ));
 }
 
 fn show_main_window(window: &tauri::WebviewWindow) {

@@ -41,10 +41,11 @@ import { FileExplorer } from './FileExplorer';
 import { getPageZoom } from '../lib/pageZoom';
 import { menuPointFromEvent } from '../lib/menuPosition';
 import { shouldDismissPopoverOnScroll } from '../lib/scrollDismiss';
+import { ForkSessionPopover, executeForkSession } from './chat/ForkSessionPopover';
 
 /** 会话右键菜单的估算尺寸（用于防漂移翻转/夹取），与 CSS 宽度保持一致。 */
 const SESSION_CONTEXT_MENU_WIDTH = 200;
-const SESSION_CONTEXT_MENU_HEIGHT = 150;
+const SESSION_CONTEXT_MENU_HEIGHT = 184;
 
 /** 会话菜单锚点：三点按钮用「右/上/下」贴边，右键用光标坐标。 */
 type SessionMenuPos =
@@ -285,6 +286,18 @@ function TrashIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path d="M3 4.5h10M6.2 4.5V3h3.6v1.5M4.8 4.5l.6 8.5h5.2l.6-8.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+function ForkIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="18" r="3" />
+      <circle cx="6" cy="6" r="3" />
+      <circle cx="18" cy="6" r="3" />
+      <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+      <path d="M12 12v3" />
     </svg>
   );
 }
@@ -766,6 +779,11 @@ export function Sidebar({
   // 遮罩空白处点击关闭：仅在「按下」与「松开」都落在遮罩本身时生效，避免拖拽划词误关。
   const searchBackdropDismiss = useBackdropDismiss(() => setSearchOpen(false));
   const [renameTarget, setRenameTarget] = useState<SessionMetaWithProject | null>(null);
+  const [forkTarget, setForkTarget] = useState<{
+    session: SessionMetaWithProject;
+    anchorEl: HTMLElement | null;
+  } | null>(null);
+  const [forkSubmitting, setForkSubmitting] = useState(false);
   const [deleteTargets, setDeleteTargets] = useState<SessionMetaWithProject[] | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -912,12 +930,24 @@ export function Sidebar({
   // 服务端只推“变了什么”（带 payload），这里按 id 就地 upsert/删行并同步失效缓存；
   // 刷新后仍以同一份本地缓存恢复，与后端保持最终一致。
   const refreshCapabilitiesRef = useRef<() => void>(() => {});
+  const capSyncCountRef = useRef(0);
   // The global-event subscription is not re-created on cwd changes; keep the
   // filter reading the latest project instead of the mount-time value.
   const cwdForCapabilitiesRef = useRef(cwd);
   cwdForCapabilitiesRef.current = cwd;
   useEffect(() => {
     return onGlobalEvent((event) => {
+      if (event.type === 'sync') {
+        if (++capSyncCountRef.current > 1) {
+          refreshCapabilitiesRef.current();
+        }
+        loadSidebar();
+        return;
+      }
+      if (event.type === 'config_reloaded') {
+        refreshCapabilitiesRef.current();
+        return;
+      }
       if (event.type === 'capabilities_changed') {
         // MCP / 技能开关是持久化系统设置：远端实例改动后立即重拉面板，
         // 而不是等用户手动展开或整页刷新才看到新状态。只刷新当前项目，
@@ -1052,10 +1082,6 @@ export function Sidebar({
           if (!event.running && has) return cur.filter((id) => id !== event.session_id);
           return cur;
         });
-        return;
-      }
-      if (event.type === 'sync') {
-        loadSidebar();
         return;
       }
       if (event.type === 'sidebar_projects') {
@@ -1557,9 +1583,9 @@ export function Sidebar({
     const zoom = getPageZoom() || 1.0;
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const right = (window.innerWidth - rect.right) / zoom;
-    // 3 rows (rename + export + delete); estimate generously so we flip up a touch
+    // 4 rows (rename + export + fork + delete); estimate generously so we flip up a touch
     // early rather than let the last item clip off the bottom edge.
-    const MENU_EST_HEIGHT = 144;
+    const MENU_EST_HEIGHT = 184;
     const spaceBelow = (window.innerHeight - rect.bottom) / zoom;
     setMenuTargets([session]);
     if (spaceBelow < MENU_EST_HEIGHT + 8) {
@@ -3376,6 +3402,24 @@ export function Sidebar({
             <DownloadIcon />
             <span>{t('sidebar.exportMarkdown')}</span>
           </button>
+          {!menuPrimary.id.startsWith('optimistic-') && (
+            <button
+              class="item-menu-row"
+              onClick={() => {
+                const targetSession = menuPrimary;
+                const rowKebab = sessionListBodyRef.current?.querySelector(
+                  `[data-session-id="${targetSession.id}"] .session-item-kebab`,
+                ) as HTMLElement | null;
+                const anchor = rowKebab ?? menuAnchorRef.current;
+                setMenuFor(null);
+                if (isMobile) onCloseDrawer?.();
+                setForkTarget({ session: targetSession, anchorEl: anchor });
+              }}
+            >
+              <ForkIcon />
+              <span>{t('sidebar.forkSession')}</span>
+            </button>
+          )}
           <button
             class="item-menu-row danger"
             onClick={() => {
@@ -3403,6 +3447,52 @@ export function Sidebar({
           onDone={(name) => handleRenamed(renameTarget.id, name)}
         />,
         document.body,
+      )}
+      {forkTarget && (
+        <ForkSessionPopover
+          anchorEl={forkTarget.anchorEl}
+          direction="right"
+          projects={allProjects}
+          currentCwd={forkTarget.session.working_dir || cwd || ''}
+          defaultTitle={forkTarget.session.name || t('sidebar.newChat')}
+          submitting={forkSubmitting}
+          onClose={() => {
+            if (!forkSubmitting) setForkTarget(null);
+          }}
+          onSubmit={async (opts) => {
+            if (!forkTarget || forkSubmitting) return;
+            setForkSubmitting(true);
+            try {
+              const target = forkTarget.session;
+              await executeForkSession({
+                sourceProjectHash: target.project_hash,
+                sourceSessionId: target.id,
+                mode: opts.mode,
+                workingDir: opts.workingDir || target.working_dir || cwd || '',
+                title: opts.title,
+                excludeActiveReply: true,
+                t,
+                onAfterFork: (res) => {
+                  setForkTarget(null);
+                  setExpandedProjects((prev) => {
+                    const next = new Set(prev);
+                    if (res.project_hash) next.add(res.project_hash);
+                    return next;
+                  });
+                  loadSessions(true);
+                  getProjects().then(setProjects).catch(() => {});
+                  if (res.project_hash) refreshProjectSessions([res.project_hash]);
+                },
+                onSelectSession: (forkedRow) => {
+                  onSelect(forkedRow);
+                  if (isMobile) onCloseDrawer?.();
+                },
+              });
+            } finally {
+              setForkSubmitting(false);
+            }
+          }}
+        />
       )}
       {gitWebhookProject && createPortal(
         <GitWebhookDialog

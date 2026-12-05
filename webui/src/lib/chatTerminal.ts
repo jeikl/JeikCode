@@ -1496,3 +1496,53 @@ export function mergeUnpersistedLocalNotices<T extends TerminalNoticeMessageLike
   }
   return next;
 }
+
+/**
+ * Reconcile a trailing unpersisted local turn from `canvas` back onto `clean`.
+ *
+ * Strictly provenance- and identity-based (zero text/timestamp heuristics):
+ * a trailing user row represents an unpersisted local send only when it did NOT
+ * originate from disk (`sourceIndexAuthority !== 'disk'`) AND carries a local
+ * identity (`id` or `clientInputId`) that is absent from `diskTail`.
+ */
+export function reconcileUnpersistedLocalTail<
+  T extends TailMessage & { sourceIndex?: number; sourceIndexAuthority?: string },
+>(clean: T[], canvas: T[], diskTail: T[], isTurnInFlight: boolean): T[] {
+  let lastUserIdx = -1;
+  for (let i = canvas.length - 1; i >= 0; i -= 1) {
+    if (canvas[i]?.role === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) return clean;
+  const lastUser = canvas[lastUserIdx]!;
+  if (lastUser.sourceIndexAuthority === 'disk') return clean;
+  if (!lastUser.id && !lastUser.clientInputId) return clean;
+
+  const userCoveredOnDisk = diskTail.some(
+    (d) =>
+      d.role === 'user' &&
+      ((lastUser.id && (d.id === lastUser.id || d.clientInputId === lastUser.id)) ||
+        (lastUser.clientInputId &&
+          (d.id === lastUser.clientInputId || d.clientInputId === lastUser.clientInputId))),
+  );
+  if (userCoveredOnDisk) return clean;
+
+  const trailing = canvas.slice(lastUserIdx);
+  if (!(trailing.length === 1 || isTurnInFlight)) return clean;
+
+  let next = clean;
+  for (const row of trailing) {
+    if (row.sourceIndexAuthority === 'disk') continue;
+    const exists =
+      next.includes(row) ||
+      (row.id && next.some((m) => m.id === row.id || m.clientInputId === row.id)) ||
+      (row.clientInputId &&
+        next.some((m) => m.id === row.clientInputId || m.clientInputId === row.clientInputId));
+    if (!exists) {
+      next = [...next, row];
+    }
+  }
+  return next;
+}

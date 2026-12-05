@@ -34,53 +34,11 @@ impl SkillRegistry {
 
     /// Load one directory, optionally namespacing the skill names (`{ns}:{name}`).
     pub fn load_dir(&mut self, dir: &Path, namespace: Option<&str>) {
-        self.scan_skill_dir(dir, namespace, 0);
-    }
-
-    /// Scan `dir` for skills, recursing into grouping subdirectories. A subdir holding
-    /// `SKILL.md` / `skill.md` (any ASCII case) is a skill (NOT descended into — its own
-    /// files are skill resources); a subdir without one is a grouping directory whose
-    /// nested skills are discovered recursively, so `skills/GROUP/SUB/SKILL.md` is still
-    /// found. Flat `*.md` files are never skills — user-invocable commands live in
-    /// `crate::commands`. `depth` is bounded to guard against symlink cycles.
-    fn scan_skill_dir(&mut self, dir: &Path, namespace: Option<&str>, depth: usize) {
-        const MAX_DEPTH: usize = 8;
-        if depth > MAX_DEPTH {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for p in entries {
-            if p.is_dir() {
-                self.load_child(&p, namespace, depth + 1);
-            }
-        }
-    }
-
-    /// Read `dir` once: a skill entry file makes it a skill; otherwise it is a
-    /// grouping directory whose nested skill dirs are scanned recursively.
-    fn load_child(&mut self, dir: &Path, namespace: Option<&str>, depth: usize) {
-        const MAX_DEPTH: usize = 8;
-        if depth > MAX_DEPTH {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        if let Some(skill_md) = find_skill_md(&entries) {
-            if let Ok(s) = parse_skill_dir(dir, &skill_md, namespace) {
+        let mut discovered = Vec::new();
+        collect_skill_md_entries(dir, &mut discovered);
+        for (skill_dir, skill_md) in discovered {
+            if let Ok(s) = parse_skill_dir(&skill_dir, &skill_md, namespace) {
                 self.skills.insert(s.name.clone(), Arc::new(s));
-            }
-            return;
-        }
-        for p in entries {
-            if p.is_dir() {
-                self.load_child(&p, namespace, depth + 1);
             }
         }
     }
@@ -172,6 +130,17 @@ impl SkillRegistry {
         Vec::new()
     }
 
+    /// 仅从全局用户目录（`$HOME/.claude/skills`、`~/.agents/skills`、`~/.skills`、`JEIKCODE_HOME/skills`）
+    /// 加载全局 Skills，完全不扫描任何工作区目录。
+    pub fn reload_global(&mut self) -> Vec<String> {
+        self.skills.clear();
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        for dir in global_skill_dirs(&home) {
+            self.load_dir(&dir, Some("skills"));
+        }
+        Vec::new()
+    }
+
     /// Skills a user can invoke from the `/` menu (frontmatter `user-invocable` not
     /// `false`), sorted by name.
     pub fn user_invocable(&self) -> impl Iterator<Item = &Skill> {
@@ -228,6 +197,50 @@ impl Default for SkillRegistry {
     }
 }
 
+const MAX_SKILL_SCAN_DEPTH: usize = 8;
+
+/// Collect `(skill_dir, skill_md_path)` pairs under `dir` using directory traversal only
+/// (no file content reads or YAML frontmatter parsing), matching [`SkillRegistry::load_dir`].
+pub fn collect_skill_md_entries(dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
+    scan_skill_dir_entries(dir, 0, out);
+}
+
+fn scan_skill_dir_entries(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, PathBuf)>) {
+    if depth > MAX_SKILL_SCAN_DEPTH {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            collect_child_skill_entries(&p, depth + 1, out);
+        }
+    }
+}
+
+fn collect_child_skill_entries(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, PathBuf)>) {
+    if depth > MAX_SKILL_SCAN_DEPTH {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    if let Some(skill_md) = find_skill_md(&entries) {
+        out.push((dir.to_path_buf(), skill_md));
+        return;
+    }
+    for p in entries {
+        if p.is_dir() {
+            collect_child_skill_entries(&p, depth + 1, out);
+        }
+    }
+}
+
 /// Locate the skill entry file in `dir`, case-insensitively. Prefers the canonical
 /// uppercase spelling when a case-sensitive filesystem holds both variants.
 fn find_skill_md(entries: &[PathBuf]) -> Option<PathBuf> {
@@ -253,7 +266,7 @@ fn find_skill_md(entries: &[PathBuf]) -> Option<PathBuf> {
 /// may pass this to [`SkillRegistry::load`] or supply its own. `home` = user home dir;
 /// `project` = the workspace root. `commands/*.md` are deliberately absent — they are
 /// user-invoked command templates, not model-visible skills.
-pub fn standard_skill_dirs(home: &Path, project: &Path) -> Vec<PathBuf> {
+fn global_user_skill_dirs(home: &Path) -> Vec<PathBuf> {
     vec![
         home.join(".claude/skills"),
         // Cross-agent shared conventions (`.agents/skills`, opencode et al.).
@@ -261,12 +274,35 @@ pub fn standard_skill_dirs(home: &Path, project: &Path) -> Vec<PathBuf> {
         home.join(".agents/skills"),
         home.join(".skills"),
         home.join(".jeikcode/skills"),
+    ]
+}
+
+fn rebase_jeikcode_home_dirs(home: &Path, dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let jeikcode_home = jeikcode_config::Config::config_dir();
+    let user_jeikcode = home.join(".jeikcode");
+    dirs.into_iter()
+        .map(|dir| match dir.strip_prefix(&user_jeikcode) {
+            Ok(rest) => jeikcode_home.join(rest),
+            Err(_) => dir,
+        })
+        .collect()
+}
+
+pub fn standard_skill_dirs(home: &Path, project: &Path) -> Vec<PathBuf> {
+    let mut dirs = global_user_skill_dirs(home);
+    dirs.extend([
         project.join(".claude/skills"),
         project.join(".agents/skills"),
         project.join(".skills"),
         project.join("skills"),
         project.join(".jeikcode/skills"),
-    ]
+    ]);
+    dirs
+}
+
+/// 仅返回全局作用域生效的技能目录（按 `$JEIKCODE_HOME` 重基用户 `.jeikcode/skills`），不含工作区目录。
+pub fn global_skill_dirs(home: &Path) -> Vec<PathBuf> {
+    rebase_jeikcode_home_dirs(home, global_user_skill_dirs(home))
 }
 
 /// The standard skill directories with the user-level `.jeikcode` root resolved
@@ -277,19 +313,7 @@ pub fn standard_skill_dirs(home: &Path, project: &Path) -> Vec<PathBuf> {
 /// treated as unset — mirroring [`jeikcode_config`]'s `Config::config_dir` — so a
 /// stray `JEIKCODE_HOME=` never rebases skills onto a bogus relative `skills` path.
 pub fn runtime_skill_dirs(home: &Path, project: &Path) -> Vec<PathBuf> {
-    let dirs = standard_skill_dirs(home, project);
-    // Unified derivation (env → legacy → real home, resolved once, plus the
-    // thread-local test override). Reading `JEIKCODE_HOME` here used to be a
-    // second rule that could rebase skills onto a different root than
-    // `Config::config_dir()` — the exact "two homes" drift.
-    let jeikcode_home = jeikcode_config::Config::config_dir();
-    let user_jeikcode = home.join(".jeikcode");
-    dirs.into_iter()
-        .map(|dir| match dir.strip_prefix(&user_jeikcode) {
-            Ok(rest) => jeikcode_home.join(rest),
-            Err(_) => dir,
-        })
-        .collect()
+    rebase_jeikcode_home_dirs(home, standard_skill_dirs(home, project))
 }
 
 #[cfg(test)]

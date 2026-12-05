@@ -3957,6 +3957,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
                 args.len(),
                 if trust { ", trusted" } else { "" }
             );
+            notify_daemon_config_reload();
             Ok(())
         }
         Commands::Mcp(McpCli::AddHttp {
@@ -4016,6 +4017,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
                 url,
                 if trust { ", trusted" } else { "" }
             );
+            notify_daemon_config_reload();
             Ok(())
         }
         Commands::Mcp(McpCli::AddGithubOauth { name, global, dir }) => {
@@ -4036,6 +4038,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
                 name,
                 path.display()
             );
+            notify_daemon_config_reload();
             Ok(())
         }
         Commands::Mcp(McpCli::Remove { name, global, dir }) => {
@@ -4048,6 +4051,7 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
             let removed = remove_mcp_server_from_json_file(&path, &name)?;
             if removed {
                 println!("  Removed MCP server {:?} from {}", name, path.display());
+                notify_daemon_config_reload();
             } else {
                 println!(
                     "  MCP server {:?} was not found in {}",

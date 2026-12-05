@@ -6,6 +6,11 @@ import {
   highlightPrompt,
   stripJsonComments,
 } from '../lib/codeHighlight';
+import {
+  createEditorUndoState,
+  pushEditorUndoState,
+  stepEditorUndoState,
+} from '../lib/promptsSync';
 import { useT } from '../settings';
 
 export interface PromptCodeEditorProps {
@@ -184,6 +189,38 @@ export function PromptCodeEditor({
   const lastSelRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const composingRef = useRef(false);
   const copyToastTimerRef = useRef<number | null>(null);
+  const undoStateRef = useRef(createEditorUndoState(value || ''));
+  const applyingUndoRef = useRef(false);
+
+  useEffect(() => {
+    if (applyingUndoRef.current) {
+      applyingUndoRef.current = false;
+      return;
+    }
+    const ta = taRef.current;
+    const selStart = ta ? (ta.selectionStart ?? lastSelRef.current.start) : lastSelRef.current.start;
+    const selEnd = ta ? (ta.selectionEnd ?? lastSelRef.current.end) : lastSelRef.current.end;
+    undoStateRef.current = pushEditorUndoState(undoStateRef.current, value || '', selStart, selEnd);
+  }, [value]);
+
+  const applyHistoryStep = (delta: -1 | 1) => {
+    if (readOnly || !onChange) return;
+    const { nextState, entry } = stepEditorUndoState(undoStateRef.current, delta);
+    if (!entry) return;
+    undoStateRef.current = nextState;
+    applyingUndoRef.current = true;
+    onChange(entry.value);
+    requestAnimationFrame(() => {
+      const ta = taRef.current;
+      if (!ta) return;
+      const len = entry.value.length;
+      const s = Math.min(entry.selStart, len);
+      const end = Math.min(entry.selEnd, len);
+      ta.focus();
+      ta.setSelectionRange(s, end);
+      lastSelRef.current = { start: s, end };
+    });
+  };
 
   useEffect(() => {
     return () => {
@@ -371,7 +408,22 @@ export function PromptCodeEditor({
             };
           }}
           onKeyDown={(e) => {
-            if (readOnly || protectedSpans.length === 0) return;
+            if (readOnly) return;
+            const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+            if (mod && onChange) {
+              const lowerKey = e.key.toLowerCase();
+              if (lowerKey === 'z' && !e.shiftKey) {
+                e.preventDefault();
+                applyHistoryStep(-1);
+                return;
+              }
+              if ((lowerKey === 'z' && e.shiftKey) || (lowerKey === 'y' && !e.shiftKey)) {
+                e.preventDefault();
+                applyHistoryStep(1);
+                return;
+              }
+            }
+            if (protectedSpans.length === 0) return;
             const ta = e.currentTarget;
             const s = ta.selectionStart ?? 0;
             const end = ta.selectionEnd ?? s;
@@ -416,7 +468,9 @@ export function PromptCodeEditor({
               'Meta',
             ]);
             if (passiveKeys.has(e.key) || e.key.startsWith('F')) return;
-            if ((e.ctrlKey || e.metaKey) && ['a', 'c'].includes(e.key.toLowerCase())) return;
+            if ((e.ctrlKey || e.metaKey) && ['a', 'c', 'v', 'z', 'y'].includes(e.key.toLowerCase())) {
+              return;
+            }
 
             // 1. 静态锁定标签（如 Current date: / Current session ID:）严格禁止修改或删除
             for (const sp of protectedSpans) {

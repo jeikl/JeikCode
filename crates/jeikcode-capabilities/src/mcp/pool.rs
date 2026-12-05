@@ -30,14 +30,17 @@ struct ProjectMcpSlot {
     last_used: Instant,
 }
 
-/// Process-wide pool keyed by project working directory.
+/// Process-wide pool keyed by project working directory, plus an isolated slot
+/// evaluating pure global (`$JEIKCODE_HOME/mcp.json`) configs.
 pub struct ProjectMcpPool {
     slots: RwLock<HashMap<PathBuf, ProjectMcpSlot>>,
+    global_slot: RwLock<Option<Arc<McpRegistry>>>,
     /// Serializes only registry lifecycle transitions. MCP tool calls never
     /// take this lock: sessions continue to call shared transports concurrently.
     /// Without it, two cache misses (or a miss racing reload) can both spawn a
     /// complete registry and one becomes an unreachable process-tree leak.
     lifecycle: Mutex<()>,
+    global_lifecycle: Mutex<()>,
 }
 
 static GLOBAL_MCP_POOL: OnceLock<Arc<ProjectMcpPool>> = OnceLock::new();
@@ -46,8 +49,50 @@ impl ProjectMcpPool {
     pub fn new() -> Self {
         Self {
             slots: RwLock::new(HashMap::new()),
+            global_slot: RwLock::new(None),
             lifecycle: Mutex::new(()),
+            global_lifecycle: Mutex::new(()),
         }
+    }
+
+    /// 获取或延迟初始化纯全局 MCP 注册表（仅来自 `$JEIKCODE_HOME/mcp.json`，不绑定任何工作区）。
+    pub async fn global_registry(&self) -> Arc<McpRegistry> {
+        if let Some(existing) = self.global_slot.read().await.clone() {
+            return existing;
+        }
+        let _lifecycle = self.global_lifecycle.lock().await;
+        if let Some(existing) = self.global_slot.read().await.clone() {
+            return existing;
+        }
+        let registry = Arc::new(McpRegistry::from_global_config_background());
+        spawn_mcp_registry_warmup(registry.clone());
+        tokio::spawn(async {
+            let _ = super::schema_cache::ensure_global_session_mcp_schema().await;
+        });
+        *self.global_slot.write().await = Some(registry.clone());
+        registry
+    }
+
+    /// 重建纯全局 MCP 注册表并清除陈旧的全局 `scope = "session"` 探针快照。
+    pub async fn reload_global(&self) -> Arc<McpRegistry> {
+        super::GlobalMcpPool::global().reconcile_from_disk().await;
+        super::schema_cache::invalidate_global_session_mcp_schema().await;
+        let _lifecycle = self.global_lifecycle.lock().await;
+        let registry = Arc::new(McpRegistry::from_global_config_background());
+        spawn_mcp_registry_warmup(registry.clone());
+        let stale = {
+            let mut slot = self.global_slot.write().await;
+            std::mem::replace(&mut *slot, Some(registry.clone()))
+        };
+        if let Some(stale) = stale {
+            if !Arc::ptr_eq(&stale, &registry) {
+                stale.shutdown().await;
+            }
+        }
+        tokio::spawn(async {
+            let _ = super::schema_cache::refresh_global_session_mcp_schema().await;
+        });
+        registry
     }
 
     /// Shared pool for the current driver process.
@@ -229,12 +274,17 @@ impl ProjectMcpPool {
     /// registry while its process trees are being reaped.
     pub async fn shutdown_all(&self) {
         let _lifecycle = self.lifecycle.lock().await;
+        let _global_lifecycle = self.global_lifecycle.lock().await;
         let stale: Vec<_> = {
             let mut slots = self.slots.write().await;
             slots.drain().map(|(_, slot)| slot).collect()
         };
+        let global_stale = self.global_slot.write().await.take();
         for slot in stale {
             slot.registry.shutdown().await;
+        }
+        if let Some(global) = global_stale {
+            global.shutdown().await;
         }
     }
 }
@@ -412,5 +462,15 @@ mod tests {
         generation.changed().await.unwrap();
         assert_eq!(*generation.borrow_and_update(), 2);
         assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn reload_global_replaces_cached_global_registry() {
+        let pool = Arc::new(ProjectMcpPool::new());
+        let first = pool.global_registry().await;
+        let second = pool.reload_global().await;
+        assert!(!Arc::ptr_eq(&first, &second));
+        let after = pool.global_registry().await;
+        assert!(Arc::ptr_eq(&second, &after));
     }
 }

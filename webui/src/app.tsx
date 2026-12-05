@@ -267,12 +267,18 @@ export function App() {
         // 跨实例更新/删除：任意端变更会话元数据（标题/模型/思考强度等）或删除会话时同步更新，
         // 全局覆盖开启时绝不让 session_upsert 里的磁盘 approval_mode 误覆盖全局模式。
         if (event.type === 'session_upsert') {
-          if (sessionId && event.session.id === sessionId) {
-            setActiveSession((prev) =>
-              prev && prev.id === event.session.id
-                ? { ...event.session, approval_mode: prev.approval_mode }
-                : prev,
-            );
+          const currentSid = sessionIdRef.current;
+          if (currentSid && event.session.id === currentSid) {
+            setActiveSession((prev) => {
+              if (!prev) return event.session;
+              if (prev.id === event.session.id || prev.id.startsWith('optimistic-')) {
+                return {
+                  ...event.session,
+                  approval_mode: prev.approval_mode ?? event.session.approval_mode,
+                };
+              }
+              return prev;
+            });
           }
           return;
         }
@@ -920,8 +926,13 @@ export function App() {
     });
     // 只有仍在看这条 turn 归属的会话（或落地页）才把视图切过去；已切走时保持用户选择，
     // 新会话由侧栏列表与 /events 的 session_upsert 自行出现。
-    if (id !== sessionId && opts?.claimView !== false) {
-      setSessionId(id);
+    if (opts?.claimView !== false) {
+      setActiveSession((prev) =>
+        prev && prev.id.startsWith('optimistic-') ? { ...prev, id } : prev,
+      );
+      if (id !== sessionId) {
+        setSessionId(id);
+      }
     }
     // 关键触发：一旦服务端确认会话分配，立即刷新侧栏，确保切换会话后该会话稳固展示
     setSessionListVersion((v) => v + 1);
@@ -2112,6 +2123,8 @@ export function App() {
             sessionId={sessionId}
             onSessionId={handleSessionAssigned}
             cwd={cwd}
+            projects={sidebarProjectsList}
+            onSelectSession={handleSelectSession}
             onPermission={setPending}
             onPermissionResolved={(callId) =>
               setPending((cur: any) =>
@@ -2260,6 +2273,7 @@ export function App() {
       <NotificationDock
         liveReview={liveReview}
         chatPermission={pending}
+        activeSessionId={sessionId}
         activeSession={activeSession}
         onDismissChatPermission={() => setPending(null)}
         onDismissLivePermission={(runtimeInstanceId, generation, requestId, callId) =>

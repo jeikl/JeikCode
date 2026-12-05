@@ -4379,6 +4379,22 @@ impl ActiveChatRegistry {
             .and_then(|op| op.admitted_user.clone())
     }
 
+    /// 检查会话当前是否有未终结的运行回合，并返回其已受理的用户消息。
+    async fn active_running_user_for_session(
+        &self,
+        session_id: &str,
+    ) -> (bool, Option<AdmittedUser>) {
+        let Some(operation_id) = self.operation_for_session(session_id).await else {
+            return (false, None);
+        };
+        let op_shard = active_chat_shard_idx(&operation_id);
+        let ops = self.shards.operations[op_shard].read().await;
+        match ops.get(&operation_id) {
+            Some(op) if !op.terminal_reached && !op.stopped => (true, op.admitted_user.clone()),
+            _ => (false, None),
+        }
+    }
+
     /// Resolve an admitted user message directly by session id.
     async fn admitted_user_for_session(&self, session_id: &str) -> Option<AdmittedUser> {
         let op_id = self.operation_for_session(session_id).await?;
@@ -12805,6 +12821,10 @@ pub struct ForkSessionRequest {
     pub inclusive: Option<bool>,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub exclude_active_reply: Option<bool>,
 }
 
 /// Response for a forked session
@@ -13780,39 +13800,145 @@ async fn fork_session(
                 .into_response();
         };
 
-        let target_message_count = req.target_index.map(|target_index| {
-            if let Some(real_index) = resolve_target_message_index(
+        let has_explicit_target = req.target_index.is_some()
+            || req
+                .target_message_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
+        let target_message_count = if has_explicit_target {
+            let target_index = req.target_index.unwrap_or(0);
+            let inclusive = req.inclusive.unwrap_or(true);
+            let Some(real_index) = resolve_target_message_index(
                 &source.snapshot.messages,
                 target_index,
                 req.expected_text.as_deref(),
                 req.expected_role.as_deref(),
                 req.target_message_id.as_deref(),
-            ) {
-                if req.inclusive.unwrap_or(true) {
-                    (real_index + 1).min(source.snapshot.messages.len())
-                } else {
-                    real_index.min(source.snapshot.messages.len())
-                }
-            } else {
-                target_index.min(source.snapshot.messages.len())
-            }
-        });
-
-        let new_id = uuid::Uuid::new_v4().to_string();
-        let now = jeikcode_capabilities::session::now_ms();
-        let (mut forked, _lease) =
-            match manager.fork_native_session_at(&source_id, &new_id, target_message_count, now) {
-                Ok(res) => res,
-                Err(e) => {
+            ) else {
+                // 与 patch/truncate 共用严格 fail-closed 契约：显式目标在工作集 snapshot 中找不到时，
+                // 绝不做模糊重写或按 display 坐标硬截断（避免压缩/陈旧视图截到错误回合）。
+                if target_compacted_in_display(&manager, &source_id, req.target_message_id.as_deref()) {
                     return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                        StatusCode::CONFLICT,
+                        Json(serde_json::json!({
+                            "success": false,
+                            "compacted": true,
+                            "error": "target message was compacted out of context"
+                        })),
                     )
                         .into_response();
                 }
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "success": false, "error": "target message not found" })),
+                )
+                    .into_response();
+            };
+            Some(if inclusive {
+                (real_index + 1).min(source.snapshot.messages.len())
+            } else {
+                real_index.min(source.snapshot.messages.len())
+            })
+        } else {
+            None
+        };
+
+        let resolved_target_dir = req
+            .working_dir
+            .as_ref()
+            .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(p))
+            .map(|p| normalize_working_dir_case(p))
+            .filter(|p| !p.as_os_str().is_empty());
+
+        if let Some(target_dir) = resolved_target_dir.as_ref() {
+            if !target_dir.is_dir() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "success": false,
+                        "error": format!("Working directory does not exist: {}", target_dir.display()),
+                    })),
+                )
+                    .into_response();
+            }
+        }
+
+        let (dest_project_hash, dest_manager, target_wd_str) =
+            if let Some(target_dir) = resolved_target_dir.as_ref() {
+                let target_hash = project_bucket_for_path_in_root(&sessions_root, target_dir);
+                let mgr = NativeSessionManager::with_root(sessions_root.join(&target_hash));
+                (
+                    target_hash,
+                    mgr,
+                    Some(target_dir.to_string_lossy().to_string()),
+                )
+            } else {
+                (
+                    project_hash.clone(),
+                    NativeSessionManager::with_root(sessions_root.join(&project_hash)),
+                    None,
+                )
             };
 
+        let custom_messages = if req.target_index.is_none()
+            && req.target_message_id.is_none()
+            && req.exclude_active_reply.unwrap_or(false)
+        {
+            use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
+
+            let (active_running, admitted_user) = state_clone
+                .active_chats
+                .active_running_user_for_session(&source_id)
+                .await;
+            let runtime_running = SessionRuntimeRegistry::global()
+                .lookup(&source_id)
+                .is_some_and(|r| {
+                    matches!(
+                        r.activity,
+                        RuntimeActivity::Starting
+                            | RuntimeActivity::Running
+                            | RuntimeActivity::WaitingApproval
+                            | RuntimeActivity::WaitingUserInput
+                            | RuntimeActivity::Reconfiguring
+                    )
+                });
+            let mut working_source = source.clone();
+            manager.overlay_inflight_for_display(&source_id, &mut working_source);
+            Some(select_sidebar_fork_messages(
+                working_source.snapshot.messages,
+                active_running || runtime_running,
+                admitted_user.as_ref(),
+            ))
+        } else {
+            None
+        };
+
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let now = jeikcode_capabilities::session::now_ms();
+        let (mut forked, _lease) = match manager.fork_native_session_with_messages_into(
+            &dest_manager,
+            &source_id,
+            &new_id,
+            custom_messages,
+            target_message_count,
+            target_wd_str.as_deref(),
+            now,
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+
         forked.meta.updated_at = now.saturating_add(1);
+        // 用户通过 /fork 创建的是独立对话分支，不得被自动恢复分叉的侧栏折叠或 GC 清理隐藏。
+        if let Some(ref mut fork_info) = forked.meta.fork_info {
+            fork_info.independent = true;
+        }
         // A fork is a new manual conversation. It must never steal the source
         // session's protocol key (or its protocol origin), otherwise a later
         // `/v1/*` request could resume the fork instead of the original.
@@ -13827,9 +13953,9 @@ async fn fork_session(
             forked.meta.name = title.to_string();
             forked.meta.user_renamed = true;
         }
-        let _ = manager.write_meta(&forked.meta);
+        let _ = dest_manager.write_meta(&forked.meta);
 
-        if let Some(session) = session_row_wire_in_bucket(&project_hash, &new_id) {
+        if let Some(session) = session_row_wire_in_bucket(&dest_project_hash, &new_id) {
             publish_global(GlobalWireEvent::SessionUpsert { session });
         }
 
@@ -13854,7 +13980,7 @@ async fn fork_session(
             parent_id: source_id,
             root_id,
             working_dir: PathBuf::from(&forked.meta.working_dir),
-            project_hash,
+            project_hash: dest_project_hash,
             message_count: forked.meta.message_count,
             turn_count: forked.meta.turn_count,
             created_at: u64::try_from(forked.meta.created_at.max(0)).unwrap_or(0) / 1_000,
@@ -13863,6 +13989,73 @@ async fn fork_session(
         (StatusCode::OK, Json(response)).into_response()
     })
     .await
+}
+
+/// 侧栏“复制或移动”默认截断点选择：
+/// - 模型正在回复时，截断到当前正在回复的上一条真实用户提问，排除中间思考与工具调用；
+/// - 会话空闲时，截断到最后一条真实用户提问或模型最终文本回答，排除尾部的未终结中间过程。
+fn select_sidebar_fork_messages(
+    mut msgs: Vec<jeikcode_kernel::message::Message>,
+    is_replying: bool,
+    admitted_user: Option<&AdmittedUser>,
+) -> Vec<jeikcode_kernel::message::Message> {
+    use jeikcode_kernel::message::{ImageContent, Message, Role};
+
+    let is_real_user = |m: &Message| -> bool {
+        m.role == Role::User
+            && !m.synthetic
+            && !jeikcode_capabilities::reminder::is_system_reminder(&m.text)
+    };
+    if is_replying {
+        if let Some(admitted) = admitted_user {
+            let already_in_msgs = admitted
+                .client_input_id
+                .as_deref()
+                .is_some_and(|cid| msgs.iter().any(|m| m.id.as_deref() == Some(cid)))
+                || msgs.iter().rposition(&is_real_user).is_some_and(|uidx| {
+                    !msgs[uidx + 1..].iter().any(|m| {
+                        m.role == Role::Assistant
+                            && m.tool_calls.is_empty()
+                            && !m.text.trim().is_empty()
+                    })
+                });
+            if !already_in_msgs {
+                let mut user_msg = if admitted.images.is_empty() {
+                    Message::user(admitted.content.clone())
+                } else {
+                    Message::user_with_images(
+                        admitted.content.clone(),
+                        admitted
+                            .images
+                            .iter()
+                            .map(|i| ImageContent {
+                                media_type: i.media_type.clone(),
+                                data: i.data.clone(),
+                            })
+                            .collect(),
+                    )
+                };
+                user_msg.id = admitted.client_input_id.clone();
+                user_msg.created_at_ms = admitted.created_at.unwrap_or(0);
+                msgs.push(user_msg);
+            }
+        }
+        if let Some(last_user_idx) = msgs.iter().rposition(&is_real_user) {
+            msgs.truncate(last_user_idx + 1);
+        } else {
+            msgs.clear();
+        }
+    } else if let Some(last_stable_idx) = msgs.iter().rposition(|m| {
+        !m.synthetic
+            && m.internal_origin.is_none()
+            && (is_real_user(m)
+                || (m.role == Role::Assistant
+                    && m.tool_calls.is_empty()
+                    && !m.text.trim().is_empty()))
+    }) {
+        msgs.truncate(last_stable_idx + 1);
+    }
+    msgs
 }
 
 /// POST /sessions/:id/fork - Fork (branch) a session by id across projects
@@ -23528,10 +23721,17 @@ fn merge_configured_mcp_statuses(
     by_name.into_iter().collect()
 }
 
-async fn mcp_status(
+pub(crate) async fn mcp_status(
     State(state): State<AppState>,
     Query(query): Query<CapQuery>,
 ) -> Json<McpStatusResponse> {
+    if query
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("global"))
+    {
+        return Json(build_global_mcp_status(&state).await);
+    }
     let working_dir = resolve_capability_project(&state, query.working_dir.as_deref()).await;
     Json(build_mcp_status_for(&state, working_dir).await)
 }
@@ -23540,9 +23740,12 @@ async fn mcp_status(
 /// project of the session it is VIEWING rather than the daemon's last `cd`
 /// target — after a restart those differ (the daemon starts in its process cwd),
 /// and the panel would otherwise list/edit another project's MCP + skills.
+/// `scope = "global"` evaluates `$JEIKCODE_HOME/mcp.json` without binding any project dir.
 #[derive(serde::Deserialize, Default)]
 struct CapQuery {
     working_dir: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// Resolve the project a capability request is about. An explicitly requested,
@@ -23566,19 +23769,64 @@ async fn build_mcp_status(state: &AppState) -> McpStatusResponse {
     build_mcp_status_for(state, working_dir).await
 }
 
+async fn flush_pending_mcp_cache_reload(state: &AppState, project_dir: Option<&std::path::Path>) {
+    // Agent `jeikcode_config_reload` dirties the daemon MCP cache; rebuild it
+    // here so the WebUI reflects newly written mcp.json. Live-runtime
+    // remount happens at TurnFinished (reload_capabilities is Busy mid-turn).
+    if !jeikcode_capabilities::config_reload::take_pending_mcp_cache_reload() {
+        return;
+    }
+    let daemon_dir = { state.project.read().await.working_dir.clone() };
+    let target_dir = project_dir.unwrap_or(daemon_dir.as_path());
+    let _ = state.mcp_pool.reload_global().await;
+    let registry = state.mcp_pool.reload_all(target_dir).await;
+    if target_dir == daemon_dir.as_path() {
+        *state.mcp_registry.write().await = registry;
+    }
+}
+
+/// 构建纯全局 MCP 状态快照（仅读取 `$JEIKCODE_HOME/mcp.json`，不绑定工作目录，
+/// 也不受任意工作区 `.mcp.json` / `.jeikcode/mcp.json` 的 `disabled`、同名覆盖或信任门控干扰）。
+pub(crate) async fn build_global_mcp_status(state: &AppState) -> McpStatusResponse {
+    flush_pending_mcp_cache_reload(state, None).await;
+    let registry = state.mcp_pool.global_registry().await;
+    let all_cfgs = jeikcode_capabilities::mcp::load_global_mcp_config().unwrap_or_default();
+    let has_session_servers = all_cfgs
+        .iter()
+        .any(|c| c.scope == jeikcode_capabilities::mcp::McpScope::Session);
+    let session_schema = match jeikcode_capabilities::mcp::cached_global_session_mcp_schema().await
+    {
+        Some(snapshot) => snapshot,
+        None => {
+            if has_session_servers {
+                tokio::spawn(async {
+                    let _ = jeikcode_capabilities::mcp::ensure_global_session_mcp_schema().await;
+                });
+            }
+            jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot::default()
+        }
+    };
+    let mut statuses = registry.server_statuses().await;
+    statuses.extend(session_schema.statuses.clone());
+    assemble_mcp_status_response(
+        registry,
+        None,
+        statuses,
+        &all_cfgs,
+        Vec::new(),
+        true,
+        &session_schema,
+    )
+    .await
+}
+
 /// Build the full MCP status response for ONE project. Shared by `GET /mcp/status`
 /// and the MCP half of `GET /capabilities`.
 pub(crate) async fn build_mcp_status_for(
     state: &AppState,
     working_dir: std::path::PathBuf,
 ) -> McpStatusResponse {
-    // Agent `jeikcode_config_reload` dirties the daemon MCP cache; rebuild it
-    // here so the WebUI sidebar reflects newly written mcp.json. Live-runtime
-    // remount happens at TurnFinished (reload_capabilities is Busy mid-turn).
-    if jeikcode_capabilities::config_reload::take_pending_mcp_cache_reload() {
-        let registry = state.mcp_pool.reload_full(&working_dir).await;
-        *state.mcp_registry.write().await = registry;
-    }
+    flush_pending_mcp_cache_reload(state, Some(&working_dir)).await;
     // The per-project pool is the source of truth. `registry()` initializes a
     // project that has no cached slot yet (the caller is viewing it, so its
     // servers are about to be needed anyway).
@@ -23613,6 +23861,27 @@ pub(crate) async fn build_mcp_status_for(
             .map(|c| c.name)
             .collect();
 
+    assemble_mcp_status_response(
+        registry,
+        session_registry,
+        statuses,
+        &all_cfgs,
+        blocked,
+        trusted,
+        &session_schema,
+    )
+    .await
+}
+
+async fn assemble_mcp_status_response(
+    registry: Arc<McpRegistry>,
+    session_registry: Option<Arc<McpRegistry>>,
+    statuses: Vec<(String, jeikcode_capabilities::mcp::ServerStatus)>,
+    all_cfgs: &[jeikcode_capabilities::mcp::McpServerConfig],
+    blocked: Vec<String>,
+    trusted: bool,
+    session_schema: &jeikcode_capabilities::mcp::SessionMcpSchemaSnapshot,
+) -> McpStatusResponse {
     // Surface configured-but-not-yet-connected global/project servers as `connecting` so
     // a slow handshake (especially remote HTTP) renders as "connecting", not an empty
     // panel. Blocked (untrusted-project) servers are excluded because they already appear
@@ -23655,7 +23924,7 @@ pub(crate) async fn build_mcp_status_for(
     if let Some(session_registry) = session_registry {
         tools.extend(session_registry.list_all_tools_cached().await);
     } else {
-        tools.extend(session_schema.tools);
+        tools.extend(session_schema.tools.clone());
     }
     let servers = build_mcp_server_rows(statuses, &tools);
     McpStatusResponse {
@@ -23754,20 +24023,32 @@ async fn reload_mcp_and_live_runtime_status(
     all_projects: bool,
     target: Option<PathBuf>,
 ) -> (bool, bool) {
-    let daemon_dir = { state.project.read().await.working_dir.clone() };
-    let project_dir = target
-        .filter(|path| path.is_dir())
-        .unwrap_or_else(|| daemon_dir.clone());
-    let registry = if all_projects {
-        state.mcp_pool.reload_all(&project_dir).await
-    } else {
-        state.mcp_pool.reload_full(&project_dir).await
-    };
-    // `state.mcp_registry` is the legacy fallback for the daemon's OWN project;
-    // never point it at a project the caller merely happens to be viewing (and do
-    // not rebuild the daemon project just to refresh a fallback nobody reads).
-    if project_dir == daemon_dir {
-        *state.mcp_registry.write().await = registry;
+    reload_capabilities_and_live_runtime_status(state, true, all_projects, target).await
+}
+
+async fn reload_capabilities_and_live_runtime_status(
+    state: &AppState,
+    reload_mcp: bool,
+    all_projects: bool,
+    target: Option<PathBuf>,
+) -> (bool, bool) {
+    if reload_mcp {
+        let daemon_dir = { state.project.read().await.working_dir.clone() };
+        let project_dir = target
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| daemon_dir.clone());
+        let registry = if all_projects {
+            let _ = state.mcp_pool.reload_global().await;
+            state.mcp_pool.reload_all(&project_dir).await
+        } else {
+            state.mcp_pool.reload_full(&project_dir).await
+        };
+        // `state.mcp_registry` is the legacy fallback for the daemon's OWN project;
+        // never point it at a project the caller merely happens to be viewing (and do
+        // not rebuild the daemon project just to refresh a fallback nobody reads).
+        if project_dir == daemon_dir {
+            *state.mcp_registry.write().await = registry;
+        }
     }
     match crate::native_live::binding() {
         Ok(_) => match crate::native_live::reload_capabilities().await {
@@ -23780,6 +24061,12 @@ async fn reload_mcp_and_live_runtime_status(
         },
         Err(_) => (true, false),
     }
+}
+
+pub(crate) async fn reload_skills_and_live_runtime(state: &AppState) -> bool {
+    reload_capabilities_and_live_runtime_status(state, false, false, None)
+        .await
+        .0
 }
 
 pub(crate) async fn reload_mcp_and_live_runtime(
@@ -24239,16 +24526,20 @@ async fn capabilities_toggle(
         )
             .into_response();
     }
-    let runtime_reloaded = reload_mcp_and_live_runtime(
+    let is_mcp = matches!(req.kind, jeikcode_capabilities::control::CapKind::Mcp);
+    let runtime_reloaded = reload_capabilities_and_live_runtime_status(
         &state,
-        matches!(req.kind, jeikcode_capabilities::control::CapKind::Mcp),
+        is_mcp,
+        is_mcp,
         Some(working_dir.clone()),
     )
-    .await;
-    // 能力开关是项目级持久化设置：广播给所有实例，其他 WebUI/TUI 面板立即刷新，
-    // 而不是等下一次手动打开或整页刷新。
+    .await
+    .0;
+    // 能力开关是持久化设置：全局开关向全端广播，项目开关按工作区广播。
+    let event_wd = matches!(req.scope, jeikcode_capabilities::control::CapScope::Project)
+        .then(|| jeikcode_capabilities::pathnorm::to_display(&working_dir));
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-        working_dir: Some(working_dir.to_string_lossy().to_string()),
+        working_dir: event_wd,
     });
     (
         StatusCode::OK,
@@ -31421,18 +31712,26 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         assert_eq!(loaded_trunc.snapshot.messages[0].text, "first question");
         assert_eq!(loaded_trunc.snapshot.messages[1].text, "first answer");
 
-        // 3. Source session immutability & first fork preserved
+        // 3. Source session immutability & first fork preserved & visible in project list
         let loaded_source = manager.load_native_session(source_id).unwrap();
         assert_eq!(loaded_source.snapshot.messages.len(), 4);
         assert_eq!(loaded_source.meta.message_count, 4);
         assert!(manager.load_native_session(&full_fork.id).is_ok());
 
+        let visible =
+            list_all_sessions_in_root(home._dir.path().join("sessions").as_path(), None).unwrap();
+        let visible_ids: std::collections::HashSet<&str> =
+            visible.iter().map(|s| s.meta.id.as_str()).collect();
+        assert!(visible_ids.contains(source_id));
+        assert!(visible_ids.contains(full_fork.id.as_str()));
+        assert!(visible_ids.contains(trunc_fork.id.as_str()));
+
         // 4. 404 on missing session
         let missing_resp = fork_session(
-            State(state),
+            State(state.clone()),
             axum::Extension(SessionMode::Ide),
             Path((
-                project_hash,
+                project_hash.clone(),
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
             )),
             None,
@@ -31440,6 +31739,229 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         .await
         .into_response();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // 5. User-bubble fork at q2 keeps [q1, r1, q2] and drops r2 in both snapshot and display
+        let source_rows: Vec<jeikcode_capabilities::session::DisplayRecord> = loaded_source
+            .snapshot
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                let tid = m.meta.as_ref().map(|mm| mm.turn_id).unwrap_or(1);
+                jeikcode_capabilities::session::DisplayRecord::from_message(
+                    source_id,
+                    &working_dir,
+                    tid,
+                    idx as u32,
+                    m,
+                )
+            })
+            .collect();
+        manager
+            .rewrite_display_rows(source_id, &source_rows, 2, &[1, 2], false)
+            .unwrap();
+
+        let user_q2_resp = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((project_hash.clone(), source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_index: Some(99),
+                target_message_id: loaded_source.snapshot.messages[2].id.clone(),
+                expected_text: Some("second question".to_string()),
+                expected_role: Some("user".to_string()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(user_q2_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(user_q2_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let q2_fork: ForkSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        let loaded_q2_fork = manager.load_native_session(&q2_fork.id).unwrap();
+        let texts: Vec<&str> = loaded_q2_fork
+            .snapshot
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["first question", "first answer", "second question"]
+        );
+        let (_meta, q2_display_rows) = manager.read_display(&q2_fork.id).unwrap().unwrap();
+        let display_texts: Vec<&str> = q2_display_rows.iter().map(|r| r.content.as_str()).collect();
+        assert_eq!(
+            display_texts,
+            vec!["first question", "first answer", "second question"]
+        );
+
+        // 6. Missing explicit target_message_id fails closed instead of mis-truncating
+        let stale_resp = fork_session(
+            State(state),
+            axum::Extension(SessionMode::Ide),
+            Path((project_hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_index: Some(99),
+                target_message_id: Some("non-existent-msg-id".to_string()),
+                expected_role: Some("user".to_string()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(stale_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn fork_session_across_workspaces_rewrites_session_id_and_creates_project() {
+        use jeikcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use jeikcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let src_dir = home._dir.path().join("src_workspace");
+        let dst_dir = home._dir.path().join("dst_workspace");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let src_hash = NativeSessionManager::project_hash(&src_dir);
+        let dst_hash = NativeSessionManager::project_hash(&dst_dir);
+        let src_manager = NativeSessionManager::for_project(&src_dir);
+        let dst_manager = NativeSessionManager::for_project(&dst_dir);
+
+        let source_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let lease = src_manager.acquire_lease(source_id).unwrap();
+        let mut m1 = Message::user(format!(
+            "hello\n\n<system-reminder>\nCurrent session ID: {source_id} — Use this ONLY when needed.\n</system-reminder>"
+        ));
+        m1.meta = Some(MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let mut m2 = Message::assistant("world", Vec::new());
+        m2.meta = Some(MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let snapshot = SessionSnapshot::new(vec![m1, m2]);
+        let mut meta = SessionMeta::new(source_id, src_dir.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.name = "Source Chat".into();
+        meta.user_renamed = true;
+        meta.message_count = 2;
+        meta.turn_count = 1;
+        src_manager
+            .commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        let resp = fork_session(
+            State(state),
+            axum::Extension(SessionMode::Ide),
+            Path((src_hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_index: Some(0),
+                inclusive: Some(true),
+                title: Some("Source Chat-a1b".into()),
+                working_dir: Some(dst_dir.clone()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let forked: ForkSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(forked.success);
+        assert_eq!(forked.name, "Source Chat-a1b");
+        assert_eq!(forked.project_hash, dst_hash);
+        assert_eq!(forked.message_count, 1);
+
+        let loaded = dst_manager.load_native_session(&forked.id).unwrap();
+        assert_eq!(loaded.snapshot.messages.len(), 1);
+        assert!(!loaded.snapshot.messages[0].text.contains(source_id));
+        assert!(loaded.snapshot.messages[0]
+            .text
+            .contains(&format!("Current session ID: {}", forked.id)));
+        assert_eq!(
+            loaded.meta.working_dir,
+            normalize_working_dir_case(dst_dir).to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn fork_session_sidebar_breakpoint_excludes_active_process_and_stops_at_user() {
+        use jeikcode_kernel::message::{Message, Role};
+        use jeikcode_kernel::tool::ToolCall;
+
+        let u1 = Message::user("first question");
+        let a1 = Message::assistant("first final answer", Vec::new());
+        let mut u2 = Message::user("second question");
+        u2.id = Some("u2-id".into());
+        let a2_tool = Message::assistant(
+            "",
+            vec![ToolCall {
+                id: "tc1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            }],
+        );
+        let t2 = Message::tool_result("tc1", "file body", false);
+
+        // Idle with final answer at end -> keeps through final answer, drops nothing.
+        let idle_final = select_sidebar_fork_messages(vec![u1.clone(), a1.clone()], false, None);
+        assert_eq!(idle_final.len(), 2);
+        assert_eq!(idle_final[1].role, Role::Assistant);
+
+        // Idle after interrupted intermediate tool calls -> drops incomplete tool calls back to u2.
+        let idle_tool_tail = select_sidebar_fork_messages(
+            vec![
+                u1.clone(),
+                a1.clone(),
+                u2.clone(),
+                a2_tool.clone(),
+                t2.clone(),
+            ],
+            false,
+            None,
+        );
+        assert_eq!(idle_tool_tail.len(), 3);
+        assert_eq!(idle_tool_tail.last().unwrap().text, "second question");
+
+        // Replying in progress (tool loop already on disk) -> keeps through active turn's user bubble u2.
+        let active_mid_tool = select_sidebar_fork_messages(
+            vec![u1.clone(), a1.clone(), u2.clone(), a2_tool, t2],
+            true,
+            None,
+        );
+        assert_eq!(active_mid_tool.len(), 3);
+        assert_eq!(active_mid_tool.last().unwrap().text, "second question");
+
+        // Replying in round 1 before user prompt flushed -> appends admitted user prompt as tail breakpoint.
+        let admitted = AdmittedUser {
+            content: "live third question".into(),
+            display_text: "live third question".into(),
+            created_at: Some(12345),
+            client_input_id: Some("u3-id".into()),
+            images: Vec::new(),
+        };
+        let active_round1 = select_sidebar_fork_messages(vec![u1, a1], true, Some(&admitted));
+        assert_eq!(active_round1.len(), 3);
+        assert_eq!(active_round1.last().unwrap().text, "live third question");
+        assert_eq!(active_round1.last().unwrap().id.as_deref(), Some("u3-id"));
     }
 
     /// Real-session stability probe. Skipped by default; run with:

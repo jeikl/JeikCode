@@ -1375,7 +1375,8 @@ fn rename_catalog_session_in_project_root(
     ai: bool,
 ) -> anyhow::Result<Option<String>> {
     validate_project_bucket(project_bucket)?;
-    let scan = SessionManager::scan_catalog(sessions_root);
+    // 精准读取单会话桶内文件，绕过 750ms 全量目录缓存，防止刚创建的会话在首回合 AI 命名完成时误报 not found。
+    let scan = SessionManager::scan_session_in_bucket(sessions_root, project_bucket, id);
     report_catalog_diagnostics(&scan.diagnostics);
     let entry = scan
         .entries
@@ -1664,6 +1665,10 @@ fn rename_catalog_entry_in_root(
     };
     if ai {
         let old_name = manager.update_meta(&entry.id, |meta| {
+            if !meta.user_renamed && meta.ai_named && meta.name == new_name {
+                // CodingRuntime 已写入相同的 AI 标题：幂等视作已应用，确保上层广播 session_upsert 与标题更新。
+                return Some(meta.name.clone());
+            }
             if !jeikcode_coding::session_title::should_accept_ai_name(
                 meta.user_renamed,
                 meta.ai_named,
@@ -1672,7 +1677,6 @@ fn rename_catalog_entry_in_root(
             }
             let old_name = std::mem::replace(&mut meta.name, new_name.to_string());
             meta.ai_named = true;
-            meta.updated_at = jeikcode_capabilities::session::now_ms();
             Some(old_name)
         })?;
         drop(cutover_lease);
@@ -3598,6 +3602,21 @@ mod tests {
         assert_eq!(second.name, "ai name");
         assert!(second.ai_named);
         assert!(!second.user_renamed);
+
+        // 幂等重复同一 AI 标题应返回 Some（不丢失广播），不同 AI 标题则拒绝覆盖
+        let same_again =
+            rename_catalog_session_in_project_root(dir.path(), second_bucket, id, "ai name", true)
+                .unwrap();
+        assert_eq!(same_again.as_deref(), Some("ai name"));
+        let different = rename_catalog_session_in_project_root(
+            dir.path(),
+            second_bucket,
+            id,
+            "different ai name",
+            true,
+        )
+        .unwrap();
+        assert_eq!(different, None);
     }
 
     #[test]

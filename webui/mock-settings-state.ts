@@ -24,6 +24,7 @@ export interface MockMcpServerEntry {
 
 interface MockMcpScopeDoc {
   path: string;
+  exists?: boolean;
   raw_json: string;
   servers: MockMcpServerEntry[];
 }
@@ -306,6 +307,8 @@ function buildLockedEnvBlock(workingDir: string, githubCoauthor = true): string 
 
 export class MockSettingsStore {
   private promptsRevision = 1;
+  private mcpRevision = 1;
+  private skillsRevision = 1;
   desktopSettings = {
     close_action: 'ask' as 'ask' | 'tray' | 'quit',
     agent_mode_policy: 'memory' as 'memory' | 'global',
@@ -415,6 +418,7 @@ export class MockSettingsStore {
     ];
     this.globalMcp = {
       path: '~/.jeikcode/mcp.json',
+      exists: true,
       servers: globalServers,
       raw_json: `// Global MCP servers (~/.jeikcode/mcp.json)\n` + serversToJson(globalServers),
     };
@@ -448,6 +452,7 @@ export class MockSettingsStore {
     ];
     this.workspaceMcp.set('e:/code/jeikcode', {
       path: 'E:/code/jeikcode/.mcp.json',
+      exists: true,
       servers: jeikServers,
       raw_json: serversToJson(jeikServers),
     });
@@ -464,6 +469,7 @@ export class MockSettingsStore {
     ];
     this.workspaceMcp.set('e:/code/antigravity', {
       path: 'E:/code/Antigravity/.mcp.json',
+      exists: true,
       servers: antigravityServers,
       raw_json: serversToJson(antigravityServers),
     });
@@ -524,6 +530,7 @@ export class MockSettingsStore {
     if (!doc) {
       doc = {
         path: `${dir}/.mcp.json`,
+        exists: false,
         servers: [],
         raw_json: serversToJson([]),
       };
@@ -542,19 +549,13 @@ export class MockSettingsStore {
     return set;
   }
 
-  private mcpStatuses(workingDir: string) {
-    const dir = normDir(workingDir);
-    const ws = this.getOrCreateWorkspaceMcp(dir);
-    const merged = new Map<string, MockMcpServerEntry>();
-    for (const s of this.globalMcp.servers) merged.set(s.name, { ...s });
-    for (const s of ws.servers) merged.set(s.name, { ...s });
-    const gDisabled = new Set(this.globalMcp.servers.filter((s) => s.disabled).map((s) => s.name));
-    const pDisabled = new Set(ws.servers.filter((s) => s.disabled).map((s) => s.name));
-
+  private evaluateMcpStatuses(
+    servers: Iterable<MockMcpServerEntry>,
+    disabledNames: Set<string>,
+  ) {
     const out: Record<string, { status: string; tool_count?: number; error?: string }> = {};
-    for (const s of merged.values()) {
-      const effDisabled = gDisabled.has(s.name) || pDisabled.has(s.name);
-      if (effDisabled) {
+    for (const s of servers) {
+      if (disabledNames.has(s.name)) {
         out[s.name] = { status: 'disconnected' };
       } else if (s.name === 'playwright') {
         out[s.name] = { status: 'connecting' };
@@ -565,9 +566,24 @@ export class MockSettingsStore {
     return out;
   }
 
-  getMcpStatusPayload(workingDir?: string) {
+  private globalMcpStatuses() {
+    const gDisabled = new Set(this.globalMcp.servers.filter((s) => s.disabled).map((s) => s.name));
+    return this.evaluateMcpStatuses(this.globalMcp.servers, gDisabled);
+  }
+
+  private mcpStatuses(workingDir: string) {
     const dir = normDir(workingDir);
-    const st = this.mcpStatuses(dir);
+    const ws = this.getOrCreateWorkspaceMcp(dir);
+    const merged = new Map<string, MockMcpServerEntry>();
+    for (const s of this.globalMcp.servers) merged.set(s.name, { ...s });
+    for (const s of ws.servers) merged.set(s.name, { ...s });
+    const gDisabled = new Set(this.globalMcp.servers.filter((s) => s.disabled).map((s) => s.name));
+    const pDisabled = new Set(ws.servers.filter((s) => s.disabled).map((s) => s.name));
+    return this.evaluateMcpStatuses(merged.values(), new Set([...gDisabled, ...pDisabled]));
+  }
+
+  getMcpStatusPayload(workingDir?: string, scope?: string) {
+    const st = scope === 'global' ? this.globalMcpStatuses() : this.mcpStatuses(normDir(workingDir));
     return {
       servers: Object.entries(st).map(([name, info]) => ({
         name,
@@ -615,8 +631,8 @@ export class MockSettingsStore {
 
     const pSkillsDisabled = this.getWorkspaceSkillsDisabled(dir);
     for (const sk of this.skillsForDir(dir)) {
-      const global_disabled = this.globalSkillsDisabled.has(sk.id);
-      const project_disabled = pSkillsDisabled.has(sk.id);
+      const global_disabled = this.isSkillDisabledIn(this.globalSkillsDisabled, sk);
+      const project_disabled = this.isSkillDisabledIn(pSkillsDisabled, sk);
       items.push({
         kind: 'skill',
         id: sk.id,
@@ -630,6 +646,32 @@ export class MockSettingsStore {
       });
     }
     return { items };
+  }
+
+  private isSkillDisabledIn(set: Set<string>, sk: MockSkillEntry): boolean {
+    return set.has(sk.id) || (sk.source_scope !== 'plugin' && set.has(sk.name));
+  }
+
+  getMcpStamp(scope: SettingsConfigScope, workingDir?: string): string {
+    const dir = normDir(workingDir);
+    return `${scope}:${dir}:${this.mcpRevision}`;
+  }
+
+  getSkillsStamp(scope: SettingsConfigScope, workingDir?: string): string {
+    const dir = normDir(workingDir);
+    return `${scope}:${dir}:${this.skillsRevision}`;
+  }
+
+  getSkillsList(workingDir?: string): Array<{ name: string; description: string }> {
+    const dir = normDir(workingDir);
+    const pDisabled = this.getWorkspaceSkillsDisabled(dir);
+    return this.skillsForDir(dir)
+      .filter(
+        (sk) =>
+          !this.isSkillDisabledIn(this.globalSkillsDisabled, sk) &&
+          !this.isSkillDisabledIn(pDisabled, sk),
+      )
+      .map((sk) => ({ name: sk.name, description: sk.description }));
   }
 
   toggleCapability(body: { kind: 'mcp' | 'skill'; id: string; scope: 'global' | 'project'; disabled: boolean; working_dir?: string }) {
@@ -647,28 +689,53 @@ export class MockSettingsStore {
       } else {
         hit.disabled = body.disabled;
       }
+      targetDoc.exists = true;
       targetDoc.raw_json = serversToJson(targetDoc.servers);
+      this.mcpRevision += 1;
       return { ok: true, runtime_reloaded: true };
     }
 
     const set = body.scope === 'global' ? this.globalSkillsDisabled : this.getWorkspaceSkillsDisabled(dir);
     if (body.disabled) set.add(body.id);
-    else set.delete(body.id);
+    else {
+      set.delete(body.id);
+      if (body.id.startsWith('skills:')) set.delete(body.id.slice('skills:'.length));
+    }
+    this.skillsRevision += 1;
     return { ok: true, runtime_reloaded: true };
   }
 
-  getMcpConfig(scope: SettingsConfigScope, workingDir?: string) {
+  getMcpConfig(scope: SettingsConfigScope, workingDir?: string, defaults = false) {
     const dir = normDir(workingDir);
     const doc = scope === 'global' ? this.globalMcp : this.getOrCreateWorkspaceMcp(dir);
+    const stamp = this.getMcpStamp(scope, dir);
+    const statuses = scope === 'global' ? this.globalMcpStatuses() : this.mcpStatuses(dir);
+    if (defaults) {
+      return {
+        scope,
+        path: doc.path,
+        working_dir: scope === 'workspace' ? dir : undefined,
+        stamp,
+        exists: false,
+        trusted: true,
+        blocked: [] as string[],
+        raw_json: serversToJson([]),
+        servers: [] as MockMcpServerEntry[],
+        statuses,
+      };
+    }
     const parsed = parseMcpRawJson(doc.raw_json);
     return {
       scope,
       path: doc.path,
       working_dir: scope === 'workspace' ? dir : undefined,
-      exists: doc.servers.length > 0 || doc.raw_json.trim().length > 0,
+      stamp,
+      exists: doc.exists ?? (doc.servers.length > 0 || doc.raw_json.trim().length > 0),
+      trusted: true,
+      blocked: [] as string[],
       raw_json: doc.raw_json,
       servers: parsed.error ? doc.servers : parsed.servers,
-      statuses: this.mcpStatuses(dir),
+      statuses,
       ...(parsed.error ? { parse_error: parsed.error } : {}),
     };
   }
@@ -715,6 +782,8 @@ export class MockSettingsStore {
     } else {
       return { ok: false, error: "Either 'raw_json' or 'servers' is required" };
     }
+    doc.exists = true;
+    this.mcpRevision += 1;
     return { ok: true, config: this.getMcpConfig(scope, dir) };
   }
 
@@ -726,17 +795,36 @@ export class MockSettingsStore {
     });
   }
 
-  getSkillsConfig(scope: SettingsConfigScope, workingDir?: string) {
+  private skillsForScope(scope: SettingsConfigScope, workingDir: string): MockSkillEntry[] {
+    if (scope === 'global') {
+      return this.skillsCatalog.filter((sk) => sk.source_scope !== 'workspace');
+    }
+    return this.skillsForDir(workingDir);
+  }
+
+  getSkillsConfig(scope: SettingsConfigScope, workingDir?: string, defaults = false) {
     const dir = normDir(workingDir);
+    const stamp = this.getSkillsStamp(scope, dir);
     const pDisabled = this.getWorkspaceSkillsDisabled(dir);
-    const activeSet = scope === 'global' ? this.globalSkillsDisabled : pDisabled;
+    const activeSet = defaults
+      ? new Set<string>()
+      : scope === 'global'
+        ? this.globalSkillsDisabled
+        : pDisabled;
     const disabled = Array.from(activeSet).sort();
     const raw_json = JSON.stringify({ disabled }, null, 2) + '\n';
-    const skills = this.skillsForDir(dir).map((sk) => {
-      const global_disabled = this.globalSkillsDisabled.has(sk.id);
-      const project_disabled = pDisabled.has(sk.id);
+    const skills = this.skillsForScope(scope, dir).map((sk) => {
+      const global_disabled = this.isSkillDisabledIn(
+        defaults && scope === 'global' ? new Set() : this.globalSkillsDisabled,
+        sk,
+      );
+      const project_disabled = this.isSkillDisabledIn(
+        defaults && scope === 'workspace' ? new Set() : pDisabled,
+        sk,
+      );
       return {
         ...sk,
+        editable: sk.source_scope !== 'plugin' && sk.source_scope === scope,
         global_disabled,
         project_disabled,
         effective_disabled: global_disabled || project_disabled,
@@ -744,10 +832,11 @@ export class MockSettingsStore {
     });
     return {
       scope,
-      path: scope === 'global' ? '~/.jeikcode/skills' : `${dir}/.jeikcode/skills`,
+      path: scope === 'global' ? '~/.jeikcode/skills/disabled.json' : `${dir}/.jeikcode/skills/disabled.json`,
       working_dir: scope === 'workspace' ? dir : undefined,
+      stamp,
       project_scope_shared: false,
-      exists: true,
+      exists: !defaults,
       raw_json,
       disabled,
       skills,
@@ -760,24 +849,43 @@ export class MockSettingsStore {
     let nextDisabled: string[] = [];
     if (typeof body.raw_json === 'string') {
       try {
-        const parsed = JSON.parse(stripJsonc(body.raw_json));
+        const clean = body.raw_json.replace(/^\uFEFF/, '');
+        const parsed = JSON.parse(stripJsonc(clean));
         if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.disabled)) {
           return { ok: false, error: 'skills/disabled.json must contain a "disabled" string array' };
         }
-        nextDisabled = parsed.disabled.map(String);
+        nextDisabled = parsed.disabled.map((v: unknown) => String(v).trim()).filter(Boolean);
       } catch (err: any) {
         return { ok: false, error: err?.message || 'Invalid JSON' };
       }
     } else if (Array.isArray(body.disabled)) {
-      nextDisabled = body.disabled.map(String);
+      nextDisabled = body.disabled.map((v) => String(v).trim()).filter(Boolean);
     }
+    const normalized = Array.from(new Set(nextDisabled)).sort();
 
     if (scope === 'global') {
-      this.globalSkillsDisabled = new Set(nextDisabled);
+      this.globalSkillsDisabled = new Set(normalized);
     } else {
-      this.workspaceSkillsDisabled.set(dir.toLowerCase(), new Set(nextDisabled));
+      this.workspaceSkillsDisabled.set(dir.toLowerCase(), new Set(normalized));
     }
+    this.skillsRevision += 1;
     return { ok: true, config: this.getSkillsConfig(scope, dir) };
+  }
+
+  private validateMockSkillFolderName(rawName: string): { ok: true; name: string } | { ok: false; error: string } {
+    const clean = (rawName || '').trim();
+    if (!clean) return { ok: false, error: 'Skill name must not be empty' };
+    if (clean === '.' || clean.endsWith('.')) {
+      return { ok: false, error: `Invalid skill name '${clean}'` };
+    }
+    if (clean.length > 64 || clean.includes('..') || /[<>:"/\\|?*\x00-\x1f]/.test(clean)) {
+      return { ok: false, error: `Invalid skill name '${clean}'` };
+    }
+    const upperStem = (clean.split('.')[0] || clean).toUpperCase();
+    if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(upperStem)) {
+      return { ok: false, error: `Invalid skill name '${clean}'` };
+    }
+    return { ok: true, name: clean };
   }
 
   saveSkillFile(
@@ -789,12 +897,13 @@ export class MockSettingsStore {
     }
     const scope: SettingsConfigScope = body.scope === 'workspace' ? 'workspace' : 'global';
     const dir = normDir(body.working_dir);
-    const cleanName = (body.name || '').trim().replace(/[^a-zA-Z0-9_-]/g, '-');
-    if (!cleanName) return { ok: false, error: 'Skill name must not be empty' };
+    const validated = this.validateMockSkillFolderName(body.name);
+    if (!validated.ok) return { ok: false, error: validated.error };
+    const cleanName = validated.name;
 
     if (create) {
       const id = `skills:${cleanName}`;
-      if (this.skillsForDir(dir).some((s) => s.id === id && s.source_scope === scope)) {
+      if (this.skillsForScope(scope, dir).some((s) => s.id === id && s.source_scope === scope)) {
         return { ok: false, conflict: true, error: `Skill '${cleanName}' already exists in this scope` };
       }
       const baseDir = scope === 'global' ? `~/.jeikcode/skills/${cleanName}` : `${dir}/.jeikcode/skills/${cleanName}`;
@@ -809,11 +918,11 @@ export class MockSettingsStore {
         content: body.content,
       });
     } else {
-      const hit = this.skillsForDir(dir).find(
-        (s) => (s.id === body.id || s.name === body.name) && s.source_scope === scope,
+      const hit = this.skillsForScope(scope, dir).find(
+        (s) => (s.id === body.id || s.name === cleanName) && s.source_scope === scope,
       );
       if (!hit) {
-        const wrongScope = this.skillsCatalog.find((s) => s.id === body.id || s.name === body.name);
+        const wrongScope = this.skillsCatalog.find((s) => s.id === body.id || s.name === cleanName);
         if (wrongScope) {
           if (!wrongScope.editable || wrongScope.source_scope === 'plugin') {
             return { ok: false, error: 'Installed plugin skills are read-only' };
@@ -829,6 +938,38 @@ export class MockSettingsStore {
       const desc = extractSkillDesc(body.content);
       if (desc) hit.description = desc;
     }
+    this.skillsRevision += 1;
+    return { ok: true, config: this.getSkillsConfig(scope, dir) };
+  }
+
+  deleteSkillFile(body: { scope?: SettingsConfigScope; id?: string; name?: string; working_dir?: string }) {
+    if (body.scope !== 'global' && body.scope !== 'workspace') {
+      return { ok: false, error: "Explicit 'scope' ('global' or 'workspace') is required when deleting a skill" };
+    }
+    const scope = body.scope;
+    const dir = normDir(body.working_dir);
+    const targetName = (body.name || '').trim();
+    const hit = this.skillsForScope(scope, dir).find(
+      (s) => s.id === body.id || (targetName && s.name === targetName),
+    );
+    if (!hit) {
+      const other = this.skillsCatalog.find((s) => s.id === body.id || (targetName && s.name === targetName));
+      if (other) {
+        if (!other.editable || other.source_scope === 'plugin') {
+          return { ok: false, error: 'Installed plugin skills are read-only' };
+        }
+        return { ok: false, error: `Skill '${other.id}' belongs to '${other.source_scope}' scope, not '${scope}'` };
+      }
+      return { ok: false, error: 'Skill not found' };
+    }
+    if (!hit.editable || hit.source_scope === 'plugin') {
+      return { ok: false, error: 'Installed plugin skills are read-only' };
+    }
+    this.skillsCatalog = this.skillsCatalog.filter((s) => s !== hit);
+    const disabledSet = scope === 'global' ? this.globalSkillsDisabled : this.getWorkspaceSkillsDisabled(dir);
+    disabledSet.delete(hit.id);
+    disabledSet.delete(hit.name);
+    this.skillsRevision += 1;
     return { ok: true, config: this.getSkillsConfig(scope, dir) };
   }
 
@@ -865,6 +1006,7 @@ export class MockSettingsStore {
       editable: true,
       content,
     });
+    this.skillsRevision += 1;
     return { ok: true, imported_name: cleanName, config: this.getSkillsConfig(scope, dir) };
   }
 
@@ -1058,21 +1200,44 @@ export class MockSettingsStore {
     if ((body.user_blocks || []).some((b) => b.kind === 'core_editable')) {
       return { ok: false, error: 'Built-in system blocks cannot be moved to User Prompt Area' };
     }
+    const seenLabels = new Set<string>();
     for (const b of [...(body.system_blocks || []), ...(body.user_blocks || [])]) {
-      if (b.kind !== 'custom') continue;
       const lbl = (b.label || '').trim();
-      if (!lbl || lbl.length > 64 || lbl.includes('..') || /[<>:"/\\|?*\x00-\x1f]/.test(lbl)) {
-        return { ok: false, error: `Invalid prompt block label '${b.label}'` };
+      if (b.kind === 'custom') {
+        const upperStem = (lbl.split('.')[0] || lbl).toUpperCase();
+        if (
+          !lbl ||
+          lbl === '.' ||
+          lbl.endsWith('.') ||
+          lbl.length > 64 ||
+          lbl.includes('..') ||
+          /[<>:"/\\|?*\x00-\x1f]/.test(lbl) ||
+          /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/.test(upperStem)
+        ) {
+          return { ok: false, error: `Invalid prompt block label '${b.label}'` };
+        }
+      }
+      if (lbl && b.kind !== 'core_locked' && b.kind !== 'runtime_readonly') {
+        const key = lbl.toLowerCase();
+        if (seenLabels.has(key)) {
+          return { ok: false, error: `Duplicate prompt block label '${lbl}'` };
+        }
+        seenLabels.add(key);
       }
     }
     const target = scope === 'global' ? this.globalPrompts : this.getOrCreateWorkspacePrompts(dir);
 
     const resolveCustomPath = (label: string, id: string, existing?: string) => {
-      if (existing) return existing;
       const clean = (label || '').trim() || id;
-      return scope === 'global'
-        ? `~/.jeikcode/prompts/${clean}.md`
-        : `${dir}/.jeikcode/prompts/${clean}.md`;
+      const prefix = scope === 'global' ? '~/.jeikcode/prompts' : `${dir}/.jeikcode/prompts`;
+      const desired = `${prefix}/${clean}.md`;
+      if (!existing) return desired;
+      const normalized = existing.replace(/\\/g, '/');
+      const existingFile = normalized.split('/').pop() || '';
+      if (existingFile.toLowerCase() !== `${clean.toLowerCase()}.md` && normalized.startsWith(`${prefix}/`)) {
+        return desired;
+      }
+      return existing;
     };
 
     target.system_blocks = (body.system_blocks || [])

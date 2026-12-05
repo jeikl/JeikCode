@@ -28,6 +28,7 @@ import {
   unpaintedReplaySuffix,
   mergeDiskWithUnpersistedTail,
   mergeAuthoritativeTail,
+  reconcileUnpersistedLocalTail,
   findCausalGap,
   shouldClearCanvasOnSwitch,
   diskCoversCanvasTail,
@@ -1550,6 +1551,37 @@ test('旧会话历史轮次的错误通知不得吞掉当前新回合的报错�
     }),
     true,
   );
+});
+
+test('reconcileUnpersistedLocalTail never duplicates un-IDd disk user rows (mock/fork tail)', () => {
+  const diskUser = {
+    role: 'user',
+    parts: [{ kind: 'text', text: '把所有工具的关键参数、颜色、截断和对齐都展示一下。' }],
+    ts: 1796441608742,
+    sourceIndex: 0,
+    sourceIndexAuthority: 'disk',
+  };
+  // 1. 磁盘加载后二次对账：即使没有 id，带 sourceIndexAuthority='disk' 的气泡也不得重复追加
+  const reconciled = reconcileUnpersistedLocalTail([diskUser], [diskUser], [diskUser], false);
+  assert.equal(reconciled.length, 1);
+
+  // 2. 无 sourceIndexAuthority 且无 id / clientInputId 的旧缓存行没有本地发送身份，同样不得冒充新发送追加
+  const legacyCanvas = [{ ...diskUser, sourceIndexAuthority: undefined }];
+  const legacyDisk = [{ ...diskUser, sourceIndexAuthority: undefined }];
+  assert.equal(reconcileUnpersistedLocalTail(legacyDisk, legacyCanvas, legacyDisk, false).length, 1);
+
+  // 3. 真正的乐观新提问（具备客户端 id/clientInputId 且非 disk 来源，且尚未落盘）在 revision 同步时保留
+  const optimistic = {
+    role: 'user',
+    id: 'req-local-1',
+    clientInputId: 'req-local-1',
+    parts: [{ kind: 'text', text: '新提问' }],
+    ts: 1796449999999,
+  };
+  const kept = reconcileUnpersistedLocalTail([diskUser], [diskUser, optimistic], [diskUser], false);
+  assert.equal(kept.length, 2);
+  assert.equal(kept[1].id, 'req-local-1');
+  assert.equal(kept[1].parts[0].text, '新提问');
 });
 
 

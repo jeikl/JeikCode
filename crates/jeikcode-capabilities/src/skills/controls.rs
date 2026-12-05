@@ -86,11 +86,13 @@ fn read_set(path: &Path) -> BTreeSet<String> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return BTreeSet::new();
     };
-    let clean = text.strip_prefix('\u{feff}').unwrap_or(&text).trim();
-    if clean.is_empty() {
+    let clean = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let stripped = crate::control::strip_json_comments(clean);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
         return BTreeSet::new();
     }
-    match serde_json::from_str::<StateFile>(clean) {
+    match serde_json::from_str::<StateFile>(trimmed) {
         Ok(file) => file.disabled,
         Err(err) => {
             tracing::warn!(

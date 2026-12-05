@@ -98,6 +98,7 @@ function windowAway(): boolean {
 export function NotificationDock({
   liveReview,
   chatPermission,
+  activeSessionId,
   activeSession,
   onDismissChatPermission,
   onDismissLivePermission,
@@ -106,6 +107,7 @@ export function NotificationDock({
 }: {
   liveReview: LiveReviewState | null;
   chatPermission: ChatPermission | null;
+  activeSessionId?: string | null;
   activeSession?: { id: string; name: string; working_dir?: string } | null;
   onDismissChatPermission: () => void;
   onDismissLivePermission: (runtimeInstanceId: string, generation: number, requestId: number, callId: string) => void;
@@ -136,6 +138,7 @@ export function NotificationDock({
   const [isMobile, setIsMobile] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 720 : false,
   );
+  const [windowAwayState, setWindowAwayState] = useState<boolean>(() => windowAway());
 
   useEffect(() => {
     const handleResize = () => {
@@ -143,6 +146,21 @@ export function NotificationDock({
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncAway = () => setWindowAwayState(windowAway());
+    window.addEventListener('focus', syncAway);
+    window.addEventListener('blur', syncAway);
+    document.addEventListener('visibilitychange', syncAway);
+    window.addEventListener('jeikcode:host-away', syncAway);
+    return () => {
+      window.removeEventListener('focus', syncAway);
+      window.removeEventListener('blur', syncAway);
+      document.removeEventListener('visibilitychange', syncAway);
+      window.removeEventListener('jeikcode:host-away', syncAway);
+    };
   }, []);
 
   useEffect(() => {
@@ -692,11 +710,24 @@ export function NotificationDock({
   ];
 
   const totalCards = interactiveCards.length;
-  const safeCardIndex = Math.min(
+
+  // 当前前景会话的审批 / 提问弹窗固定展示在屏幕中央（center-stage），
+  // 其它会话（或窗口不在前台时）才收入右下角堆叠通知 Dock。
+  const activeId = activeSessionId ?? activeSession?.id ?? null;
+  const activeCenterEntry =
+    !isMobile && !windowAwayState && activeId
+      ? (interactiveCards.find((entry) => entry.card.sessionId === activeId) ?? null)
+      : null;
+  const dockEntries = activeCenterEntry
+    ? interactiveCards.filter((entry) => entry !== activeCenterEntry)
+    : interactiveCards;
+  const totalDockCards = dockEntries.length;
+  const safeDockIndex = Math.min(
     Math.max(0, activeCardIndex),
-    Math.max(0, totalCards - 1),
+    Math.max(0, totalDockCards - 1),
   );
-  const currentCard = totalCards > 0 ? interactiveCards[safeCardIndex] : null;
+  const currentCard = totalDockCards > 0 ? dockEntries[safeDockIndex] : null;
+  const showDock = totalDockCards > 0 || toasts.length > 0;
 
   // 追踪移动端审批卡片的清空与切换，确保新卡片默认处于折叠状态（Notification Capsule）
   const prevTotalCardsRef = useRef(totalCards);
@@ -770,9 +801,9 @@ export function NotificationDock({
             </span>
             <span class="mobile-notify-pill-desc">{summary}</span>
           </div>
-          {totalCards > 1 && (
+          {totalDockCards > 1 && (
             <span class="mobile-notify-badge">
-              {safeCardIndex + 1}/{totalCards}
+              {safeDockIndex + 1}/{totalDockCards}
             </span>
           )}
           <span class="mobile-notify-pill-action">{t('notify.action.view')}</span>
@@ -781,59 +812,50 @@ export function NotificationDock({
     );
   }
 
-  // Route the current interactive card: when it belongs to the ACTIVE session and the
-  // window is in the foreground, show it as a NON-BLOCKING centered modal (the user can
-  // still click the rest of the UI); otherwise it stays in the bottom-right dock.
-  const activeId = activeSession?.id ?? null;
-  const centerCurrent =
-    !isMobile &&
-    !!currentCard &&
-    !!activeId &&
-    currentCard.card.sessionId === activeId &&
-    !windowAway();
-  const showDock = !centerCurrent || toasts.length > 0 || totalCards > 1;
-
   // The one interactive card (permission / question), rendered in the dock OR the
   // centered stage. `isCenter` drops the session label (the centered card already sits
   // in front of the active session) and switches the card to its non-blocking stage.
-  const renderActiveCard = (mode: 'dock' | 'center') => {
-    if (!currentCard) return null;
+  const renderCardEntry = (
+    entry: (typeof interactiveCards)[number] | null,
+    mode: 'dock' | 'center',
+  ) => {
+    if (!entry) return null;
     const isCenter = mode === 'center';
-    if (currentCard.kind === 'permission') {
+    if (entry.kind === 'permission') {
       return (
-        <section class="notify-item" key={currentCard.card.key}>
+        <section class="notify-item" key={entry.card.key}>
           {!isCenter && (
             <button
               type="button"
               class="notify-session"
-              onClick={() => onFocusSession(currentCard.card.sessionId)}
+              onClick={() => onFocusSession(entry.card.sessionId)}
             >
-              {labelFor(currentCard.card.sessionId)}
+              {labelFor(entry.card.sessionId)}
             </button>
           )}
           <PermissionCard
             dock={!isCenter}
             center={isCenter}
             req={{
-              session_id: currentCard.card.sessionId,
-              approval_id: currentCard.card.approval_id,
-              tool_name: currentCard.card.tool_name,
-              reason: currentCard.card.reason,
-              call_id: currentCard.card.call_id,
-              arguments: currentCard.card.arguments,
+              session_id: entry.card.sessionId,
+              approval_id: entry.card.approval_id,
+              tool_name: entry.card.tool_name,
+              reason: entry.card.reason,
+              call_id: entry.card.call_id,
+              arguments: entry.card.arguments,
             }}
             onDone={() => {
-              if (currentCard.card.live) {
-                const runtimeInstanceId = currentCard.card.runtime_instance_id;
-                const generation = currentCard.card.generation;
-                const requestId = currentCard.card.request_id;
+              if (entry.card.live) {
+                const runtimeInstanceId = entry.card.runtime_instance_id;
+                const generation = entry.card.generation;
+                const requestId = entry.card.request_id;
                 if (!runtimeInstanceId || generation === undefined || requestId === undefined) {
                   return;
                 }
                 dismissCardLocally(
-                  currentCard.card.key,
-                  currentCard.card.sessionId,
-                  currentCard.card.call_id,
+                  entry.card.key,
+                  entry.card.sessionId,
+                  entry.card.call_id,
                   undefined,
                   requestId,
                   generation,
@@ -843,28 +865,28 @@ export function NotificationDock({
                   runtimeInstanceId,
                   generation,
                   requestId,
-                  currentCard.card.call_id,
+                  entry.card.call_id,
                 );
                 return;
               }
               dismissCardLocally(
-                currentCard.card.key,
-                currentCard.card.sessionId,
-                currentCard.card.call_id,
-                currentCard.card.approval_id,
-                currentCard.card.request_id,
-                currentCard.card.generation,
-                currentCard.card.runtime_instance_id,
+                entry.card.key,
+                entry.card.sessionId,
+                entry.card.call_id,
+                entry.card.approval_id,
+                entry.card.request_id,
+                entry.card.generation,
+                entry.card.runtime_instance_id,
               );
-              if (chatPerm && chatPerm.approval_id === currentCard.card.approval_id)
+              if (chatPerm && chatPerm.approval_id === entry.card.approval_id)
                 onDismissChatPermission();
             }}
             onDecide={async (decision, toolName) => {
               decisionInFlight.current = true;
               try {
                 const result = await respondPermission(
-                  currentCard.card.sessionId,
-                  currentCard.card.approval_id ?? '',
+                  entry.card.sessionId,
+                  entry.card.approval_id ?? '',
                   decision,
                   toolName,
                 );
@@ -888,46 +910,46 @@ export function NotificationDock({
       );
     }
     return (
-      <section class="notify-item" key={currentCard.card.key}>
+      <section class="notify-item" key={entry.card.key}>
         {!isCenter && (
           <button
             type="button"
             class="notify-session"
-            onClick={() => onFocusSession(currentCard.card.sessionId)}
+            onClick={() => onFocusSession(entry.card.sessionId)}
           >
-            {labelFor(currentCard.card.sessionId)}
+            {labelFor(entry.card.sessionId)}
           </button>
         )}
         <UserInputCard
           dock={!isCenter}
           center={isCenter}
-          req={currentCard.card.req}
+          req={entry.card.req}
           onDone={() => {
             dismissCardLocally(
-              currentCard.card.key,
-              currentCard.card.sessionId,
-              currentCard.card.req.request_id,
+              entry.card.key,
+              entry.card.sessionId,
+              entry.card.req.request_id,
             );
             if (
-              currentCard.card.live ||
-              (liveUserInput && liveUserInput.request_id === currentCard.card.req.request_id)
+              entry.card.live ||
+              (liveUserInput && liveUserInput.request_id === entry.card.req.request_id)
             ) {
               onDismissLiveUserInput();
             }
           }}
           submitAnswer={async (body: UserInputAnswer) => {
             dismissCardLocally(
-              currentCard.card.key,
-              currentCard.card.sessionId,
-              currentCard.card.req.request_id,
+              entry.card.key,
+              entry.card.sessionId,
+              entry.card.req.request_id,
             );
-            if (!currentCard.card.req.session_id) {
-              return postLiveUserInput(body, currentCard.card.sessionId);
+            if (!entry.card.req.session_id) {
+              return postLiveUserInput(body, entry.card.sessionId);
             }
             try {
-              return await postChatUserInput(currentCard.card.req.session_id, body);
+              return await postChatUserInput(entry.card.req.session_id, body);
             } catch {
-              return postLiveUserInput(body, currentCard.card.sessionId);
+              return postLiveUserInput(body, entry.card.sessionId);
             }
           }}
         />
@@ -937,7 +959,7 @@ export function NotificationDock({
 
   return (
     <>
-      {centerCurrent && renderActiveCard('center')}
+      {activeCenterEntry && renderCardEntry(activeCenterEntry, 'center')}
       {showDock && (
     <div
       class={`notify-dock ${isMobile && mobileExpanded ? 'mobile-dock-expanded' : ''}`}
@@ -985,12 +1007,12 @@ export function NotificationDock({
       ))}
 
       {/* 当有多个卡片等待审批或手机端展开时，提供指示与随时收纳小条的入口 */}
-      {(totalCards > 1 || (isMobile && mobileExpanded)) && (
+      {currentCard && (totalDockCards > 1 || (isMobile && mobileExpanded)) && (
         <div class="notify-deck-bar">
           <div class="notify-deck-info">
-            {totalCards > 1 && (
+            {totalDockCards > 1 && (
               <span class="notify-deck-badge">
-                {safeCardIndex + 1} / {totalCards}
+                {safeDockIndex + 1} / {totalDockCards}
               </span>
             )}
             <span class="notify-deck-label">
@@ -998,12 +1020,12 @@ export function NotificationDock({
             </span>
           </div>
           <div class="notify-deck-nav">
-            {totalCards > 1 && (
+            {totalDockCards > 1 && (
               <>
                 <button
                   type="button"
                   class="notify-deck-nav-btn"
-                  disabled={safeCardIndex <= 0}
+                  disabled={safeDockIndex <= 0}
                   onClick={() => setActiveCardIndex((i) => Math.max(0, i - 1))}
                   title={t('notify.action.prev')}
                 >
@@ -1012,8 +1034,8 @@ export function NotificationDock({
                 <button
                   type="button"
                   class="notify-deck-nav-btn"
-                  disabled={safeCardIndex >= totalCards - 1}
-                  onClick={() => setActiveCardIndex((i) => Math.min(totalCards - 1, i + 1))}
+                  disabled={safeDockIndex >= totalDockCards - 1}
+                  onClick={() => setActiveCardIndex((i) => Math.min(totalDockCards - 1, i + 1))}
                   title={t('notify.action.next')}
                 >
                   ▶
@@ -1034,8 +1056,8 @@ export function NotificationDock({
         </div>
       )}
 
-      {/* 手机端展开状态下或卡片多于 1 张时只渲染当前卡片；单卡片在桌面端正常展示 */}
-      {!centerCurrent && renderActiveCard('dock')}
+      {/* 右下角 Dock 仅展示非当前聚焦会话的卡片 */}
+      {renderCardEntry(currentCard, 'dock')}
     </div>
       )}
     </>

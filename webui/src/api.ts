@@ -2129,6 +2129,44 @@ export async function truncateSession(
   return readApiJson(resp);
 }
 
+export interface ForkSessionResult {
+  success: boolean;
+  id: string;
+  name: string;
+  parent_id: string;
+  root_id: string;
+  working_dir: string;
+  project_hash: string;
+  message_count: number;
+  turn_count: number;
+  created_at: number;
+}
+
+export async function forkSession(
+  projectHash: string,
+  sessionId: string,
+  params: {
+    target_index?: number;
+    target_message_id?: string;
+    expected_text?: string;
+    expected_role?: 'user' | 'assistant';
+    inclusive?: boolean;
+    title?: string;
+    working_dir?: string;
+    exclude_active_reply?: boolean;
+  },
+): Promise<ForkSessionResult> {
+  const resp = await apiFetch(
+    `/projects/${encodeURIComponent(projectHash)}/sessions/${encodeURIComponent(sessionId)}/fork`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(params),
+    },
+  );
+  return readApiJson(resp);
+}
+
 // --- Config types ---
 
 export interface AccountInfo {
@@ -2569,9 +2607,17 @@ export interface McpStatusInfo {
   blocked?: string[];
 }
 
-export async function getMcpStatus(workingDir?: string): Promise<McpStatusInfo> {
-  const q = workingDir ? `?working_dir=${encodeURIComponent(workingDir)}` : '';
-  const resp = await apiFetch(`/mcp/status${q}`, { headers: authHeaders() });
+export async function getMcpStatus(
+  workingDir?: string,
+  scope?: SettingsConfigScope,
+): Promise<McpStatusInfo> {
+  const params = new URLSearchParams();
+  if (scope) params.set('scope', scope);
+  if (workingDir && scope !== 'global') {
+    params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  }
+  const qs = params.toString();
+  const resp = await apiFetch(`/mcp/status${qs ? `?${qs}` : ''}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`mcp status failed: ${resp.status}`);
   return resp.json();
 }
@@ -2737,19 +2783,35 @@ export interface McpConfigResponse {
   scope: SettingsConfigScope;
   path: string;
   working_dir?: string;
+  stamp?: string;
   exists: boolean;
   raw_json: string;
   servers: McpServerConfigEntry[];
   statuses?: Record<string, { status: string; tool_count?: number; error?: string }>;
+  trusted?: boolean;
+  blocked?: string[];
   parse_error?: string;
+}
+
+export async function getMcpStamp(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+): Promise<{ stamp: string }> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir && scope !== 'global') params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const resp = await apiFetch(`/api/mcp/stamp?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get mcp stamp failed: ${resp.status}`);
+  return resp.json();
 }
 
 export async function getMcpConfig(
   scope: SettingsConfigScope,
   workingDir?: string,
+  opts?: { defaults?: boolean },
 ): Promise<McpConfigResponse> {
   const params = new URLSearchParams({ scope });
-  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  if (workingDir && scope !== 'global') params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  if (opts?.defaults) params.set('defaults', '1');
   const resp = await apiFetch(`/api/mcp/config?${params.toString()}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`get mcp config failed: ${resp.status}`);
   return resp.json();
@@ -2793,6 +2855,7 @@ export interface SkillsConfigResponse {
   scope: SettingsConfigScope;
   path: string;
   working_dir?: string;
+  stamp?: string;
   project_scope_shared?: boolean;
   exists: boolean;
   raw_json: string;
@@ -2800,12 +2863,25 @@ export interface SkillsConfigResponse {
   skills: SkillFileInfo[];
 }
 
+export async function getSkillsStamp(
+  scope: SettingsConfigScope,
+  workingDir?: string,
+): Promise<{ stamp: string }> {
+  const params = new URLSearchParams({ scope });
+  if (workingDir && scope !== 'global') params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const resp = await apiFetch(`/api/skills/stamp?${params.toString()}`, { headers: authHeaders() });
+  if (!resp.ok) throw new Error(`get skills stamp failed: ${resp.status}`);
+  return resp.json();
+}
+
 export async function getSkillsConfig(
   scope: SettingsConfigScope,
   workingDir?: string,
+  opts?: { defaults?: boolean },
 ): Promise<SkillsConfigResponse> {
   const params = new URLSearchParams({ scope });
-  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  if (workingDir && scope !== 'global') params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  if (opts?.defaults) params.set('defaults', '1');
   const resp = await apiFetch(`/api/skills/config?${params.toString()}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`get skills config failed: ${resp.status}`);
   return resp.json();
@@ -2844,6 +2920,23 @@ export async function saveSkillMarkdown(
   });
   const data = await resp.json().catch(() => null);
   if (!resp.ok) throw new Error(data?.error || `save skill file failed: ${resp.status}`);
+  invalidateCapabilitiesCache();
+  return data;
+}
+
+export async function deleteSkillFile(
+  payload: { scope: SettingsConfigScope; id: string; working_dir?: string },
+): Promise<{ ok: boolean; error?: string; config?: SkillsConfigResponse }> {
+  const resp = await apiFetch('/api/skills/file', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({
+      ...payload,
+      working_dir: payload.working_dir ? stripExtendedPathPrefix(payload.working_dir) : undefined,
+    }),
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw new Error(data?.error || `delete skill failed: ${resp.status}`);
   invalidateCapabilitiesCache();
   return data;
 }

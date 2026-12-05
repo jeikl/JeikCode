@@ -84,6 +84,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   search,
   isActiveSearchMatch,
   onRegenerate,
+  onFork,
   onDelete,
   cwd,
 }: {
@@ -105,6 +106,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   search: string;
   isActiveSearchMatch: boolean;
   onRegenerate?: () => void;
+  onFork?: (anchorEl: HTMLElement) => void;
   onDelete?: () => void;
   cwd?: string;
 }) {
@@ -145,6 +147,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
     turnLastText,
     turnAllText,
     onRegenerate,
+    onFork,
     onDelete,
   });
 
@@ -286,19 +289,21 @@ export function useTurnFooterActions({
   turnLastText,
   turnAllText,
   onRegenerate,
+  onFork,
   onDelete,
 }: {
   visible: boolean;
   turnLastText: string;
   turnAllText: string;
   onRegenerate?: () => void;
+  onFork?: (anchorEl: HTMLElement) => void;
   onDelete?: () => void;
 }): VNode | null {
   const t = useT();
   const [copiedLast, setCopiedLast] = useState(false);
   const [copiedAll, setCopiedAll] = useState(false);
 
-  if (!visible || (!turnLastText && !turnAllText && !onRegenerate && !onDelete)) {
+  if (!visible || (!turnLastText && !turnAllText && !onRegenerate && !onFork && !onDelete)) {
     return null;
   }
 
@@ -380,6 +385,23 @@ export function useTurnFooterActions({
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="1 4 1 10 7 10" />
             <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+          </svg>
+        </button>
+      )}
+      {onFork && (
+        <button
+          type="button"
+          class="msg-action-btn btn-fork"
+          onClick={(e) => onFork(e.currentTarget)}
+          title={t('chat.forkSession')}
+          aria-label={t('chat.forkSession')}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="18" r="3" />
+            <circle cx="6" cy="6" r="3" />
+            <circle cx="18" cy="6" r="3" />
+            <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+            <path d="M12 12v3" />
           </svg>
         </button>
       )}

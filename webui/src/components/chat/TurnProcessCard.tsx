@@ -478,6 +478,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   search,
   onRegisterMatchRef,
   onRegenerate,
+  onFork,
   onDelete,
   cwd,
 }: {
@@ -494,6 +495,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   search: string;
   onRegisterMatchRef: (origIdx: number, el: HTMLElement | null) => void;
   onRegenerate?: () => void;
+  onFork?: (anchorEl: HTMLElement) => void;
   onDelete?: () => void;
   cwd?: string;
 }) {
@@ -515,6 +517,7 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
     turnLastText,
     turnAllText,
     onRegenerate,
+    onFork,
     onDelete,
   });
 

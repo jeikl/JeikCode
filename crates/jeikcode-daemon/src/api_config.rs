@@ -2242,6 +2242,7 @@ pub(crate) async fn reload_config(State(state): State<AppState>) -> impl IntoRes
     };
     let _ = crate::reload_mcp_and_live_runtime(&state, true, None).await;
     crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+    crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged { working_dir: None });
     Json(config_response(&config)).into_response()
 }
 

@@ -2,8 +2,9 @@
 //! and Pure Markdown Prompt Blocks + active-tab stamp polling.
 
 use crate::{
-    build_mcp_status_for, expand_tilde_path, publish_global, reload_mcp_and_live_runtime,
-    resolve_capability_project, skills_project_scope_shared, AppState, GlobalWireEvent,
+    build_global_mcp_status, build_mcp_status_for, expand_tilde_path, publish_global,
+    reload_mcp_and_live_runtime, reload_skills_and_live_runtime, resolve_capability_project,
+    skills_project_scope_shared, AppState, GlobalWireEvent,
 };
 use axum::{
     extract::{Query, State},
@@ -17,11 +18,11 @@ use jeikcode_capabilities::mcp::{
 };
 use jeikcode_capabilities::pathnorm::to_display;
 use jeikcode_capabilities::skills::controls::{
-    global_state_path, is_skill_disabled, load_global as load_global_disabled_skills,
-    load_project as load_project_disabled_skills, migrate_global_state_in, migrate_project_state,
-    project_state_path,
+    global_state_path_in, is_skill_disabled, load_global as load_global_disabled_skills,
+    load_global_in as load_global_disabled_skills_in, load_project as load_project_disabled_skills,
+    migrate_global_state_in, migrate_project_state, project_state_path,
 };
-use jeikcode_capabilities::skills::SkillRegistry;
+use jeikcode_capabilities::skills::{collect_skill_md_entries, SkillRegistry};
 use jeikcode_coding::custom_prompts::{
     compute_prompts_stamp_for_api, load_prompts_config_for_api, save_prompts_config_for_api,
     SavePromptsConfigRequest,
@@ -109,8 +110,112 @@ fn write_text_creating_parents(path: &Path, content: &str) -> Result<(), String>
         .map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
+fn hash_file_metadata(entries: &mut Vec<(String, u128, u64)>, label: String, path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_file() {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            entries.push((label, mtime, meta.len()));
+            return;
+        }
+    }
+    entries.push((label, 0, 0));
+}
+
+fn finish_stamp_hash(mut entries: Vec<(String, u128, u64)>) -> String {
+    use std::hash::{Hash, Hasher};
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entries.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn compute_mcp_stamp(scope: &str, project_dir: Option<&Path>) -> String {
+    let target = match (scope, project_dir) {
+        ("workspace", Some(dir)) => resolve_project_mcp_path(dir),
+        _ => global_mcp_path(),
+    };
+    let mut entries = Vec::new();
+    hash_file_metadata(
+        &mut entries,
+        format!("mcp:{}", to_display(&target)),
+        &target,
+    );
+    finish_stamp_hash(entries)
+}
+
+fn load_scoped_skill_registry(scope: &str, project_dir: Option<&Path>) -> SkillRegistry {
+    let mut registry = SkillRegistry::new();
+    match (scope, project_dir) {
+        ("workspace", Some(dir)) => {
+            jeikcode_capabilities::plugin::loader::reload_skill_registry(&mut registry, dir);
+        }
+        _ => {
+            jeikcode_capabilities::plugin::loader::reload_global_skill_registry(&mut registry);
+        }
+    }
+    registry
+}
+
+fn compute_skills_stamp(scope: &str, project_dir: Option<&Path>) -> String {
+    let mut entries = Vec::new();
+    let home = jeikcode_config::Config::config_dir();
+    let global_state = global_state_path_in(&home);
+    hash_file_metadata(
+        &mut entries,
+        format!("state:global:{}", to_display(&global_state)),
+        &global_state,
+    );
+    let real_home = jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.clone());
+    let (mut skill_roots, (plugin_states, plugin_skill_roots)) = match (scope, project_dir) {
+        ("workspace", Some(dir)) => {
+            let p_state = project_state_path(dir);
+            hash_file_metadata(
+                &mut entries,
+                format!("state:workspace:{}", to_display(&p_state)),
+                &p_state,
+            );
+            (
+                jeikcode_capabilities::skills::runtime_skill_dirs(&real_home, dir),
+                jeikcode_capabilities::plugin::loader::installed_plugin_skill_watch_targets(Some(
+                    dir,
+                )),
+            )
+        }
+        _ => (
+            jeikcode_capabilities::skills::global_skill_dirs(&real_home),
+            jeikcode_capabilities::plugin::loader::installed_plugin_skill_watch_targets(None),
+        ),
+    };
+    for p_state in plugin_states {
+        hash_file_metadata(
+            &mut entries,
+            format!("plugin-state:{}", to_display(&p_state)),
+            &p_state,
+        );
+    }
+    skill_roots.extend(plugin_skill_roots);
+
+    let mut discovered = Vec::new();
+    for root in skill_roots {
+        collect_skill_md_entries(&root, &mut discovered);
+    }
+    for (_, skill_md) in discovered {
+        hash_file_metadata(
+            &mut entries,
+            format!("skill:{}", to_display(&skill_md)),
+            &skill_md,
+        );
+    }
+    finish_stamp_hash(entries)
+}
+
 // ---------------------------------------------------------------------------
-// MCP Config API (`GET/PUT /api/mcp/config`)
+// MCP Config API (`GET/PUT /api/mcp/config`, `GET /api/mcp/stamp`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -180,10 +285,13 @@ pub(crate) struct McpConfigResponseDto {
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     working_dir: Option<String>,
+    stamp: String,
     exists: bool,
     raw_json: String,
     servers: Vec<McpServerConfigEntryDto>,
     statuses: BTreeMap<String, McpStatusEntryDto>,
+    trusted: bool,
+    blocked: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parse_error: Option<String>,
 }
@@ -431,49 +539,55 @@ fn dto_to_entry_value(
 async fn build_mcp_config_response(
     state: &AppState,
     scope: &str,
-    project_dir: &Path,
+    project_dir: Option<&Path>,
+    defaults: bool,
 ) -> McpConfigResponseDto {
-    let target_path = if scope == "workspace" {
-        resolve_project_mcp_path(project_dir)
-    } else {
-        global_mcp_path()
+    let target_path = match (scope, project_dir) {
+        ("workspace", Some(dir)) => resolve_project_mcp_path(dir),
+        _ => global_mcp_path(),
     };
     let exists = target_path.is_file();
-    let raw_json = if exists {
-        std::fs::read_to_string(&target_path)
+    let stamp = compute_mcp_stamp(scope, project_dir);
+    let mut parse_error = None;
+    let mut servers = Vec::new();
+    let raw_json = if defaults {
+        "{\n  \"mcpServers\": {}\n}\n".to_string()
+    } else if exists {
+        let text = std::fs::read_to_string(&target_path)
             .map(|s| s.strip_prefix('\u{feff}').unwrap_or(&s).to_string())
-            .unwrap_or_else(|_| "{\n  \"mcpServers\": {}\n}\n".to_string())
+            .unwrap_or_else(|_| "{\n  \"mcpServers\": {}\n}\n".to_string());
+        if !text.trim().is_empty() {
+            let stripped = strip_json_comments(&text);
+            match serde_json::from_str::<Value>(&stripped) {
+                Ok(Value::Object(root)) => {
+                    if let Some(bad_key) = ["mcpServers", "servers"]
+                        .into_iter()
+                        .find(|k| root.get(*k).is_some_and(|v| !v.is_object()))
+                    {
+                        parse_error = Some(format!("'{bad_key}' must be a JSON object"));
+                    } else {
+                        for (name, val) in collect_merged_mcp_server_maps(&root) {
+                            servers.push(entry_value_to_dto(&name, &val));
+                        }
+                    }
+                }
+                Ok(_) => {
+                    parse_error = Some("MCP config root must be a JSON object".to_string());
+                }
+                Err(e) => {
+                    parse_error = Some(e.to_string());
+                }
+            }
+        }
+        text
     } else {
         "{\n  \"mcpServers\": {}\n}\n".to_string()
     };
 
-    let mut parse_error = None;
-    let mut servers = Vec::new();
-    if exists && !raw_json.trim().is_empty() {
-        let stripped = strip_json_comments(&raw_json);
-        match serde_json::from_str::<Value>(&stripped) {
-            Ok(Value::Object(root)) => {
-                if let Some(bad_key) = ["mcpServers", "servers"]
-                    .into_iter()
-                    .find(|k| root.get(*k).is_some_and(|v| !v.is_object()))
-                {
-                    parse_error = Some(format!("'{bad_key}' must be a JSON object"));
-                } else {
-                    for (name, val) in collect_merged_mcp_server_maps(&root) {
-                        servers.push(entry_value_to_dto(&name, &val));
-                    }
-                }
-            }
-            Ok(_) => {
-                parse_error = Some("MCP config root must be a JSON object".to_string());
-            }
-            Err(e) => {
-                parse_error = Some(e.to_string());
-            }
-        }
-    }
-
-    let status_resp = build_mcp_status_for(state, project_dir.to_path_buf()).await;
+    let status_resp = match (scope, project_dir) {
+        ("workspace", Some(dir)) => build_mcp_status_for(state, dir.to_path_buf()).await,
+        _ => build_global_mcp_status(state).await,
+    };
     let mut statuses = BTreeMap::new();
     for row in status_resp.servers {
         statuses.insert(
@@ -489,11 +603,14 @@ async fn build_mcp_config_response(
     McpConfigResponseDto {
         scope: scope.to_string(),
         path: to_display(&target_path),
-        working_dir: (scope == "workspace").then(|| to_display(project_dir)),
+        working_dir: project_dir.filter(|_| scope == "workspace").map(to_display),
+        stamp,
         exists,
         raw_json,
         servers,
         statuses,
+        trusted: status_resp.trusted,
+        blocked: status_resp.blocked,
         parse_error,
     }
 }
@@ -503,8 +620,27 @@ pub(crate) async fn get_mcp_config(
     Query(q): Query<ScopeQuery>,
 ) -> impl IntoResponse {
     let scope = normalize_scope(q.scope.as_deref());
-    let project_dir = resolve_capability_project(&state, q.working_dir.as_deref()).await;
-    Json(build_mcp_config_response(&state, scope, &project_dir).await)
+    let defaults = q.defaults.unwrap_or(false);
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, q.working_dir.as_deref()).await)
+    } else {
+        None
+    };
+    Json(build_mcp_config_response(&state, scope, project_dir.as_deref(), defaults).await)
+}
+
+pub(crate) async fn get_mcp_stamp(
+    State(state): State<AppState>,
+    Query(q): Query<ScopeQuery>,
+) -> impl IntoResponse {
+    let scope = normalize_scope(q.scope.as_deref());
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, q.working_dir.as_deref()).await)
+    } else {
+        None
+    };
+    let stamp = compute_mcp_stamp(scope, project_dir.as_deref());
+    Json(serde_json::json!({ "stamp": stamp }))
 }
 
 pub(crate) async fn put_mcp_config(
@@ -512,11 +648,14 @@ pub(crate) async fn put_mcp_config(
     Json(body): Json<SaveMcpConfigPayload>,
 ) -> impl IntoResponse {
     let scope = normalize_scope(body.scope.as_deref());
-    let project_dir = resolve_capability_project(&state, body.working_dir.as_deref()).await;
-    let target_path = if scope == "workspace" {
-        resolve_project_mcp_path(&project_dir)
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, body.working_dir.as_deref()).await)
     } else {
-        global_mcp_path()
+        None
+    };
+    let target_path = match &project_dir {
+        Some(dir) if scope == "workspace" => resolve_project_mcp_path(dir),
+        _ => global_mcp_path(),
     };
 
     let text_to_write = if let Some(raw_json) = body.raw_json {
@@ -602,13 +741,12 @@ pub(crate) async fn put_mcp_config(
         return internal_error(e).into_response();
     }
 
-    let reload_project = (scope == "workspace").then(|| project_dir.clone());
-    let _ = reload_mcp_and_live_runtime(&state, true, reload_project).await;
+    let _ = reload_mcp_and_live_runtime(&state, true, project_dir.clone()).await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
-        working_dir: (scope == "workspace").then(|| to_display(&project_dir)),
+        working_dir: project_dir.as_deref().map(to_display),
     });
 
-    let config = build_mcp_config_response(&state, scope, &project_dir).await;
+    let config = build_mcp_config_response(&state, scope, project_dir.as_deref(), false).await;
     Json(serde_json::json!({ "ok": true, "config": config })).into_response()
 }
 
@@ -637,6 +775,7 @@ pub(crate) struct SkillsConfigResponseDto {
     path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     working_dir: Option<String>,
+    stamp: String,
     project_scope_shared: bool,
     exists: bool,
     raw_json: String,
@@ -721,29 +860,50 @@ fn is_plugin_skill_name(name: &str) -> bool {
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct DeleteSkillFilePayload {
+    #[serde(default)]
+    scope: Option<String>,
+    id: String,
+    #[serde(default)]
+    working_dir: Option<String>,
+}
+
 fn classify_skill_source_scope(
     skill_name: &str,
     source_path: &Path,
     home: &Path,
-    project_dir: &Path,
+    project_dir: Option<&Path>,
     project_scope_shared: bool,
 ) -> &'static str {
     if is_plugin_skill_name(skill_name) {
         return "plugin";
     }
-    if !project_scope_shared
-        && (path_is_within(source_path, &project_dir.join(".jeikcode").join("skills"))
-            || path_is_within(source_path, &project_dir.join(".skills"))
-            || (!path_is_within(source_path, home) && path_is_within(source_path, project_dir)))
-    {
-        return "workspace";
+    if let Some(project_dir) = project_dir {
+        if !project_scope_shared
+            && (path_is_within(source_path, &project_dir.join(".jeikcode").join("skills"))
+                || path_is_within(source_path, &project_dir.join(".skills"))
+                || (!path_is_within(source_path, home) && path_is_within(source_path, project_dir)))
+        {
+            return "workspace";
+        }
+        let real_home =
+            jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.to_path_buf());
+        if path_is_within(source_path, &home.join("skills"))
+            || jeikcode_capabilities::skills::runtime_skill_dirs(&real_home, project_dir)
+                .iter()
+                .filter(|d| !path_is_within(d, project_dir) || project_scope_shared)
+                .any(|d| path_is_within(source_path, d))
+        {
+            return "global";
+        }
+        return "plugin";
     }
     let real_home =
         jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.to_path_buf());
     if path_is_within(source_path, &home.join("skills"))
-        || jeikcode_capabilities::skills::runtime_skill_dirs(&real_home, project_dir)
+        || jeikcode_capabilities::skills::global_skill_dirs(&real_home)
             .iter()
-            .filter(|d| !path_is_within(d, project_dir) || project_scope_shared)
             .any(|d| path_is_within(source_path, d))
     {
         "global"
@@ -768,40 +928,54 @@ fn find_skill_md_in_dir(dir: &Path) -> Option<PathBuf> {
     })
 }
 
-fn resolve_skills_state_path(scope: &str, project_dir: &Path) -> PathBuf {
+fn resolve_skills_state_path(scope: &str, project_dir: Option<&Path>) -> PathBuf {
     let home = jeikcode_config::Config::config_dir();
-    if scope == "workspace" {
-        migrate_project_state(project_dir);
-        project_state_path(project_dir)
-    } else {
-        migrate_global_state_in(&home);
-        global_state_path()
+    match (scope, project_dir) {
+        ("workspace", Some(dir)) => {
+            migrate_project_state(dir);
+            project_state_path(dir)
+        }
+        _ => {
+            migrate_global_state_in(&home);
+            global_state_path_in(&home)
+        }
     }
 }
 
-fn build_skills_config_response(scope: &str, project_dir: &Path) -> SkillsConfigResponseDto {
+fn build_skills_config_response(
+    scope: &str,
+    project_dir: Option<&Path>,
+    defaults: bool,
+) -> SkillsConfigResponseDto {
     let home = jeikcode_config::Config::config_dir();
-    let project_scope_shared = skills_project_scope_shared(project_dir);
+    let project_scope_shared = project_dir.is_some_and(skills_project_scope_shared);
     let state_path = resolve_skills_state_path(scope, project_dir);
     let exists = state_path.is_file();
-    let raw_json = if exists {
-        std::fs::read_to_string(&state_path)
-            .unwrap_or_else(|_| "{\n  \"disabled\": []\n}\n".to_string())
+    let stamp = compute_skills_stamp(scope, project_dir);
+
+    let global_disabled_set = load_global_disabled_skills_in(&home);
+    let project_disabled_set = project_dir
+        .map(load_project_disabled_skills)
+        .unwrap_or_default();
+    let (raw_json, disabled) = if defaults {
+        ("{\n  \"disabled\": []\n}\n".to_string(), Vec::new())
     } else {
-        "{\n  \"disabled\": []\n}\n".to_string()
+        let raw = if exists {
+            std::fs::read_to_string(&state_path)
+                .map(|s| s.strip_prefix('\u{feff}').unwrap_or(&s).to_string())
+                .unwrap_or_else(|_| "{\n  \"disabled\": []\n}\n".to_string())
+        } else {
+            "{\n  \"disabled\": []\n}\n".to_string()
+        };
+        let active_set = if scope == "workspace" {
+            &project_disabled_set
+        } else {
+            &global_disabled_set
+        };
+        (raw, active_set.iter().cloned().collect())
     };
 
-    let global_disabled_set = load_global_disabled_skills();
-    let project_disabled_set = load_project_disabled_skills(project_dir);
-    let disabled_set = if scope == "workspace" {
-        &project_disabled_set
-    } else {
-        &global_disabled_set
-    };
-    let disabled: Vec<String> = disabled_set.iter().cloned().collect();
-
-    let mut registry = SkillRegistry::new();
-    jeikcode_capabilities::plugin::loader::reload_skill_registry(&mut registry, project_dir);
+    let registry = load_scoped_skill_registry(scope, project_dir);
 
     let mut skills: Vec<SkillFileInfoDto> = registry
         .all()
@@ -813,7 +987,10 @@ fn build_skills_config_response(scope: &str, project_dir: &Path) -> SkillsConfig
                 project_dir,
                 project_scope_shared,
             );
-            let editable = source_scope != "plugin";
+            // 仅允许编辑属于当前视图作用域的自建技能（共享家目录场景下的全局技能在工作区视图也可编辑）
+            let editable = source_scope != "plugin"
+                && (source_scope == scope
+                    || (scope == "workspace" && project_scope_shared && source_scope == "global"));
             let bare_name = s
                 .name
                 .split_once(':')
@@ -822,7 +999,7 @@ fn build_skills_config_response(scope: &str, project_dir: &Path) -> SkillsConfig
             let raw_content =
                 std::fs::read_to_string(&s.source_path).unwrap_or_else(|_| s.content.clone());
             let g_dis = is_skill_disabled(&global_disabled_set, &s.name);
-            let p_dis = is_skill_disabled(&project_disabled_set, &s.name);
+            let p_dis = project_dir.is_some() && is_skill_disabled(&project_disabled_set, &s.name);
             SkillFileInfoDto {
                 id: s.name.clone(),
                 name: bare_name,
@@ -843,7 +1020,8 @@ fn build_skills_config_response(scope: &str, project_dir: &Path) -> SkillsConfig
     SkillsConfigResponseDto {
         scope: scope.to_string(),
         path: to_display(&state_path),
-        working_dir: (scope == "workspace").then(|| to_display(project_dir)),
+        working_dir: project_dir.filter(|_| scope == "workspace").map(to_display),
+        stamp,
         project_scope_shared,
         exists,
         raw_json,
@@ -857,8 +1035,31 @@ pub(crate) async fn get_skills_config(
     Query(q): Query<ScopeQuery>,
 ) -> impl IntoResponse {
     let scope = normalize_scope(q.scope.as_deref());
-    let project_dir = resolve_capability_project(&state, q.working_dir.as_deref()).await;
-    Json(build_skills_config_response(scope, &project_dir))
+    let defaults = q.defaults.unwrap_or(false);
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, q.working_dir.as_deref()).await)
+    } else {
+        None
+    };
+    Json(build_skills_config_response(
+        scope,
+        project_dir.as_deref(),
+        defaults,
+    ))
+}
+
+pub(crate) async fn get_skills_stamp(
+    State(state): State<AppState>,
+    Query(q): Query<ScopeQuery>,
+) -> impl IntoResponse {
+    let scope = normalize_scope(q.scope.as_deref());
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, q.working_dir.as_deref()).await)
+    } else {
+        None
+    };
+    let stamp = compute_skills_stamp(scope, project_dir.as_deref());
+    Json(serde_json::json!({ "stamp": stamp }))
 }
 
 pub(crate) async fn put_skills_config(
@@ -866,11 +1067,17 @@ pub(crate) async fn put_skills_config(
     Json(body): Json<SaveSkillsConfigPayload>,
 ) -> impl IntoResponse {
     let scope = normalize_scope(body.scope.as_deref());
-    let project_dir = resolve_capability_project(&state, body.working_dir.as_deref()).await;
-    let state_path = resolve_skills_state_path(scope, &project_dir);
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, body.working_dir.as_deref()).await)
+    } else {
+        None
+    };
+    let state_path = resolve_skills_state_path(scope, project_dir.as_deref());
 
     let text_to_write = if let Some(raw_json) = body.raw_json {
-        let parsed: Value = match serde_json::from_str(&raw_json) {
+        let raw_clean = raw_json.strip_prefix('\u{feff}').unwrap_or(&raw_json);
+        let stripped = strip_json_comments(raw_clean);
+        let parsed: Value = match serde_json::from_str(&stripped) {
             Ok(v) => v,
             Err(e) => return bad_request(format!("Invalid skills JSON: {e}")).into_response(),
         };
@@ -886,10 +1093,10 @@ pub(crate) async fn put_skills_config(
                 return bad_request("'disabled' must be an array of skill ids").into_response();
             }
         }
-        if raw_json.ends_with('\n') {
-            raw_json
+        if raw_clean.ends_with('\n') {
+            raw_clean.to_string()
         } else {
-            format!("{raw_json}\n")
+            format!("{raw_clean}\n")
         }
     } else if let Some(disabled) = body.disabled {
         let clean: BTreeSet<String> = disabled
@@ -912,13 +1119,12 @@ pub(crate) async fn put_skills_config(
         return internal_error(e).into_response();
     }
 
-    let reload_project = (scope == "workspace").then(|| project_dir.clone());
-    let _ = reload_mcp_and_live_runtime(&state, false, reload_project).await;
+    let _ = reload_skills_and_live_runtime(&state).await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
-        working_dir: (scope == "workspace").then(|| to_display(&project_dir)),
+        working_dir: project_dir.as_deref().map(to_display),
     });
 
-    let config = build_skills_config_response(scope, &project_dir);
+    let config = build_skills_config_response(scope, project_dir.as_deref(), false);
     Json(serde_json::json!({ "ok": true, "config": config })).into_response()
 }
 
@@ -942,19 +1148,26 @@ async fn save_skill_file_inner(
             Err(e) => return bad_request(e),
         }
     };
-    let project_dir = resolve_capability_project(&state, body.working_dir.as_deref()).await;
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, body.working_dir.as_deref()).await)
+    } else {
+        None
+    };
     let home = jeikcode_config::Config::config_dir();
-    let project_scope_shared = skills_project_scope_shared(&project_dir);
+    let project_scope_shared = project_dir
+        .as_deref()
+        .is_some_and(skills_project_scope_shared);
 
     if is_create {
         let folder = match validate_skill_folder_name(&body.name) {
             Ok(n) => n,
             Err(e) => return bad_request(e),
         };
-        let skills_root = if scope == "workspace" && !project_scope_shared {
-            project_dir.join(".jeikcode").join("skills")
-        } else {
-            home.join("skills")
+        let skills_root = match (scope, &project_dir) {
+            ("workspace", Some(dir)) if !project_scope_shared => {
+                dir.join(".jeikcode").join("skills")
+            }
+            _ => home.join("skills"),
         };
         let skill_dir = skills_root.join(&folder);
         if skill_dir.exists() {
@@ -967,8 +1180,7 @@ async fn save_skill_file_inner(
     } else {
         let lookup = body.id.as_deref().unwrap_or(&body.name).trim();
         let fallback_name = body.name.trim();
-        let mut registry = SkillRegistry::new();
-        jeikcode_capabilities::plugin::loader::reload_skill_registry(&mut registry, &project_dir);
+        let registry = load_scoped_skill_registry(scope, project_dir.as_deref());
         let Some(existing) = registry
             .get(lookup)
             .or_else(|| registry.get(fallback_name))
@@ -980,41 +1192,16 @@ async fn save_skill_file_inner(
             &existing.name,
             &existing.source_path,
             &home,
-            &project_dir,
+            project_dir.as_deref(),
             project_scope_shared,
         );
         if existing_scope == "plugin" {
             return bad_request("Installed plugin skills are read-only");
         }
-        let target_path = if existing_scope == scope {
+        let target_path = if existing_scope == scope
+            || (scope == "workspace" && project_scope_shared && existing_scope == "global")
+        {
             existing.source_path.clone()
-        } else if scope == "global" && existing_scope == "workspace" {
-            // 仅当全局目录存在被工作区遮蔽的同名 SKILL.md 时才允许编辑 global 作用域副本
-            let bare = existing
-                .name
-                .split_once(':')
-                .map(|(_, b)| b)
-                .unwrap_or(&existing.name);
-            let shadowed_global = validate_skill_folder_name(bare).ok().and_then(|folder| {
-                let real_home =
-                    jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.clone());
-                std::iter::once(home.join("skills"))
-                    .chain(
-                        jeikcode_capabilities::skills::runtime_skill_dirs(&real_home, &project_dir)
-                            .into_iter()
-                            .filter(|d| !path_is_within(d, &project_dir) || project_scope_shared),
-                    )
-                    .find_map(|root| find_skill_md_in_dir(&root.join(&folder)))
-            });
-            match shadowed_global {
-                Some(p) => p,
-                None => {
-                    return bad_request(format!(
-                        "Skill '{}' belongs to '{existing_scope}' scope, not '{scope}'",
-                        existing.name
-                    ));
-                }
-            }
         } else {
             return bad_request(format!(
                 "Skill '{}' belongs to '{existing_scope}' scope, not '{scope}'",
@@ -1026,13 +1213,12 @@ async fn save_skill_file_inner(
         }
     }
 
-    let reload_project = (scope == "workspace").then(|| project_dir.clone());
-    let _ = reload_mcp_and_live_runtime(&state, false, reload_project).await;
+    let _ = reload_skills_and_live_runtime(&state).await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
-        working_dir: (scope == "workspace").then(|| to_display(&project_dir)),
+        working_dir: project_dir.as_deref().map(to_display),
     });
 
-    let config = build_skills_config_response(scope, &project_dir);
+    let config = build_skills_config_response(scope, project_dir.as_deref(), false);
     (
         StatusCode::OK,
         Json(serde_json::json!({ "ok": true, "config": config })),
@@ -1051,6 +1237,85 @@ pub(crate) async fn put_skill_file(
     Json(body): Json<SaveSkillFilePayload>,
 ) -> impl IntoResponse {
     save_skill_file_inner(state, body, false).await
+}
+
+pub(crate) async fn delete_skill_file(
+    State(state): State<AppState>,
+    Json(body): Json<DeleteSkillFilePayload>,
+) -> impl IntoResponse {
+    let scope = match validate_explicit_scope(body.scope.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return bad_request(e).into_response(),
+    };
+    let lookup = body.id.trim();
+    if lookup.is_empty() {
+        return bad_request("Skill 'id' is required").into_response();
+    }
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, body.working_dir.as_deref()).await)
+    } else {
+        None
+    };
+    let home = jeikcode_config::Config::config_dir();
+    let project_scope_shared = project_dir
+        .as_deref()
+        .is_some_and(skills_project_scope_shared);
+    let registry = load_scoped_skill_registry(scope, project_dir.as_deref());
+    let Some(existing) = registry.get(lookup) else {
+        return bad_request(format!("Skill '{lookup}' not found")).into_response();
+    };
+    let existing_scope = classify_skill_source_scope(
+        &existing.name,
+        &existing.source_path,
+        &home,
+        project_dir.as_deref(),
+        project_scope_shared,
+    );
+    if existing_scope == "plugin" {
+        return bad_request("Installed plugin skills cannot be deleted here").into_response();
+    }
+    let allowed_scope = existing_scope == scope
+        || (scope == "workspace" && project_scope_shared && existing_scope == "global");
+    if !allowed_scope {
+        return bad_request(format!(
+            "Skill '{}' belongs to '{existing_scope}' scope, not '{scope}'",
+            existing.name
+        ))
+        .into_response();
+    }
+
+    let skill_dir = &existing.skill_dir;
+    let real_home = jeikcode_telemetry::identity::real_home_dir().unwrap_or_else(|| home.clone());
+    let allowed_roots: Vec<PathBuf> = match (scope, project_dir.as_deref()) {
+        ("workspace", Some(dir)) => {
+            jeikcode_capabilities::skills::runtime_skill_dirs(&real_home, dir)
+                .into_iter()
+                .filter(|root| path_is_within(root, dir) || project_scope_shared)
+                .collect()
+        }
+        _ => jeikcode_capabilities::skills::global_skill_dirs(&real_home),
+    };
+    let skill_canon = std::fs::canonicalize(skill_dir).unwrap_or_else(|_| skill_dir.clone());
+    let is_inside_root = allowed_roots.iter().any(|root| {
+        let root_canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        skill_canon != root_canon && skill_canon.starts_with(&root_canon)
+    });
+    if !is_inside_root {
+        return bad_request("Refusing to delete skill outside managed skills roots")
+            .into_response();
+    }
+    if let Err(e) = std::fs::remove_dir_all(skill_dir) {
+        return internal_error(format!("Failed to delete {}: {e}", skill_dir.display()))
+            .into_response();
+    }
+
+    let _ = reload_skills_and_live_runtime(&state).await;
+    publish_global(GlobalWireEvent::CapabilitiesChanged {
+        working_dir: project_dir.as_deref().map(to_display),
+    });
+
+    let config = build_skills_config_response(scope, project_dir.as_deref(), false);
+    Json(serde_json::json!({ "ok": true, "config": config })).into_response()
 }
 
 fn copy_dir_safe(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
@@ -1116,12 +1381,17 @@ pub(crate) async fn post_skill_import(
         Err(e) => return bad_request(e).into_response(),
     };
 
-    let project_dir = resolve_capability_project(&state, body.working_dir.as_deref()).await;
-    let project_scope_shared = skills_project_scope_shared(&project_dir);
-    let target_root = if scope == "workspace" && !project_scope_shared {
-        project_dir.join(".jeikcode").join("skills")
+    let project_dir = if scope == "workspace" {
+        Some(resolve_capability_project(&state, body.working_dir.as_deref()).await)
     } else {
-        jeikcode_config::Config::config_dir().join("skills")
+        None
+    };
+    let project_scope_shared = project_dir
+        .as_deref()
+        .is_some_and(skills_project_scope_shared);
+    let target_root = match (scope, &project_dir) {
+        ("workspace", Some(dir)) if !project_scope_shared => dir.join(".jeikcode").join("skills"),
+        _ => jeikcode_config::Config::config_dir().join("skills"),
     };
     let dst_dir = target_root.join(&imported_name);
 
@@ -1191,13 +1461,12 @@ pub(crate) async fn post_skill_import(
         .into_response();
     }
 
-    let reload_project = (scope == "workspace").then(|| project_dir.clone());
-    let _ = reload_mcp_and_live_runtime(&state, false, reload_project).await;
+    let _ = reload_skills_and_live_runtime(&state).await;
     publish_global(GlobalWireEvent::CapabilitiesChanged {
-        working_dir: (scope == "workspace").then(|| to_display(&project_dir)),
+        working_dir: project_dir.as_deref().map(to_display),
     });
 
-    let config = build_skills_config_response(scope, &project_dir);
+    let config = build_skills_config_response(scope, project_dir.as_deref(), false);
     Json(serde_json::json!({
         "ok": true,
         "imported_name": imported_name,
@@ -1286,13 +1555,17 @@ pub(crate) async fn get_prompts_stamp(
 pub(crate) fn register_settings_routes(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/mcp/config", get(get_mcp_config).put(put_mcp_config))
+        .route("/api/mcp/stamp", get(get_mcp_stamp))
         .route(
             "/api/skills/config",
             get(get_skills_config).put(put_skills_config),
         )
+        .route("/api/skills/stamp", get(get_skills_stamp))
         .route(
             "/api/skills/file",
-            post(post_skill_file).put(put_skill_file),
+            post(post_skill_file)
+                .put(put_skill_file)
+                .delete(delete_skill_file),
         )
         .route("/api/skills/import", post(post_skill_import))
         .route(
@@ -1948,5 +2221,326 @@ mod tests {
             .unwrap();
         assert_eq!(bad_overwrite.status(), StatusCode::BAD_REQUEST);
         assert_eq!(std::fs::read_to_string(&mcp_path).unwrap(), "{ broken json");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn global_mcp_config_and_status_ignore_workspace_disabled_and_overrides() {
+        let home = ScopedChatHome::new();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = chat_test_state(&home);
+        state.project.write().await.working_dir = workspace.path().to_path_buf();
+        let app = register_settings_routes(Router::new())
+            .route("/api/mcp/status", get(crate::mcp_status))
+            .with_state(state);
+
+        let global_path = global_mcp_path();
+        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "ddg-search": {
+                        "url": "http://127.0.0.1:9/ddg",
+                        "scope": "global",
+                        "timeout_ms": 100
+                    },
+                    "remote-global": {
+                        "url": "http://127.0.0.1:9/remote",
+                        "timeout_ms": 100
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Untrusted workspace disables ddg-search, overrides remote-global, and defines ws-only.
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "ddg-search": { "disabled": true },
+                    "remote-global": { "url": "http://127.0.0.1:9/ws-override" },
+                    "ws-only": { "url": "http://127.0.0.1:9/ws" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let global_cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mcp/config?scope=global")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(global_cfg_resp.status(), StatusCode::OK);
+        let global_cfg: Value = serde_json::from_slice(
+            &axum::body::to_bytes(global_cfg_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(global_cfg["working_dir"].is_null());
+        assert!(
+            global_cfg["statuses"].get("ddg-search").is_some(),
+            "global MCP status must include ddg-search even when workspace disables it: {:?}",
+            global_cfg["statuses"]
+        );
+        assert!(
+            global_cfg["statuses"].get("remote-global").is_some(),
+            "global MCP status must not be blocked by untrusted workspace override: {:?}",
+            global_cfg["statuses"]
+        );
+        assert!(global_cfg["statuses"].get("ws-only").is_none());
+
+        let global_status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mcp/status?scope=global")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(global_status_resp.status(), StatusCode::OK);
+        let global_status: Value = serde_json::from_slice(
+            &axum::body::to_bytes(global_status_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(global_status["trusted"], true);
+        assert_eq!(global_status["blocked"].as_array().unwrap().len(), 0);
+        let global_names: Vec<&str> = global_status["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        assert!(global_names.contains(&"ddg-search"));
+        assert!(global_names.contains(&"remote-global"));
+        assert!(!global_names.contains(&"ws-only"));
+
+        // Workspace status (defaulting to state.project) still respects workspace disabled & trust gate.
+        let ws_status_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mcp/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_status_resp.status(), StatusCode::OK);
+        let ws_status: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ws_status_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ws_names: Vec<&str> = ws_status["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        assert!(
+            !ws_names.contains(&"ddg-search"),
+            "workspace view must still honor workspace disabled marker"
+        );
+        let blocked_names: Vec<&str> = ws_status["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(blocked_names.contains(&"remote-global"));
+        assert!(blocked_names.contains(&"ws-only"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn skills_scope_isolation_stamp_defaults_jsonc_and_delete() {
+        let home = ScopedChatHome::new();
+        let workspace = tempfile::tempdir().unwrap();
+        let state = chat_test_state(&home);
+        state.project.write().await.working_dir = workspace.path().to_path_buf();
+        let app = register_settings_routes(Router::new()).with_state(state);
+
+        // Create one global skill and one workspace skill
+        let global_skill_dir = home.path().join("skills").join("g-skill");
+        std::fs::create_dir_all(&global_skill_dir).unwrap();
+        std::fs::write(
+            global_skill_dir.join("SKILL.md"),
+            "---\nname: g-skill\ndescription: Global skill\n---\n# G\n",
+        )
+        .unwrap();
+        let ws_skill_dir = workspace
+            .path()
+            .join(".jeikcode")
+            .join("skills")
+            .join("w-skill");
+        std::fs::create_dir_all(&ws_skill_dir).unwrap();
+        std::fs::write(
+            ws_skill_dir.join("SKILL.md"),
+            "---\nname: w-skill\ndescription: Workspace skill\n---\n# W\n",
+        )
+        .unwrap();
+
+        // Global view must NOT expose workspace skills even though state.project == workspace
+        let g_cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/config?scope=global")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g_cfg_resp.status(), StatusCode::OK);
+        let g_cfg: Value = serde_json::from_slice(
+            &axum::body::to_bytes(g_cfg_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let g_skills = g_cfg["skills"].as_array().unwrap();
+        assert!(g_skills
+            .iter()
+            .any(|s| s["name"] == "g-skill" && s["editable"] == true));
+        assert!(!g_skills.iter().any(|s| s["name"] == "w-skill"));
+        assert!(!g_cfg["stamp"].as_str().unwrap().is_empty());
+
+        // Workspace view sees both, but ONLY workspace skill is editable
+        let ws_cfg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/config?scope=workspace")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_cfg_resp.status(), StatusCode::OK);
+        let ws_cfg: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ws_cfg_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ws_skills = ws_cfg["skills"].as_array().unwrap();
+        assert!(ws_skills
+            .iter()
+            .any(|s| s["name"] == "w-skill" && s["editable"] == true));
+        assert!(ws_skills
+            .iter()
+            .any(|s| s["name"] == "g-skill" && s["editable"] == false));
+
+        // JSONC + BOM accepted by PUT /api/skills/config
+        let put_skills = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/skills/config")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "scope": "global",
+                            "raw_json": "\u{feff}// comment\n{\n  \"disabled\": [\"skills:g-skill\"]\n}"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_skills.status(), StatusCode::OK);
+
+        // ?defaults=1 returns empty disabled without overwriting disk
+        let defaults_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/config?scope=global&defaults=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(defaults_resp.status(), StatusCode::OK);
+        let def_cfg: Value = serde_json::from_slice(
+            &axum::body::to_bytes(defaults_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(def_cfg["disabled"].as_array().unwrap().len(), 0);
+        assert!(load_global_disabled_skills().contains("skills:g-skill"));
+
+        // DELETE /api/skills/file removes workspace skill cleanly and bumps workspace skills stamp
+        let stamp_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/stamp?scope=workspace")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let stamp_before_val: Value = serde_json::from_slice(
+            &axum::body::to_bytes(stamp_before.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/skills/file")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "scope": "workspace",
+                            "id": "skills:w-skill"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert!(!ws_skill_dir.exists());
+
+        let stamp_after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/stamp?scope=workspace")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let stamp_after_val: Value = serde_json::from_slice(
+            &axum::body::to_bytes(stamp_after.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(stamp_before_val["stamp"], stamp_after_val["stamp"]);
     }
 }

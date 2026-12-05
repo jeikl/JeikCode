@@ -1,15 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
-import { emitGlobalEvent, onGlobalEvent } from '../lib/globalEvents';
+import { onGlobalEvent } from '../lib/globalEvents';
 import {
+  deleteSkillFile,
   getMcpConfig,
+  getMcpStamp,
+  getMcpStatus,
   saveMcpConfig,
   getSkillsConfig,
+  getSkillsStamp,
   saveSkillsConfig,
   saveSkillMarkdown,
   importSkillPackage,
   openFileWithOs,
   pickDirectoryWithFallback,
+  postLiveMcpTrust,
   postMcpReload,
   revealInFileExplorer,
   revealInFileExplorerWithFallback,
@@ -22,6 +27,14 @@ import {
 } from '../api';
 import { stripJsonComments } from '../lib/codeHighlight';
 import { isLoopbackHost, toWorkspaceDisplayPath } from '../lib/displayPath';
+import {
+  hasConnectingMcpServer,
+  isSkillDisabledId,
+  normalizeCapabilityDir,
+  toMcpStatusMap,
+  toggleSkillDisabledList,
+} from '../lib/capabilityState';
+import { createActiveStampWatcher } from '../lib/promptsSync';
 import {
   loadSettingsUiState,
   patchSettingsUiState,
@@ -171,7 +184,9 @@ function parseJsoncToServers(raw: string): { servers: McpServerConfigEntry[]; er
     const servers: McpServerConfigEntry[] = [];
     for (const [name, entry] of Object.entries<any>(map)) {
       if (!entry || typeof entry !== 'object') continue;
-      const isHttp = Boolean(entry.url && !entry.command);
+      // 与 Rust `entry_value_to_dto` 对齐：只要定义了 command（包括空串），仍判定为 stdio。
+      const hasCommand = typeof entry.command === 'string';
+      const isHttp = Boolean(entry.url && !hasCommand);
       const extra: Record<string, unknown> = {};
       for (const [ek, ev] of Object.entries(entry)) {
         if (!KNOWN_MCP_KEYS.has(ek)) extra[ek] = ev;
@@ -285,9 +300,14 @@ function KeyValueEditor({
 export interface McpSkillsSettingsPaneProps {
   projects: ProjectInfo[];
   currentCwd: string;
+  onRegisterDirtyCheck?: (fn: () => boolean) => void;
 }
 
-export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSettingsPaneProps) {
+export function McpSkillsSettingsPane({
+  projects,
+  currentCwd,
+  onRegisterDirtyCheck,
+}: McpSkillsSettingsPaneProps) {
   const t = useT();
   const initialUi = useMemo(() => loadSettingsUiState().mcpSkills || {}, []);
   const [subKind, setSubKind] = useState<SubKind>(() =>
@@ -340,6 +360,18 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
   const [hasLoaded, setHasLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
+  const [resettingDefaults, setResettingDefaults] = useState(false);
+  const [trusting, setTrusting] = useState(false);
+  const [undoSnapshot, setUndoSnapshot] = useState<{
+    subKind: SubKind;
+    mcpServers?: McpServerConfigEntry[];
+    mcpRawJson?: string;
+    mcpDirty?: boolean;
+    skillsDisabled?: string[];
+    skillsRawJson?: string;
+    skillsDirty?: boolean;
+  } | null>(null);
+  const [pendingDeleteSkill, setPendingDeleteSkill] = useState<SkillFileInfo | null>(null);
   const [mcpSearch, setMcpSearch] = useState('');
   const [skillsSearch, setSkillsSearch] = useState('');
   const [pickingSkillDir, setPickingSkillDir] = useState(false);
@@ -348,15 +380,31 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
   const [pendingSwitchAction, setPendingSwitchAction] = useState<(() => void) | null>(null);
   const skillPickPendingRef = useRef(false);
   const loadSeqRef = useRef(0);
+  const mcpPollAttemptsRef = useRef(0);
+  const baselineStampRef = useRef('');
+  const pendingDiskStampRef = useRef('');
+  const savingRef = useRef(false);
   const dirtyRef = useRef(false);
-  const ignoreSelfCapUntilRef = useRef(0);
   const ctrlSaveActionRef = useRef<(target: EventTarget | null) => void>(() => {});
 
-  const isDirty = subKind === 'mcp' ? mcpDirty : skillsDirty;
+  const editingSkillDirty = useMemo(() => {
+    if (!editingSkill) return false;
+    if (editingSkill.create) {
+      return editingSkill.content.trim().length > 0 || editingSkill.name.trim().length > 0;
+    }
+    const orig = (skillsData?.skills || []).find((s) => s.id === editingSkill.id);
+    return Boolean(orig && editingSkill.content !== orig.content);
+  }, [editingSkill, skillsData]);
+
+  const isDirty = subKind === 'mcp' ? mcpDirty : skillsDirty || editingSkillDirty;
 
   useEffect(() => {
     dirtyRef.current = isDirty;
   }, [isDirty]);
+
+  useEffect(() => {
+    onRegisterDirtyCheck?.(() => dirtyRef.current);
+  }, [onRegisterDirtyCheck]);
 
   const confirmSwitch = (action: () => void) => {
     if (!dirtyRef.current) {
@@ -399,10 +447,14 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
 
   const loadData = async () => {
     const reqSeq = ++loadSeqRef.current;
+    baselineStampRef.current = '';
+    pendingDiskStampRef.current = '';
     setLoading(true);
     setEditingSkill(null);
+    setUndoSnapshot(null);
     // 切换作用域/工作区时清空旧路径，避免短暂出现新工作区名称配旧文件路径的错位
     if (subKind === 'mcp') {
+      mcpPollAttemptsRef.current = 0;
       setMcpData(null);
       setMcpServers([]);
     } else {
@@ -413,6 +465,7 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
       if (subKind === 'mcp') {
         const res = await getMcpConfig(scope, wd);
         if (reqSeq !== loadSeqRef.current) return;
+        baselineStampRef.current = res.stamp || '';
         setMcpData(res);
         setMcpServers(res.servers || []);
         setMcpRawJson(res.raw_json || serializeServersToJson(res.servers || []));
@@ -429,6 +482,7 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
       } else {
         const res = await getSkillsConfig(scope, wd);
         if (reqSeq !== loadSeqRef.current) return;
+        baselineStampRef.current = res.stamp || '';
         setSkillsData(res);
         setSkillsDisabled(res.disabled || []);
         setSkillsRawJson(res.raw_json || JSON.stringify({ disabled: res.disabled || [] }, null, 2) + '\n');
@@ -451,25 +505,74 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
   }, [subKind, scope, selectedCwd]);
 
   useEffect(() => {
-    const normPath = (p?: string | null) => (p || '').trim().replace(/\\/g, '/').toLowerCase();
-    return onGlobalEvent((event) => {
-      if (event.type !== 'capabilities_changed') return;
-      if (Date.now() < ignoreSelfCapUntilRef.current) return;
-      if (
-        scope === 'workspace' &&
-        event.working_dir &&
-        selectedCwd &&
-        normPath(event.working_dir) !== normPath(selectedCwd)
-      ) {
-        return;
-      }
-      if (!dirtyRef.current) {
-        void loadData();
-      } else {
-        setDiskConflict(true);
-      }
+    const wd = scope === 'workspace' ? selectedCwd : undefined;
+    const watcher = createActiveStampWatcher({
+      isVisible: () => typeof document === 'undefined' || document.visibilityState === 'visible',
+      getBaselineStamp: () => baselineStampRef.current,
+      fetchStamp: () =>
+        (subKind === 'mcp' ? getMcpStamp(scope, wd) : getSkillsStamp(scope, wd)).then((r) => r.stamp),
+      matchesEvent: (ev) => {
+        if (ev.type === 'config_reloaded') return true;
+        if (ev.type !== 'capabilities_changed') return false;
+        if (scope === 'global') {
+          return !ev.working_dir || !ev.working_dir.trim();
+        }
+        if (ev.working_dir && selectedCwd) {
+          return normalizeCapabilityDir(ev.working_dir) === normalizeCapabilityDir(selectedCwd);
+        }
+        return true;
+      },
+      onDiskStampChanged: (nextStamp) => {
+        if (savingRef.current) return;
+        if (!dirtyRef.current) {
+          void loadData();
+        } else {
+          pendingDiskStampRef.current = nextStamp;
+          setDiskConflict(true);
+        }
+      },
+      subscribeGlobalEvent: (cb) => onGlobalEvent(cb as any),
     });
+    return () => watcher.stop();
   }, [subKind, scope, selectedCwd]);
+
+  const needsMcpStatusPoll =
+    subKind === 'mcp' && hasConnectingMcpServer(mcpData?.servers || [], mcpData?.statuses);
+
+  // 若存在处于 connecting 的已启用 MCP（如首次冷启动探测或全局同步），
+  // 定时拉取轻量的 `/mcp/status` 并只局部更新指示灯，不覆盖尚未保存的表单或 JSON 编辑态。
+  useEffect(() => {
+    if (!needsMcpStatusPoll) return;
+    if (mcpPollAttemptsRef.current >= 20) return;
+    const expectedSeq = loadSeqRef.current;
+    const expectedScope = scope;
+    const expectedWd = scope === 'workspace' ? selectedCwd : undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled || expectedSeq !== loadSeqRef.current) return;
+      mcpPollAttemptsRef.current += 1;
+      try {
+        const info = await getMcpStatus(expectedWd, expectedScope);
+        if (cancelled || expectedSeq !== loadSeqRef.current) return;
+        const nextStatuses = toMcpStatusMap(info);
+        setMcpData((prev) => {
+          if (!prev || prev.scope !== expectedScope) return prev;
+          if (expectedScope === 'workspace' && prev.working_dir && expectedWd) {
+            if (normalizeCapabilityDir(prev.working_dir) !== normalizeCapabilityDir(expectedWd)) {
+              return prev;
+            }
+          }
+          return { ...prev, statuses: nextStatuses };
+        });
+      } catch {
+        // 瞬时失败交由后续周期继续重试，直至达到轮询上限
+      }
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [needsMcpStatusPoll, mcpData?.statuses, scope, selectedCwd]);
 
   const switchMcpMode = (next: EditMode) => {
     if (next === mcpMode) return;
@@ -524,12 +627,12 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
       try {
         const parsed = JSON.parse(stripJsonComments(skillsRawJson || '{}'));
         if (!Array.isArray(parsed.disabled)) {
-          showToast('"disabled" must be an array', 'error');
+          showToast(t('settings.skillsDisabledArrayInvalid'), 'error');
           return;
         }
         setSkillsDisabled(parsed.disabled.map(String));
       } catch (err: any) {
-        showToast(err?.message || 'Invalid JSON', 'error');
+        showToast(err?.message || t('settings.invalidJson'), 'error');
         return;
       }
     }
@@ -538,13 +641,26 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
 
   const toggleSkillDisabled = (skillId: string) => {
     setSkillsDisabled((prev) => {
-      const set = new Set(prev);
-      if (set.has(skillId)) set.delete(skillId);
-      else set.add(skillId);
-      const next = Array.from(set).sort();
+      const next = toggleSkillDisabledList(prev, skillId);
       setSkillsRawJson(JSON.stringify({ disabled: next }, null, 2) + '\n');
       setSkillsDirty(true);
       return next;
+    });
+  };
+
+  const handleNewSkill = () => {
+    const existing = new Set((skillsData?.skills || []).map((s) => s.name.toLowerCase()));
+    let n = 1;
+    let folder = 'my-skill';
+    while (existing.has(folder)) {
+      n++;
+      folder = `my-skill-${n}`;
+    }
+    if (skillsMode === 'json') setSkillsMode('visual');
+    setEditingSkill({
+      create: true,
+      name: folder,
+      content: `---\nname: ${folder}\ndescription: \n---\n\n# ${folder}\n`,
     });
   };
 
@@ -562,13 +678,15 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
       }
     }
     setSaving(true);
+    savingRef.current = true;
     try {
       const wd = scope === 'workspace' ? selectedCwd : undefined;
-      ignoreSelfCapUntilRef.current = Date.now() + 1200;
       if (subKind === 'mcp') {
         const payload = mcpMode === 'json' ? { raw_json: mcpRawJson } : { servers: mcpServers };
         const res = await saveMcpConfig(scope, payload, wd);
+        mcpPollAttemptsRef.current = 0;
         if (res.config) {
+          baselineStampRef.current = res.config.stamp || '';
           setMcpData(res.config);
           setMcpServers(res.config.servers || []);
           setMcpRawJson(res.config.raw_json);
@@ -578,28 +696,29 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
         const payload = skillsMode === 'json' ? { raw_json: skillsRawJson } : { disabled: skillsDisabled };
         const res = await saveSkillsConfig(scope, payload, wd);
         if (res.config) {
+          baselineStampRef.current = res.config.stamp || '';
           setSkillsData(res.config);
           setSkillsDisabled(res.config.disabled || []);
           setSkillsRawJson(res.config.raw_json);
         }
         setSkillsDirty(false);
       }
+      pendingDiskStampRef.current = '';
       setDiskConflict(false);
-      emitGlobalEvent({
-        type: 'capabilities_changed',
-        working_dir: scope === 'workspace' ? selectedCwd : null,
-      });
+      setUndoSnapshot(null);
       showToast(t('settings.savedSuccess'), 'success');
     } catch (err: any) {
       showToast(err?.message || t('settings.updateFailed'), 'error');
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
-  const handleReload = async () => {
+  const runReload = async () => {
     if (reloading) return;
     setReloading(true);
+    savingRef.current = true;
     try {
       await postMcpReload(scope === 'workspace' ? selectedCwd : undefined);
       await loadData();
@@ -607,15 +726,89 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
     } catch (err: any) {
       showToast(err?.message || t('settings.updateFailed'), 'error');
     } finally {
+      savingRef.current = false;
       setReloading(false);
+    }
+  };
+
+  const handleReload = () => {
+    confirmSwitch(() => {
+      void runReload();
+    });
+  };
+
+  const handleResetDefaults = async () => {
+    if (resettingDefaults || loading || saving) return;
+    setResettingDefaults(true);
+    try {
+      const wd = scope === 'workspace' ? selectedCwd : undefined;
+      if (subKind === 'mcp') {
+        const snapshot = {
+          subKind: 'mcp' as const,
+          mcpServers: mcpServers.map((s) => ({ ...s })),
+          mcpRawJson,
+          mcpDirty,
+        };
+        const res = await getMcpConfig(scope, wd, { defaults: true });
+        setUndoSnapshot(snapshot);
+        setMcpServers(res.servers || []);
+        setMcpRawJson(res.raw_json || '{\n  "mcpServers": {}\n}\n');
+        setMcpDirty(true);
+      } else {
+        const snapshot = {
+          subKind: 'skills' as const,
+          skillsDisabled: [...skillsDisabled],
+          skillsRawJson,
+          skillsDirty,
+        };
+        const res = await getSkillsConfig(scope, wd, { defaults: true });
+        setUndoSnapshot(snapshot);
+        setSkillsDisabled(res.disabled || []);
+        setSkillsRawJson(res.raw_json || '{\n  "disabled": []\n}\n');
+        setSkillsDirty(true);
+      }
+    } catch (err: any) {
+      showToast(err?.message || t('common.loadError'), 'error');
+    } finally {
+      setResettingDefaults(false);
+    }
+  };
+
+  const handleUndoReset = () => {
+    if (!undoSnapshot || undoSnapshot.subKind !== subKind) return;
+    if (undoSnapshot.subKind === 'mcp') {
+      setMcpServers(undoSnapshot.mcpServers || []);
+      setMcpRawJson(undoSnapshot.mcpRawJson || '{\n  "mcpServers": {}\n}\n');
+      setMcpDirty(Boolean(undoSnapshot.mcpDirty));
+    } else {
+      setSkillsDisabled(undoSnapshot.skillsDisabled || []);
+      setSkillsRawJson(undoSnapshot.skillsRawJson || '{\n  "disabled": []\n}\n');
+      setSkillsDirty(Boolean(undoSnapshot.skillsDirty));
+    }
+    setUndoSnapshot(null);
+  };
+
+  const handleTrustWorkspace = async () => {
+    if (trusting || scope !== 'workspace' || !selectedCwd) return;
+    setTrusting(true);
+    savingRef.current = true;
+    try {
+      await postLiveMcpTrust(selectedCwd);
+      await loadData();
+      showToast(t('sidebar.mcpReloaded'), 'success');
+    } catch (err: any) {
+      showToast(err?.message || t('settings.updateFailed'), 'error');
+    } finally {
+      savingRef.current = false;
+      setTrusting(false);
     }
   };
 
   const handleSaveSkillMd = async () => {
     if (!editingSkill) return;
+    savingRef.current = true;
     try {
       const wd = scope === 'workspace' ? selectedCwd : undefined;
-      ignoreSelfCapUntilRef.current = Date.now() + 1200;
       const res = await saveSkillMarkdown({
         scope,
         id: editingSkill.id,
@@ -625,42 +818,67 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
         create: editingSkill.create,
       });
       if (res.config) {
+        baselineStampRef.current = res.config.stamp || '';
         setSkillsData(res.config);
         setSkillsDisabled(res.config.disabled || []);
         setSkillsRawJson(res.config.raw_json);
       }
       setEditingSkill(null);
+      pendingDiskStampRef.current = '';
       setDiskConflict(false);
-      emitGlobalEvent({
-        type: 'capabilities_changed',
-        working_dir: scope === 'workspace' ? selectedCwd : null,
-      });
       showToast(t('settings.savedSuccess'), 'success');
     } catch (err: any) {
       showToast(err?.message || t('settings.updateFailed'), 'error');
+    } finally {
+      savingRef.current = false;
+    }
+  };
+
+  const confirmDeleteSkill = async () => {
+    if (!pendingDeleteSkill) return;
+    const target = pendingDeleteSkill;
+    setPendingDeleteSkill(null);
+    savingRef.current = true;
+    try {
+      const wd = scope === 'workspace' ? selectedCwd : undefined;
+      const res = await deleteSkillFile({ scope, id: target.id, working_dir: wd });
+      if (res.config) {
+        baselineStampRef.current = res.config.stamp || '';
+        setSkillsData(res.config);
+        setSkillsDisabled(res.config.disabled || []);
+        setSkillsRawJson(res.config.raw_json);
+      }
+      if (!editingSkill?.create && editingSkill?.id === target.id) {
+        setEditingSkill(null);
+      }
+      pendingDiskStampRef.current = '';
+      setDiskConflict(false);
+      showToast(t('settings.savedSuccess'), 'success');
+    } catch (err: any) {
+      showToast(err?.message || t('settings.updateFailed'), 'error');
+    } finally {
+      savingRef.current = false;
     }
   };
 
   const runImportSkill = async (sourceDir: string) => {
     if (!sourceDir.trim()) return;
+    savingRef.current = true;
     try {
       const wd = scope === 'workspace' ? selectedCwd : undefined;
-      ignoreSelfCapUntilRef.current = Date.now() + 1200;
       const res = await importSkillPackage({
         source_dir: sourceDir,
         scope,
         working_dir: wd,
       });
       if (res.config) {
+        baselineStampRef.current = res.config.stamp || '';
         setSkillsData(res.config);
         setSkillsDisabled(res.config.disabled || []);
         setSkillsRawJson(res.config.raw_json);
       }
+      pendingDiskStampRef.current = '';
       setDiskConflict(false);
-      emitGlobalEvent({
-        type: 'capabilities_changed',
-        working_dir: scope === 'workspace' ? selectedCwd : null,
-      });
       showToast(
         t(
           scope === 'workspace' ? 'settings.importSkillWorkspaceDone' : 'settings.importSkillDone',
@@ -670,6 +888,8 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
       );
     } catch (err: any) {
       showToast(err?.message || t('settings.updateFailed'), 'error');
+    } finally {
+      savingRef.current = false;
     }
   };
 
@@ -799,7 +1019,13 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
             <button
               type="button"
               class="editor-disk-conflict-btn"
-              onClick={() => setDiskConflict(false)}
+              onClick={() => {
+                if (pendingDiskStampRef.current) {
+                  baselineStampRef.current = pendingDiskStampRef.current;
+                  pendingDiskStampRef.current = '';
+                }
+                setDiskConflict(false);
+              }}
             >
               {t('editor.keepLocalDraft')}
             </button>
@@ -813,6 +1039,41 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
             >
               {t('editor.reloadFromDisk')}
             </button>
+          </div>
+        </div>
+      )}
+
+      {subKind === 'mcp' &&
+        scope === 'workspace' &&
+        mcpData &&
+        mcpData.trusted === false &&
+        (mcpData.blocked?.length || 0) > 0 && (
+          <div class="editor-disk-conflict" role="status">
+            <div class="editor-disk-conflict-text">
+              <span class="editor-disk-conflict-title">
+                {t('mcp.blockedUntrusted', { n: mcpData.blocked!.length })}
+              </span>
+              <span class="editor-disk-conflict-desc notranslate" translate={false}>
+                {mcpData.blocked!.join(', ')}
+              </span>
+            </div>
+            <div class="editor-disk-conflict-actions">
+              <button
+                type="button"
+                class="editor-disk-conflict-btn is-primary"
+                disabled={trusting}
+                onClick={() => void handleTrustWorkspace()}
+              >
+                {t('settings.mcpTrustWorkspace')}
+              </button>
+            </div>
+          </div>
+        )}
+
+      {subKind === 'skills' && scope === 'workspace' && skillsData?.project_scope_shared && (
+        <div class="editor-disk-conflict" role="status">
+          <div class="editor-disk-conflict-text">
+            <span class="editor-disk-conflict-desc">{t('settings.skillsSharedScopeHint')}</span>
           </div>
         </div>
       )}
@@ -1201,7 +1462,42 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
                               }}
                             />
                           </label>
+
+                          <label class="mcp-field is-compact">
+                            <span>timeout_ms</span>
+                            <input
+                              type="number"
+                              min={1000}
+                              step={1000}
+                              placeholder="30000"
+                              class="mcp-field-input is-mono is-num-ctrl"
+                              value={srv.timeout_ms ?? ''}
+                              onInput={(e) => {
+                                const raw = (e.target as HTMLInputElement).value.trim();
+                                if (!raw) {
+                                  updateMcpServers((prev) =>
+                                    prev.map((item, i) => (i === idx ? { ...item, timeout_ms: undefined } : item)),
+                                  );
+                                  return;
+                                }
+                                const parsed = Number(raw);
+                                if (Number.isFinite(parsed) && parsed > 0) {
+                                  updateMcpServers((prev) =>
+                                    prev.map((item, i) =>
+                                      i === idx ? { ...item, timeout_ms: Math.trunc(parsed) } : item,
+                                    ),
+                                  );
+                                }
+                              }}
+                            />
+                          </label>
                         </div>
+
+                        {(srv.auth !== undefined || (srv.extra && Object.keys(srv.extra).length > 0)) && (
+                          <div class="mcp-field">
+                            <span class="settings-v2-tag is-subtle">{t('settings.mcpJsonOnlyHint')}</span>
+                          </div>
+                        )}
 
                         <div class="mcp-field">
                           <span>autoApprove</span>
@@ -1339,32 +1635,65 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
               return (
                 <>
                   <div class="skills-search-row">
-                    <div class="model-config-search-box">
-                      <span class="model-config-search-icon" aria-hidden="true">
-                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
-                          <circle cx="7" cy="7" r="4.5" />
-                          <path d="M10.5 10.5L14 14" />
-                        </svg>
-                      </span>
-                      <input
-                        class="model-config-search-input"
-                        type="text"
-                        placeholder={t('settings.searchSkillsPlaceholder')}
-                        value={skillsSearch}
-                        onInput={(e) => setSkillsSearch((e.target as HTMLInputElement).value)}
-                      />
-                      {skillsSearch && (
-                        <button
-                          class="model-config-search-clear"
-                          type="button"
-                          onClick={() => setSkillsSearch('')}
-                          title={t('common.clear')}
-                          aria-label={t('common.clear')}
-                        >
-                          ×
-                        </button>
-                      )}
+                    {skillsMode === 'visual' ? (
+                      <div class="model-config-search-box">
+                        <span class="model-config-search-icon" aria-hidden="true">
+                          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+                            <circle cx="7" cy="7" r="4.5" />
+                            <path d="M10.5 10.5L14 14" />
+                          </svg>
+                        </span>
+                        <input
+                          class="model-config-search-input"
+                          type="text"
+                          placeholder={t('settings.searchSkillsPlaceholder')}
+                          value={skillsSearch}
+                          onInput={(e) => setSkillsSearch((e.target as HTMLInputElement).value)}
+                        />
+                        {skillsSearch && (
+                          <button
+                            class="model-config-search-clear"
+                            type="button"
+                            onClick={() => setSkillsSearch('')}
+                            title={t('common.clear')}
+                            aria-label={t('common.clear')}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <span class="mcp-toolbar-spacer" />
+                    )}
+                    <div class="settings-v2-seg-group">
+                      <button
+                        type="button"
+                        class={'settings-v2-seg-btn' + (skillsMode === 'visual' ? ' active' : '')}
+                        title={t('settings.visualMode')}
+                        aria-label={t('settings.visualMode')}
+                        onClick={() => switchSkillsMode('visual')}
+                      >
+                        <VisualModeGlyph />
+                      </button>
+                      <button
+                        type="button"
+                        class={'settings-v2-seg-btn' + (skillsMode === 'json' ? ' active' : '')}
+                        title="JSON"
+                        aria-label="JSON"
+                        onClick={() => switchSkillsMode('json')}
+                      >
+                        <CodeModeGlyph />
+                      </button>
                     </div>
+                    <button
+                      type="button"
+                      class="prompt-icon-btn"
+                      title={t('settings.addSkill')}
+                      aria-label={t('settings.addSkill')}
+                      onClick={handleNewSkill}
+                    >
+                      <PlusGlyph />
+                    </button>
                     <button
                       type="button"
                       class="prompt-icon-btn"
@@ -1373,9 +1702,22 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
                       aria-label={importTitle}
                       onClick={handleImportSkill}
                     >
-                      <PlusGlyph />
+                      <FolderGlyph />
                     </button>
                   </div>
+                  {skillsMode === 'json' ? (
+                    <PromptCodeEditor
+                      mode="json"
+                      value={skillsRawJson}
+                      onChange={(next) => {
+                        setSkillsRawJson(next);
+                        setSkillsDirty(true);
+                      }}
+                      minHeight={320}
+                      maxHeight={640}
+                      title={displayActivePath || 'disabled.json'}
+                    />
+                  ) : (
                   <div class="skills-config-list">
                     {allSkills.length === 0 && !loading && hasLoaded && (
                       <div class="settings-v2-empty">{t('settings.noSkillsFound')}</div>
@@ -1394,7 +1736,7 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
                       </div>
                     )}
                     {filteredSkills.map((sk: SkillFileInfo) => {
-                const isDisabledHere = skillsDisabled.includes(sk.id);
+                const isDisabledHere = isSkillDisabledId(skillsDisabled, sk.id);
                 const isExpanded = !editingSkill?.create && editingSkill?.id === sk.id;
                 const sourceLabel =
                   sk.source_scope === 'global'
@@ -1460,6 +1802,20 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
                             <EditGlyph />
                           </button>
                         )}
+                        {sk.editable && (
+                          <button
+                            type="button"
+                            class="prompt-icon-btn is-danger"
+                            title={t('settings.delete')}
+                            aria-label={t('settings.delete')}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPendingDeleteSkill(sk);
+                            }}
+                          >
+                            <TrashGlyph />
+                          </button>
+                        )}
                         <button
                           type="button"
                           role="switch"
@@ -1517,6 +1873,7 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
                 );
               })}
                   </div>
+                  )}
                 </>
               );
             })()}
@@ -1549,12 +1906,55 @@ export function McpSkillsSettingsPane({ projects, currentCwd }: McpSkillsSetting
             setPendingSwitchAction(null);
             setMcpDirty(false);
             setSkillsDirty(false);
+            setEditingSkill(null);
+            setUndoSnapshot(null);
             setDiskConflict(false);
             act();
           }}
           onClose={() => setPendingSwitchAction(null)}
         />
       )}
+      {pendingDeleteSkill && (
+        <ConfirmDialog
+          title={t('settings.delete')}
+          body={t('settings.deleteSkillConfirm', { name: pendingDeleteSkill.name })}
+          confirmLabel={t('settings.delete')}
+          cancelLabel={t('common.cancel')}
+          danger={true}
+          onConfirm={() => void confirmDeleteSkill()}
+          onClose={() => setPendingDeleteSkill(null)}
+        />
+      )}
+      <div class="prompt-footer-actions">
+        {isDirty && (
+          <button
+            type="button"
+            class="btn btn-ghost"
+            disabled={loading || saving || resettingDefaults}
+            onClick={() => confirmSwitch(() => { void loadData(); })}
+          >
+            {t('settings.discardChanges')}
+          </button>
+        )}
+        <button
+          type="button"
+          class="btn btn-ghost"
+          disabled={loading || saving || resettingDefaults}
+          onClick={handleResetDefaults}
+        >
+          {t('settings.resetPromptsDefault')}
+        </button>
+        {undoSnapshot && undoSnapshot.subKind === subKind && (
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={loading || saving || resettingDefaults}
+            onClick={handleUndoReset}
+          >
+            {t('settings.undoReset')}
+          </button>
+        )}
+      </div>
     </div>
   );
 }

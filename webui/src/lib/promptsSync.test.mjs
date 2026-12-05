@@ -21,18 +21,43 @@ function loadPromptsSync() {
   return exports;
 }
 
-const { validatePromptBlockName, createActivePromptsWatcher } = loadPromptsSync();
+const {
+  validatePromptBlockName,
+  findDuplicatePromptLabel,
+  createEditorUndoState,
+  pushEditorUndoState,
+  stepEditorUndoState,
+  createActivePromptsWatcher,
+} = loadPromptsSync();
 
 test('validatePromptBlockName accepts safe names and rejects illegal filename chars', () => {
   assert.equal(validatePromptBlockName('System Rules'), null);
   assert.equal(validatePromptBlockName('中文规则_v2'), null);
   assert.notEqual(validatePromptBlockName('   '), null);
+  assert.notEqual(validatePromptBlockName('.'), null);
+  assert.notEqual(validatePromptBlockName('Rule.'), null);
+  assert.notEqual(validatePromptBlockName('CON'), null);
+  assert.notEqual(validatePromptBlockName('nul.txt'), null);
   assert.notEqual(validatePromptBlockName('bad/name'), null);
   assert.notEqual(validatePromptBlockName('bad\\name'), null);
   assert.notEqual(validatePromptBlockName('bad:name'), null);
   assert.notEqual(validatePromptBlockName('bad*name'), null);
   assert.notEqual(validatePromptBlockName('..'), null);
   assert.notEqual(validatePromptBlockName('a'.repeat(65)), null);
+  assert.equal(findDuplicatePromptLabel(['System Rules', 'Custom', 'system rules']), 'system rules');
+  assert.equal(findDuplicatePromptLabel(['Alpha', 'Beta']), null);
+});
+
+test('editor undo/redo ring buffer steps cleanly without losing cursor state', () => {
+  let state = createEditorUndoState('init');
+  state = pushEditorUndoState(state, 'init + 1', 8, 8);
+  state = pushEditorUndoState(state, 'init + 2', 8, 8);
+  const undo1 = stepEditorUndoState(state, -1);
+  assert.equal(undo1.entry?.value, 'init + 1');
+  const undo2 = stepEditorUndoState(undo1.nextState, -1);
+  assert.equal(undo2.entry?.value, 'init');
+  const redo1 = stepEditorUndoState(undo2.nextState, 1);
+  assert.equal(redo1.entry?.value, 'init + 1');
 });
 
 test('createActivePromptsWatcher tears down timers/listeners on stop and pauses when hidden', async () => {

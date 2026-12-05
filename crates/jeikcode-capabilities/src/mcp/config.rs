@@ -287,14 +287,21 @@ pub fn load_mcp_config(project_dir: &Path) -> Result<Vec<McpServerConfig>> {
         .collect())
 }
 
+/// 仅从 `$JEIKCODE_HOME/mcp.json` 加载启用的全局配置，不与任何工作区配置合并，
+/// 也不受工作区 `.mcp.json` / `.jeikcode/mcp.json` 中 `disabled` 标记或同名覆盖影响。
+pub fn load_global_mcp_config() -> Result<Vec<McpServerConfig>> {
+    Ok(load_config_file(&global_mcp_path(), McpConfigSource::User)?
+        .into_iter()
+        .filter(|c| !c.disabled)
+        .collect())
+}
+
 /// Load enabled `scope = "global"` server configs declared in `$JEIKCODE_HOME/mcp.json`.
 pub fn load_enabled_global_scope_configs() -> Vec<McpServerConfig> {
-    let Ok(items) = load_config_file(&global_mcp_path(), McpConfigSource::User) else {
-        return Vec::new();
-    };
-    items
+    load_global_mcp_config()
+        .unwrap_or_default()
         .into_iter()
-        .filter(|c| !c.disabled && c.scope == McpScope::Global)
+        .filter(|c| c.scope == McpScope::Global)
         .collect()
 }
 
@@ -310,70 +317,7 @@ pub fn load_enabled_global_scope_configs() -> Vec<McpServerConfig> {
 /// `//` in its scheme, and `"a\"//b"` must not end the string at the escaped quote.
 ///
 /// Trailing commas remain invalid — this is comment tolerance, not full JSON5.
-pub fn strip_json_comments(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut in_string = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-
-        if in_string {
-            out.push(b);
-            // A backslash escapes the next byte, including `\"` — consume both so an
-            // escaped quote does not look like the end of the string.
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1]);
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        match b {
-            b'"' => {
-                in_string = true;
-                out.push(b);
-                i += 1;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    out.push(b' ');
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                out.extend_from_slice(b"  ");
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                        out.extend_from_slice(b"  ");
-                        i += 2;
-                        break;
-                    }
-                    // Keep newlines so line numbers in parse errors stay truthful.
-                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
-                    i += 1;
-                }
-            }
-            _ => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-
-    // Every emitted byte is either copied verbatim or an ASCII space/newline, and a
-    // multi-byte UTF-8 sequence inside a comment has ALL of its bytes replaced, so the
-    // result is still valid UTF-8. The fallback keeps this infallible rather than
-    // panicking: the caller's parse then fails on the original text.
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
-}
+pub use crate::control::strip_json_comments;
 
 /// True when `text` carries JSONC comments, i.e. rewriting it as plain JSON would
 /// silently discard something the user wrote.
@@ -1999,5 +1943,47 @@ mod capability_tests {
         std::fs::write(dir.path().join(".mcp.json"), bom_json).unwrap();
         assert!(load_all_mcp_configs(dir.path()).unwrap().is_empty());
         assert!(list_mcp_server_states(dir.path()).is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_global_mcp_config_ignores_workspace_disabled_and_overrides() {
+        let home = tempfile::tempdir().unwrap();
+        let _iso = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let workspace = tempfile::tempdir().unwrap();
+
+        std::fs::write(
+            global_mcp_path(),
+            r#"{
+              "mcpServers": {
+                "ddg-search": { "command": "npx", "args": ["-y", "ddg"], "scope": "global" },
+                "chrome-devtools": { "command": "npx", "args": ["-y", "cd"], "scope": "session" },
+                "disabled-global": { "command": "node", "disabled": true }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.path().join(".mcp.json"),
+            r#"{
+              "mcpServers": {
+                "ddg-search": { "disabled": true },
+                "workspace-only": { "command": "node" }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        // 合并后的工作区视图仍应被工作区的 disabled 屏蔽
+        let merged = load_mcp_config(workspace.path()).unwrap();
+        assert!(!merged.iter().any(|c| c.name == "ddg-search"));
+        assert!(merged.iter().any(|c| c.name == "workspace-only"));
+
+        // 纯全局视图必须不受工作区 disabled / 覆盖干扰，也不包含工作区私有项
+        let global_only = load_global_mcp_config().unwrap();
+        assert!(global_only.iter().any(|c| c.name == "ddg-search"));
+        assert!(global_only.iter().any(|c| c.name == "chrome-devtools"));
+        assert!(!global_only.iter().any(|c| c.name == "disabled-global"));
+        assert!(!global_only.iter().any(|c| c.name == "workspace-only"));
     }
 }
