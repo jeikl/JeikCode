@@ -5615,4 +5615,30 @@ mod tests {
         assert!(!sent[1].contains("\"stream_options\""));
         assert!(!sent[2].contains("\"stream_options\""));
     }
+
+    #[test]
+    fn workspace_migrated_reminder_survives_model_history_as_discrete_chat_user_message() {
+        let mut convo = jeikcode_kernel::message::Conversation::new();
+        convo.push(Message::system("sys"));
+        convo.push(Message::user("first"));
+        convo.push(Message::assistant("reply", Vec::new()));
+        let mut migrated = Message::synthetic_user(
+            "<system-reminder>\nThe user has switched this session to a new working directory.\n</system-reminder>",
+        );
+        migrated.internal_origin =
+            Some(jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN.to_string());
+        convo.push(migrated);
+        convo.push(Message::user("next"));
+
+        let wire = convo.model_history();
+        let out = format_messages(&wire, ReasoningPolicy::Exclude, true, false);
+        let n = out.len();
+        assert!(n >= 2);
+        assert_eq!(out[n - 2]["role"], json!("user"));
+        assert!(out[n - 2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("switched this session to a new working directory"));
+        assert_eq!(out[n - 1], json!({ "role": "user", "content": "next" }));
+    }
 }

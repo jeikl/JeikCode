@@ -2,8 +2,8 @@
 //!
 //! - **GLOBAL tier** (`~/.jeikcode/preferences/AGENTS.md` → `~/.jeikcode/preferences/JEIKCODE.md`) renders as an
 //!   independent `<user_preferences>` block (cross-project personal preferences).
-//! - **PROJECT tier** (`AGENTS.md` / `.jeikcode.md` / `JEIKCODE.md` / `CLAUDE.md` /
-//!   `claude.md`, first match wins) plus the additive knowledge packs renders as an
+//! - **PROJECT tier** (`AGENTS.md` / `.jeikcode.md` / `JEIKCODE.md` / `CLAUDE.md`,
+//!   case-insensitive across all platforms, first match wins) plus the additive knowledge packs renders as an
 //!   independent `<project_instructions>` block.
 //!
 //! Both blocks are pure (paths in, string out) so they are testable without touching the
@@ -23,7 +23,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use jeikcode_config::config::instructions::{GLOBAL_INSTRUCTION_FILES, PROJECT_INSTRUCTION_FILES};
+use jeikcode_config::config::instructions::{
+    migrate_legacy_global_instruction_files, resolve_case_insensitive_files,
+    GLOBAL_INSTRUCTION_FILES, PROJECT_INSTRUCTION_FILES,
+};
 
 // Project-tier file-name precedence lives in `jeikcode-config` (`PROJECT_INSTRUCTION_FILES`)
 // as the SINGLE source of truth, shared with the `/status` display loader so the two tables
@@ -106,27 +109,27 @@ pub fn render_user_preferences(home: &Path) -> Option<String> {
     // Prefer AGENTS.md (open standard); fall back to the JeikCode-native name. The order
     // comes from `jeikcode-config` (single source of truth), shared with the display loader.
     let prefs_dir = jeikcode_config::util::preferences_dir_in(home);
-    for name in GLOBAL_INSTRUCTION_FILES {
-        jeikcode_config::util::migrate_legacy_file(&home.join(name), &prefs_dir.join(name));
-    }
-    let (filename, body) = GLOBAL_INSTRUCTION_FILES
-        .iter()
-        .find_map(|name| read_tier(&prefs_dir.join(name)).map(|body| (*name, body)))?;
+    migrate_legacy_global_instruction_files(home, &prefs_dir);
+    let (filename, body) = resolve_case_insensitive_files(&prefs_dir, &GLOBAL_INSTRUCTION_FILES)
+        .into_iter()
+        .find_map(|(name, path)| read_tier(&path).map(|body| (name, body)))?;
     Some(format!(
         "{USER_PREFERENCES_HEADER}\n\n# USER PREFERENCES ({filename})\n{body}\n</user_preferences>"
     ))
 }
 
 /// Render the PROJECT tier (first non-empty AGENTS.md / .jeikcode.md / JEIKCODE.md /
-/// CLAUDE.md / claude.md) plus the additive knowledge packs as an independent
-/// `<project_instructions>` block. `None` when no project tier file and no pack exists.
+/// CLAUDE.md, matched case-insensitively across all platforms) plus the additive knowledge packs
+/// as an independent `<project_instructions>` block. `None` when no project tier file and no
+/// pack exists.
 ///
 /// `project` = workspace root.
 pub fn render_project_instructions(project: &Path) -> Option<String> {
     let mut out: Vec<String> = Vec::new();
-    if let Some((filename, body)) = PROJECT_INSTRUCTION_FILES
-        .iter()
-        .find_map(|name| read_tier(&project.join(name)).map(|body| (*name, body)))
+    if let Some((filename, body)) =
+        resolve_case_insensitive_files(project, &PROJECT_INSTRUCTION_FILES)
+            .into_iter()
+            .find_map(|(name, path)| read_tier(&path).map(|body| (name, body)))
     {
         out.push(format!("# PROJECT INSTRUCTIONS ({filename})\n{body}"));
     }
@@ -162,21 +165,43 @@ static LEGACY_USER_TIER_WARNED: OnceLock<()> = OnceLock::new();
 /// longer honored (the tier was removed). Hot-reload calls this every turn, so the
 /// `OnceLock` guard keeps it to a single log line per process. No-op when the file is absent.
 pub fn warn_legacy_user_tier_once(project: &Path) {
-    if !project.join(LEGACY_USER_TIER_FILE).is_file() {
+    let Some((_, legacy_path)) = resolve_case_insensitive_files(project, &[LEGACY_USER_TIER_FILE])
+        .into_iter()
+        .next()
+    else {
         return;
-    }
+    };
     if LEGACY_USER_TIER_WARNED.set(()).is_ok() {
         tracing::warn!(
             "[instructions] `{}` is no longer an instruction tier and is being IGNORED. \
              Migrate its personal preferences into `~/.jeikcode/preferences/AGENTS.md` (cross-project) or \
              the project `AGENTS.md` (team-shared).",
-            project.join(LEGACY_USER_TIER_FILE).display()
+            legacy_path.display()
         );
     }
 }
 
 fn first_existing(project: &Path, names: &[&str]) -> Option<PathBuf> {
-    names.iter().map(|n| project.join(n)).find(|p| p.is_file())
+    for rel in names {
+        let rel_path = Path::new(rel);
+        let Some(fname) = rel_path.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        let parent_dir = match rel_path.parent() {
+            Some(sub) if !sub.as_os_str().is_empty() => project.join(sub),
+            _ => project.to_path_buf(),
+        };
+        if !parent_dir.is_dir() {
+            continue;
+        }
+        if let Some((_, matched_path)) = resolve_case_insensitive_files(&parent_dir, &[fname])
+            .into_iter()
+            .next()
+        {
+            return Some(matched_path);
+        }
+    }
+    None
 }
 
 /// Read a tier file → its trimmed body, or `None` if missing/non-file/empty.
@@ -407,5 +432,30 @@ mod tests {
         assert!(block.contains("migrated global agents"));
         assert!(!home.join("AGENTS.md").exists());
         assert!(home.join("preferences").join("AGENTS.md").is_file());
+    }
+
+    #[test]
+    fn rule_and_pack_files_match_case_insensitively_without_matching_singular_agent() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let proj = d.path().join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        fs::write(home.join("agents.md"), "global lower agents").unwrap();
+        let global_block = render_user_preferences(&home).expect("lowercase global agents.md");
+        assert!(global_block.contains("global lower agents"));
+
+        fs::write(proj.join("agents.md"), "project lower agents").unwrap();
+        fs::write(proj.join("RULES.MD"), "upper business rules").unwrap();
+        let proj_block = render_project_instructions(&proj).expect("lowercase project agents.md");
+        assert!(proj_block.contains("project lower agents"));
+        assert!(proj_block.contains("upper business rules"));
+
+        // 单数 agent.md 不在标准规则名单内，不应自动加载
+        let singular_proj = d.path().join("singular");
+        fs::create_dir_all(&singular_proj).unwrap();
+        fs::write(singular_proj.join("agent.md"), "singular agent rule").unwrap();
+        assert!(render_project_instructions(&singular_proj).is_none());
     }
 }

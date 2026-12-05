@@ -2745,4 +2745,33 @@ mod tests {
         assert!(!isolated.strict_unsupported.load(Ordering::Relaxed));
         assert!(!isolated.foreign_sig_passthrough.load(Ordering::Relaxed));
     }
+
+    #[test]
+    fn workspace_migrated_reminder_survives_model_history_and_merges_into_responses_user_parts() {
+        let mut convo = jeikcode_kernel::message::Conversation::new();
+        convo.push(Message::system("sys"));
+        convo.push(Message::user("first"));
+        convo.push(Message::assistant("reply", Vec::new()));
+        let mut migrated = Message::synthetic_user(
+            "<system-reminder>\nThe user has switched this session to a new working directory.\n</system-reminder>",
+        );
+        migrated.internal_origin =
+            Some(jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN.to_string());
+        convo.push(migrated);
+        convo.push(Message::user("next"));
+
+        let wire = convo.model_history();
+        let out = format_input(&wire, true, false);
+        let tail = out.last().expect("merged responses user item");
+        assert_eq!(tail["type"], json!("message"));
+        assert_eq!(tail["role"], json!("user"));
+        let parts = tail["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], json!("input_text"));
+        assert!(parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("switched this session to a new working directory"));
+        assert_eq!(parts[1], json!({ "type": "input_text", "text": "next" }));
+    }
 }

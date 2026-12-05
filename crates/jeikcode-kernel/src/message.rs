@@ -22,6 +22,10 @@ pub const LEGACY_COLD_SUMMARY_PREFIX: &str =
 /// continues from the last real assistant/tool content.
 pub const TURN_DIAGNOSTIC_ORIGIN: &str = "turn_diagnostic";
 
+/// 跨工作区迁移会话时注入的合成用户提示词来源标记。
+/// 需要透传至模型历史上下文（不作为 UI 气泡展示），仅在未消费时用于同源替换防堆叠。
+pub const WORKSPACE_MIGRATED_ORIGIN: &str = "workspace_migrated";
+
 /// Extract the bare cold-summary strings from a kernel message list: the
 /// synthetic messages tagged [`LEGACY_COLD_SUMMARY_ORIGIN`], with their
 /// [`LEGACY_COLD_SUMMARY_PREFIX`] stripped. Mirrors the daemon importer's decode
@@ -596,6 +600,15 @@ impl Message {
         self.internal_origin.as_deref() == Some(TURN_DIAGNOSTIC_ORIGIN)
     }
 
+    /// 是否应转发进入发往模型的历史上下文（`/context` 统计与所有协议共享同一规则）。
+    /// 默认仅放行无 `internal_origin` 的消息，但显式允许模型侧迁移提醒 `WORKSPACE_MIGRATED_ORIGIN`。
+    pub fn is_wire_forwarded(&self) -> bool {
+        !self.is_display_only()
+            && (self.internal_origin.is_none()
+                || self.internal_origin.as_deref() == Some(WORKSPACE_MIGRATED_ORIGIN))
+            && !(self.role == Role::Assistant && self.text.is_empty() && self.tool_calls.is_empty())
+    }
+
     /// True iff this message starts a real or autonomous (`/goal`) user turn for
     /// compaction turn-boundary alignment, excluding synthetic cold anchors/blocks.
     pub fn is_compaction_turn_start(&self) -> bool {
@@ -767,21 +780,12 @@ impl Conversation {
     /// and therefore this wire view — already carries that compressed text, so
     /// the kernel must not rewrite it a second time.
     ///
-    /// 核心铁律：所有黄色/蓝色/紫色/系统通知或带内部标记的行，通通一律不得进入模型上下文！
+    /// 核心铁律：所有黄色/蓝色/紫色/系统通知或仅内部展示的行不得进入模型上下文；
+    /// 唯独 `WORKSPACE_MIGRATED_ORIGIN` 属于模型侧上下文纠偏提醒，须随历史进入全部协议。
     pub fn model_history(&self) -> Vec<Message> {
         self.messages
             .iter()
-            .filter(|message| !message.is_display_only())
-            .filter(|message| message.internal_origin.is_none())
-            // An empty assistant round (failed / interrupted stream that persisted
-            // only reasoning) has nothing the provider can continue from, and strict
-            // gateways reject `content:null` without `tool_calls`. Drop it at the
-            // SINGLE wire-projection boundary; storage keeps it for display.
-            .filter(|message| {
-                !(message.role == Role::Assistant
-                    && message.text.is_empty()
-                    && message.tool_calls.is_empty())
-            })
+            .filter(|message| message.is_wire_forwarded())
             .cloned()
             .collect()
     }
@@ -1888,6 +1892,40 @@ mod tests {
         assert_eq!(c.messages[2].text, big_success_output);
         let wire_messages = c.model_history();
         assert_eq!(wire_messages[2].text, big_success_output);
+    }
+
+    #[test]
+    fn model_history_forwards_workspace_migrated_while_dropping_other_internal_origins() {
+        let mut c = Conversation::new();
+        c.push(Message::user("hello"));
+        c.push(Message::assistant("reply", Vec::new()));
+
+        let mut diag = Message::assistant("upstream 503", Vec::new());
+        diag.internal_origin = Some(TURN_DIAGNOSTIC_ORIGIN.into());
+        c.push(diag);
+
+        let mut cold = Message::synthetic_user("old summary");
+        cold.internal_origin = Some(LEGACY_COLD_SUMMARY_ORIGIN.into());
+        c.push(cold);
+
+        let mut migrated =
+            Message::synthetic_user("<system-reminder>\nswitched\n</system-reminder>");
+        migrated.internal_origin = Some(WORKSPACE_MIGRATED_ORIGIN.into());
+        c.push(migrated);
+
+        c.push(Message::user("next question"));
+
+        let wire = c.model_history();
+        assert_eq!(wire.len(), 4);
+        assert_eq!(
+            wire[2].internal_origin.as_deref(),
+            Some(WORKSPACE_MIGRATED_ORIGIN)
+        );
+        assert_eq!(wire[3].text, "next question");
+        assert!(wire.iter().all(|m| {
+            m.internal_origin.as_deref() != Some(TURN_DIAGNOSTIC_ORIGIN)
+                && m.internal_origin.as_deref() != Some(LEGACY_COLD_SUMMARY_ORIGIN)
+        }));
     }
 
     #[test]

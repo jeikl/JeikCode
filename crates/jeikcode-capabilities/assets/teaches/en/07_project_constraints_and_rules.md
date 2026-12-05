@@ -9,7 +9,7 @@ The system resolves and injects project instructions as **two independent blocks
 | Tier | File Path (First matching hit in order) | Inject Block | Purpose & Nuances |
 | :--- | :--- | :--- | :--- |
 | **1. Global Tier** | `~/.jeikcode/preferences/AGENTS.md`<br>`~/.jeikcode/preferences/JEIKCODE.md` (auto-migrated from root) | `<user_preferences>` | Universal cross-project personal preferences. |
-| **2. Project Tier** | `1. AGENTS.md`<br>`2. .jeikcode.md`<br>`3. JEIKCODE.md`<br>`4. CLAUDE.md`<br>`5. claude.md` | `<project_instructions>` | **Core project standards** (architecture boundaries, coding style, commit rules). Recommended to commit to Git for team sharing. |
+| **2. Project Tier** | `1. AGENTS.md`<br>`2. .jeikcode.md`<br>`3. JEIKCODE.md`<br>`4. CLAUDE.md`<br>(matched case-insensitively across all platforms; `AGENTS.md` recommended) | `<project_instructions>` | **Core project standards** (architecture boundaries, coding style, commit rules). Recommended to commit to Git for team sharing. |
 
 > Core safety gates and destructive-operation confirmation gates remain non-overridable.
 

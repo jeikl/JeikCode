@@ -3139,4 +3139,32 @@ mod tests {
         assert_eq!(blocks[1]["payload"], json!("z"));
         assert!(blocks[1].get("status").is_none());
     }
+
+    #[test]
+    fn workspace_migrated_reminder_survives_model_history_and_merges_into_anthropic_user_blocks() {
+        let mut convo = jeikcode_kernel::message::Conversation::new();
+        convo.push(Message::system("sys"));
+        convo.push(Message::user("first"));
+        convo.push(Message::assistant("reply", Vec::new()));
+        let mut migrated = Message::synthetic_user(
+            "<system-reminder>\nThe user has switched this session to a new working directory.\n</system-reminder>",
+        );
+        migrated.internal_origin =
+            Some(jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN.to_string());
+        convo.push(migrated);
+        convo.push(Message::user("next"));
+
+        let wire = convo.model_history();
+        let (_sys, msgs) = format_messages(&wire, false);
+        let tail = msgs.last().expect("merged user content");
+        assert_eq!(tail["role"], json!("user"));
+        let blocks = tail["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], json!("text"));
+        assert!(blocks[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("switched this session to a new working directory"));
+        assert_eq!(blocks[1], json!({ "type": "text", "text": "next" }));
+    }
 }

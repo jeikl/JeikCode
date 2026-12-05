@@ -2489,4 +2489,31 @@ mod tests {
             StreamEvent::Error(err) if !err.retryable && err.message.contains("unsafe prompt detail")
         )));
     }
+
+    #[test]
+    fn workspace_migrated_reminder_survives_model_history_and_merges_into_gemini_user_parts() {
+        let mut convo = jeikcode_kernel::message::Conversation::new();
+        convo.push(Message::system("<environment>new env</environment>"));
+        convo.push(Message::user("first"));
+        convo.push(Message::assistant("reply", Vec::new()));
+        let mut migrated = Message::synthetic_user(
+            "<system-reminder>\nThe user has switched this session to a new working directory.\n</system-reminder>",
+        );
+        migrated.internal_origin =
+            Some(jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN.to_string());
+        convo.push(migrated);
+        convo.push(Message::user("现在呢"));
+
+        let wire = convo.model_history();
+        let (_sys, contents) = format_contents(&wire, false, false);
+        let tail = contents.last().expect("merged user content");
+        assert_eq!(tail["role"], json!("user"));
+        let parts = tail["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("switched this session to a new working directory"));
+        assert_eq!(parts[1]["text"], json!("现在呢"));
+    }
 }

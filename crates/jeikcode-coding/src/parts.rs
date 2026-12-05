@@ -2040,7 +2040,7 @@ pub fn subagent_runtime_knobs(
     (cfg.max_concurrent, max_rounds)
 }
 
-pub const WORKSPACE_MIGRATED_ORIGIN: &str = "workspace_migrated";
+pub use jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN;
 
 fn build_workspace_migration_reminder() -> Message {
     let body = "The user has switched this session to a new working directory. System prompts, \

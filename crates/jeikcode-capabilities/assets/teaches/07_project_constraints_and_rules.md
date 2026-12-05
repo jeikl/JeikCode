@@ -9,7 +9,7 @@
 | 层级 | 配置文件路径（按顺序匹配首个命中项） | 注入块 | 适用场景与差异说明 |
 | :--- | :--- | :--- | :--- |
 | **1. 全局层** | `~/.jeikcode/preferences/AGENTS.md`<br>`~/.jeikcode/preferences/JEIKCODE.md`（自动迁移旧版根目录文件） | `<user_preferences>` | 全局跨项目个人偏好。 |
-| **2. 项目层** | `1. AGENTS.md`<br>`2. .jeikcode.md`<br>`3. JEIKCODE.md`<br>`4. CLAUDE.md`<br>`5. claude.md` | `<project_instructions>` | **项目核心开发规范**（架构边界、代码风格、提交规范）。建议提交至 Git 仓库，团队共享。 |
+| **2. 项目层** | `1. AGENTS.md`<br>`2. .jeikcode.md`<br>`3. JEIKCODE.md`<br>`4. CLAUDE.md`<br>（跨平台大小写不敏感匹配，创建时推荐使用 `AGENTS.md`） | `<project_instructions>` | **项目核心开发规范**（架构边界、代码风格、提交规范）。建议提交至 Git 仓库，团队共享。 |
 
 > 核心安全网关与破坏性操作确认门不可被覆盖。
 
