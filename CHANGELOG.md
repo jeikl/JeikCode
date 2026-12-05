@@ -21,6 +21,50 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6-beta.8 (2026-12-06)
+
+- **[WebUI & Chat Experience] Work Process Display Modes, Composer Model Selector & Sidebar Overhaul**:
+  - Added the **Work Process Display** setting (`Key Details` vs. `Full Process`) with global persistence and cross-instance sync; fresh installs and upgrades without an explicit preference default to `Key Details`, while existing user selections are preserved across future updates. In `Key Details` mode, intermediate reasoning steps and tool calls fold into compact single-level expandable summary rows with inline live progress, diff badges, and auto-expansion on errors, incomplete turns, pending approvals, or search hits.
+  - Relocated the model and reasoning-effort selector from the top bar into the chat composer footer, featuring an upward-anchored desktop popover (supporting arrow-key and `Enter` navigation), a streamlined mobile bottom drawer with keyboard-height tracking and single-row search/provider tabs, per-row live probe buttons sharing latency badges with batch testing, and an opt-in header overflow fold switch; polished light-mode styling across Model Config, `.ds-switch`, and the sidebar GitHub badge, and kept `ltr` layout direction intact when switching to Arabic (`ar`).
+  - Added message-level fork popovers (`ForkSessionPopover`) on chat bubbles and process cards alongside sidebar fork actions, automatically unhiding and expanding target projects on copy/move; refined sidebar rows with `ResizeObserver` adaptive `⋮` overflow menus, independent persistent project/session pinning, 2-item Project Copy and 3-item Session Copy menus, rightward-expanding menus, and synchronous HTTP clipboard fallback copying in `FileExplorer`, Markdown file links, and Git webhook dialogs.
+  - Routed active foreground permission and user-input dialogs to center stage while keeping background session requests in the bottom-right notification dock; raised per-message image attachments from 6 to 10 (with adaptive compression and 14 MiB / 24 MiB budgets), and added clipboard paste, drag-and-drop, and file-picker image uploads, persistent multi-step drafts, digit `1-9` toggling, `Ctrl+Enter`/`Esc`/`Ctrl+'` shortcuts, plus separate `Skip question` and `Skip all` actions in `UserInputCard`.
+
+- **[Settings, MCP, Skills & Prompts] Visual Management Panels, Modular Prompts & Global Isolation**:
+  - Added **MCP & Skills** and **Prompts** management tabs inside System Settings (supporting Global/Workspace scope switching, workspace browsing including hidden directories, Form/JSON MCP editing, online Markdown skill creation/editing/import, drag-and-drop prompt reordering/toggling, `user-wrap` and first-turn previews, built-in config guides, unsaved-change warnings, `Ctrl+S`/`Cmd+S` shortcuts, and tab/group state memory), backed by `/api/mcp/*`, `/api/skills/*`, and `/api/prompts/*` APIs, live change watchers, and complete 11-locale WebUI translations.
+  - Replaced legacy monolithic `init.yaml` / `rules.yaml` prompts with modular Markdown blocks (`System Rules.md`, `Command Execution.md`, `Explore Strategy.md` with `order.json`) and consolidated personal preference files (`AGENTS.md`, `JEIKCODE.md`, `user-wrap.md`, `memory.md`) under `preferences/` with automatic migration; removed obsolete default thesaurus seeds and added a persistent `github_coauthor` switch (on by default) in System Settings.
+  - Isolated global MCP status and global Skills from workspace overrides and legacy `.mcp.json` shadows, validated MCP concurrency/timeouts/trust flags with BOM/JSONC tolerance, unlocked editable local/workspace skills, prevented duplicate/circular skill imports, fixed CJK IME composition breaks and disallowed system/user zone cross-drags in `PromptCodeEditor`, and stripped internal `<system-reminder>` / steer wrappers across history, replay, suggestions, auto-naming, and Markdown export.
+
+- **[Session Migration & Workspace Rules] Workspace Scope Convergence & Cross-Platform Case-Insensitive Rule Discovery**:
+  - Fixed session copying and moving (`copy` and `move` modes) across workspaces so all directory-dependent context updates cleanly for the target workspace: replaces multi-hop `Current session ID:` markers, rewrites `<environment>` working paths and system hardware/low-RAM specs, strips Windows verbatim path prefixes (`\\?\` / `//?/`) end-to-end across runtime/daemon/WebUI, rebuilds workspace custom prompts, `<available_skills>`, `<mcp_server_instructions>`, `<memory>`, and `AGENTS.md`, and scopes WebUI `/skills` & `/commands` queries to the target directory.
+  - Injects a transparent tail `<system-reminder>` directory-switch notice on cross-directory forks with dialogue history (and passes it cleanly through `model_history()` into Gemini `parts[]`, Anthropic `content[]`, OpenAI Responses `content[]`, and OpenAI Chat Completions user turns, without emitting ghost notices on same-directory copies/moves), while fixing `move` mode to atomically remove source sessions/sidecars and migrate pin state.
+  - Unified rule and knowledge-pack discovery (`AGENTS.md`, `.jeikcode.md`, `JEIKCODE.md`, `CLAUDE.md`, `rules.md`, etc.) to match case-insensitively across Windows, macOS, and Linux.
+
+- **[Kernel, Protocols & Desktop] Model Switching Sync, MiniMax Streaming Dedup, Terminal Check & Packaging**:
+  - Invalidates stale prompt/compaction anchors across model switches and compactions (`anchor_stale`), prevents diagnostic rows from masking pressure thresholds or clamping `max_tokens` to `1`, syncs `ChatOptions`, vision capabilities, and session-isolated deferred reasoning effort on the next round boundary, repairs WebUI message causal ordering and post-compaction/v2-v3 display log recovery, and drops duplicate end-of-stream full message snapshots and non-passthrough envelope fields on OpenAI-compatible gateways such as MiniMax.
+  - Added a standalone **Terminal Check** tab with live Windows Registry `PATH` diagnostics and one-click `--path-only` repair; kept silent `--minimized` duplicate desktop launches in the tray (#104); wired `NSIS_HOOK_POSTUNINSTALL` to clean `PATH` and startup registry overrides without affecting `/UPDATE` upgrades; embedded WebUI assets in debug builds (#121); finalized the Adaptive-Sentry 2.0 architecture document; fixed cross-platform unit tests on Linux/ARM64/macOS; and upgraded `dompurify` to `3.5.1` to address security advisories.
+
+---
+
+- **[WebUI 与对话体验] 工作过程展示模式、输入区模型选择器与侧栏全面升级**：
+  - 新增「工作过程展示」设置项（「关键细节」与「完整过程」双模式）并支持跨端同步；全新安装及无该配置的旧版升级用户默认开启「关键细节」，已主动配置过偏好的用户在后续更新中始终保留原选择不被覆盖；在「关键细节」模式下将中间思考与工具调用折叠为单层可展开摘要栏，实时呈现当前步骤与文件变更统计，并在出错、中断、待审批或搜索命中时自动展开。
+  - 将模型与思考强度选择器下移至输入区底栏，桌面端采用向上展开的轻量弹窗并支持方向键与 `Enter` 选型，移动端优化抽屉高度联动、单行搜索与全部分组标签，每行模型新增独立测活按钮并与批量测试共享延迟徽标；系统设置新增顶栏菜单折叠开关，修复亮色主题多处细节对比度与错行问题，并在切换阿拉伯语 `ar` 时保持常规 `ltr` 界面布局不反转。
+  - 在对话消息气泡、过程卡片及侧栏全面接入分叉与迁移入口，跨工作区复制/移动后自动取消隐藏并定位到目标项目；重构侧栏项目与会话操作栏，窄栏下通过 `ResizeObserver` 自动收起低优先级按钮进 `⋮` 菜单，支持项目与会话独立持久化置顶、「项目复制」2 项与「会话复制」3 项快捷菜单、菜单向右防裁切弹出，并修复远程非 HTTP/非安全上下文下资源管理器、Markdown 文件标签与 Webhook 弹窗复制失效的问题。
+  - 当前聚焦会话的审批与提问弹窗移至画面中央，后台会话收入右下角通知坞；单条消息图片附件上限由 `6` 张提升至 `10` 张（配合 `14 MiB` / `24 MiB` 预算与自适应压缩），并支持在用户输入弹窗内粘贴、拖拽、选图上传，保留多题草稿、数字键 `1-9` 快速切换、`Ctrl+Enter`/`Esc`/`Ctrl+'` 快捷键及「跳过本题 / 跳过全部」双模式。
+
+- **[设置中心、MCP、Skills 与提示词] 可视化管理面板、模块化提示词重构与全局隔离**：
+  - 在系统设置新增「MCP & Skills」与「提示词」独立页签（支持全局/工作区切换、隐藏目录选择、MCP 表单与 JSON 编辑、在线新建/编辑/导入本地 Markdown 技能、提示词块拖拽排序与开关、`user-wrap` 与首轮提示词预览、内置配置指南弹窗、未保存提醒、`Ctrl+S`/`Cmd+S` 保存快捷键与页签状态记忆），并补齐 `/api/mcp/*`、`/api/skills/*`、`/api/prompts/*` 服务端接口、实时变更监听与全部 11 套 WebUI 语言包。
+  - 将旧版 `init.yaml` / `rules.yaml` 重构为模块化 Markdown 提示词文件（`System Rules.md`、`Command Execution.md`、`Explore Strategy.md` 与 `order.json`），将个人偏好文件（`AGENTS.md`、`JEIKCODE.md`、`user-wrap.md`、`memory.md`）统一迁移收纳至 `preferences/`；移除冗余默认词库种子，并在系统设置新增默认开启的 `github_coauthor` 提交规范开关。
+  - 实现全局 MCP 与全局 Skills 与工作区覆盖及旧版 `.mcp.json` 的严格隔离，完善 MCP 并发限制、超时、信任开关与 UTF-8 BOM/JSONC 容错；解除本地/工作区技能误判只读限制、拦截循环目录或重复技能导入；修复提示词编辑器中文输入法打字中断与跨区拖拽限制；全面过滤界面回放、途中插话、自动命名、下一步建议及导出 Markdown 中的 `<system-reminder>` 与内部包裹文本。
+
+- **[会话迁移与项目规则] 工作区作用域完整收敛与跨平台规则文件大小写不敏感匹配**：
+  - 完整修复跨工作区复制与移动会话后的提示词及能力作用域一致问题：同步重写多跳会话 ID、`AGENTS.md`、工作区自定义提示词、`<available_skills>`、`<mcp_server_instructions>`、`<memory>`、`WebUI` 斜杠 `/skills`/`/commands` 作用域，全链路剥离 Windows `\\?\` / `//?/` 扩展路径前缀，并在 `<environment>` 中补充硬件规格与低于 `1 GB` 内存限制约束。
+  - 在发生跨目录切换且存在历史对话时自动在上下文尾部注入透明 `<system-reminder>` 切换提醒，打通内核 `model_history()` 转发链路以在 Gemini `parts[]`、Anthropic `content[]`、OpenAI Responses `content[]` 与 OpenAI Chat 协议正确送达（同目录复制/移动不产生幽灵提醒），并完善「移动至」模式下原会话/侧车文件清理及置顶状态迁移。
+  - 统一将规则文件与知识包查找（`AGENTS.md`、`.jeikcode.md`、`JEIKCODE.md`、`CLAUDE.md`、`rules.md` 等）升级为 Windows / macOS / Linux 全平台一致的大小写不敏感匹配。
+
+- **[内核、协议兼容与桌面安装] 模型切换锚点自愈、MiniMax 流式去重与桌面端/安装包加固**：
+  - 修复模型切换与压缩后旧基准锚点导致的 `max_tokens` 被误钳为 `1` 与诊断行遮蔽压缩水位的问题，实现下一轮边界同步切换 `ChatOptions`、视觉能力与会话级思考强度（不误改 `config.toml`），修复消息因果重排错位与压缩断点/`v2`~`v3` 显示日志恢复丢通知问题，并在 OpenAI 兼容端点正确丢弃 MiniMax 等网关流末全量重复快照与冗余信封累加字段。
+  - 新增独立「终端检测」设置页签支持 Windows 注册表 `PATH` 实时诊断与 `--path-only` 一键修复；修复 `--minimized` 静默自启时重复实例误唤醒托盘窗口（#104）；修正 Windows `NSIS_HOOK_POSTUNINSTALL` 钩子以在卸载时正确清理 `PATH` 与启动项且不误伤 `/UPDATE` 升级；修复 Debug 构建内嵌 WebUI 资源（#121）；完成 Adaptive-Sentry 2.0 架构白皮书归档；修复 Linux/ARM64/macOS 跨平台测试；并将 `dompurify` 升级至 `3.5.1` 修复安全漏洞公告。
+
 ## v7.5.6-beta.7 (2026-12-03)
 
 - **[WebUI] Fix reasoning budget checkbox flickering on click**:
