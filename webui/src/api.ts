@@ -2743,8 +2743,11 @@ export interface SkillInfo {
   description: string;
 }
 
-export async function getSkills(): Promise<SkillInfo[]> {
-  const resp = await apiFetch('/skills', { headers: authHeaders() });
+export async function getSkills(workingDir?: string): Promise<SkillInfo[]> {
+  const params = new URLSearchParams();
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const qs = params.toString();
+  const resp = await apiFetch(`/skills${qs ? `?${qs}` : ''}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`get skills failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('get skills returned an invalid payload');
@@ -2761,8 +2764,11 @@ export interface CommandInfo {
   args_requirement: CommandArgsRequirement;
 }
 
-export async function getCommands(): Promise<CommandInfo[]> {
-  const resp = await apiFetch('/commands', { headers: authHeaders() });
+export async function getCommands(workingDir?: string): Promise<CommandInfo[]> {
+  const params = new URLSearchParams();
+  if (workingDir) params.set('working_dir', stripExtendedPathPrefix(workingDir));
+  const qs = params.toString();
+  const resp = await apiFetch(`/commands${qs ? `?${qs}` : ''}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`get commands failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('get commands returned an invalid payload');

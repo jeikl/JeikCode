@@ -2153,6 +2153,10 @@ export function Chat({
   });
   const [slashSkills, setSlashSkills] = useState<SkillInfo[] | null>(null);
   const [slashUserCommands, setSlashUserCommands] = useState<CommandInfo[] | null>(null);
+  useEffect(() => {
+    setSlashSkills(null);
+    setSlashUserCommands(null);
+  }, [effectiveWorkingDir]);
   const [slashLoading, setSlashLoading] = useState(false);
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -8735,7 +8739,7 @@ export function Chat({
       mcpCommand: async (arg) => {
         const sub = arg.trim().toLowerCase();
         const tt = t as (k: string, p?: Record<string, string | number>) => string;
-        const targetWd = cwd || undefined;
+        const targetWd = effectiveWorkingDir || cwd || undefined;
         try {
           if (sub === 'reload' || sub === 'refresh') {
             await postMcpReload(targetWd);
@@ -8771,7 +8775,7 @@ export function Chat({
         setSlashSkillsOnly(true);
         if (slashSkills === null && !slashLoading) {
           setSlashLoading(true);
-          getSkills()
+          getSkills(effectiveWorkingDir || undefined)
             .then(setSlashSkills)
             .catch(() => setSlashSkills([]))
             .finally(() => setSlashLoading(false));
@@ -13848,14 +13852,14 @@ export function Chat({
       if (!query.includes(' ') && query.length <= 30) {
         if (slashSkills === null && !slashLoading) {
           setSlashLoading(true);
-          getSkills()
+          getSkills(effectiveWorkingDir || undefined)
             .then(setSlashSkills)
             .catch(() => setSlashSkills([]))
             .finally(() => setSlashLoading(false));
         }
         if (slashUserCommands === null && !slashCommandsLoading) {
           setSlashCommandsLoading(true);
-          getCommands()
+          getCommands(effectiveWorkingDir || undefined)
             .then(setSlashUserCommands)
             .catch(() => setSlashUserCommands([]))
             .finally(() => setSlashCommandsLoading(false));

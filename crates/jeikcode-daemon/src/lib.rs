@@ -13984,7 +13984,50 @@ async fn fork_session(
             }
         };
 
+        let source_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(
+            std::path::Path::new(&source.meta.working_dir),
+        );
+        let dest_dir = resolved_target_dir.unwrap_or_else(|| {
+            jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(
+                &forked.meta.working_dir,
+            ))
+        });
+        let dir_changed = jeikcode_capabilities::pathnorm::path_case_key(&source_dir)
+            != jeikcode_capabilities::pathnorm::path_case_key(&dest_dir);
+        let cfg = jeikcode_config::ConfigStore::default_store()
+            .read()
+            .map(|s| s.config)
+            .unwrap_or_else(|_| Config::load(&Config::default_path()).unwrap_or_default());
+        let model_selection = forked
+            .meta
+            .preferred_model
+            .as_deref()
+            .filter(|s| cfg.selection_exists(s))
+            .map(str::to_string)
+            .or_else(|| cfg.effective_model_selection());
+        let model_name = model_selection
+            .as_deref()
+            .and_then(|sel| cfg.provider_config_for_selection(sel))
+            .map(|p| p.model.clone())
+            .unwrap_or_default();
+        let plugin_skill_dirs = crate::gather_plugin_skill_dirs_for(&dest_dir);
+        let dest_mcp_registry = state_clone.mcp_pool.cached_registry(&dest_dir).await;
+        jeikcode_coding::reconcile_forked_snapshot_for_workspace(
+            &mut forked.snapshot,
+            &dest_dir,
+            &new_id,
+            dir_changed,
+            &model_name,
+            cfg.language,
+            cfg.tools.todo.enabled,
+            &plugin_skill_dirs,
+            dest_mcp_registry.as_ref(),
+            None,
+        )
+        .await;
+
         forked.meta.updated_at = now.saturating_add(1);
+        forked.meta.message_count = u32::try_from(forked.snapshot.messages.len()).unwrap_or(0);
         // 用户通过 /fork 创建的是独立对话分支，不得被自动恢复分叉的侧栏折叠或 GC 清理隐藏。
         if let Some(ref mut fork_info) = forked.meta.fork_info {
             fork_info.independent = true;
@@ -14003,25 +14046,33 @@ async fn fork_session(
             forked.meta.name = title.to_string();
             forked.meta.user_renamed = true;
         }
-        let write_res = dest_manager.write_meta(&forked.meta);
+        let next_meta = forked.meta.clone();
+        let write_res = dest_manager.commit_native_runtime_mutation(
+            &lease,
+            &forked.snapshot,
+            |_, meta, _| {
+                *meta = next_meta;
+                Ok(())
+            },
+        );
         drop(lease);
-        if is_move {
-            if let Err(e) = write_res {
-                let rollback_hash = dest_project_hash.clone();
-                let rollback_id = new_id.clone();
-                let _ = spawn_blocking_isolated(move || {
-                    crate::legacy_convert::delete_catalog_session_in_project(
-                        &rollback_hash,
-                        &rollback_id,
-                    )
-                })
-                .await;
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+        if let Err(e) = write_res {
+            let rollback_hash = dest_project_hash.clone();
+            let rollback_id = new_id.clone();
+            let _ = spawn_blocking_isolated(move || {
+                crate::legacy_convert::delete_catalog_session_in_project(
+                    &rollback_hash,
+                    &rollback_id,
                 )
-                    .into_response();
-            }
+            })
+            .await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+        if is_move {
 
             let delete_hash = project_hash.clone();
             let delete_id = source_id.clone();
@@ -25749,9 +25800,12 @@ pub struct SkillInfo {
     pub description: String,
 }
 
-/// GET /skills - List user-invocable skills for the current project.
-async fn get_skills(State(state): State<AppState>) -> impl IntoResponse {
-    let working_dir = { state.project.read().await.working_dir.clone() };
+/// GET /skills - List user-invocable skills for the requested or current project.
+async fn get_skills(
+    State(state): State<AppState>,
+    Query(query): Query<CapQuery>,
+) -> impl IntoResponse {
+    let working_dir = resolve_capability_project(&state, query.working_dir.as_deref()).await;
     // Standard home/project skill dirs, then installed-plugin skill dirs.
     // Keep this composition in the plugin integration layer so the shared
     // SkillRegistry remains independent of plugin storage.
@@ -25780,9 +25834,12 @@ pub struct CommandInfo {
     pub args_requirement: String,
 }
 
-/// GET /commands - List user-invoked slash-command templates for the current project.
-async fn get_commands(State(state): State<AppState>) -> impl IntoResponse {
-    let working_dir = { state.project.read().await.working_dir.clone() };
+/// GET /commands - List user-invoked slash-command templates for the requested or current project.
+async fn get_commands(
+    State(state): State<AppState>,
+    Query(query): Query<CapQuery>,
+) -> impl IntoResponse {
+    let working_dir = resolve_capability_project(&state, query.working_dir.as_deref()).await;
     let registry = jeikcode_capabilities::commands::UserCommandRegistry::load(&working_dir);
     let commands: Vec<CommandInfo> = registry
         .list()
@@ -32086,31 +32143,224 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         assert!(forked.success);
         assert_eq!(forked.name, "Source Chat-a1b");
         assert_eq!(forked.project_hash, dst_hash);
-        assert_eq!(forked.message_count, 3);
 
         let loaded = dst_manager.load_native_session(&forked.id).unwrap();
-        let dst_display = jeikcode_capabilities::pathnorm::to_display(&dst_dir);
-        assert_eq!(loaded.snapshot.messages.len(), 3);
+        let norm_dst = normalize_working_dir_case(dst_dir);
+        let dst_display = jeikcode_capabilities::pathnorm::to_display(&norm_dst);
+        assert_eq!(
+            forked.message_count as usize,
+            loaded.snapshot.messages.len()
+        );
         assert!(loaded.snapshot.messages[0]
             .text
             .contains(&format!("- Project working directory: `{dst_display}`.")));
-        assert!(!loaded.snapshot.messages[0].text.contains(&src_display));
-        assert!(!loaded.snapshot.messages[0]
-            .text
-            .contains("Git branch: main"));
-        assert!(loaded.snapshot.messages[1]
-            .text
-            .contains(&format!("Working directory: {dst_display}")));
-        assert!(!loaded.snapshot.messages[2].text.contains(source_id));
-        assert!(loaded.snapshot.messages[2]
+        assert!(!loaded
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains(&src_display) || m.text.contains("=== SESSION BASELINE")));
+        let first_real = loaded
+            .snapshot
+            .messages
+            .iter()
+            .find(|m| m.role == jeikcode_kernel::message::Role::User && !m.synthetic)
+            .unwrap();
+        assert!(!first_real.text.contains(source_id));
+        assert!(first_real
             .text
             .contains(&format!("Current session ID: {}", forked.id)));
+        let tail = loaded.snapshot.messages.last().unwrap();
+        assert!(tail.synthetic);
         assert_eq!(
-            loaded.meta.working_dir,
-            normalize_working_dir_case(dst_dir).to_string_lossy()
+            tail.internal_origin.as_deref(),
+            Some(jeikcode_coding::parts::WORKSPACE_MIGRATED_ORIGIN)
         );
+        assert!(tail
+            .text
+            .contains("The user has switched this session to a new working directory."));
+        assert!(!tail.text.contains(&dst_display));
+        assert_eq!(loaded.meta.working_dir, norm_dst.to_string_lossy());
         assert!(!forked.source_deleted);
         assert!(src_manager.load_native_session(source_id).is_ok());
+    }
+
+    #[tokio::test]
+    async fn fork_session_same_workspace_and_move_handle_migration_reminder_and_scopes() {
+        use jeikcode_capabilities::session::{PresentationFile, SessionMeta, StorageOwner};
+        use jeikcode_kernel::message::{Message, MessageMeta, Role, SessionSnapshot};
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let src_dir = home._dir.path().join("scope_src_ws");
+        let dst_dir = home._dir.path().join("scope_dst_ws");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::write(src_dir.join("AGENTS.md"), "source-only-rules").unwrap();
+        std::fs::write(dst_dir.join("AGENTS.md"), "target-only-rules").unwrap();
+
+        let src_hash = NativeSessionManager::project_hash(&src_dir);
+        let dst_hash = NativeSessionManager::project_hash(&dst_dir);
+        let src_manager = NativeSessionManager::for_project(&src_dir);
+        let dst_manager = NativeSessionManager::for_project(&dst_dir);
+
+        let source_id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+        let lease = src_manager.acquire_lease(source_id).unwrap();
+        let mut u1 = Message::user(format!(
+            "check setup\n\n<system-reminder>\nCurrent session ID: {source_id}\n</system-reminder>"
+        ));
+        u1.meta = Some(MessageMeta {
+            turn_id: 1,
+            request_id: 1,
+            ..Default::default()
+        });
+        let a1 = Message::assistant("done", Vec::new());
+        let snap = SessionSnapshot::new(vec![
+            Message::synthetic_user(
+                "<project_instructions>\nsource-only-rules\n</project_instructions>",
+            ),
+            u1,
+            a1,
+        ]);
+        let mut meta = SessionMeta::new(source_id, src_dir.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.name = "Scope Test".into();
+        meta.user_renamed = true;
+        meta.message_count = 3;
+        meta.turn_count = 1;
+        src_manager
+            .commit_native_import(
+                &lease,
+                Some(&snap),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        // 1. 同目录复制（dir_changed = false）：更新 session ID 与规则，但绝不生成幽灵迁移提醒。
+        let same_resp = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((src_hash.clone(), source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                title: Some("Same Copy".into()),
+                working_dir: Some(src_dir.clone()),
+                mode: Some("copy".into()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(same_resp.status(), StatusCode::OK);
+        let same_bytes = axum::body::to_bytes(same_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let same_forked: ForkSessionResponse = serde_json::from_slice(&same_bytes).unwrap();
+        let same_loaded = src_manager.load_native_session(&same_forked.id).unwrap();
+        assert!(!same_loaded.snapshot.messages.iter().any(|m| {
+            m.internal_origin.as_deref() == Some(jeikcode_coding::parts::WORKSPACE_MIGRATED_ORIGIN)
+        }));
+        assert!(same_loaded
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && !m.synthetic && m.text.contains(&same_forked.id)));
+
+        // 2. 跨目录移动（mode = "move", dir_changed = true）：替换 AGENTS.md + session ID，追加迁移提醒，删除源会话。
+        let move_resp = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((src_hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                title: Some("Cross Move".into()),
+                working_dir: Some(dst_dir.clone()),
+                mode: Some("move".into()),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(move_resp.status(), StatusCode::OK);
+        let move_bytes = axum::body::to_bytes(move_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let moved: ForkSessionResponse = serde_json::from_slice(&move_bytes).unwrap();
+        assert!(moved.source_deleted);
+        assert_eq!(moved.project_hash, dst_hash);
+        assert!(src_manager.load_native_session(source_id).is_err());
+
+        let move_loaded = dst_manager.load_native_session(&moved.id).unwrap();
+        assert!(move_loaded
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains("target-only-rules")));
+        assert!(!move_loaded
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains("source-only-rules")));
+        let tail = move_loaded.snapshot.messages.last().unwrap();
+        assert_eq!(
+            tail.internal_origin.as_deref(),
+            Some(jeikcode_coding::parts::WORKSPACE_MIGRATED_ORIGIN)
+        );
+        assert!(tail
+            .text
+            .contains("The user has switched this session to a new working directory."));
+        assert!(!tail.text.contains(&moved.id));
+
+        // 3. 验证 /skills 和 /commands 支持按 ?working_dir= 查询目标项目作用域。
+        std::fs::create_dir_all(dst_dir.join(".jeikcode/skills/dst-skill")).unwrap();
+        std::fs::write(
+            dst_dir.join(".jeikcode/skills/dst-skill/SKILL.md"),
+            "---\nname: dst-skill\ndescription: target skill\n---\nbody",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dst_dir.join(".jeikcode/commands")).unwrap();
+        std::fs::write(
+            dst_dir.join(".jeikcode/commands/dstcmd.md"),
+            "---\ndescription: target command\n---\nhi",
+        )
+        .unwrap();
+
+        let skills_resp = get_skills(
+            State(state.clone()),
+            Query(CapQuery {
+                working_dir: Some(dst_dir.to_string_lossy().into_owned()),
+                scope: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(skills_resp.status(), StatusCode::OK);
+        let skills_bytes = axum::body::to_bytes(skills_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let skills: Vec<serde_json::Value> = serde_json::from_slice(&skills_bytes).unwrap();
+        assert!(skills.iter().any(|s| {
+            s.get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.ends_with("dst-skill"))
+        }));
+
+        let cmds_resp = get_commands(
+            State(state),
+            Query(CapQuery {
+                working_dir: Some(dst_dir.to_string_lossy().into_owned()),
+                scope: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(cmds_resp.status(), StatusCode::OK);
+        let cmds_bytes = axum::body::to_bytes(cmds_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let cmds: Vec<serde_json::Value> = serde_json::from_slice(&cmds_bytes).unwrap();
+        assert!(cmds
+            .iter()
+            .any(|c| c.get("name").and_then(|v| v.as_str()) == Some("dstcmd")));
     }
 
     #[tokio::test]

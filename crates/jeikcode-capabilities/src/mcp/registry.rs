@@ -381,6 +381,16 @@ impl McpRegistry {
         }
     }
 
+    /// 返回当前已挂载工具别名中归属于本注册表的工具全名列表。
+    pub fn connected_tool_aliases(&self) -> Vec<String> {
+        self.tool_aliases
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Render instructions only for servers that own at least one currently
     /// mounted model-visible tool alias. The result is deterministic, bounded,
     /// and explicitly framed as untrusted server-scoped guidance.

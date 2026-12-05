@@ -22,7 +22,7 @@ use super::MemoryStore;
 
 /// The fixed first line of `MemoryStore::merged_for_prompt` output — how the hook
 /// recognizes ITS message in a resumed snapshot. Guarded against drift by a test.
-const MEMORY_HEADER: &str = "<memory>";
+pub const MEMORY_HEADER: &str = "<memory>";
 
 /// Pushes/refreshes `MemoryStore::merged_for_prompt(global, project, …)` as a
 /// frozen synthetic-user prefix message at session start; silent when both
@@ -62,11 +62,9 @@ impl MemoryHook {
             project_name: project_name.into(),
         }
     }
-}
 
-#[async_trait]
-impl LifecycleHooks for MemoryHook {
-    async fn session_start(&self, convo: &mut Conversation, _resumed: bool) {
+    /// 原地对齐会话冻结前缀中的 `<memory>` 块；内容未变时由底层 `reconcile_frozen_user_block` 保持字节级一致。
+    pub fn refresh_in_place(&self, convo: &mut Conversation) {
         // Clean up legacy header formats if resuming
         convo.reconcile_frozen_user_block("=== MEMORY ===", None);
         convo.reconcile_system_block(MEMORY_HEADER, None);
@@ -80,6 +78,17 @@ impl LifecycleHooks for MemoryHook {
             Some(merged)
         };
         convo.reconcile_frozen_user_block(MEMORY_HEADER, block);
+    }
+}
+
+#[async_trait]
+impl LifecycleHooks for MemoryHook {
+    async fn session_start(&self, convo: &mut Conversation, _resumed: bool) {
+        self.refresh_in_place(convo);
+    }
+
+    async fn turn_start(&self, convo: &mut Conversation) {
+        self.refresh_in_place(convo);
     }
 }
 

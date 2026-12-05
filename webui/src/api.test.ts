@@ -1079,3 +1079,23 @@ test('user input transports images in flat and batch responses', async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test('getSkills and getCommands forward clean working_dir query params', async () => {
+  const urls: string[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: RequestInfo | URL) => {
+    urls.push(String(url));
+    return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    const { getSkills, getCommands } = await import('./api.ts');
+    await getSkills('\\\\?\\E:\\code\\proj-b');
+    await getCommands('\\\\?\\E:\\code\\proj-b');
+    await getSkills();
+    assert.equal(urls[0], '/skills?working_dir=E%3A%5Ccode%5Cproj-b');
+    assert.equal(urls[1], '/commands?working_dir=E%3A%5Ccode%5Cproj-b');
+    assert.equal(urls[2], '/skills');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

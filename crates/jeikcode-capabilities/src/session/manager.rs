@@ -3782,7 +3782,7 @@ fn save_disk_catalog(sessions_root: &Path, sig: u64, scan: &CatalogScan) {
 }
 
 /// 复制/移动分叉后，同步重写注入上下文里的 `Current session ID` 与当前工作目录：
-/// - 将所有 `Current session ID: <source_id>` 替换为 `<destination_id>`；
+/// - 将所有 `Current session ID: <source_id>` 及历史继承的 `Current session ID: <old_id>` 替换为 `<destination_id>`；
 /// - 若传入目标工作目录，仅在系统提示词（`<environment>`、`=== SESSION BASELINE ===`、
 ///   `=== SESSION CONTEXT ===`）及合成消息中更新工作路径，跨工作区迁移时移除旧仓库遗留的 `- Git branch:`；
 /// - 绝不改写普通用户或助手历史正文中的内容。
@@ -3793,16 +3793,21 @@ fn rewrite_fork_context_in_messages(
     target_working_dir_display: Option<&str>,
     dir_changed: bool,
 ) {
-    let old_sid_marker = format!(
-        "{}{source_id}",
-        crate::session::status_reminder::SESSION_ID_PREFIX
-    );
-    let new_sid_marker = format!(
-        "{}{destination_id}",
-        crate::session::status_reminder::SESSION_ID_PREFIX
-    );
+    let sid_prefix = crate::session::status_reminder::SESSION_ID_PREFIX;
+    let old_sid_marker = format!("{sid_prefix}{source_id}");
+    let new_sid_marker = format!("{sid_prefix}{destination_id}");
     for msg in messages {
-        if msg.text.contains(&old_sid_marker) {
+        if (msg.role == Role::User || msg.synthetic || msg.text.contains("<system-reminder>"))
+            && msg.text.contains(sid_prefix)
+        {
+            let rewritten = crate::session::status_reminder::rewrite_session_id_in_text(
+                &msg.text,
+                destination_id,
+            );
+            if rewritten != msg.text {
+                msg.text = rewritten;
+            }
+        } else if msg.text.contains(&old_sid_marker) {
             msg.text = msg.text.replace(&old_sid_marker, &new_sid_marker);
         }
         let Some(new_cwd) = target_working_dir_display else {
@@ -9218,5 +9223,55 @@ mod tests {
         assert!(forked.snapshot.messages[0]
             .text
             .contains("- Git branch: main."));
+    }
+
+    #[test]
+    fn fork_rewrites_inherited_ancestor_session_id_even_across_multi_hop_forks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("proj-a");
+        let dst_dir = tmp.path().join("proj-b");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_mgr = SessionManager::with_root(tmp.path().join("bucket-a"));
+        let dst_mgr = SessionManager::with_root(tmp.path().join("bucket-b"));
+        let lease = src_mgr.acquire_lease("hop-2-id").unwrap();
+        let snap = SessionSnapshot::new(vec![
+            Message::system("<environment>\n- Project working directory: `a`.\n</environment>"),
+            Message::user(
+                "first prompt\n\n<system-reminder>\nCurrent session ID: ancestor-111 — keep clean\n</system-reminder>",
+            ),
+        ]);
+        let mut meta = SessionMeta::new("hop-2-id", src_dir.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.message_count = 2;
+        src_mgr
+            .commit_native_import(
+                &lease,
+                Some(&snap),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        let dst_str = dst_dir.to_string_lossy().into_owned();
+        let (forked, dst_lease) = src_mgr
+            .fork_native_session_with_messages_into(
+                &dst_mgr,
+                "hop-2-id",
+                "hop-3-id",
+                None,
+                None,
+                Some(&dst_str),
+                200,
+            )
+            .unwrap();
+        drop(dst_lease);
+
+        assert!(!forked.snapshot.messages[1].text.contains("ancestor-111"));
+        assert!(forked.snapshot.messages[1]
+            .text
+            .contains("Current session ID: hop-3-id — keep clean"));
     }
 }

@@ -75,7 +75,7 @@ pub use rewind::{
     WorkspaceRestoreReceipt,
 };
 pub use snapshot::{RewindTransactionReceipt, SnapshotHook};
-pub use status_reminder::StatusReminderHook;
+pub use status_reminder::{rewrite_session_id_in_text, StatusReminderHook};
 pub use tool_metrics::{ToolMetricRecord, ToolMetricStatus};
 pub use transcript::{ToolRecord, TranscriptHook, TurnRecord, UsageRecord};
 pub use usage_provider::UsageRecordingProvider;

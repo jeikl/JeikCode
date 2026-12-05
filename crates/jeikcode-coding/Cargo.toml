@@ -47,6 +47,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 anyhow = "1"
 tracing = "0.1"
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 
 [dev-dependencies]
 # in-memory capturing Telemetry for the TelemetryHook test.

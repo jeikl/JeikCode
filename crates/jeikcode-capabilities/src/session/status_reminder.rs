@@ -30,7 +30,7 @@ use crate::tools::bash_runtime::{
     legacy_bash_runtime_state, ActiveBackgroundTask, BashRuntimeState,
 };
 
-pub(crate) const SESSION_ID_PREFIX: &str = "Current session ID: ";
+pub const SESSION_ID_PREFIX: &str = "Current session ID: ";
 
 /// 构建单次注入的会话 ID 提示行，严格约束仅在排查配置目录会话文件或传递工具/技能参数时才读取磁盘会话。
 fn format_session_id_line(session_id: &str) -> String {
@@ -93,14 +93,33 @@ impl StatusReminderHook {
         }
     }
 
-    /// 快速扫描全部后端上下文：仅当上下文中尚未包含当前会话 ID 标记时才返回待注入的 ID。
+    /// 对齐所有真实用户消息中的旧版/继承 `Current session ID:` 标记为当前有效会话 ID。
+    /// 内容一致时不触发任何文本变更，确保正常对话的提示词前缀字节稳定。
+    fn reconcile_session_ids(&self, convo: &mut Conversation) {
+        let Some(sid) = self.effective_session_id() else {
+            return;
+        };
+        for msg in convo
+            .messages
+            .iter_mut()
+            .filter(|m| m.role == Role::User && !m.synthetic)
+        {
+            if msg.text.contains(SESSION_ID_PREFIX) {
+                let updated = rewrite_session_id_in_text(&msg.text, &sid);
+                if updated != msg.text {
+                    msg.text = updated;
+                }
+            }
+        }
+    }
+
+    /// 仅扫描真实用户消息：当真实用户消息尚未包含当前 `Current session ID: {sid}` 时才需要注入。
     fn pending_session_id_for_turn(&self, convo: &Conversation) -> Option<String> {
         let sid = self.effective_session_id()?;
         let needle = format!("{SESSION_ID_PREFIX}{sid}");
-        let already_injected = convo
-            .messages
-            .iter()
-            .any(|message| message.text.contains(&needle));
+        let already_injected = convo.messages.iter().any(|message| {
+            message.role == Role::User && !message.synthetic && message.text.contains(&needle)
+        });
         (!already_injected).then_some(sid)
     }
 
@@ -248,8 +267,48 @@ impl Default for StatusReminderHook {
     }
 }
 
+/// 将文本中的任意 `Current session ID: <old_id>` 替换为 `new_session_id`。
+/// 保留前后结构与同行后续文本（例如 `<system-reminder>` 或补充日期说明）。
+pub fn rewrite_session_id_in_text(text: &str, new_session_id: &str) -> String {
+    if new_session_id.trim().is_empty() || !text.contains(SESSION_ID_PREFIX) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let mut changed = false;
+    while let Some(rel) = text[cursor..].find(SESSION_ID_PREFIX) {
+        let match_start = cursor + rel;
+        let id_start = match_start + SESSION_ID_PREFIX.len();
+        let rest = &text[id_start..];
+        let id_len = rest
+            .find(|c: char| c.is_whitespace() || c == '<')
+            .unwrap_or(rest.len());
+        let existing_id = &rest[..id_len];
+        out.push_str(&text[cursor..id_start]);
+        if existing_id.is_empty() || existing_id == new_session_id {
+            out.push_str(existing_id);
+        } else {
+            out.push_str(new_session_id);
+            changed = true;
+        }
+        cursor = id_start + id_len;
+    }
+    if !changed {
+        return text.to_string();
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 /// 将会话 ID 提示补注到既有用户提问（通常为受 `sacred_floor` 压缩保护的首轮提问）尾部。
+/// 若已存在旧版 `Current session ID:` 标记，直接原地替换为新 ID 而非重复追加。
 fn inject_session_id_into_existing_prompt(text: &mut String, session_id: &str) {
+    if text.contains(SESSION_ID_PREFIX) {
+        let replaced = rewrite_session_id_in_text(text, session_id);
+        if replaced != *text {
+            *text = replaced;
+        }
+    }
     let needle = format!("{SESSION_ID_PREFIX}{session_id}");
     if text.contains(&needle) {
         return;
@@ -274,7 +333,12 @@ fn inject_session_id_into_existing_prompt(text: &mut String, session_id: &str) {
 
 #[async_trait]
 impl LifecycleHooks for StatusReminderHook {
+    async fn session_start(&self, convo: &mut Conversation, _resumed: bool) {
+        self.reconcile_session_ids(convo);
+    }
+
     async fn turn_start(&self, convo: &mut Conversation) {
+        self.reconcile_session_ids(convo);
         let pending_session_id = self.pending_session_id_for_turn(convo);
         let first_real_idx = convo
             .messages
@@ -697,6 +761,51 @@ mod tests {
                 .contains("\n\nCurrent session ID: sess-from-bash-runtime — "),
             "bound bash_runtime session_id should be injected: {}",
             convo.messages[0].text
+        );
+    }
+
+    #[tokio::test]
+    async fn session_start_and_turn_start_replace_stale_session_id_in_place() {
+        let hook = StatusReminderHook::new().with_session_id("sess-dest-222");
+        let mut convo = Conversation::default();
+        convo.messages = vec![
+            Message::system("<environment>\n</environment>"),
+            Message::user(
+                "原始首轮提问\n\n<system-reminder>\nCurrent session ID: sess-old-111 — Use this ONLY when needed.\n</system-reminder>",
+            ),
+            Message::assistant("ok", Vec::new()),
+            Message::user("迁移后继续"),
+        ];
+
+        hook.session_start(&mut convo, true).await;
+        assert!(!convo.messages[1].text.contains("sess-old-111"));
+        assert!(convo.messages[1]
+            .text
+            .contains("Current session ID: sess-dest-222 — Use this ONLY when needed."));
+        assert_eq!(
+            convo.messages[1].text.matches(SESSION_ID_PREFIX).count(),
+            1,
+            "must replace in place instead of duplicating session id marker"
+        );
+
+        hook.turn_start(&mut convo).await;
+        assert!(!convo.messages[1].text.contains("sess-old-111"));
+        assert!(!convo.messages[3].text.contains(SESSION_ID_PREFIX));
+
+        // 测试同一条含日期与旧 ID 的首轮提示直接触发 turn_start 也能原地替换而不重复追加。
+        let hook2 = StatusReminderHook::new().with_session_id("sess-dest-333");
+        let mut convo2 = Conversation::default();
+        convo2.messages = vec![Message::user(
+            "单轮\n\n<system-reminder>\nCurrent session ID: sess-old-000\n\nCurrent date: 2026-12-05\n</system-reminder>",
+        )];
+        hook2.turn_start(&mut convo2).await;
+        assert!(!convo2.messages[0].text.contains("sess-old-000"));
+        assert!(convo2.messages[0]
+            .text
+            .contains("Current session ID: sess-dest-333"));
+        assert_eq!(
+            convo2.messages[0].text.matches(SESSION_ID_PREFIX).count(),
+            1
         );
     }
 }

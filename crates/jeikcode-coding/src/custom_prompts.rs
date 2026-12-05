@@ -70,10 +70,12 @@ const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 
 ## Runtime Environment
 - Platform: {os_platform}.
+- Hardware: {hardware_spec}.
 - Project working directory: `{working_dir}`.
 - Command habit: {command_habit}.
 - Temp files: use `\"$TMPDIR\"` instead of hardcoding `/tmp`; it works for shell-internal paths and as an argument to native Windows programs (python / node / curl, etc.); use `\"$TMPDIR_WIN\"` for nested non-bash shells.
-- Desktop: use `\"$DESKTOP\"` instead of assuming `~/Desktop`; it honors a relocated or redirected desktop; `\"$DESKTOP_WIN\"` is the equivalent alias.{github_coauthor_section}
+- Desktop: use `\"$DESKTOP\"` instead of assuming `~/Desktop`; it honors a relocated or redirected desktop; `\"$DESKTOP_WIN\"` is the equivalent alias.
+- Resource constraint: Do not run resource-heavy builds or tests (such as Rust or Go compilation/test suites) on machines with less than 1 GB of RAM.{github_coauthor_section}
 </environment>";
 
 /// 内置只读基线 `Environment` 按系统设置开关附带的 GitHub 共同署名规范（保持纯英文 Agent Core 规范）。
@@ -1094,6 +1096,7 @@ pub fn render_builtin_environment_with_options(
     include_github_coauthor: bool,
 ) -> String {
     let os_platform = detect_os_platform();
+    let hardware_spec = detect_hardware_spec();
     let command_habit = detect_command_habit();
     let cwd = working_dir
         .filter(|p| !p.as_os_str().is_empty())
@@ -1110,6 +1113,7 @@ pub fn render_builtin_environment_with_options(
     };
     BUILTIN_ENVIRONMENT_TEMPLATE
         .replace("{os_platform}", &os_platform)
+        .replace("{hardware_spec}", &hardware_spec)
         .replace("{working_dir}", &cwd)
         .replace("{command_habit}", &command_habit)
         .replace("{github_coauthor_section}", &github_coauthor_section)
@@ -1971,6 +1975,47 @@ fn detect_macos_platform() -> String {
     format!("macOS ({arch})")
 }
 
+/// 动态检测宿主机 CPU 核数与总物理内存容量（进程级缓存，确保提示词前缀字节稳定）。
+pub fn detect_hardware_spec() -> String {
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let cpu_cores = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .ok();
+            let mut sys = sysinfo::System::new();
+            sys.refresh_memory();
+            format_hardware_spec(cpu_cores, sys.total_memory())
+        })
+        .clone()
+}
+
+fn format_hardware_spec(cpu_cores: Option<usize>, total_memory_bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    let cpu_part = match cpu_cores {
+        Some(1) => "1 core CPU".to_string(),
+        Some(n) => format!("{n} cores CPU"),
+        None => "unknown CPU".to_string(),
+    };
+
+    let mem_part = if total_memory_bytes >= GIB {
+        let gb = total_memory_bytes as f64 / GIB as f64;
+        if (gb - gb.round()).abs() < 0.05 {
+            format!("{} GB RAM", gb.round() as u64)
+        } else {
+            format!("{gb:.1} GB RAM")
+        }
+    } else if total_memory_bytes > 0 {
+        format!("{} MB RAM", (total_memory_bytes / MIB).max(1))
+    } else {
+        "unknown RAM".to_string()
+    };
+
+    format!("{cpu_part}, {mem_part}")
+}
+
 /// Dynamically determine command habit based on host OS.
 pub fn detect_command_habit() -> String {
     #[cfg(target_os = "windows")]
@@ -2018,8 +2063,28 @@ mod tests {
         assert!(env.ends_with("</environment>"));
         assert!(env.contains("Identity: JeikCode AI coding Agent"));
         assert!(env.contains("project_instructions >> memory > user_preferences > system_rules"));
+        assert!(env.contains("- Hardware: "));
         assert!(env.contains("Project working directory: `E:/code/jeikcode`."));
+        assert!(env.contains("less than 1 GB of RAM."));
         assert!(!env.contains("Git branch:"));
+    }
+
+    #[test]
+    fn hardware_spec_formats_gb_and_mb_units() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            format_hardware_spec(Some(16), 32 * GIB),
+            "16 cores CPU, 32 GB RAM"
+        );
+        assert_eq!(
+            format_hardware_spec(Some(1), 512 * MIB),
+            "1 core CPU, 512 MB RAM"
+        );
+        assert_eq!(
+            format_hardware_spec(Some(8), 15 * GIB + 800 * MIB),
+            "8 cores CPU, 15.8 GB RAM"
+        );
     }
 
     #[test]
