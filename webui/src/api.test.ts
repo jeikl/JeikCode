@@ -1099,3 +1099,23 @@ test('getSkills and getCommands forward clean working_dir query params', async (
     globalThis.fetch = originalFetch;
   }
 });
+
+test('getDesktopSettings fallback defaults process_display_mode to key_details without overriding server value', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response('down', { status: 503 })) as typeof fetch;
+    const { getDesktopSettings } = await import('./api.ts');
+    const fallback = await getDesktopSettings();
+    assert.equal(fallback.process_display_mode, 'key_details');
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ close_action: 'tray', process_display_mode: 'full' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    const preserved = await getDesktopSettings();
+    assert.equal(preserved.process_display_mode, 'full');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

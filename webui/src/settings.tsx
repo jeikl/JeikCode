@@ -140,7 +140,7 @@ function readProcessDisplayMode(): ProcessDisplayMode {
   } catch {
     /* ignore */
   }
-  return 'full';
+  return 'key_details';
 }
 
 function readLang(): Lang {

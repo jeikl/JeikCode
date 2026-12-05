@@ -1869,7 +1869,7 @@ fn default_agent_global_mode() -> String {
 }
 
 fn default_process_display_mode() -> String {
-    "full".to_string()
+    "key_details".to_string()
 }
 
 fn default_toggle_shortcut() -> String {
@@ -1890,7 +1890,7 @@ pub struct DesktopSettingsPayload {
     /// 选择 `"global"` 策略时生效的全局模式：`"build"` | `"plan"` | `"accept_edits"` | `"bypass"`。
     #[serde(default = "default_agent_global_mode")]
     pub agent_global_mode: String,
-    /// 工作过程展示模式：`"full"`（完整过程，默认）或 `"key_details"`（关键细节）。
+    /// 工作过程展示模式：`"key_details"`（关键细节，默认）或 `"full"`（完整过程）。
     #[serde(default = "default_process_display_mode")]
     pub process_display_mode: String,
     /// 仅 GitHub 仓库提交附带 JeikCode 共同署名 Trailer（默认开启）。
@@ -1984,7 +1984,9 @@ pub(crate) fn normalize_desktop_settings(
             .wire()
             .to_string();
     let trimmed_display_mode = payload.process_display_mode.trim();
-    payload.process_display_mode = if trimmed_display_mode.eq_ignore_ascii_case("key_details")
+    payload.process_display_mode = if trimmed_display_mode.eq_ignore_ascii_case("full") {
+        "full".to_string()
+    } else if trimmed_display_mode.eq_ignore_ascii_case("key_details")
         || trimmed_display_mode.eq_ignore_ascii_case("standard")
     {
         "key_details".to_string()
@@ -2054,8 +2056,8 @@ fn desktop_settings_from_object(
         process_display_mode: root
             .get("process_display_mode")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("full")
-            .to_string(),
+            .map(str::to_string)
+            .unwrap_or_else(default_process_display_mode),
         github_coauthor: root
             .get("github_coauthor")
             .and_then(serde_json::Value::as_bool)
@@ -2923,48 +2925,58 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("desktop-settings.json");
 
-        assert_eq!(
-            super::load_desktop_settings_payload_at(&path).process_display_mode,
-            "full"
-        );
-
-        let key_details = super::merge_desktop_settings_at(
-            &path,
-            &super::DesktopSettingsUpdate {
-                process_display_mode: Some("KEY_DETAILS".into()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(key_details.process_display_mode, "key_details");
+        // 全新安装默认展示关键细节
         assert_eq!(
             super::load_desktop_settings_payload_at(&path).process_display_mode,
             "key_details"
         );
 
-        // Unrelated updates must preserve the persisted display mode.
-        let after_other = super::merge_desktop_settings_at(
-            &path,
-            &super::DesktopSettingsUpdate {
-                close_action: Some("tray".into()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(after_other.process_display_mode, "key_details");
+        // 无该字段的老版本配置文件升级读取时默认展示关键细节，且不覆盖已有其他字段
+        std::fs::write(&path, r#"{"close_action":"tray"}"#).unwrap();
+        let upgraded = super::load_desktop_settings_payload_at(&path);
+        assert_eq!(upgraded.process_display_mode, "key_details");
+        assert_eq!(upgraded.close_action, "tray");
 
-        let back_to_full = super::merge_desktop_settings_at(
+        // 用户显式切换为 full 后持久化保留，不受无关更新或后续读取影响
+        let to_full = super::merge_desktop_settings_at(
             &path,
             &super::DesktopSettingsUpdate {
                 process_display_mode: Some("FULL".into()),
                 ..Default::default()
             },
         );
-        assert_eq!(back_to_full.process_display_mode, "full");
+        assert_eq!(to_full.process_display_mode, "full");
+        assert_eq!(
+            super::load_desktop_settings_payload_at(&path).process_display_mode,
+            "full"
+        );
 
+        // 修改其他设置时不得覆盖用户已配置的 process_display_mode
+        let after_other = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                close_action: Some("quit".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(after_other.process_display_mode, "full");
+
+        // 用户切回 key_details
+        let back_to_key = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                process_display_mode: Some("KEY_DETAILS".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(back_to_key.process_display_mode, "key_details");
+
+        // 非法值归一为默认 key_details
         let normalized = super::normalize_desktop_settings(super::DesktopSettingsPayload {
             process_display_mode: "unexpected".into(),
             ..Default::default()
         });
-        assert_eq!(normalized.process_display_mode, "full");
+        assert_eq!(normalized.process_display_mode, "key_details");
     }
 
     #[test]
