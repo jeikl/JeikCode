@@ -3800,37 +3800,43 @@ mod tests {
     fn minimax_final_snapshot_does_not_duplicate_text() {
         let mut d = SseDecoder::new();
         let mut ev = Vec::new();
-        ev.extend(d.feed(
-            line(json!({
-                "object": "chat.completion.chunk",
-                "choices": [{"index": 0, "delta": {
-                    "content": "Hi! How can I help you today", "role": "assistant",
-                    "name": "MiniMax AI", "audio_content": ""
-                }}]
-            }))
-            .as_bytes(),
-        ));
-        ev.extend(d.feed(
-            line(json!({
-                "object": "chat.completion.chunk",
-                "choices": [{"index": 0, "finish_reason": "stop", "delta": {
-                    "content": "?", "role": "assistant",
-                    "name": "MiniMax AI", "audio_content": ""
-                }}]
-            }))
-            .as_bytes(),
-        ));
+        ev.extend(
+            d.feed(
+                line(json!({
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {
+                        "content": "Hi! How can I help you today", "role": "assistant",
+                        "name": "MiniMax AI", "audio_content": ""
+                    }}]
+                }))
+                .as_bytes(),
+            ),
+        );
+        ev.extend(
+            d.feed(
+                line(json!({
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "finish_reason": "stop", "delta": {
+                        "content": "?", "role": "assistant",
+                        "name": "MiniMax AI", "audio_content": ""
+                    }}]
+                }))
+                .as_bytes(),
+            ),
+        );
         // 终态快照：全量 message（正文 + 思考都是全文）
-        ev.extend(d.feed(
-            line(json!({
-                "object": "chat.completion",
-                "choices": [{"index": 0, "finish_reason": "stop", "message": {
-                    "content": "Hi! How can I help you today?", "role": "assistant",
-                    "name": "MiniMax AI", "audio_content": ""
-                }}]
-            }))
-            .as_bytes(),
-        ));
+        ev.extend(
+            d.feed(
+                line(json!({
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                        "content": "Hi! How can I help you today?", "role": "assistant",
+                        "name": "MiniMax AI", "audio_content": ""
+                    }}]
+                }))
+                .as_bytes(),
+            ),
+        );
         ev.extend(d.feed(b"data: [DONE]\n"));
 
         let text: String = ev
@@ -3841,7 +3847,8 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            text, "Hi! How can I help you today?",
+            text,
+            "Hi! How can I help you today?",
             "final snapshot must not be appended after delta text; got {:?}",
             kinds(&ev)
         );
@@ -3853,37 +3860,43 @@ mod tests {
     fn minimax_final_snapshot_does_not_duplicate_reasoning_or_pollute_extra() {
         let mut d = SseDecoder::new();
         let mut ev = Vec::new();
-        ev.extend(d.feed(
-            line(json!({
-                "object": "chat.completion.chunk",
-                "choices": [{"index": 0, "delta": {
-                    "reasoning_content": "We need answer", "role": "assistant",
-                    "name": "MiniMax AI", "audio_content": ""
-                }}]
-            }))
-            .as_bytes(),
-        ));
-        ev.extend(d.feed(
-            line(json!({
-                "object": "chat.completion.chunk",
-                "choices": [{"index": 0, "delta": {
-                    "reasoning_content": " in Chinese.", "role": "assistant",
-                    "name": "MiniMax AI", "audio_content": ""
-                }}]
-            }))
-            .as_bytes(),
-        ));
-        ev.extend(d.feed(
-            line(json!({
-                "object": "chat.completion",
-                "choices": [{"index": 0, "finish_reason": "stop", "message": {
-                    "content": "我正在检查端口。",
-                    "reasoning_content": "We need answer in Chinese.",
-                    "role": "assistant", "name": "MiniMax AI", "audio_content": ""
-                }}]
-            }))
-            .as_bytes(),
-        ));
+        ev.extend(
+            d.feed(
+                line(json!({
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {
+                        "reasoning_content": "We need answer", "role": "assistant",
+                        "name": "MiniMax AI", "audio_content": ""
+                    }}]
+                }))
+                .as_bytes(),
+            ),
+        );
+        ev.extend(
+            d.feed(
+                line(json!({
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {
+                        "reasoning_content": " in Chinese.", "role": "assistant",
+                        "name": "MiniMax AI", "audio_content": ""
+                    }}]
+                }))
+                .as_bytes(),
+            ),
+        );
+        ev.extend(
+            d.feed(
+                line(json!({
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                        "content": "我正在检查端口。",
+                        "reasoning_content": "We need answer in Chinese.",
+                        "role": "assistant", "name": "MiniMax AI", "audio_content": ""
+                    }}]
+                }))
+                .as_bytes(),
+            ),
+        );
         ev.extend(d.feed(b"data: [DONE]\n"));
 
         let reasoning: String = ev
@@ -3894,7 +3907,8 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            reasoning, "We need answer in Chinese.",
+            reasoning,
+            "We need answer in Chinese.",
             "final snapshot reasoning must not be appended after delta reasoning; got {:?}",
             kinds(&ev)
         );

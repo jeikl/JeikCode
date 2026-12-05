@@ -30446,18 +30446,41 @@ mod tests {
         legacy_meta.message_count = 2;
         manager.write_meta(&legacy_meta).unwrap();
 
+        let legacy_slash_bucket = "8d2df7d0c1300619";
+        let slash_manager = SessionManager::with_root(tmp.path().join(legacy_slash_bucket));
+        let mut slash_meta = SessionMeta::new("legacy-slash-session", "/placeholder", 20);
+        slash_meta.working_dir = "//?/D:/repo/Demo".into();
+        slash_meta.message_count = 2;
+        slash_manager.write_meta(&slash_meta).unwrap();
+
         let active = CatalogLocation {
             id: "legacy-win-session".into(),
             project_bucket: legacy_bucket.into(),
         };
         let projects = list_projects_in_root(tmp.path(), Some(&active)).unwrap();
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].hash, legacy_bucket);
+        assert_eq!(projects.len(), 2);
+        let win_proj = projects.iter().find(|p| p.hash == legacy_bucket).unwrap();
         assert_eq!(
-            projects[0].working_dir,
+            win_proj.working_dir,
             std::path::PathBuf::from(r"C:\Users\Administrator")
         );
-        assert_eq!(projects[0].name, "Administrator");
+        // Unix 下 `\` 不是路径分隔符，`.file_name()` 会保留完整字符串；Windows 下拆出目录名。
+        let expected_win_name = if cfg!(windows) {
+            "Administrator"
+        } else {
+            r"C:\Users\Administrator"
+        };
+        assert_eq!(win_proj.name, expected_win_name);
+
+        let slash_proj = projects
+            .iter()
+            .find(|p| p.hash == legacy_slash_bucket)
+            .unwrap();
+        assert_eq!(
+            slash_proj.working_dir,
+            std::path::PathBuf::from("D:/repo/Demo")
+        );
+        assert_eq!(slash_proj.name, "Demo");
 
         let sessions = list_sessions_in_root(tmp.path(), legacy_bucket, Some(&active)).unwrap();
         assert_eq!(sessions.len(), 1);

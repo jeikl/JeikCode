@@ -9217,9 +9217,15 @@ mod tests {
         assert_eq!(forked.meta.working_dir, r"C:\Users\Administrator");
         assert!(!forked.snapshot.messages[0].text.contains("//?/"));
         assert!(!forked.snapshot.messages[0].text.contains(r"\\?\"));
-        assert!(forked.snapshot.messages[0]
-            .text
-            .contains("- Project working directory: `C:/Users/Administrator`."));
+        // `pathnorm::to_display` 仅在 Windows 上把 `\` 转为 `/`，非 Windows 保持原始反斜杠字符不变。
+        let expected_display = if cfg!(windows) {
+            "C:/Users/Administrator"
+        } else {
+            r"C:\Users\Administrator"
+        };
+        assert!(forked.snapshot.messages[0].text.contains(&format!(
+            "- Project working directory: `{expected_display}`."
+        )));
         assert!(forked.snapshot.messages[0]
             .text
             .contains("- Git branch: main."));
