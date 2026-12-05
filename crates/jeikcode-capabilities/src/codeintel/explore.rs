@@ -670,14 +670,18 @@ impl CodeExploreTool {
 
         // Step 1: Score all symbols in the workspace.
         let t_retrieval_start = std::time::Instant::now();
-        // Candidate pruning for large graphs. Each intent contributes its own
-        // postings intersection; if any intent cannot be pruned, fall back to
-        // the full scan (precision over speed). Small graphs return None.
+        // Candidate pruning and IDF statistics both depend only on the active graph;
+        // build/load them concurrently with `rayon::join` instead of paying two sequential stalls.
         let t_cand_idx_start = std::time::Instant::now();
-        let candidate_index = if candidates_enabled {
-            self.index.get_candidate_index(&root)
+        let (candidate_index, prefetched_idf_stats) = if candidates_enabled && bm25_enabled {
+            rayon::join(
+                || self.index.get_candidate_index(&root),
+                || self.index.get_idf_stats(&root),
+            )
+        } else if candidates_enabled {
+            (self.index.get_candidate_index(&root), None)
         } else {
-            None
+            (None, None)
         };
         let cand_idx_ms = t_cand_idx_start.elapsed().as_millis() as u64;
 
@@ -707,11 +711,11 @@ impl CodeExploreTool {
         // the same bounded candidate set as the scorer.
         let t_bm25_start = std::time::Instant::now();
         let bm25_scores: HashMap<SymbolId, f64> = {
-            let enabled = std::env::var("JEIKCODE_EXPLORE_BM25").as_deref() != Ok("0");
-            if enabled {
-                // 复用 CodeIndex 缓存的 IDF 统计: 首次从 stats.v1.json 加载/
-                // 构建后落盘, 之后每次查询(含所有共享该索引的会话)零重算。
-                if let Some(stats) = self.index.get_idf_stats(&root) {
+            if bm25_enabled {
+                // 复用并行预取或缓存的 IDF 统计。
+                if let Some(stats) =
+                    prefetched_idf_stats.or_else(|| self.index.get_idf_stats(&root))
+                {
                     super::retrieval::bm25_search_with_candidates(
                         &graph,
                         &stats,
@@ -737,8 +741,7 @@ impl CodeExploreTool {
         // Chinese query can cosine-match English code without any model.
         let t_concept_start = std::time::Instant::now();
         let query_concept_vec: Vec<f32> = {
-            let enabled = std::env::var("JEIKCODE_EXPLORE_CONCEPT").as_deref() == Ok("1");
-            if enabled {
+            if concept_enabled {
                 super::retrieval::concept_projection(search_text, &query_tokens.expanded_terms)
             } else {
                 Vec::new()
