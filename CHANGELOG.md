@@ -21,6 +21,58 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.5.6 (2026-12-06)
+
+**v7.5.6 consolidates the entire v7.5.6-beta.1 through v7.5.6-beta.9 release line on top of v7.5.5. It introduces zero-config Remote Access HTTPS/TLS lifecycle management and lossless cross-protocol reasoning passthrough; upgrades WebUI Work Process Display Modes, multi-image attachments (#122), keyboard-driven user input cards, and visual MCP, Skills, Prompts, and Terminal Check settings; hardens multi-session isolation, overflow recovery, and workspace-strict parallel code intelligence; and unifies effective-user home discovery across CLI, daemon, desktop, and system services.**
+
+- **[Remote Access & TLS] Built-in persistent HTTPS/TLS lifecycle**:
+  - Added `self_signed`, zero-email ACME HTTP-01, and `custom` PEM provisioning with automatic HTTP-to-HTTPS `308` redirects, zero-downtime certificate hot reloading, 6-hour RFC 9773 ARI renewal checks, live log streaming, and full 11-locale localization.
+
+- **[Providers & Reasoning] Lossless cross-protocol reasoning, smart model discovery, and clean errors**:
+  - Preserved lossless encrypted/opaque reasoning signatures and thinking blocks across OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Gemini with tiered `400`/`422` parameter fallback, per-session compatibility memory, and unified DeepSeek, Claude, Gemini, and Mistral rules.
+  - Enforced mutually exclusive reasoning level vs. budget controls, added the `minimal` tier (`1024`), restored Gemini uppercase effort passthrough (`LOW` with `includeThoughts: false`), and eliminated reasoning budget checkbox flickering.
+  - Added smart provider/model sorting, `-2` disambiguation for slash/duplicate names, Gemini `base_url` normalization (`/v1` to `/v1beta`), fallback `/models` discovery with cross-protocol auth header probing, instant cache invalidation, removal of the `window/8` output soft cap, explicit Ollama removal errors, and raw upstream errors with agent guidance on `/v1/*` compatibility endpoints.
+
+- **[WebUI & Collaboration] Process Display Modes, composer controls, multi-image input, and visual configuration**:
+  - Added Work Process Display Modes (`Key Details` default vs. `Full Process`, preserving existing user preferences), composer model/effort alignment and light-mode/RTL polish, `ForkSessionPopover`, `ResizeObserver` sidebar actions, project/session pinning, `Ctrl/Cmd+Click` Markdown `file:` reveal, HTTP clipboard fallback, and new-chat project sync (#117).
+  - Added 10-image attachments with paste/drag-and-drop and dynamic request budgets (#122), centered active approvals, `UserInputCard` keyboard shortcuts (`1-9`, `Enter`, `Ctrl+Enter`, `Ctrl+-`/`Ctrl+'`, `Esc`), and byte-offset WebSocket terminal resume/epoch reset.
+  - Added visual **MCP & Skills** and **Prompts** settings tabs (modular Markdown blocks, `preferences/`, `github_coauthor` default on, global MCP/Skills isolation, IME/prompt-strip fixes) plus the **Terminal Check** tab (`--path-only`).
+  - Added headless/SSH `/fs/list` directory picker fallback, popover scroll guards, event-ID system notice deduplication, and security updates (`dompurify` `3.5.1`, `ws` `8.23.1`).
+
+- **[Code Intelligence, Kernel & Sessions] Workspace-strict fast indexing and rock-solid multi-session safety**:
+  - Enforced strict workspace-root containment in the code graph (purging out-of-root stale units/edges on load and reconciliation, fixing `code_explore(path: ".")` parent escapes), switched query-triggered discovery to early-stop traversal while keeping `jeikcode init` exhaustive, parallelized call-edge and large-graph candidate index building, concurrent index setup, and phase-level background timing logs.
+  - Guaranteed concurrent multi-project session isolation, rollback safety protecting compacted messages (`Esc` never reverts completed turns), causal message ordering with stop-then-edit serialization, automatic overflow compaction/recovery after shrinking model context windows (`1M` to `272K`), stale anchor invalidation, MiniMax streaming dedup, cross-workspace `copy`/`move` reconciliation with `\\?\` prefix stripping, tail `<system-reminder>` forwarding, case-insensitive rule lookup, and multi-`in_progress` Todo tracking.
+
+- **[Desktop, CLI, Services & Platform] Unified user home resolution and OS installer fixes**:
+  - Unified effective-user home (`JEIKCODE_HOME`, `real_home_dir`) across CLI, daemon, prompts, MCP, hooks, skills, and OS services (`systemd`, `procd`, `launchd`, Windows startup).
+  - Kept `--minimized` autostart desktop launches in tray (#104), cleaned installer `PATH` entries via `NSIS_HOOK_POSTUNINSTALL`, fixed Windows shutdown backend-restart safety (#119), long Windows `PATH` updates (`>1023` chars via `REG_EXPAND_SZ`), schedule missing-model validation, debug WebUI embed (#121), `macos-15-intel` `x64` desktop builds, and published Adaptive-Sentry 2.0 documentation.
+
+---
+
+**v7.5.6 正式版完整汇总了 v7.5.6-beta.1 至 v7.5.6-beta.9 的全部迭代成果：引入开箱即用的远程访问持久 HTTPS/TLS 证书托管与跨协议无损思考透传；带来“关键详情 / 完整过程”展示模式、10 图附件上传（#122）、快捷键驱动的用户提问卡片以及可视化的 MCP 与技能、提示词和终端检查设置页；加固多项目并发会话隔离、上下文溢出压缩恢复与工作区严格隔离的并行代码图谱检索引擎；并在 CLI、服务端、桌面端与各类系统服务中统一真实用户主目录解析。**
+
+- **[远程访问与 TLS] 内置持久化 HTTPS/TLS 全生命周期管理**：
+  - 支持自签证书、免邮箱 ACME HTTP-01 自动申请与自定义 PEM 上传三种模式，提供 HTTP 至 HTTPS 的 `308` 自动跳转、证书零停机热重载、每 6 小时一次的 RFC 9773 ARI 续期巡检、实时配置日志弹窗及完整 11 语言本地化。
+
+- **[模型商与推理控制] 跨协议无损思考透传、智能模型发现与清晰报错**：
+  - 在 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 与 Gemini 四大协议间完整保留加密及不透明思考签名，配合分级 `400`/`422` 参数回退、会话级兼容记忆与统一厂商规则引擎（DeepSeek、Claude、Gemini、Mistral）。
+  - 严格互斥思考等级与预算开关，新增 `minimal` 档位（`1024`），恢复 Gemini 思考等级大写透传（关闭时自动附带 `includeThoughts: false`），并修复推理预算复选框勾选闪烁问题。
+  - 新增厂商与模型智能排序、含斜杠或重名模型 `-2` 自动消歧、Gemini `base_url` `/v1` 至 `/v1beta` 自动规范化、`/models` 备用路径与跨协议鉴权探测、配置保存后即时缓存失效、移除 `window/8` 输出软上限、对已移除的 Ollama 协议给出明确迁移提示，以及 `/v1/*` 兼容接口原始错误与 Agent 指引透传。
+
+- **[WebUI 与交互] 工作过程展示模式、编排器选择、多图输入与可视化设置**：
+  - 新增工作过程展示模式（默认收拢为精简“关键详情”，保留已有用户偏好并支持切换“完整过程”），优化输入框模型与推理等级对齐、浅色主题与 RTL 布局，新增分支分叉弹窗、`ResizeObserver` 自适应侧边栏菜单、项目与会话置顶、Markdown `file:` 链接快捷定位、HTTP 剪贴板回退及新建对话项目同步（#117）。
+  - 支持单条消息最多 10 张图片粘贴/拖拽/选择上传与动态上下文预算（#122），将待审批与提问卡置于聊天区上方居中展示并支持全键盘快捷操作（`1-9`、`Enter`、`Ctrl+Enter`、`Ctrl+-`/`Ctrl+'`、`Esc`），支持 WebSocket 终端按字节偏移断线续传与纪元重置。
+  - 在设置中新增可视化的 **MCP 与技能**、**提示词**（模块化 Markdown 块与用户偏好、默认开启署名）及 **终端检查**（`--path-only`）标签页，隔离全局 MCP 与技能，并修复输入法组合与自定义包裹剥离问题。
+  - 补全无头与 SSH 环境下网页目录选择器回退（`/fs/list`）、弹窗滚动拦截、基于事件 ID 的通知去重，并升级 `dompurify` 至 `3.5.1`、`ws` 至 `8.23.1`。
+
+- **[代码智能、内核与会话] 工作区严格隔离的并行图谱检索与多会话安全**：
+  - 代码图谱强制执行工作区根目录强边界隔离，在加载与调和时自动清除越界脏单元与调用边并修复 `code_explore(path: ".")` 父目录越界问题；日常检索切换为有界早停遍历的同时保持 `jeikcode init` 全量扫描，并行化批量调用边解析与大型图谱候选索引构建，并行重叠后台索引构建步骤并输出分阶段耗时日志。
+  - 保障多项目并发会话隔离、回滚安全与已压缩消息防误删（`Esc` 绝不回退已完成回合）、消息因果序与停机编辑串行化、模型上下文从 `1M` 下调至 `272K` 等溢出场景自动压缩恢复、陈旧压缩基线失效判定、MiniMax 流式去重、跨工作区复制移动路径对齐与 `\\?\` 前缀剥离、尾部 `<system-reminder>` 转发、大小写无关规则匹配及多任务并发状态支持。
+
+- **[桌面端、CLI、系统服务与平台] 统一用户主目录与安装包细节完善**：
+  - 在 CLI、守护进程、提示词、MCP、钩子与技能及 `systemd`/`procd`/`launchd`/Windows 自启服务中统一真实用户主目录（`JEIKCODE_HOME` 与 `real_home_dir`）解析，消除权限提权或环境差异导致的数据目录分叉。
+  - 开机 `--minimized` 自启保持系统托盘静默常驻（#104），补齐 NSIS 卸载清理 `PATH` 钩子、Windows 关机后端防误重启保护（#119）、超 1023 字符 `PATH` 安全写入（`REG_EXPAND_SZ`）、定时任务缺失模型校验、调试构建 WebUI 静态嵌入修复（#121）、macOS x64 构建路由至 `macos-15-intel`，并收录 Adaptive-Sentry 2.0 技术文档。
+
 ## v7.5.6-beta.9 (2026-12-06)
 
 - **[Code Graph & Retrieval] Strict Workspace Isolation, Early-Stop Discovery & Parallel Patching**:
