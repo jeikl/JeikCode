@@ -73,6 +73,8 @@ impl Launchd {
         let label = xml_escape(&Self::label(id));
         let exe = xml_escape(exe);
         let id_esc = xml_escape(id);
+        let jeikcode_home =
+            xml_escape(&jeikcode_config::Config::config_dir().display().to_string());
         let trigger_xml = match trigger {
             LaunchdTrigger::Calendar {
                 hour,
@@ -117,6 +119,11 @@ impl Launchd {
 		<string>{id_esc}</string>
 	</array>
 {trigger_xml}
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>JEIKCODE_HOME</key>
+		<string>{jeikcode_home}</string>
+	</dict>
 	<key>RunAtLoad</key>
 	<false/>
 </dict>
@@ -213,9 +220,14 @@ impl SystemdTimer {
     }
 
     fn render_service(id: &str, exe: &str) -> String {
+        let jeikcode_home = jeikcode_config::Config::config_dir()
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         format!(
             "[Unit]\nDescription=JeikCode scheduled task: {id}\n\n\
-             [Service]\nType=oneshot\nExecStart=\"{exe}\" schedule run {id}\n"
+             [Service]\nType=oneshot\nEnvironment=\"JEIKCODE_HOME={jeikcode_home}\"\nExecStart=\"{exe}\" schedule run {id}\n"
         )
     }
 
@@ -381,7 +393,7 @@ fn get_uid() -> u32 {
 
 #[cfg(target_os = "macos")]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
-    let root = dirs::home_dir()
+    let root = jeikcode_config::util::real_home_dir()
         .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
         .join("Library/LaunchAgents");
     Ok(Box::new(Launchd {
@@ -392,7 +404,7 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
 
 #[cfg(target_os = "linux")]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
-    let root = dirs::home_dir()
+    let root = jeikcode_config::util::real_home_dir()
         .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
         .join(".config/systemd/user");
     Ok(Box::new(SystemdTimer {
@@ -411,7 +423,7 @@ pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 pub fn current() -> anyhow::Result<Box<dyn OsScheduler + Send + Sync>> {
     // Fallback for other platforms — returns SystemdTimer as best-effort.
-    let root = dirs::home_dir()
+    let root = jeikcode_config::util::real_home_dir()
         .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?
         .join(".config/systemd/user");
     Ok(Box::new(SystemdTimer {
@@ -894,6 +906,10 @@ mod tests {
             svc_content.contains("Type=oneshot"),
             "no Type=oneshot in service: {svc_content}"
         );
+        assert!(
+            svc_content.contains("Environment=\"JEIKCODE_HOME="),
+            "no JEIKCODE_HOME in service: {svc_content}"
+        );
     }
 
     /// #3: install must propagate non-zero exit from systemctl enable as an error.
@@ -958,6 +974,10 @@ mod tests {
         assert!(
             !plist_content.contains("<key>Hour</key><integer>"),
             "Hour key and integer must be on separate lines: {plist_content}"
+        );
+        assert!(
+            plist_content.contains("<key>JEIKCODE_HOME</key>"),
+            "JEIKCODE_HOME missing in plist: {plist_content}"
         );
 
         // launchctl bootstrap called with gui/<uid> domain (#4)

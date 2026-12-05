@@ -172,7 +172,7 @@ fn run(args: &[String]) -> i32 {
         return 2;
     };
 
-    let Some(home) = home_override.or_else(dirs::home_dir) else {
+    let Some(home) = home_override.or_else(jeikcode_config::util::real_home_dir) else {
         eprintln!("cannot resolve home directory");
         return 1;
     };

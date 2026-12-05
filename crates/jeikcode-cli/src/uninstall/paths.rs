@@ -69,7 +69,7 @@ pub struct UnixRcPaths {
 
 #[cfg(unix)]
 pub fn unix_rc_paths() -> UnixRcPaths {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let home = jeikcode_config::util::real_home_dir().unwrap_or_else(|| PathBuf::from("."));
     unix_rc_paths_for_home(&home)
 }
 

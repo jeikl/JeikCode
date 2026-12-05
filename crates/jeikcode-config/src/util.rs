@@ -53,21 +53,37 @@ pub fn stable_project_hash(path: &Path) -> String {
 /// answer (containers with no `/etc/passwd` entry, non-Unix).
 pub fn real_home_dir() -> Option<PathBuf> {
     #[cfg(unix)]
-    if let Some(home) = effective_uid_home() {
+    if let Some(home) = effective_uid_passwd().and_then(|pw| pw.home) {
         return Some(home);
     }
     dirs::home_dir()
 }
 
-/// The effective uid's home from the passwd database (`getpwuid_r`, thread-safe).
-/// `None` when the uid has no entry — the caller then falls back to `$HOME`.
+/// 返回当前有效 UID 在 passwd 数据库中的用户名；查不到或非 Unix 平台返回 `None`。
+/// 调用方再按需回退 `USER` / `LOGNAME`，避免 `User=` 与 `real_home_dir()` 身份错配。
+pub fn effective_username() -> Option<String> {
+    #[cfg(unix)]
+    if let Some(username) = effective_uid_passwd().and_then(|pw| pw.username) {
+        return Some(username);
+    }
+    None
+}
+
 #[cfg(unix)]
-fn effective_uid_home() -> Option<PathBuf> {
+struct EffectivePasswd {
+    username: Option<String>,
+    home: Option<PathBuf>,
+}
+
+/// 从 passwd 数据库读取当前有效 UID（`geteuid()`）的用户名与主目录（`getpwuid_r`，线程安全）。
+/// 查无记录时返回 `None`，由调用方回退环境变量。
+#[cfg(unix)]
+fn effective_uid_passwd() -> Option<EffectivePasswd> {
     use std::ffi::CStr;
     use std::ptr;
 
-    // SAFETY: getpwuid_r is the thread-safe passwd lookup; `result` is checked
-    // non-null before `pwd.pw_dir` is read, and the buffer outlives the call.
+    // SAFETY: getpwuid_r 是线程安全的 passwd 查询；读取 pw_name/pw_dir 前已校验 ret == 0、
+    // result 非空以及字段指针非空，且 buf 生命周期覆盖整个调用。
     unsafe {
         let mut pwd: libc::passwd = std::mem::zeroed();
         let mut buf = vec![0u8; 4096];
@@ -82,10 +98,14 @@ fn effective_uid_home() -> Option<PathBuf> {
         );
 
         if ret == 0 && !result.is_null() {
-            let home = CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned();
-            if !home.is_empty() {
-                return Some(PathBuf::from(home));
-            }
+            let username = (!pwd.pw_name.is_null())
+                .then(|| CStr::from_ptr(pwd.pw_name).to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty());
+            let home = (!pwd.pw_dir.is_null())
+                .then(|| CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            return Some(EffectivePasswd { username, home });
         }
     }
     None
@@ -219,5 +239,16 @@ mod tests {
         std::fs::write(&target, "- keep target\n").unwrap();
         assert!(!migrate_legacy_file(&legacy, &target));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "- keep target\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn effective_uid_lookup_resolves_username_and_home() {
+        if let Some(pw) = effective_uid_passwd() {
+            assert_eq!(effective_username(), pw.username);
+            if let Some(home) = pw.home {
+                assert_eq!(real_home_dir(), Some(home));
+            }
+        }
     }
 }

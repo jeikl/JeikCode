@@ -1450,7 +1450,12 @@ pub(crate) fn enriched_path_env() -> Option<std::ffi::OsString> {
 
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if let Some(home) = dirs::home_dir() {
+    #[cfg(any(feature = "tools", feature = "mcp", feature = "provider"))]
+    let home = jeikcode_config::util::real_home_dir();
+    #[cfg(not(any(feature = "tools", feature = "mcp", feature = "provider")))]
+    let home = dirs::home_dir();
+
+    if let Some(home) = home {
         candidates.push(home.join(".local").join("bin"));
         candidates.push(home.join("bin"));
         candidates.push(home.join(".cargo").join("bin"));

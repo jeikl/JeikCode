@@ -105,15 +105,16 @@ pub fn render_procd_script(opts: &ProcdServiceOpts, env: &crate::systemd::Captur
     let command_args = args.join(" ");
 
     // procd 的 `procd_set_param env` 重复调用会生成多个 env 表，后者可能覆盖前者，
-    // 因此所有环境变量合并到同一次调用里。
-    let mut env_pairs = vec![
+    // 因此所有环境变量合并到同一次调用里，并始终固定 JEIKCODE_HOME 与前台同源。
+    let env_pairs = [
         format!("PATH=\"{}\"", env.path),
         format!("HOME=\"{}\"", env.home),
         format!("JEIKCODE_HOST_SERVICE=\"{}\"", opts.service_name),
+        format!(
+            "JEIKCODE_HOME=\"{}\"",
+            jeikcode_config::Config::config_dir().display()
+        ),
     ];
-    if let Ok(val) = std::env::var("JEIKCODE_HOME") {
-        env_pairs.push(format!("JEIKCODE_HOME=\"{val}\""));
-    }
     let env_line = env_pairs.join(" ");
 
     format!(
@@ -550,6 +551,7 @@ mod tests {
         assert!(script.contains("--no-telemetry"));
         assert!(script.contains("procd_set_param respawn"));
         assert!(script.contains("JEIKCODE_HOST_SERVICE=\"jeikcode-13457\""));
+        assert!(script.contains("JEIKCODE_HOME=\""));
         assert_eq!(script.matches("procd_set_param env").count(), 1);
         assert!(script.contains("user root"));
     }
