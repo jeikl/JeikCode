@@ -114,7 +114,13 @@ fn load_from_path(path: &Path) -> SidebarFile {
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| serde_json::from_value::<PinnedProject>(item.clone()).ok())
+                .filter_map(|item| {
+                    let mut p = serde_json::from_value::<PinnedProject>(item.clone()).ok()?;
+                    // 清理旧版本缓存于 sidebar-projects.json 中的 `\\?\` 扩展前缀。
+                    p.working_dir = jeikcode_capabilities::pathnorm::strip_verbatim(&p.working_dir)
+                        .into_owned();
+                    Some(p)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -229,17 +235,18 @@ pub fn prepare_project_dir(raw: &str) -> Result<PathBuf, String> {
 }
 
 fn pin_dir(state: &mut SidebarFile, dir: &std::path::Path) -> PinnedProject {
-    let hash = hash_path(dir);
-    let name = dir
+    let clean_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(dir);
+    let hash = hash_path(&clean_dir);
+    let name = clean_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+        .unwrap_or_else(|| clean_dir.to_string_lossy().into_owned());
     let now = now_secs();
     state.hidden.remove(&hash);
     crate::git_adapter::restore_binding_for_project(&hash);
     if let Some(existing) = state.pinned.iter_mut().find(|p| p.hash == hash) {
-        existing.working_dir = dir.to_string_lossy().into_owned();
+        existing.working_dir = clean_dir.to_string_lossy().into_owned();
         existing.name = name;
         existing.last_updated = now;
         return existing.clone();
@@ -247,7 +254,7 @@ fn pin_dir(state: &mut SidebarFile, dir: &std::path::Path) -> PinnedProject {
     let pinned = PinnedProject {
         hash,
         name,
-        working_dir: dir.to_string_lossy().into_owned(),
+        working_dir: clean_dir.to_string_lossy().into_owned(),
         session_count: 0,
         created_at: now,
         last_updated: now,

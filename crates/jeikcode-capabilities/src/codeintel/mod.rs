@@ -149,12 +149,7 @@ pub fn register_codeintel_tools_with_mode(reg: &mut ToolRegistry, _mode: &CodeIn
 /// path form that matches the graph's stored file paths.
 pub(crate) fn canonical(p: &Path) -> PathBuf {
     let c = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let s = c.to_string_lossy();
-    let stripped = s
-        .strip_prefix(r"\\?\")
-        .or_else(|| s.strip_prefix("//?/"))
-        .unwrap_or(&s);
-    PathBuf::from(stripped)
+    crate::pathnorm::strip_verbatim_path(&c)
 }
 
 /// Lowercase, unify slashes, strip `\\?\` / trailing separators — matching key only.

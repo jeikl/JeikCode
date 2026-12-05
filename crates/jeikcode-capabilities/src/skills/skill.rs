@@ -57,10 +57,11 @@ pub(crate) fn is_skill_md_name(name: &str) -> bool {
 /// can't contain `\`, so the replace is lossless. On Unix, `\` is a legal filename char,
 /// so leave it. Display-only — never used for IO.
 fn display_skill_path(raw: &str, is_windows: bool) -> String {
+    let clean = crate::pathnorm::strip_verbatim(raw);
     if is_windows {
-        raw.replace('\\', "/")
+        clean.replace('\\', "/")
     } else {
-        raw.to_string()
+        clean.into_owned()
     }
 }
 
@@ -472,5 +473,21 @@ mod tests {
         assert!(validate_skill_name("a--b").is_err());
         assert!(validate_skill_name("has space").is_err());
         assert_eq!(make_name("My/Skill", Some("Plug")), "plug:my-skill");
+    }
+
+    #[test]
+    fn display_skill_path_strips_verbatim_prefixes() {
+        assert_eq!(
+            display_skill_path(r"\\?\C:\Users\Administrator\.jeikcode\skills\demo", true),
+            "C:/Users/Administrator/.jeikcode/skills/demo"
+        );
+        assert_eq!(
+            display_skill_path("//?/D:/repo/skills/demo", true),
+            "D:/repo/skills/demo"
+        );
+        assert_eq!(
+            display_skill_path(r"\\?\UNC\server\share\skills\demo", true),
+            "//server/share/skills/demo"
+        );
     }
 }

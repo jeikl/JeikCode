@@ -11,7 +11,7 @@ import {
 } from '../api';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { normalizeCapabilityDir } from '../lib/capabilityState';
-import { toWorkspaceDisplayPath } from '../lib/displayPath';
+import { stripExtendedPathPrefix, toWorkspaceDisplayPath } from '../lib/displayPath';
 import { onGlobalEvent } from '../lib/globalEvents';
 import { movePromptBlock } from '../lib/promptBlockOrder';
 import {
@@ -154,13 +154,13 @@ export function PromptsSettingsPane({
     initialUi.scope === 'workspace' ? 'workspace' : 'global',
   );
   const defaultWorkspace = useMemo(
-    () => currentCwd?.trim() || projects[0]?.working_dir || '',
+    () => stripExtendedPathPrefix(currentCwd?.trim() || projects[0]?.working_dir || ''),
     [currentCwd, projects],
   );
   const [selectedCwd, setSelectedCwd] = useState<string>(
-    () => currentCwd?.trim() || initialUi.selectedCwd || defaultWorkspace,
+    () => stripExtendedPathPrefix(currentCwd?.trim() || initialUi.selectedCwd || defaultWorkspace),
   );
-  const prevCurrentCwdRef = useRef((currentCwd || '').trim());
+  const prevCurrentCwdRef = useRef(stripExtendedPathPrefix((currentCwd || '').trim()));
 
   const [systemBlocks, setSystemBlocks] = useState<PromptBlockItem[]>([]);
   const [userWrap, setUserWrap] = useState<{

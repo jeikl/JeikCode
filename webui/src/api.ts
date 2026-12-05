@@ -1259,13 +1259,44 @@ export interface RuntimeSessionInfo {
   terminal_seq?: number;
 }
 
+function cleanWorkingDirField(value: unknown): string {
+  return typeof value === 'string' ? stripExtendedPathPrefix(value) : '';
+}
+
+function normalizeProjectInfo(p: ProjectInfo): ProjectInfo {
+  const working_dir = cleanWorkingDirField(p?.working_dir);
+  return working_dir === p?.working_dir ? p : { ...p, working_dir };
+}
+
+function normalizeProjectState(p: ProjectState): ProjectState {
+  if (!p) return p;
+  const working_dir = cleanWorkingDirField(p.working_dir);
+  const previous_dir =
+    typeof p.previous_dir === 'string' ? stripExtendedPathPrefix(p.previous_dir) : p.previous_dir;
+  const recent_dirs = Array.isArray(p.recent_dirs)
+    ? p.recent_dirs.map((d) => cleanWorkingDirField(d))
+    : p.recent_dirs;
+  return { ...p, working_dir, previous_dir, recent_dirs };
+}
+
+function normalizeSessionRow<T extends { working_dir?: string }>(row: T): T {
+  if (!row || typeof row.working_dir !== 'string') return row;
+  const clean = stripExtendedPathPrefix(row.working_dir);
+  return clean === row.working_dir ? row : { ...row, working_dir: clean };
+}
+
+function normalizeRuntimeRow(row: RuntimeSessionInfo): RuntimeSessionInfo {
+  const clean = cleanWorkingDirField(row?.working_dir);
+  return clean === row?.working_dir ? row : { ...row, working_dir: clean };
+}
+
 /** Live runners across sessions, including the latest terminal label. */
 export async function getRuntimeSessions(): Promise<RuntimeSessionInfo[]> {
   const resp = await apiFetch('/runtime/sessions', { headers: authHeaders() });
   if (!resp.ok) throw new Error(`runtime sessions failed: ${resp.status}`);
   const body: unknown = await resp.json();
   if (!Array.isArray(body)) throw new Error('runtime sessions returned an invalid payload');
-  return body as RuntimeSessionInfo[];
+  return (body as RuntimeSessionInfo[]).map(normalizeRuntimeRow);
 }
 
 /** Session id and event version from a clicked OS toast, or null when unavailable. */
@@ -1912,7 +1943,7 @@ export async function listSessions(): Promise<SessionMetaWithProject[]> {
   if (!resp.ok) throw new Error(`list sessions failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('list sessions returned an invalid payload');
-  return data as SessionMetaWithProject[];
+  return (data as SessionMetaWithProject[]).map(normalizeSessionRow);
 }
 
 // A single project's sessions, UNCAPPED (reads one bucket directly). This is
@@ -1933,7 +1964,7 @@ export async function listProjectSessions(projectHash: string): Promise<SessionM
   if (!resp.ok) throw new Error(`list project sessions failed: ${resp.status}`);
   const list: unknown = await resp.json();
   if (!Array.isArray(list)) throw new Error('list project sessions returned an invalid payload');
-  const rows = (list as SessionMeta[]).map((m) => ({ ...m, project_hash: projectHash }));
+  const rows = (list as SessionMeta[]).map((m) => normalizeSessionRow({ ...m, project_hash: projectHash }));
   const etag = resp.headers.get('ETag');
   if (etag) projectSessionsEtagCache.set(projectHash, { etag, rows });
   return rows;
@@ -1961,7 +1992,7 @@ export async function searchSessions(q: string): Promise<SessionMetaWithProject[
   if (!resp.ok) throw new Error(`search sessions failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('search sessions returned an invalid payload');
-  return data as SessionMetaWithProject[];
+  return (data as SessionMetaWithProject[]).map(normalizeSessionRow);
 }
 
 // Resolve a (short) session id to its full record across all projects, UNCAPPED.
@@ -1973,7 +2004,8 @@ export async function resolveSession(id: string): Promise<SessionMetaWithProject
   });
   if (resp.status === 404) return null;
   if (!resp.ok) throw new Error(`resolve session failed: ${resp.status}`);
-  return resp.json();
+  const row = (await resp.json()) as SessionMetaWithProject;
+  return normalizeSessionRow(row);
 }
 
 export interface CreateSessionResponse {
@@ -1989,7 +2021,7 @@ export async function createSession(
   title?: string,
 ): Promise<CreateSessionResponse> {
   const body: Record<string, string> = {};
-  if (workingDir) body.working_dir = workingDir;
+  if (workingDir) body.working_dir = stripExtendedPathPrefix(workingDir);
   if (title) body.title = title;
   const resp = await apiFetch('/sessions', {
     method: 'POST',
@@ -1997,7 +2029,8 @@ export async function createSession(
     body: JSON.stringify(body),
   });
   if (!resp.ok) throw new Error(`create session failed: ${resp.status}`);
-  return resp.json();
+  const created = (await resp.json()) as CreateSessionResponse;
+  return normalizeSessionRow(created);
 }
 
 export async function renameSession(
@@ -2158,15 +2191,19 @@ export async function forkSession(
     mode?: 'copy' | 'move';
   },
 ): Promise<ForkSessionResult> {
+  const payload = params.working_dir
+    ? { ...params, working_dir: stripExtendedPathPrefix(params.working_dir) }
+    : params;
   const resp = await apiFetch(
     `/projects/${encodeURIComponent(projectHash)}/sessions/${encodeURIComponent(sessionId)}/fork`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify(params),
+      body: JSON.stringify(payload),
     },
   );
-  return readApiJson(resp);
+  const res = await readApiJson<ForkSessionResult>(resp);
+  return normalizeSessionRow(res);
 }
 
 // --- Config types ---
@@ -2485,7 +2522,7 @@ export async function getProjects(): Promise<ProjectInfo[]> {
   if (!resp.ok) throw new Error(`list projects failed: ${resp.status}`);
   const body: unknown = await resp.json();
   if (!Array.isArray(body)) throw new Error('list projects returned an invalid payload');
-  return body as ProjectInfo[];
+  return (body as ProjectInfo[]).map(normalizeProjectInfo);
 }
 
 export interface SidebarProjects {
@@ -2540,7 +2577,7 @@ function parsePinRecord(raw: unknown): Record<string, number> {
 function parseSidebarProjects(body: Partial<SidebarProjects> | null | undefined): SidebarProjects {
   return {
     hidden: Array.isArray(body?.hidden) ? body.hidden.filter((h) => typeof h === 'string') : [],
-    pinned: Array.isArray(body?.pinned) ? body.pinned : [],
+    pinned: Array.isArray(body?.pinned) ? body.pinned.map(normalizeProjectInfo) : [],
     pinned_projects: parsePinRecord(body?.pinned_projects),
     pinned_sessions: parsePinRecord(body?.pinned_sessions),
   };
@@ -2630,7 +2667,7 @@ export interface ProjectState {
 export async function getProject(): Promise<ProjectState> {
   const resp = await apiFetch('/project', { headers: authHeaders() });
   if (!resp.ok) throw new Error(`get project failed: ${resp.status}`);
-  return resp.json();
+  return normalizeProjectState((await resp.json()) as ProjectState);
 }
 
 // --- MCP server status ---
@@ -2769,7 +2806,8 @@ export interface CapabilityItem {
  * another project's servers and skills.
  */
 export async function getCapabilities(workingDir?: string): Promise<CapabilityItem[]> {
-  const q = workingDir ? `?working_dir=${encodeURIComponent(workingDir)}` : '';
+  const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : '';
+  const q = cleanWd ? `?working_dir=${encodeURIComponent(cleanWd)}` : '';
   const resp = await apiFetch(`/capabilities${q}`, { headers: authHeaders() });
   if (!resp.ok) throw new Error(`capabilities failed: ${resp.status}`);
   const body = await resp.json() as { items?: CapabilityItem[] };
@@ -2787,10 +2825,11 @@ export async function toggleCapability(
   disabled: boolean,
   workingDir?: string,
 ): Promise<{ ok: boolean; error?: string; runtime_reloaded?: boolean }> {
+  const cleanWd = workingDir ? stripExtendedPathPrefix(workingDir) : workingDir;
   const resp = await apiFetch('/capabilities/toggle', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify({ kind, id, scope, disabled, working_dir: workingDir }),
+    body: JSON.stringify({ kind, id, scope, disabled, working_dir: cleanWd }),
   });
   const data = await resp.json().catch(() => null);
   if (!resp.ok) {
@@ -3480,7 +3519,7 @@ function uploadOneFile(
     xhr.onerror = () => reject(new Error('upload failed'));
     xhr.onabort = () => reject(new Error('upload aborted'));
     const body = new FormData();
-    body.append('working_dir', workingDir);
+    body.append('working_dir', stripExtendedPathPrefix(workingDir));
     body.append('files', file, file.name || 'upload.bin');
     xhr.send(body);
   });
@@ -3505,9 +3544,12 @@ export async function changeDir(path: string, setDefault = false): Promise<CdRes
       'Content-Type': 'application/json',
       ...authHeaders(),
     },
-    body: JSON.stringify({ path, set_default: setDefault }),
+    body: JSON.stringify({ path: stripExtendedPathPrefix(path), set_default: setDefault }),
   });
-  return resp.json();
+  const res = (await resp.json()) as CdResponse;
+  return typeof res?.current_dir === 'string'
+    ? { ...res, current_dir: stripExtendedPathPrefix(res.current_dir) }
+    : res;
 }
 
 /** Delete a historical project and its sessions catalog. */
@@ -3596,7 +3638,8 @@ export async function getSession(
   if (!resp.ok) {
     throw new Error(`getSession failed with status ${resp.status}`);
   }
-  const detail = normalizeSessionTodoSnapshot((await resp.json()) as SessionDetail);
+  const rawDetail = (await resp.json()) as SessionDetail;
+  const detail = normalizeSessionTodoSnapshot(normalizeSessionRow(rawDetail));
   const etag = resp.headers.get('ETag');
   if (cacheable && etag) {
     sessionDetailEtagCache.delete(requestPath);
@@ -4523,7 +4566,17 @@ export async function getBootstrap(opts?: { force?: boolean }): Promise<Bootstra
   const req = (async () => {
     const resp = await apiFetch('/api/bootstrap', { headers: authHeaders() });
     if (!resp.ok) throw new Error(`bootstrap failed: ${resp.status}`);
-    const data = (await resp.json()) as BootstrapResponse;
+    const raw = (await resp.json()) as BootstrapResponse;
+    const data: BootstrapResponse = {
+      ...raw,
+      project: normalizeProjectState(raw.project),
+      projects: Array.isArray(raw.projects) ? raw.projects.map(normalizeProjectInfo) : [],
+      sessions: Array.isArray(raw.sessions) ? raw.sessions.map(normalizeSessionRow) : [],
+      sidebar: parseSidebarProjects(raw.sidebar),
+      runtime_sessions: Array.isArray(raw.runtime_sessions)
+        ? raw.runtime_sessions.map(normalizeRuntimeRow)
+        : [],
+    };
     bootstrapCache = { at: Date.now(), data };
     return data;
   })().finally(() => {

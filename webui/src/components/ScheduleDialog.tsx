@@ -23,6 +23,7 @@ import { ModelSelector } from './ModelSelector';
 import { Markdown } from './Markdown';
 import { ConfirmDialog } from './ConfirmDialog';
 import { WorkspaceSelector } from './WorkspaceSelector';
+import { stripExtendedPathPrefix } from '../lib/displayPath';
 import { getPageZoom } from '../lib/pageZoom';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { getMissingModelName } from '../lib/modelSelection';
@@ -148,7 +149,7 @@ function taskToFormState(task: ScheduleTask): ScheduleFormState {
     id: task.id,
     title: task.title,
     prompt: task.prompt,
-    cwd: task.cwd || '',
+    cwd: stripExtendedPathPrefix(task.cwd || ''),
     enabled: task.enabled,
     oneShot: Boolean(task.one_shot),
     sessionMode: task.session_mode === 'reuse' ? 'reuse' : 'isolated',
@@ -202,8 +203,8 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
   const [cwdPickerOpen, setCwdPickerOpen] = useState(false);
 
   const defaultWorkspace = useMemo(() => {
-    if (currentCwd && currentCwd.trim()) return currentCwd.trim();
-    return projects[0]?.working_dir || '';
+    if (currentCwd && currentCwd.trim()) return stripExtendedPathPrefix(currentCwd.trim());
+    return stripExtendedPathPrefix(projects[0]?.working_dir || '');
   }, [currentCwd, projects]);
 
   const [form, setForm] = useState<ScheduleFormState>(() => createEmptyForm(defaultWorkspace));
@@ -841,7 +842,7 @@ export function ScheduleDialog({ projects, currentCwd, onClose }: ScheduleDialog
                                     </div>
                                     <div class="schedule-ai-created-body">
                                       <strong>{ct.title}</strong>
-                                      <span>{summarizeSchedule(ct)} · {ct.cwd}</span>
+                                      <span>{summarizeSchedule(ct)} · {stripExtendedPathPrefix(ct.cwd || '')}</span>
                                     </div>
                                     <button
                                       type="button"

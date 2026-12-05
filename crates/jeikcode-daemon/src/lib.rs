@@ -8452,12 +8452,14 @@ fn list_projects_from_entries(
             created_at = created_at.min(c);
             if u >= last_updated {
                 last_updated = u;
-                working_dir = entry.working_dir.clone();
-                name = entry
-                    .working_dir
+                // 历史旧目录可能保留了 `\\?\` 扩展前缀，展示与项目状态统一剥离（不改动物理 bucket 哈希）。
+                let clean_wd =
+                    jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir);
+                name = clean_wd
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "unknown".into());
+                working_dir = clean_wd;
             }
         }
         if created_at == u64::MAX {
@@ -8558,7 +8560,7 @@ fn catalog_entry_to_session_summary(
     SessionSummary {
         id: entry.id.clone(),
         name: entry.name.clone(),
-        working_dir: entry.working_dir.clone(),
+        working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir),
         created_at: u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000,
         updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
         message_count: entry.message_count,
@@ -9909,7 +9911,9 @@ fn build_session_detail_response(
             let detail = SessionDetail {
                 id: session.meta.id,
                 name: session.meta.name,
-                working_dir: PathBuf::from(session.meta.working_dir),
+                working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                    std::path::Path::new(&session.meta.working_dir),
+                ),
                 created_at: u64::try_from(session.meta.created_at.max(0)).unwrap_or(0),
                 updated_at: u64::try_from(session.meta.updated_at.max(0)).unwrap_or(0),
                 message_count,
@@ -9946,6 +9950,7 @@ fn build_session_detail_response(
         Ok(None) if crate::native_live::is_session_draft(&id) => {
             // OpenCode draft: allocated via POST /sessions but not catalog-persisted yet.
             let working_dir = crate::native_live::session_draft_working_dir(&id)
+                .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(&p))
                 .unwrap_or_else(|| PathBuf::from("."));
             let detail = SessionDetail {
                 cursor: SessionCursor {
@@ -11989,7 +11994,9 @@ fn collect_runtime_session_rows() -> Vec<RuntimeSessionRow> {
         .into_iter()
         .map(|entry| RuntimeSessionRow {
             session_id: entry.session_id,
-            working_dir: entry.working_dir.to_string_lossy().into_owned(),
+            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir)
+                .to_string_lossy()
+                .into_owned(),
             activity: activity_label(entry.activity).to_string(),
             last_terminal: entry.last_terminal,
             terminal_seq: entry.terminal_seq,
@@ -12095,6 +12102,9 @@ async fn create_session(
     // Determine working directory
     let mut working_dir = match req.working_dir {
         Some(dir) => {
+            let dir = normalize_working_dir_case(
+                jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir),
+            );
             let mut proj = state.project.write().await;
             update_project_state(&mut proj, &dir);
             dir
@@ -12152,7 +12162,9 @@ async fn append_session_messages(
     Json(req): Json<AppendSessionMessagesRequest>,
 ) -> impl IntoResponse {
     let working_dir = match req.working_dir {
-        Some(dir) => dir,
+        Some(dir) => {
+            normalize_working_dir_case(jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir))
+        }
         None => {
             let project = state.project.read().await;
             project.working_dir.clone()
@@ -14090,7 +14102,9 @@ async fn fork_session(
             name: forked.meta.name,
             parent_id: source_id,
             root_id,
-            working_dir: PathBuf::from(&forked.meta.working_dir),
+            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                std::path::Path::new(&forked.meta.working_dir),
+            ),
             project_hash: dest_project_hash,
             message_count: forked.meta.message_count,
             turn_count: forked.meta.turn_count,
@@ -18229,10 +18243,15 @@ async fn chat_stream(
     Json(mut req): Json<ChatRequest>,
 ) -> axum::response::Response {
     // Use current project working directory if not specified
-    if req.working_dir.is_none() {
-        let project = state.project.read().await;
-        req.working_dir = Some(project.working_dir.clone());
-    }
+    req.working_dir = match req.working_dir {
+        Some(dir) => Some(normalize_working_dir_case(
+            jeikcode_capabilities::pathnorm::strip_verbatim_path(&dir),
+        )),
+        None => {
+            let project = state.project.read().await;
+            Some(project.working_dir.clone())
+        }
+    };
 
     // Expand user-invoked command templates (`/name args`) before the message is
     // persisted or sent to the model. Skills are never expanded here.
@@ -18617,10 +18636,15 @@ pub(crate) async fn process_chat_request(
         model: provider_config.model.clone(),
     });
 
-    // Get working directory
+    // Get working directory（统一剥离 Windows `\\?\` 扩展前缀，避免传入提示词或会话元数据）
     let mut working_dir = req
         .working_dir
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(&p))
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(&p))
+                .unwrap_or_default()
+        });
 
     let (session_id, initial_messages, is_new_session) =
         if let Some(ref session_id_str) = req.session_id {
@@ -18629,7 +18653,7 @@ pub(crate) async fn process_chat_request(
             // 快速切换或存在前端竞态导致传了其他项目的 req.working_dir，
             // 草稿注册时的 working directory 具有绝对权威，绝不能穿透或归入其他项目桶！
             if let Some(draft_dir) = crate::native_live::session_draft_working_dir(session_id_str) {
-                working_dir = draft_dir;
+                working_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(&draft_dir);
             }
             let project_bucket = NativeSessionManager::project_hash(&working_dir);
             match crate::legacy_convert::load_catalog_session_view_in_project(
@@ -18645,7 +18669,9 @@ pub(crate) async fn process_chat_request(
                     // 如果在该 project_bucket 未找到，跨项目尝试解析该会话真实的归属项目，
                     // 自动校正 working_dir，避免因客户端传错目录导致报错或落盘错乱。
                     if let Ok(Some(resolved)) = resolve_session_by_id(session_id_str) {
-                        let resolved_dir = PathBuf::from(&resolved.meta.working_dir);
+                        let resolved_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                            std::path::Path::new(&resolved.meta.working_dir),
+                        );
                         let resolved_bucket = &resolved.project_hash;
                         if let Ok(Some(session)) =
                             crate::legacy_convert::load_catalog_session_view_in_project(
@@ -23867,7 +23893,9 @@ pub(crate) async fn resolve_capability_project(
     requested: Option<&str>,
 ) -> std::path::PathBuf {
     if let Some(dir) = requested.map(str::trim).filter(|dir| !dir.is_empty()) {
-        let path = std::path::PathBuf::from(dir);
+        let path = normalize_working_dir_case(
+            jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(dir)),
+        );
         if path.is_dir() {
             return path;
         }
@@ -24344,7 +24372,8 @@ async fn mcp_add(
     let reload_project = (!is_global).then(|| project_dir.clone());
     let runtime_reloaded = reload_mcp_and_live_runtime(&state, true, reload_project).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-        working_dir: (!is_global).then(|| project_dir.to_string_lossy().to_string()),
+        working_dir: (!is_global)
+            .then(|| jeikcode_capabilities::pathnorm::to_display(&project_dir)),
     });
 
     (
@@ -24454,7 +24483,8 @@ async fn mcp_remove_internal(
     let reload_project = (!touched_global).then(|| project_dir.clone());
     let runtime_reloaded = reload_mcp_and_live_runtime(state, true, reload_project).await;
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged {
-        working_dir: (!touched_global).then(|| project_dir.to_string_lossy().to_string()),
+        working_dir: (!touched_global)
+            .then(|| jeikcode_capabilities::pathnorm::to_display(&project_dir)),
     });
 
     (
@@ -30342,6 +30372,41 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "only the physical bucket may list these sessions"
+        );
+    }
+
+    #[test]
+    fn list_projects_and_sessions_strip_verbatim_prefix_while_keeping_bucket() {
+        use jeikcode_capabilities::session::{CatalogLocation, SessionManager, SessionMeta};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy_bucket = "7c1ce6c9b02ff508";
+        let manager = SessionManager::with_root(tmp.path().join(legacy_bucket));
+
+        // 模拟历史磁盘遗留的 `\\?\C:\Users\Administrator` 会话记录
+        let mut legacy_meta = SessionMeta::new("legacy-win-session", "/placeholder", 10);
+        legacy_meta.working_dir = r"\\?\C:\Users\Administrator".into();
+        legacy_meta.message_count = 2;
+        manager.write_meta(&legacy_meta).unwrap();
+
+        let active = CatalogLocation {
+            id: "legacy-win-session".into(),
+            project_bucket: legacy_bucket.into(),
+        };
+        let projects = list_projects_in_root(tmp.path(), Some(&active)).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].hash, legacy_bucket);
+        assert_eq!(
+            projects[0].working_dir,
+            std::path::PathBuf::from(r"C:\Users\Administrator")
+        );
+        assert_eq!(projects[0].name, "Administrator");
+
+        let sessions = list_sessions_in_root(tmp.path(), legacy_bucket, Some(&active)).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].working_dir,
+            std::path::PathBuf::from(r"C:\Users\Administrator")
         );
     }
 

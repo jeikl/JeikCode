@@ -966,11 +966,12 @@ pub async fn create_schedule_api(
         Err((status, msg)) => return json_error(status, msg).into_response(),
     };
 
-    let cwd = if req.cwd.trim().is_empty() {
+    let raw_cwd = if req.cwd.trim().is_empty() {
         state.bind_working_dir.to_string_lossy().into_owned()
     } else {
         req.cwd.trim().to_string()
     };
+    let cwd = jeikcode_capabilities::pathnorm::strip_verbatim(&raw_cwd).into_owned();
 
     let task = ScheduleTask {
         id: generate_task_id(&title),
@@ -1411,13 +1412,15 @@ pub async fn ai_schedule_dialog_api(
         .into_response();
     }
 
-    let default_cwd = req
+    let raw_default_cwd = req
         .cwd
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| state.bind_working_dir.to_string_lossy().into_owned());
+    let default_cwd =
+        jeikcode_capabilities::pathnorm::strip_verbatim(&raw_default_cwd).into_owned();
 
     let working_dir_path = PathBuf::from(&default_cwd);
     let coding_cfg =

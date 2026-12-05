@@ -53,53 +53,57 @@ export function WorkspaceSelector({
     onPickerOpenChange?.(open);
   };
 
+  const cleanValue = stripExtendedPathPrefix(value || '');
+  const selectedKey = cleanValue ? normalizeDir(cleanValue) : '';
+
   const options: SelectOption<string>[] = useMemo(() => {
     const opts: SelectOption<string>[] = [];
     const seen = new Set<string>();
     for (const p of projects) {
       if (!p.working_dir) continue;
-      const key = normalizeDir(p.working_dir);
+      const cleanDir = stripExtendedPathPrefix(p.working_dir);
+      const key = normalizeDir(cleanDir);
       if (seen.has(key)) continue;
       seen.add(key);
       opts.push({
-        value: p.working_dir,
+        value: cleanDir,
         selectedLabel: (
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, width: '100%' }}>
             <strong style={{ color: 'var(--app-primary-foreground)', whiteSpace: 'nowrap', flexShrink: 0 }}>
-              {p.name || p.working_dir}
+              {p.name || cleanDir}
             </strong>
             <span class="git-input-hint" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
-              {p.working_dir}
+              {cleanDir}
             </span>
           </div>
         ),
         label: (
           <div class="git-select-rich-option">
             <div class="git-select-rich-top">
-              <span class="git-select-rich-title">{p.name || p.working_dir}</span>
+              <span class="git-select-rich-title">{p.name || cleanDir}</span>
             </div>
             <span class="git-select-rich-desc" style={{ fontFamily: 'monospace', wordBreak: 'break-all' }}>
-              {p.working_dir}
+              {cleanDir}
             </span>
           </div>
         ),
       });
     }
-    if (value && !seen.has(normalizeDir(value))) {
+    if (cleanValue && !seen.has(selectedKey)) {
       opts.unshift({
-        value,
+        value: cleanValue,
         selectedLabel: (
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
             <span class="git-channel-status-badge active">{t('schedules.workspaceIsolatedTag')}</span>
             <span style={{ fontFamily: 'monospace', fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {value}
+              {cleanValue}
             </span>
           </div>
         ),
         label: (
           <div class="git-select-rich-option">
             <div class="git-select-rich-top">
-              <span class="git-select-rich-title">{value}</span>
+              <span class="git-select-rich-title">{cleanValue}</span>
               <span class="git-channel-status-badge active">{t('schedules.workspaceIsolatedTag')}</span>
             </div>
             {isolatedHint && <span class="git-select-rich-desc">{isolatedHint}</span>}
@@ -108,7 +112,12 @@ export function WorkspaceSelector({
       });
     }
     return opts;
-  }, [projects, value, isolatedHint, t]);
+  }, [projects, cleanValue, selectedKey, isolatedHint, t]);
+
+  const resolvedSelectValue = useMemo(() => {
+    if (!selectedKey) return '';
+    return options.find((o) => normalizeDir(o.value) === selectedKey)?.value ?? cleanValue;
+  }, [options, selectedKey, cleanValue]);
 
   const handlePickDirectory = () => {
     if (disabled) return;
@@ -128,10 +137,10 @@ export function WorkspaceSelector({
         <div class="workspace-selector-select-wrap">
           <Select
             class="git-adapter-select schedule-workspace-select"
-            value={value}
+            value={resolvedSelectValue}
             options={options}
             disabled={disabled}
-            onChange={onChange}
+            onChange={(next) => onChange(stripExtendedPathPrefix(next))}
           />
         </div>
         <button

@@ -2700,7 +2700,9 @@ impl NativeLiveWireProjector {
             crate::live_hub::LiveViewEvent::Runtime(Runtime::WorkingDirectoryChanged(
                 working_dir,
             )) => LiveWireEvent::WorkingDir {
-                working_dir: working_dir.to_string_lossy().to_string(),
+                working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&working_dir)
+                    .to_string_lossy()
+                    .to_string(),
             },
             crate::live_hub::LiveViewEvent::Runtime(Runtime::ControllerWarning(message)) => {
                 LiveWireEvent::Warning {
@@ -3028,7 +3030,9 @@ async fn live_stream_from_registry(
         project_hash,
         provider,
         mode: live_current_mode_wire(),
-        working_dir: working_dir.to_string_lossy().to_string(),
+        working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&working_dir)
+            .to_string_lossy()
+            .to_string(),
     });
 
     let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
@@ -3180,7 +3184,9 @@ async fn live_stream_from_hub_join(join: crate::live_hub::LiveJoin) -> axum::res
         project_hash,
         provider: join.binding.provider.clone(),
         mode: live_current_mode_wire(),
-        working_dir: snapshot_wd.to_string_lossy().to_string(),
+        working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&snapshot_wd)
+            .to_string_lossy()
+            .to_string(),
     });
     // 连上来的第一帧携带权威运行状态：客户端不靠 replay 是否恰好包含终态，
     // 也不靠轮询。重试中/已结束都能在重连时立即收敛。

@@ -163,7 +163,10 @@ pub(crate) fn config_response(config: &Config) -> ConfigResponse {
     ConfigResponse {
         path: Config::default_path(),
         default_provider: default_selection,
-        default_workdir: config.default_workdir.clone(),
+        default_workdir: config
+            .default_workdir
+            .as_deref()
+            .map(|s| jeikcode_capabilities::pathnorm::strip_verbatim(s).into_owned()),
         providers,
         accounts,
         language,

@@ -9,6 +9,7 @@
 import { VNode } from 'preact';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { InputHistory, canNavigateInputHistory, inputHistoryKey } from '../lib/inputHistory';
+import { stripExtendedPathPrefix } from '../lib/displayPath';
 import { resolveComposerEnterAction, resolveComposerEscapeAction, canEscapeRestoreLastTurn, isMobileComposer, tailQueuedCard } from '../lib/composerShortcuts';
 import { createTimelineFollow } from '../lib/timelineFollow';
 import { collapseComposerTextarea, resizeComposerTextarea } from '../lib/composerLayout';
@@ -687,10 +688,11 @@ export function Chat({
 
   // 当前会话的权威工作目录：优先使用当前会话自身的 working_dir，回退到传入的全局 cwd。
   // 防止多项目切换或新建会话时由于外层 cwd 暂时漂移导致把当前会话的消息发往错误目录。
-  const effectiveWorkingDir =
+  const effectiveWorkingDir = stripExtendedPathPrefix(
     (activeSession && activeSession.id === sessionId && activeSession.working_dir)
       ? activeSession.working_dir
-      : cwd;
+      : cwd || '',
+  );
   /** Mark an AUTHORITATIVE turn terminal (done/stopped/error), NOT a programmatic
    *  send-now stop. It tells the next clock start that the previous task completed. */
   function markTurnTerminal(sid?: string | null) {
@@ -8711,8 +8713,9 @@ export function Chat({
       changeDir: async (path) => {
         const res = await changeDir(path);
         if (res.success) {
-          onCwdChanged?.(res.current_dir);
-          pushCommandNotice(t('cmd.cd.done', { dir: res.current_dir }));
+          const cleanDir = stripExtendedPathPrefix(res.current_dir);
+          onCwdChanged?.(cleanDir);
+          pushCommandNotice(t('cmd.cd.done', { dir: cleanDir }));
         } else {
           pushCommandNotice(res.message);
         }

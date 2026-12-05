@@ -87,7 +87,8 @@ pub struct SessionsArgs {
 }
 
 pub fn sessions(args: SessionsArgs) -> Result<()> {
-    let dir = args.dir.canonicalize().context("project dir not found")?;
+    let dir = jeikcode_capabilities::pathnorm::canonicalize(&args.dir)
+        .context("project dir not found")?;
     let mgr = SessionManager::for_project(&dir);
     let list = mgr.list();
     if list.is_empty() {
@@ -111,7 +112,8 @@ pub fn sessions(args: SessionsArgs) -> Result<()> {
 }
 
 pub async fn code(args: CodeArgs) -> Result<()> {
-    let dir = args.dir.canonicalize().context("working dir not found")?;
+    let dir = jeikcode_capabilities::pathnorm::canonicalize(&args.dir)
+        .context("working dir not found")?;
 
     // Provider creds: flag > env > config.toml (same resolution as `review`).
     let selected = crate::load_config_selection(args.config.as_deref(), args.provider.as_deref())?;

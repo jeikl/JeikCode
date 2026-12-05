@@ -533,7 +533,7 @@ fn list_project_sessions(working_dir: &std::path::Path) -> Vec<(String, SessionS
         let summary = SessionSummary {
             id: entry.id.clone(),
             name: entry.name.clone(),
-            working_dir: entry.working_dir.clone(),
+            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir),
             created_at: u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000,
             updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
             message_count: entry.message_count,
@@ -646,7 +646,9 @@ pub(crate) async fn list_sessions(
                 updated: s.updated_at,
                 message_count: s.message_count,
                 project_hash,
-                working_dir: s.working_dir.display().to_string(),
+                working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&s.working_dir)
+                    .display()
+                    .to_string(),
             })
             .collect::<Vec<_>>()
     })
@@ -680,7 +682,9 @@ pub(crate) async fn get_session(State(state): State<AppState>, Path(id): Path<St
                 updated: s.updated_at,
                 message_count: s.message_count,
                 project_hash,
-                working_dir: s.working_dir.display().to_string(),
+                working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&s.working_dir)
+                    .display()
+                    .to_string(),
             })
     })
     .await

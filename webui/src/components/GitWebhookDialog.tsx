@@ -7,6 +7,7 @@ import { ModelSelector } from './ModelSelector';
 import { getPageZoom } from '../lib/pageZoom';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { stripExtendedPathPrefix } from '../lib/displayPath';
 
 /** 支持的 Git 托管平台渠道类型 */
 export type GitPlatformChannel = 'github' | 'gitlab' | 'gitee' | 'gitea' | 'custom_git';
@@ -819,7 +820,12 @@ export function GitWebhookDialog({ project, onClose, onSaved }: GitWebhookDialog
             </div>
             <div class="git-banner-row">
               <span class="git-banner-label">{t('gitWebhook.rootPath')}</span>
-              <span class="git-banner-path" title={project.working_dir}>{project.working_dir}</span>
+              <span
+                class="git-banner-path"
+                title={stripExtendedPathPrefix(project.working_dir || '')}
+              >
+                {stripExtendedPathPrefix(project.working_dir || '')}
+              </span>
             </div>
           </div>
 

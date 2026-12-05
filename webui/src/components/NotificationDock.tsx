@@ -21,6 +21,7 @@ import {
   UserInputRequestEvent,
   broadcastApprovalMode,
 } from '../api';
+import { stripExtendedPathPrefix } from '../lib/displayPath';
 import {
   dispatchSystemNotification,
   sessionNoticeLabel,
@@ -165,11 +166,14 @@ export function NotificationDock({
 
   useEffect(() => {
     if (!activeSession?.id) return;
+    const cleanWd = activeSession.working_dir
+      ? stripExtendedPathPrefix(activeSession.working_dir)
+      : undefined;
     setHints((prev) => ({
       ...prev,
       [activeSession.id]: {
         name: activeSession.name,
-        workingDir: activeSession.working_dir ?? prev[activeSession.id]?.workingDir,
+        workingDir: cleanWd ?? prev[activeSession.id]?.workingDir,
       },
     }));
   }, [activeSession?.id, activeSession?.name, activeSession?.working_dir]);
@@ -336,7 +340,7 @@ export function NotificationDock({
         const row = event.session;
         setHints((prev) => ({
           ...prev,
-          [row.id]: { name: row.name, workingDir: row.working_dir },
+          [row.id]: { name: row.name, workingDir: stripExtendedPathPrefix(row.working_dir) },
         }));
         return;
       }
@@ -415,7 +419,7 @@ export function NotificationDock({
         for (const session of sessions) {
           next[session.id] = {
             name: session.name,
-            workingDir: session.working_dir,
+            workingDir: stripExtendedPathPrefix(session.working_dir),
           };
         }
         return next;
@@ -472,15 +476,16 @@ export function NotificationDock({
           ids.add(row.session_id);
         }
         if (row.working_dir) {
+          const cleanWd = stripExtendedPathPrefix(row.working_dir);
           setHints((prev) => {
-            if (prev[row.session_id]?.workingDir === row.working_dir && prev[row.session_id]?.name) {
+            if (prev[row.session_id]?.workingDir === cleanWd && prev[row.session_id]?.name) {
               return prev;
             }
             return {
               ...prev,
               [row.session_id]: {
                 name: prev[row.session_id]?.name,
-                workingDir: row.working_dir,
+                workingDir: cleanWd,
               },
             };
           });

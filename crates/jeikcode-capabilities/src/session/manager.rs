@@ -497,6 +497,8 @@ impl SessionMeta {
     /// `now_ms`, empty stats.
     pub fn new(id: impl Into<String>, working_dir: impl Into<String>, now_ms: i64) -> Self {
         let id = id.into();
+        // 剥离 Windows 扩展路径前缀（如 `\\?\` / `//?/` / `/?/`），避免持久化与提示词被污染。
+        let clean_working_dir = crate::pathnorm::strip_verbatim(&working_dir.into()).into_owned();
         Self {
             v: META_VERSION,
             name: format!("session-{id}"),
@@ -507,7 +509,7 @@ impl SessionMeta {
             owner: StorageOwner::Unconfirmed,
             import_info: None,
             fork_info: None,
-            working_dir: working_dir.into(),
+            working_dir: clean_working_dir,
             created_at: now_ms,
             updated_at: now_ms,
             turn_count: 0,
@@ -2310,23 +2312,23 @@ impl SessionManager {
             source.meta.turn_count = u32::try_from(turn_c).unwrap_or(0);
         }
         // 将首次用户请求注入的 `Current session ID: <old>` 替换为新的分叉会话 ID，
-        // 若指定了新的 working_dir，同步更新系统环境与基线提示词中的当前工作路径，避免沿用旧项目路径。
-        let new_wd_display = target_working_dir
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|wd| crate::pathnorm::to_display(Path::new(wd)));
-        let dir_changed = target_working_dir
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_some_and(|wd| {
-                crate::pathnorm::path_case_key(Path::new(&source.meta.working_dir))
-                    != crate::pathnorm::path_case_key(Path::new(wd))
-            });
+        // 同步剥离历史 `\\?\` 前缀并更新系统环境与基线提示词中的当前工作路径，避免沿用旧项目路径或乱码前缀。
+        let requested_wd = target_working_dir.map(str::trim).filter(|s| !s.is_empty());
+        let cleaned_wd = requested_wd
+            .unwrap_or(source.meta.working_dir.as_str())
+            .trim();
+        let cleaned_wd = crate::pathnorm::strip_verbatim(cleaned_wd).into_owned();
+        let effective_wd_display =
+            (!cleaned_wd.is_empty()).then(|| crate::pathnorm::to_display(Path::new(&cleaned_wd)));
+        let dir_changed = requested_wd.is_some_and(|wd| {
+            crate::pathnorm::path_case_key(Path::new(&source.meta.working_dir))
+                != crate::pathnorm::path_case_key(Path::new(wd))
+        });
         rewrite_fork_context_in_messages(
             &mut source.snapshot.messages,
             source_id,
             destination_id,
-            new_wd_display.as_deref(),
+            effective_wd_display.as_deref(),
             dir_changed,
         );
         let source_name_was_placeholder =
@@ -2339,8 +2341,10 @@ impl SessionManager {
             .unwrap_or_else(|| source_id.to_string());
         let mut meta = source.meta.clone();
         meta.id = destination_id.to_string();
-        if let Some(wd) = target_working_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            meta.working_dir = wd.to_string();
+        if !cleaned_wd.is_empty() {
+            meta.working_dir = cleaned_wd;
+        } else {
+            meta.working_dir = crate::pathnorm::strip_verbatim(&meta.working_dir).into_owned();
         }
         meta.name = if source_name_was_placeholder {
             format!("session-{destination_id}")
@@ -4541,7 +4545,7 @@ fn catalog_entry(
                 .map(|fork| fork.root_id.clone()),
             name: native.name,
             project_bucket,
-            working_dir: PathBuf::from(native.working_dir),
+            working_dir: crate::pathnorm::strip_verbatim_path(Path::new(&native.working_dir)),
             created_at_ms: native.created_at,
             updated_at_ms: native.updated_at,
             message_count: native.message_count as usize,
@@ -4562,7 +4566,7 @@ fn catalog_entry(
             name: legacy.name,
             fork_root_id: None,
             project_bucket,
-            working_dir: legacy.working_dir,
+            working_dir: crate::pathnorm::strip_verbatim_path(&legacy.working_dir),
             created_at_ms: checked_legacy_millis(legacy.created_at).ok()?,
             updated_at_ms: checked_legacy_millis(legacy.updated_at).ok()?,
             message_count: legacy.messages.len(),
@@ -9147,5 +9151,72 @@ mod tests {
             .text
             .contains("- Project working directory: `E:/old/repo`."));
         assert!(same_dir_msgs[0].text.contains("- Git branch: main."));
+    }
+
+    #[test]
+    fn session_meta_catalog_and_fork_strip_verbatim_prefixes() {
+        let mut meta = SessionMeta::new("s-verbatim", r"\\?\C:\Users\Administrator", 10);
+        assert_eq!(meta.working_dir, r"C:\Users\Administrator");
+
+        let entry = catalog_entry(
+            "legacy-bucket".into(),
+            "s-verbatim".into(),
+            CatalogAggregate {
+                native: Some({
+                    meta.working_dir = r"\\?\C:\Users\Administrator".into();
+                    meta
+                }),
+                legacy: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(entry.working_dir, PathBuf::from(r"C:\Users\Administrator"));
+
+        // 同目录 fork 历史污染会话时也应清洗 <environment> 与 meta 中的 `\\?\`
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("workspace");
+        fs::create_dir_all(&src_dir).unwrap();
+        let mgr = SessionManager::with_root(tmp.path().join("bucket"));
+        let lease = mgr.acquire_lease("src-verbatim").unwrap();
+        let snap = SessionSnapshot::new(vec![
+            Message::system(
+                "<environment>\n- Project working directory: `//?/C:/Users/Administrator`.\n- Git branch: main.\n</environment>",
+            ),
+            Message::user("hi\n\n<system-reminder>\nCurrent session ID: src-verbatim\n</system-reminder>"),
+        ]);
+        let mut raw_meta = SessionMeta::new("src-verbatim", src_dir.to_string_lossy(), 100);
+        raw_meta.owner = StorageOwner::Native;
+        raw_meta.working_dir = r"\\?\C:\Users\Administrator".into();
+        raw_meta.message_count = 2;
+        mgr.commit_native_import(
+            &lease,
+            Some(&snap),
+            Some(&PresentationFile::default()),
+            &raw_meta,
+        )
+        .unwrap();
+        drop(lease);
+
+        let (forked, dst_lease) = mgr
+            .fork_native_session_with_messages_into(
+                &mgr,
+                "src-verbatim",
+                "dst-clean",
+                None,
+                None,
+                None,
+                200,
+            )
+            .unwrap();
+        drop(dst_lease);
+        assert_eq!(forked.meta.working_dir, r"C:\Users\Administrator");
+        assert!(!forked.snapshot.messages[0].text.contains("//?/"));
+        assert!(!forked.snapshot.messages[0].text.contains(r"\\?\"));
+        assert!(forked.snapshot.messages[0]
+            .text
+            .contains("- Project working directory: `C:/Users/Administrator`."));
+        assert!(forked.snapshot.messages[0]
+            .text
+            .contains("- Git branch: main."));
     }
 }

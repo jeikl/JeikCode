@@ -7,6 +7,7 @@ import {
   type SessionMetaWithProject,
 } from '../../api';
 import { deleteSessionCache } from '../../lib/sessionCache';
+import { stripExtendedPathPrefix } from '../../lib/displayPath';
 import { useT } from '../../settings';
 import { showToast } from '../Toast';
 import { WorkspaceSelector } from '../WorkspaceSelector';
@@ -120,7 +121,9 @@ export function ForkSessionPopover({
 }: ForkSessionPopoverProps) {
   const t = useT();
   const [mode, setMode] = useState<ForkActionMode>('copy');
-  const [workingDir, setWorkingDir] = useState<string>(currentCwd || projects[0]?.working_dir || '');
+  const [workingDir, setWorkingDir] = useState<string>(() =>
+    stripExtendedPathPrefix(currentCwd || projects[0]?.working_dir || ''),
+  );
   const [title, setTitle] = useState<string>(() => makeForkTitleWithSuffix(defaultTitle));
   const [isMobile, setIsMobile] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth <= 720 : false,
@@ -228,14 +231,14 @@ export function ForkSessionPopover({
   }, [anchorEl, onClose]);
 
   const handleWorkspaceChange = (nextCwd: string) => {
-    setWorkingDir(nextCwd);
+    setWorkingDir(stripExtendedPathPrefix(nextCwd));
     setTitle(makeForkTitleWithSuffix(defaultTitle));
     focusTitleEnd();
   };
 
   const handleConfirm = () => {
     if (submitting) return;
-    const resolvedDir = (workingDir || currentCwd || '').trim();
+    const resolvedDir = stripExtendedPathPrefix((workingDir || currentCwd || '').trim()).trim();
     const resolvedTitle = title.trim() || makeForkTitleWithSuffix(defaultTitle);
     onSubmit({
       mode,

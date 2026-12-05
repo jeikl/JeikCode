@@ -914,9 +914,10 @@ fn exec_status(
         .and_then(|c| c.provider_config_for_selection(&provider_name))
         .map(|p| p.model)
         .unwrap_or_default();
+    let clean_working_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(working_dir);
     let body = t(Msg::StatusBody {
         model: &model,
-        dir: &working_dir.display().to_string(),
+        dir: &clean_working_dir.display().to_string(),
         config: &config_path.display().to_string(),
     })
     .into_owned();
@@ -937,7 +938,7 @@ fn exec_status(
         username: None,
         provider: provider_name,
         model,
-        working_dir: working_dir.display().to_string(),
+        working_dir: clean_working_dir.display().to_string(),
         config_path: config_path.display().to_string(),
         text,
     })

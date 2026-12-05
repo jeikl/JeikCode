@@ -353,14 +353,15 @@ export function CwdPicker({ current, onPick, onClose, title, skipChangeDir, incl
               <span class="modal-label">{t('cwd.recentProjects')}</span>
               <div class="cwd-recent-list">
                 {projects.slice(0, 6).map((p) => {
-                  const isCurrent = p.working_dir === browsePath;
+                  const cleanDir = stripExtendedPathPrefix(p.working_dir || '');
+                  const isCurrent = cleanDir === browsePath;
                   return (
                     <div
                       key={p.hash}
                       class={'list-row' + (isCurrent ? ' active' : '')}
-                      onClick={() => handleProjectClick(p.working_dir)}
+                      onClick={() => handleProjectClick(cleanDir)}
                     >
-                      <span class="mono" style="flex:1;min-width:0">{p.working_dir}</span>
+                      <span class="mono" style="flex:1;min-width:0">{cleanDir}</span>
                       {isCurrent && <span class="badge">● {t('cwd.current')}</span>}
                       <button
                         type="button"

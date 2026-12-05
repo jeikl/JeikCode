@@ -2946,10 +2946,11 @@ export function Sidebar({
     if (!allProjects.some((p) => p.hash === pinned.hash)) allProjects.push(pinned);
   }
   if (projectHash && !allProjects.some((p) => p.hash === projectHash) && !hiddenProjectHashes.has(projectHash)) {
+    const cleanCwd = stripExtendedPathPrefix(cwd || '');
     allProjects.unshift({
       hash: projectHash,
-      name: shortDir(cwd || ''),
-      working_dir: cwd || '',
+      name: shortDir(cleanCwd),
+      working_dir: cleanCwd,
       session_count: 0,
       created_at: Date.now(),
       last_updated: Date.now(),
@@ -3047,7 +3048,7 @@ export function Sidebar({
         (s) =>
           (s.name || '').toLowerCase().includes(q) ||
           s.id.toLowerCase().startsWith(q) ||
-          (s.working_dir || '').toLowerCase().includes(q),
+          stripExtendedPathPrefix(s.working_dir || '').toLowerCase().includes(q),
       )
     : [];
 
@@ -3688,7 +3689,7 @@ export function Sidebar({
                         <PinIcon filled size={11} />
                       </span>
                     )}
-                    <span class="project-group-name" title={p.working_dir}>
+                    <span class="project-group-name" title={stripExtendedPathPrefix(p.working_dir || '')}>
                       {p.name || shortDir(p.working_dir)}
                     </span>
 
@@ -3699,7 +3700,9 @@ export function Sidebar({
                           <button
                             type="button"
                             class="project-group-action-btn"
-                            onClick={() => void revealInFileExplorer(p.working_dir).catch(() => {})}
+                            onClick={() =>
+                              void revealInFileExplorer(stripExtendedPathPrefix(p.working_dir)).catch(() => {})
+                            }
                             title={t('sidebar.revealInExplorer')}
                             aria-label={t('sidebar.revealInExplorer')}
                           >
@@ -3729,7 +3732,7 @@ export function Sidebar({
                             class="project-group-action-btn"
                             onClick={() => {
                               exitSelectMode();
-                              onNew(p.working_dir, p.hash);
+                              onNew(stripExtendedPathPrefix(p.working_dir || ''), p.hash);
                             }}
                             title={t('sidebar.newChat')}
                             aria-label={t('sidebar.newChat')}
@@ -4156,7 +4159,7 @@ export function Sidebar({
                 const p = projectMenu.project;
                 setProjectMenu(null);
                 exitSelectMode();
-                onNew(p.working_dir, p.hash);
+                onNew(stripExtendedPathPrefix(p.working_dir || ''), p.hash);
               }}
             >
               <PlusIcon />
@@ -4171,7 +4174,7 @@ export function Sidebar({
               onClick={() => {
                 const p = projectMenu.project;
                 setProjectMenu(null);
-                void revealInFileExplorer(p.working_dir).catch(() => {});
+                void revealInFileExplorer(stripExtendedPathPrefix(p.working_dir || '')).catch(() => {});
               }}
             >
               <FolderOpenIcon />
@@ -4255,7 +4258,7 @@ export function Sidebar({
           anchorEl={forkTarget.anchorEl}
           direction="right"
           projects={allProjects}
-          currentCwd={forkTarget.session.working_dir || cwd || ''}
+          currentCwd={stripExtendedPathPrefix(forkTarget.session.working_dir || cwd || '')}
           defaultTitle={forkTarget.session.name || t('sidebar.newChat')}
           submitting={forkSubmitting}
           onClose={() => {
@@ -4270,7 +4273,7 @@ export function Sidebar({
                 sourceProjectHash: target.project_hash,
                 sourceSessionId: target.id,
                 mode: opts.mode,
-                workingDir: opts.workingDir || target.working_dir || cwd || '',
+                workingDir: stripExtendedPathPrefix(opts.workingDir || target.working_dir || cwd || ''),
                 title: opts.title,
                 excludeActiveReply: true,
                 t,

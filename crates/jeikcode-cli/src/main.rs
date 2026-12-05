@@ -130,9 +130,12 @@ fn restore_terminal_if_tui() {
 /// remains a TUI picker convenience only; it must never override cwd.
 fn resolve_working_dir(cli_dir: Option<PathBuf>) -> PathBuf {
     if let Some(d) = cli_dir {
-        std::fs::canonicalize(&d).unwrap_or(d)
+        jeikcode_capabilities::pathnorm::canonicalize(&d)
+            .unwrap_or_else(|_| jeikcode_capabilities::pathnorm::strip_verbatim_path(&d))
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        std::env::current_dir()
+            .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(&p))
+            .unwrap_or_else(|_| PathBuf::from("."))
     }
 }
 
@@ -141,7 +144,7 @@ fn resolve_serve_workdir(dir: Option<PathBuf>) -> Result<PathBuf, String> {
     if !path.is_dir() {
         return Err(format!("not a directory: {}", path.display()));
     }
-    Ok(std::fs::canonicalize(&path).unwrap_or(path))
+    Ok(jeikcode_capabilities::pathnorm::canonicalize(&path).unwrap_or(path))
 }
 
 fn is_loopback_host(host: &str) -> bool {

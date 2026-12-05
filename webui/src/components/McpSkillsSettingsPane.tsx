@@ -26,7 +26,7 @@ import {
   type SkillsConfigResponse,
 } from '../api';
 import { stripJsonComments } from '../lib/codeHighlight';
-import { isLoopbackHost, toWorkspaceDisplayPath } from '../lib/displayPath';
+import { isLoopbackHost, stripExtendedPathPrefix, toWorkspaceDisplayPath } from '../lib/displayPath';
 import {
   hasConnectingMcpServer,
   isSkillDisabledId,
@@ -321,13 +321,13 @@ export function McpSkillsSettingsPane({
     initialUi.scope === 'workspace' ? 'workspace' : 'global',
   );
   const defaultWorkspace = useMemo(
-    () => currentCwd?.trim() || projects[0]?.working_dir || '',
+    () => stripExtendedPathPrefix(currentCwd?.trim() || projects[0]?.working_dir || ''),
     [currentCwd, projects],
   );
   const [selectedCwd, setSelectedCwd] = useState<string>(
-    () => currentCwd?.trim() || initialUi.selectedCwd || defaultWorkspace,
+    () => stripExtendedPathPrefix(currentCwd?.trim() || initialUi.selectedCwd || defaultWorkspace),
   );
-  const prevCurrentCwdRef = useRef((currentCwd || '').trim());
+  const prevCurrentCwdRef = useRef(stripExtendedPathPrefix((currentCwd || '').trim()));
 
   // MCP 状态
   const [mcpMode, setMcpMode] = useState<EditMode>(() =>
