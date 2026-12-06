@@ -18,9 +18,10 @@ use super::output_artifact::ArtifactStore;
 use super::read::lenient_usize;
 use super::{
     check_hard_skip_pattern_conflict, effective_search_timeout_secs, err, for_each_project_entry,
-    for_each_project_entry_with_options, for_each_upload_store_entry,
-    format_skipped_sensitive_badge, is_log_dir, is_os_mega_root, mega_root_downgrade_listing,
-    not_found_hint, ok, path_in_upload_store, resolve_path, WalkReport,
+    for_each_project_entry_with_options, for_each_upload_store_entry, format_search_timeout_hint,
+    format_skipped_sensitive_badge, is_log_dir, is_os_mega_root, list_first_level_subdirs_suffix,
+    mega_root_downgrade_listing, not_found_hint, ok, path_in_upload_store, resolve_path,
+    WalkReport,
 };
 use crate::tool_feedback::{format_path_not_found, parse_tool_args};
 use async_trait::async_trait;
@@ -614,6 +615,8 @@ impl Tool for GrepTool {
 
         let base = ctx.working_dir.clone();
         let badge_base = base.clone();
+        let hint_root = root.clone();
+        let hint_wd = base.clone();
         let pattern = a.pattern.clone();
         let search_pattern = pattern.clone();
         let display_path = raw.clone();
@@ -805,13 +808,27 @@ impl Tool for GrepTool {
                     return ok(msg);
                 }
                 if timed_out {
-                    msg.push_str(
-                        "\n[Search timed out; narrow `path` / `glob` or use code_explore]",
-                    );
+                    let mut disable = String::new();
+                    if include_ignored {
+                        disable.push_str(", set include_ignored=false");
+                    }
+                    if a.include_logs {
+                        disable.push_str(", set include_logs=false");
+                    }
+                    msg.push('\n');
+                    msg.push_str(&format_search_timeout_hint(
+                        &hint_root,
+                        &hint_wd,
+                        search_secs,
+                        "`path`/`glob`",
+                        &disable,
+                        include_ignored,
+                    ));
                 }
                 if walk_report.hit_entry_cap {
+                    let subdirs = list_first_level_subdirs_suffix(&hint_root, 15);
                     msg.push_str(&format!(
-                        "\n[Walk cap reached ({} entries); narrow `path` or `glob`]",
+                        "\n[Walk cap reached ({} entries); narrow `path` or `glob`.{subdirs}]",
                         walk_report.max_entries
                     ));
                 }
@@ -905,6 +922,9 @@ impl Tool for GrepTool {
                         include_ignored,
                         include_logs,
                         has_context: before_ctx > 0 || after_ctx > 0,
+                        root: Some(&hint_root),
+                        working_dir: Some(&hint_wd),
+                        search_secs,
                     });
                     if byte_overflow {
                         let spilled_id = self
@@ -924,8 +944,9 @@ impl Tool for GrepTool {
                     out
                 };
                 if walk_report.hit_entry_cap {
+                    let subdirs = list_first_level_subdirs_suffix(&hint_root, 15);
                     out.push_str(&format!(
-                        "\n[Walk cap reached ({} entries); narrow `path` or `glob` for complete results]",
+                        "\n[Walk cap reached ({} entries); narrow `path` or `glob` for complete results.{subdirs}]",
                         walk_report.max_entries
                     ));
                 }
@@ -1209,6 +1230,9 @@ struct GrepOverflow<'a> {
     include_ignored: bool,
     include_logs: bool,
     has_context: bool,
+    root: Option<&'a Path>,
+    working_dir: Option<&'a Path>,
+    search_secs: u64,
 }
 
 fn grep_overflow_hint(o: &GrepOverflow<'_>) -> String {
@@ -1242,8 +1266,19 @@ fn grep_overflow_hint(o: &GrepOverflow<'_>) -> String {
         if o.include_logs {
             disable.push_str(", set include_logs=false");
         }
+        if let (Some(root), Some(wd)) = (o.root, o.working_dir) {
+            return format_search_timeout_hint(
+                root,
+                wd,
+                o.search_secs,
+                "`path`/`glob`",
+                &disable,
+                o.include_ignored,
+            );
+        }
         return format!(
-            "[Search timed out after the configured limit. Next: narrow path/glob{disable}, or use code_explore for a semantic query.]"
+            "[Search timed out ({}s); narrow `path`/`glob`{disable}.]",
+            o.search_secs
         );
     }
 
@@ -1501,6 +1536,55 @@ fn render_adaptive_grep_summary(
     out
 }
 
+/// 未显式传入 `glob` 过滤时按扩展名免 `open()` 直接跳过编译产物/多媒体/压缩包等明显二进制文件，
+/// 防止扫描 `target/` 或大资源目录时把 20s 全耗在打开 `.rlib`/`.rmeta`/`.pdb` 等文件上。
+fn is_known_binary_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rlib"
+            | "rmeta"
+            | "pdb"
+            | "exe"
+            | "dll"
+            | "lib"
+            | "obj"
+            | "o"
+            | "a"
+            | "so"
+            | "dylib"
+            | "class"
+            | "pyc"
+            | "pyo"
+            | "wasm"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "pdf"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "7z"
+            | "xz"
+            | "zst"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "mp3"
+            | "mp4"
+            | "mov"
+            | "sqlite"
+            | "db"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search(
     root: &std::path::Path,
@@ -1560,6 +1644,8 @@ fn search(
                 if !grep_glob_matches(rel, glob, pat) {
                     return true;
                 }
+            } else if is_known_binary_extension(path) {
+                return true;
             }
             // Log contents are high-cost and high-noise. `include_logs=true` / `include_ignored=true`
             // / explicit log path or `glob="*.log"` opens them.
@@ -2507,6 +2593,9 @@ mod tests {
             include_ignored: false,
             include_logs: false,
             has_context: false,
+            root: None,
+            working_dir: None,
+            search_secs: 20,
         });
         assert!(many.contains("files_with_matches"), "{many}");
 
@@ -2521,6 +2610,9 @@ mod tests {
             include_ignored: false,
             include_logs: false,
             has_context: false,
+            root: None,
+            working_dir: None,
+            search_secs: 20,
         });
         assert!(single.contains("read(path=\"a.rs\""), "{single}");
 
@@ -2534,11 +2626,17 @@ mod tests {
             include_ignored: true,
             include_logs: true,
             has_context: true,
+            root: None,
+            working_dir: None,
+            search_secs: 20,
         });
         assert!(byte.contains("40KB"), "{byte}");
         assert!(byte.contains("include_ignored=true"), "{byte}");
         assert!(byte.contains("include_logs=true"), "{byte}");
 
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("crates")).unwrap();
+        std::fs::create_dir_all(ws.path().join("webui")).unwrap();
         let timeout = grep_overflow_hint(&GrepOverflow {
             matches: 0,
             max: 200,
@@ -2549,9 +2647,59 @@ mod tests {
             include_ignored: false,
             include_logs: false,
             has_context: false,
+            root: Some(ws.path()),
+            working_dir: Some(ws.path()),
+            search_secs: 20,
         });
-        assert!(timeout.contains("timed out"), "{timeout}");
-        assert!(timeout.contains("code_explore"), "{timeout}");
+        assert!(timeout.contains("timed out (20s)"), "{timeout}");
+        assert!(
+            timeout.contains("narrow `path`/`glob`")
+                && timeout.contains("Subdirs: crates, webui")
+                && timeout.contains("offset=1"),
+            "{timeout}"
+        );
+        assert!(
+            !timeout.contains("code_explore") && !timeout.contains("`rg`"),
+            "normal dir timeout must omit code_explore and rg: {timeout}"
+        );
+
+        let target_dir = ws.path().join("target");
+        std::fs::create_dir_all(target_dir.join("debug")).unwrap();
+        std::fs::create_dir_all(target_dir.join("doc")).unwrap();
+        let ignored_timeout = grep_overflow_hint(&GrepOverflow {
+            matches: 0,
+            max: 200,
+            lines: &[],
+            mode: OutputMode::Content,
+            timed_out: true,
+            byte_overflow: false,
+            include_ignored: false,
+            include_logs: false,
+            has_context: false,
+            root: Some(&target_dir),
+            working_dir: Some(ws.path()),
+            search_secs: 20,
+        });
+        assert!(
+            ignored_timeout.contains("ignored dir")
+                && ignored_timeout.contains("Subdirs: debug, doc")
+                && ignored_timeout.contains("offset=1")
+                && ignored_timeout.contains("`rg`"),
+            "ignored dir timeout should suggest subdirs, read paging, and rg fallback: {ignored_timeout}"
+        );
+        assert!(
+            !ignored_timeout.contains("code_explore"),
+            "{ignored_timeout}"
+        );
+
+        let files_only = ws.path().join("target/deps_files");
+        std::fs::create_dir_all(&files_only).unwrap();
+        std::fs::write(files_only.join("a.txt"), "x").unwrap();
+        let files_hint = super::super::list_first_level_subdirs_suffix(&files_only, 15);
+        assert!(
+            !files_hint.contains("Subdirs:") && files_hint.contains("offset=1"),
+            "files-only dir should still offer read paging hint: {files_hint}"
+        );
     }
 
     #[tokio::test]

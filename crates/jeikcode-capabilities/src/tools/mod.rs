@@ -611,6 +611,75 @@ pub(crate) fn mega_root_downgrade_listing(root: &Path, tool_name: &str, pattern:
     )
 }
 
+/// 收集搜索根下最多 `max_items` 个一级子目录名（单次 `read_dir`，< 1ms），用于超时/触顶时指明下一跳落点；
+/// 若有更多目录或目录内文件，克制提示模型改用 `read(path=..., offset=...)` 自行翻页浏览。
+pub(crate) fn list_first_level_subdirs_suffix(root: &Path, max_items: usize) -> String {
+    if !root.is_dir() || max_items == 0 {
+        return String::new();
+    }
+    let mut dirs: Vec<String> = Vec::new();
+    let mut has_files = false;
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for ent in rd.flatten() {
+            match ent.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(ent.file_name().to_string_lossy().into_owned()),
+                Ok(_) => has_files = true,
+                Err(_) => {}
+            }
+        }
+    }
+    if dirs.is_empty() && !has_files {
+        return String::new();
+    }
+    let display = crate::pathnorm::to_display(root);
+    if dirs.is_empty() {
+        return format!(" Use `read(path=\"{display}\", offset=1)` to page directory files.");
+    }
+    dirs.sort_by_key(|a| a.to_ascii_lowercase());
+    let total = dirs.len();
+    let mut shown: Vec<String> = dirs.into_iter().take(max_items).collect();
+    if total > max_items {
+        shown.push(format!("... (+{} more)", total - max_items));
+    }
+    format!(
+        " Subdirs: {}. Use `read(path=\"{display}\", offset=1)` to page more dirs/files.",
+        shown.join(", ")
+    )
+}
+
+/// 判断搜索根是否显式落入忽略/构建产物目录（如 `target`、`node_modules` 或 `.gitignore` 目录）。
+pub(crate) fn is_explicit_ignored_dir_root(root: &Path, working_dir: &Path) -> bool {
+    root.is_dir()
+        && (root
+            .components()
+            .any(|c| c.as_os_str().to_str().is_some_and(is_skip_dir))
+            || root_is_gitignored(root, working_dir))
+}
+
+/// 克制的搜索超时提示：常规目录只引导缩窄 `path`/`glob` + 1 层子目录（不推 `code_explore`）；
+/// 仅当显式穿透忽略/构建目录仍超时时，额外给出原生 `rg` 多核旁路。
+pub(crate) fn format_search_timeout_hint(
+    root: &Path,
+    working_dir: &Path,
+    search_secs: u64,
+    scope_params: &str,
+    disable_flags: &str,
+    include_ignored: bool,
+) -> String {
+    let subdirs = list_first_level_subdirs_suffix(root, 15);
+    let in_ignored = include_ignored || is_explicit_ignored_dir_root(root, working_dir);
+    if in_ignored {
+        let display = crate::pathnorm::to_display(root);
+        format!(
+            "[Search timed out ({search_secs}s) in ignored dir `{display}`; narrow {scope_params}{disable_flags}, or use `run_command` with `rg` for a multi-core scan.{subdirs}]"
+        )
+    } else {
+        format!(
+            "[Search timed out ({search_secs}s); narrow {scope_params}{disable_flags}.{subdirs}]"
+        )
+    }
+}
+
 /// 防线 2（N5②）：`HARD_SKIP_DIRS` 冲突 0ms 快纠偏。
 /// 当 `pattern` 显式指向 `.jeikcode/`、`.git/`、`.jeik/`、`.claude/` 而 `root` 本身并不在该目录内时，
 /// 立即提示改写到 `path` 参数（避免全树白扫 0 条）。

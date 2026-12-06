@@ -16,9 +16,10 @@
 
 use super::{
     check_hard_skip_pattern_conflict, effective_search_timeout_secs, err,
-    for_each_project_entry_with_options, for_each_upload_store_entry,
-    format_skipped_sensitive_badge, is_absolute_path, is_os_mega_root, mega_root_downgrade_listing,
-    not_found_hint, ok, path_in_upload_store, resolve_path, WalkReport,
+    for_each_project_entry_with_options, for_each_upload_store_entry, format_search_timeout_hint,
+    format_skipped_sensitive_badge, is_absolute_path, is_os_mega_root,
+    list_first_level_subdirs_suffix, mega_root_downgrade_listing, not_found_hint, ok,
+    path_in_upload_store, resolve_path, WalkReport,
 };
 use crate::tool_feedback::{format_path_not_found, parse_tool_args};
 use async_trait::async_trait;
@@ -283,13 +284,25 @@ impl Tool for GlobTool {
                     return ok(msg);
                 }
                 if timed_out {
-                    msg.push_str(&format!(
-                        "\n[Search timed out after {search_secs}s; narrow the pattern/path]"
+                    let disable = if a.include_ignored {
+                        ", set include_ignored=false"
+                    } else {
+                        ""
+                    };
+                    msg.push('\n');
+                    msg.push_str(&format_search_timeout_hint(
+                        &hint_base,
+                        &hint_wd,
+                        search_secs,
+                        "`path`/`pattern`",
+                        disable,
+                        a.include_ignored,
                     ));
                 }
                 if walk_report.hit_entry_cap {
+                    let subdirs = list_first_level_subdirs_suffix(&hint_base, 15);
                     msg.push_str(&format!(
-                        "\n[Walk cap reached ({} entries); narrow `path` or `pattern`]",
+                        "\n[Walk cap reached ({} entries); narrow `path` or `pattern`.{subdirs}]",
                         walk_report.max_entries
                     ));
                 }
@@ -378,14 +391,17 @@ impl Tool for GlobTool {
                     a.include_ignored,
                     &a.pattern,
                     search_secs,
+                    &hint_base,
+                    &hint_wd,
                 );
                 if !hint.is_empty() {
                     out.push_str("\n\n");
                     out.push_str(&hint);
                 }
                 if walk_report.hit_entry_cap {
+                    let subdirs = list_first_level_subdirs_suffix(&hint_base, 15);
                     out.push_str(&format!(
-                        "\n[Walk cap reached ({} entries); narrow `path` or `pattern` for complete results]",
+                        "\n[Walk cap reached ({} entries); narrow `path` or `pattern` for complete results.{subdirs}]",
                         walk_report.max_entries
                     ));
                 }
@@ -414,15 +430,22 @@ fn glob_overflow_hint(
     include_ignored: bool,
     pattern: &str,
     search_secs: u64,
+    root: &Path,
+    working_dir: &Path,
 ) -> String {
     if timed_out {
-        return format!(
-            "[Search timed out after {search_secs}s. Next: narrow pattern/path{}; avoid `**/*` at the repo root; search a subdirectory first.]",
-            if include_ignored {
-                ", set include_ignored=false"
-            } else {
-                ""
-            }
+        let disable = if include_ignored {
+            ", set include_ignored=false"
+        } else {
+            ""
+        };
+        return format_search_timeout_hint(
+            root,
+            working_dir,
+            search_secs,
+            "`path`/`pattern`",
+            disable,
+            include_ignored,
         );
     }
     if total <= cap {
@@ -1315,16 +1338,32 @@ mod tests {
 
     #[test]
     fn glob_overflow_hint_shapes() {
-        let full = glob_overflow_hint(400, 300, false, false, "**/*", 20);
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        let full = glob_overflow_hint(400, 300, false, false, "**/*", 20, ws.path(), ws.path());
         assert!(full.contains("Output window full"), "{full}");
         assert!(full.contains("narrow"), "{full}");
         assert!(full.contains("Avoid broad patterns"), "{full}");
 
-        let ignored = glob_overflow_hint(400, 300, false, true, "src/**/*.rs", 20);
+        let ignored = glob_overflow_hint(
+            400,
+            300,
+            false,
+            true,
+            "src/**/*.rs",
+            20,
+            ws.path(),
+            ws.path(),
+        );
         assert!(ignored.contains("include_ignored=true"), "{ignored}");
 
-        let timeout = glob_overflow_hint(0, 300, true, false, "*", 20);
-        assert!(timeout.contains("timed out"), "{timeout}");
+        let timeout = glob_overflow_hint(0, 300, true, false, "*", 20, ws.path(), ws.path());
+        assert!(timeout.contains("timed out (20s)"), "{timeout}");
+        assert!(
+            timeout.contains("Subdirs: src") && timeout.contains("offset=1"),
+            "{timeout}"
+        );
+        assert!(!timeout.contains("code_explore"), "{timeout}");
     }
 
     #[test]
