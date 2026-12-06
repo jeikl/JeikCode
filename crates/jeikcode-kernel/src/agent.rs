@@ -122,8 +122,7 @@ struct ModelPerfAccumulator {
     last_emit: Option<tokio::time::Instant>,
     reasoning_again: bool,
     saw_sealed_reasoning: bool,
-    tool_delta_bytes: u64,
-    tool_complete_bytes: u64,
+    saw_tool_output: bool,
     reasoning_cjk_chars: u64,
     reasoning_other_chars: u64,
     answer_cjk_chars: u64,
@@ -143,8 +142,16 @@ impl ModelPerfAccumulator {
         self.ttft_ms.get_or_insert(ttft_ms);
     }
 
-    fn start_tool_output(&mut self, now: tokio::time::Instant) {
+    fn note_tool_output(&mut self, now: tokio::time::Instant) {
         self.start_first_token(now);
+        if self.reasoning_again {
+            self.first_text_at = Some(now);
+            self.reasoning_again = false;
+        }
+        // 工具参数受 JSON 校验与网关攒包影响，与纯自然语言解码速率口径不同：
+        // 标记本轮含工具输出并冻结工具前实时速率，不再继续把工具 chunk 混入 TPS。
+        self.saw_tool_output = true;
+        self.last_chunk_channel = Some(PerfChannel::Tool);
     }
 
     fn has_streamed_reasoning(&self) -> bool {
@@ -195,54 +202,8 @@ impl ModelPerfAccumulator {
         self.push_channel(text, PerfChannel::Reasoning, now);
     }
 
-    fn push_tool_delta(&mut self, arguments: &str, now: tokio::time::Instant) {
-        self.start_tool_output(now);
-        if self.reasoning_again {
-            self.first_text_at = Some(now);
-            self.reasoning_again = false;
-        }
-        self.last_output_at = Some(now);
-        if arguments.is_empty() {
-            return;
-        }
-        self.tool_delta_bytes = self.tool_delta_bytes.saturating_add(arguments.len() as u64);
-        self.push_channel(arguments, PerfChannel::Tool, now);
-    }
-
-    fn push_tool_complete(&mut self, arguments: &str, now: tokio::time::Instant) {
-        self.start_tool_output(now);
-        if self.reasoning_again {
-            self.first_text_at = Some(now);
-            self.reasoning_again = false;
-        }
-        self.last_output_at = Some(now);
-        if arguments.is_empty() {
-            return;
-        }
-        self.tool_complete_bytes = self
-            .tool_complete_bytes
-            .saturating_add(arguments.len() as u64);
-        if self.tool_complete_bytes <= self.tool_delta_bytes {
-            return;
-        }
-        let missing = (self.tool_complete_bytes - self.tool_delta_bytes) as usize;
-        let slice = if missing >= arguments.len() {
-            arguments
-        } else {
-            let mut start = arguments.len() - missing;
-            while start < arguments.len() && !arguments.is_char_boundary(start) {
-                start += 1;
-            }
-            &arguments[start..]
-        };
-        if !slice.is_empty() {
-            self.push_channel(slice, PerfChannel::Tool, now);
-        }
-        self.tool_delta_bytes = self.tool_delta_bytes.max(self.tool_complete_bytes);
-    }
-
     fn push_channel(&mut self, text: &str, channel: PerfChannel, now: tokio::time::Instant) {
-        if text.is_empty() {
+        if text.is_empty() || channel == PerfChannel::Tool {
             return;
         }
         let (cjk, other) = count_output_chars(text);
@@ -251,10 +212,11 @@ impl ModelPerfAccumulator {
                 self.reasoning_cjk_chars = self.reasoning_cjk_chars.saturating_add(cjk);
                 self.reasoning_other_chars = self.reasoning_other_chars.saturating_add(other);
             }
-            PerfChannel::Text | PerfChannel::Tool => {
+            PerfChannel::Text => {
                 self.answer_cjk_chars = self.answer_cjk_chars.saturating_add(cjk);
                 self.answer_other_chars = self.answer_other_chars.saturating_add(other);
             }
+            PerfChannel::Tool => return,
         }
         self.flow_bytes = self.flow_bytes.saturating_add(text.len() as u64);
         if let Some((last_at, last_sum)) = self.flow_marks.back_mut() {
@@ -267,13 +229,14 @@ impl ModelPerfAccumulator {
             self.flow_marks.push_back((now, self.flow_bytes));
         }
 
-        // 停顿超过 600ms 或从思考切换到正文/工具且存在 >= 400ms 过渡停顿，
+        // 停顿超过 600ms、离开工具阶段或从思考切换到正文且存在 >= 400ms 过渡停顿，
         // 重置实时滑窗避免旧块在 trim 后只剩少量新 token 却除以长窗口分母。
         if let Some((last_at, _, _)) = self.chunks.back() {
             let gap = now.saturating_duration_since(*last_at);
-            let phase_switch_gap = self.last_chunk_channel == Some(PerfChannel::Reasoning)
-                && channel != PerfChannel::Reasoning
-                && gap >= MODEL_PERF_PHASE_SWITCH_GAP;
+            let phase_switch_gap = self.last_chunk_channel == Some(PerfChannel::Tool)
+                || (self.last_chunk_channel == Some(PerfChannel::Reasoning)
+                    && channel != PerfChannel::Reasoning
+                    && gap >= MODEL_PERF_PHASE_SWITCH_GAP);
             if gap >= MODEL_PERF_PAUSE_RESET_GAP || phase_switch_gap {
                 self.chunks.clear();
             }
@@ -339,6 +302,9 @@ impl ModelPerfAccumulator {
     }
 
     fn current_tps(&self, now: tokio::time::Instant) -> Option<f32> {
+        if self.last_chunk_channel == Some(PerfChannel::Tool) {
+            return None;
+        }
         let cutoff = now.checked_sub(MODEL_PERF_WINDOW).unwrap_or(now);
         let mut iter = self.chunks.iter().filter(|(at, _, _)| *at >= cutoff);
         let (first_at, _, _) = *iter.next()?;
@@ -375,6 +341,11 @@ impl ModelPerfAccumulator {
     }
 
     fn final_tps(&self, completion_tokens: u32) -> Option<f32> {
+        // 含工具调用的轮次不结算终态 TPS：工具 JSON 与网关校验停顿会把速率拖成 70/30，
+        // 返回 None 让前端保留已测得的正常解码速率，最终由纯文本终答结算精确值。
+        if self.saw_tool_output {
+            return None;
+        }
         // 密封/未流式思考且未拆分思考 token 时，避免把隐藏思考计入短正文耗时（同 magpie hidesReasoning）。
         if self.saw_sealed_reasoning && !self.has_timed_reasoning() {
             return None;
@@ -4793,11 +4764,26 @@ impl RunningAgent {
                                 model_perf.note_reasoning_item(has_text, has_opaque);
                             }
                         }
-                        StreamEvent::ToolCallDelta { arguments, .. } => {
-                            model_perf.push_tool_delta(arguments, now);
+                        StreamEvent::ToolCallDelta {
+                            id,
+                            name,
+                            arguments,
+                            ..
+                        } => {
+                            if id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                || name.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                || !arguments.trim().is_empty()
+                            {
+                                model_perf.note_tool_output(now);
+                            }
                         }
                         StreamEvent::ToolCall(call) => {
-                            model_perf.push_tool_complete(&call.arguments, now);
+                            if !call.id.trim().is_empty()
+                                || !call.name.trim().is_empty()
+                                || !call.arguments.trim().is_empty()
+                            {
+                                model_perf.note_tool_output(now);
+                            }
                         }
                         _ => {}
                     }
@@ -8214,10 +8200,13 @@ mod partial_stream_persistence_tests {
 
         let mut parallel = ModelPerfAccumulator::default();
         let start = tokio::time::Instant::now();
-        parallel.start_tool_output(start);
-        parallel.push_tool_complete("{\"a\":1}", start);
-        parallel.push_tool_complete("{\"b\":2}", start + std::time::Duration::from_millis(200));
-        assert_eq!(parallel.final_tps(20), Some(100.0));
+        parallel.note_tool_output(start);
+        assert!(parallel.first_token_at.is_some());
+        assert_eq!(
+            parallel.current_tps(start + std::time::Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(parallel.final_tps(20), None);
     }
 
     #[test]
@@ -8292,28 +8281,47 @@ mod partial_stream_persistence_tests {
             raw_item: None,
         }));
 
-        // 1) 工具调用流式参数实时驱动滑窗，并在 ToolCall 完整到达时不重复计字节。
+        // 1) 工具调用只计入 TTFT 起点，不混入实时或终态 TPS；前置文本速率不受慢工具拖累，
+        //    工具后若恢复正文，滑窗也会自动清零重测。
         let start = tokio::time::Instant::now();
         let mut perf = ModelPerfAccumulator::default();
         perf.start_first_token(start);
         perf.set_ttft_ms(200);
-        for step in 0..=10u64 {
-            perf.push_tool_delta(
-                "\"command\":\"git diff\"",
+        for step in 0..=4u64 {
+            perf.push_text(
+                "1234567890123456",
                 start + std::time::Duration::from_millis(step * 100),
             );
         }
-        let end = start + std::time::Duration::from_millis(1_000);
-        let live_before_complete = perf
-            .current_tps(end)
-            .expect("tool deltas should emit live TPS");
-        perf.push_tool_complete(&"\"command\":\"git diff\"".repeat(11), end);
+        let before_tool = perf
+            .current_tps(start + std::time::Duration::from_millis(400))
+            .expect("text stream should produce live TPS before tool call");
+        assert!(before_tool > 0.0);
+        for step in 5..=10u64 {
+            perf.note_tool_output(start + std::time::Duration::from_millis(step * 150));
+        }
+        let end = start + std::time::Duration::from_millis(1_500);
         assert_eq!(
             perf.current_tps(end),
-            Some(live_before_complete),
-            "complete ToolCall must not double-count streamed ToolCallDelta bytes"
+            None,
+            "tool streaming must not emit degraded live TPS"
         );
-        assert_eq!(perf.final_tps(120), Some(120.0));
+        assert_eq!(
+            perf.final_tps(120),
+            None,
+            "tool round must not settle degraded blended final TPS"
+        );
+        // 工具后恢复流式正文时，清空前置滑窗，从新的正文起点重新测量。
+        let resume = end + std::time::Duration::from_millis(100);
+        perf.push_text("1234567890123456", resume);
+        assert_eq!(perf.current_tps(resume), None);
+        perf.push_text(
+            "1234567890123456",
+            resume + std::time::Duration::from_millis(250),
+        );
+        assert!(perf
+            .current_tps(resume + std::time::Duration::from_millis(250))
+            .is_some());
 
         // 2) 不均匀分布的流：不再被 flow_window_ms 放大 1.25 倍压低，直接按真实解码窗口得 120 tok/s。
         let mut skewed = ModelPerfAccumulator::default();
