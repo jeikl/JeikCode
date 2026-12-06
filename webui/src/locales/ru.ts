@@ -832,6 +832,8 @@ export const ru: Record<keyof typeof en, string> = {
   'process.running.questions': 'Ожидание ответа',
   'process.running.tools': 'Вызов инструментов',
   'process.closed.thinking': 'Анализ завершён',
+  'process.reasoningOnlyRunning': 'Глубоко обдумываю...',
+  'process.reasoningOnlyClosed': 'Глубоко обдумано...',
   'process.closed.read': 'Файлы прочитаны',
   'process.closed.read_image': 'Изображения просмотрены',
   'process.closed.search': 'Выполнен поиск по коду',

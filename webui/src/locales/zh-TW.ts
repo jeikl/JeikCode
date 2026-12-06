@@ -832,6 +832,8 @@ export const zhTw: Record<keyof typeof en, string> = {
   'process.running.questions': '等待你的操作',
   'process.running.tools': '正在呼叫工具',
   'process.closed.thinking': '已完成分析',
+  'process.reasoningOnlyRunning': '正在進行深度思考...',
+  'process.reasoningOnlyClosed': '已進行深度思考...',
   'process.closed.read': '已讀取檔案',
   'process.closed.read_image': '已檢視圖片',
   'process.closed.search': '已搜尋程式碼',

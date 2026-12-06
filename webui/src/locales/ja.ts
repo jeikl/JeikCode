@@ -832,6 +832,8 @@ export const ja: Record<keyof typeof en, string> = {
   'process.running.questions': '操作を待機中',
   'process.running.tools': 'ツールを実行中',
   'process.closed.thinking': '分析を完了',
+  'process.reasoningOnlyRunning': '深く思考中...',
+  'process.reasoningOnlyClosed': '深く思考しました...',
   'process.closed.read': 'ファイルを読み取り',
   'process.closed.read_image': '画像を確認',
   'process.closed.search': 'コードを検索',

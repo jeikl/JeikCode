@@ -832,6 +832,8 @@ export const de: Record<keyof typeof en, string> = {
   'process.running.questions': 'Warte auf Eingabe',
   'process.running.tools': 'Tools werden aufgerufen',
   'process.closed.thinking': 'Analyse abgeschlossen',
+  'process.reasoningOnlyRunning': 'Tiefes Nachdenken...',
+  'process.reasoningOnlyClosed': 'Tief nachgedacht...',
   'process.closed.read': 'Dateien gelesen',
   'process.closed.read_image': 'Bilder geprüft',
   'process.closed.search': 'Code durchsucht',

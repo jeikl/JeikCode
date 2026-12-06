@@ -832,6 +832,8 @@ export const ar: Record<keyof typeof en, string> = {
   'process.running.questions': 'بانتظار إجراء منك',
   'process.running.tools': 'جارٍ استدعاء الأدوات',
   'process.closed.thinking': 'اكتمل التحليل',
+  'process.reasoningOnlyRunning': 'أفكر بعمق...',
+  'process.reasoningOnlyClosed': 'تم التفكير بعمق...',
   'process.closed.read': 'تمت قراءة الملفات',
   'process.closed.read_image': 'تم فحص الصور',
   'process.closed.search': 'تم البحث في الشيفرة',

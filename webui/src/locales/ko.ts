@@ -832,6 +832,8 @@ export const ko: Record<keyof typeof en, string> = {
   'process.running.questions': '사용자 입력 대기 중',
   'process.running.tools': '도구 호출 중',
   'process.closed.thinking': '분석 완료',
+  'process.reasoningOnlyRunning': '깊이 생각하는 중...',
+  'process.reasoningOnlyClosed': '깊이 생각했습니다...',
   'process.closed.read': '파일 읽기',
   'process.closed.read_image': '이미지 확인',
   'process.closed.search': '코드 검색',

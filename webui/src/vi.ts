@@ -715,6 +715,8 @@ export const vi: Record<keyof typeof en, string> = {
   'process.running.questions': 'Đang chờ thao tác của bạn',
   'process.running.tools': 'Đang gọi công cụ',
   'process.closed.thinking': 'Đã hoàn tất phân tích',
+  'process.reasoningOnlyRunning': 'Đang suy nghĩ sâu...',
+  'process.reasoningOnlyClosed': 'Đã suy nghĩ sâu...',
   'process.closed.read': 'Đã đọc tệp',
   'process.closed.read_image': 'Đã xem hình ảnh',
   'process.closed.search': 'Đã tìm kiếm mã',

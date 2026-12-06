@@ -36,13 +36,17 @@ export type ProcessCategory =
 
 export type ProcessItem =
   | { kind: 'reasoning'; key: string; text: string; origIdx: number }
-  | { kind: 'tool'; key: string; tool: ToolRow; origIdx: number };
+  | { kind: 'tool'; key: string; tool: ToolRow; origIdx: number }
+  | { kind: 'notice'; key: string; part: Extract<MsgPart, { kind: 'notice' }>; origIdx: number }
+  | { kind: 'rate_limited'; key: string; text: string; origIdx: number }
+  | { kind: 'model_switch'; key: string; model: string; origIdx: number };
 
 export interface ProcessGroupSummary {
   toolCount: number;
   reasoningCount: number;
   runningCount: number;
   waitingApprovalCount: number;
+  /** Errors after the latest successful tool; earlier failures count as recovered. */
   errorCount: number;
   incompleteCount: number;
   additions: number;
@@ -84,7 +88,6 @@ export interface AssistantTurnSegment {
   trailingTodos: TodoItem[] | null;
   hasSearchHitInProcess: boolean;
   footerEntry: { msg: CanvasRecord; origIdx: number };
-  switchBadges: Array<{ key: string; model: string; origIdx: number }>;
 }
 
 export type TimelineProjectionItem =
@@ -178,16 +181,19 @@ export function latestReasoningSingleLine(text: string): string {
 
 /** Pick the active running tool (if any) or the latest process item in arrival order. */
 export function latestActiveProcessItem(items: ProcessItem[]): ProcessItem | null {
+  let latest: ProcessItem | null = null;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]!;
+    if (item.kind !== 'tool' && item.kind !== 'reasoning') continue;
     if (
       item.kind === 'tool' &&
       (item.tool.status === 'pending' || item.tool.status === 'waiting_approval')
     ) {
       return item;
     }
+    latest ??= item;
   }
-  return items.length > 0 ? items[items.length - 1]! : null;
+  return latest;
 }
 
 function extractReasoningPreview(text: string): string {
@@ -243,6 +249,7 @@ export function summarizeProcessItems(
       latestReasoningText = item.text;
       continue;
     }
+    if (item.kind !== 'tool') continue;
     const { tool } = item;
     toolCount += 1;
     latestTool = tool;
@@ -259,6 +266,10 @@ export function summarizeProcessItems(
       activeRunningTool = tool;
     } else if (tool.status === 'error') {
       errorCount += 1;
+    } else if (tool.status === 'done') {
+      // A later successful tool is the UI-level self-heal boundary. Detailed
+      // rows still keep their own status; only the aggregate badge recovers.
+      errorCount = 0;
     } else if (tool.status === 'incomplete') {
       incompleteCount += 1;
     }
@@ -315,14 +326,60 @@ export function summarizeProcessItems(
   };
 }
 
+/** Clear failures in every group when a later group already proved recovery. */
+function clearRecoveredProcessGroupErrors(groups: ProcessGroupBlock[]): void {
+  const flat = groups.flatMap((group) => group.items);
+  let lastSuccessIndex = -1;
+  flat.forEach((item, index) => {
+    if (item.kind === 'tool' && item.tool.status === 'done') lastSuccessIndex = index;
+  });
+  if (lastSuccessIndex < 0) return;
+
+  let offset = 0;
+  for (const group of groups) {
+    let errorCount = 0;
+    for (const item of group.items) {
+      const index = offset++;
+      if (
+        index > lastSuccessIndex &&
+        item.kind === 'tool' &&
+        item.tool.status === 'error'
+      ) {
+        errorCount += 1;
+      }
+    }
+    if (errorCount === group.summary.errorCount) continue;
+    group.summary.errorCount = errorCount;
+    group.summary.hasAttention =
+      errorCount > 0 ||
+      group.summary.incompleteCount > 0 ||
+      group.summary.waitingApprovalCount > 0;
+  }
+}
+
+function isFoldableSystemNotice(msg: CanvasRecord): boolean {
+  if (msg.role !== 'system') return false;
+  const notice = msg.parts.find((part) => part.kind === 'notice');
+  if (!notice) return false;
+  const isCompaction =
+    notice.noticeKind === 'compaction' ||
+    (typeof notice.eventId === 'string' && notice.eventId.startsWith('compact:')) ||
+    (typeof msg.id === 'string' && msg.id.startsWith('compact:'));
+  // The live "Compacting..." phase stays outside the fold; only its settled
+  // boundary line joins the chronological process path.
+  return !(isCompaction && notice.status === 'active');
+}
+
 export function buildAssistantTurnSegment(
   entries: Array<{ msg: CanvasRecord; origIdx: number }>,
   opts: { isLive: boolean; searchTrim: string },
 ): AssistantTurnSegment {
-  const firstEntry = entries[0]!;
-  const footerEntry = entries[entries.length - 1]!;
+  const firstEntry =
+    entries.find((entry) => entry.msg.role === 'assistant') ?? entries[0]!;
+  const footerEntry =
+    [...entries].reverse().find((entry) => entry.msg.role === 'assistant') ??
+    entries[entries.length - 1]!;
   const blocks: TurnAssistantBlock[] = [];
-  const switchBadges: Array<{ key: string; model: string; origIdx: number }> = [];
   let trailingTodos: TodoItem[] | null = null;
   let pendingProcess: ProcessItem[] = [];
   let pendingOrigSet = new Set<number>();
@@ -336,11 +393,13 @@ export function buildAssistantTurnSegment(
     pendingOrigSet = new Set<number>();
     const hasSearchHit = Boolean(
       opts.searchTrim &&
-        items.some((item) =>
-          item.kind === 'reasoning'
-            ? textMatchesSearch(item.text, opts.searchTrim)
-            : toolMatchesSearch(item.tool, opts.searchTrim),
-        ),
+        items.some((item) => {
+          if (item.kind === 'reasoning') return textMatchesSearch(item.text, opts.searchTrim);
+          if (item.kind === 'tool') return toolMatchesSearch(item.tool, opts.searchTrim);
+          if (item.kind === 'notice') return textMatchesSearch(item.part.text, opts.searchTrim);
+          if (item.kind === 'rate_limited') return textMatchesSearch(item.text, opts.searchTrim);
+          return textMatchesSearch(item.model, opts.searchTrim);
+        }),
     );
     const keyBase = firstEntry.msg.id ?? `idx-${firstEntry.origIdx}`;
     const summary = summarizeProcessItems(items, {
@@ -359,11 +418,13 @@ export function buildAssistantTurnSegment(
   for (const entry of entries) {
     const { msg, origIdx } = entry;
     if (msg.switchTo) {
-      switchBadges.push({
+      pendingProcess.push({
+        kind: 'model_switch',
         key: `${msg.id ?? origIdx}:sw`,
         model: msg.switchTo,
         origIdx,
       });
+      pendingOrigSet.add(origIdx);
     }
     for (let partIdx = 0; partIdx < msg.parts.length; partIdx++) {
       const part = msg.parts[partIdx]!;
@@ -404,23 +465,23 @@ export function buildAssistantTurnSegment(
         continue;
       }
       if (part.kind === 'notice') {
-        flushPendingProcess(false);
-        blocks.push({
+        pendingProcess.push({
           kind: 'notice',
           key: part.id ?? `${msg.id ?? origIdx}:nt-${partIdx}`,
           part,
           origIdx,
         });
+        pendingOrigSet.add(origIdx);
         continue;
       }
       if (part.kind === 'rate_limited') {
-        flushPendingProcess(false);
-        blocks.push({
+        pendingProcess.push({
           kind: 'rate_limited',
           key: `${msg.id ?? origIdx}:rl-${partIdx}`,
           text: part.text,
           origIdx,
         });
+        pendingOrigSet.add(origIdx);
       }
     }
   }
@@ -432,6 +493,7 @@ export function buildAssistantTurnSegment(
   const processGroups = blocks.filter(
     (b): b is ProcessGroupBlock => b.kind === 'process_group',
   );
+  clearRecoveredProcessGroupErrors(processGroups);
   const allProcessItems = processGroups.flatMap((g) => g.items);
   const turnSummary =
     allProcessItems.length > 0
@@ -468,7 +530,6 @@ export function buildAssistantTurnSegment(
     trailingTodos,
     hasSearchHitInProcess,
     footerEntry,
-    switchBadges,
   };
 }
 
@@ -487,7 +548,10 @@ export function projectTimelineForKeyDetails(
   const flushAssistants = () => {
     if (pendingAssistants.length === 0) return;
     const lastEntry = pendingAssistants[pendingAssistants.length - 1]!;
-    const isLive = opts.busy && lastEntry.origIdx === opts.lastNonSystemIdx;
+    const lastAssistant =
+      [...pendingAssistants].reverse().find((entry) => entry.msg.role === 'assistant') ??
+      lastEntry;
+    const isLive = opts.busy && lastAssistant.origIdx === opts.lastNonSystemIdx;
     out.push(buildAssistantTurnSegment(pendingAssistants, { isLive, searchTrim }));
     pendingAssistants = [];
   };
@@ -499,6 +563,13 @@ export function projectTimelineForKeyDetails(
       continue;
     }
     if (entry.msg.role === 'system') {
+      if (
+        isFoldableSystemNotice(entry.msg) &&
+        pendingAssistants.some((pending) => pending.msg.role === 'assistant')
+      ) {
+        pendingAssistants.push(entry);
+        continue;
+      }
       flushAssistants();
       out.push({ kind: 'system', entry });
       continue;
