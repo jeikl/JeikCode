@@ -131,7 +131,12 @@ class ModelPerfStore {
   private reset(sessionId: string, phase: ModelPerfPhase): void {
     const now = this.now();
     const state = this.ensureState(sessionId);
-    state.snapshot = { ttftMs: null, tps: null, phase };
+    state.snapshot = {
+      ttftMs: null,
+      // 新一轮请求开始时保留上一段 TPS，避免工具轮/首 Token 前闪成 “—”。
+      tps: phase === 'waiting' ? state.snapshot.tps : null,
+      phase,
+    };
     state.startedAt = phase === 'waiting' ? now : null;
     state.waitingMs = phase === 'waiting' ? 0 : null;
     this.notify(sessionId, state);
@@ -152,7 +157,7 @@ class ModelPerfStore {
   private updateTps(sessionId: string, ttftMs: number, tps: number): void {
     const state = this.ensureState(sessionId);
     state.snapshot.ttftMs = Number.isFinite(ttftMs) ? Math.max(0, ttftMs) : state.snapshot.ttftMs;
-    state.snapshot.tps = Number.isFinite(tps) ? Math.max(0, tps) : null;
+    if (Number.isFinite(tps)) state.snapshot.tps = Math.max(0, tps);
     state.snapshot.phase = 'streaming';
     state.startedAt = null;
     state.waitingMs = null;

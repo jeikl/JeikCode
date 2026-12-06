@@ -3313,7 +3313,7 @@ body {
   padding-left: 2px;
 }
 .right-panel-model-perf {
-  display: inline-flex;
+  display: none;
   align-items: center;
   flex: 0 0 auto;
   margin-left: 8px;
@@ -13475,6 +13475,9 @@ html[data-keyboard-open] .chat-landing {
   .right-inspector-panel .turn-nav { display: flex !important; height: 100% !important; width: 100% !important; }
   /* 移动端是整宽底部抽屉，桌面拖拽条在这里没有意义，还会挡住左边缘手势。 */
   .right-panel-resizer { display: none !important; }
+  .right-panel-model-perf {
+    display: inline-flex !important;
+  }
   .right-panel-model-perf .model-perf-badge {
     gap: 5px;
     padding: 0 2px;

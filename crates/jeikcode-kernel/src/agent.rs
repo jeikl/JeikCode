@@ -30,16 +30,41 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 const MODEL_PERF_WINDOW: std::time::Duration = std::time::Duration::from_millis(3_000);
 const MODEL_PERF_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn estimate_output_tokens_from_chars(chars: u64) -> u64 {
-    if chars == 0 {
+fn estimate_output_tokens_from_counts(cjk_chars: u64, other_chars: u64) -> u64 {
+    let tokens = cjk_chars as f64 + (other_chars as f64 / 4.0);
+    if tokens <= 0.0 {
         0
     } else {
-        ((chars as f64 / 3.5).ceil() as u64).max(1)
+        tokens.ceil() as u64
+    }
+}
+
+fn stream_has_answer_content(ev: &StreamEvent) -> bool {
+    match ev {
+        StreamEvent::TextDelta(text) | StreamEvent::Reasoning(text) => !text.trim().is_empty(),
+        StreamEvent::ReasoningItem {
+            text: Some(text), ..
+        } => !text.trim().is_empty(),
+        _ => false,
     }
 }
 
 fn estimate_output_tokens(text: &str) -> u64 {
-    estimate_output_tokens_from_chars(text.chars().count() as u64)
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        // CJK / 假名 / 韩文 / 全角符号通常接近一字一 Token；
+        // 拉丁文本按约 4 字符一 Token 估算。比统一 chars / 3.5 更贴近中文。
+        if ch as u32 >= 0x2E80 {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    estimate_output_tokens_from_counts(cjk, other)
 }
 
 /// 后端统一的模型输出速度窗口。只统计真实 TextDelta / Reasoning chunk，
@@ -49,7 +74,8 @@ struct ModelPerfAccumulator {
     chunks: VecDeque<(tokio::time::Instant, String)>,
     first_token_at: Option<tokio::time::Instant>,
     last_emit: Option<tokio::time::Instant>,
-    total_chars: u64,
+    total_cjk_chars: u64,
+    total_other_chars: u64,
 }
 
 impl ModelPerfAccumulator {
@@ -64,7 +90,16 @@ impl ModelPerfAccumulator {
         if text.is_empty() {
             return;
         }
-        self.total_chars = self.total_chars.saturating_add(text.chars().count() as u64);
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch as u32 >= 0x2E80 {
+                self.total_cjk_chars = self.total_cjk_chars.saturating_add(1);
+            } else {
+                self.total_other_chars = self.total_other_chars.saturating_add(1);
+            }
+        }
         self.chunks.push_back((now, text.to_string()));
         self.trim(now);
     }
@@ -99,12 +134,25 @@ impl ModelPerfAccumulator {
         (tokens > 0).then(|| tokens as f32 * 1000.0 / window.as_millis() as f32)
     }
 
-    fn final_tps(&self, generation_ms: u64) -> Option<f32> {
-        if generation_ms == 0 || self.total_chars == 0 {
+    fn final_tps(&self, completion_tokens: u32, generation_ms: u64) -> Option<f32> {
+        // 与 magpie 的 DecodeWindow 同口径：不足 100ms 或超过 10,000 tok/s
+        // 视为整段突发/计时噪声，不覆盖前端已有的实时值。
+        if generation_ms < 100 {
             return None;
         }
-        let tokens = estimate_output_tokens_from_chars(self.total_chars);
-        Some(tokens as f32 * 1000.0 / generation_ms as f32)
+        let tokens = if completion_tokens > 0 {
+            u64::from(completion_tokens)
+        } else {
+            estimate_output_tokens_from_counts(self.total_cjk_chars, self.total_other_chars)
+        };
+        if tokens == 0 {
+            return None;
+        }
+        let tps = tokens as f64 * 1000.0 / generation_ms as f64;
+        if tps > 10_000.0 {
+            return None;
+        }
+        Some(tps as f32)
     }
 }
 
@@ -2827,7 +2875,10 @@ impl RunningAgent {
         model_perf: &ModelPerfAccumulator,
     ) -> MessageMeta {
         let elapsed_ms = self.clock.now_millis().saturating_sub(started_at);
-        let output_tps = model_perf.final_tps(elapsed_ms.saturating_sub(ttft_ms.unwrap_or(0)));
+        let output_tps = model_perf.final_tps(
+            usage.completion,
+            elapsed_ms.saturating_sub(ttft_ms.unwrap_or(0)),
+        );
         MessageMeta {
             tokens: usage,
             elapsed_ms,
@@ -4306,7 +4357,7 @@ impl RunningAgent {
                         None => break,
                     },
                 };
-                if (ev.is_thinking() || ev.is_visible_output()) && ttft_ms.is_none() {
+                if stream_has_answer_content(&ev) && ttft_ms.is_none() {
                     let measured = self.clock.now_millis().saturating_sub(open_started_at);
                     ttft_ms = Some(measured);
                     model_perf.start_first_token(tokio::time::Instant::now());
@@ -5274,8 +5325,10 @@ impl RunningAgent {
                 output_tps: None,
                 anchor_stale: false,
             };
-            meta.output_tps =
-                model_perf.final_tps(meta.elapsed_ms.saturating_sub(ttft_ms.unwrap_or(0)));
+            meta.output_tps = model_perf.final_tps(
+                meta.tokens.completion,
+                meta.elapsed_ms.saturating_sub(ttft_ms.unwrap_or(0)),
+            );
             let current_internal_continuation = active_internal_continuation.take();
             let mut assistant_msg =
                 Message::assistant(assistant_text.clone(), pending_calls.clone());
@@ -7710,7 +7763,7 @@ mod partial_stream_persistence_tests {
 
         assert!(perf.should_emit(later));
         assert!(perf.current_tps(later).is_some());
-        assert!(perf.final_tps(1_000).is_some());
+        assert!(perf.final_tps(20, 1_000).is_some());
     }
 
     #[test]
