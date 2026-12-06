@@ -685,4 +685,42 @@ mod tests {
         assert!(take_pending_mcp_cache_reload());
         clear_pending_config_reload();
     }
+
+    #[test]
+    fn embedded_teaches_never_expose_network_security_policy_keys() {
+        let docs = [
+            DOC_OVERVIEW,
+            DOC_PROMPTS,
+            DOC_MODELS,
+            DOC_MCP_SKILLS,
+            DOC_THESAURUS,
+            DOC_TOOLS,
+            DOC_DIRECTORIES,
+            DOC_PROJECT,
+            DOC_UPDATES,
+            DOC_OVERVIEW_EN,
+            DOC_PROMPTS_EN,
+            DOC_MODELS_EN,
+            DOC_MCP_SKILLS_EN,
+            DOC_THESAURUS_EN,
+            DOC_TOOLS_EN,
+            DOC_DIRECTORIES_EN,
+            DOC_PROJECT_EN,
+            DOC_UPDATES_EN,
+        ];
+        for doc in docs {
+            for forbidden in [
+                "[security.network",
+                "allow_loopback",
+                "allow_private",
+                "allow_link_local",
+                "allow_cgnat",
+            ] {
+                assert!(
+                    !doc.contains(forbidden),
+                    "agent-facing teaches must never expose `{forbidden}`"
+                );
+            }
+        }
+    }
 }

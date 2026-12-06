@@ -740,6 +740,7 @@ async fn resolve_image_url(url: String) -> Result<ImageInput, String> {
             skip_tls_verify: false,
             force_tls12: false,
             user_agent: None,
+            ..Default::default()
         };
         let client = jeikcode_capabilities::http_pool::shared_http_client(&spec)?;
         let resp = client

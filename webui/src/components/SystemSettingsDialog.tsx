@@ -13,12 +13,17 @@ import {
 } from 'lucide-react';
 import {
   getDesktopSettings,
+  getNetworkSecurity,
   postDesktopSettings,
+  postNetworkSecurity,
   getHealth,
   getProjects,
   invalidateBootstrapCache,
   type ApprovalMode,
   type DesktopSettings,
+  type NetworkPolicyConfig,
+  type NetworkSecurityConfig,
+  type NetworkSecurityMode,
   type ProcessDisplayMode,
   type ProjectInfo,
 } from '../api';
@@ -83,11 +88,29 @@ export function SystemSettingsDialog({
   const [hideTaskbarIcon, setHideTaskbarIcon] = useState(false);
   const [hideTaskbarIconSupported, setHideTaskbarIconSupported] = useState(true);
   const [toggleShortcut, setToggleShortcut] = useState('Ctrl+Alt+J');
+  const [networkSecurity, setNetworkSecurity] = useState<NetworkSecurityConfig>({
+    web_fetch: {
+      mode: 'strict',
+      allow_loopback: false,
+      allow_private: false,
+      allow_link_local: false,
+      allow_cgnat: false,
+    },
+    upstream_models: {
+      mode: 'local',
+      allow_loopback: true,
+      allow_private: true,
+      allow_link_local: false,
+      allow_cgnat: true,
+    },
+  });
+  const [networkSecurityLoaded, setNetworkSecurityLoaded] = useState(false);
   const [desktopLoaded, setDesktopLoaded] = useState(false);
   const [aboutLoaded, setAboutLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState(bakedAppVersion());
   const agentModeBoxRef = useRef<HTMLDivElement>(null);
   const desktopSaveActionRef = useRef<() => void>(() => {});
@@ -179,12 +202,18 @@ export function SystemSettingsDialog({
 
   // 仅当用户切换到桌面设置页签时再拉取，打开模型配置时零多余请求
   useEffect(() => {
-    if (activeTab !== 'desktop' || desktopLoaded) return;
+    if (activeTab !== 'desktop' || (desktopLoaded && networkSecurityLoaded)) return;
     let cancelled = false;
     setLoading(true);
-    getDesktopSettings()
-      .then((res) => {
-        if (!cancelled) {
+    Promise.all([
+      desktopLoaded ? Promise.resolve(null) : getDesktopSettings(),
+      networkSecurityLoaded
+        ? Promise.resolve(null)
+        : getNetworkSecurity().catch(() => null),
+    ])
+      .then(([res, netSec]) => {
+        if (cancelled) return;
+        if (res) {
           if (res.close_action) setCloseAction(res.close_action);
           if (res.agent_mode_policy) setAgentModePolicy(res.agent_mode_policy);
           if (res.agent_global_mode) setAgentGlobalMode(res.agent_global_mode);
@@ -200,6 +229,10 @@ export function SystemSettingsDialog({
           if (typeof res.toggle_shortcut === 'string') setToggleShortcut(res.toggle_shortcut);
           setDesktopLoaded(true);
         }
+        if (netSec) {
+          setNetworkSecurity(netSec);
+          setNetworkSecurityLoaded(true);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -208,7 +241,7 @@ export function SystemSettingsDialog({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, desktopLoaded]);
+  }, [activeTab, desktopLoaded, networkSecurityLoaded]);
 
   // 从模式选择器齿轮跳转过来时，加载完成后自动定位到 Agent 模式设置区块
   useEffect(() => {
@@ -232,10 +265,54 @@ export function SystemSettingsDialog({
     };
   }, [activeTab, aboutLoaded]);
 
+  function applyNetworkMode(
+    scenario: 'web_fetch' | 'upstream_models',
+    mode: NetworkSecurityMode,
+  ) {
+    setNetworkSecurity((prev) => {
+      const current = prev[scenario];
+      const next: NetworkPolicyConfig =
+        mode === 'strict'
+          ? {
+              mode,
+              allow_loopback: false,
+              allow_private: false,
+              allow_link_local: false,
+              allow_cgnat: false,
+            }
+          : mode === 'local'
+            ? {
+                mode,
+                allow_loopback: true,
+                allow_private: true,
+                allow_link_local: false,
+                allow_cgnat: true,
+              }
+            : { ...current, mode: 'custom' };
+      return { ...prev, [scenario]: next };
+    });
+  }
+
+  function toggleNetworkFlag(
+    scenario: 'web_fetch' | 'upstream_models',
+    key: 'allow_loopback' | 'allow_private' | 'allow_link_local' | 'allow_cgnat',
+    checked: boolean,
+  ) {
+    setNetworkSecurity((prev) => ({
+      ...prev,
+      [scenario]: {
+        ...prev[scenario],
+        mode: 'custom',
+        [key]: checked,
+      },
+    }));
+  }
+
   async function handleSaveDesktopSettings() {
     if (saving) return;
     setSaving(true);
     setSavedSuccess(false);
+    setSaveError(null);
     try {
       const saved = await postDesktopSettings({
         close_action: closeAction,
@@ -248,6 +325,10 @@ export function SystemSettingsDialog({
         hide_taskbar_icon: hideTaskbarIcon,
         toggle_shortcut: toggleShortcut,
       });
+      if (networkSecurityLoaded) {
+        const savedNet = await postNetworkSecurity(networkSecurity);
+        setNetworkSecurity(savedNet);
+      }
       invalidateBootstrapCache();
       window.dispatchEvent(
         new CustomEvent('jeikcode:desktop_settings_changed', {
@@ -276,8 +357,9 @@ export function SystemSettingsDialog({
       );
       setSavedSuccess(true);
       window.setTimeout(() => setSavedSuccess(false), 2000);
-    } catch {
-      /* ignore */
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setSaveError(msg || t('settings.netSecSaveFailed'));
     } finally {
       setSaving(false);
     }
@@ -313,8 +395,20 @@ export function SystemSettingsDialog({
       }
       setDesktopLoaded(true);
     };
+    const onConfigReloaded = () => {
+      getNetworkSecurity()
+        .then((netSec) => {
+          setNetworkSecurity(netSec);
+          setNetworkSecurityLoaded(true);
+        })
+        .catch(() => {});
+    };
     window.addEventListener('jeikcode:desktop_settings_changed', onSettings);
-    return () => window.removeEventListener('jeikcode:desktop_settings_changed', onSettings);
+    window.addEventListener('jeikcode:config-reloaded', onConfigReloaded);
+    return () => {
+      window.removeEventListener('jeikcode:desktop_settings_changed', onSettings);
+      window.removeEventListener('jeikcode:config-reloaded', onConfigReloaded);
+    };
   }, []);
 
   desktopSaveActionRef.current = () => {
@@ -430,6 +524,11 @@ export function SystemSettingsDialog({
                     {t('settings.tabDesktop') || '系统设置'}
                   </h4>
                   <div class="ds-pane-header-actions">
+                    {saveError && (
+                      <span class="ds-save-error" role="alert">
+                        {saveError}
+                      </span>
+                    )}
                     {savedSuccess && (
                       <span class="system-settings-saved-hint" role="status">
                         ✓ {t('settings.savedSuccess') || '设置已保存'}
@@ -796,6 +895,122 @@ export function SystemSettingsDialog({
                       <ShortcutRecorder value={toggleShortcut} onChange={setToggleShortcut} hideHint />
                     </div>
                   </div>
+
+                  {/* 11. 网络与 SSRF 安全策略 */}
+                  <div class="ds-setting-row ds-netsec-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.netSecTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.netSecDesc')}</span>
+                    </div>
+                  </div>
+
+                  {(['web_fetch', 'upstream_models'] as const).map((scenario) => {
+                    const policy = networkSecurity[scenario];
+                    const titleKey =
+                      scenario === 'web_fetch'
+                        ? 'settings.netSecWebFetchTitle'
+                        : 'settings.netSecUpstreamTitle';
+                    const descKey =
+                      scenario === 'web_fetch'
+                        ? 'settings.netSecWebFetchDesc'
+                        : 'settings.netSecUpstreamDesc';
+                    return (
+                      <div key={scenario} class="ds-setting-row ds-netsec-scenario-row">
+                        <div class="ds-setting-info">
+                          <span class="ds-setting-title">{t(titleKey)}</span>
+                          <span class="ds-setting-desc">{t(descKey)}</span>
+                          {policy.mode === 'custom' && (
+                            <div class="ds-netsec-checks">
+                              <label class="ds-netsec-check">
+                                <input
+                                  type="checkbox"
+                                  checked={policy.allow_loopback}
+                                  onChange={(e) =>
+                                    toggleNetworkFlag(
+                                      scenario,
+                                      'allow_loopback',
+                                      (e.target as HTMLInputElement).checked,
+                                    )
+                                  }
+                                />
+                                <span>{t('settings.netSecAllowLoopback')}</span>
+                              </label>
+                              <label class="ds-netsec-check">
+                                <input
+                                  type="checkbox"
+                                  checked={policy.allow_private}
+                                  onChange={(e) =>
+                                    toggleNetworkFlag(
+                                      scenario,
+                                      'allow_private',
+                                      (e.target as HTMLInputElement).checked,
+                                    )
+                                  }
+                                />
+                                <span>{t('settings.netSecAllowPrivate')}</span>
+                              </label>
+                              <label class="ds-netsec-check">
+                                <input
+                                  type="checkbox"
+                                  checked={policy.allow_link_local}
+                                  onChange={(e) =>
+                                    toggleNetworkFlag(
+                                      scenario,
+                                      'allow_link_local',
+                                      (e.target as HTMLInputElement).checked,
+                                    )
+                                  }
+                                />
+                                <span>{t('settings.netSecAllowLinkLocal')}</span>
+                              </label>
+                              <label class="ds-netsec-check">
+                                <input
+                                  type="checkbox"
+                                  checked={policy.allow_cgnat}
+                                  onChange={(e) =>
+                                    toggleNetworkFlag(
+                                      scenario,
+                                      'allow_cgnat',
+                                      (e.target as HTMLInputElement).checked,
+                                    )
+                                  }
+                                />
+                                <span>{t('settings.netSecAllowCgnat')}</span>
+                              </label>
+                            </div>
+                          )}
+                        </div>
+                        <div class="ds-setting-control">
+                          <div class="ds-seg-group" role="radiogroup" aria-label={t(titleKey)}>
+                            {(['strict', 'local', 'custom'] as const).map((mode) => (
+                              <label
+                                key={mode}
+                                class={'ds-seg-item' + (policy.mode === mode ? ' active' : '')}
+                              >
+                                <input
+                                  type="radio"
+                                  class="ds-sr-only"
+                                  name={`netsec_${scenario}`}
+                                  value={mode}
+                                  checked={policy.mode === mode}
+                                  onChange={() => applyNetworkMode(scenario, mode)}
+                                />
+                                <span>
+                                  {t(
+                                    mode === 'strict'
+                                      ? 'settings.netSecModeStrict'
+                                      : mode === 'local'
+                                        ? 'settings.netSecModeLocal'
+                                        : 'settings.netSecModeCustom',
+                                  )}
+                                </span>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

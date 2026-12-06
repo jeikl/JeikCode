@@ -10178,6 +10178,27 @@ html[data-keyboard-open] .chat-landing {
   gap: 8px;
   flex-shrink: 0;
 }
+.ds-save-error {
+  font-size: 12px;
+  color: var(--app-danger, #ef4444);
+}
+.ds-netsec-scenario-row {
+  align-items: flex-start;
+}
+.ds-netsec-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 8px;
+}
+.ds-netsec-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--app-secondary-foreground, #9ca3af);
+  cursor: pointer;
+}
 .ds-switch {
   position: relative;
   display: inline-flex;

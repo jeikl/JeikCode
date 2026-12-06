@@ -31,6 +31,7 @@ pub mod api_git_webhook;
 mod api_provider;
 pub use api_provider::{fetch_upstream_model_ids, fetch_upstream_models};
 pub mod api_schedule;
+mod api_security;
 mod api_settings;
 mod api_update;
 pub mod approval_mode;
@@ -25097,6 +25098,7 @@ async fn try_terminate_stale_daemon_on_port(port: u16) -> bool {
         skip_tls_verify: false,
         force_tls12: false,
         user_agent: None,
+        ..Default::default()
     };
     let Ok(client) = jeikcode_capabilities::http_pool::shared_http_client(&spec) else {
         return false;
@@ -27209,6 +27211,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/api/system/desktop-settings",
             get(api_config::get_desktop_settings).post(api_config::post_desktop_settings),
+        )
+        .route(
+            "/api/config/security/network",
+            get(api_security::get_network_security).post(api_security::post_network_security),
         )
         // Provider API (P0)
         .route(
