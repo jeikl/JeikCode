@@ -770,6 +770,28 @@ export function Chat({
     }
     setMessages({ type: 'replace', rows: stamped });
   }
+  function stampAuthoritativeTurnElapsed(
+    sid: string | null | undefined,
+    elapsedMs: number | undefined,
+    finishedAt?: number,
+  ) {
+    if (!sid || elapsedMs == null || !Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+    const stamp = (rows: Message[]) =>
+      stampLastAssistantElapsed(rows, elapsedMs, finishedAt, { overwrite: true });
+    const cached = messageCacheRef.current.get(sid);
+    if (cached) {
+      const next = stamp(cached);
+      if (next !== cached) messageCacheRef.current.set(sid, next);
+    }
+    if (activeIdRef.current === sid) {
+      const prev = messagesRef.current;
+      const next = stamp(prev);
+      if (next !== prev) {
+        messagesRef.current = next;
+        setMessages({ type: 'replace', rows: next });
+      }
+    }
+  }
   function setBusyAndClock(next: boolean, explicitStartTs?: number, opts?: { stamp?: boolean }) {
     if (next) {
       startTurnClock(undefined, explicitStartTs);
@@ -9523,6 +9545,9 @@ export function Chat({
           next = placeArchivedTodos(next, settled.archive, liveDoc?.revision ?? null);
           writeLiveTodo(targetSid, settled.next);
         }
+        if (event.type === 'done' && event.elapsed_ms != null) {
+          next = stampLastAssistantElapsed(next, event.elapsed_ms, event.server_ts, { overwrite: true });
+        }
         messageCacheRef.current.set(targetSid, next);
         const ph = projectHashBySessionRef.current.get(targetSid) || viewedProjectHashRef.current || activeSession?.project_hash || '';
         if (ph) {
@@ -10292,6 +10317,9 @@ export function Chat({
           doneSid,
           Date.now(),
         );
+        if (!isProgrammaticDone) {
+          stampAuthoritativeTurnElapsed(doneSid, event.elapsed_ms, event.server_ts);
+        }
 
         // 标记这是本 Chat 自己产生的会话 id，避免下面的 useEffect 误把当前对话清空，
         // 并标记其历史「已就位」（就是当前画布），防止 project_hash 回填后重新加载覆盖。

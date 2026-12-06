@@ -779,6 +779,9 @@ export type SSEEvent =
       message_id?: string;
       operation_id?: string;
       explained_by_event_id?: string;
+      /** Full agent-loop wall-clock duration from the authoritative terminal. */
+      elapsed_ms?: number;
+      server_ts?: number;
     }
   | { type: 'stopped'; session_id?: string; operation_id?: string }
   | { type: 'error'; message: string; message_id?: string; operation_id?: string; event_id?: string }

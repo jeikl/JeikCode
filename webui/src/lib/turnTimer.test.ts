@@ -237,6 +237,16 @@ test('stampLastAssistantElapsed with overwrite updates cumulative duration at fi
   assert.equal(turnTotalElapsedMs(1_000_000, updated[1]!.ts, updated[1]!.elapsedMs), 120_000);
 });
 
+test('stampLastAssistantElapsed applies the authoritative terminal duration without a local clock', () => {
+  const msgs = [
+    { role: 'user' as const, ts: 1_000_000 },
+    { role: 'assistant' as const, parts: [{ kind: 'text' as const, text: 'review complete' }] },
+  ];
+  const updated = stampLastAssistantElapsed(msgs, 2_485_638, 3_485_638, { overwrite: true });
+  assert.equal(updated[1]!.elapsedMs, 2_485_638);
+  assert.equal(updated[1]!.ts, 3_485_638);
+});
+
 test('composeSteerWireText attaches steer marker idempotently for send-immediately steer cards', () => {
   const wire = composeSteerWireText('立即发送的转向卡片');
   assert.equal(isSteerUserMessage({ role: 'user', content: wire }), true);

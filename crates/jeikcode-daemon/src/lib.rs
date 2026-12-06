@@ -2267,6 +2267,7 @@ mod global_events_tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: Some(1_234),
         })
         .expect("send Done");
         tx.send(ChatEvent::Stopped).expect("send Stopped");
@@ -11285,7 +11286,10 @@ fn display_turn_elapsed_overrides(
         .collect();
     let mut last_assistant: HashMap<u64, usize> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
-        if record.role.eq_ignore_ascii_case("assistant") && record.turn_id != 0 {
+        if record.role.eq_ignore_ascii_case("assistant")
+            && record.turn_id != 0
+            && record.internal_origin.as_deref() != Some("turn_diagnostic")
+        {
             last_assistant.insert(record.turn_id, index);
         }
     }
@@ -14743,6 +14747,11 @@ pub enum ChatEvent {
         /// 替代文案包含与 `eventId` 前缀猜测）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         explained_by_event_id: Option<String>,
+        /// Full agent-loop wall-clock duration. Kept on the terminal frame so
+        /// background/protocol clients can render the same duration that a
+        /// foreground local stopwatch or a later disk reload would show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
     },
     /// A tool requires user approval. The browser must POST the decision back
     /// to `/chat/permission`, correlated by `session_id` and `approval_id`.
@@ -15776,7 +15785,10 @@ mod chat_event_type_tests {
                         snapshot: std::sync::Arc::new(
                             jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
                         ),
-                        stats: jeikcode_coding::RuntimeTurnStats::default(),
+                        stats: jeikcode_coding::RuntimeTurnStats {
+                            duration: std::time::Duration::from_millis(12_345),
+                            ..Default::default()
+                        },
                     },
                 ),
                 "session-1",
@@ -15788,6 +15800,7 @@ mod chat_event_type_tests {
                 .expect("TurnFinished must reach the HTTP terminal event");
             let json = serde_json::to_value(done).unwrap();
             assert_eq!(json["stop_reason"], expected);
+            assert_eq!(json["elapsed_ms"], 12_345);
         }
     }
 
@@ -17263,6 +17276,7 @@ impl ChatRuntimeProjector {
                     message: self.last_error.clone(),
                     message_id: self.notice_anchor(),
                     explained_by_event_id,
+                    elapsed_ms: Some(stats.duration.as_millis() as u64),
                 });
                 if reason == jeikcode_kernel::event::StopReason::Cancelled {
                     // Legacy clients still understand `stopped`; typed clients latch
@@ -18587,6 +18601,7 @@ pub(crate) async fn finalize_chat_task(
                     stop_reason: Some("internal_error".into()),
                     message: Some("chat task failed".into()),
                     explained_by_event_id: None,
+                    elapsed_ms: None,
                 });
             }
         }
@@ -19574,6 +19589,7 @@ mod chat_watch_frame_tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: Some(1_234),
             },
             "s-1",
             None,
@@ -29210,6 +29226,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         }
     }
 
@@ -29778,6 +29795,7 @@ mod tests {
                     message: None,
                     message_id: None,
                     explained_by_event_id: None,
+                    elapsed_ms: None,
                 },
             )
             .await;
@@ -30987,6 +31005,45 @@ mod tests {
             elapsed_ms,
             id: None,
         }
+    }
+
+    #[test]
+    fn display_turn_elapsed_skips_trailing_diagnostic_notice() {
+        use jeikcode_capabilities::session::{DisplayRecord, TurnStat};
+
+        let records = vec![
+            DisplayRecord {
+                role: "assistant".into(),
+                turn_id: 7,
+                content: "final review".into(),
+                ..Default::default()
+            },
+            DisplayRecord {
+                role: "assistant".into(),
+                turn_id: 7,
+                internal_origin: Some("turn_diagnostic".into()),
+                content: "Connection recovered".into(),
+                ..Default::default()
+            },
+        ];
+        let stats = vec![TurnStat {
+            after_message: 2,
+            position_valid: true,
+            turn_id: 7,
+            round_count: 1,
+            tool_call_count: 0,
+            duration_ms: 2_485_638,
+            total_tokens: 1,
+            errored: false,
+            used_tokens: 1,
+            ctx_window: 1,
+            model_usage: vec![],
+            stop_reason: None,
+        }];
+
+        let overrides = display_turn_elapsed_overrides(&records, &stats);
+        assert_eq!(overrides.get(&0), Some(&2_485_638));
+        assert!(!overrides.contains_key(&1));
     }
 
     #[test]
@@ -33163,6 +33220,7 @@ mod channel_mode_tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             },
         ];
         let (perm, user) = pending_interactive_from_replay(&sequenced(&events));

@@ -2113,6 +2113,7 @@ mod tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             });
             drop(tx);
 
@@ -2179,6 +2180,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         });
         drop(tx);
         let body = read_response_json(
@@ -2263,6 +2265,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         });
         drop(tx3);
         let body3 = read_response_json(
@@ -2334,6 +2337,7 @@ mod tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             });
             drop(tx);
 
