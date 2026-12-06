@@ -402,22 +402,21 @@ impl ToolTimeoutsConfig {
 /// preview plus an artifact handle (the full text stays on disk and
 /// is recoverable via read(path="artifact://<id>")). Tools listed in `no_fold_tools` (or
 /// declaring `never_truncate_result()`) bypass this entirely.
+///
+/// 旧版静态字节阈值 `max_bytes` / `terminal_max_bytes` 已由新版按模型窗口自适应的动态压缩机制取代，
+/// 运行时不再从 `config.toml` 读取（字段仅保留用于历史配置无报错反序列化兼容）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolOutputConfig {
-    /// Compression threshold in bytes. Results larger than this are replaced by
-    /// a head/tail preview plus an `artifact_id` handle. `None` (or missing) →
-    /// adaptive window-tiered default. `0` disables compression entirely.
+    /// Deprecated / superseded: 旧版配置已由新版按模型上下文窗口动态压缩机制取代，不再从 config.toml 读取。
+    /// Kept only so legacy `config.toml` files deserialize without errors (`None` by default).
     #[serde(
         default = "default_tool_output_max_bytes",
         skip_serializing_if = "Option::is_none"
     )]
     pub max_bytes: Option<usize>,
-    /// Terminal (shell) compression threshold in bytes — the earlier line for
-    /// console streams (`run_command` / `bash`). The effective line for terminal
-    /// tools is `min(max_bytes, terminal_max_bytes)`. `None` (or missing) →
-    /// adaptive window-tiered default. `0` drops the terminal early line (terminal
-    /// tools then follow `max_bytes`).
+    /// Deprecated / superseded: 旧版配置已由新版按模型上下文窗口动态压缩机制取代，不再从 config.toml 读取。
+    /// Kept only so legacy `config.toml` files deserialize without errors (`None` by default).
     #[serde(
         default = "default_tool_output_terminal_max_bytes",
         skip_serializing_if = "Option::is_none"

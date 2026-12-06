@@ -2145,7 +2145,7 @@ fn execute_slash_command_impl(
                 Ok(applied_count) => {
                     let _ = jeikcode_coding::config_sync::set_last_seen_version(
                         &config_dir,
-                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        &jeikcode_coding::config_sync::current_assets_marker(),
                     );
                     let _ = reload_persisted_config(ctx);
                     let (skills_loaded, _) = super::reload_plugins(ctx);

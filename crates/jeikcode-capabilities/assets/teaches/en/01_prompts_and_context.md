@@ -74,7 +74,7 @@ To add or reorder blocks, write the body to `prompts/<Label>.md` and register or
 
 ## 3. Zero-Config Window-Adaptive Context Governance & Tiered Lossless Compaction
 
-JeikCode reads the active model's `context_window` and governs context across tiers using the effective input watermark `W = window - min(20K, window / 4)` (explicit `compact_threshold` / `compact_max_tokens` / `[tools.tool_output]` settings still take precedence):
+JeikCode reads the active model's `context_window` and governs context across tiers using the effective input watermark `W = window - min(20K, window / 4)` (`compact_threshold` / `compact_max_tokens` / `no_fold_tools` remain configurable; legacy `max_bytes` / `terminal_max_bytes` have been superseded by dynamic compaction and are no longer read from `config.toml`):
 
 - **Complete Turn & Steer Merging**: Mid-turn steers (promoted steers and immediate interrupt-and-continue steers) remain part of the same complete turn and never fragment the hot protection window.
 - **L0 Entry Governance**: Adapts automatically across 4 window tiers (`<=64K` / `(64K,256K]` / `(256K,500K]` / `>500K`) for general fold thresholds (`16/24/32/40 KiB`), `bash`/`grep` inline lines (`20 KiB`, `16 KiB` on `<=64K`), and per-batch concurrent soft budgets (`48/72/96/128 KiB`). Uses lazy spilling so `ArtifactStore` writes happen only when streamlining shrinks output or folding occurs.

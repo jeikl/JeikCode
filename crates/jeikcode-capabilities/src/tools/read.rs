@@ -137,8 +137,7 @@ impl RangeMeta {
                 "File: {path}\n\
                  Total Lines: {total_lines} | Total Bytes: {total_bytes}\n\
                  Showing lines {start}-{end} | Remaining: {next_offset}-{total_lines}\n\
-                 To continue: call `read` with offset={next_offset}.\n\
-                 Reading several hundred lines, or the whole file, in one call is safe and expected.\n"
+                 To continue: call `read` with offset={next_offset}.\n"
             )
         }
     }
@@ -1704,7 +1703,7 @@ mod tests {
             "{footer}"
         );
         assert!(
-            footer.contains("Reading several hundred lines, or the whole file, in one call is safe and expected."),
+            !footer.contains("Reading several hundred lines, or the whole file, in one call is safe and expected."),
             "{footer}"
         );
         assert!(
@@ -2396,7 +2395,7 @@ mod tests {
         assert!(r3a
             .content
             .contains("To continue: call `read` with offset=6."));
-        assert!(r3a.content.contains("safe and expected"));
+        assert!(!r3a.content.contains("safe and expected"));
 
         // 3C: 读到末尾 (start > 1 且 end == total)
         let r3c = ReadFileTool::default()
@@ -2430,7 +2429,7 @@ mod tests {
         assert!(r3b
             .content
             .contains("To continue: call `read` with offset="));
-        assert!(r3b.content.contains("safe and expected"));
+        assert!(!r3b.content.contains("safe and expected"));
     }
 
     #[tokio::test]

@@ -3619,11 +3619,16 @@ fn format_streams(
             }
         }
         Some((_, Some(code))) => {
-            if !s.is_empty() && !s.ends_with('\n') {
-                s.push('\n');
+            let marker = format!("[exit code {code}]");
+            if s.trim_end().ends_with(&marker) {
+                s
+            } else {
+                if !s.is_empty() && !s.ends_with('\n') {
+                    s.push('\n');
+                }
+                s.push_str(&marker);
+                s
             }
-            s.push_str(&format!("[exit code {code}]"));
-            s
         }
         Some((_, None)) => {
             if !s.is_empty() && !s.ends_with('\n') {
@@ -6360,6 +6365,27 @@ mod tests {
                 r"C:\Windows",
             ]
         );
+    }
+
+    #[test]
+    fn format_streams_deduplicates_trailing_exit_code_marker() {
+        // 避免底层输出或嵌套包装已带 `[exit code N]` 时重复追加同一退出码行
+        let with_marker = format_streams(
+            b"error[E0308]: mismatched types\n[exit code 101]\n",
+            b"",
+            Some((false, Some(101))),
+            false,
+        );
+        assert_eq!(with_marker.matches("[exit code 101]").count(), 1);
+
+        let without_marker = format_streams(
+            b"error[E0308]: mismatched types\n",
+            b"",
+            Some((false, Some(101))),
+            false,
+        );
+        assert_eq!(without_marker.matches("[exit code 101]").count(), 1);
+        assert!(without_marker.ends_with("[exit code 101]"));
     }
 
     #[test]

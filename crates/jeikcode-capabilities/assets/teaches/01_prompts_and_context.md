@@ -74,7 +74,7 @@
 
 ## 3. 零配置全窗口自适应上下文治理与分层无损压缩
 
-JeikCode 自动读取当前模型的 `context_window`，按有效输入水印 $W = \text{window} - \min(20\text{K}, \text{window}/4)$ 分层治理上下文（显式配置的 `compact_threshold` / `compact_max_tokens` / `[tools.tool_output]` 仍优先覆盖）：
+JeikCode 自动读取当前模型的 `context_window`，按有效输入水印 $W = \text{window} - \min(20\text{K}, \text{window}/4)$ 分层治理上下文（`compact_threshold` / `compact_max_tokens` / `no_fold_tools` 仍支持显式配置；旧版 `max_bytes` / `terminal_max_bytes` 已由动态压缩取代、不再从 `config.toml` 读取）：
 
 - **完整 Turn 与 Steer 归并**：中途转向（Steer 转出成功或立即发出中断续接）与原请求归为同一个完整 Turn，绝不切碎热保护窗口。
 - **L0 入口治理**：按窗口 4 档（`<=64K` / `(64K,256K]` / `(256K,500K]` / `>500K`）自动适配通用折叠线（`16/24/32/40 KiB`）、`bash` 与 `grep` 直通线（`20 KiB`，小窗 `16 KiB`）及单批并发软预算（`48/72/96/128 KiB`）；采用懒落盘，仅在确实去噪缩减或折叠时写入 `ArtifactStore`。

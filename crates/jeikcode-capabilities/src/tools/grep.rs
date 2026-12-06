@@ -876,13 +876,12 @@ impl Tool for GrepTool {
                     OutputMode::Count | OutputMode::Content => lines.join("\n"),
                 };
                 // N3 自适应双模输出 + artifact:// 无损落盘：
-                // - 单文件 `path` 或显式传 `context > 0` 直接走正文窗口；
-                // - 其余 `content` 模式：<= inline_budget_bytes（20 KiB / 小窗 16 KiB）直出完整正文；
-                //   > inline_budget_bytes 则完整落盘当前会话 `ArtifactStore`，上下文仅返回按文件计数分布表 + 前 18 条样本 + `artifact://` 句柄。
+                // - 单文件 `path` 直接走正文窗口（40 KiB 硬上限）；
+                // - 目录搜索下所有 `content` 模式（含显式传 `context > 0` 的宽搜）：
+                //   <= inline_budget_bytes 直出完整正文；
+                //   > inline_budget_bytes 一律完整落盘当前会话 `ArtifactStore`，上下文仅返回按文件计数分布表 + 样本 + `artifact://` 句柄。
                 let adaptive_degrade = a.output_mode == OutputMode::Content
                     && !root_is_file
-                    && before_ctx == 0
-                    && after_ctx == 0
                     && full_out.len() > self.inline_budget_bytes;
 
                 let mut out = if adaptive_degrade {
@@ -1342,16 +1341,17 @@ fn truncate_grep_output(lines: &[String], mode: OutputMode, hint: &str) -> Strin
     summary
 }
 
-/// Best-effort path extraction from a grep output line:
-/// - `path:12:text` (match) / `path-12-text` (context) / `path: 3 matches` (count)
-/// - `path` (files_with_matches)
-fn grep_match_path(line: &str) -> Option<&str> {
+/// Best-effort path extraction from a grep output line (`(path, is_context)`):
+/// - `path:12:text` (match -> `is_context = false`)
+/// - `path-12-text` (context -> `is_context = true`)
+/// - `path: 3 matches` (count) / `path` (files_with_matches)
+fn grep_line_path_and_kind(line: &str) -> Option<(&str, bool)> {
     if line == "--" || line.is_empty() {
         return None;
     }
     if let Some(idx) = line.find(": ") {
         if line[idx + 2..].contains("match") {
-            return Some(&line[..idx]);
+            return Some((&line[..idx], false));
         }
     }
     for (i, ch) in line.char_indices() {
@@ -1364,16 +1364,17 @@ fn grep_match_path(line: &str) -> Option<&str> {
             continue;
         }
         let after = rest.get(digits..).unwrap_or("");
-        let sep_ok = match (ch, after.chars().next()) {
-            (':', Some(':')) | ('-', Some('-')) => true,
-            (':', None) => true,
-            _ => false,
-        };
-        if sep_ok {
-            return Some(&line[..i]);
+        match (ch, after.chars().next()) {
+            (':', Some(':')) | (':', None) => return Some((&line[..i], false)),
+            ('-', Some('-')) => return Some((&line[..i], true)),
+            _ => {}
         }
     }
-    Some(line)
+    Some((line, false))
+}
+
+fn grep_match_path(line: &str) -> Option<&str> {
+    grep_line_path_and_kind(line).map(|(p, _)| p)
 }
 
 /// Returns (formatted match+context lines, match count, files searched). Stops once
@@ -1428,8 +1429,10 @@ fn render_adaptive_grep_summary(
 ) -> String {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for line in lines {
-        if let Some(path) = grep_match_path(line) {
-            *counts.entry(path).or_insert(0) += 1;
+        if let Some((path, is_context)) = grep_line_path_and_kind(line) {
+            if !is_context {
+                *counts.entry(path).or_insert(0) += 1;
+            }
         }
     }
     let mut by_count: Vec<(&str, usize)> = counts.into_iter().collect();
@@ -1437,6 +1440,7 @@ fn render_adaptive_grep_summary(
 
     const MAX_DIST_FILES: usize = 30;
     const MAX_SAMPLE_LINES: usize = 18;
+    const MAX_SAMPLE_BYTES: usize = 4 * 1024;
     let total_files = by_count.len();
     let total_kb = (full_out.len() + 512) / 1024;
     let budget_kb = inline_budget_bytes / 1024;
@@ -1456,14 +1460,30 @@ fn render_adaptive_grep_summary(
     }
 
     out.push_str("\nSample matches:\n");
+    let mut sample_bytes = 0usize;
+    let mut shown_lines = 0usize;
     for line in lines.iter().take(MAX_SAMPLE_LINES) {
-        out.push_str(line);
+        let truncated = if line.len() > 300 {
+            let mut end = 300;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &line[..end])
+        } else {
+            line.clone()
+        };
+        if shown_lines > 0 && sample_bytes + truncated.len() + 1 > MAX_SAMPLE_BYTES {
+            break;
+        }
+        out.push_str(&truncated);
         out.push('\n');
+        sample_bytes += truncated.len() + 1;
+        shown_lines += 1;
     }
-    if lines.len() > MAX_SAMPLE_LINES {
+    if lines.len() > shown_lines {
         out.push_str(&format!(
             "... (+{} more lines)\n",
-            lines.len() - MAX_SAMPLE_LINES
+            lines.len() - shown_lines
         ));
     }
 
@@ -2726,6 +2746,68 @@ mod tests {
             r.content.len() < 8 * 1024,
             "degraded summary must stay compact, got {} bytes",
             r.content.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn broad_grep_with_context_over_inline_budget_degrades_to_artifact_summary() {
+        let d = tempfile::tempdir().unwrap();
+        let art_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(art_dir.path()));
+        for f in 0..4 {
+            let mut body = String::new();
+            for g in 0..10 {
+                body.push_str(&format!("before_a_{f}_{g}: {}\n", "pad_".repeat(20)));
+                body.push_str(&format!("before_b_{f}_{g}: {}\n", "pad_".repeat(20)));
+                body.push_str(&format!("hit_ctx_needle_{f}_{g}: {}\n", "pad_".repeat(20)));
+                body.push_str(&format!("after_a_{f}_{g}: {}\n", "pad_".repeat(20)));
+                body.push_str(&format!("after_b_{f}_{g}: {}\n", "pad_".repeat(20)));
+            }
+            std::fs::write(d.path().join(format!("ctx_{f}.rs")), body).unwrap();
+        }
+        let grep = GrepTool::new()
+            .with_artifact_store(Arc::clone(&store))
+            .with_inline_budget_bytes(20 * 1024);
+        let r = grep
+            .execute(
+                r#"{"pattern":"hit_ctx_needle","context":2}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content.contains("Matches by file:")
+                && r.content.contains("ctx_0.rs: 10")
+                && r.content.contains("read(path=\"artifact://"),
+            "broad grep with context > 0 must still degrade to summary + artifact handle and count true matches: {}",
+            r.content
+        );
+        assert!(
+            r.content.len() < 8 * 1024,
+            "degraded context summary must stay compact, got {} bytes",
+            r.content.len()
+        );
+
+        // 单文件显式精确搜索保留上下文直出窗口
+        let single_file = d.path().join("ctx_0.rs");
+        let r_single = grep
+            .execute(
+                &serde_json::json!({
+                    "pattern": "hit_ctx_needle_0_0",
+                    "path": single_file,
+                    "context": 2
+                })
+                .to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r_single.is_error, "{}", r_single.content);
+        assert!(
+            !r_single.content.contains("Matches by file:")
+                && r_single.content.contains("before_a_0_0")
+                && r_single.content.contains("after_b_0_0"),
+            "single-file context grep must keep inline context: {}",
+            r_single.content
         );
     }
 

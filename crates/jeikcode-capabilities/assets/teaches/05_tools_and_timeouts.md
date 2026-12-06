@@ -84,13 +84,13 @@ idle_ttl_secs = 600         # scope="session" 的 MCP 进程闲置回收超时�
 
 ```toml
 [tools.tool_output]
-# max_bytes 与 terminal_max_bytes 默认留空（零配置按模型窗口 4 档自适应，用户显式配置优先覆盖）：
+# 旧版 max_bytes / terminal_max_bytes 配置已由新版按模型上下文窗口 4 档动态压缩机制取代，不再从 config.toml 读取：
 #   <= 64K:       通用 16 KiB / 终端 16 KiB / 单批并发软预算 48 KiB
 #   (64K, 256K]:  通用 24 KiB / 终端 20 KiB / 单批并发软预算 72 KiB
 #   (256K, 500K]: 通用 32 KiB / 终端 20 KiB / 单批并发软预算 96 KiB
 #   > 500K:       通用 40 KiB / 终端 20 KiB / 单批并发软预算 128 KiB
-# max_bytes = 24576             # 显式覆盖通用折叠线（字节；0 完全禁用折叠）
-# terminal_max_bytes = 20480    # 显式覆盖终端折叠线（字节；0 跟随 max_bytes）
+# max_bytes = 65536             # 已废弃：不再从 config.toml 读取
+# terminal_max_bytes = 24576    # 已废弃：不再从 config.toml 读取
 no_fold_tools = [               # 白名单工具列表：输出直接原样返回，绝不折叠
     "code_explore",
     "web_search"
@@ -99,9 +99,8 @@ no_fold_tools = [               # 白名单工具列表：输出直接原样返�
 
 - 采用懒落盘：仅当语义去噪确实缩减输出、单条超限折叠、单批并发超软预算折叠或 Tier-1/1.5 历史存根淘汰时才写入 `ArtifactStore`。
 - 预览保留：成功态保留头 `2 KiB` + 尾 `4 KiB`；失败态保留头 `2 KiB` + 尾 `6 KiB` 以完整保留报错堆栈。
-- 终端类工具的生效阈值 = `min(max_bytes, terminal_max_bytes)`；调低任意一项都会对终端收紧。
 - 豁免工具（`no_fold_tools` 名单 + 工具自带 `never_truncate_result()`）完全跳过压缩。
-- 两个阈值均支持 env 覆盖：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`（env 优先于 config.toml）。
+- 如需临时调试覆盖，可使用环境变量：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`。
 
 ---
 

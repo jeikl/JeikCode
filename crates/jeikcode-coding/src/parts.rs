@@ -1787,13 +1787,11 @@ pub fn assemble(
     // Artifact spill middleware: intercepts oversized tool results and saves them to disk so
     // the conversation only carries a preview + handle. Only wired when a session is present
     // (no session = no on-disk store; the fetch_output tool is not registered either).
-    // Compression thresholds: `cfg.tool_output_max_bytes` (env
-    // `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` wins over `[tools.tool_output]
-    // max_bytes`) for general tools — `None` → built-in default (64 KiB),
-    // `Some(0)` disables compression; `cfg.tool_output_terminal_max_bytes` (env
-    // `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` wins over
-    // `terminal_max_bytes`) is the earlier line for terminal tools — `None` →
-    // built-in default (24 KiB), `Some(0)` drops the terminal early line.
+    // Compression thresholds: `None` → window-adaptive 4-tier defaults (`16/24/32/40 KiB`
+    // general, `16/20/20/20 KiB` terminal). Legacy `[tools.tool_output].max_bytes` and
+    // `terminal_max_bytes` in `config.toml` are superseded by dynamic compaction and
+    // no longer read; only `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` /
+    // `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` env overrides remain active.
     if let Some(store) = artifact_store {
         let adaptive =
             jeikcode_capabilities::tools::adaptive_tool_output_budgets(cfg.context_window);

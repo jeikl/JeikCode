@@ -79,13 +79,13 @@ Prevents massive tool outputs from exhausting context windows. Non-exempt tools 
 
 ```toml
 [tools.tool_output]
-# max_bytes and terminal_max_bytes default to unset (zero-config 4-tier adaptation by model context_window; explicit config wins):
+# Legacy max_bytes / terminal_max_bytes have been superseded by 4-tier window-adaptive dynamic compaction and are no longer read from config.toml:
 #   <= 64K:       general 16 KiB / terminal 16 KiB / per-batch soft budget 48 KiB
 #   (64K, 256K]:  general 24 KiB / terminal 20 KiB / per-batch soft budget 72 KiB
 #   (256K, 500K]: general 32 KiB / terminal 20 KiB / per-batch soft budget 96 KiB
 #   > 500K:       general 40 KiB / terminal 20 KiB / per-batch soft budget 128 KiB
-# max_bytes = 24576             # Explicit general fold override (bytes; 0 disables)
-# terminal_max_bytes = 20480    # Explicit terminal fold override (bytes; 0 follows max_bytes)
+# max_bytes = 65536             # Deprecated: no longer read from config.toml
+# terminal_max_bytes = 24576    # Deprecated: no longer read from config.toml
 no_fold_tools = [               # Whitelist tools: returned raw and never folded
     "code_explore",
     "web_search"
@@ -94,9 +94,8 @@ no_fold_tools = [               # Whitelist tools: returned raw and never folded
 
 - Lazy spilling: writes to `ArtifactStore` only when streamlining shrinks output, single-tool folding occurs, per-batch budget folding runs, or Tier-1/1.5 stubbing retires old outputs.
 - Folded previews keep head `2 KiB` + tail `4 KiB` on success, and head `2 KiB` + tail `6 KiB` on failure so stack traces remain intact.
-- Effective threshold for terminal tools = `min(max_bytes, terminal_max_bytes)`.
 - Exempt tools (`no_fold_tools` list + tools declaring `never_truncate_result()`) completely bypass folding.
-- Both thresholds support environment variable overrides: `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` (environment variables take precedence over config.toml).
+- For debugging/testing overrides only, env vars remain supported: `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`.
 
 ---
 

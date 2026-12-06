@@ -275,16 +275,15 @@ pub struct CodingAgentConfig {
     pub subagent_fast_provider: Option<Arc<TierProvider>>,
     /// Swap-aware, lazily-built CAPABLE-tier provider (same contract as above).
     pub subagent_capable_provider: Option<Arc<TierProvider>>,
-    /// Tool-result compression threshold in bytes. `None` → built-in default
-    /// (64 KiB); `Some(0)` disables compression entirely. Sourced from
-    /// `[tools.tool_output] max_bytes` (config) / `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` (env,
-    /// wins).
+    /// Tool-result compression threshold in bytes. `None` → window-adaptive
+    /// default; `Some(0)` disables compression entirely. Sourced from env
+    /// `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` only (`[tools.tool_output].max_bytes`
+    /// in `config.toml` has been superseded by dynamic compaction and is no longer read).
     pub tool_output_max_bytes: Option<usize>,
     /// Terminal (shell) compression threshold in bytes — the earlier line for
-    /// console streams. `None` → built-in default (24 KiB); `Some(0)` drops the
-    /// terminal early line (terminal tools then follow `tool_output_max_bytes`).
-    /// Sourced from `[tools.tool_output] terminal_max_bytes` (config) /
-    /// `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` (env, wins).
+    /// console streams. `None` → window-adaptive default; `Some(0)` drops the
+    /// terminal early line. Sourced from env `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`
+    /// only (`[tools.tool_output].terminal_max_bytes` in `config.toml` is no longer read).
     pub tool_output_terminal_max_bytes: Option<usize>,
     /// Tool names exempt from output compression (config `[tools.tool_output]
     /// no_fold_tools`). Their results reach the model verbatim regardless of
@@ -351,12 +350,11 @@ pub struct CodingRuntimeConfig {
     /// user_title). Applied only when the native runtime creates the session meta;
     /// existing sessions keep their stored name.
     pub session_display_name: Option<String>,
-    /// Tool-result compression threshold in bytes (`[tools.tool_output] max_bytes`).
-    /// `None` → built-in default (64 KiB); `Some(0)` disables compression.
+    /// Tool-result compression threshold in bytes (env override only; `None` →
+    /// window-adaptive default; `Some(0)` disables compression).
     pub tool_output_max_bytes: Option<usize>,
-    /// Terminal (shell) compression threshold in bytes (`[tools.tool_output]
-    /// terminal_max_bytes`). `None` → built-in default (24 KiB); `Some(0)` drops
-    /// the terminal early line (terminal tools then follow `tool_output_max_bytes`).
+    /// Terminal (shell) compression threshold in bytes (env override only; `None` →
+    /// window-adaptive default; `Some(0)` drops the terminal early line).
     pub tool_output_terminal_max_bytes: Option<usize>,
     /// Tool names exempt from output compression (`[tools.tool_output] no_fold_tools`).
     pub tool_output_no_fold_tools: Vec<String>,
@@ -460,18 +458,16 @@ impl CodingRuntimeConfig {
             supports_vision: r.map(|r| r.accepts_images()).unwrap_or(false),
             extra_system_append: None,
             session_display_name: None,
-            // env wins over `[tools.tool_output] max_bytes`; missing → None (default).
+            // 旧版 `[tools.tool_output].max_bytes` 与 `terminal_max_bytes` 已由新版按模型窗口自适应
+            // 动态压缩机制取代，运行时不再从 `config.toml` 读取；仅保留环境变量供测试/调试显式覆盖。
             tool_output_max_bytes: std::env::var("JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES")
                 .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .or(config.tools.tool_output.max_bytes),
-            // Same env-wins rule for the terminal early line.
+                .and_then(|v| v.trim().parse::<usize>().ok()),
             tool_output_terminal_max_bytes: std::env::var(
                 "JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES",
             )
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .or(config.tools.tool_output.terminal_max_bytes),
+            .and_then(|v| v.trim().parse::<usize>().ok()),
             tool_output_no_fold_tools: config.tools.tool_output.no_fold_tools.clone(),
             shared_mcp_registry: None,
         }
