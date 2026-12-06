@@ -1,6 +1,10 @@
 import type { en } from '../i18n';
 
 export const ar: Record<keyof typeof en, string> = {
+  "commit.files": "الملفات المعدّلة",
+  "commit.empty": "لا توجد ملفات معدّلة في هذا الالتزام",
+  "commit.detailError": "تعذر تحميل تفاصيل الالتزام",
+  "commit.diffError": "تعذر تحميل اختلافات الملف",
   'ask.title': 'Input Request',
   'attach.dismissError': 'Dismiss',
   'attach.dropHint': 'Drop files to upload',

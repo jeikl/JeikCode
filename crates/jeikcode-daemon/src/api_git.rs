@@ -1118,6 +1118,104 @@ pub struct GitFileDiffResp {
     pub diff: String,
 }
 
+// 两个接口统一比较根提交或第一父提交，并使用相同的重命名检测
+fn commit_diff_output(
+    dir: &Path,
+    hash: &str,
+    mode: &str,
+    paths: &[&str],
+) -> Result<Vec<u8>, String> {
+    let resolved = git_cmd(dir)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{hash}^{{commit}}"),
+        ])
+        .output()
+        .map_err(|e| format!("Failed to execute git: {e}"))?;
+    if !resolved.status.success() {
+        return Err(String::from_utf8_lossy(&resolved.stderr).trim().to_string());
+    }
+    let commit = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+    let mut cmd = git_cmd_literal_paths(dir);
+    cmd.args([
+        "diff-tree",
+        "--root",
+        "--first-parent",
+        "-m",
+        "--no-commit-id",
+        "-r",
+        "-M",
+        mode,
+    ]);
+    if mode != "-p" {
+        cmd.arg("-z");
+    }
+    cmd.arg(commit);
+    if !paths.is_empty() {
+        cmd.arg("--").args(paths);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to execute git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
+}
+
+fn commit_files(dir: &Path, hash: &str) -> Result<Vec<(GitCommitFile, Option<String>)>, String> {
+    let statuses = commit_diff_output(dir, hash, "--name-status", &[])?;
+    let stats = commit_diff_output(dir, hash, "--numstat", &[])?;
+    let mut counts = std::collections::HashMap::new();
+    let mut tokens = stats.split(|b| *b == 0);
+    while let Some(record) = tokens.next().filter(|r| !r.is_empty()) {
+        let mut fields = record.splitn(3, |b| *b == 9);
+        let adds = fields.next().unwrap_or_default();
+        let dels = fields.next().unwrap_or_default();
+        let path = fields.next().ok_or("Invalid git numstat output")?;
+        let path = if path.is_empty() {
+            tokens.next().ok_or("Invalid git rename output")?;
+            tokens.next().ok_or("Invalid git rename output")?
+        } else {
+            path
+        };
+        let number = |b: &[u8]| {
+            std::str::from_utf8(b)
+                .unwrap_or("")
+                .parse::<usize>()
+                .unwrap_or(0)
+        };
+        counts.insert(path.to_vec(), (number(adds), number(dels)));
+    }
+    let mut files = Vec::new();
+    let mut tokens = statuses.split(|b| *b == 0);
+    while let Some(status) = tokens.next().filter(|r| !r.is_empty()) {
+        let code = *status.first().ok_or("Invalid git status output")?;
+        let first = tokens.next().ok_or("Invalid git status output")?;
+        let (path, old) = if code == b'R' || code == b'C' {
+            (
+                tokens.next().ok_or("Invalid git rename output")?,
+                Some(String::from_utf8_lossy(first).into_owned()),
+            )
+        } else {
+            (first, None)
+        };
+        let (additions, deletions) = counts.get(path).copied().unwrap_or((0, 0));
+        files.push((
+            GitCommitFile {
+                path: String::from_utf8_lossy(path).into_owned(),
+                status: (code as char).to_string(),
+                additions,
+                deletions,
+            },
+            old,
+        ));
+    }
+    Ok(files)
+}
+
 /// GET /git/commit-detail
 pub async fn get_git_commit_detail(
     State(_state): State<AppState>,
@@ -1125,10 +1223,9 @@ pub async fn get_git_commit_detail(
 ) -> impl IntoResponse {
     run_blocking_git(move || {
         let hash = q.hash.trim();
-        if hash.is_empty() || hash.starts_with('-') || hash.contains(' ') {
+        if hash.is_empty() || hash.starts_with('-') || hash.contains(char::is_whitespace) {
             return json_error(StatusCode::BAD_REQUEST, "Invalid commit hash").into_response();
         }
-
         let dir = resolve_target_dir(q.cwd.as_deref());
         if !is_git_repo(&dir) {
             return json_error(
@@ -1137,63 +1234,13 @@ pub async fn get_git_commit_detail(
             )
             .into_response();
         }
-
-        // 1. Get name-status
-        let status_out = git_cmd(&dir)
-            .args(["diff-tree", "--no-commit-id", "--name-status", "-r", hash])
-            .output();
-
-        // 2. Get numstat
-        let numstat_out = git_cmd(&dir)
-            .args(["show", "--numstat", "--format=", hash])
-            .output();
-
-        let mut numstat_map: std::collections::HashMap<String, (usize, usize)> =
-            std::collections::HashMap::new();
-        if let Ok(ref out) = numstat_out {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    let parts: Vec<&str> = line.split('\t').collect();
-                    if parts.len() >= 3 {
-                        let adds = parts[0].parse::<usize>().unwrap_or(0);
-                        let dels = parts[1].parse::<usize>().unwrap_or(0);
-                        let file_path = unquote_git_path(parts[2].trim());
-                        numstat_map.insert(file_path, (adds, dels));
-                    }
-                }
-            }
-        }
-
-        let mut files = Vec::new();
-        if let Ok(out) = status_out {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let parts: Vec<&str> = trimmed.split('\t').collect();
-                    if parts.len() >= 2 {
-                        let status_char = parts[0].chars().next().unwrap_or('M').to_string();
-                        let file_path = unquote_git_path(parts[1].trim());
-                        let (adds, dels) = numstat_map.get(&file_path).copied().unwrap_or((0, 0));
-                        files.push(GitCommitFile {
-                            path: file_path,
-                            status: status_char,
-                            additions: adds,
-                            deletions: dels,
-                        });
-                    }
-                }
-            }
-        }
-
+        let files: Vec<_> = match commit_files(&dir, hash) {
+            Ok(files) => files.into_iter().map(|(file, _)| file).collect(),
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e).into_response(),
+        };
         let total_files = files.len();
         let total_additions = files.iter().map(|f| f.additions).sum();
         let total_deletions = files.iter().map(|f| f.deletions).sum();
-
         Json(GitCommitDetailResp {
             hash: hash.to_string(),
             files,
@@ -1213,15 +1260,13 @@ pub async fn get_git_file_diff(
 ) -> impl IntoResponse {
     run_blocking_git(move || {
         let hash = q.hash.trim();
-        let file_path = q.path.trim();
-
-        if hash.is_empty() || hash.starts_with('-') || hash.contains(' ') {
+        let path = q.path.as_str();
+        if hash.is_empty() || hash.starts_with('-') || hash.contains(char::is_whitespace) {
             return json_error(StatusCode::BAD_REQUEST, "Invalid commit hash").into_response();
         }
-        if file_path.is_empty() || file_path.starts_with('-') {
+        if path.is_empty() || path.contains('\0') {
             return json_error(StatusCode::BAD_REQUEST, "Invalid file path").into_response();
         }
-
         let dir = resolve_target_dir(q.cwd.as_deref());
         if !is_git_repo(&dir) {
             return json_error(
@@ -1230,26 +1275,26 @@ pub async fn get_git_file_diff(
             )
             .into_response();
         }
-
-        let output = git_cmd(&dir)
-            .args(["show", "--format=", hash, "--", file_path])
-            .output();
-
-        match output {
-            Ok(out) => {
-                let diff = String::from_utf8_lossy(&out.stdout).to_string();
-                Json(GitFileDiffResp {
-                    hash: hash.to_string(),
-                    path: file_path.to_string(),
-                    diff,
-                })
-                .into_response()
-            }
-            Err(e) => json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to get diff: {e}"),
-            )
+        let files = match commit_files(&dir, hash) {
+            Ok(files) => files,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e).into_response(),
+        };
+        let old = files
+            .iter()
+            .find(|(file, _)| file.path == path)
+            .and_then(|(_, old)| old.as_deref());
+        let mut paths = vec![path];
+        if let Some(old) = old {
+            paths.push(old);
+        }
+        match commit_diff_output(&dir, hash, "-p", &paths) {
+            Ok(diff) => Json(GitFileDiffResp {
+                hash: hash.to_string(),
+                path: path.to_string(),
+                diff: String::from_utf8_lossy(&diff).into_owned(),
+            })
             .into_response(),
+            Err(e) => json_error(StatusCode::BAD_REQUEST, e).into_response(),
         }
     })
     .await
@@ -2191,6 +2236,85 @@ mod discard_tests {
             .expect("git init");
         assert!(status.success(), "git init must succeed");
         (temp, repo)
+    }
+
+    #[test]
+    fn commit_diff_handles_root_rename_merge_and_errors() {
+        let (_temp, repo) = temp_repo();
+        let git = |args: &[&str]| {
+            let output = git_cmd(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        fs::write(
+            repo.join(" old name.txt"),
+            "one
+two
+three
+",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("other.txt"),
+            "other
+",
+        )
+        .unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "-m", "root"]);
+        let root = git(&["rev-parse", "HEAD"]);
+        let files = commit_files(&repo, &root).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files
+            .iter()
+            .any(|(f, _)| f.path == " old name.txt" && f.additions == 3));
+        assert!(String::from_utf8_lossy(
+            &commit_diff_output(&repo, &root, "-p", &[" old name.txt"]).unwrap()
+        )
+        .contains("+one"));
+        git(&["mv", "--", " old name.txt", "new name.txt"]);
+        git(&["commit", "-m", "rename"]);
+        let renamed = git(&["rev-parse", "HEAD"]);
+        let files = commit_files(&repo, &renamed).unwrap();
+        assert_eq!(files[0].0.path, "new name.txt");
+        assert_eq!(files[0].0.status, "R");
+        assert_eq!(files[0].1.as_deref(), Some(" old name.txt"));
+        let diff =
+            commit_diff_output(&repo, &renamed, "-p", &["new name.txt", " old name.txt"]).unwrap();
+        assert!(String::from_utf8_lossy(&diff).contains("rename from"));
+        assert!(commit_diff_output(&repo, "not-a-commit", "-p", &[]).is_err());
+        assert!(commit_diff_output(&repo, &root, "-p", &["*"])
+            .unwrap()
+            .is_empty());
+        let tree = git(&["rev-parse", &format!("{renamed}^{{tree}}")]);
+        let merge = git(&[
+            "commit-tree",
+            &tree,
+            "-p",
+            &root,
+            "-p",
+            &renamed,
+            "-m",
+            "merge",
+        ]);
+        let files = commit_files(&repo, &merge).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0.status, "R");
+        assert!(String::from_utf8_lossy(
+            &commit_diff_output(&repo, &merge, "-p", &["new name.txt", " old name.txt"]).unwrap()
+        )
+        .contains("rename from"));
     }
 
     #[test]

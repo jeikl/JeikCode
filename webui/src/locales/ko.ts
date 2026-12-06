@@ -1,6 +1,10 @@
 import type { en } from '../i18n';
 
 export const ko: Record<keyof typeof en, string> = {
+  "commit.files": "변경된 파일",
+  "commit.empty": "이 커밋에는 변경된 파일이 없습니다",
+  "commit.detailError": "커밋 세부 정보를 불러오지 못했습니다",
+  "commit.diffError": "파일 차이를 불러오지 못했습니다",
   'ask.title': 'Input Request',
   'attach.dismissError': 'Dismiss',
   'attach.dropHint': 'Drop files to upload',

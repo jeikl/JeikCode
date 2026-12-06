@@ -24904,3 +24904,14 @@ button.prompt-tag-chip.is-copyable.is-copied {
 
 
 
+
+.commit-diff-layout { display: flex; flex: 1; min-width: 0; min-height: 0; }
+.commit-diff-files { flex: 0 0 260px; min-width: 0; overflow: auto; border-right: 1px solid var(--border-color, #555); }
+.commit-diff-title { padding: 12px; font-weight: 600; }
+.commit-diff-file { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 10px; border: 0; background: transparent; color: inherit; text-align: start; cursor: pointer; }
+.commit-diff-file:hover, .commit-diff-file.active { background: var(--bg-hover, rgba(128, 128, 128, .2)); }
+.commit-diff-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.commit-diff-stats { white-space: nowrap; font-size: 11px; }
+.commit-diff-content { display: flex; flex: 1; min-width: 0; min-height: 0; }
+.commit-diff-message { padding: 16px; overflow: auto; }
+@media (max-width: 600px) { .commit-diff-layout { flex-direction: column; } .commit-diff-files { flex: 0 1 35%; border-right: 0; border-bottom: 1px solid var(--border-color, #555); } }

@@ -1,6 +1,10 @@
 import type { en } from '../i18n';
 
 export const ja: Record<keyof typeof en, string> = {
+  "commit.files": "変更ファイル",
+  "commit.empty": "このコミットに変更ファイルはありません",
+  "commit.detailError": "コミット詳細を読み込めませんでした",
+  "commit.diffError": "ファイル差分を読み込めませんでした",
   'ask.title': 'Input Request',
   'attach.dismissError': 'Dismiss',
   'attach.dropHint': 'Drop files to upload',

@@ -1,6 +1,10 @@
 import type { en } from '../i18n';
 
 export const fr: Record<keyof typeof en, string> = {
+  "commit.files": "Fichiers modifiés",
+  "commit.empty": "Ce commit ne contient aucun fichier modifié",
+  "commit.detailError": "Impossible de charger les détails du commit",
+  "commit.diffError": "Impossible de charger les différences du fichier",
   'ask.title': 'Input Request',
   'attach.dismissError': 'Dismiss',
   'attach.dropHint': 'Drop files to upload',

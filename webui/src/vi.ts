@@ -2,6 +2,10 @@
 import type { en } from './i18n';
 
 export const vi: Record<keyof typeof en, string> = {
+  "commit.files": "Tệp đã thay đổi",
+  "commit.empty": "Commit này không có tệp thay đổi",
+  "commit.detailError": "Không thể tải chi tiết commit",
+  "commit.diffError": "Không thể tải khác biệt tệp",
   'settings.languageSaveFailed': 'Không thể lưu ngôn ngữ. Vui lòng thử lại.',
   'header.remainingTabs': 'Hiện các thẻ còn lại',
   'header.hiddenTabs': 'Thẻ đang ẩn ({n})',
