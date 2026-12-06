@@ -105,6 +105,7 @@ export function SystemSettingsDialog({
     },
   });
   const [networkSecurityLoaded, setNetworkSecurityLoaded] = useState(false);
+  const [networkSecurityDirty, setNetworkSecurityDirty] = useState(false);
   const [desktopLoaded, setDesktopLoaded] = useState(false);
   const [aboutLoaded, setAboutLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -232,6 +233,7 @@ export function SystemSettingsDialog({
         if (netSec) {
           setNetworkSecurity(netSec);
           setNetworkSecurityLoaded(true);
+          setNetworkSecurityDirty(false);
         }
       })
       .finally(() => {
@@ -269,6 +271,7 @@ export function SystemSettingsDialog({
     scenario: 'web_fetch' | 'upstream_models',
     mode: NetworkSecurityMode,
   ) {
+    setNetworkSecurityDirty(true);
     setNetworkSecurity((prev) => {
       const current = prev[scenario];
       const next: NetworkPolicyConfig =
@@ -298,6 +301,7 @@ export function SystemSettingsDialog({
     key: 'allow_loopback' | 'allow_private' | 'allow_link_local' | 'allow_cgnat',
     checked: boolean,
   ) {
+    setNetworkSecurityDirty(true);
     setNetworkSecurity((prev) => ({
       ...prev,
       [scenario]: {
@@ -325,9 +329,11 @@ export function SystemSettingsDialog({
         hide_taskbar_icon: hideTaskbarIcon,
         toggle_shortcut: toggleShortcut,
       });
-      if (networkSecurityLoaded) {
+      if (networkSecurityLoaded || networkSecurityDirty) {
         const savedNet = await postNetworkSecurity(networkSecurity);
         setNetworkSecurity(savedNet);
+        setNetworkSecurityLoaded(true);
+        setNetworkSecurityDirty(false);
       }
       invalidateBootstrapCache();
       window.dispatchEvent(
@@ -400,6 +406,7 @@ export function SystemSettingsDialog({
         .then((netSec) => {
           setNetworkSecurity(netSec);
           setNetworkSecurityLoaded(true);
+          setNetworkSecurityDirty(false);
         })
         .catch(() => {});
     };
