@@ -69,10 +69,10 @@ class ModelPerfStore {
     const replay = opts?.replay === true;
     switch (event.type) {
       case 'user':
-        if (!replay && event.internal !== true) this.reset(sessionId, 'waiting');
+        if (!replay && event.internal !== true) this.reset(sessionId, 'waiting', false);
         return;
       case 'model_request_started':
-        if (!replay) this.reset(sessionId, 'waiting');
+        if (!replay) this.reset(sessionId, 'waiting', true);
         return;
       case 'model_first_token':
         this.firstToken(sessionId, event.ttft_ms);
@@ -84,7 +84,7 @@ class ModelPerfStore {
         this.finishWithUsage(sessionId, event);
         return;
       case 'model_switch':
-        this.reset(sessionId, 'idle');
+        this.reset(sessionId, 'idle', false);
         return;
       case 'done':
       case 'stopped':
@@ -128,13 +128,14 @@ class ModelPerfStore {
     return state;
   }
 
-  private reset(sessionId: string, phase: ModelPerfPhase): void {
+  private reset(sessionId: string, phase: ModelPerfPhase, preserveTps = false): void {
     const now = this.now();
     const state = this.ensureState(sessionId);
     state.snapshot = {
       ttftMs: null,
-      // 新一轮请求开始时保留上一段 TPS，避免工具轮/首 Token 前闪成 “—”。
-      tps: phase === 'waiting' ? state.snapshot.tps : null,
+      // 同一轮次内发起下一次工具/模型请求时保留上一段 TPS，避免轮次切换闪成 “—”；
+      // 新的用户提问或切换模型则清空，防止旧回合数值泄漏到不可测的短回复上。
+      tps: phase === 'waiting' && preserveTps ? state.snapshot.tps : null,
       phase,
     };
     state.startedAt = phase === 'waiting' ? now : null;

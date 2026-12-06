@@ -29,6 +29,14 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const MODEL_PERF_WINDOW: std::time::Duration = std::time::Duration::from_millis(3_000);
 const MODEL_PERF_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+const MODEL_PERF_PAUSE_RESET_GAP: std::time::Duration = std::time::Duration::from_millis(600);
+const MODEL_PERF_PHASE_SWITCH_GAP: std::time::Duration = std::time::Duration::from_millis(400);
+const MODEL_PERF_MIN_LIVE_SPAN: std::time::Duration = std::time::Duration::from_millis(200);
+const MODEL_PERF_MIN_DECODE_MS: u64 = 100;
+const MODEL_PERF_MAX_TPS: f64 = 10_000.0;
+const MODEL_PERF_HELD_SHARE: u64 = 4;
+const MODEL_PERF_THINK_PACE: u128 = 20;
+const MODEL_PERF_HELD_WINDOW_MS: u64 = 1_000;
 
 fn estimate_output_tokens_from_counts(cjk_chars: u64, other_chars: u64) -> u64 {
     let tokens = cjk_chars as f64 + (other_chars as f64 / 4.0);
@@ -39,168 +47,393 @@ fn estimate_output_tokens_from_counts(cjk_chars: u64, other_chars: u64) -> u64 {
     }
 }
 
-fn stream_has_answer_content(ev: &StreamEvent) -> bool {
-    match ev {
-        StreamEvent::TextDelta(text) | StreamEvent::Reasoning(text) => !text.trim().is_empty(),
-        StreamEvent::ReasoningItem {
-            text: Some(text), ..
-        } => !text.trim().is_empty(),
-        _ => false,
-    }
-}
-
-fn estimate_output_tokens(text: &str) -> u64 {
+fn count_output_chars(text: &str) -> (u64, u64) {
     let mut cjk = 0u64;
     let mut other = 0u64;
     for ch in text.chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        // CJK / 假名 / 韩文 / 全角符号通常接近一字一 Token；
-        // 拉丁文本按约 4 字符一 Token 估算。比统一 chars / 3.5 更贴近中文。
+        // CJK / 假名 / 韩文 / 全角符号接近一字一 Token；
+        // 其余字符（含英文、代码、空白与标点）按约 4 字符一 Token 估算，避免纯代码/JSON 缩水。
         if ch as u32 >= 0x2E80 {
             cjk += 1;
         } else {
             other += 1;
         }
     }
-    estimate_output_tokens_from_counts(cjk, other)
+    (cjk, other)
 }
 
-/// 后端统一的模型输出速度窗口。只统计真实 TextDelta / Reasoning chunk，
-/// 不读取 Provider usage 中的 TPS，也不接受客户端上报。
+fn stream_has_answer_content(ev: &StreamEvent) -> bool {
+    match ev {
+        StreamEvent::TextDelta(text) | StreamEvent::Reasoning(text) => !text.trim().is_empty(),
+        // 对齐 magpie timingParts：思考项（含加密/摘要块）与流式/完整工具调用均计入首 Token。
+        StreamEvent::ReasoningItem { text, opaque, .. } => {
+            text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                || opaque.as_deref().is_some_and(|s| !s.is_empty())
+        }
+        StreamEvent::ToolCallDelta {
+            id,
+            name,
+            arguments,
+            ..
+        } => {
+            id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || name.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || !arguments.trim().is_empty()
+        }
+        StreamEvent::ToolCall(call) => {
+            !call.id.trim().is_empty()
+                || !call.name.trim().is_empty()
+                || !call.arguments.trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerfChannel {
+    Reasoning,
+    Text,
+    Tool,
+}
+
+/// 后端统一的模型性能窗口（对齐 magpie `firstToken` + `DecodeOf` 口径）：
+/// - `chunks` 仅服务于流式实时 TPS，采用严格同口径的滑动时间跨度，并在长停顿/阶段切换时重置；
+/// - `flow_marks` 仅用于终态突发检测（`flow * 4 < tail`），不再拿去放大或替代真实解码耗时；
+/// - 终态 TPS 以首有效输出到末输出之间的真实墙钟解码窗口为分母、上游真实 `completion` 为分子。
 #[derive(Default)]
 struct ModelPerfAccumulator {
-    chunks: VecDeque<(tokio::time::Instant, String)>,
+    chunks: VecDeque<(tokio::time::Instant, u64, u64)>,
+    last_chunk_channel: Option<PerfChannel>,
     flow_marks: VecDeque<(tokio::time::Instant, u64)>,
     flow_bytes: u64,
+    ttft_ms: Option<u64>,
     first_token_at: Option<tokio::time::Instant>,
-    first_output_at: Option<tokio::time::Instant>,
+    first_text_at: Option<tokio::time::Instant>,
+    first_reasoning_at: Option<tokio::time::Instant>,
+    last_reasoning_at: Option<tokio::time::Instant>,
     last_output_at: Option<tokio::time::Instant>,
     last_emit: Option<tokio::time::Instant>,
-    total_cjk_chars: u64,
-    total_other_chars: u64,
+    reasoning_again: bool,
+    saw_sealed_reasoning: bool,
+    tool_delta_bytes: u64,
+    tool_complete_bytes: u64,
+    reasoning_cjk_chars: u64,
+    reasoning_other_chars: u64,
+    answer_cjk_chars: u64,
+    answer_other_chars: u64,
 }
 
 impl ModelPerfAccumulator {
     fn start_first_token(&mut self, now: tokio::time::Instant) {
-        self.first_output_at.get_or_insert(now);
-        self.last_output_at = Some(now);
         if self.first_token_at.is_none() {
             self.first_token_at = Some(now);
+            self.last_output_at = Some(now);
             self.last_emit = Some(now);
         }
     }
 
-    fn start_tool_output(&mut self, now: tokio::time::Instant) {
-        self.first_output_at.get_or_insert(now);
-        self.last_output_at = Some(now);
+    fn set_ttft_ms(&mut self, ttft_ms: u64) {
+        self.ttft_ms.get_or_insert(ttft_ms);
     }
 
-    fn push(&mut self, text: &str, now: tokio::time::Instant) {
+    fn start_tool_output(&mut self, now: tokio::time::Instant) {
+        self.start_first_token(now);
+    }
+
+    fn has_streamed_reasoning(&self) -> bool {
+        self.reasoning_cjk_chars > 0 || self.reasoning_other_chars > 0
+    }
+
+    fn has_timed_reasoning(&self) -> bool {
+        matches!(
+            (self.first_reasoning_at, self.last_reasoning_at),
+            (Some(first), Some(last))
+                if last.saturating_duration_since(first).as_millis() as u64
+                    >= MODEL_PERF_MIN_DECODE_MS
+        )
+    }
+
+    fn note_reasoning_item(&mut self, has_text: bool, has_opaque: bool) {
+        // 仅当推理块本身未伴随增量流（纯加密块或整块回填摘要）时才视作密封/未流式思考；
+        // 流末由适配器统一 flush 的常规 `ReasoningItem` 不应重复污染起点。
+        let unstreamed_sealed = (has_opaque && !has_text) || !self.has_streamed_reasoning();
+        if unstreamed_sealed {
+            self.saw_sealed_reasoning = true;
+            if self.first_text_at.is_some() {
+                self.reasoning_again = true;
+            }
+        }
+    }
+
+    fn push_text(&mut self, text: &str, now: tokio::time::Instant) {
         if text.is_empty() {
             return;
         }
-        for ch in text.chars() {
-            if ch.is_whitespace() {
-                continue;
+        if (self.first_text_at.is_none() || self.reasoning_again) && !text.trim().is_empty() {
+            self.first_text_at = Some(now);
+            self.reasoning_again = false;
+        }
+        self.push_channel(text, PerfChannel::Text, now);
+    }
+
+    fn push_reasoning(&mut self, text: &str, now: tokio::time::Instant) {
+        if text.is_empty() {
+            return;
+        }
+        self.first_reasoning_at.get_or_insert(now);
+        self.last_reasoning_at = Some(now);
+        if self.first_text_at.is_some() {
+            self.reasoning_again = true;
+        }
+        self.push_channel(text, PerfChannel::Reasoning, now);
+    }
+
+    fn push_tool_delta(&mut self, arguments: &str, now: tokio::time::Instant) {
+        self.start_tool_output(now);
+        if self.reasoning_again {
+            self.first_text_at = Some(now);
+            self.reasoning_again = false;
+        }
+        self.last_output_at = Some(now);
+        if arguments.is_empty() {
+            return;
+        }
+        self.tool_delta_bytes = self.tool_delta_bytes.saturating_add(arguments.len() as u64);
+        self.push_channel(arguments, PerfChannel::Tool, now);
+    }
+
+    fn push_tool_complete(&mut self, arguments: &str, now: tokio::time::Instant) {
+        self.start_tool_output(now);
+        if self.reasoning_again {
+            self.first_text_at = Some(now);
+            self.reasoning_again = false;
+        }
+        self.last_output_at = Some(now);
+        if arguments.is_empty() {
+            return;
+        }
+        self.tool_complete_bytes = self
+            .tool_complete_bytes
+            .saturating_add(arguments.len() as u64);
+        if self.tool_complete_bytes <= self.tool_delta_bytes {
+            return;
+        }
+        let missing = (self.tool_complete_bytes - self.tool_delta_bytes) as usize;
+        let slice = if missing >= arguments.len() {
+            arguments
+        } else {
+            let mut start = arguments.len() - missing;
+            while start < arguments.len() && !arguments.is_char_boundary(start) {
+                start += 1;
             }
-            if ch as u32 >= 0x2E80 {
-                self.total_cjk_chars = self.total_cjk_chars.saturating_add(1);
-            } else {
-                self.total_other_chars = self.total_other_chars.saturating_add(1);
+            &arguments[start..]
+        };
+        if !slice.is_empty() {
+            self.push_channel(slice, PerfChannel::Tool, now);
+        }
+        self.tool_delta_bytes = self.tool_delta_bytes.max(self.tool_complete_bytes);
+    }
+
+    fn push_channel(&mut self, text: &str, channel: PerfChannel, now: tokio::time::Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let (cjk, other) = count_output_chars(text);
+        match channel {
+            PerfChannel::Reasoning => {
+                self.reasoning_cjk_chars = self.reasoning_cjk_chars.saturating_add(cjk);
+                self.reasoning_other_chars = self.reasoning_other_chars.saturating_add(other);
+            }
+            PerfChannel::Text | PerfChannel::Tool => {
+                self.answer_cjk_chars = self.answer_cjk_chars.saturating_add(cjk);
+                self.answer_other_chars = self.answer_other_chars.saturating_add(other);
             }
         }
-        self.chunks.push_back((now, text.to_string()));
         self.flow_bytes = self.flow_bytes.saturating_add(text.len() as u64);
-        self.flow_marks.push_back((now, self.flow_bytes));
+        if let Some((last_at, last_sum)) = self.flow_marks.back_mut() {
+            if now.saturating_duration_since(*last_at) < std::time::Duration::from_millis(1) {
+                *last_sum = self.flow_bytes;
+            } else {
+                self.flow_marks.push_back((now, self.flow_bytes));
+            }
+        } else {
+            self.flow_marks.push_back((now, self.flow_bytes));
+        }
+
+        // 停顿超过 600ms 或从思考切换到正文/工具且存在 >= 400ms 过渡停顿，
+        // 重置实时滑窗避免旧块在 trim 后只剩少量新 token 却除以长窗口分母。
+        if let Some((last_at, _, _)) = self.chunks.back() {
+            let gap = now.saturating_duration_since(*last_at);
+            let phase_switch_gap = self.last_chunk_channel == Some(PerfChannel::Reasoning)
+                && channel != PerfChannel::Reasoning
+                && gap >= MODEL_PERF_PHASE_SWITCH_GAP;
+            if gap >= MODEL_PERF_PAUSE_RESET_GAP || phase_switch_gap {
+                self.chunks.clear();
+            }
+        }
+        self.last_chunk_channel = Some(channel);
+        self.chunks.push_back((now, cjk, other));
         self.last_output_at = Some(now);
         self.trim(now);
     }
 
     fn trim(&mut self, now: tokio::time::Instant) {
         let cutoff = now.checked_sub(MODEL_PERF_WINDOW).unwrap_or(now);
-        while self.chunks.front().is_some_and(|(at, _)| *at < cutoff) {
+        while self.chunks.front().is_some_and(|(at, _, _)| *at < cutoff) {
             self.chunks.pop_front();
         }
     }
 
-    fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
-        let ready = self
-            .last_emit
+    fn emit_interval_elapsed(&self, now: tokio::time::Instant) -> bool {
+        self.last_emit
             .map(|last| now.duration_since(last) >= MODEL_PERF_EMIT_INTERVAL)
-            .unwrap_or(true);
-        if ready {
-            self.last_emit = Some(now);
-        }
-        ready
+            .unwrap_or(true)
     }
 
-    /// 与 magpie flowMs 同口径：取内容字节到达的中间 80% 时间跨度，
-    /// 再还原为完整窗口，避免流中长停顿把模型真实输出速度拉低。
-    fn flow_window_ms(&self) -> Option<u64> {
-        if self.flow_marks.len() < 2 || self.flow_bytes == 0 {
+    fn poll_live_tps(&mut self, now: tokio::time::Instant) -> Option<f32> {
+        if !self.emit_interval_elapsed(now) {
+            return None;
+        }
+        let tps = self.current_tps(now)?;
+        self.last_emit = Some(now);
+        Some(tps)
+    }
+
+    /// 与 magpie `flowMs` 同口径：仅测量从 `from` 起内容到达中间 80% 字节的时间跨度并还原，
+    /// 专门用于终态突发检测（`flow * 4 < tail`），不作为 TPS 分母。
+    fn flow_ms_from(&self, from: tokio::time::Instant) -> Option<u64> {
+        if self.flow_marks.is_empty() || self.flow_bytes == 0 {
+            return None;
+        }
+        let mut base = 0u64;
+        for (at, sum) in &self.flow_marks {
+            if *at >= from {
+                break;
+            }
+            base = *sum;
+        }
+        let total = self.flow_bytes.saturating_sub(base);
+        if total == 0 {
             return None;
         }
         let at_share = |share: u64| {
-            let target = self.flow_bytes.saturating_mul(share) / 100;
             self.flow_marks
                 .iter()
-                .find(|(_, bytes)| *bytes >= target)
+                .find(|(at, sum)| {
+                    *at >= from && sum.saturating_sub(base).saturating_mul(100) >= total * share
+                })
                 .map(|(at, _)| *at)
                 .unwrap_or_else(|| self.flow_marks.back().map(|(at, _)| *at).unwrap())
         };
-        let from = at_share(10);
-        let to = at_share(90);
-        let span = to.saturating_duration_since(from).as_millis() as u64;
-        if span == 0 {
-            return None;
-        }
-        // 分位点恰好覆盖首尾时，区间已经是完整窗口，不能再放大。
-        // 只有长停顿落在中间、被 10% / 90% 分位点裁掉时才还原。
-        let first = self.flow_marks.front().map(|(at, _)| *at);
-        let last = self.flow_marks.back().map(|(at, _)| *at);
-        Some(if first == Some(from) && last == Some(to) {
-            span
-        } else {
-            span.saturating_mul(10) / 8
-        })
+        let p10 = at_share(10);
+        let p90 = at_share(90);
+        let span_ms = p90.saturating_duration_since(p10).as_millis() as u64;
+        Some((span_ms.saturating_mul(10) / 8).max(1))
     }
 
     fn current_tps(&self, now: tokio::time::Instant) -> Option<f32> {
-        let first = self.first_output_at?;
-        let elapsed = now.saturating_duration_since(first);
-        let window = self
-            .flow_window_ms()
-            .unwrap_or_else(|| elapsed.min(MODEL_PERF_WINDOW).as_millis() as u64)
-            .min(elapsed.as_millis() as u64)
-            .min(MODEL_PERF_WINDOW.as_millis() as u64);
-        if window == 0 {
+        let cutoff = now.checked_sub(MODEL_PERF_WINDOW).unwrap_or(now);
+        let mut iter = self.chunks.iter().filter(|(at, _, _)| *at >= cutoff);
+        let (first_at, _, _) = *iter.next()?;
+        let mut last_at = first_at;
+        let mut cjk = 0u64;
+        let mut other = 0u64;
+        let mut count_after_first = 0usize;
+        for (at, chunk_cjk, chunk_other) in iter {
+            last_at = *at;
+            cjk = cjk.saturating_add(*chunk_cjk);
+            other = other.saturating_add(*chunk_other);
+            count_after_first += 1;
+        }
+        if count_after_first == 0
+            || now.saturating_duration_since(last_at) >= MODEL_PERF_PAUSE_RESET_GAP
+        {
             return None;
         }
-        let text: String = self.chunks.iter().map(|(_, text)| text.as_str()).collect();
-        let tokens = estimate_output_tokens(&text);
-        (tokens > 0).then(|| tokens as f32 * 1000.0 / window as f32)
+        // 只用窗口内首末 chunk 的真实跨度计算，严禁拿全局 flow_window_ms 当分母。
+        // 首 chunk 仅作区间左边界，不计入其到来前未知耗时产出的 token，避免开局飙到 400+。
+        let span = last_at.saturating_duration_since(first_at);
+        if span < MODEL_PERF_MIN_LIVE_SPAN {
+            return None;
+        }
+        let tokens = estimate_output_tokens_from_counts(cjk, other);
+        if tokens == 0 {
+            return None;
+        }
+        let tps = tokens as f64 * 1000.0 / span.as_millis() as f64;
+        if tps > MODEL_PERF_MAX_TPS {
+            return None;
+        }
+        Some(tps as f32)
     }
 
     fn final_tps(&self, completion_tokens: u32) -> Option<f32> {
-        let generation_ms = self.flow_window_ms()?;
-        // 与 magpie 的 DecodeWindow 同口径：不足 100ms 或超过 10,000 tok/s
-        // 视为整段突发/计时噪声，不覆盖前端已有的实时值。
-        if generation_ms < 100 {
+        // 密封/未流式思考且未拆分思考 token 时，避免把隐藏思考计入短正文耗时（同 magpie hidesReasoning）。
+        if self.saw_sealed_reasoning && !self.has_timed_reasoning() {
+            return None;
+        }
+        let decode_start = self.first_token_at?;
+        let end_at = self.last_output_at?;
+        let generation_ms = end_at.saturating_duration_since(decode_start).as_millis() as u64;
+        if generation_ms < MODEL_PERF_MIN_DECODE_MS {
             return None;
         }
         let tokens = if completion_tokens > 0 {
             u64::from(completion_tokens)
         } else {
-            estimate_output_tokens_from_counts(self.total_cjk_chars, self.total_other_chars)
+            estimate_output_tokens_from_counts(
+                self.reasoning_cjk_chars
+                    .saturating_add(self.answer_cjk_chars),
+                self.reasoning_other_chars
+                    .saturating_add(self.answer_other_chars),
+            )
         };
         if tokens == 0 {
             return None;
         }
         let tps = tokens as f64 * 1000.0 / generation_ms as f64;
-        if tps > 10_000.0 {
+        if tps > MODEL_PERF_MAX_TPS {
             return None;
+        }
+        // 对齐 magpie `DecodeOf` 的三项突发/攒包过滤：
+        // 1) 正文流式有效跨度不足尾窗 1/4（`flow * HeldShare < tail`）
+        let from_at = if self.has_streamed_reasoning() {
+            self.first_text_at.unwrap_or(decode_start)
+        } else {
+            decode_start
+        };
+        let tail_ms = end_at.saturating_duration_since(from_at).as_millis() as u64;
+        if let Some(flow_ms) = self.flow_ms_from(from_at) {
+            if flow_ms.saturating_mul(MODEL_PERF_HELD_SHARE) < tail_ms {
+                return None;
+            }
+        }
+        // 2) 短窗口高等待突发（`w < HeldWindowMs && start > HeldShare * w`）
+        if let Some(ttft_ms) = self.ttft_ms {
+            if generation_ms < MODEL_PERF_HELD_WINDOW_MS
+                && ttft_ms > MODEL_PERF_HELD_SHARE.saturating_mul(generation_ms)
+            {
+                return None;
+            }
+        }
+        // 3) 答案速率超过思考速率 20 倍（`answer * (firstText - ttft) > ThinkPace * reasoning * tail`）
+        if let Some(ft) = self.first_text_at {
+            let reasoning_est = estimate_output_tokens_from_counts(
+                self.reasoning_cjk_chars,
+                self.reasoning_other_chars,
+            );
+            let answer_est =
+                estimate_output_tokens_from_counts(self.answer_cjk_chars, self.answer_other_chars);
+            if reasoning_est > 0 && answer_est > 0 {
+                let think_ms = ft.saturating_duration_since(decode_start).as_millis();
+                let tail = end_at.saturating_duration_since(ft).as_millis();
+                if (tail > 0 || answer_est >= 20)
+                    && u128::from(answer_est) * think_ms
+                        > MODEL_PERF_THINK_PACE * u128::from(reasoning_est) * tail
+                {
+                    return None;
+                }
+            }
         }
         Some(tps as f32)
     }
@@ -4408,38 +4641,41 @@ impl RunningAgent {
                     let measured = self.clock.now_millis().saturating_sub(open_started_at);
                     ttft_ms = Some(measured);
                     model_perf.start_first_token(tokio::time::Instant::now());
+                    model_perf.set_ttft_ms(measured);
                     self.rt.emit(AgentEvent::ModelFirstToken {
                         request_id,
                         message_id: assistant_message_id.clone(),
                         ttft_ms: measured,
                     });
                 }
-                match &ev {
-                    StreamEvent::TextDelta(text) | StreamEvent::Reasoning(text) => {
-                        let now = tokio::time::Instant::now();
-                        model_perf.push(text, now);
-                        if model_perf.should_emit(now) {
-                            if let (Some(ttft_ms), Some(tps)) =
-                                (ttft_ms, model_perf.current_tps(now))
-                            {
-                                self.rt.emit(AgentEvent::ModelPerfUpdate {
-                                    request_id,
-                                    message_id: assistant_message_id.clone(),
-                                    ttft_ms,
-                                    tps,
-                                });
+                if ttft_ms.is_some() {
+                    let now = tokio::time::Instant::now();
+                    match &ev {
+                        StreamEvent::TextDelta(text) => model_perf.push_text(text, now),
+                        StreamEvent::Reasoning(text) => model_perf.push_reasoning(text, now),
+                        StreamEvent::ReasoningItem { text, opaque, .. } => {
+                            let has_text = text.as_deref().is_some_and(|t| !t.trim().is_empty());
+                            let has_opaque = opaque.as_deref().is_some_and(|s| !s.is_empty());
+                            if has_text || has_opaque {
+                                model_perf.note_reasoning_item(has_text, has_opaque);
                             }
                         }
+                        StreamEvent::ToolCallDelta { arguments, .. } => {
+                            model_perf.push_tool_delta(arguments, now);
+                        }
+                        StreamEvent::ToolCall(call) => {
+                            model_perf.push_tool_complete(&call.arguments, now);
+                        }
+                        _ => {}
                     }
-                    // 工具参数也是模型输出 Token。只在完整调用处计数一次，
-                    // 不重复累计 ToolCallDelta；并行调用各自到达时分别计入。
-                    // 工具执行时长不进入窗口，首/末输出之间的墙钟停顿也不进入终态窗口。
-                    StreamEvent::ToolCall(call) => {
-                        let now = tokio::time::Instant::now();
-                        model_perf.start_tool_output(now);
-                        model_perf.push(&call.arguments, now);
+                    if let (Some(ttft_ms), Some(tps)) = (ttft_ms, model_perf.poll_live_tps(now)) {
+                        self.rt.emit(AgentEvent::ModelPerfUpdate {
+                            request_id,
+                            message_id: assistant_message_id.clone(),
+                            ttft_ms,
+                            tps,
+                        });
                     }
-                    _ => {}
                 }
                 if ev.is_thinking() {
                     saw_stream_content = true;
@@ -7809,11 +8045,11 @@ mod partial_stream_persistence_tests {
         let start = tokio::time::Instant::now();
         let mut perf = ModelPerfAccumulator::default();
         perf.start_first_token(start);
-        perf.push("12345678", start);
+        perf.push_text("12345678", start);
         let later = start + std::time::Duration::from_millis(250);
-        perf.push("abcdefgh", later);
+        perf.push_text("abcdefgh", later);
 
-        assert!(perf.should_emit(later));
+        assert!(perf.poll_live_tps(later).is_some());
         assert!(perf.current_tps(later).is_some());
         assert!(perf.final_tps(20).is_some());
         assert!(
@@ -7824,9 +8060,145 @@ mod partial_stream_persistence_tests {
         let mut parallel = ModelPerfAccumulator::default();
         let start = tokio::time::Instant::now();
         parallel.start_tool_output(start);
-        parallel.push("{\"a\":1}", start);
-        parallel.push("{\"b\":2}", start + std::time::Duration::from_millis(200));
+        parallel.push_tool_complete("{\"a\":1}", start);
+        parallel.push_tool_complete("{\"b\":2}", start + std::time::Duration::from_millis(200));
         assert_eq!(parallel.final_tps(20), Some(100.0));
+    }
+
+    #[test]
+    fn model_perf_live_tps_ignores_early_bursts_and_post_pause_dips() {
+        // 场景 1：开局或突发分包在极短时间（10ms）集中到达时，不得像旧 flow_window_ms 那样飙到 400+。
+        let start = tokio::time::Instant::now();
+        let mut burst = ModelPerfAccumulator::default();
+        burst.start_first_token(start);
+        burst.push_text("ab", start);
+        burst.push_text("12345678", start + std::time::Duration::from_millis(240));
+        burst.push_text("abcdefgh", start + std::time::Duration::from_millis(245));
+        burst.push_text("ijklmnop", start + std::time::Duration::from_millis(250));
+        let live = burst
+            .current_tps(start + std::time::Duration::from_millis(250))
+            .expect("live tps should be available after 250ms");
+        assert!(
+            live < 60.0,
+            "clustered chunks over 250ms must not inflate into 400+ tok/s spike, got {live}"
+        );
+
+        // 场景 2：思考流式持续超过 3s，接着停顿过渡后只吐出一块正文：不得把少量正文除以 3s 窗口掉到 7~35。
+        let mut paused = ModelPerfAccumulator::default();
+        paused.start_first_token(start);
+        for step in 0..=32u64 {
+            paused.push_reasoning(
+                &"思".repeat(12),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        let after_pause = start + std::time::Duration::from_millis(5_900);
+        paused.push_text("当前分支有一批待提交修复", after_pause);
+        assert!(
+            paused.current_tps(after_pause).is_none(),
+            "first text chunk right after thinking pause must not emit a one-shot 7~35 tok/s dip"
+        );
+        // 恢复连续输出 250ms（约 120 tok/s）后，实时速率立即恢复正常。
+        for step in 1..=5u64 {
+            paused.push_text(
+                &"字".repeat(6),
+                after_pause + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let resumed = paused
+            .current_tps(after_pause + std::time::Duration::from_millis(250))
+            .expect("resumed steady stream should report TPS");
+        assert!(
+            (resumed - 120.0).abs() < 5.0,
+            "resumed steady stream should read ~120 tok/s, got {resumed}"
+        );
+    }
+
+    #[test]
+    fn model_perf_counts_tool_deltas_once_and_aligns_magpie_decode_guards() {
+        assert!(stream_has_answer_content(&StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_1".into()),
+            name: Some("bash".into()),
+            arguments: String::new(),
+        }));
+        assert!(stream_has_answer_content(&StreamEvent::ToolCall(
+            ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }
+        )));
+        assert!(stream_has_answer_content(&StreamEvent::ReasoningItem {
+            text: None,
+            opaque: Some("enc".into()),
+            provider: "responses".into(),
+            id: None,
+            raw_item: None,
+        }));
+
+        // 1) 工具调用流式参数实时驱动滑窗，并在 ToolCall 完整到达时不重复计字节。
+        let start = tokio::time::Instant::now();
+        let mut perf = ModelPerfAccumulator::default();
+        perf.start_first_token(start);
+        perf.set_ttft_ms(200);
+        for step in 0..=10u64 {
+            perf.push_tool_delta(
+                "\"command\":\"git diff\"",
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        let end = start + std::time::Duration::from_millis(1_000);
+        let live_before_complete = perf
+            .current_tps(end)
+            .expect("tool deltas should emit live TPS");
+        perf.push_tool_complete(&"\"command\":\"git diff\"".repeat(11), end);
+        assert_eq!(
+            perf.current_tps(end),
+            Some(live_before_complete),
+            "complete ToolCall must not double-count streamed ToolCallDelta bytes"
+        );
+        assert_eq!(perf.final_tps(120), Some(120.0));
+
+        // 2) 不均匀分布的流：不再被 flow_window_ms 放大 1.25 倍压低，直接按真实解码窗口得 120 tok/s。
+        let mut skewed = ModelPerfAccumulator::default();
+        skewed.start_first_token(start);
+        skewed.set_ttft_ms(500);
+        skewed.push_text(&"文".repeat(40), start);
+        skewed.push_text(
+            &"文".repeat(75),
+            start + std::time::Duration::from_millis(950),
+        );
+        skewed.push_text("。", start + std::time::Duration::from_millis(1_000));
+        assert_eq!(skewed.final_tps(120), Some(120.0));
+
+        // 3) 对齐 magpie HeldShare / HeldWindowMs / hidesReasoning 突发与隐藏思考拦截。
+        let mut short_held = ModelPerfAccumulator::default();
+        short_held.start_first_token(start);
+        short_held.set_ttft_ms(8_200);
+        short_held.push_text("hello ", start);
+        short_held.push_text("world", start + std::time::Duration::from_millis(250));
+        assert_eq!(short_held.final_tps(392), None);
+
+        let mut end_burst = ModelPerfAccumulator::default();
+        end_burst.start_first_token(start);
+        end_burst.set_ttft_ms(500);
+        end_burst.push_text("a", start);
+        let burst_at = start + std::time::Duration::from_millis(5_000);
+        end_burst.push_text(&"字".repeat(500), burst_at);
+        end_burst.push_text(
+            &"字".repeat(500),
+            burst_at + std::time::Duration::from_millis(100),
+        );
+        assert_eq!(end_burst.final_tps(1000), None);
+
+        let mut sealed = ModelPerfAccumulator::default();
+        sealed.start_first_token(start);
+        sealed.set_ttft_ms(1_000);
+        sealed.note_reasoning_item(false, true);
+        sealed.push_text("ok ", start + std::time::Duration::from_millis(100));
+        sealed.push_text("done", start + std::time::Duration::from_millis(400));
+        assert_eq!(sealed.final_tps(1500), None);
     }
 
     #[test]
