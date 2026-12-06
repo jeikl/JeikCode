@@ -3,8 +3,11 @@ use jeikcode_config::config::provider::{
     default_context_window_for, ModelProfileConfig, ProviderAccountConfig, ProviderConfig,
     ProviderPricing,
 };
-use jeikcode_config::config::provider_preset;
+use jeikcode_config::config::provider_preset::{self, UpstreamModel};
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::{
     api_config::{
@@ -1413,6 +1416,73 @@ struct UpstreamResolve {
     skip_tls_verify: bool,
 }
 
+#[derive(Clone)]
+struct CachedUpstreamModels {
+    fetched_at: Instant,
+    models: Vec<UpstreamModel>,
+}
+
+const UPSTREAM_MODEL_CACHE_CAPACITY: usize = 32;
+const UPSTREAM_MODEL_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+static UPSTREAM_MODEL_CACHE: OnceLock<Mutex<HashMap<String, CachedUpstreamModels>>> =
+    OnceLock::new();
+
+fn upstream_cache() -> &'static Mutex<HashMap<String, CachedUpstreamModels>> {
+    UPSTREAM_MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn upstream_cache_key(req: &UpstreamModelsRequest, resolved: &UpstreamResolve) -> String {
+    let owner = req
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("account:{value}"))
+        .or_else(|| {
+            req.provider_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("provider:{value}"))
+        })
+        .unwrap_or_else(|| format!("url:{}", resolved.base_url));
+    format!("{owner}\n{}\n{}", resolved.protocol, resolved.base_url)
+}
+
+fn remember_upstream_models(key: String, models: Vec<UpstreamModel>) {
+    let mut cache = upstream_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    cache.retain(|_, entry| now.duration_since(entry.fetched_at) < UPSTREAM_MODEL_CACHE_TTL);
+    if cache.len() >= UPSTREAM_MODEL_CACHE_CAPACITY {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.fetched_at)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(
+        key,
+        CachedUpstreamModels {
+            fetched_at: now,
+            models,
+        },
+    );
+}
+
+fn cached_upstream_models(key: &str) -> Option<Vec<UpstreamModel>> {
+    let mut cache = upstream_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let entry = cache.get_mut(key)?;
+    if now.duration_since(entry.fetched_at) >= UPSTREAM_MODEL_CACHE_TTL {
+        cache.remove(key);
+        return None;
+    }
+    Some(entry.models.clone())
+}
+
 /// Fill blank form fields from `account` (then `provider_name`), matching TUI
 /// `upstream_spec_for_account`.
 fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResolve, String> {
@@ -1559,7 +1629,7 @@ pub(crate) async fn list_upstream_models(
             .into_response(),
         };
     }
-    match fetch_upstream_model_ids(
+    match fetch_upstream_models(
         &resolved.protocol,
         &resolved.base_url,
         &resolved.api_key,
@@ -1567,9 +1637,59 @@ pub(crate) async fn list_upstream_models(
     )
     .await
     {
-        Ok(models) => Json(serde_json::json!({ "models": models })).into_response(),
+        Ok(models) => {
+            let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+            remember_upstream_models(upstream_cache_key(&req, &resolved), models.clone());
+            Json(serde_json::json!({ "models": ids, "entries": models })).into_response()
+        }
         Err(error) => json_error(StatusCode::BAD_GATEWAY, error).into_response(),
     }
+}
+
+/// Local-only capability recommendation for the currently selected model id.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ModelCapabilitiesRequest {
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub skip_tls_verify: bool,
+    pub model: String,
+}
+
+pub(crate) async fn model_capabilities(
+    Json(req): Json<ModelCapabilitiesRequest>,
+) -> impl IntoResponse {
+    let model = req.model.trim();
+    if model.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "model is required").into_response();
+    }
+    let list_request = UpstreamModelsRequest {
+        protocol: req.protocol.clone(),
+        base_url: req.base_url.clone(),
+        api_key: None,
+        account: req.account.clone(),
+        provider_name: req.provider_name.clone(),
+        skip_tls_verify: req.skip_tls_verify,
+        probe: false,
+        model: req.model.clone(),
+    };
+    let resolved = match resolve_upstream_request(&list_request) {
+        Ok(resolved) => resolved,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let vendor = cached_upstream_models(&upstream_cache_key(&list_request, &resolved))
+        .and_then(|models| models.into_iter().find(|entry| entry.id == model));
+    Json(jeikcode_capabilities::provider::resolve_model_capabilities(
+        model,
+        vendor.as_ref(),
+    ))
+    .into_response()
 }
 
 /// 探活结果：首字耗时始终上报（成功 = 首字延迟，失败 = 报错前耗时）。
@@ -1758,12 +1878,12 @@ fn url_authority(url: &str) -> &str {
 /// 探测上游可用模型列表：优先请求协议默认端点，失败（如 `/anthropic/v1/models` 返回 404）或返回非目录页时
 /// 自动回落探测同源/剥离子路径的 `/models`、`/v1/models`、`/api/v3/models`、`/compatible-mode/v1/models` 等端点，
 /// 并在需要时切换 Bearer / Anthropic / Gemini 鉴权头；任意端点返回非空模型列表即立即返回。
-pub async fn fetch_upstream_model_ids(
+pub async fn fetch_upstream_models(
     protocol: &str,
     base_url: &str,
     api_key: &str,
     skip_tls_verify: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<UpstreamModel>, String> {
     provider_preset::validate_supported_protocol(protocol).map_err(str::to_string)?;
     let candidates = provider_preset::models_endpoint_candidates(protocol, base_url);
     if candidates.is_empty() {
@@ -1820,9 +1940,9 @@ pub async fn fetch_upstream_model_ids(
                             break;
                         }
                     };
-                    let ids = parse_model_ids(&text);
-                    if !ids.is_empty() {
-                        return Ok(ids);
+                    let models = provider_preset::parse_upstream_models(&text);
+                    if !models.is_empty() {
+                        return Ok(models);
                     }
                     if provider_preset::is_empty_model_catalog_json(&text) {
                         saw_ok_empty = true;
@@ -1865,11 +1985,27 @@ pub async fn fetch_upstream_model_ids(
         .unwrap_or_else(|_| Err("upstream models probe timed out".into()))
 }
 
+/// Backwards-compatible id-only model listing.
+pub async fn fetch_upstream_model_ids(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    skip_tls_verify: bool,
+) -> Result<Vec<String>, String> {
+    Ok(
+        fetch_upstream_models(protocol, base_url, api_key, skip_tls_verify)
+            .await?
+            .into_iter()
+            .map(|model| model.id)
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod upstream_tests {
     use super::{
         models_endpoint, parse_model_ids, probe_via_provider, resolve_upstream_request,
-        UpstreamModelsRequest, UpstreamResolve,
+        UpstreamModel, UpstreamModelsRequest, UpstreamResolve,
     };
     use crate::api_config::update_config;
     use jeikcode_config::config::provider::{ModelProfileConfig, ProviderAccountConfig};
@@ -2239,6 +2375,90 @@ mod upstream_tests {
         assert_eq!(
             ids,
             vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_upstream_models_preserves_vendor_capability_fields() {
+        let addr = spawn_mock_models_server(|path, _| match path {
+            "/v1/models" => (
+                200,
+                r#"{"data":[{"id":"vendor/model","context_length":200000,"max_output_tokens":32000,"modalities":{"input":["text","image"],"output":["text"]},"supported_reasoning_levels":["low","high"]}]}"#
+                    .to_string(),
+            ),
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let models =
+            super::fetch_upstream_models("openai", &format!("http://{addr}/v1"), "", false)
+                .await
+                .expect("structured model list");
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "vendor/model");
+        assert_eq!(models[0].context_window, Some(200_000));
+        assert_eq!(models[0].max_output_tokens, Some(32_000));
+        assert_eq!(
+            models[0].input_modalities.as_deref(),
+            Some(&["text".to_string(), "image".to_string()][..])
+        );
+        assert_eq!(models[0].reasoning_model, Some(true));
+    }
+
+    #[test]
+    fn upstream_cache_key_scopes_vendor_facts_to_account_and_protocol() {
+        let resolved = UpstreamResolve {
+            protocol: "openai".into(),
+            base_url: "https://example.test/v1".into(),
+            api_key: String::new(),
+            skip_tls_verify: false,
+        };
+        let mut request = UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: resolved.base_url.clone(),
+            api_key: None,
+            account: Some("a".into()),
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: false,
+            model: String::new(),
+        };
+        let first = super::upstream_cache_key(&request, &resolved);
+        request.account = Some("b".into());
+        let second = super::upstream_cache_key(&request, &resolved);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn cached_vendor_models_feed_capability_resolver() {
+        let key = format!("test:{}", uuid::Uuid::new_v4());
+        super::remember_upstream_models(
+            key.clone(),
+            vec![UpstreamModel {
+                id: "vendor-only".into(),
+                name: None,
+                context_window: Some(123_456),
+                max_output_tokens: Some(12_345),
+                input_modalities: Some(vec!["text".into(), "image".into()]),
+                output_modalities: None,
+                reasoning_levels: None,
+                reasoning_model: Some(true),
+            }],
+        );
+        let vendor = super::cached_upstream_models(&key)
+            .and_then(|models| models.into_iter().find(|model| model.id == "vendor-only"))
+            .expect("cached vendor row");
+        let capabilities = jeikcode_capabilities::provider::resolve_model_capabilities(
+            "vendor-only",
+            Some(&vendor),
+        );
+        assert_eq!(capabilities.context_window, Some(123_456));
+        assert_eq!(capabilities.max_output_tokens, Some(12_345));
+        assert_eq!(capabilities.supports_vision, Some(true));
+        assert_eq!(
+            capabilities.context_window_source,
+            jeikcode_capabilities::provider::CapabilitySource::VendorList
         );
     }
 

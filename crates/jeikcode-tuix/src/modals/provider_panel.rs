@@ -6,11 +6,14 @@
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyModifiers};
+use jeikcode_capabilities::provider::{CapabilitySource, ModelCapabilities};
 use jeikcode_config::config::provider::{
     default_reasoning_effort_for, default_reasoning_levels_for, ModelProfileConfig,
     ProviderAccountConfig,
 };
+use jeikcode_config::config::provider_preset::UpstreamModel;
 use jeikcode_config::config::{provider_preset, Config};
+use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use tokio::sync::mpsc::Sender as WakeSender;
 
@@ -241,6 +244,7 @@ enum ModelField {
     ApiKey,
     Model,
     Window,
+    MaxTokens,
     /// Interactive: does this model accept image input?
     SupportsVision,
     /// Interactive: is this a reasoning model?
@@ -263,6 +267,69 @@ fn account_needs_key(config: &Config, account_id: &str) -> bool {
     }
 }
 
+fn capability_source_label(source: CapabilitySource) -> String {
+    let message = match source {
+        CapabilitySource::VendorList => crate::i18n::Msg::ProviderPanelCapabilitySourceVendorList,
+        CapabilitySource::ModelsDev => crate::i18n::Msg::ProviderPanelCapabilitySourceModelsDev,
+        CapabilitySource::NameInference => {
+            crate::i18n::Msg::ProviderPanelCapabilitySourceNameInference
+        }
+        CapabilitySource::Unknown => crate::i18n::Msg::ProviderPanelCapabilitySourceUnknown,
+    };
+    crate::i18n::t(message).into_owned()
+}
+
+fn capability_number_label(
+    current: &str,
+    recommended: Option<u32>,
+    source: CapabilitySource,
+    editing: bool,
+) -> String {
+    let Some(recommended) = recommended else {
+        return current.to_string();
+    };
+    let source = capability_source_label(source);
+    if editing && current != recommended.to_string() {
+        format!(
+            "{current} · {} {recommended} ({source})",
+            crate::i18n::t(crate::i18n::Msg::ProviderPanelRecommended)
+        )
+    } else {
+        format!("{current} · ({source})")
+    }
+}
+
+fn capability_bool_label(
+    current: bool,
+    recommended: Option<bool>,
+    source: CapabilitySource,
+    editing: bool,
+) -> String {
+    let current_label = if current {
+        crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionYes)
+    } else {
+        crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionNo)
+    };
+    let Some(recommended) = recommended else {
+        return current_label.into_owned();
+    };
+    let source = capability_source_label(source);
+    if editing && current != recommended {
+        let recommended_label = if recommended {
+            crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionYes)
+        } else {
+            crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionNo)
+        };
+        format!(
+            "{} · {} {recommended_label} ({source})",
+            current_label,
+            crate::i18n::t(crate::i18n::Msg::ProviderPanelRecommended)
+        )
+    } else {
+        format!("{current_label} · ({source})")
+    }
+}
+
 /// Add a model to an EXISTING account (the 模型 tab's `a`). Optionally editing an
 /// existing model in place (`edit_id` set → account is fixed, id preserved).
 #[derive(Clone)]
@@ -274,6 +341,11 @@ struct ModelForm {
     api_key: String,
     model: String,
     window: String,
+    max_tokens: String,
+    window_touched: bool,
+    max_tokens_touched: bool,
+    vision_touched: bool,
+    reasoning_touched: bool,
     /// Whether the model accepts image inputs (written as TOML `image_input`).
     supports_vision: bool,
     /// Whether the model is a reasoning model (written as TOML `reasoning_model`).
@@ -284,10 +356,14 @@ struct ModelForm {
     edit_id: Option<String>,
     /// Candidate models fetched from remote endpoint or curated presets
     candidates: Vec<String>,
+    candidate_models: Vec<UpstreamModel>,
     candidate_idx: usize,
     fetch_status: Option<String>,
+    last_spec: Option<UpstreamListSpec>,
+    capabilities: Option<ModelCapabilities>,
+    capability_memo: HashMap<String, ModelCapabilities>,
     /// In-flight `GET /models` result. Shared so `Clone` (used on save) is cheap.
-    fetch_rx: Arc<Mutex<Option<mpsc::Receiver<Result<Vec<String>, String>>>>>,
+    fetch_rx: Arc<Mutex<Option<mpsc::Receiver<Result<Vec<UpstreamModel>, String>>>>>,
 }
 
 impl ModelForm {
@@ -312,6 +388,11 @@ impl ModelForm {
             api_key: String::new(),
             model: String::new(),
             window: String::new(),
+            max_tokens: String::new(),
+            window_touched: false,
+            max_tokens_touched: false,
+            vision_touched: false,
+            reasoning_touched: false,
             // Opt-in: default off so pure-text models never send base64 by
             // accident. User Space-toggles on for multimodal gateways.
             supports_vision: false,
@@ -320,8 +401,12 @@ impl ModelForm {
             focus: ModelField::Account,
             edit_id: None,
             candidates: Vec::new(),
+            candidate_models: Vec::new(),
             candidate_idx: 0,
             fetch_status: None,
+            last_spec: None,
+            capabilities: None,
+            capability_memo: HashMap::new(),
             fetch_rx: Arc::new(Mutex::new(None)),
         };
         form.focus_for_add();
@@ -347,14 +432,26 @@ impl ModelForm {
             api_key: String::new(),
             model: m.model.clone(),
             window: m.context_window.to_string(),
+            max_tokens: m
+                .max_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            window_touched: false,
+            max_tokens_touched: false,
+            vision_touched: false,
+            reasoning_touched: false,
             supports_vision,
             reasoning_model,
             make_default: config.effective_model_selection().as_deref() == Some(id),
             focus: ModelField::Model,
             edit_id: Some(id.to_string()),
             candidates: Vec::new(),
+            candidate_models: Vec::new(),
             candidate_idx: 0,
             fetch_status: None,
+            last_spec: None,
+            capabilities: None,
+            capability_memo: HashMap::new(),
             fetch_rx: Arc::new(Mutex::new(None)),
         })
     }
@@ -430,7 +527,72 @@ impl ModelForm {
             return false;
         }
         self.model = chosen.to_string();
+        self.query_capabilities_for_current_model(false);
         true
+    }
+
+    fn capability_key(&self) -> String {
+        let protocol = self
+            .last_spec
+            .as_ref()
+            .map(|spec| spec.protocol.as_str())
+            .unwrap_or("");
+        format!("{}\n{protocol}\n{}", self.account_id(), self.model.trim())
+    }
+
+    fn query_capabilities_for_current_model(&mut self, force: bool) {
+        let model = self.model.trim();
+        if model.is_empty() {
+            self.capabilities = None;
+            return;
+        }
+        let key = self.capability_key();
+        if !force {
+            if let Some(cached) = self.capability_memo.get(&key) {
+                self.capabilities = Some(cached.clone());
+                if self.edit_id.is_none() {
+                    self.apply_capability_recommendations();
+                }
+                return;
+            }
+        }
+        let vendor = self
+            .candidate_models
+            .iter()
+            .find(|candidate| candidate.id == model);
+        let capabilities =
+            jeikcode_capabilities::provider::resolve_model_capabilities(model, vendor);
+        self.capability_memo.insert(key, capabilities.clone());
+        self.capabilities = Some(capabilities);
+        if self.edit_id.is_none() {
+            self.apply_capability_recommendations();
+        }
+    }
+
+    fn apply_capability_recommendations(&mut self) {
+        let Some(capabilities) = self.capabilities.clone() else {
+            return;
+        };
+        if !self.window_touched {
+            if let Some(context) = capabilities.context_window {
+                self.window = context.to_string();
+            }
+        }
+        if !self.max_tokens_touched {
+            if let Some(max_tokens) = capabilities.max_output_tokens {
+                self.max_tokens = max_tokens.to_string();
+            }
+        }
+        if !self.vision_touched {
+            if let Some(vision) = capabilities.supports_vision {
+                self.supports_vision = vision;
+            }
+        }
+        if !self.reasoning_touched {
+            if let Some(reasoning) = capabilities.reasoning_model {
+                self.reasoning_model = reasoning;
+            }
+        }
     }
 
     fn apply_fetch_result(&mut self) -> bool {
@@ -458,26 +620,38 @@ impl ModelForm {
             return false;
         };
         match result {
-            Ok(ids) if !ids.is_empty() => {
+            Ok(models) if !models.is_empty() => {
                 self.fetch_status = Some(
-                    crate::i18n::t(crate::i18n::Msg::ProviderPanelUpstreamLoaded { n: ids.len() })
-                        .into_owned(),
+                    crate::i18n::t(crate::i18n::Msg::ProviderPanelUpstreamLoaded {
+                        n: models.len(),
+                    })
+                    .into_owned(),
                 );
-                self.candidates = ids;
+                self.candidates = models.iter().map(|model| model.id.clone()).collect();
+                self.candidate_models = models;
                 self.candidate_idx = 0;
+                self.capability_memo.clear();
+                self.capabilities = None;
                 // Account was only a picker; once the catalog arrives, put the
                 // caret on the model field so ↑↓ actually moves the highlight.
                 if self.focus == ModelField::Account {
                     self.focus = ModelField::Model;
                 }
+                self.query_capabilities_for_current_model(true);
             }
             Ok(_) => {
                 self.candidates.clear();
+                self.candidate_models.clear();
+                self.capability_memo.clear();
+                self.capabilities = None;
                 self.fetch_status =
                     Some(crate::i18n::t(crate::i18n::Msg::ProviderPanelUpstreamEmpty).into_owned());
             }
             Err(e) => {
                 self.candidates.clear();
+                self.candidate_models.clear();
+                self.capability_memo.clear();
+                self.capabilities = None;
                 self.fetch_status = Some(
                     crate::i18n::t(crate::i18n::Msg::ProviderPanelUpstreamFailed { error: &e })
                         .into_owned(),
@@ -490,6 +664,10 @@ impl ModelForm {
     fn start_fetch(&mut self, config: &Config, wake_tx: WakeSender<()>) {
         let Some(spec) = upstream_spec_for_account(config, self.account_id(), &self.api_key) else {
             self.candidates.clear();
+            self.candidate_models.clear();
+            self.capability_memo.clear();
+            self.capabilities = None;
+            self.last_spec = None;
             self.fetch_status =
                 Some(crate::i18n::t(crate::i18n::Msg::ProviderPanelUpstreamNoUrl).into_owned());
             if let Ok(mut g) = self.fetch_rx.lock() {
@@ -500,6 +678,10 @@ impl ModelForm {
         self.fetch_status =
             Some(crate::i18n::t(crate::i18n::Msg::ProviderPanelUpstreamLoading).into_owned());
         self.candidates.clear();
+        self.candidate_models.clear();
+        self.capability_memo.clear();
+        self.capabilities = None;
+        self.last_spec = Some(spec.clone());
         self.candidate_idx = 0;
         let (tx, rx) = mpsc::channel();
         if let Ok(mut g) = self.fetch_rx.lock() {
@@ -508,7 +690,7 @@ impl ModelForm {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
-                    let result = upstream_models::fetch_upstream_model_ids(spec).await;
+                    let result = upstream_models::fetch_upstream_models(spec).await;
                     let _ = tx.send(result);
                     let _ = wake_tx.try_send(());
                 });
@@ -560,6 +742,7 @@ impl ModelForm {
         }
         v.push(ModelField::Model);
         v.push(ModelField::Window);
+        v.push(ModelField::MaxTokens);
         v.push(ModelField::SupportsVision);
         v.push(ModelField::ReasoningModel);
         v.push(ModelField::MakeDefault);
@@ -699,9 +882,16 @@ impl ProviderPanel {
                     form.candidate_idx = 0;
                     form.clamp_candidate_idx();
                 }
-                ModelField::Window => form
-                    .window
-                    .extend(clean.chars().filter(char::is_ascii_digit)),
+                ModelField::Window => {
+                    form.window
+                        .extend(clean.chars().filter(char::is_ascii_digit));
+                    form.window_touched = true;
+                }
+                ModelField::MaxTokens => {
+                    form.max_tokens
+                        .extend(clean.chars().filter(char::is_ascii_digit));
+                    form.max_tokens_touched = true;
+                }
                 ModelField::Account
                 | ModelField::MakeDefault
                 | ModelField::SupportsVision
@@ -1170,6 +1360,18 @@ impl ProviderPanel {
             .parse::<usize>()
             .ok()
             .filter(|window| *window > 0);
+        let requested_max_tokens = form
+            .max_tokens
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|max_tokens| *max_tokens > 0);
+        let max_tokens_touched = form.max_tokens_touched;
+        let recommended_reasoning_levels = form
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.reasoning_levels.clone())
+            .filter(|levels| !levels.is_empty());
         let edit_id = form.edit_id.clone();
         let needs_key = form.edit_id.is_none() && form.account_needs_key();
         let api_key = form.api_key.trim().to_string();
@@ -1242,12 +1444,17 @@ impl ProviderPanel {
                     if let Some(model) = persisted.models.get_mut(id) {
                         model.model = model_name.clone();
                         model.context_window = context_window;
+                        if max_tokens_touched {
+                            model.max_tokens = requested_max_tokens;
+                        }
                         model.supports_vision = Some(supports_vision);
                         model.reasoning_model = Some(signed_thinking || reasoning_model);
                         if signed_thinking || reasoning_model {
                             if model.reasoning_levels.as_ref().is_none_or(|l| l.is_empty()) {
                                 model.reasoning_levels =
-                                    Some(default_reasoning_levels_for(&model_name));
+                                    Some(recommended_reasoning_levels.clone().unwrap_or_else(
+                                        || default_reasoning_levels_for(&model_name),
+                                    ));
                             }
                             if model.reasoning_effort.is_none() {
                                 model.reasoning_effort = default_reasoning_effort_for(&model_name);
@@ -1259,6 +1466,9 @@ impl ProviderPanel {
                     } else if let Some(provider) = persisted.providers.get_mut(id) {
                         provider.model = model_name.clone();
                         provider.context_window = context_window;
+                        if max_tokens_touched {
+                            provider.max_tokens = requested_max_tokens;
+                        }
                         provider.supports_vision = Some(supports_vision);
                         provider.reasoning_model = Some(signed_thinking || reasoning_model);
                         if signed_thinking || reasoning_model {
@@ -1268,7 +1478,9 @@ impl ProviderPanel {
                                 .is_none_or(|l| l.is_empty())
                             {
                                 provider.reasoning_levels =
-                                    Some(default_reasoning_levels_for(&model_name));
+                                    Some(recommended_reasoning_levels.clone().unwrap_or_else(
+                                        || default_reasoning_levels_for(&model_name),
+                                    ));
                             }
                             if provider.reasoning_effort.is_none() {
                                 provider.reasoning_effort =
@@ -1301,15 +1513,18 @@ impl ProviderPanel {
                             display_name: None,
                             system_prompt: None,
                             context_window,
-                            max_tokens: None,
+                            max_tokens: requested_max_tokens,
                             capable_model: None,
                             thinking_type: None,
                             thinking_keep: None,
                             reasoning_history: (signed_thinking || reasoning_model)
                                 .then(|| "include".to_string()),
                             reasoning_effort: default_reasoning_effort_for(&model_name),
-                            reasoning_levels: persist_reasoning
-                                .then(|| default_reasoning_levels_for(&model_name)),
+                            reasoning_levels: persist_reasoning.then(|| {
+                                recommended_reasoning_levels
+                                    .clone()
+                                    .unwrap_or_else(|| default_reasoning_levels_for(&model_name))
+                            }),
                             thinking_enabled: None,
                             thinking_budget: None,
                             compat: Default::default(),
@@ -1565,11 +1780,13 @@ impl Modal for ProviderPanel {
                     if form.focus == ModelField::SupportsVision =>
                 {
                     form.supports_vision = !form.supports_vision;
+                    form.vision_touched = true;
                 }
                 KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
                     if form.focus == ModelField::ReasoningModel =>
                 {
                     form.reasoning_model = !form.reasoning_model;
+                    form.reasoning_touched = true;
                 }
                 KeyCode::Char(c) => match form.focus {
                     ModelField::ApiKey => form.api_key.push(c),
@@ -1578,7 +1795,14 @@ impl Modal for ProviderPanel {
                         form.candidate_idx = 0;
                         form.clamp_candidate_idx();
                     }
-                    ModelField::Window if c.is_ascii_digit() => form.window.push(c),
+                    ModelField::Window if c.is_ascii_digit() => {
+                        form.window.push(c);
+                        form.window_touched = true;
+                    }
+                    ModelField::MaxTokens if c.is_ascii_digit() => {
+                        form.max_tokens.push(c);
+                        form.max_tokens_touched = true;
+                    }
                     _ => {}
                 },
                 KeyCode::Backspace => match form.focus {
@@ -1592,6 +1816,11 @@ impl Modal for ProviderPanel {
                     }
                     ModelField::Window => {
                         form.window.pop();
+                        form.window_touched = true;
+                    }
+                    ModelField::MaxTokens => {
+                        form.max_tokens.pop();
+                        form.max_tokens_touched = true;
                     }
                     _ => {}
                 },
@@ -1600,6 +1829,7 @@ impl Modal for ProviderPanel {
                         self.draw(buf, state, ctx, renderer);
                         return Ok(ModalAction::Continue);
                     }
+                    form.query_capabilities_for_current_model(false);
                     let form = form.clone();
                     if self.save_model(&form, ctx, renderer) {
                         return Ok(ModalAction::Close);
@@ -2066,6 +2296,8 @@ impl Modal for ProviderPanel {
                         items.push((format!("      {marker}{s}"), String::new()));
                     }
                 }
+                let editing = form.edit_id.is_some();
+                let capabilities = form.capabilities.as_ref();
                 let win = if form.window.is_empty() {
                     format!(
                         "({})",
@@ -2074,27 +2306,97 @@ impl Modal for ProviderPanel {
                 } else {
                     form.window.clone()
                 };
+                let win = capabilities.map_or_else(
+                    || win.clone(),
+                    |capabilities| {
+                        capability_number_label(
+                            &win,
+                            capabilities.context_window,
+                            capabilities.context_window_source,
+                            editing,
+                        )
+                    },
+                );
                 items.push(field_row(
                     &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldWindow),
                     win,
                     form.focus == ModelField::Window,
                 ));
+                let max_tokens = if form.max_tokens.is_empty() {
+                    format!(
+                        "({})",
+                        crate::i18n::t(crate::i18n::Msg::ProviderPanelDefaultValue)
+                    )
+                } else {
+                    form.max_tokens.clone()
+                };
+                let max_tokens = capabilities.map_or_else(
+                    || max_tokens.clone(),
+                    |capabilities| {
+                        capability_number_label(
+                            &max_tokens,
+                            capabilities.max_output_tokens,
+                            capabilities.max_output_tokens_source,
+                            editing,
+                        )
+                    },
+                );
+                items.push(field_row(
+                    &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldMaxTokens),
+                    max_tokens,
+                    form.focus == ModelField::MaxTokens,
+                ));
+                let vision = if form.supports_vision {
+                    crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionYes).into_owned()
+                } else {
+                    crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionNo).into_owned()
+                };
+                let vision = capabilities.map_or_else(
+                    || vision.clone(),
+                    |capabilities| {
+                        capability_bool_label(
+                            form.supports_vision,
+                            capabilities.supports_vision,
+                            capabilities.supports_vision_source,
+                            editing,
+                        )
+                    },
+                );
                 items.push(field_row(
                     &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldSupportsVision),
-                    if form.supports_vision {
-                        crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionYes).into_owned()
-                    } else {
-                        crate::i18n::t(crate::i18n::Msg::ProviderPanelVisionNo).into_owned()
-                    },
+                    vision,
                     form.focus == ModelField::SupportsVision,
                 ));
+                let reasoning = if form.reasoning_model {
+                    crate::i18n::t(crate::i18n::Msg::ProviderPanelReasoningYes).into_owned()
+                } else {
+                    crate::i18n::t(crate::i18n::Msg::ProviderPanelReasoningNo).into_owned()
+                };
+                let reasoning = capabilities.map_or_else(
+                    || reasoning.clone(),
+                    |capabilities| {
+                        let recommended = capabilities.reasoning_model;
+                        let source = capability_source_label(capabilities.reasoning_model_source);
+                        match recommended {
+                            Some(value) if editing && value != form.reasoning_model => {
+                                let label = if value {
+                                    crate::i18n::t(crate::i18n::Msg::ProviderPanelReasoningYes)
+                                } else {
+                                    crate::i18n::t(crate::i18n::Msg::ProviderPanelReasoningNo)
+                                };
+                                format!(
+                                    "{reasoning} · {} {label} ({source})",
+                                    crate::i18n::t(crate::i18n::Msg::ProviderPanelRecommended)
+                                )
+                            }
+                            Some(_) => format!("{reasoning} · ({source})"),
+                            None => reasoning.clone(),
+                        }
+                    },
+                );
                 items.push(field_row(
                     &crate::i18n::t(crate::i18n::Msg::ProviderPanelFieldReasoningModel),
-                    if form.reasoning_model {
-                        crate::i18n::t(crate::i18n::Msg::ProviderPanelReasoningYes).into_owned()
-                    } else {
-                        crate::i18n::t(crate::i18n::Msg::ProviderPanelReasoningNo).into_owned()
-                    },
+                    reasoning,
                     form.focus == ModelField::ReasoningModel,
                 ));
                 items.push(field_row(
@@ -2252,6 +2554,11 @@ mod tests {
             api_key: String::new(),
             model: String::new(),
             window: String::new(),
+            max_tokens: String::new(),
+            window_touched: false,
+            max_tokens_touched: false,
+            vision_touched: false,
+            reasoning_touched: false,
             supports_vision: false,
             reasoning_model: false,
             make_default: true,
@@ -2260,12 +2567,37 @@ mod tests {
             candidates: Vec::new(),
             candidate_idx: 0,
             fetch_status: None,
+            candidate_models: Vec::new(),
+            last_spec: None,
+            capabilities: None,
+            capability_memo: HashMap::new(),
             fetch_rx: Arc::new(Mutex::new(None)),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         *form.fetch_rx.lock().unwrap() = Some(rx);
-        tx.send(Ok(vec!["grok-4.6".into(), "grok-4.5".into()]))
-            .unwrap();
+        tx.send(Ok(vec![
+            UpstreamModel {
+                id: "grok-4.6".into(),
+                name: None,
+                context_window: None,
+                max_output_tokens: None,
+                input_modalities: None,
+                output_modalities: None,
+                reasoning_levels: None,
+                reasoning_model: None,
+            },
+            UpstreamModel {
+                id: "grok-4.5".into(),
+                name: None,
+                context_window: None,
+                max_output_tokens: None,
+                input_modalities: None,
+                output_modalities: None,
+                reasoning_levels: None,
+                reasoning_model: None,
+            },
+        ]))
+        .unwrap();
         assert!(form.apply_fetch_result());
         assert_eq!(form.candidates, vec!["grok-4.6", "grok-4.5"]);
         assert_eq!(form.focus, ModelField::Model);
@@ -2281,6 +2613,11 @@ mod tests {
             api_key: String::new(),
             model: String::new(),
             window: String::new(),
+            max_tokens: String::new(),
+            window_touched: false,
+            max_tokens_touched: false,
+            vision_touched: false,
+            reasoning_touched: false,
             supports_vision: false,
             reasoning_model: false,
             make_default: true,
@@ -2289,6 +2626,10 @@ mod tests {
             candidates: vec!["stale".into()],
             candidate_idx: 0,
             fetch_status: None,
+            candidate_models: Vec::new(),
+            last_spec: None,
+            capabilities: None,
+            capability_memo: HashMap::new(),
             fetch_rx: Arc::new(Mutex::new(None)),
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2308,6 +2649,11 @@ mod tests {
             api_key: String::new(),
             model: String::new(),
             window: String::new(),
+            max_tokens: String::new(),
+            window_touched: false,
+            max_tokens_touched: false,
+            vision_touched: false,
+            reasoning_touched: false,
             supports_vision: false,
             reasoning_model: false,
             make_default: false,
@@ -2316,6 +2662,10 @@ mod tests {
             candidates: (0..20).map(|i| format!("m{i:02}")).collect(),
             candidate_idx: 15,
             fetch_status: None,
+            candidate_models: Vec::new(),
+            last_spec: None,
+            capabilities: None,
+            capability_memo: HashMap::new(),
             fetch_rx: Arc::new(Mutex::new(None)),
         };
         let (start, view, total) = form.visible_candidates();
@@ -2339,6 +2689,11 @@ mod tests {
             api_key: String::new(),
             model: "grok-4".into(),
             window: String::new(),
+            max_tokens: String::new(),
+            window_touched: false,
+            max_tokens_touched: false,
+            vision_touched: false,
+            reasoning_touched: false,
             supports_vision: false,
             reasoning_model: false,
             make_default: false,
@@ -2347,6 +2702,10 @@ mod tests {
             candidates: vec!["grok-4.5".into(), "grok-4.6".into(), "gpt-4o".into()],
             candidate_idx: 0,
             fetch_status: None,
+            candidate_models: Vec::new(),
+            last_spec: None,
+            capabilities: None,
+            capability_memo: HashMap::new(),
             fetch_rx: Arc::new(Mutex::new(None)),
         };
         let filtered: Vec<&str> = form.filtered_candidates();
@@ -2512,6 +2871,42 @@ mod tests {
         assert!(ProviderPanel::is_virtual_account_row(&cfg, "deepseek"));
         assert!(!ProviderPanel::is_virtual_account_row(&cfg, "configured"));
         assert!(!ProviderPanel::is_virtual_account_row(&cfg, "legacy"));
+    }
+
+    #[test]
+    fn capability_recommendations_prefill_but_never_overwrite_touched_fields() {
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "provider_accounts": { "acc": { "provider": "openai", "api_key": "k" } },
+            "models": { "acc/m": { "account": "acc", "model": "gpt-4o", "context_window": 128000 } }
+        }))
+        .unwrap();
+        let mut form = ModelForm::new_add(&cfg, None).unwrap();
+        form.capabilities = Some(ModelCapabilities {
+            context_window: Some(200_000),
+            max_output_tokens: Some(32_000),
+            supports_vision: Some(true),
+            reasoning_model: Some(true),
+            reasoning_levels: Some(vec!["low".into(), "high".into()]),
+            ..Default::default()
+        });
+        form.apply_capability_recommendations();
+        assert_eq!(form.window, "200000");
+        assert_eq!(form.max_tokens, "32000");
+        assert!(form.supports_vision);
+        assert!(form.reasoning_model);
+
+        form.window_touched = true;
+        form.window = "123456".into();
+        form.max_tokens_touched = true;
+        form.max_tokens = "4096".into();
+        form.capabilities = Some(ModelCapabilities {
+            context_window: Some(400_000),
+            max_output_tokens: Some(64_000),
+            ..Default::default()
+        });
+        form.apply_capability_recommendations();
+        assert_eq!(form.window, "123456");
+        assert_eq!(form.max_tokens, "4096");
     }
 
     #[test]

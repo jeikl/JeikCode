@@ -29,7 +29,7 @@ mod api_config;
 mod api_git;
 pub mod api_git_webhook;
 mod api_provider;
-pub use api_provider::fetch_upstream_model_ids;
+pub use api_provider::{fetch_upstream_model_ids, fetch_upstream_models};
 pub mod api_schedule;
 mod api_settings;
 mod api_update;
@@ -27220,6 +27220,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             post(api_provider::list_upstream_models),
         )
         .route(
+            "/providers/model-capabilities",
+            post(api_provider::model_capabilities),
+        )
+        .route(
             "/providers/:name",
             patch(api_provider::patch_provider).delete(api_provider::delete_provider),
         )
@@ -27392,6 +27396,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         println!("  GET    /providers                      - List providers");
         println!("  POST   /providers                      - Create/replace provider");
         println!("  POST   /providers/upstream-models      - List upstream model ids");
+        println!("  POST   /providers/model-capabilities   - Recommend capabilities for one model");
         println!("  PATCH  /providers/:name                - Partially update provider");
         println!("  DELETE /providers/:name                - Delete provider");
         println!("  POST   /providers/:name/default        - Set default provider");

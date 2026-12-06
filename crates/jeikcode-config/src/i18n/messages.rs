@@ -227,6 +227,12 @@ pub enum Msg<'a> {
     ProviderPanelFieldApiKey,
     ProviderPanelFieldModel,
     ProviderPanelFieldWindow,
+    ProviderPanelFieldMaxTokens,
+    ProviderPanelRecommended,
+    ProviderPanelCapabilitySourceVendorList,
+    ProviderPanelCapabilitySourceModelsDev,
+    ProviderPanelCapabilitySourceNameInference,
+    ProviderPanelCapabilitySourceUnknown,
     /// "Does this model support image input?"
     ProviderPanelFieldSupportsVision,
     /// Toggle label when supports_vision is true.

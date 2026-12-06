@@ -3290,6 +3290,36 @@ export async function deleteAccount(id: string): Promise<void> {
   }
 }
 
+export type CapabilitySource =
+  | 'vendor_list'
+  | 'models_dev'
+  | 'name_inference'
+  | 'unknown';
+
+export interface UpstreamModel {
+  id: string;
+  name?: string;
+  context_window?: number;
+  max_output_tokens?: number;
+  input_modalities?: string[];
+  output_modalities?: string[];
+  reasoning_levels?: string[];
+  reasoning_model?: boolean;
+}
+
+export interface ModelCapabilities {
+  context_window: number | null;
+  max_output_tokens: number | null;
+  supports_vision: boolean | null;
+  reasoning_model: boolean | null;
+  reasoning_levels: string[] | null;
+  context_window_source: CapabilitySource;
+  max_output_tokens_source: CapabilitySource;
+  supports_vision_source: CapabilitySource;
+  reasoning_model_source: CapabilitySource;
+  reasoning_levels_source: CapabilitySource;
+}
+
 /** POST /providers/upstream-models — 拉取 chat-completions/responses/anthropic/gemini 上游模型列表。 */
 export async function fetchUpstreamModels(body: {
   protocol?: string;
@@ -3299,7 +3329,7 @@ export async function fetchUpstreamModels(body: {
   account?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
-}): Promise<string[]> {
+}): Promise<UpstreamModel[]> {
   const r = await apiFetch('/providers/upstream-models', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -3310,7 +3340,31 @@ export async function fetchUpstreamModels(body: {
     throw new Error((e as any).error || `HTTP ${r.status}`);
   }
   const data = await r.json();
-  return Array.isArray(data?.models) ? data.models.filter((id: unknown) => typeof id === 'string') : [];
+  if (Array.isArray(data?.entries)) return data.entries as UpstreamModel[];
+  return Array.isArray(data?.models)
+    ? (data.models as unknown[]).filter((id): id is string => typeof id === 'string').map((id) => ({ id }))
+    : [];
+}
+
+/** POST /providers/model-capabilities — 纯本地查询选中模型的能力推荐，不发额外网络请求。 */
+export async function fetchModelCapabilities(body: {
+  protocol?: string;
+  base_url?: string;
+  account?: string;
+  provider_name?: string;
+  skip_tls_verify?: boolean;
+  model: string;
+}): Promise<ModelCapabilities> {
+  const r = await apiFetch('/providers/model-capabilities', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    throw new Error((data as any)?.error || `HTTP ${r.status}`);
+  }
+  return data as ModelCapabilities;
 }
 
 export interface UpstreamProbeResult {
