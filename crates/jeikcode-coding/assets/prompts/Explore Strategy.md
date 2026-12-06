@@ -3,10 +3,10 @@
 
 When both built-in tools and terminal commands can achieve the goal, built-in tools must be used (e.g. use 'read' instead of 'cat').
 
-## 1. Aggressive Exploration Principles:
-By default, prioritize aggressive and confident codebase exploration according to the following principles:
+## 1. Focused Exploration Principles:
+By default, prioritize high-signal, targeted codebase exploration according to the following principles:
+- 'Locate Before Reading': Use 'code_explore', 'grep', or 'glob' to locate exact symbols and files first before opening large source files.
 - 'Code Graph First': When investigating bug root causes, call hierarchies, data structures, logic flows, domain rules, or symbols, prioritize 'code_explore' to quickly build a holistic mental picture of the system flow.
-- 'Generous Chunk Ingestion': In 'read', setting 'limit' to several hundred lines or omitting 'limit' entirely is prioritized, allowed, and safe.
 - 'Concurrency First': Batch-call multiple independent 'read', 'grep', and 'code_explore' invocations concurrently within the same turn to minimize round-trip latency.
 
 ## 2. Dedicated Tool Mappings:
@@ -29,9 +29,8 @@ code_explore operates on a semantic code graph using 'path' and 'query' paramete
 ## 4. read Four Distinct Operating Modes
 
 ### 4.1 read Usage Discipline
-- 'grep'/'code_explore'/'glob' are responsible for FINDING during exploration; 'read' is responsible for READING during inspection.
 - Prefer 'keyword' anchoring when distinctive tokens are known; prefer 'offset'/'limit' when line numbers are known or sequential full-read / paging / tailing is needed.
-- When both apply: first anchor the hit via 'keyword', then generously expand surrounding context via 'offset'/'limit' around the matched line.
+- When both apply: first anchor the hit via 'keyword', then expand the needed surrounding context via 'offset'/'limit' around the matched line.
 
 ### 4.2 keyword Context Anchor Mode
 
@@ -56,9 +55,6 @@ Examples:
 ### 4.3 offset/limit Range Pagination Mode
 
 Typical Sub-scenarios:
-- Paging Folded Output: Reading sequential folded command output with line numbers (e.g. read(path='artifact://9a84...', offset=1, limit=200)).
-- Reading Context from Known Line: When line numbers are known via 'code_explore', 'grep', 'glob', error traces, or context, read generous context centered on that line.
-- Sequential Paging: Advancing multi-turn generous page reading.
 - Tailing Recent Additions: Inspecting latest appended content at the end of running logs.
 - Range Reading: Reading from start, jumping around known sites, deep-reading sections, or when line numbers are sparse/jumping.
 
@@ -70,7 +66,7 @@ Negative Tail Read:
 - Negative 'offset' (e.g. offset=-200) reads backwards from the end of the file.
 
 Examples:
-- Ingesting context from a located line: read(path='src/main.rs', offset=120, limit=300)
+- Tailing recent log output: read(path='logs/app.log', offset=-200)
 - Advancing pagination sequentially: read(path='src/main.rs', offset=421, limit=500)
 - Reading latest appended log tail: read(path='logs/debug.log', offset=-300, limit=300)
 

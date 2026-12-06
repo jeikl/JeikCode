@@ -12,8 +12,8 @@
 
 use async_trait::async_trait;
 use jeikcode_capabilities::reminder::system_reminder;
-use jeikcode_kernel::hook::LifecycleHooks;
-use jeikcode_kernel::message::Conversation;
+use jeikcode_kernel::hook::{LifecycleHooks, TurnCtx};
+use jeikcode_kernel::message::{Conversation, Message};
 use jeikcode_kernel::middleware::{AfterOutcome, ToolMiddleware};
 use jeikcode_kernel::tool::{Tool, ToolResult};
 use std::collections::HashMap;
@@ -29,17 +29,24 @@ and call `code_explore` in parallel.";
 
 const WANDER_NEEDLE: &str = "Little `code_explore` so far";
 
-fn wander_meters() -> &'static Mutex<HashMap<String, u8>> {
-    static MAP: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+#[derive(Default)]
+struct WanderState {
+    count: u8,
+    /// `LATEST_ONLY` 瞬态游荡提醒待发送标记：不写入持久工具结果，仅在下次 `pre_request` 瞬态追加一次。
+    pending_nudge: bool,
+}
+
+fn wander_meters() -> &'static Mutex<HashMap<String, WanderState>> {
+    static MAP: OnceLock<Mutex<HashMap<String, WanderState>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn lock_meters() -> std::sync::MutexGuard<'static, HashMap<String, u8>> {
+fn lock_meters() -> std::sync::MutexGuard<'static, HashMap<String, WanderState>> {
     wander_meters().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Combined `grep`/`glob`/`read_file` window. Returns whether this call should
-/// carry the wander reminder. `code_explore` or a full window of
+/// arm the transient `LATEST_ONLY` wander reminder. `code_explore` or a full window of
 /// [`WANDER_WINDOW`] clears the count.
 fn apply_wander(count: &mut u8, name: &str) -> bool {
     match name {
@@ -61,22 +68,29 @@ fn apply_wander(count: &mut u8, name: &str) -> bool {
 
 fn note_wander(session_key: &str, name: &str) -> bool {
     let mut map = lock_meters();
-    let slot = map.entry(session_key.to_string()).or_insert(0);
-    apply_wander(slot, name)
+    let slot = map.entry(session_key.to_string()).or_default();
+    if name == "code_explore" {
+        slot.count = 0;
+        slot.pending_nudge = false;
+        return false;
+    }
+    let triggered = apply_wander(&mut slot.count, name);
+    if triggered {
+        slot.pending_nudge = true;
+    }
+    triggered
+}
+
+fn take_pending_nudge(session_key: &str) -> bool {
+    let mut map = lock_meters();
+    let Some(slot) = map.get_mut(session_key) else {
+        return false;
+    };
+    std::mem::take(&mut slot.pending_nudge)
 }
 
 fn drop_session(session_key: &str) {
     lock_meters().remove(session_key);
-}
-
-fn append_reminder(text: &mut String, body: &str, needle: &str) {
-    if text.contains(needle) {
-        return;
-    }
-    if !text.is_empty() {
-        text.push_str("\n\n");
-    }
-    text.push_str(&system_reminder(body));
 }
 
 pub struct CodeToolsFirstHook {
@@ -100,6 +114,20 @@ impl CodeToolsFirstHook {
 
 #[async_trait]
 impl LifecycleHooks for CodeToolsFirstHook {
+    async fn pre_request(&self, messages: &mut Vec<Message>, _ctx: &TurnCtx) {
+        if !self.enabled {
+            return;
+        }
+        if take_pending_nudge(&self.session_key) {
+            let already_present = messages
+                .last()
+                .is_some_and(|m| m.text.contains(WANDER_NEEDLE));
+            if !already_present {
+                messages.push(Message::synthetic_user(system_reminder(WANDER_BODY)));
+            }
+        }
+    }
+
     async fn session_end(&self, _convo: &Conversation) {
         drop_session(&self.session_key);
     }
@@ -107,16 +135,14 @@ impl LifecycleHooks for CodeToolsFirstHook {
 
 #[async_trait]
 impl ToolMiddleware for CodeToolsFirstHook {
-    async fn after(&self, result: &mut ToolResult, tool: Option<&dyn Tool>) -> AfterOutcome {
+    async fn after(&self, _result: &mut ToolResult, tool: Option<&dyn Tool>) -> AfterOutcome {
         if !self.enabled {
             return AfterOutcome::Proceed;
         }
         let Some(tool) = tool else {
             return AfterOutcome::Proceed;
         };
-        if note_wander(&self.session_key, tool.name()) {
-            append_reminder(&mut result.content, WANDER_BODY, WANDER_NEEDLE);
-        }
+        let _ = note_wander(&self.session_key, tool.name());
         AfterOutcome::Proceed
     }
 }
@@ -240,27 +266,42 @@ mod tests {
         off.session_end(&Conversation::default()).await;
     }
 
+    fn dummy_turn_ctx() -> TurnCtx {
+        TurnCtx {
+            session_id: None,
+            round: 1,
+            max_rounds: Some(50),
+            cache_epoch: 0,
+            context_window: 128_000,
+            used_tokens: 0,
+            turn_id: 1,
+            request_id: 1,
+        }
+    }
+
     #[tokio::test]
-    async fn wander_appends_to_the_tool_result_on_the_eighth_combined_call() {
+    async fn wander_injects_latest_only_transient_nudge_on_eighth_call() {
         let hook = CodeToolsFirstHook::new(true, Some("sess-wander"));
         let names = [
             "grep", "glob", "read", "grep", "glob", "read", "grep", "glob",
         ];
-        let mut last = String::new();
-        for (i, name) in names.iter().enumerate() {
-            last = after_named(&hook, name, "hits").await;
-            if i < 7 {
-                assert!(
-                    !last.contains(WANDER_NEEDLE),
-                    "call {} must not nudge yet: {last}",
-                    i + 1
-                );
-            }
+        for name in names {
+            let out = after_named(&hook, name, "hits").await;
+            assert_eq!(
+                out, "hits",
+                "LATEST_ONLY must not mutate persisted tool results"
+            );
         }
-        assert!(
-            last.starts_with("hits\n\n<system-reminder>") && last.contains(WANDER_NEEDLE),
-            "{last}"
-        );
+        // 首次 pre_request 收到瞬态提醒
+        let mut wire1 = vec![Message::user("explore")];
+        hook.pre_request(&mut wire1, &dummy_turn_ctx()).await;
+        assert_eq!(wire1.len(), 2);
+        assert!(wire1[1].synthetic && wire1[1].text.contains(WANDER_NEEDLE));
+
+        // 下一轮 pre_request 不再重复堆积（已消费）
+        let mut wire2 = vec![Message::user("explore")];
+        hook.pre_request(&mut wire2, &dummy_turn_ctx()).await;
+        assert_eq!(wire2.len(), 1, "transient nudge must not persist or repeat");
         hook.session_end(&Conversation::default()).await;
     }
 
@@ -271,10 +312,12 @@ mod tests {
         for _ in 0..8 {
             after_named(&a, "grep", "a").await;
         }
-        let b_out = after_named(&b, "grep", "b").await;
-        assert!(
-            !b_out.contains(WANDER_NEEDLE),
-            "session B must not inherit A's count: {b_out}"
+        let mut b_wire = vec![Message::user("b")];
+        b.pre_request(&mut b_wire, &dummy_turn_ctx()).await;
+        assert_eq!(
+            b_wire.len(),
+            1,
+            "session B must not inherit A's pending nudge"
         );
         a.session_end(&Conversation::default()).await;
         b.session_end(&Conversation::default()).await;
@@ -286,14 +329,19 @@ mod tests {
         for _ in 0..6 {
             after_named(&hook, "read", "x").await;
         }
-        let explored = after_named(&hook, "code_explore", "graph").await;
-        assert!(!explored.contains(WANDER_NEEDLE), "{explored}");
+        after_named(&hook, "code_explore", "graph").await;
         for _ in 0..7 {
-            let out = after_named(&hook, "grep", "x").await;
-            assert!(!out.contains(WANDER_NEEDLE), "{out}");
+            after_named(&hook, "grep", "x").await;
         }
-        let nudged = after_named(&hook, "grep", "x").await;
-        assert!(nudged.contains(WANDER_NEEDLE), "{nudged}");
+        let mut before = vec![Message::user("u")];
+        hook.pre_request(&mut before, &dummy_turn_ctx()).await;
+        assert_eq!(before.len(), 1, "7 calls after reset must not nudge yet");
+
+        after_named(&hook, "grep", "x").await;
+        let mut after = vec![Message::user("u")];
+        hook.pre_request(&mut after, &dummy_turn_ctx()).await;
+        assert_eq!(after.len(), 2);
+        assert!(after[1].text.contains(WANDER_NEEDLE));
         hook.session_end(&Conversation::default()).await;
     }
 }

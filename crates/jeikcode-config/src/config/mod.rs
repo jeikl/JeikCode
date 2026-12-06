@@ -361,7 +361,7 @@ impl McpSessionConfig {
 impl Default for ToolTimeoutsConfig {
     fn default() -> Self {
         Self {
-            search_secs: 72,
+            search_secs: 20,
             web_connect_secs: 12,
             web_request_secs: 72,
             mcp_secs: 180,
@@ -436,15 +436,15 @@ pub struct ToolOutputConfig {
 }
 
 fn default_tool_output_max_bytes() -> Option<usize> {
-    Some(65536)
+    None
 }
 
 fn default_tool_output_terminal_max_bytes() -> Option<usize> {
-    Some(24576)
+    None
 }
 
 fn default_no_fold_tools() -> Vec<String> {
-    ["code_explore", "web_fetch", "web_search"]
+    ["code_explore", "web_search"]
         .into_iter()
         .map(str::to_string)
         .collect()
@@ -454,7 +454,7 @@ fn default_auto_update_interval_mins() -> u64 {
     30
 }
 
-pub const DEFAULT_COMPACT_THRESHOLD: f64 = 0.9;
+pub const DEFAULT_COMPACT_THRESHOLD: f64 = 0.88;
 pub const MIN_COMPACT_THRESHOLD: f64 = 0.1;
 pub const MIN_COMPACT_MAX_TOKENS: u32 = 8_000;
 
@@ -484,8 +484,8 @@ pub fn sanitize_compact_max_tokens(tokens: u32) -> Option<u32> {
 impl Default for ToolOutputConfig {
     fn default() -> Self {
         Self {
-            max_bytes: Some(65536),
-            terminal_max_bytes: Some(24576),
+            max_bytes: None,
+            terminal_max_bytes: None,
             no_fold_tools: default_no_fold_tools(),
         }
     }
@@ -3993,7 +3993,7 @@ context_window = 131072
     #[test]
     fn tool_timeouts_config_defaults_and_parses() {
         let defaulted: Config = toml::from_str("").unwrap();
-        assert_eq!(defaulted.tools.timeouts.search_secs, 72);
+        assert_eq!(defaulted.tools.timeouts.search_secs, 20);
         assert_eq!(defaulted.tools.timeouts.web_connect_secs, 12);
         assert_eq!(defaulted.tools.timeouts.web_request_secs, 72);
         assert_eq!(defaulted.tools.timeouts.mcp_secs, 180);

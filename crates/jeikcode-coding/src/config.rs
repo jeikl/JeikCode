@@ -828,7 +828,7 @@ impl CodingAgentConfig {
             jeikcode_capabilities::compaction::StubCompaction::default(),
             Some(summary_provider),
         );
-        if eff < 1.0 && eff < jeikcode_capabilities::compaction::AUTO_DRAIN_UTILIZATION {
+        if eff > 0.0 && eff <= 1.0 {
             strategy = strategy.with_auto_drain_utilization(eff);
         }
         strategy
@@ -915,16 +915,16 @@ mod tests {
     fn effective_compact_threshold_honors_stricter_token_cap_or_percentage() {
         let mut cfg = CodingAgentConfig::new("k", "https://x/v1", "m", "/tmp");
         cfg.context_window = 1_000_000;
-        assert!((cfg.effective_compact_threshold() - 0.9).abs() < 1e-6);
+        assert!((cfg.effective_compact_threshold() - 0.88).abs() < 1e-6);
 
         // 350K on 1M model (watermark 980K) → 350_000 / 980_000 ≈ 0.3571
         cfg.compact_max_tokens = Some(350_000);
         let eff_1m = cfg.effective_compact_threshold();
         assert!((eff_1m - (350_000.0 / 980_000.0)).abs() < 1e-5);
 
-        // Switching to a 128K model (watermark 108K): 90% (~97.2K) is stricter than 350K
+        // Switching to a 128K model (watermark 108K): 88% (~95.0K) is stricter than 350K
         cfg.context_window = 128_000;
-        assert!((cfg.effective_compact_threshold() - 0.9).abs() < 1e-6);
+        assert!((cfg.effective_compact_threshold() - 0.88).abs() < 1e-6);
 
         // Explicit 50% beats 700K cap on 1M model
         cfg.context_window = 1_000_000;
@@ -1349,6 +1349,11 @@ mod tests {
             used_tokens: 350_000,
             utilization: eff,
             sacred_floor: 2,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(eff),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
         };
         assert!(
             strategy.will_summarize(&view),

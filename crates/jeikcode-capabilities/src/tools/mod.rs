@@ -89,7 +89,8 @@ pub use glob::GlobTool;
 pub use grep::GrepTool;
 pub use jeikcode_config_guide::{JeikcodeConfigGuideTool, JeikcodeConfigTool};
 pub use output_artifact::{
-    artifact_id, ArtifactMiddleware, ArtifactStore, ARTIFACT_TRUNCATION_MARKER_PREFIX,
+    adaptive_tool_output_budgets, artifact_id, AdaptiveToolOutputBudgets, ArtifactMiddleware,
+    ArtifactStore, ARTIFACT_TRUNCATION_MARKER_PREFIX, BATCH_SOFT_BUDGET_BYTES,
     TERMINAL_THRESHOLD_BYTES, THRESHOLD_BYTES,
 };
 pub use read::ReadFileTool;
@@ -169,7 +170,7 @@ pub fn register_coding_tools_with_vision_and_bash_state(
     reg.register(Arc::new(LongBashKeywordActionsTool::with_runtime_state(
         Arc::clone(&bash_runtime),
     )));
-    reg.register(Arc::new(GrepTool));
+    reg.register(Arc::new(GrepTool::new()));
     reg.register(Arc::new(GlobTool));
     reg.register(Arc::new(JeikcodeConfigTool::new()));
     // Gate on JEIKCODE_TODO env var (0/false/off → skip; anything else or absent → register).
@@ -414,7 +415,261 @@ pub(crate) fn coerce_eol(s: &str, eol: &str) -> String {
 
 /// Directories that must never be descended into: VCS/agent metadata and
 /// internal state. These are not a user-toggleable noise filter.
-pub(crate) const HARD_SKIP_DIRS: &[&str] = &[".git", ".jeikcode", ".claude"];
+pub(crate) const HARD_SKIP_DIRS: &[&str] = &[".git", ".jeikcode", ".jeik", ".claude"];
+
+/// 工作区内/外文件遍历硬顶（N5③）：防止超大目录树无界扫盘。
+pub(crate) const MAX_WALK_ENTRIES_IN_WORKSPACE: usize = 100_000;
+pub(crate) const MAX_WALK_ENTRIES_OUTSIDE: usize = 50_000;
+
+/// 顺路敏感角标最多收集路径数（零额外 I/O，防布尔侧信道）。
+const MAX_SKIPPED_SENSITIVE_COLLECT: usize = 5;
+
+/// 单次遍历结果汇报（早停原因 + 顺路跳过的敏感路径列表）。
+#[derive(Debug, Default, Clone)]
+pub(crate) struct WalkReport {
+    pub hit_entry_cap: bool,
+    pub max_entries: usize,
+    pub cancelled: bool,
+    pub skipped_sensitive: Vec<PathBuf>,
+}
+
+/// 分层搜索超时（C6）：工作区内默认 20s，工作区外默认 10s；
+/// 若用户在 `[tools.timeouts] search_secs` 显式覆盖为非默认值，则优先尊重用户配置。
+pub(crate) fn effective_search_timeout_secs(root: &Path, working_dir: &Path) -> u64 {
+    let configured = tool_timeouts().search_secs;
+    let default_secs = jeikcode_config::config::ToolTimeoutsConfig::default().search_secs;
+    if root.starts_with(working_dir) {
+        configured
+    } else if configured == default_secs {
+        10
+    } else {
+        configured
+    }
+}
+
+/// 将路径规范化为可跨平台精确比对的键（去 `\\?\`、统一 `/`、去末尾 `/`；Windows 小写）。
+fn normalize_mega_root_key(path: &Path) -> String {
+    let norm = crate::pathnorm::canonicalize(path)
+        .unwrap_or_else(|_| crate::pathnorm::lexical_normalize(path));
+    let raw = norm.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    let mut s = stripped.replace('\\', "/");
+    if cfg!(windows) {
+        s = s.to_ascii_lowercase();
+        // 保留盘符根如 "c:/"，其余去掉末尾 '/'
+        if s.len() > 3 && s.ends_with('/') {
+            while s.len() > 3 && s.ends_with('/') {
+                s.pop();
+            }
+        } else if s.len() == 2 && s.as_bytes()[1] == b':' {
+            s.push('/');
+        }
+    } else if s.len() > 1 {
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+    }
+    s
+}
+
+/// 防线 3（N5①④）：严格精确匹配（`==`，严禁 `starts_with`！）检测 `root` 是否为 OS 级巨型根，
+/// 且始终跳过 `root == working_dir`。兄弟项目目录、`$TEMP`、`~/Downloads`、`.jeikcode` 等子目录 100% 放行。
+pub(crate) fn is_os_mega_root(root: &Path, working_dir: &Path) -> bool {
+    let root_key = normalize_mega_root_key(root);
+    let wd_key = normalize_mega_root_key(working_dir);
+    if root_key == wd_key {
+        return false;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // 任意盘符根（如 `c:/`, `d:/`, `e:/`）
+        let bytes = root_key.as_bytes();
+        if bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/'
+        {
+            return true;
+        }
+        // 任意盘符下的 `*:/users`
+        if bytes.len() == 8
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && &root_key[2..] == "/users"
+        {
+            return true;
+        }
+        if matches!(
+            root_key.as_str(),
+            "c:/windows" | "c:/program files" | "c:/program files (x86)" | "c:/programdata"
+        ) {
+            return true;
+        }
+        for env_key in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+            if let Ok(val) = std::env::var(env_key) {
+                if !val.trim().is_empty() && normalize_mega_root_key(Path::new(&val)) == root_key {
+                    return true;
+                }
+            }
+        }
+        if let Some(home) = crate::pathutil::home_dir() {
+            if normalize_mega_root_key(&home) == root_key {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(
+            root_key.as_str(),
+            "/" | "/System"
+                | "/Library"
+                | "/Applications"
+                | "/usr"
+                | "/var"
+                | "/etc"
+                | "/opt"
+                | "/Users"
+        ) {
+            return true;
+        }
+        if let Some(home) = crate::pathutil::home_dir() {
+            if normalize_mega_root_key(&home) == root_key
+                || normalize_mega_root_key(&home.join("Library")) == root_key
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if matches!(
+            root_key.as_str(),
+            "/" | "/var" | "/etc" | "/opt" | "/proc" | "/sys" | "/dev" | "/home" | "/root"
+        ) {
+            return true;
+        }
+        if let Some(home) = crate::pathutil::home_dir() {
+            if normalize_mega_root_key(&home) == root_key {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 巨型根 1ms 软降级：返回第一层子目录/文件清单（最多 30 条）与缩窄引导。
+pub(crate) fn mega_root_downgrade_listing(root: &Path, tool_name: &str, pattern: &str) -> String {
+    const MAX_ENTRIES: usize = 30;
+    let display_root = crate::pathnorm::to_display(root);
+    let mut items: Vec<(bool, String)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            items.push((is_dir, name));
+        }
+    }
+    items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    });
+    let total = items.len();
+    let mut lines: Vec<String> = items
+        .iter()
+        .take(MAX_ENTRIES)
+        .map(|(is_dir, name)| {
+            if *is_dir {
+                format!("  {name}/")
+            } else {
+                format!("  {name}")
+            }
+        })
+        .collect();
+    if total > MAX_ENTRIES {
+        lines.push(format!("  ... (+{} more entries)", total - MAX_ENTRIES));
+    }
+    let listing = if lines.is_empty() {
+        "  (unable to list directory entries)".to_string()
+    } else {
+        lines.join("\n")
+    };
+    format!(
+        "[{tool_name}: blocked unbounded recursive scan on OS mega-root `{display_root}` (pattern `{pattern}`). \
+         Top-level entries ({shown} of {total}):]\n{listing}\n\n\
+         Next: target a specific subdirectory in `path` (e.g. a project folder, `$TMPDIR`, `~/Downloads`, or `~/.jeikcode/...`), \
+         use `read(path=\"{display_root}\")` to browse one level, or use `bash` for disk-usage summaries.",
+        shown = total.min(MAX_ENTRIES),
+    )
+}
+
+/// 防线 2（N5②）：`HARD_SKIP_DIRS` 冲突 0ms 快纠偏。
+/// 当 `pattern` 显式指向 `.jeikcode/`、`.git/`、`.jeik/`、`.claude/` 而 `root` 本身并不在该目录内时，
+/// 立即提示改写到 `path` 参数（避免全树白扫 0 条）。
+pub(crate) fn check_hard_skip_pattern_conflict(
+    pattern: &str,
+    root: &Path,
+    tool_name: &str,
+) -> Option<String> {
+    let norm_pat = pattern.replace('\\', "/");
+    let root_has = |dir: &str| {
+        root.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case(dir))
+        })
+    };
+    for &skip_dir in HARD_SKIP_DIRS {
+        if root_has(skip_dir) {
+            continue;
+        }
+        let seg_hit = norm_pat
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case(skip_dir));
+        if seg_hit {
+            let extra = if skip_dir == ".jeikcode" {
+                let data_dir = jeikcode_config::config::Config::default_path()
+                    .parent()
+                    .map(crate::pathnorm::to_display)
+                    .unwrap_or_else(|| "~/.jeikcode".to_string());
+                format!(
+                    " Note: global JeikCode data lives at `{data_dir}` (you can pass `path=\"{data_dir}/...\"` or `path=\"~/.jeikcode/...\"` directly)."
+                )
+            } else {
+                String::new()
+            };
+            return Some(format!(
+                "[{tool_name}: `{skip_dir}` is in HARD_SKIP_DIRS and is not descended into from a parent root. \
+                 Pass `{skip_dir}` directly in `path` instead of inside `pattern` (e.g. `path=\"{skip_dir}\"`).{extra}]"
+            ));
+        }
+    }
+    None
+}
+
+/// 格式化顺路敏感角标（零额外 I/O 收集，无论是否命中非敏感文件均统一附 1 行）。
+pub(crate) fn format_skipped_sensitive_badge(skipped: &[PathBuf], base: &Path) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = skipped
+        .iter()
+        .take(MAX_SKIPPED_SENSITIVE_COLLECT)
+        .map(|p| crate::pathnorm::to_display(p.strip_prefix(base).unwrap_or(p)))
+        .collect();
+    Some(format!(
+        "[Skipped sensitive paths (not searched): {}]",
+        items.join(", ")
+    ))
+}
 
 /// High-volume, low-signal directories. Skipped by default; `include_ignored`
 /// opens them for an explicit "search everything non-sensitive" request.
@@ -482,6 +737,8 @@ fn apply_skip_dirs(
     include_logs: bool,
     policy: Option<std::sync::Arc<crate::ignore_policy::IgnorePolicy>>,
     include_sensitive: bool,
+    skipped_sensitive: Option<Arc<std::sync::Mutex<Vec<PathBuf>>>>,
+    skipped_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) {
     builder.filter_entry(move |e| {
         // The root entry being searched (depth 0) must never be pruned by name,
@@ -491,10 +748,26 @@ fn apply_skip_dirs(
         }
         // The policy is rooted at the WORKSPACE, not the search subdirectory.
         // This is what makes `grep path=src` honor `<workspace>/.jeikcode/*`.
-        if let Some(policy) = policy.as_ref() {
-            if !include_sensitive && policy.is_sensitive(e.path()) {
-                return false;
+        let is_sensitive = !include_sensitive
+            && (policy.as_ref().is_some_and(|p| p.is_sensitive(e.path()))
+                || sensitive_path::path_is_sensitive(e.path()));
+        if is_sensitive {
+            // 顺路敏感角标：零额外 I/O，仅收集最多 5 个路径，绝不读敏感文件内容。
+            if let (Some(buf), Some(cnt)) = (&skipped_sensitive, &skipped_count) {
+                if cnt.load(std::sync::atomic::Ordering::Relaxed) < MAX_SKIPPED_SENSITIVE_COLLECT {
+                    if let Ok(mut guard) = buf.lock() {
+                        if guard.len() < MAX_SKIPPED_SENSITIVE_COLLECT
+                            && !guard.iter().any(|p| p == e.path())
+                        {
+                            guard.push(e.path().to_path_buf());
+                            cnt.store(guard.len(), std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
             }
+            return false;
+        }
+        if let Some(policy) = policy.as_ref() {
             if !include_ignored && policy.is_noise_ignored(e.path()) {
                 return false;
             }
@@ -502,7 +775,7 @@ fn apply_skip_dirs(
         if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             if let Some(name) = e.file_name().to_str() {
                 if is_upload_store_dir(name) {
-                    return true;
+                    return false; // `.jeikcode_store` 仅显式指向或零命中兜底时触达
                 }
                 if is_hard_skip_dir(name) {
                     return false;
@@ -532,18 +805,28 @@ fn gitignore_off_walk(root: &Path) -> WalkBuilder {
     builder
 }
 
-/// Search-visibility-aware project walk that still visits `.jeikcode_store`.
-///
-/// Search tools intentionally do **not** apply `.gitignore` / `.ignore`: VCS
-/// ignore rules describe what should be committed, not what the user may ask
-/// us to search. The curated `.codegraphignore` / `.codegraignore` noise rules
-/// are the single search-visibility authority; `include_ignored` bypasses the
-/// non-sensitive build/cache/dependency layers, `include_logs` opens `LOG_DIRS`
-/// independently, and `include_sensitive` is an approval-gated switch for credentials.
-///
-/// `hidden` selects whether dotfiles are visited. The upload store is always
-/// walked with hidden+ignore off so pasted attachments remain findable after
-/// they are gitignored. `visit` returns `false` to stop early (deadline / cap).
+/// 检查 `root` 本身是否位于某个 `.gitignore` 规则所忽略的路径下（用于支持显式 `path="ignored_dir"` 自动穿透）。
+fn root_is_gitignored(root: &Path, policy_root: &Path) -> bool {
+    if !root.starts_with(policy_root) || root == policy_root {
+        return false;
+    }
+    let gitignore_path = policy_root.join(".gitignore");
+    if !gitignore_path.is_file() {
+        return false;
+    }
+    let mut gb = ignore::gitignore::GitignoreBuilder::new(policy_root);
+    if gb.add(&gitignore_path).is_some() {
+        return false;
+    }
+    let Ok(matcher) = gb.build() else {
+        return false;
+    };
+    let rel = root.strip_prefix(policy_root).unwrap_or(root);
+    matcher
+        .matched_path_or_any_parents(rel, root.is_dir())
+        .is_ignore()
+}
+
 pub(crate) fn for_each_project_entry(
     root: &Path,
     policy_root: &Path,
@@ -551,10 +834,53 @@ pub(crate) fn for_each_project_entry(
     include_ignored: bool,
     include_logs: bool,
     include_sensitive: bool,
-    mut visit: impl FnMut(&ignore::DirEntry) -> bool,
+    visit: impl FnMut(&ignore::DirEntry) -> bool,
 ) {
+    let _ = for_each_project_entry_with_options(
+        root,
+        policy_root,
+        hidden,
+        include_ignored,
+        include_logs,
+        include_sensitive,
+        None,
+        visit,
+    );
+}
+
+/// 三层搜索可见性遍历（F4 + F5 + N4 + N5③）：
+/// 1. 隐私层不变：`.codegraphignore.graph` + `is_hard_sensitive_path` 永远拦截，并顺路零开销收集最多 5 个路径；
+/// 2. 噪音层恢复 `.gitignore` + `.codegraphignore`；显式指向忽略目录（`path=".jeik"` / `path="logs"` / gitignored 目录）或 `include_ignored=true` 自动穿透；
+/// 3. 工作区外严禁调用 `load_deep`（直接 `IgnorePolicy::load`，0 递归）；
+/// 4. 贯通 `cancel` 取消令牌（每 128 步轮询）与 `MAX_WALK_ENTRIES` 硬上限（工作区内 100K / 工作区外 50K）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_project_entry_with_options(
+    root: &Path,
+    policy_root: &Path,
+    hidden: bool,
+    include_ignored: bool,
+    include_logs: bool,
+    include_sensitive: bool,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    mut visit: impl FnMut(&ignore::DirEntry) -> bool,
+) -> WalkReport {
+    let in_workspace = root.starts_with(policy_root);
+    let max_entries = if in_workspace {
+        MAX_WALK_ENTRIES_IN_WORKSPACE
+    } else {
+        MAX_WALK_ENTRIES_OUTSIDE
+    };
+    let mut report = WalkReport {
+        hit_entry_cap: false,
+        max_entries,
+        cancelled: false,
+        skipped_sensitive: Vec::new(),
+    };
+    let skipped_sensitive = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let skipped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut seen = HashSet::<PathBuf>::new();
     let mut stopped = false;
+    let mut total_visited = 0usize;
 
     let mut run = |mut builder: WalkBuilder,
                    scan_ignored: bool,
@@ -570,18 +896,28 @@ pub(crate) fn for_each_project_entry(
             scan_logs,
             policy,
             scan_sensitive,
+            Some(Arc::clone(&skipped_sensitive)),
+            Some(Arc::clone(&skipped_count)),
         );
         let mut loop_count = 0usize;
         for entry in builder.build().flatten() {
             if !seen.insert(entry.path().to_path_buf()) {
                 continue;
             }
-            // 协作式让步：每遍历 128 个条目主动让出当前线程时间片，
-            // 避免在数万乃至数十万大项目中紧密密集调用系统调用（NTFS/VFS 遍历）霸占内核 I/O 调度，
-            // 确保异地远程访问时的并发网络通信、sshd 终端回显与 HTTP 请求平滑顺畅。
+            total_visited += 1;
+            if total_visited > max_entries {
+                report.hit_entry_cap = true;
+                stopped = true;
+                return;
+            }
             loop_count += 1;
             if loop_count >= 128 {
                 loop_count = 0;
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    report.cancelled = true;
+                    stopped = true;
+                    return;
+                }
                 std::thread::yield_now();
             }
             if !visit(&entry) {
@@ -594,44 +930,43 @@ pub(crate) fn for_each_project_entry(
     let in_store = path_in_upload_store(root);
     if in_store {
         run(gitignore_off_walk(root), true, true, None, true);
-        return;
+        return report;
     }
 
-    // A scoped search (`grep path=src`) must still use the workspace-level
-    // `.jeikcode` / global policy. Only an explicitly outside-workspace root falls
-    // back to itself, so project rules never leak onto an unrelated tree.
-    let policy_base = if root.starts_with(policy_root) {
-        policy_root
+    // F4 修复：仅当搜索根位于工作区内时调用带限时的 `load_deep_with_cancel`，
+    // 工作区外一律走轻量 `IgnorePolicy::load`（0 递归，彻底消除 `C:\Users` 100s+ 卡死）。
+    let policy = if in_workspace {
+        Arc::new(crate::ignore_policy::IgnorePolicy::load_deep_with_cancel(
+            policy_root,
+            cancel,
+        ))
     } else {
-        root
+        Arc::new(crate::ignore_policy::IgnorePolicy::load(root))
     };
-    let policy = Arc::new(crate::ignore_policy::IgnorePolicy::load_deep(policy_base));
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        report.cancelled = true;
+        return report;
+    }
 
-    // If the caller explicitly targeted a directory inside or under a skip-listed path
-    // (e.g. `node_modules/@lobehub/icons` or `target/doc`), disable the codegraph
-    // ignore list so the explicitly requested directory can actually be searched.
-    // Descendants (depth > 0) still adhere to `apply_skip_dirs` to prevent noise explosion.
+    // 显式指向忽略目录（`target` / `logs` / `.jeik` / `.gitignore` 规则命中的目录等）时自动穿透噪音层，
+    // 隐私敏感层仍受独立门禁保护。
     let root_in_skip_dir = root
         .components()
-        .any(|c| c.as_os_str().to_str().map(is_skip_dir).unwrap_or(false));
-    // An explicit search rooted inside a default skip dir (e.g. `path=target/doc`)
-    // must still work. This also relaxes policy noise rules for that explicit root;
-    // sensitive rules remain gated separately.
+        .any(|c| c.as_os_str().to_str().map(is_skip_dir).unwrap_or(false))
+        || root_is_gitignored(root, policy_root)
+        || (root != policy_root && policy.is_noise_ignored(root));
     let allow_noise = include_ignored || root_in_skip_dir;
 
     let mut main = WalkBuilder::new(root);
-    // Search visibility is NOT VCS visibility: `.gitignore`, `.ignore`,
-    // `.git/info/exclude` and the global gitignore must never hide a file from
-    // an explicit search. Only the curated search ignore list applies.
+    // N4 噪音层恢复 `.gitignore` + `.codegraphignore`：
+    // - 默认遵循仓库 `.gitignore` / `.git/info/exclude`（滤掉 `.jeik/` 等私仓垃圾）；
+    // - `include_ignored=true` 或显式指向忽略目录时关闭 `.gitignore` 穿透。
     main.hidden(hidden)
-        .git_ignore(false)
+        .git_ignore(!allow_noise)
         .git_global(false)
-        .git_exclude(false)
-        .ignore(false);
-    // Sensitive and noise rules are enforced by the shared policy filter below.
-    // Do NOT add them as WalkBuilder ignore files: WalkBuilder would prune a path
-    // before policy could apply a project/nested `!` re-include, and its patterns
-    // are relative to the search root rather than the workspace root.
+        .git_exclude(!allow_noise)
+        .ignore(false)
+        .parents(!allow_noise);
     run(
         main,
         allow_noise,
@@ -640,9 +975,33 @@ pub(crate) fn for_each_project_entry(
         include_sensitive,
     );
 
+    if let Ok(guard) = skipped_sensitive.lock() {
+        report.skipped_sensitive = guard.clone();
+    }
+    report
+}
+
+/// 零命中兜底时按需遍历 `<root>/.jeikcode_store`（N4②：普通有命中搜索不再无谓扫描附件目录）。
+pub(crate) fn for_each_upload_store_entry(
+    root: &Path,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    mut visit: impl FnMut(&ignore::DirEntry) -> bool,
+) {
     let store = root.join(USER_UPLOAD_STORE_DIR);
-    if store.is_dir() {
-        run(gitignore_off_walk(&store), true, true, None, true);
+    if !store.is_dir() {
+        return;
+    }
+    let mut builder = gitignore_off_walk(&store);
+    apply_skip_dirs(&mut builder, true, true, None, true, None, None);
+    let mut count = 0usize;
+    for entry in builder.build().flatten() {
+        count += 1;
+        if count % 128 == 0 && cancel.is_some_and(|c| c.is_cancelled()) {
+            break;
+        }
+        if !visit(&entry) {
+            break;
+        }
     }
 }
 
@@ -681,12 +1040,27 @@ pub(crate) fn search_visibility_hint(
     if path_in_upload_store(root) {
         return hint;
     }
-    let policy_base = if root.starts_with(policy_root) {
-        policy_root
+    let in_workspace = root.starts_with(policy_root);
+    let policy = if in_workspace {
+        crate::ignore_policy::IgnorePolicy::load_deep(policy_root)
     } else {
-        root
+        crate::ignore_policy::IgnorePolicy::load(root)
     };
-    let policy = crate::ignore_policy::IgnorePolicy::load_deep(policy_base);
+    // N4③：零命中提示同时检查 `.gitignore` 规则隐藏的文件，引导 `include_ignored=true`。
+    let gitignore_matcher = {
+        let base = if in_workspace { policy_root } else { root };
+        let gi_file = base.join(".gitignore");
+        if gi_file.is_file() {
+            let mut gb = ignore::gitignore::GitignoreBuilder::new(base);
+            if gb.add(&gi_file).is_none() {
+                gb.build().ok().map(|m| (base.to_path_buf(), gi_file, m))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
 
     let deadline = Instant::now() + Duration::from_millis(400);
     let mut builder = WalkBuilder::new(root);
@@ -697,7 +1071,7 @@ pub(crate) fn search_visibility_hint(
         .git_exclude(false)
         .ignore(false);
     // Scan everything non-hard so ignored/sensitive candidates are discoverable.
-    apply_skip_dirs(&mut builder, true, true, None, true);
+    apply_skip_dirs(&mut builder, true, true, None, true, None, None);
 
     for entry in builder.build().flatten() {
         if Instant::now() >= deadline {
@@ -739,11 +1113,22 @@ pub(crate) fn search_visibility_hint(
             }
             continue;
         }
-        if policy.is_noise_ignored(path) && hint.noise.len() < 5 && matches_noise(path) {
+        let gitignored = gitignore_matcher.as_ref().is_some_and(|(base, _, m)| {
+            let rel = path.strip_prefix(base).unwrap_or(path);
+            m.matched_path_or_any_parents(rel, false).is_ignore()
+        });
+        if (policy.is_noise_ignored(path) || gitignored)
+            && hint.noise.len() < 5
+            && matches_noise(path)
+        {
             if hint.noise_source.is_none() {
-                hint.noise_source = policy
-                    .explain(path, crate::ignore_policy::VisibilityProfile::Search)
-                    .map(|(_, source)| source);
+                hint.noise_source = if policy.is_noise_ignored(path) {
+                    policy
+                        .explain(path, crate::ignore_policy::VisibilityProfile::Search)
+                        .map(|(_, source)| source)
+                } else {
+                    gitignore_matcher.as_ref().map(|(_, f, _)| f.clone())
+                };
             }
             hint.noise.push(path.to_path_buf());
         }

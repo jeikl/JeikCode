@@ -1658,6 +1658,7 @@ impl SessionManager {
         let mut convo = Conversation {
             messages: inflight.snapshot.messages,
             cache_epoch: inflight.snapshot.cache_epoch,
+            compaction_baseline_tokens: inflight.snapshot.compaction_baseline_tokens,
         };
         let has_pending = self
             .load_pending_permission(lease.id())
@@ -1668,6 +1669,7 @@ impl SessionManager {
         }
         loaded.snapshot.messages = convo.messages;
         loaded.snapshot.cache_epoch = convo.cache_epoch;
+        loaded.snapshot.compaction_baseline_tokens = convo.compaction_baseline_tokens;
         loaded.snapshot.turn_counter = inflight.snapshot.turn_counter;
         loaded.snapshot.request_counter = inflight.snapshot.request_counter;
         Ok((loaded, None))

@@ -19,14 +19,15 @@
 //! prefix repeatedly. Below the trigger threshold nothing is stubbed at all → short
 //! sessions stay full-fidelity and purely append-only (perfect cache).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use jeikcode_kernel::message::{
-    CompactTrigger, CompactionPlan, CompactionStrategy, CompactionView, Message, Role,
+    complete_turn_starts, estimate_history_tokens, CompactTrigger, CompactionPlan, CompactionStage,
+    CompactionStrategy, CompactionView, Message, Role,
 };
 use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
 use jeikcode_kernel::stream::StreamEvent;
@@ -39,26 +40,64 @@ use crate::tools::read::is_file_read_tool;
 /// Mirrors core's `MIN_COLLAPSE_SIZE`.
 pub const MIN_COLLAPSE_SIZE: usize = 500;
 
+/// 常规 Tier-1 轻量脱脂默认保护的最近完整 Turn 数量（含 Steer 归并）。
+pub const DEFAULT_KEEP_RECENT_TURNS: usize = 3;
+
+/// 冷缓存免费清门槛：距上一条助手消息闲置 >= 5 分钟（300_000 ms），上游 KV 缓存已自然失效。
+pub const COLD_CACHE_IDLE_MS: u64 = 5 * 60 * 1000;
+
+/// 冷缓存免费清最低净收益门槛（tokens）。
+pub const COLD_CACHE_MIN_SAVINGS_TOKENS: usize = 4_000;
+
+/// 热脉冲锁 1：默认水位系数 `0.45 * W` 与绝对封顶 `250K` tokens。
+const HOT_PULSE_UTILIZATION_FRACTION: f32 = 0.45;
+const HOT_PULSE_MAX_TOKEN_MARK: usize = 250_000;
+/// 用户手动下调大压缩线时，一级线按 `二级 * 0.6` 同步下调，严禁与二级线重合。
+const HOT_PULSE_TIER2_SCALE: f32 = 0.6;
+
+/// 热脉冲锁 2：3 轮外净可省最低门槛 `max(16K tokens, used * 15%)`。
+const HOT_PULSE_MIN_SAVINGS_TOKENS: usize = 16_000;
+const HOT_PULSE_MIN_SAVINGS_RATIO: f32 = 0.15;
+
+/// 热脉冲锁 3：距上次脉冲至少隔开 3 个新掉出热窗的完整 Turn（防连折抖动）。
+const HOT_PULSE_MIN_COOLDOWN_TURNS: usize = 3;
+
+/// 热脉冲锁 4：距上次已提交压缩边界的上下文净增量系数 `0.18 * W`、封顶 `150K` tokens，
+/// 并按 `二级阈值 * 0.25 * W` 与自定大压缩线保持等比联动。
+const HOT_PULSE_DELTA_FRACTION: f32 = 0.18;
+const HOT_PULSE_MAX_DELTA_TOKENS: usize = 150_000;
+const HOT_PULSE_DELTA_TIER2_SCALE: f32 = 0.25;
+
+/// Tier-1.5 工程降级达标比例：收窄至仅保当前 Turn 后，若估算压回 `< Tier2 * 0.85`（约 `0.75 * W`），
+/// 跳过昂贵的 LLM 锚定摘要。
+const TIER15_SUFFICIENCY_RATIO: f32 = 0.85;
+
+/// 历史工具产图清空后的占位说明（与 `is_compact_stub` 共同维持幂等）。
+const CLEARED_IMAGES_STUB: &str =
+    "[Tool images cleared from history; re-read original file if needed]";
+
+/// 历史过时独立 `<system-reminder>` 折叠占位。
+const COMPACTED_REMINDER_STUB: &str = "[system-reminder compacted]";
+
 /// Cache-friendly stub compaction (port of core's `collapse_committed` /
 /// `compact_old_tool_results_in_place`).
 pub struct StubCompaction {
-    /// Keep this many most-recent turns FULL (`1` = only the active turn). A "turn"
-    /// starts at a real user message or an autonomous `/goal` turn.
+    /// 保护最近多少个完整 Turn 原样不动（默认 3）。
     keep_recent_turns: usize,
-    /// Never stub file-read results — compacting them makes the model "falsely
-    /// confident" and re-edit the same file (core's 5–7 atomgr finding); keeping them
-    /// preserves line-number context for edit mode. Matches BOTH the canonical `read`
-    /// name and the legacy `read_file` alias (see [`is_file_read_tool`]: comparing a
-    /// literal silently drops the exemption on every rename).
+    /// 仅豁免活跃编辑文件（最近 `keep_recent_turns` 轮内修改过的文件）的最新一次 `read`，
+    /// 其余冷 `read` 与 `artifact://` 回读均原地折叠为可回读存根。
     exempt_read_file: bool,
+    /// 绑定当前会话的 `ArtifactStore`（接入 `ArtifactWatchdog` 清洁工体系；单条存根不打 `.pin`）。
+    archive: Option<Arc<ArtifactStore>>,
 }
 
 impl Default for StubCompaction {
-    /// The normal-path policy from core: keep only the active turn full, exempt file reads.
+    /// 常规默认策略：保护最近 3 个完整 Turn，豁免活跃编辑文件的最新一次 `read`。
     fn default() -> Self {
         Self {
-            keep_recent_turns: 1,
+            keep_recent_turns: DEFAULT_KEEP_RECENT_TURNS,
             exempt_read_file: true,
+            archive: None,
         }
     }
 }
@@ -68,7 +107,40 @@ impl StubCompaction {
         Self {
             keep_recent_turns,
             exempt_read_file,
+            archive: None,
         }
+    }
+
+    /// 绑定会话 `ArtifactStore`，使 Tier-1/1.5 折叠瞬间懒落盘生成 `artifact_id`（不打 `.pin`）。
+    pub fn with_archive(mut self, store: Arc<ArtifactStore>) -> Self {
+        self.archive = Some(store);
+        self
+    }
+
+    fn plan_in_range(
+        &self,
+        msgs: &[Message],
+        floor: usize,
+        boundary: usize,
+        min_bytes: usize,
+        exempt_active_reads: bool,
+        clear_all_old_images: bool,
+        persist_artifacts: bool,
+    ) -> TierRewriteResult {
+        build_tier_rewrites(
+            msgs,
+            floor,
+            boundary,
+            min_bytes,
+            exempt_active_reads,
+            clear_all_old_images,
+            if persist_artifacts {
+                self.archive.as_deref()
+            } else {
+                None
+            },
+            self.archive.is_some(),
+        )
     }
 }
 
@@ -80,30 +152,36 @@ impl CompactionStrategy for StubCompaction {
         if boundary <= view.sacred_floor {
             return CompactionPlan::noop(); // nothing older than the kept window
         }
-        let rewrites = stub_rewrites(
+        let res = self.plan_in_range(
             msgs,
             view.sacred_floor,
             boundary,
             MIN_COLLAPSE_SIZE,
             self.exempt_read_file,
+            false,
+            true,
         );
-        if rewrites.is_empty() {
+        if res.rewrites.is_empty() && res.clear_images.is_empty() {
             return CompactionPlan::noop();
         }
-        // Pure in-place stubbing: no drain, no summary, no resume note.
+        // Pure in-place stubbing + image clearing: no drain, no summary, no resume note.
         CompactionPlan {
             drain_from: 0,
             drain_to: 0,
             summary: None,
-            rewrites,
+            rewrites: res.rewrites,
+            clear_images: res.clear_images,
             resume_note: None,
         }
     }
 }
 
-/// 判定文本是否已是 `build_compact_stub` 生成的折叠摘要，避免多轮触发时套娃重折。
+/// 判定文本是否已是 `build_compact_stub` / 冷 `read` 存根 / 清理占位生成的折叠摘要，避免多轮套娃重折。
 fn is_compact_stub(text: &str) -> bool {
     let t = text.trim();
+    if t == CLEARED_IMAGES_STUB || t == COMPACTED_REMINDER_STUB {
+        return true;
+    }
     if !(t.starts_with('[') && t.ends_with(']')) {
         return false;
     }
@@ -113,38 +191,306 @@ fn is_compact_stub(text: &str) -> bool {
     (t.contains(" ok: ") || t.contains(" FAILED: "))
         && (t.ends_with(
             " | full output compacted from history; re-run the original tool if you need every row]",
-        ) || (t.contains(" | artifact=") && t.ends_with(") to read more]")))
+        ) || t.ends_with(" | compacted; re-read if needed]")
+            || (t.contains(" | artifact=") && t.ends_with(") to read more]"))
+            || (t.contains(" | artifact=") && t.ends_with(") to inspect snapshot]")))
 }
 
-/// 统一扫描 `[from, to)` 内的工具结果并生成幂等折叠改写（只折大于 `min_bytes`、尚未折叠且确实变短的条目）。
-fn stub_rewrites(
+/// 判定一条消息是否已带有任意 Tier-1 脉冲产物（用于无状态推导距上次脉冲的完整 Turn 间隔）。
+fn has_tier1_pulse_artifact(m: &Message) -> bool {
+    is_compact_stub(m.text.trim())
+}
+
+#[derive(Clone, Debug)]
+struct ToolCallMeta {
+    name: String,
+    path: Option<String>,
+    offset: Option<usize>,
+}
+
+fn is_file_edit_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "edit"
+            | "edit_file"
+            | "write"
+            | "write_file"
+            | "patch"
+            | "apply_patch"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    )
+}
+
+/// 跨平台路径归一化键：统一 `/`、去 Windows `\\?\` 前缀、去前导 `./`，Windows 下大小写不敏感。
+fn normalize_path_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed);
+    let mut norm = stripped.replace('\\', "/");
+    while let Some(rest) = norm.strip_prefix("./") {
+        norm = rest.to_string();
+    }
+    while norm.len() > 1 && norm.ends_with('/') {
+        norm.pop();
+    }
+    if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+/// 从 assistant 的 `tool_calls` 中解析每个 call_id 的工具名与关键路径/行号参数（零硬编码假设）。
+fn collect_tool_call_meta(msgs: &[Message]) -> HashMap<String, ToolCallMeta> {
+    let mut map = HashMap::new();
+    for m in msgs {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        for tc in &m.tool_calls {
+            let parsed = serde_json::from_str::<serde_json::Value>(&tc.arguments).ok();
+            let path = parsed.as_ref().and_then(|v| {
+                v.get("path")
+                    .or_else(|| v.get("file_path"))
+                    .or_else(|| v.get("target_file"))
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string)
+            });
+            let offset = parsed
+                .as_ref()
+                .and_then(|v| v.get("offset").and_then(|n| n.as_u64()))
+                .map(|n| n as usize);
+            map.insert(
+                tc.id.clone(),
+                ToolCallMeta {
+                    name: tc.name.clone(),
+                    path,
+                    offset,
+                },
+            );
+        }
+    }
+    map
+}
+
+/// 收集处于热保护窗口 `[hot_from..]` 内被修改过的活跃文件，并找出每个活跃文件在整段历史中
+/// 最新一次成功且非 `artifact://` 的 `read` 结果消息索引（作为仅有的冷区 read 豁免集合）。
+fn active_edited_latest_read_indices(
+    msgs: &[Message],
+    hot_from: usize,
+    meta_map: &HashMap<String, ToolCallMeta>,
+) -> HashSet<usize> {
+    let mut active_files: HashSet<String> = HashSet::new();
+    for m in msgs.iter().skip(hot_from) {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        for tc in &m.tool_calls {
+            if !is_file_edit_tool(&tc.name) {
+                continue;
+            }
+            if let Some(path) = meta_map.get(&tc.id).and_then(|meta| meta.path.as_deref()) {
+                if !path.starts_with("artifact://") {
+                    active_files.insert(normalize_path_key(path));
+                }
+            }
+        }
+    }
+    if active_files.is_empty() {
+        return HashSet::new();
+    }
+    let mut latest_by_file: HashMap<String, usize> = HashMap::new();
+    for (i, m) in msgs.iter().enumerate() {
+        if m.role != Role::Tool || m.is_error {
+            continue;
+        }
+        let Some(meta) = m.tool_call_id.as_deref().and_then(|id| meta_map.get(id)) else {
+            continue;
+        };
+        if !is_file_read_tool(&meta.name) {
+            continue;
+        }
+        let Some(path) = meta.path.as_deref() else {
+            continue;
+        };
+        if path.starts_with("artifact://") {
+            continue;
+        }
+        let key = normalize_path_key(path);
+        if active_files.contains(&key) {
+            latest_by_file.insert(key, i);
+        }
+    }
+    latest_by_file.into_values().collect()
+}
+
+/// 构造冷 `read`（本地文件）的紧凑 1 行双句柄存根：
+/// 有 `artifact_id` 时同时给出原路径行号（读最新代码）+ `artifact://<id>`（历史回放快照）。
+fn build_cold_read_stub(
+    path: Option<&str>,
+    offset: Option<usize>,
+    output: &str,
+    success: bool,
+    artifact_id: Option<&str>,
+) -> String {
+    let status = if success { "ok" } else { "FAILED" };
+    let display_path = path.unwrap_or("(file)");
+    let line_count = output.lines().count().max(1);
+    let start_line = offset.unwrap_or(1).max(1);
+    let end_line = start_line.saturating_add(line_count.saturating_sub(1));
+    let kb = (output.len() + 512) / 1024;
+    let size_label = if kb >= 1 {
+        format!("{kb}KB")
+    } else {
+        format!("{}B", output.len())
+    };
+    if let Some(id) = artifact_id {
+        format!(
+            "[read {status}: {display_path} lines {start_line}-{end_line} ({size_label}) | artifact={id} | re-read file or read(path=\"artifact://{id}\") to inspect snapshot]"
+        )
+    } else {
+        format!(
+            "[read {status}: {display_path} lines {start_line}-{end_line} ({size_label}) | compacted; re-read if needed]"
+        )
+    }
+}
+
+struct TierRewriteResult {
+    rewrites: Vec<(usize, String)>,
+    clear_images: Vec<usize>,
+    /// 预计释放的文本字节 + 图片折算 token（用于无副作用预检估算）。
+    estimated_saved_tokens: usize,
+}
+
+/// 统一扫描 `[from, to)` 内需要原地脱脂的条目：
+/// - 非 `read` 工具结果（优先复用原 `artifact_id`，否则懒落盘写入 `ArtifactStore` 不打 `.pin`）；
+/// - `artifact://` 回读（永不豁免，直接复用原 `artifact_id` 不套娃）；
+/// - 本地 `read` 结果（仅豁免活跃编辑文件的最新一次 `read`，其余冷 `read` 双句柄懒落盘）；
+/// - 历史工具产图（`clear_images`，若 `clear_all_old_images` 则连普通历史旧图一并清空）；
+/// - 历史过时独立 `<system-reminder>` 搭车剥离（0 额外 KV 缓存失效）。
+#[allow(clippy::too_many_arguments)]
+fn build_tier_rewrites(
     msgs: &[Message],
     from: usize,
     to: usize,
     min_bytes: usize,
-    exempt_read_file: bool,
-) -> Vec<(usize, String)> {
-    let id_to_tool = call_id_to_tool(msgs);
-    let mut out = Vec::new();
+    exempt_active_reads: bool,
+    clear_all_old_images: bool,
+    store: Option<&ArtifactStore>,
+    has_store_for_estimate: bool,
+) -> TierRewriteResult {
+    let meta_map = collect_tool_call_meta(msgs);
+    let exempt_read_indices = if exempt_active_reads {
+        active_edited_latest_read_indices(msgs, to, &meta_map)
+    } else {
+        HashSet::new()
+    };
+
+    let mut rewrites = Vec::new();
+    let mut clear_images = Vec::new();
+    let mut saved_text_bytes: usize = 0;
+    let mut cleared_image_count: usize = 0;
+
     for (i, m) in msgs.iter().enumerate().take(to).skip(from) {
+        // 1. 历史旧图片清理（保护 sacred_floor：循环起点已为 `from >= floor`）
+        if !m.images.is_empty() && (m.synthetic || clear_all_old_images) {
+            clear_images.push(i);
+            cleared_image_count += m.images.len();
+            if m.synthetic && m.text != CLEARED_IMAGES_STUB {
+                let before = m.text.len();
+                let after = CLEARED_IMAGES_STUB.len();
+                saved_text_bytes = saved_text_bytes.saturating_add(before.saturating_sub(after));
+                rewrites.push((i, CLEARED_IMAGES_STUB.to_string()));
+            }
+            continue;
+        }
+
+        // 2. 历史已完结轮次中独立的过时 `<system-reminder>` 搭车剥离（绝不碰 anchor 摘要）
+        if m.role == Role::User
+            && m.synthetic
+            && !m.autonomous_turn
+            && !is_anchor_message(m)
+            && m.text.len() > 256
+        {
+            let trimmed = m.text.trim();
+            if trimmed.starts_with("<system-reminder>") && trimmed.ends_with("</system-reminder>") {
+                saved_text_bytes = saved_text_bytes
+                    .saturating_add(m.text.len().saturating_sub(COMPACTED_REMINDER_STUB.len()));
+                rewrites.push((i, COMPACTED_REMINDER_STUB.to_string()));
+                continue;
+            }
+        }
+
+        // 3. 工具结果原地折叠
         if m.role != Role::Tool || m.text.len() <= min_bytes || is_compact_stub(&m.text) {
             continue;
         }
-        let tool = m
-            .tool_call_id
-            .as_deref()
-            .and_then(|id| id_to_tool.get(id))
-            .map(String::as_str)
-            .unwrap_or("tool");
-        if exempt_read_file && is_file_read_tool(tool) {
+        let meta = m.tool_call_id.as_deref().and_then(|id| meta_map.get(id));
+        let tool = meta.map(|mt| mt.name.as_str()).unwrap_or("tool");
+        let is_read = is_file_read_tool(tool);
+        let read_path = meta.and_then(|mt| mt.path.as_deref());
+        let is_artifact_read = is_read
+            && (read_path.is_some_and(|p| p.starts_with("artifact://"))
+                || m.text.starts_with("[artifact://")
+                || extract_artifact_id(&m.text).is_some()
+                    && read_path.is_none()
+                    && m.text.contains("artifact://"));
+
+        if is_read && !is_artifact_read && exempt_read_indices.contains(&i) {
             continue;
         }
-        let stub = build_compact_stub(tool, &m.text, !m.is_error);
+
+        let stub = if is_read && !is_artifact_read {
+            // 本地冷 read：有 store 时懒存快照（不打 .pin）并给出双句柄，无 store 时给重读存根。
+            let artifact_id = if let Some(s) = store {
+                s.put(m.text.as_bytes()).ok()
+            } else if has_store_for_estimate {
+                Some("0000000000000000".to_string())
+            } else {
+                None
+            };
+            build_cold_read_stub(
+                read_path,
+                meta.and_then(|mt| mt.offset),
+                &m.text,
+                !m.is_error,
+                artifact_id.as_deref(),
+            )
+        } else {
+            // 非 read 或 artifact:// 回读：优先复用原 artifact_id（不套娃），无则懒落盘（不打 .pin）。
+            let existing_id =
+                extract_artifact_id(&m.text).or_else(|| read_path.and_then(extract_artifact_id));
+            let resolved_id = match existing_id {
+                Some(id) => Some(id),
+                None => {
+                    if let Some(s) = store {
+                        s.put(m.text.as_bytes()).ok()
+                    } else if has_store_for_estimate {
+                        Some("0000000000000000".to_string())
+                    } else {
+                        None
+                    }
+                }
+            };
+            build_compact_stub_with_artifact(tool, &m.text, !m.is_error, resolved_id.as_deref())
+        };
+
         if stub.len() < m.text.len() {
-            out.push((i, stub));
+            saved_text_bytes =
+                saved_text_bytes.saturating_add(m.text.len().saturating_sub(stub.len()));
+            rewrites.push((i, stub));
         }
     }
-    out
+
+    let estimated_saved_tokens = (saved_text_bytes / 4).saturating_add(cleared_image_count * 1_600);
+    TierRewriteResult {
+        rewrites,
+        clear_images,
+        estimated_saved_tokens,
+    }
 }
 
 /// Tool results below this size are left alone under OVERFLOW (smaller than the normal
@@ -156,20 +502,10 @@ const AGGRESSIVE_STUB_MIN: usize = 256;
 /// truncation idempotent (a re-run skips an already-truncated message).
 const TRUNCATE_MARKER: &str = "\n[truncated: showing ";
 
-/// Utilization high-water mark at which the AUTO task-boundary trigger escalates
-/// from the cache-friendly stub-only policy to a real drain+summarize (the same
-/// plan as a manual `/compact`). Below it, Auto only folds old tool results — cheap
-/// and prompt-cache-preserving. At/above it, gentle stubbing is no longer enough to
-/// keep context in check, so Auto summarizes old turns (accepting the one-time
-/// cache-prefix rewrite) instead of letting context climb until overflow. Auto only
-/// fires at all once `compact_threshold` (default 0.9) is crossed; this is the
-/// SECOND, higher gate that decides stub-vs-summarize.
-///
-/// Set BELOW 0.80 on purpose: models (esp. GLM/DeepSeek) start telling the user
-/// to "开启新对话 / start a new conversation" once they perceive context as full
-/// (~80%). Draining+summarizing a bit earlier keeps real usage down BEFORE that
-/// nag zone, so the automatic compaction — not the user — manages context.
-pub const AUTO_DRAIN_UTILIZATION: f32 = 0.78;
+/// Utilization high-water mark at which the AUTO trigger escalates to Tier-1.5 / Tier-2
+/// (default `0.88 * W`). Tier-1 lightweight lossless stubbing operates independently below
+/// this line at complete turn boundaries so `StubCompaction` is always active.
+pub const AUTO_DRAIN_UTILIZATION: f32 = 0.88;
 
 /// Ratio of `recent_keep` budget to lowered `auto_drain_utilization` so proactive
 /// drains (e.g., 350K on 1M) still trim older turns instead of being blocked by a
@@ -304,16 +640,212 @@ impl OverflowCompaction {
     }
 
     /// Attach the session's artifact store so drained history stays recoverable through
-    /// `read(path="artifact://<id>")`.
+    /// `read(path="artifact://<id>")`, and propagate the SAME store into inner [`StubCompaction`]
+    /// so Tier-1 / Tier-1.5 stubs lazily persist unpinned snapshots into the watchdog lifecycle.
     pub fn with_archive(mut self, store: Arc<ArtifactStore>) -> Self {
+        self.inner = self.inner.with_archive(Arc::clone(&store));
         self.archive = Some(store);
         self
     }
 
-    /// Aggressive stub of every tool result in `[from, to)` over `AGGRESSIVE_STUB_MIN`
-    /// (no read_file exemption). Monotonic: an already-stubbed result is left alone.
-    fn aggressive_stub_rewrites(msgs: &[Message], from: usize, to: usize) -> Vec<(usize, String)> {
-        stub_rewrites(msgs, from, to, AGGRESSIVE_STUB_MIN, false)
+    /// 激进折叠 `[from, to)` 内超过 `AGGRESSIVE_STUB_MIN` 的工具结果（不豁免 read，并清理旧图）。
+    fn aggressive_stub_rewrites(
+        &self,
+        msgs: &[Message],
+        from: usize,
+        to: usize,
+        persist_artifacts: bool,
+    ) -> TierRewriteResult {
+        self.inner.plan_in_range(
+            msgs,
+            from,
+            to,
+            AGGRESSIVE_STUB_MIN,
+            false,
+            true,
+            persist_artifacts,
+        )
+    }
+
+    /// 计算当前视图实际生效的大压缩线（Tier-1.5 / Tier-2 触发利用率）。
+    fn effective_tier2_utilization(&self, view: &CompactionView<'_>) -> f32 {
+        view.compact_threshold
+            .filter(|t| t.is_finite() && *t > 0.0)
+            .map(|t| t.min(1.0))
+            .unwrap_or(self.auto_drain_utilization)
+            .min(self.auto_drain_utilization)
+    }
+
+    /// 计算 Tier-1 热脉冲水位（tokens）：`min(0.45 * W, 250K)`，并在用户下调大压缩线时按
+    /// `二级 * 0.6` 同步下调，确保轻重两道水位始终独立分离、永不重合。
+    fn tier1_hot_token_mark(&self, view: &CompactionView<'_>) -> usize {
+        let w = view.ctx_window as f64;
+        if w <= 0.0 {
+            return usize::MAX;
+        }
+        let tier2 = self.effective_tier2_utilization(view) as f64;
+        let default_mark =
+            ((w * HOT_PULSE_UTILIZATION_FRACTION as f64) as usize).min(HOT_PULSE_MAX_TOKEN_MARK);
+        let proportional_cap = (w * (tier2 * HOT_PULSE_TIER2_SCALE as f64)) as usize;
+        default_mark.min(proportional_cap).max(1)
+    }
+
+    /// 计算 Tier-1 热脉冲锁 4 上下文净增量门槛（tokens）：`min(0.18 * W, 150K)`，
+    /// 并随 `二级 * 0.25 * W` 缩放（中小窗口约 23K~46K，1M 大窗口封顶 150K）。
+    fn tier1_hot_delta_mark(&self, view: &CompactionView<'_>) -> usize {
+        let w = view.ctx_window as f64;
+        if w <= 0.0 {
+            return usize::MAX;
+        }
+        let tier2 = self.effective_tier2_utilization(view) as f64;
+        let default_delta =
+            ((w * HOT_PULSE_DELTA_FRACTION as f64) as usize).min(HOT_PULSE_MAX_DELTA_TOKENS);
+        let proportional_cap = (w * (tier2 * HOT_PULSE_DELTA_TIER2_SCALE as f64)) as usize;
+        default_delta.min(proportional_cap).max(1)
+    }
+
+    /// 无副作用判定在完整 Turn 边界是否满足 Tier-1 轻量脱脂触发条件（冷缓存 5 分钟免费清 / 热脉冲四锁 AND）。
+    fn should_trigger_tier1(&self, view: &CompactionView<'_>) -> bool {
+        if !view.at_turn_boundary || view.ctx_window == 0 {
+            return false;
+        }
+        let msgs = view.messages;
+        let starts = complete_turn_starts(msgs);
+        let keep = self.inner.keep_recent_turns;
+        if starts.len() <= keep {
+            return false;
+        }
+        let cold_turn_count = starts.len() - keep;
+        let boundary = starts[cold_turn_count];
+        if boundary <= view.sacred_floor {
+            return false;
+        }
+        let sim = self.inner.plan_in_range(
+            msgs,
+            view.sacred_floor,
+            boundary,
+            MIN_COLLAPSE_SIZE,
+            self.inner.exempt_read_file,
+            false,
+            false,
+        );
+        if sim.rewrites.is_empty() && sim.clear_images.is_empty() {
+            return false;
+        }
+
+        // 触发路径 A：冷缓存（距上一条助手响应 >= 5 分钟）且 3 轮外净可省 >= 4K tokens。
+        if view.now_ms > 0 {
+            let last_ts = msgs
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant && !m.is_display_only() && m.created_at_ms > 0)
+                .map(|m| m.created_at_ms)
+                .unwrap_or(0);
+            if last_ts > 0
+                && view.now_ms.saturating_sub(last_ts) >= COLD_CACHE_IDLE_MS
+                && sim.estimated_saved_tokens >= COLD_CACHE_MIN_SAVINGS_TOKENS
+            {
+                return true;
+            }
+        }
+
+        // 触发路径 B：热缓存脉冲（严格四道 AND 锁，防频折及大窗口高位频繁破 KV 缓存）：
+        // 锁 1：当前使用量 >= Tier-1 水位（min(0.45 * W, 250K) 且 <= 二级 * 0.6）
+        let tier1_mark = self.tier1_hot_token_mark(view);
+        if (view.used_tokens as usize) < tier1_mark {
+            return false;
+        }
+        // 锁 2：3 轮外净可省 >= max(16K tokens, used * 15%)
+        let min_savings = HOT_PULSE_MIN_SAVINGS_TOKENS
+            .max(((view.used_tokens as f64) * HOT_PULSE_MIN_SAVINGS_RATIO as f64) as usize);
+        if sim.estimated_saved_tokens < min_savings {
+            return false;
+        }
+        // 锁 3：距上次脉冲 >= 3 个新掉出热窗的完整 Turn（无状态扫描 messages 推导）
+        let mut last_stubbed_turn: Option<usize> = None;
+        for turn_idx in 0..cold_turn_count {
+            let t_start = starts[turn_idx];
+            let t_end = starts[turn_idx + 1];
+            if msgs[t_start..t_end].iter().any(has_tier1_pulse_artifact) {
+                last_stubbed_turn = Some(turn_idx);
+            }
+        }
+        if let Some(last_idx) = last_stubbed_turn {
+            let new_cold_turns = cold_turn_count.saturating_sub(last_idx + 1);
+            if new_cold_turns < HOT_PULSE_MIN_COOLDOWN_TURNS {
+                return false;
+            }
+        }
+        // 锁 4：距上次已提交压缩边界的上下文净增量 >= min(0.18 * W, 150K)（任意大压缩重置基线）
+        let current_est = estimate_history_tokens(msgs) as usize;
+        let baseline_est = view
+            .compaction_baseline_tokens
+            .map(|b| b as usize)
+            .unwrap_or_else(|| {
+                let anchor_idx = msgs.iter().rposition(is_anchor_message);
+                if let Some(last_idx) = last_stubbed_turn {
+                    let after = starts[last_idx + 1].max(anchor_idx.map_or(0, |a| a + 1));
+                    estimate_history_tokens(&msgs[..after]) as usize
+                } else if let Some(a_idx) = anchor_idx {
+                    estimate_history_tokens(&msgs[..=a_idx]) as usize
+                } else {
+                    0
+                }
+            });
+        let delta_tokens = current_est.saturating_sub(baseline_est);
+        if delta_tokens < self.tier1_hot_delta_mark(view) {
+            return false;
+        }
+        true
+    }
+
+    /// 评估 Tier-1.5 工程降级：到达大压缩线时，先临时收窄保护至仅当前完整 Turn (#1)，
+    /// 对更早轮次做无 LLM 存根+清图；若能把估算使用量压回 `< Tier2 * 0.85` 则跳过 LLM 摘要。
+    fn tier15_engineering_fallback(
+        &self,
+        view: &CompactionView<'_>,
+        persist_artifacts: bool,
+    ) -> Option<CompactionPlan> {
+        if !view.allow_tier15_fallback || view.ctx_window == 0 || view.used_tokens == 0 {
+            return None;
+        }
+        let msgs = view.messages;
+        let floor = view.sacred_floor;
+        let boundary = active_turn_start(msgs, 1);
+        if boundary <= floor {
+            return None;
+        }
+        let res = self.inner.plan_in_range(
+            msgs,
+            floor,
+            boundary,
+            MIN_COLLAPSE_SIZE,
+            false,
+            true,
+            persist_artifacts,
+        );
+        if res.rewrites.is_empty() && res.clear_images.is_empty() {
+            return None;
+        }
+        let tier2_util = self.effective_tier2_utilization(view);
+        let target_tokens = ((view.ctx_window as f64)
+            * (tier2_util as f64)
+            * (TIER15_SUFFICIENCY_RATIO as f64)) as u32;
+        let projected_after = view
+            .used_tokens
+            .saturating_sub(res.estimated_saved_tokens.min(u32::MAX as usize) as u32);
+        if projected_after < target_tokens {
+            Some(CompactionPlan {
+                drain_from: 0,
+                drain_to: 0,
+                summary: None,
+                rewrites: res.rewrites,
+                clear_images: res.clear_images,
+                resume_note: None,
+            })
+        } else {
+            None
+        }
     }
 
     /// Hard-truncate any single message in `[from, len)` whose text exceeds `budget_chars`.
@@ -346,15 +878,16 @@ impl OverflowCompaction {
         let floor = view.sacred_floor;
         match attempt {
             0 => {
-                let rewrites = Self::aggressive_stub_rewrites(msgs, floor, msgs.len());
-                if rewrites.is_empty() {
+                let res = self.aggressive_stub_rewrites(msgs, floor, msgs.len(), true);
+                if res.rewrites.is_empty() && res.clear_images.is_empty() {
                     return CompactionPlan::noop();
                 }
                 CompactionPlan {
                     drain_from: 0,
                     drain_to: 0,
                     summary: None,
-                    rewrites,
+                    rewrites: res.rewrites,
+                    clear_images: res.clear_images,
                     resume_note: None,
                 }
             }
@@ -370,6 +903,7 @@ impl OverflowCompaction {
                     drain_to: 0,
                     summary: None,
                     rewrites,
+                    clear_images: Vec::new(),
                     resume_note: None,
                 }
             }
@@ -382,18 +916,19 @@ impl OverflowCompaction {
                 if drain_to <= floor {
                     return CompactionPlan::noop(); // nothing older than the active turn
                 }
-                let rewrites = Self::aggressive_stub_rewrites(msgs, drain_to, msgs.len());
+                let res = self.aggressive_stub_rewrites(msgs, drain_to, msgs.len(), true);
                 if !span_has_non_anchor(&msgs[floor..drain_to]) {
                     // Only a prior anchor is drainable — don't re-drain/summarize it; still
                     // apply the aggressive stub rewrites to the kept span.
-                    if rewrites.is_empty() {
+                    if res.rewrites.is_empty() && res.clear_images.is_empty() {
                         return CompactionPlan::noop();
                     }
                     return CompactionPlan {
                         drain_from: 0,
                         drain_to: 0,
                         summary: None,
-                        rewrites,
+                        rewrites: res.rewrites,
+                        clear_images: res.clear_images,
                         resume_note: None,
                     };
                 }
@@ -410,7 +945,8 @@ impl OverflowCompaction {
                     drain_from: floor,
                     drain_to,
                     summary,
-                    rewrites,
+                    rewrites: res.rewrites,
+                    clear_images: res.clear_images,
                     resume_note: None,
                 }
             }
@@ -453,10 +989,36 @@ impl OverflowCompaction {
         {
             Ok(s) => s,
             Err(_) => {
-                let mut plan = self.inner.plan(view).await;
+                // 摘要超时降级为保留当前 Turn (#1) 的温和存根，确保即使历史 <= 3 轮也能释放旧工具输出。
+                let boundary = active_turn_start(msgs, 1);
+                let mut plan = if boundary > floor {
+                    let res = self.inner.plan_in_range(
+                        msgs,
+                        floor,
+                        boundary,
+                        MIN_COLLAPSE_SIZE,
+                        self.inner.exempt_read_file,
+                        false,
+                        true,
+                    );
+                    if res.rewrites.is_empty() && res.clear_images.is_empty() {
+                        CompactionPlan::noop()
+                    } else {
+                        CompactionPlan {
+                            drain_from: 0,
+                            drain_to: 0,
+                            summary: None,
+                            rewrites: res.rewrites,
+                            clear_images: res.clear_images,
+                            resume_note: None,
+                        }
+                    }
+                } else {
+                    CompactionPlan::noop()
+                };
                 // Only annotate a plan that actually shrinks; adding a note to a noop plan
                 // would grow it and get (correctly) refused by the net-loss guard for nothing.
-                if !plan.rewrites.is_empty() {
+                if !plan.rewrites.is_empty() || !plan.clear_images.is_empty() {
                     plan.resume_note = Some(match plan.resume_note.take() {
                         Some(n) => format!("{n}\n{SUMMARY_TIMEOUT_NOTE}"),
                         None => SUMMARY_TIMEOUT_NOTE.to_string(),
@@ -470,6 +1032,7 @@ impl OverflowCompaction {
             drain_to,
             summary,
             rewrites: Vec::new(),
+            clear_images: Vec::new(),
             resume_note: None,
         }
     }
@@ -916,54 +1479,46 @@ impl CompactionStrategy for OverflowCompaction {
     async fn plan(&self, view: &CompactionView<'_>) -> CompactionPlan {
         match &view.trigger {
             CompactTrigger::Overflow { attempt } => self.overflow_plan(view, *attempt).await,
-            // Any user-typed `/compact` drains old turns into an LLM summary — matching v1,
-            // where plain `/compact` is a real summarize, not just tool-output stubbing. A
-            // non-empty focus only STEERS the summary; it no longer gates the drain.
             CompactTrigger::Manual { focus } => {
                 // Manual `/compact` keeps the historical 25% (capped) budget;
                 // only Auto uses the user's lowered threshold-scaled budget.
                 self.manual_plan(view, focus.as_deref(), recent_keep_budget(view.ctx_window))
                     .await
             }
-            // AUTO: cache-friendly stub at moderate pressure, but once utilization
-            // crosses `AUTO_DRAIN_UTILIZATION` the gentle stub can't keep context in
-            // check, so escalate to the SAME drain+summarize as `/compact` (falls back
-            // to the stub when there's nothing older than the active turn to drain).
-            // This is why auto-compaction now actually reduces context instead of only
-            // nibbling tool results — the prior behavior forced users to /compact by hand.
-            // The `auto_drain_would_help` guard prevents thrashing: if the bulk is the
-            // sacred-floor-protected first message / active turn (e.g. one over-window
-            // paste), summarizing the small drainable remainder can't cut pressure, so
-            // an LLM summary + cache-bust every turn would be pure waste — stay on stub.
-            CompactTrigger::Auto { .. }
-                if view.utilization >= self.auto_drain_utilization
-                    && auto_drain_would_help(
-                        view,
-                        self.auto_drain_utilization,
-                        self.keep_budget(view.ctx_window),
-                    ) =>
-            {
-                self.manual_plan(view, None, self.keep_budget(view.ctx_window))
-                    .await
+            CompactTrigger::Auto { .. } => {
+                let tier2_util = self.effective_tier2_utilization(view);
+                if view.utilization >= tier2_util {
+                    // 先尝试 Tier-1.5 工程降级（无 LLM 收窄至当前 Turn 抢救）；若压回 < Tier2 * 0.85 则跳过摘要。
+                    if let Some(fallback_plan) = self.tier15_engineering_fallback(view, true) {
+                        return fallback_plan;
+                    }
+                    // Tier-2 锚定 LLM 摘要 + 原文归档（.pin）+ 尾窗保活。
+                    if auto_drain_would_help(view, tier2_util, self.keep_budget(view.ctx_window)) {
+                        return self
+                            .manual_plan(view, None, self.keep_budget(view.ctx_window))
+                            .await;
+                    }
+                }
+                // 未达大压缩线（或无法排水）：仅在完整 Turn 边界且满足 Tier-1 双触发时执行轻量脱脂，
+                // 绝不在回合内破热缓存。
+                if self.should_trigger_tier1(view) {
+                    return self.inner.plan(view).await;
+                }
+                // 高水位但无法 drain 且不在 Tier-1 条件时，仅在任务边界退回温和存根，防止空转。
+                if view.at_turn_boundary && view.utilization >= tier2_util {
+                    return self.inner.plan(view).await;
+                }
+                CompactionPlan::noop()
             }
-            _ => self.inner.plan(view).await,
         }
     }
 
-    /// True only when `plan` will DRAIN old turns into a summary (the slow path) — for
-    /// a manual `/compact`, overflow tier 2, or an AUTO trigger that crossed
-    /// `self.auto_drain_utilization` AND whose drain would actually reduce pressure
-    /// (`auto_drain_would_help`). When there is nothing older than the kept window to
-    /// drain it falls back to the fast inner stub (drain ≤ floor) and is NOT announced.
-    /// Must predict with the SAME boundary each path actually uses: manual
-    /// `/compact` keeps the base recent-turn budget; Auto keeps the
-    /// threshold-scaled budget; the emergency overflow ladder keeps only the
-    /// active turn (`active_turn_start(1)`).
     fn will_summarize(&self, view: &CompactionView<'_>) -> bool {
+        self.classify_stage(view) == CompactionStage::Summarize
+    }
+
+    fn classify_stage(&self, view: &CompactionView<'_>) -> CompactionStage {
         let floor = view.sacred_floor;
-        // Mirror the plans' guard exactly: a summarize happens only when the drained span
-        // has NON-anchor content (draining a lone prior anchor falls back to the silent
-        // stub — announcing it would be a spurious "compacting…" banner).
         let drains = |drain_to: usize| {
             drain_to > floor && span_has_non_anchor(&view.messages[floor..drain_to])
         };
@@ -983,16 +1538,42 @@ impl CompactionStrategy for OverflowCompaction {
         };
         let overflow_drains = || drains(active_turn_start(view.messages, 1).max(floor));
         match &view.trigger {
-            CompactTrigger::Manual { .. } => proactive_drains(),
-            CompactTrigger::Overflow { attempt } => *attempt >= 2 && overflow_drains(),
+            CompactTrigger::Manual { .. } => {
+                if proactive_drains() {
+                    CompactionStage::Summarize
+                } else {
+                    CompactionStage::None
+                }
+            }
+            CompactTrigger::Overflow { attempt } => {
+                if *attempt >= 2 && overflow_drains() {
+                    CompactionStage::Summarize
+                } else {
+                    CompactionStage::None
+                }
+            }
             CompactTrigger::Auto { .. } => {
-                view.utilization >= self.auto_drain_utilization
-                    && auto_drains()
-                    && auto_drain_would_help(
-                        view,
-                        self.auto_drain_utilization,
-                        self.keep_budget(view.ctx_window),
-                    )
+                let tier2_util = self.effective_tier2_utilization(view);
+                if view.utilization >= tier2_util {
+                    if self.tier15_engineering_fallback(view, false).is_some() {
+                        return CompactionStage::EngineeringFallback;
+                    }
+                    if auto_drains()
+                        && auto_drain_would_help(
+                            view,
+                            tier2_util,
+                            self.keep_budget(view.ctx_window),
+                        )
+                    {
+                        return CompactionStage::Summarize;
+                    }
+                    return CompactionStage::None;
+                }
+                if self.should_trigger_tier1(view) {
+                    CompactionStage::Lightweight
+                } else {
+                    CompactionStage::None
+                }
             }
         }
     }
@@ -1047,34 +1628,15 @@ fn active_turn_start(msgs: &[Message], keep_recent_turns: usize) -> usize {
     if keep_recent_turns == 0 {
         return msgs.len();
     }
-    let starts: Vec<usize> = msgs
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.is_compaction_turn_start())
-        .map(|(i, _)| i)
-        .collect();
+    let starts = complete_turn_starts(msgs);
     if starts.len() <= keep_recent_turns {
         return 0; // not enough turns to have anything older than the kept window
     }
     starts[starts.len() - keep_recent_turns]
 }
 
-/// Drain boundary that keeps the most-recent WHOLE turns whose combined token
-/// estimate fits within `keep_budget_tokens` — but ALWAYS at least the active
-/// turn. Turn-aligned (a turn starts at a real user message or autonomous
-/// `/goal` turn) so a drain never splits a turn / orphans a tool call from its result.
-/// `msgs[..boundary]` is drained+summarized; `msgs[boundary..]` is kept verbatim.
-/// Clamped to `>= floor`. Replaces the old `active_turn_start(msgs, 1)` so a big
-/// context window retains proportionally more recent history (see
-/// `recent_keep_budget`); a single turn larger than the budget degrades to
-/// keeping just that active turn.
 fn recent_keep_boundary(msgs: &[Message], keep_budget_tokens: usize, floor: usize) -> usize {
-    let starts: Vec<usize> = msgs
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.is_compaction_turn_start())
-        .map(|(i, _)| i)
-        .collect();
+    let starts = complete_turn_starts(msgs);
     let Some(&active) = starts.last() else {
         return floor; // no real turns → nothing to keep-align on
     };
@@ -1101,21 +1663,6 @@ fn recent_keep_boundary(msgs: &[Message], keep_budget_tokens: usize, floor: usiz
     boundary.max(floor)
 }
 
-/// Map each tool-call id → the tool NAME the model used, harvested from the assistant
-/// messages' own `tool_calls` (zero hardcoded tool knowledge). Unknown ids default to
-/// `"tool"` at the call site.
-fn call_id_to_tool(msgs: &[Message]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for m in msgs {
-        if m.role == Role::Assistant {
-            for tc in &m.tool_calls {
-                map.insert(tc.id.clone(), tc.name.clone());
-            }
-        }
-    }
-    map
-}
-
 /// Recoverable stub for a compacted tool result.
 ///
 /// Prior format (`[tool ok: N lines, first: …]`) left the model with no way to
@@ -1130,11 +1677,22 @@ fn call_id_to_tool(msgs: &[Message]) -> HashMap<String, String> {
 /// When the original already carried an artifact marker, its id is preserved.
 /// For a bash result whose first line is `[elapsed: …]`, head/tail skip that banner.
 pub fn build_compact_stub(tool_name: &str, output: &str, success: bool) -> String {
+    build_compact_stub_with_artifact(tool_name, output, success, None)
+}
+
+fn build_compact_stub_with_artifact(
+    tool_name: &str,
+    output: &str,
+    success: bool,
+    fallback_artifact_id: Option<&str>,
+) -> String {
     if is_compact_stub(output) {
         return output.trim().to_string();
     }
     let line_count = output.lines().count();
     let status = if success { "ok" } else { "FAILED" };
+    let artifact_id =
+        extract_artifact_id(output).or_else(|| fallback_artifact_id.map(str::to_string));
 
     if tool_name == "task" {
         let trimmed = output.trim();
@@ -1145,7 +1703,7 @@ pub fn build_compact_stub(tool_name: &str, output: &str, success: bool) -> Strin
         if !receipts.is_empty() {
             let mut parts = vec![format!("task {status}: {line_count} lines")];
             parts.extend(receipts);
-            if let Some(id) = extract_artifact_id(output) {
+            if let Some(id) = artifact_id {
                 parts.push(format!("artifact={id}"));
                 parts.push(format!("read(path=\"artifact://{id}\") to read more"));
             }
@@ -1195,7 +1753,7 @@ pub fn build_compact_stub(tool_name: &str, output: &str, success: bool) -> Strin
     if !tail.is_empty() && tail != head {
         parts.push(format!("tail: {tail}"));
     }
-    if let Some(id) = extract_artifact_id(output) {
+    if let Some(id) = artifact_id {
         parts.push(format!("artifact={id}"));
         parts.push(format!("read(path=\"artifact://{id}\") to read more"));
     } else {
@@ -1234,6 +1792,7 @@ fn extract_artifact_id(output: &str) -> Option<String> {
     //   Full output saved as artifact ae50a6f1c4d2e3f5. To read more: fetch_output(artifact_id="…")
     // or the short form embedded by prior stubs: artifact=ae50a6f1c4d2e3f5
     const KEYS: &[&str] = &[
+        "artifact://",
         "artifact_id=\"",
         "artifact_id='",
         "as artifact ",
@@ -1297,6 +1856,11 @@ mod tests {
             used_tokens: 500,
             utilization: 0.5,
             sacred_floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(AUTO_DRAIN_UTILIZATION),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
         }
     }
 
@@ -1313,6 +1877,11 @@ mod tests {
             used_tokens: ctx_window,
             utilization: 1.0,
             sacred_floor: floor,
+            at_turn_boundary: false,
+            now_ms: 0,
+            compact_threshold: Some(AUTO_DRAIN_UTILIZATION),
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: None,
         }
     }
 
@@ -1330,6 +1899,11 @@ mod tests {
             used_tokens: 100,
             utilization: 0.0125,
             sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(AUTO_DRAIN_UTILIZATION),
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: None,
         }
     }
 
@@ -1467,26 +2041,57 @@ Dependencies verified.
 
     #[tokio::test]
     async fn stubs_old_keeps_active_exempts_read_file() {
-        // sys, user1, asst(calls bash+read_file), tool(bash big), tool(read_file big),
-        // user2 (active turn), asst(calls grep), tool(grep big)
+        // sys, user1, asst(calls bash+read_file on src/active.rs), tool(bash big), tool(read_file big),
+        // user2 (active turn, edits src/active.rs + calls grep), tool(edit), tool(grep big)
+        let read_call = Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "b1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+                ToolCall {
+                    id: "r1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"src/active.rs"}"#.into(),
+                },
+            ],
+        );
+        let edit_and_grep = Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "e1".into(),
+                    name: "edit".into(),
+                    arguments: r#"{"path":"src/active.rs"}"#.into(),
+                },
+                ToolCall {
+                    id: "g1".into(),
+                    name: "grep".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        );
         let msgs = vec![
             Message::system("persona"),
             Message::user("first"),
-            asst_call("b1", "bash").also(asst_call("r1", "read_file")),
+            read_call,
             Message::tool_result("b1", &big("bash out"), false),
             Message::tool_result("r1", &big("file contents"), false),
             Message::user("second"),
-            asst_call("g1", "grep"),
+            edit_and_grep,
+            Message::tool_result("e1", "ok", false),
             Message::tool_result("g1", &big("grep out"), false),
         ];
         let mut conv = Conversation::new();
         conv.messages = msgs;
         let floor = conv.sacred_floor();
 
-        let plan = StubCompaction::default()
+        let plan = StubCompaction::new(1, true)
             .plan(&view(&conv.messages, floor))
             .await;
-        // Only the OLD bash result is stubbed: read_file exempt, grep is in the active turn.
+        // 旧 bash 被折；活跃编辑文件 src/active.rs 的最新 read 被豁免；当前轮 grep 保留完整。
         let report = conv.apply_plan(plan, floor);
         assert!(report.committed, "a real reduction must commit");
         assert!(
@@ -1496,10 +2101,10 @@ Dependencies verified.
         );
         assert!(
             conv.messages[4].text.len() > MIN_COLLAPSE_SIZE,
-            "read_file exempt → still full"
+            "active edited file's latest read_file exempt → still full"
         );
         assert!(
-            conv.messages[7].text.len() > MIN_COLLAPSE_SIZE,
+            conv.messages[8].text.len() > MIN_COLLAPSE_SIZE,
             "active-turn grep → still full"
         );
     }
@@ -1519,7 +2124,7 @@ Dependencies verified.
         conv.messages = msgs;
         let floor = conv.sacred_floor();
 
-        let p1 = StubCompaction::default()
+        let p1 = StubCompaction::new(1, true)
             .plan(&view(&conv.messages, floor))
             .await;
         let r1 = conv.apply_plan(p1, floor);
@@ -1527,7 +2132,7 @@ Dependencies verified.
         let epoch = conv.cache_epoch;
 
         // Re-plan on the now-stubbed history → nothing left to stub → noop, no epoch bump.
-        let p2 = StubCompaction::default()
+        let p2 = StubCompaction::new(1, true)
             .plan(&view(&conv.messages, floor))
             .await;
         assert!(
@@ -1584,7 +2189,7 @@ Dependencies verified.
             "tier 0 must stub the read_file result under overflow"
         );
         assert!(
-            conv.messages[3].text.starts_with("[read_file "),
+            conv.messages[3].text.starts_with("[read "),
             "read_file stubbed: {:?}",
             conv.messages[3].text
         );
@@ -2084,6 +2689,11 @@ Dependencies verified.
             used_tokens: (1000.0 * utilization) as u32,
             utilization,
             sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: None,
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
         }
     }
 
@@ -2154,10 +2764,9 @@ Dependencies verified.
 
     /// At ~80% — the zone where models start nagging to "start a new conversation" —
     /// Auto must ESCALATE to a real drain+summary (AUTO_DRAIN_UTILIZATION < 0.80),
-    /// so context is reduced before the model panics. Regression guard for lowering
-    /// the drain gate below 0.80.
+    /// 默认大压缩水位已对齐至 0.88 * W：0.80 不触发重型 LLM 摘要，到达 0.88 后升级为 Tier-2。
     #[tokio::test]
-    async fn auto_at_eighty_percent_drains_before_the_nag_zone() {
+    async fn auto_at_eighty_eight_percent_drains_and_below_does_not_summarize() {
         let msgs = vec![
             Message::system("p"),
             Message::user("u1"),
@@ -2175,11 +2784,529 @@ Dependencies verified.
             StubCompaction::default(),
             Some(Arc::new(CannedSummaryProvider)),
         );
-        let v = auto_view(&conv.messages, floor, 0.8);
+        let v_below = auto_view(&conv.messages, floor, 0.80);
         assert!(
-            strat.will_summarize(&v),
-            "at ~80% auto must escalate to drain+summary, not just stub"
+            !strat.will_summarize(&v_below),
+            "at 0.80 auto must stay below 0.88 Tier-2 summary gate"
         );
+        let mut v_high = auto_view(&conv.messages, floor, 0.88);
+        v_high.allow_tier15_fallback = false;
+        assert!(
+            strat.will_summarize(&v_high),
+            "at 0.88 auto must escalate to Tier-2 drain+summary"
+        );
+    }
+
+    #[test]
+    fn complete_turn_merges_promoted_and_immediate_steers() {
+        let mut promoted_steer =
+            Message::user("[jeikcode-steer]\n<user-query>\nchange X\n</user-query>");
+        promoted_steer.is_steer = true;
+
+        // 1. 半截流式输出中断（内核写入 finish_reason="incomplete"）后立即发送普通文本
+        let mut incomplete_reply = Message::assistant("halfway answer", vec![]);
+        incomplete_reply.meta = Some(jeikcode_kernel::message::MessageMeta {
+            finish_reason: "incomplete".into(),
+            ..Default::default()
+        });
+
+        // 2. 工具执行中取消（backfill_cancelled_tool_results 写入 "(cancelled)"）后立即发送普通文本
+        let mut tool_call_cancelled = asst_call("c2", "bash");
+        tool_call_cancelled.meta = Some(jeikcode_kernel::message::MessageMeta {
+            finish_reason: "tool_calls".into(),
+            ..Default::default()
+        });
+
+        // 3. 工具刚返回但下一轮尚未吐字时被停（prev_asst finish_reason="tool_calls"）后立即发送
+        let mut tool_call_gap = asst_call("c3", "read");
+        tool_call_gap.meta = Some(jeikcode_kernel::message::MessageMeta {
+            finish_reason: "tool_calls".into(),
+            ..Default::default()
+        });
+
+        // 4. 上一轮已正常完成完整答复，随后从缓冲转出的 Post-stop Steer 应开启新 Turn
+        let mut finished_reply = Message::assistant("turn 3 done", vec![]);
+        finished_reply.meta = Some(jeikcode_kernel::message::MessageMeta {
+            finish_reason: "stop".into(),
+            ..Default::default()
+        });
+        let post_stop_steer =
+            Message::user("<user-query>\npost-stop\n</user-query>\n\n[jeikcode-steer]");
+
+        let msgs = vec![
+            Message::system("sys"),                                // 0
+            Message::user("turn 0"),                               // 1 (Turn 0)
+            asst_call("c1", "bash"),                               // 2
+            Message::tool_result("c1", "out1", false),             // 3
+            promoted_steer,                                        // 4 -> 并入 Turn 0
+            Message::assistant("turn 0 done", vec![]),             // 5
+            Message::user("turn 1"),                               // 6 (Turn 1)
+            incomplete_reply,                                      // 7
+            Message::user("immediate steer after incomplete"),     // 8 -> 并入 Turn 1
+            Message::assistant("turn 1 done", vec![]),             // 9
+            Message::user("turn 2"),                               // 10 (Turn 2)
+            tool_call_cancelled,                                   // 11
+            Message::tool_result("c2", "(cancelled)", true),       // 12
+            Message::user("immediate steer after cancelled tool"), // 13 -> 并入 Turn 2
+            Message::assistant("turn 2 done", vec![]),             // 14
+            Message::user("turn 3"),                               // 15 (Turn 3)
+            tool_call_gap,                                         // 16
+            Message::tool_result("c3", "file body", false),        // 17
+            Message::user("immediate steer right after tool"),     // 18 -> 并入 Turn 3
+            finished_reply,                                        // 19
+            post_stop_steer,                                       // 20 (Turn 4: Post-stop 转出)
+            Message::assistant("turn 4 done", vec![]),             // 21
+        ];
+        let starts = complete_turn_starts(&msgs);
+        assert_eq!(
+            starts,
+            vec![1, 6, 10, 15, 20],
+            "mid-turn steers & send-now after interrupt must merge, while post-stop leftover steer starts a new turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn tier1_cold_cache_and_three_lock_hot_pulse_anti_thrash() {
+        let big_tool = "Z".repeat(80_000); // ~20K tokens
+        let mut msgs = vec![Message::system("sys")];
+        for t in 1..=5 {
+            msgs.push(Message::user(format!("user turn {t}")));
+            msgs.push(asst_call(&format!("c{t}"), "bash"));
+            msgs.push(Message::tool_result(&format!("c{t}"), &big_tool, false));
+            let mut reply = Message::assistant(format!("done {t}"), vec![]);
+            reply.created_at_ms = 1_000_000;
+            msgs.push(reply);
+        }
+        let mut conv = Conversation {
+            messages: msgs,
+            cache_epoch: 0,
+            compaction_baseline_tokens: None,
+        };
+        let floor = conv.sacred_floor();
+        let strat = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(CannedSummaryProvider)),
+        );
+
+        // 1. 冷缓存（>= 5min）+ 3 轮外可省 >= 4K → 即使使用量低于 45% 也触发 Tier-1！
+        let cold_view = CompactionView {
+            messages: &conv.messages,
+            trigger: CompactTrigger::Auto { utilization: 0.25 },
+            ctx_window: 200_000,
+            used_tokens: 50_000,
+            utilization: 0.25,
+            sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 1_000_000 + COLD_CACHE_IDLE_MS + 1_000,
+            compact_threshold: Some(0.90), // 老用户 0.90 配置下 Tier-1 依然独立生效！
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: conv.compaction_baseline_tokens,
+        };
+        assert_eq!(
+            strat.classify_stage(&cold_view),
+            CompactionStage::Lightweight
+        );
+
+        // 2. 热脉冲（< 5min）：满足四锁 AND（水位 >= 90K、可省 >= max(16K, 15%)、首次脉冲无冷却限制、增量 >= 36K）
+        let hot_view = CompactionView {
+            messages: &conv.messages,
+            trigger: CompactTrigger::Auto { utilization: 0.50 },
+            ctx_window: 200_000,
+            used_tokens: 100_000,
+            utilization: 0.50,
+            sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 1_000_000 + 30_000,
+            compact_threshold: Some(0.90),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: conv.compaction_baseline_tokens,
+        };
+        assert_eq!(
+            strat.classify_stage(&hot_view),
+            CompactionStage::Lightweight
+        );
+        // 中回合（at_turn_boundary = false）严禁跑 Tier-1 破热缓存！
+        let mut midturn_view = hot_view;
+        midturn_view.at_turn_boundary = false;
+        assert_eq!(strat.classify_stage(&midturn_view), CompactionStage::None);
+
+        // 执行一次热脉冲，折叠热 3 轮外的 turn 1 & turn 2
+        let plan = strat
+            .plan(&CompactionView {
+                messages: &conv.messages,
+                trigger: CompactTrigger::Auto { utilization: 0.50 },
+                ctx_window: 200_000,
+                used_tokens: 100_000,
+                utilization: 0.50,
+                sacred_floor: floor,
+                at_turn_boundary: true,
+                now_ms: 1_000_000 + 30_000,
+                compact_threshold: Some(0.90),
+                allow_tier15_fallback: true,
+                compaction_baseline_tokens: conv.compaction_baseline_tokens,
+            })
+            .await;
+        assert!(conv.apply_plan(plan, floor).committed);
+        assert!(conv.compaction_baseline_tokens.is_some());
+
+        // 再新加 1 轮（turn 6，仅 1 个新冷轮 turn 3 掉出热窗 < 3）→ 冷却锁 3 阻止连折！
+        conv.messages.push(Message::user("user turn 6"));
+        conv.messages.push(asst_call("c6", "bash"));
+        conv.messages
+            .push(Message::tool_result("c6", &big_tool, false));
+        let mut r6 = Message::assistant("done 6", vec![]);
+        r6.created_at_ms = 1_060_000;
+        conv.messages.push(r6);
+        let after_1_turn = CompactionView {
+            messages: &conv.messages,
+            trigger: CompactTrigger::Auto { utilization: 0.50 },
+            ctx_window: 200_000,
+            used_tokens: 100_000,
+            utilization: 0.50,
+            sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 1_070_000,
+            compact_threshold: Some(0.88),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: conv.compaction_baseline_tokens,
+        };
+        assert_eq!(
+            strat.classify_stage(&after_1_turn),
+            CompactionStage::None,
+            "cooldown lock 3 must prevent thrashing on the very next turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn tier1_lock4_scales_by_window_caps_150k_on_1m_and_resets_on_drain() {
+        let strat = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(CannedSummaryProvider)),
+        );
+        let dummy = vec![Message::system("s"), Message::user("u")];
+        let mk = |w: u32| CompactionView {
+            messages: &dummy,
+            trigger: CompactTrigger::Auto { utilization: 0.5 },
+            ctx_window: w,
+            used_tokens: w / 2,
+            utilization: 0.5,
+            sacred_floor: 2,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(0.88),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
+        };
+        assert_eq!(strat.tier1_hot_delta_mark(&mk(128_000)), 23_040);
+        assert_eq!(strat.tier1_hot_delta_mark(&mk(200_000)), 36_000);
+        assert_eq!(strat.tier1_hot_delta_mark(&mk(256_000)), 46_080);
+        assert_eq!(strat.tier1_hot_delta_mark(&mk(1_000_000)), 150_000);
+
+        // 1M 窗口高位压测：Turn 1~2 含工具(~60K)，Turn 3~5 含大量保留文本(~255K)，总计 ~315K
+        let tool_30k = "T".repeat(120_000); // ~30K tokens
+        let text_85k = "A".repeat(340_000); // ~85K tokens
+        let mut msgs = vec![Message::system("sys")];
+        for t in 1..=2 {
+            msgs.push(Message::user(format!("turn {t}")));
+            msgs.push(asst_call(&format!("c{t}"), "bash"));
+            msgs.push(Message::tool_result(&format!("c{t}"), &tool_30k, false));
+            msgs.push(Message::assistant(format!("done {t}"), vec![]));
+        }
+        for t in 3..=5 {
+            msgs.push(Message::user(format!("turn {t}")));
+            msgs.push(Message::assistant(&text_85k, vec![]));
+        }
+        let mut conv = Conversation {
+            messages: msgs,
+            cache_epoch: 0,
+            compaction_baseline_tokens: None,
+        };
+        let floor = conv.sacred_floor();
+
+        // 首次 Tier-1 脉冲触发：折叠 Turn 1~2，基线刷新并仍高于 250K
+        let p1 = strat
+            .plan(&CompactionView {
+                messages: &conv.messages,
+                trigger: CompactTrigger::Auto { utilization: 0.32 },
+                ctx_window: 1_000_000,
+                used_tokens: 320_000,
+                utilization: 0.32,
+                sacred_floor: floor,
+                at_turn_boundary: true,
+                now_ms: 0,
+                compact_threshold: Some(0.88),
+                allow_tier15_fallback: true,
+                compaction_baseline_tokens: conv.compaction_baseline_tokens,
+            })
+            .await;
+        assert!(conv.apply_plan(p1, floor).committed);
+        let post_p1_base = conv.compaction_baseline_tokens.unwrap();
+        assert!(
+            post_p1_base > 250_000,
+            "baseline must persist above 250K, got {post_p1_base}"
+        );
+
+        // 往后新加 3 个小回合（每轮 20K 工具 = +60K < 150K）：
+        // 此时锁1(>=250K)、锁2(可省60K >= 15%*320K)、锁3(新冷3轮) 全都满足，但锁4(<150K) 必须拦截！
+        let tool_20k = "K".repeat(80_000);
+        for t in 6..=8 {
+            conv.messages.push(Message::user(format!("turn {t}")));
+            conv.messages.push(asst_call(&format!("c{t}"), "bash"));
+            conv.messages
+                .push(Message::tool_result(&format!("c{t}"), &tool_20k, false));
+            conv.messages
+                .push(Message::assistant(format!("done {t}"), vec![]));
+        }
+        let locked_view = CompactionView {
+            messages: &conv.messages,
+            trigger: CompactTrigger::Auto { utilization: 0.32 },
+            ctx_window: 1_000_000,
+            used_tokens: 320_000,
+            utilization: 0.32,
+            sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(0.88),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: conv.compaction_baseline_tokens,
+        };
+        assert_eq!(
+            strat.classify_stage(&locked_view),
+            CompactionStage::None,
+            "lock 4 must stop thrashing on 1M when delta < 150K even though used > 250K and 3 turns passed"
+        );
+
+        // 再追加一个 +100K 回合使总增量突破 150K（达到 ~160K），随后续 3 轮推进落入冷区后锁 4 放行触发热脉冲
+        let mut msgs_unlocked = conv.messages.clone();
+        msgs_unlocked.push(Message::user("turn 9"));
+        msgs_unlocked.push(asst_call("c9", "bash"));
+        msgs_unlocked.push(Message::tool_result("c9", &"M".repeat(400_000), false));
+        msgs_unlocked.push(Message::assistant("done 9", vec![]));
+        for t in 10..=12 {
+            msgs_unlocked.push(Message::user(format!("turn {t}")));
+            msgs_unlocked.push(Message::assistant(format!("done {t}"), vec![]));
+        }
+        let unlocked_view = CompactionView {
+            messages: &msgs_unlocked,
+            trigger: CompactTrigger::Auto { utilization: 0.42 },
+            ctx_window: 1_000_000,
+            used_tokens: 420_000,
+            utilization: 0.42,
+            sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(0.88),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: conv.compaction_baseline_tokens,
+        };
+        assert_eq!(
+            strat.classify_stage(&unlocked_view),
+            CompactionStage::Lightweight,
+            "once delta >= 150K on 1M, lock 4 opens and triggers Tier-1"
+        );
+
+        // 边界：若仍在 150K 以内执行大压缩（手动 /compact 或 Tier-2），会话基线必须立即重置为压缩后最新水位并随快照持久化
+        let pre_manual_est = estimate_history_tokens(&conv.messages);
+        let manual = strat
+            .plan(&CompactionView {
+                messages: &conv.messages,
+                trigger: CompactTrigger::Manual { focus: None },
+                ctx_window: 1_000_000,
+                used_tokens: 320_000,
+                utilization: 0.32,
+                sacred_floor: floor,
+                at_turn_boundary: true,
+                now_ms: 0,
+                compact_threshold: Some(0.88),
+                allow_tier15_fallback: false,
+                compaction_baseline_tokens: conv.compaction_baseline_tokens,
+            })
+            .await;
+        assert!(manual.summary.is_some());
+        assert!(conv.apply_plan(manual, floor).committed);
+        let reset_base = conv.compaction_baseline_tokens.unwrap();
+        let actual_post_est = estimate_history_tokens(&conv.messages);
+        assert_eq!(
+            reset_base, actual_post_est,
+            "baseline must reset exactly to post-compaction history estimate"
+        );
+        assert!(
+            reset_base < post_p1_base && reset_base < pre_manual_est,
+            "drain/summary inside 150K must drop baseline ({post_p1_base} / {pre_manual_est} -> {reset_base})"
+        );
+        let snap = jeikcode_kernel::message::SessionSnapshot::from_conversation(&conv);
+        let roundtrip: jeikcode_kernel::message::SessionSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+        assert_eq!(roundtrip.compaction_baseline_tokens, Some(reset_base));
+    }
+
+    #[tokio::test]
+    async fn tier15_skips_llm_when_sufficient_and_1m_tier2_strictly_at_088() {
+        let huge_tool = "T".repeat(600_000); // ~150K tokens each
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("turn 1"),
+            asst_call("c1", "bash"),
+            Message::tool_result("c1", &huge_tool, false),
+            Message::assistant("done 1", vec![]),
+            Message::user("turn 2"),
+            asst_call("c2", "bash"),
+            Message::tool_result("c2", &huge_tool, false),
+            Message::assistant("done 2", vec![]),
+            Message::user("turn 3 active"),
+            Message::assistant("working", vec![]),
+        ];
+        let floor = 2;
+        let strat = OverflowCompaction::new(
+            StubCompaction::default(),
+            Some(Arc::new(CannedSummaryProvider)),
+        );
+        // 1M 窗口 W = 980K, 0.88 * W ≈ 862_400；在 0.87 不触发大压缩
+        let below_088 = CompactionView {
+            messages: &msgs,
+            trigger: CompactTrigger::Auto { utilization: 0.87 },
+            ctx_window: 980_000,
+            used_tokens: 852_600,
+            utilization: 0.87,
+            sacred_floor: floor,
+            at_turn_boundary: false,
+            now_ms: 0,
+            compact_threshold: Some(0.88),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
+        };
+        assert_eq!(strat.classify_stage(&below_088), CompactionStage::None);
+
+        // 达 0.88 * W (862_400) 且第 1/2 轮可折掉 ~300K → 压回 ~562K < 0.88 * 0.85 * 980K (~733K) → Tier-1.5 跳过 LLM！
+        let at_088 = CompactionView {
+            messages: &msgs,
+            trigger: CompactTrigger::Auto { utilization: 0.88 },
+            ctx_window: 980_000,
+            used_tokens: 862_400,
+            utilization: 0.88,
+            sacred_floor: floor,
+            at_turn_boundary: false,
+            now_ms: 0,
+            compact_threshold: Some(0.88),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
+        };
+        assert_eq!(
+            strat.classify_stage(&at_088),
+            CompactionStage::EngineeringFallback
+        );
+        let p_t15 = strat.plan(&at_088).await;
+        assert!(p_t15.summary.is_none(), "Tier-1.5 must skip LLM summary");
+        assert!(!p_t15.rewrites.is_empty());
+
+        // 若同 Turn Tier-1.5 闩锁已置位（allow_tier15_fallback = false），直接平滑升级 Tier-2 锚定摘要！
+        let mut at_088_tier2 = at_088;
+        at_088_tier2.allow_tier15_fallback = false;
+        assert_eq!(
+            strat.classify_stage(&at_088_tier2),
+            CompactionStage::Summarize
+        );
+    }
+
+    #[tokio::test]
+    async fn stub_lazy_spills_unpinned_artifact_and_clears_old_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(dir.path()));
+        let strat = OverflowCompaction::new(StubCompaction::default(), None)
+            .with_archive(Arc::clone(&store));
+
+        let steer_body = format!(
+            "<user-query>\nplease fix auth bug\n</user-query>\n\n[jeikcode-steer]\n{}\n{}",
+            "Boilerplate instruction ".repeat(30),
+            "More template ".repeat(20)
+        );
+        let old_read_call = Message::assistant(
+            "",
+            vec![
+                ToolCall {
+                    id: "r_local".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"src/cold.rs","offset":10}"#.into(),
+                },
+                ToolCall {
+                    id: "r_art".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"artifact://abcdef0123456789"}"#.into(),
+                },
+            ],
+        );
+        let old_img_msg = Message::synthetic_user_with_images(
+            "[Images returned by the tool calls above are attached for you to view.]",
+            vec![jeikcode_kernel::message::ImageContent {
+                media_type: "image/png".into(),
+                data: "A".repeat(4096),
+            }],
+        );
+        let mut steer_msg = Message::user(steer_body);
+        steer_msg.is_steer = true;
+
+        let mut msgs = vec![
+            Message::system("sys"),
+            Message::user("turn 1"),
+            old_read_call,
+            Message::tool_result("r_local", &big("fn cold() {}"), false),
+            Message::tool_result(
+                "r_art",
+                &format!("[artifact://abcdef0123456789]\n{}", big("log line")),
+                false,
+            ),
+            old_img_msg,
+            steer_msg,
+            Message::assistant("turn 1 done", vec![]),
+        ];
+        // 再加 3 个热 Turn，让 turn 1 落在热 3 轮之外
+        for t in 2..=4 {
+            msgs.push(Message::user(format!("turn {t}")));
+            msgs.push(Message::assistant(format!("done {t}"), vec![]));
+        }
+        let mut conv = Conversation {
+            messages: msgs,
+            cache_epoch: 0,
+            compaction_baseline_tokens: None,
+        };
+        let floor = conv.sacred_floor();
+        let plan = strat.inner.plan(&view(&conv.messages, floor)).await;
+        assert!(
+            !plan.clear_images.is_empty(),
+            "old tool image must be cleared"
+        );
+        let report = conv.apply_plan(plan, floor);
+        assert!(report.committed);
+
+        // 本地冷 read 懒落盘双句柄（不打 .pin）且可通过 store 完整取回
+        let local_stub = &conv.messages[3].text;
+        assert!(
+            local_stub.contains("src/cold.rs") && local_stub.contains("artifact://"),
+            "cold local read must carry dual handle: {local_stub}"
+        );
+        let spilled_id = extract_artifact_id(local_stub).expect("spilled id");
+        assert!(
+            !dir.path().join(format!("{spilled_id}.pin")).exists(),
+            "Tier-1 stub artifact must NOT be pinned so watchdog LRU can evict it"
+        );
+        let restored = store.get(&spilled_id, 0, usize::MAX).unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&restored).contains("fn cold()"));
+
+        // artifact:// 回读永不豁免且直接复用原 ID 不套娃
+        let art_stub = &conv.messages[4].text;
+        assert!(
+            art_stub.contains("artifact=abcdef0123456789"),
+            "artifact:// read-back must reuse original id: {art_stub}"
+        );
+        assert!(!dir.path().join("abcdef0123456789").exists());
+
+        // 旧图片被清空
+        assert!(conv.messages[5].images.is_empty());
+        assert_eq!(conv.messages[5].text, CLEARED_IMAGES_STUB);
+
+        // 历史 Steer 保持完整包装原样不动
+        assert!(conv.messages[6].text.contains("[jeikcode-steer]"));
+        assert!(conv.messages[6].text.contains("<user-query>"));
     }
 
     /// Anti-thrash: when the bulk is the sacred-floor-protected FIRST user message
@@ -2718,6 +3845,11 @@ Dependencies verified.
             used_tokens: 360_000,
             utilization: 0.36,
             sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: None,
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
         };
 
         let default_strat = OverflowCompaction::new(
@@ -2759,6 +3891,11 @@ Dependencies verified.
             used_tokens: 360_000,
             utilization: 0.36,
             sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: None,
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
         };
 
         let custom = OverflowCompaction::new(
@@ -2811,6 +3948,7 @@ Dependencies verified.
         let convo = jeikcode_kernel::message::Conversation {
             messages: msgs,
             cache_epoch: 0,
+            compaction_baseline_tokens: None,
         };
         let floor = convo.sacred_floor();
         assert_eq!(
@@ -2825,6 +3963,11 @@ Dependencies verified.
             used_tokens: 90_000,
             utilization: 0.90,
             sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: None,
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: None,
         };
         let strategy = OverflowCompaction::new(StubCompaction::default(), None);
         let plan = strategy.plan(&view).await;

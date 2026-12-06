@@ -240,6 +240,10 @@ pub struct Message {
     /// first real user prompt, and session replay continues to treat it as synthetic.
     #[serde(default)]
     pub autonomous_turn: bool,
+    /// 是否为回合中途插入的转向（Steer）消息。压缩划定完整 Turn 边界时将其归入当前 Turn，
+    /// 避免中途转向切碎热保护窗口。`#[serde(default)]` 保持旧快照向后兼容。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_steer: bool,
     /// Internal provenance for assistant messages produced by kernel-driven control rounds.
     /// Empty for normal user/model messages. Example: "verify_cadence".
     /// [`TURN_DIAGNOSTIC_ORIGIN`] is display-only: persisted for WebUI/TUI replay,
@@ -341,6 +345,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -363,6 +368,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -385,6 +391,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -413,6 +420,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -442,6 +450,7 @@ impl Message {
             meta: None,
             synthetic: true,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -475,6 +484,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -502,6 +512,7 @@ impl Message {
             meta: None,
             synthetic: true,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -619,6 +630,24 @@ impl Message {
         self.role == Role::User && (!self.synthetic || self.autonomous_turn)
     }
 
+    /// 判定是否为回合中途转向（Steer）消息：显式 `is_steer` 标记或包含 `[jeikcode-steer]` 标记。
+    pub fn is_steer_message(&self) -> bool {
+        self.role == Role::User && (self.is_steer || self.text.contains("[jeikcode-steer]"))
+    }
+
+    /// 判定本条消息是否为真正回答完毕的助手最终答复（非工具调用、非空正文、非诊断行、非半截中断）。
+    pub fn is_completed_assistant_reply(&self) -> bool {
+        self.role == Role::Assistant
+            && self.tool_calls.is_empty()
+            && !self.text.trim().is_empty()
+            && !self.is_display_only()
+            && self.internal_origin.as_deref() != Some("interrupted_partial")
+            && self
+                .meta
+                .as_ref()
+                .is_none_or(|meta| meta.finish_reason != "incomplete")
+    }
+
     /// 检查本条助手消息在发往 `target_scope` 时，是否包含尚未被 `target_scope` 隔离的外来思考块或纯文本思考。
     pub fn has_foreign_reasoning_for(&self, target_scope: &str) -> bool {
         if self.role != Role::Assistant {
@@ -720,6 +749,15 @@ pub fn new_message_id() -> String {
     format!("m-{}", uuid::Uuid::new_v4().simple())
 }
 
+/// 按内核标准估算历史非展示消息列表的总 tokens。
+pub fn estimate_history_tokens(messages: &[Message]) -> u32 {
+    messages
+        .iter()
+        .filter(|m| !m.is_display_only())
+        .map(Message::estimate_tokens)
+        .fold(0u32, |acc, t| acc.saturating_add(t))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Conversation {
     pub messages: Vec<Message>,
@@ -732,6 +770,10 @@ pub struct Conversation {
     /// 0. ADDITIVE: `#[serde(default)]` so a v1 snapshot still deserializes (→ 0).
     #[serde(default)]
     pub cache_epoch: u64,
+    /// 会话级持久化的上下文增量基线（最近一次已提交压缩后的估算 history tokens）；
+    /// 每次压缩（含 Tier-1/1.5/2 与手动 `/compact`）提交时重置更新，并随快照持久化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_baseline_tokens: Option<u32>,
 }
 
 impl Conversation {
@@ -1371,10 +1413,16 @@ impl Conversation {
                 .iter()
                 .map(|c| c.id.len() + c.name.len() + c.arguments.len())
                 .sum();
+            let images: usize = m
+                .images
+                .iter()
+                .map(|img| img.data.len() + img.media_type.len())
+                .sum();
             m.text.len()
                 + m.reasoning.as_ref().map_or(0, |r| r.len())
                 + tool_calls
                 + m.tool_call_id.as_ref().map_or(0, |id| id.len())
+                + images
         }
         let epoch_before = self.cache_epoch;
         let bytes_before: usize = self.messages.iter().map(size).sum();
@@ -1432,6 +1480,24 @@ impl Conversation {
                 m.text = new_text.clone();
             }
         }
+        // 清理计划中指定的历史消息内联图片（与 `rewrites` 共用原始 `self.messages` 索引空间，
+        // 同样受 `sacred_floor` 与已排水区间保护）。
+        for &orig_i in &plan.clear_images {
+            if orig_i < floor {
+                continue;
+            }
+            if orig_i >= drain_from && orig_i < drain_to {
+                continue;
+            }
+            let cand_i = if orig_i < drain_from {
+                orig_i
+            } else {
+                drain_from + summary_shift + (orig_i - drain_to)
+            };
+            if let Some(m) = candidate.get_mut(cand_i) {
+                m.images.clear();
+            }
+        }
         // Append the resume note (if any) as a trailing synthetic user message.
         if let Some(note) = &plan.resume_note {
             candidate.push(Message::synthetic_user(note.clone()));
@@ -1481,12 +1547,14 @@ impl Conversation {
                 }
             }
             let epoch_after = epoch_before + 1;
+            let baseline_after = estimate_history_tokens(&candidate);
             (
                 epoch_after,
                 removed,
                 Some(Conversation {
                     messages: candidate,
                     cache_epoch: epoch_after,
+                    compaction_baseline_tokens: Some(baseline_after),
                 }),
             )
         } else {
@@ -1569,6 +1637,66 @@ pub enum CompactTrigger {
     Overflow { attempt: u8 },
 }
 
+/// 按“完整 Turn”语义切分历史，返回每个完整 Turn 在 `messages` 中的起始索引。
+///
+/// 规则（同时覆盖“steer 折入/转出”与“立即发送中断重发”，防止切碎热保护窗口）：
+/// 1. 首个 `is_compaction_turn_start()` 必然开启 Turn 0；
+/// 2. 同一 `run_turn` 内显式折入的 `m.is_steer == true` 归入当前 Turn；
+/// 3. 上一轮助手处于未完结/中断状态时（`interrupted_partial`、`meta.finish_reason` 为
+///    `"incomplete"` / `"tool_calls"`、空回复，或后续工具结果含 `"(cancelled)"` /
+///    `"(interrupted before execution)"`），紧接的用户消息（含“立即发送”及历史未带 `is_steer`
+///    的 `[jeikcode-steer]`）归入当前 Turn；
+/// 4. 若上一轮助手已完整给出最终答复（`is_completed_assistant_reply()`）且未发生中断，
+///    则后续普通提问及 Leftover / Post-stop 转出（`is_steer == false` 且含 `[jeikcode-steer]`）
+///    开启新 Turn。
+pub fn complete_turn_starts(messages: &[Message]) -> Vec<usize> {
+    let mut starts: Vec<usize> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        if !m.is_compaction_turn_start() {
+            continue;
+        }
+        let Some(&prev_start) = starts.last() else {
+            starts.push(i);
+            continue;
+        };
+        if m.is_steer {
+            continue;
+        }
+        let prev_asst = messages[prev_start..i]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, msg)| msg.role == Role::Assistant && !msg.is_display_only());
+        match prev_asst {
+            None => continue,
+            Some((rel_idx, asst)) => {
+                let interrupted_tool = messages[prev_start + rel_idx + 1..i].iter().any(|msg| {
+                    msg.role == Role::Tool
+                        && msg.is_error
+                        && matches!(
+                            msg.text.trim(),
+                            "(cancelled)" | "(interrupted before execution)"
+                        )
+                });
+                let unfinished_asst = asst.internal_origin.as_deref()
+                    == Some("interrupted_partial")
+                    || asst.meta.as_ref().is_some_and(|meta| {
+                        matches!(meta.finish_reason.as_str(), "incomplete" | "tool_calls")
+                    })
+                    || (asst.tool_calls.is_empty() && asst.text.trim().is_empty());
+                if interrupted_tool || unfinished_asst {
+                    continue;
+                }
+                if m.is_steer_message() && !asst.is_completed_assistant_reply() {
+                    continue;
+                }
+                starts.push(i);
+            }
+        }
+    }
+    starts
+}
+
 /// READ-ONLY view handed to a [`CompactionStrategy`]: a borrow of the current
 /// history plus the pressure facts the kernel already records, and the
 /// kernel-computed `sacred_floor`. A strategy reads these to PLAN a drain; it can
@@ -1588,6 +1716,31 @@ pub struct CompactionView<'a> {
     /// The number of leading messages the strategy must NOT propose draining (the
     /// kernel re-enforces this anyway by clamping in `apply_plan`).
     pub sacred_floor: usize,
+    /// 是否位于完整 Turn 边界（`true` = 任务边界，允许触发 Tier-1 轻量脱脂；
+    /// `false` = 回合内 mid-turn 或内部续跑，严禁触发 Tier-1 破热缓存）。
+    pub at_turn_boundary: bool,
+    /// 当前壁钟时间戳（epoch 毫秒），供冷缓存闲置时长判定（`0` 表示未知/不触发时钟条件）。
+    pub now_ms: u64,
+    /// 当前生效的大压缩阈值（例如默认 `0.88` 或用户自定义配置），用于同步推导 Tier-1 水位。
+    pub compact_threshold: Option<f32>,
+    /// 本次触发是否允许先尝试 Tier-1.5 工程降级（收窄保护至当前 Turn 做无 LLM 抢救）；
+    /// 中回合 Tier-1.5 闩锁已触发时为 `false`，直接升级 Tier-2 锚定摘要。
+    pub allow_tier15_fallback: bool,
+    /// 会话级持久化的最近一次压缩后估算 history tokens 基线（用于计算距上次压缩的上下文净增量）。
+    pub compaction_baseline_tokens: Option<u32>,
+}
+
+/// 策略对给定 `CompactionView` 的无副作用分级判定，供内核进行事件播报与中回合双闩锁调度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionStage {
+    /// 无需执行压缩。
+    None,
+    /// 完整 Turn 边界的 Tier-1 零 LLM 轻量脱脂（热 3 轮外存根/清图/历史模板剥离）。
+    Lightweight,
+    /// 达大压缩水位时的 Tier-1.5 工程降级（收窄至仅当前 Turn 做无 LLM 存根+清图抢救）。
+    EngineeringFallback,
+    /// Tier-2 重型锚定 LLM 摘要或 Overflow 紧急排水。
+    Summarize,
 }
 
 /// A strategy's PROPOSAL for one compaction. The kernel REVALIDATES and applies it
@@ -1616,20 +1769,23 @@ pub struct CompactionPlan {
     pub drain_to: usize,
     pub summary: Option<String>,
     pub rewrites: Vec<(usize, String)>,
+    /// 需要原地清空内联 Base64 图片的消息索引（与 `rewrites` 共享原始 `self.messages` 索引空间）。
+    pub clear_images: Vec<usize>,
     pub resume_note: Option<String>,
 }
 
 impl CompactionPlan {
-    /// The neutral plan: drain nothing, no summary, no rewrites, no resume note.
+    /// The neutral plan: drain nothing, no summary, no rewrites, no image clears, no resume note.
     pub fn noop() -> Self {
         Self::default()
     }
     /// True iff this plan would change nothing: empty drain range AND no summary AND
-    /// no rewrites AND no resume note.
+    /// no rewrites AND no image clears AND no resume note.
     pub fn is_noop(&self) -> bool {
         self.drain_from >= self.drain_to
             && self.summary.is_none()
             && self.rewrites.is_empty()
+            && self.clear_images.is_empty()
             && self.resume_note.is_none()
     }
 }
@@ -1669,6 +1825,16 @@ pub trait CompactionStrategy: Send + Sync {
     /// (e.g. [`NoCompaction`] and pure-stub policies never summarize).
     fn will_summarize(&self, _view: &CompactionView<'_>) -> bool {
         false
+    }
+
+    /// 便宜且无副作用的策略阶段分级判定（不调用 LLM），用于内核决策任务边界 Tier-1 唤醒
+    /// 与中回合 Tier-1.5 / Tier-2 双闩锁调度。默认兼容旧实现：仅映射 `will_summarize`。
+    fn classify_stage(&self, view: &CompactionView<'_>) -> CompactionStage {
+        if self.will_summarize(view) {
+            CompactionStage::Summarize
+        } else {
+            CompactionStage::None
+        }
     }
 }
 
@@ -1728,6 +1894,9 @@ pub struct SessionSnapshot {
     pub turn_counter: u64,
     #[serde(default)]
     pub request_counter: u64,
+    /// 会话级持久化的最近一次压缩后估算 history tokens 基线；`#[serde(default)]` 兼容旧快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_baseline_tokens: Option<u32>,
 }
 
 impl SessionSnapshot {
@@ -1742,6 +1911,7 @@ impl SessionSnapshot {
             model: None,
             turn_counter,
             request_counter,
+            compaction_baseline_tokens: None,
         }
     }
     /// Snapshot a live conversation losslessly at the current version, carrying its
@@ -1759,6 +1929,7 @@ impl SessionSnapshot {
             model: None,
             turn_counter,
             request_counter,
+            compaction_baseline_tokens: convo.compaction_baseline_tokens,
         }
     }
     /// Max `meta.turn_id` / `meta.request_id` over the messages (0 when none carry meta).
@@ -2640,6 +2811,7 @@ mod tests {
             drain_to: c.messages.len(),
             summary: Some("SUMMARIZED".into()),
             rewrites: vec![],
+            clear_images: vec![],
             resume_note: None,
         };
         let report = c.apply_plan(plan, floor);
@@ -2673,6 +2845,7 @@ mod tests {
             drain_to: 5,
             summary: Some("summary".into()),
             rewrites: vec![],
+            clear_images: vec![],
             resume_note: None,
         };
         let report = c.apply_plan(plan, floor);
@@ -2727,6 +2900,7 @@ mod tests {
             drain_to: 4,
             summary: Some("S".repeat(100)),
             rewrites: vec![],
+            clear_images: vec![],
             resume_note: None,
         };
         let report = c.apply_plan(plan, floor);
@@ -2757,6 +2931,7 @@ mod tests {
             drain_to: 3,
             summary: Some("a very long summary that is bigger".into()),
             rewrites: vec![],
+            clear_images: vec![],
             resume_note: None,
         };
         let report = c.apply_plan(plan, floor);
@@ -2791,6 +2966,7 @@ mod tests {
             drain_to: 4,
             summary: Some("s".into()),
             rewrites: vec![],
+            clear_images: vec![],
             resume_note: None,
         };
         let report = c.apply_plan(plan, floor);
@@ -2829,6 +3005,7 @@ mod tests {
             drain_to: 0,
             summary: None,
             rewrites: vec![(3, "[stubbed]".into())],
+            clear_images: vec![],
             resume_note: None,
         };
         let report = c.apply_plan(plan, floor);
@@ -2855,6 +3032,7 @@ mod tests {
                 drain_to: 0,
                 summary: None,
                 rewrites: vec![(999, "x".into())],
+                clear_images: vec![],
                 resume_note: None,
             },
             c2.sacred_floor(),
@@ -2966,6 +3144,7 @@ mod tests {
             let mut c = Conversation {
                 messages: base.clone(),
                 cache_epoch: 0,
+                compaction_baseline_tokens: None,
             };
             let floor = c.sacred_floor();
             let view = CompactionView {
@@ -2975,6 +3154,11 @@ mod tests {
                 used_tokens: 0,
                 utilization: 0.0,
                 sacred_floor: floor,
+                at_turn_boundary: true,
+                now_ms: 0,
+                compact_threshold: None,
+                allow_tier15_fallback: true,
+                compaction_baseline_tokens: None,
             };
             let plan = SummarizeOldestStrategy { keep_recent }.plan(&view).await;
             c.apply_plan(plan, floor);
@@ -3100,6 +3284,7 @@ mod tests {
                 (1, "HACKED".into()),
                 (2, "short".into()),
             ],
+            clear_images: vec![],
             resume_note: None,
         };
         let report = c.apply_plan(plan, floor);
@@ -3170,6 +3355,7 @@ mod tests {
                 (3, "SHOULD-BE-SKIPPED-DRAINED".into()),
                 (0, "HACKED".into()),
             ],
+            clear_images: vec![],
             resume_note: None,
         };
         let report = c.apply_plan(plan, floor);
@@ -3236,6 +3422,11 @@ mod tests {
             used_tokens: 900,
             utilization: 0.9,
             sacred_floor: 2,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(0.88),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
         };
         let plan = NoCompaction.plan(&view).await;
         assert!(plan.is_noop(), "NoCompaction must return a noop plan");

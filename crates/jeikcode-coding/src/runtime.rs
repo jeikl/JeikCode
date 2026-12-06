@@ -971,6 +971,7 @@ pub async fn compact_snapshot(
     let mut conversation = Conversation {
         messages,
         cache_epoch: 0,
+        compaction_baseline_tokens: None,
     };
     let floor = conversation.sacred_floor();
     let (recorded_window, used_tokens, _) = conversation.last_pressure();
@@ -998,6 +999,11 @@ pub async fn compact_snapshot(
             used_tokens,
             utilization,
             sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: None,
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: conversation.compaction_baseline_tokens,
         })
         .await;
     let mutation = snapshot_mutation(&conversation, &plan);

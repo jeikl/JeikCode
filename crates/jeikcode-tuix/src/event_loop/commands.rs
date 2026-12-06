@@ -8312,7 +8312,7 @@ mod compact_threshold_tests {
         assert_eq!(coding.compact_max_tokens, Some(350_000));
         assert_eq!(
             format_compact_threshold_summary(&coding),
-            "90% (0.9), ≤ 350.0K"
+            "88% (0.88), ≤ 350.0K"
         );
         let eff = format_effective_compact_threshold(1_000_000, &coding, "gemini-flash");
         assert!(eff.contains("350.0K"), "expected 350.0K in `{eff}`");

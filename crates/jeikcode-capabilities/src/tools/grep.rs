@@ -14,8 +14,14 @@
 //! A `path` pointing at a single file ignores `glob`/`type`
 //! so models that pass both do not get a spurious "0 files searched".
 
+use super::output_artifact::ArtifactStore;
 use super::read::lenient_usize;
-use super::{err, for_each_project_entry, not_found_hint, ok, resolve_path};
+use super::{
+    check_hard_skip_pattern_conflict, effective_search_timeout_secs, err, for_each_project_entry,
+    for_each_project_entry_with_options, for_each_upload_store_entry,
+    format_skipped_sensitive_badge, is_log_dir, is_os_mega_root, mega_root_downgrade_listing,
+    not_found_hint, ok, path_in_upload_store, resolve_path, WalkReport,
+};
 use crate::tool_feedback::{format_path_not_found, parse_tool_args};
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
@@ -25,7 +31,9 @@ use grep::searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkConte
 use jeikcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_MAX_RESULTS: usize = 200;
@@ -42,10 +50,48 @@ const MAX_RESULTS_CAP: usize = 10_000;
 /// per-line default.
 const MAX_LINE_BUF_BYTES: usize = 10 * 1024 * 1024;
 
-/// Grok default tool-output budget (40 KB). Remainder: narrow path/glob or raise max_results.
-const MAX_OUTPUT_BYTES: usize = 40_000;
+/// N3 自适应双模默认直通门槛（20 KiB，小窗 `<= 64K` 注入 16 KiB）。
+pub const DEFAULT_INLINE_OUTPUT_BYTES: usize = 20 * 1024;
+/// 单文件或显式 `context` 窗口模式的硬字节上限（40 KiB）。
+const MAX_OUTPUT_BYTES: usize = 40 * 1024;
 
-pub struct GrepTool;
+#[derive(Clone)]
+pub struct GrepTool {
+    artifact_store: Option<Arc<ArtifactStore>>,
+    inline_budget_bytes: usize,
+}
+
+impl Default for GrepTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GrepTool {
+    pub fn new() -> Self {
+        Self {
+            artifact_store: None,
+            inline_budget_bytes: DEFAULT_INLINE_OUTPUT_BYTES,
+        }
+    }
+
+    pub fn with_artifact_store(mut self, store: Arc<ArtifactStore>) -> Self {
+        self.artifact_store = Some(store);
+        self
+    }
+
+    pub fn with_optional_artifact_store(mut self, store: Option<Arc<ArtifactStore>>) -> Self {
+        self.artifact_store = store;
+        self
+    }
+
+    pub fn with_inline_budget_bytes(mut self, bytes: usize) -> Self {
+        if bytes > 0 {
+            self.inline_budget_bytes = bytes;
+        }
+        self
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -369,7 +415,7 @@ impl Tool for GrepTool {
         "grep"
     }
     fn description(&self) -> &str {
-        "Search file contents by keyword or regular expression. Defaults exclude build/cache/dependency paths and logs; include_ignored=true opens build/cache/dependency paths, include_logs=true opens logs. Sensitive credentials require include_sensitive=true (approval) or read."
+        "Search file contents by literal text or regex (smart-case by default). Respects .gitignore and .codegraphignore; set include_ignored=true or target an explicit path/glob (e.g. path=\"logs\", glob=\"*.log\") to search ignored/log files. Sensitive paths are skipped and noted in a trailing badge. Broad matches >20 KiB return a per-file count table + samples + lossless artifact:// handle."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -377,7 +423,7 @@ impl Tool for GrepTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Text or regex pattern to search for."
+                    "description": "Text or regex pattern to search for (smart-case by default: lowercase is case-insensitive, any uppercase is case-sensitive)."
                 },
                 "path": {
                     "type": "string",
@@ -386,26 +432,7 @@ impl Tool for GrepTool {
                 },
                 "glob": {
                     "type": "string",
-                    "description": "File glob pattern to filter search (e.g. '*.rs', '*.{ts,tsx}')."
-                },
-                "type": {
-                    "type": "string",
-                    "description": "File type shortcut to filter search (e.g. 'rust', 'ts', 'py', 'go')."
-                },
-                "word_match": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Match whole words only."
-                },
-                "is_regex": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Whether pattern is a regular expression (default false). A `{` that is not a valid quantifier (e.g. `.sidebar {`) is matched literally."
-                },
-                "case_insensitive": {
-                    "type": "boolean",
-                    "default": true,
-                    "description": "Case-insensitive matching (default true)."
+                    "description": "File glob pattern to filter search (e.g. '*.rs', '*.{ts,tsx}', '*.log')."
                 },
                 "output_mode": {
                     "type": "string",
@@ -422,20 +449,15 @@ impl Tool for GrepTool {
                     "default": 200,
                     "description": "Maximum number of matching lines or files to return (default 200)."
                 },
+                "is_regex": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Whether pattern is a regular expression (default false). A bare `{` that is not a valid quantifier is matched literally."
+                },
                 "include_ignored": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include non-sensitive paths filtered from search: build artifacts, caches, and dependencies (default false)."
-                },
-                "include_logs": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Include log files and log directories (default false). Independent from include_ignored."
-                },
-                "include_sensitive": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Include sensitive credential paths (default false). Requires approval outside Auto mode."
+                    "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies, logs)."
                 }
             },
             "required": ["pattern"]
@@ -512,6 +534,17 @@ impl Tool for GrepTool {
                     .filter(|s| !s.is_empty())
                     .map(file_type_to_glob)
             });
+        // 防线 2（N5②）：若 `glob` 含 HARD_SKIP_DIRS（如 `.jeikcode/`、`.git/`）而 `path` 非该目录，0ms 快纠偏。
+        if let Some(g) = effective_glob.as_deref() {
+            if let Some(redirect) = check_hard_skip_pattern_conflict(g, &root, "grep") {
+                return ok(redirect);
+            }
+        }
+        // 防线 3（N5①④）：对 OS 级巨型根的递归目录 grep 1ms 降级，返回第 1 层子目录清单（最多 30 条）。
+        if !root_is_file && is_os_mega_root(&root, &ctx.working_dir) {
+            return ok(mega_root_downgrade_listing(&root, "grep", &a.pattern));
+        }
+
         // A `path` that names a single file must still be searched even if the model
         // also sent `glob`/`type` (the common "path=file.rs + glob=*.rs" trap: the
         // walk root is the file, strip_prefix is empty, glob matches nothing →
@@ -529,8 +562,10 @@ impl Tool for GrepTool {
             }
         };
 
-        // Defaults to case-insensitive for agent exploration unless explicitly forced via false.
-        let is_case_insensitive = a.case_insensitive.unwrap_or(true);
+        // C5: 默认 smart-case（纯小写不区分大小写，含大写字母精确区分；显式传 `case_insensitive` 时优先尊重）。
+        let is_case_insensitive = a
+            .case_insensitive
+            .unwrap_or_else(|| !a.pattern.chars().any(|c| c.is_uppercase()));
         let explicit_regex = a.is_regex.unwrap_or(false);
         let word_bounded = a.word_match.unwrap_or(false);
         let make_pat = move |raw: &str, is_escaped: bool| -> String {
@@ -578,15 +613,28 @@ impl Tool for GrepTool {
         };
 
         let base = ctx.working_dir.clone();
+        let badge_base = base.clone();
         let pattern = a.pattern.clone();
         let search_pattern = pattern.clone();
         let display_path = raw.clone();
-        let search_secs = super::tool_timeouts().search_secs;
+        let search_secs = effective_search_timeout_secs(&root, &ctx.working_dir);
         let deadline = Instant::now() + Duration::from_secs(search_secs);
         let output_mode = a.output_mode;
         let include_ignored = a.include_ignored;
-        let include_logs = a.include_logs;
+        // C5 + N4②：`include_logs` 并入 `include_ignored`，且显式指向日志目录/文件或 `glob="*.log"` 自动穿透。
+        let root_targets_logs = root
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+            || root
+                .components()
+                .any(|c| c.as_os_str().to_str().is_some_and(is_log_dir));
+        let glob_targets_logs = effective_glob
+            .as_deref()
+            .is_some_and(|g| g.to_ascii_lowercase().contains(".log"));
+        let include_logs =
+            a.include_logs || a.include_ignored || root_targets_logs || glob_targets_logs;
         let include_sensitive = a.include_sensitive;
+        let cancel = ctx.cancel.clone();
         let res = tokio::task::spawn_blocking(move || {
             let mut result = search(
                 &root,
@@ -601,6 +649,7 @@ impl Tool for GrepTool {
                 include_logs,
                 include_sensitive,
                 deadline,
+                Some(&cancel),
             );
 
             // 零额外交互静默自愈：若默认字面量搜索 0 匹配（lines 为空）且处于字面量模式（!explicit_regex），
@@ -609,7 +658,11 @@ impl Tool for GrepTool {
             //    剥离反斜杠转义后按字面量重新搜索，既精准又消除正则元字符副作用；
             // 2. 若仍未匹配，且具有明显正则表达式复合语法特征（如 .*、\s+、\d+、| 等），
             //    尝试作为「原生正则表达式」重试，实现免翻车救活。
-            if result.0.is_empty() && !explicit_regex && Instant::now() < deadline {
+            if result.0.is_empty()
+                && !result.4.cancelled
+                && !explicit_regex
+                && Instant::now() < deadline
+            {
                 if has_escaped_punctuation(&search_pattern) {
                     let unescaped = unescape_punctuation_escapes(&search_pattern);
                     if unescaped != search_pattern {
@@ -632,6 +685,7 @@ impl Tool for GrepTool {
                                 include_logs,
                                 include_sensitive,
                                 deadline,
+                                Some(&cancel),
                             );
                             if !retry_res.0.is_empty() {
                                 result = retry_res;
@@ -641,6 +695,7 @@ impl Tool for GrepTool {
                 }
 
                 if result.0.is_empty()
+                    && !result.4.cancelled
                     && has_regex_indicators(&search_pattern)
                     && Instant::now() < deadline
                 {
@@ -662,6 +717,7 @@ impl Tool for GrepTool {
                             include_logs,
                             include_sensitive,
                             deadline,
+                            Some(&cancel),
                         );
                         if !retry_res.0.is_empty() {
                             result = retry_res;
@@ -670,10 +726,64 @@ impl Tool for GrepTool {
                 }
             }
 
-            // Zero matches: look for files hidden by `.codegraphignore` that
+            // N4②：主遍历 0 命中时兜底扫描 `<root>/.jeikcode_store`（显式指向或零命中才触达）。
+            if result.0.is_empty()
+                && !result.3
+                && !result.4.cancelled
+                && !root_is_file
+                && !path_in_upload_store(&root)
+                && Instant::now() < deadline
+            {
+                let mut searcher = SearcherBuilder::new()
+                    .line_number(true)
+                    .before_context(before_ctx)
+                    .after_context(after_ctx)
+                    .binary_detection(BinaryDetection::quit(b'\x00'))
+                    .heap_limit(Some(MAX_LINE_BUF_BYTES))
+                    .build();
+                for_each_upload_store_entry(&root, Some(&cancel), |entry| {
+                    if Instant::now() >= deadline {
+                        result.3 = true;
+                        return false;
+                    }
+                    if result.1 >= max {
+                        return false;
+                    }
+                    let path = entry.path();
+                    if !path.is_file() {
+                        return true;
+                    }
+                    if let Some((glob, pat)) = glob_filter.as_ref() {
+                        let rel = path.strip_prefix(&root).unwrap_or(path);
+                        if !grep_glob_matches(rel, glob, pat) {
+                            return true;
+                        }
+                    }
+                    result.2 += 1;
+                    let rel = crate::pathnorm::to_display(path.strip_prefix(&base).unwrap_or(path));
+                    let mut file_matches = 0usize;
+                    {
+                        let mut sink = GrepSink {
+                            rel: &rel,
+                            out: &mut result.0,
+                            match_count: &mut result.1,
+                            max,
+                            output_mode,
+                            file_matches: &mut file_matches,
+                        };
+                        let _ = searcher.search_path(&initial_matcher, path, &mut sink);
+                    }
+                    if output_mode == OutputMode::Count && file_matches > 0 {
+                        result.0.push(format!("{}: {} matches", rel, file_matches));
+                    }
+                    true
+                });
+            }
+
+            // Zero matches: look for files hidden by `.gitignore` / `.codegraphignore` that
             // actually contain this pattern. Sensitive files are never read here;
             // their hint is a path-level hard-exclusion notice.
-            let hint = result.0.is_empty().then(|| {
+            let hint = (result.0.is_empty() && !result.4.cancelled).then(|| {
                 super::search_visibility_hint(
                     &root,
                     &base,
@@ -686,14 +796,24 @@ impl Tool for GrepTool {
         })
         .await;
         match res {
-            Ok(((lines, _, files, timed_out), hint)) if lines.is_empty() => {
+            Ok(((lines, _, files, timed_out, walk_report), hint)) if lines.is_empty() => {
                 let mut msg = format!(
                     "No matches found for '{pattern}' in {display_path} ({files} files searched)"
                 );
+                if walk_report.cancelled {
+                    msg.push_str("\n[Search cancelled]");
+                    return ok(msg);
+                }
                 if timed_out {
                     msg.push_str(
                         "\n[Search timed out; narrow `path` / `glob` or use code_explore]",
                     );
+                }
+                if walk_report.hit_entry_cap {
+                    msg.push_str(&format!(
+                        "\n[Walk cap reached ({} entries); narrow `path` or `glob`]",
+                        walk_report.max_entries
+                    ));
                 }
                 let hint = hint.unwrap_or_default();
                 let examples = |paths: &[std::path::PathBuf]| {
@@ -711,22 +831,27 @@ impl Tool for GrepTool {
                 };
                 if !hint.sensitive.is_empty() {
                     msg.push_str(&format!(
-                        "\n[Sensitive path hint: {} credential file(s) under this path are excluded from search (e.g. {}).{} Use `read` with explicit approval, or retry with include_sensitive=true (approval required outside Auto mode).]",
+                        "\n[Sensitive path hint: {} credential file(s) under this path are excluded from search (e.g. {}).{} Use `read` with explicit path/approval.]",
                         hint.sensitive.len(),
                         examples(&hint.sensitive),
                         rule(&hint.sensitive_source)
                     ));
+                } else if let Some(badge) =
+                    format_skipped_sensitive_badge(&walk_report.skipped_sensitive, &badge_base)
+                {
+                    msg.push('\n');
+                    msg.push_str(&badge);
                 }
                 if !include_logs && !hint.logs.is_empty() {
                     msg.push_str(&format!(
-                        "\n[Log search hint: {} log file(s) under this path are excluded from grep by default (e.g. {}). If the target is one of them, retry with include_logs=true; prefer output_mode=\"files_with_matches\" first.]",
+                        "\n[Log search hint: {} log file(s) under this path are excluded from grep by default (e.g. {}). Pass `path=\"logs\"`, `glob=\"*.log\"`, or `include_ignored=true` to search them.]",
                         hint.logs.len(),
                         examples(&hint.logs)
                     ));
                 }
                 if !include_ignored && !hint.noise.is_empty() {
                     msg.push_str(&format!(
-                        "\n[Search ignore hint: {} file(s) under this path are excluded by `.codegraphignore` (e.g. {}).{} If the target is one of them, retry with include_ignored=true.]",
+                        "\n[Search ignore hint: {} file(s) under this path are excluded by `.gitignore` / `.codegraphignore` (e.g. {}).{} If the target is one of them, retry with include_ignored=true.]",
                         hint.noise.len(),
                         examples(&hint.noise),
                         rule(&hint.noise_source)
@@ -743,30 +868,77 @@ impl Tool for GrepTool {
                 }
                 ok(msg)
             }
-            Ok(((lines, matches, _, timed_out), _)) => {
-                let mut out = match a.output_mode {
+            Ok(((lines, matches, _, timed_out, walk_report), _)) => {
+                let full_out = match a.output_mode {
                     OutputMode::FilesWithMatches => {
                         format!("{} files with matches:\n{}", lines.len(), lines.join("\n"))
                     }
                     OutputMode::Count | OutputMode::Content => lines.join("\n"),
                 };
-                let byte_overflow = out.len() > MAX_OUTPUT_BYTES;
-                let hint = grep_overflow_hint(&GrepOverflow {
-                    matches,
-                    max,
-                    lines: &lines,
-                    mode: a.output_mode,
-                    timed_out,
-                    byte_overflow,
-                    include_ignored,
-                    include_logs,
-                    has_context: before_ctx > 0 || after_ctx > 0,
-                });
-                if byte_overflow {
-                    out = truncate_grep_output(&lines, a.output_mode, &hint);
-                } else if !hint.is_empty() {
-                    out.push_str("\n\n");
-                    out.push_str(&hint);
+                // N3 自适应双模输出 + artifact:// 无损落盘：
+                // - 单文件 `path` 或显式传 `context > 0` 直接走正文窗口；
+                // - 其余 `content` 模式：<= inline_budget_bytes（20 KiB / 小窗 16 KiB）直出完整正文；
+                //   > inline_budget_bytes 则完整落盘当前会话 `ArtifactStore`，上下文仅返回按文件计数分布表 + 前 18 条样本 + `artifact://` 句柄。
+                let adaptive_degrade = a.output_mode == OutputMode::Content
+                    && !root_is_file
+                    && before_ctx == 0
+                    && after_ctx == 0
+                    && full_out.len() > self.inline_budget_bytes;
+
+                let mut out = if adaptive_degrade {
+                    render_adaptive_grep_summary(
+                        &lines,
+                        &full_out,
+                        matches,
+                        self.inline_budget_bytes,
+                        self.artifact_store.as_deref(),
+                    )
+                } else {
+                    let mut out = full_out;
+                    let byte_overflow = out.len() > MAX_OUTPUT_BYTES;
+                    let hint = grep_overflow_hint(&GrepOverflow {
+                        matches,
+                        max,
+                        lines: &lines,
+                        mode: a.output_mode,
+                        timed_out,
+                        byte_overflow,
+                        include_ignored,
+                        include_logs,
+                        has_context: before_ctx > 0 || after_ctx > 0,
+                    });
+                    if byte_overflow {
+                        let spilled_id = self
+                            .artifact_store
+                            .as_deref()
+                            .and_then(|s| s.put(out.as_bytes()).ok());
+                        out = truncate_grep_output(&lines, a.output_mode, &hint);
+                        if let Some(id) = spilled_id {
+                            out.push_str(&format!(
+                                "\n[Full grep output saved as artifact {id}. Inspect via `read(path=\"artifact://{id}\", keyword=\"<keyword>\")`.]"
+                            ));
+                        }
+                    } else if !hint.is_empty() {
+                        out.push_str("\n\n");
+                        out.push_str(&hint);
+                    }
+                    out
+                };
+                if walk_report.hit_entry_cap {
+                    out.push_str(&format!(
+                        "\n[Walk cap reached ({} entries); narrow `path` or `glob` for complete results]",
+                        walk_report.max_entries
+                    ));
+                }
+                if walk_report.cancelled {
+                    out.push_str("\n[Search cancelled; partial results shown]");
+                }
+                // N4④ 顺路敏感角标：无论是否命中非敏感文件，只要跳过了敏感路径就在末尾附 1 行。
+                if let Some(badge) =
+                    format_skipped_sensitive_badge(&walk_report.skipped_sensitive, &badge_base)
+                {
+                    out.push('\n');
+                    out.push_str(&badge);
                 }
                 if let Some(note) = recovered {
                     out = format!("{note}\n{out}");
@@ -1245,6 +1417,71 @@ fn file_matches_pattern(matcher: &RegexMatcher, path: &Path) -> bool {
     matcher.is_match(&bytes).unwrap_or(false)
 }
 
+/// N3 自适应双模降级渲染：当宽泛匹配超过直通线（默认 20 KiB / 小窗 16 KiB）时，
+/// 完整结果写入当前会话 `ArtifactStore`（不打 `.pin`），上下文仅返回高信噪比「按文件计数分布表 + 前 18 条样本 + artifact:// 句柄」。
+fn render_adaptive_grep_summary(
+    lines: &[String],
+    full_out: &str,
+    matches: usize,
+    inline_budget_bytes: usize,
+    store: Option<&ArtifactStore>,
+) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in lines {
+        if let Some(path) = grep_match_path(line) {
+            *counts.entry(path).or_insert(0) += 1;
+        }
+    }
+    let mut by_count: Vec<(&str, usize)> = counts.into_iter().collect();
+    by_count.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    const MAX_DIST_FILES: usize = 30;
+    const MAX_SAMPLE_LINES: usize = 18;
+    let total_files = by_count.len();
+    let total_kb = (full_out.len() + 512) / 1024;
+    let budget_kb = inline_budget_bytes / 1024;
+
+    let mut out = format!(
+        "[Broad grep result ({matches} matches across {total_files} files, ~{total_kb} KiB > {budget_kb} KiB inline budget).]\n\
+         Matches by file:\n"
+    );
+    for (file, cnt) in by_count.iter().take(MAX_DIST_FILES) {
+        out.push_str(&format!("  {file}: {cnt}\n"));
+    }
+    if total_files > MAX_DIST_FILES {
+        out.push_str(&format!(
+            "  ... (+{} more files)\n",
+            total_files - MAX_DIST_FILES
+        ));
+    }
+
+    out.push_str("\nSample matches:\n");
+    for line in lines.iter().take(MAX_SAMPLE_LINES) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if lines.len() > MAX_SAMPLE_LINES {
+        out.push_str(&format!(
+            "... (+{} more lines)\n",
+            lines.len() - MAX_SAMPLE_LINES
+        ));
+    }
+
+    if let Some(id) = store.and_then(|s| s.put(full_out.as_bytes()).ok()) {
+        out.push_str(&format!(
+            "\n[Full grep output saved as artifact {id}. \
+             Use `read(path=\"artifact://{id}\", keyword=\"<keyword>\")` to inspect specific matches, \
+             or narrow `path`/`glob` for targeted grep.]"
+        ));
+    } else {
+        out.push_str(
+            "\n[Narrow `path`/`glob`, or use `output_mode=\"files_with_matches\"` / `grep(path=\"<file>\")` to inspect target files.]",
+        );
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn search(
     root: &std::path::Path,
     matcher: &RegexMatcher,
@@ -1258,7 +1495,8 @@ fn search(
     include_logs: bool,
     include_sensitive: bool,
     deadline: Instant,
-) -> (Vec<String>, usize, usize, bool) {
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> (Vec<String>, usize, usize, bool, WalkReport) {
     let mut out: Vec<String> = Vec::new();
     let mut match_count = 0usize;
     let mut files_searched = 0usize;
@@ -1277,16 +1515,14 @@ fn search(
         .heap_limit(Some(MAX_LINE_BUF_BYTES))
         .build();
 
-    // hidden=false: search must find dotfiles such as `.env` when explicitly asked.
-    // `.jeikcode_store` is still visited even when gitignored, so uploaded
-    // attachments stay searchable.
-    for_each_project_entry(
+    let report = for_each_project_entry_with_options(
         root,
         base,
         false,
         include_ignored,
         include_logs,
         include_sensitive,
+        cancel,
         |entry| {
             if Instant::now() >= deadline {
                 timed_out = true;
@@ -1305,8 +1541,8 @@ fn search(
                     return true;
                 }
             }
-            // Log contents are high-cost and high-noise. `include_logs=true` is
-            // the independent "search logs too" switch; it also ascends LOG_DIRS.
+            // Log contents are high-cost and high-noise. `include_logs=true` / `include_ignored=true`
+            // / explicit log path or `glob="*.log"` opens them.
             if !include_logs
                 && path
                     .extension()
@@ -1317,6 +1553,9 @@ fn search(
             }
             files_searched += 1;
             if files_searched % 64 == 0 {
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    return false;
+                }
                 std::thread::yield_now();
             }
             let rel = crate::pathnorm::to_display(path.strip_prefix(base).unwrap_or(path));
@@ -1339,7 +1578,7 @@ fn search(
             true
         },
     );
-    (out, match_count, files_searched, timed_out)
+    (out, match_count, files_searched, timed_out, report)
 }
 
 /// Render a raw line (bytes from the searcher) for display: strip the trailing line
@@ -1433,7 +1672,7 @@ mod tests {
             "fn main() {\n    let TODO = 1;\n    other();\n}\n",
         )
         .unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"TODO","path":"."}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -1451,7 +1690,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("app")).unwrap();
         std::fs::write(d.path().join("app/build.gradle"), "dependencies { Serial }").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"Serial","path":"app/src/main/java"}"#,
                 &ctx(d.path()),
@@ -1474,7 +1713,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("nested/deep")).unwrap();
         std::fs::write(d.path().join("nested/deep/target.ts"), "NEEDLE here\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE","path":"target.ts"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -1486,7 +1725,7 @@ mod tests {
     #[tokio::test]
     async fn missing_path_outside_the_workspace_still_errors() {
         let d = tempfile::tempdir().unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"x","path":"../outside-worktree"}"#,
                 &ctx(d.path()),
@@ -1514,7 +1753,7 @@ mod tests {
     async fn smart_case_is_insensitive_for_lowercase_pattern() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "Hello World\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"hello"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("a.txt:1:"), "{}", r.content);
@@ -1524,7 +1763,7 @@ mod tests {
     async fn zero_matches_is_success() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "nothing here\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"absent_xyz"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "zero matches must be a success: {}", r.content);
@@ -1536,7 +1775,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "value = foo(bar)\n").unwrap();
         // "foo(bar" is an invalid regex (unbalanced paren) → literal fallback finds it.
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"foo(bar"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -1553,14 +1792,14 @@ mod tests {
         .unwrap();
 
         // 1. 默认精确字面量：带圆括号的代码调用绝不被捕获组吞掉
-        let r1 = GrepTool
+        let r1 = GrepTool::new()
             .execute(r#"{"pattern":"status.is_success()"}"#, &ctx(d.path()))
             .await;
         assert!(!r1.is_error, "{}", r1.content);
         assert!(r1.content.contains("code.rs:1:"), "{}", r1.content);
 
         // 2. 默认精确字面量：带方括号的数组索引绝不被字符集匹配误杀
-        let r2 = GrepTool
+        let r2 = GrepTool::new()
             .execute(r#"{"pattern":"arr[0]"}"#, &ctx(d.path()))
             .await;
         assert!(!r2.is_error, "{}", r2.content);
@@ -1573,7 +1812,7 @@ mod tests {
         std::fs::write(d.path().join("log.rs"), "let log_fatal_error = true;\n").unwrap();
 
         // 未显式传 is_regex，但 pattern 包含明显的 .* 正则语法，字面量搜空后自动静默自愈
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"log.*error"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -1602,7 +1841,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(d.path().join("f.txt"), content + "\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE","context":1}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -1643,7 +1882,7 @@ mod tests {
         let mut big = "filler line\n".repeat(250_000); // ~3 MB
         big.push_str("HAYSTACK_NEEDLE at the end\n");
         std::fs::write(d.path().join("big.txt"), big).unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"HAYSTACK_NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -1663,7 +1902,7 @@ mod tests {
         giant.push_str(&"x".repeat(MAX_LINE_BUF_BYTES + 1024)); // > cap, no newline
         std::fs::write(d.path().join("min.js"), &giant).unwrap();
         std::fs::write(d.path().join("ok.txt"), "NEEDLE\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "grep must not error/hang on a giant line");
@@ -1693,7 +1932,7 @@ mod tests {
             .collect();
         std::fs::write(d.path().join("f.txt"), lines.join("\n") + "\n").unwrap();
         // max_results 10: output rows (23) >= 10 but matches (3) < 10 → must NOT report capped.
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"HIT","max_results":10,"context":3}"#,
                 &ctx(d.path()),
@@ -1719,7 +1958,7 @@ mod tests {
         // A NUL byte ⇒ binary ⇒ the searcher quits and reports nothing for it.
         std::fs::write(d.path().join("blob"), b"\x00 NEEDLE inside binary\n").unwrap();
         std::fs::write(d.path().join("text.txt"), "NEEDLE\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -1740,7 +1979,7 @@ mod tests {
         std::fs::create_dir(d.path().join("target")).unwrap();
         std::fs::write(d.path().join("target/junk.rs"), "NEEDLE\n").unwrap();
         std::fs::write(d.path().join("keep.rs"), "NEEDLE\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("keep.rs:1:"), "{}", r.content);
@@ -1768,20 +2007,48 @@ mod tests {
             "NEEDLE upload\n",
         )
         .unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("keep.rs"), "{}", r.content);
+        // N4: 默认遵循 `.gitignore`（隐藏 hidden.txt），有命中时不无谓扫描 `.jeikcode_store`
         assert!(
-            r.content.contains("upload.txt"),
-            "upload store must remain searchable: {}",
+            !r.content.contains("hidden.txt"),
+            ".gitignore must filter ignored files by default: {}",
             r.content
         );
+        // 显式指向 `.jeikcode_store` 或 0 命中兜底可搜到上传附件
+        let store_direct = GrepTool::new()
+            .execute(
+                r#"{"pattern":"NEEDLE","path":".jeikcode_store"}"#,
+                &ctx(d.path()),
+            )
+            .await;
         assert!(
-            r.content.contains("hidden.txt"),
-            ".gitignore must not hide a searchable file: {}",
-            r.content
+            store_direct.content.contains("upload.txt"),
+            "explicit path=.jeikcode_store must search upload store: {}",
+            store_direct.content
+        );
+        let zero_fallback = GrepTool::new()
+            .execute(r#"{"pattern":"NEEDLE upload"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            zero_fallback.content.contains("upload.txt"),
+            "zero-match fallback must search upload store: {}",
+            zero_fallback.content
+        );
+        // `include_ignored=true` 穿透 `.gitignore`
+        let ignored_open = GrepTool::new()
+            .execute(
+                r#"{"pattern":"NEEDLE","include_ignored":true}"#,
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            ignored_open.content.contains("hidden.txt"),
+            "include_ignored=true must penetrate .gitignore: {}",
+            ignored_open.content
         );
     }
 
@@ -1792,7 +2059,7 @@ mod tests {
         std::fs::write(d.path().join("noise.txt"), "NEEDLE noise\n").unwrap();
         std::fs::write(d.path().join("keep.rs"), "NEEDLE keep\n").unwrap();
 
-        let default = GrepTool
+        let default = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(default.content.contains("keep.rs"), "{}", default.content);
@@ -1802,7 +2069,7 @@ mod tests {
             default.content
         );
 
-        let unfiltered = GrepTool
+        let unfiltered = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE","include_ignored":true}"#,
                 &ctx(d.path()),
@@ -1827,7 +2094,7 @@ mod tests {
         std::fs::write(d.path().join("noise.txt"), "NEEDLE noise\n").unwrap();
         std::fs::write(d.path().join("keep.rs"), "NEEDLE keep\n").unwrap();
 
-        let default = GrepTool
+        let default = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(default.content.contains("keep.rs"), "{}", default.content);
@@ -1837,7 +2104,7 @@ mod tests {
             default.content
         );
 
-        let opened = GrepTool
+        let opened = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE","include_ignored":true}"#,
                 &ctx(d.path()),
@@ -1862,29 +2129,37 @@ mod tests {
         std::fs::write(d.path().join("secret.txt"), "NEEDLE secret\n").unwrap();
         std::fs::write(d.path().join("keep.rs"), "NEEDLE keep\n").unwrap();
 
-        let default = GrepTool
+        let default = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(default.content.contains("keep.rs"), "{}", default.content);
+        // 敏感文件内容绝不被搜索，末尾顺路敏感角标告知跳过的路径
         assert!(
-            !default.content.contains("secret.txt"),
-            "project .jeikcode sensitive rule must hide grep: {}",
+            !default.content.contains("NEEDLE secret"),
+            "project .jeikcode sensitive file content must not be searched: {}",
+            default.content
+        );
+        assert!(
+            default
+                .content
+                .contains("[Skipped sensitive paths (not searched): secret.txt]"),
+            "must append trailing skipped sensitive badge: {}",
             default.content
         );
 
-        let ignored_only = GrepTool
+        let ignored_only = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE","include_ignored":true}"#,
                 &ctx(d.path()),
             )
             .await;
         assert!(
-            !ignored_only.content.contains("secret.txt"),
-            "include_ignored must never open sensitive paths: {}",
+            !ignored_only.content.contains("NEEDLE secret"),
+            "include_ignored must never search sensitive paths: {}",
             ignored_only.content
         );
 
-        let opened = GrepTool
+        let opened = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE","include_sensitive":true}"#,
                 &ctx(d.path()),
@@ -1910,7 +2185,7 @@ mod tests {
         std::fs::write(d.path().join("src/noise.txt"), "NEEDLE noise\n").unwrap();
         std::fs::write(d.path().join("src/keep.rs"), "NEEDLE keep\n").unwrap();
 
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE","path":"src"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("keep.rs"), "{}", r.content);
@@ -1934,7 +2209,7 @@ mod tests {
         std::fs::write(d.path().join("keep.generated.txt"), "NEEDLE keep\n").unwrap();
         std::fs::write(d.path().join("other.generated.txt"), "NEEDLE other\n").unwrap();
 
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("keep.generated.txt"), "{}", r.content);
@@ -1958,7 +2233,7 @@ mod tests {
         std::fs::write(d.path().join("sub/noise.txt"), "NEEDLE noise\n").unwrap();
         std::fs::write(d.path().join("sub/keep.rs"), "NEEDLE keep\n").unwrap();
 
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE","path":"sub"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("keep.rs"), "{}", r.content);
@@ -1974,7 +2249,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         // Non-credential dotfile: sensitive paths remain hard-excluded below.
         std::fs::write(d.path().join(".hidden-notes"), "NEEDLE dotfile\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE","include_ignored":true}"#,
                 &ctx(d.path()),
@@ -1993,7 +2268,7 @@ mod tests {
         std::fs::write(d.path().join(".codegraphignore"), "noise.txt\n").unwrap();
         std::fs::write(d.path().join("noise.txt"), "NEEDLE_NOISE\n").unwrap();
 
-        let noise = GrepTool
+        let noise = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE_NOISE"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -2013,7 +2288,7 @@ mod tests {
         );
 
         // Regex mode must also drive the hint through the real matcher.
-        let regex = GrepTool
+        let regex = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE_\\w+","is_regex":true}"#,
                 &ctx(d.path()),
@@ -2027,7 +2302,7 @@ mod tests {
 
         // A pattern that does not occur in the ignored file must NOT produce
         // the ignore hint: the response stays the ordinary zero-match message.
-        let unrelated = GrepTool
+        let unrelated = GrepTool::new()
             .execute(r#"{"pattern":"NO_SUCH_TOKEN_ANYWHERE"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -2043,7 +2318,7 @@ mod tests {
         std::fs::write(d.path().join(".codegraphignore.graph"), ".env\n.env.*\n").unwrap();
         std::fs::write(d.path().join(".env.local"), "SECRET_TOKEN\n").unwrap();
 
-        let sensitive = GrepTool
+        let sensitive = GrepTool::new()
             .execute(r#"{"pattern":"SECRET_TOKEN"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -2064,7 +2339,7 @@ mod tests {
             sensitive.content
         );
 
-        let still_hidden = GrepTool
+        let still_hidden = GrepTool::new()
             .execute(
                 r#"{"pattern":"SECRET_TOKEN","include_ignored":true}"#,
                 &ctx(d.path()),
@@ -2084,7 +2359,7 @@ mod tests {
         std::fs::write(d.path().join("logs/app.log"), "NEEDLE_LOG\n").unwrap();
         std::fs::write(d.path().join("keep.rs"), "NEEDLE_LOG\n").unwrap();
 
-        let default = GrepTool
+        let default = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE_LOG"}"#, &ctx(d.path()))
             .await;
         assert!(default.content.contains("keep.rs"), "{}", default.content);
@@ -2094,20 +2369,29 @@ mod tests {
             default.content
         );
 
-        // include_ignored is independent: it must NOT open logs.
-        let ignored = GrepTool
+        // C5: `include_logs` 已并入 `include_ignored`，且显式 `path="logs"` / `glob="*.log"` 也可直接打开日志。
+        let ignored = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE_LOG","include_ignored":true}"#,
                 &ctx(d.path()),
             )
             .await;
         assert!(
-            !ignored.content.contains("logs/app.log"),
-            "include_ignored must not open logs: {}",
+            ignored.content.contains("logs/app.log"),
+            "include_ignored=true must open log files: {}",
             ignored.content
         );
 
-        let opened = GrepTool
+        let by_glob = GrepTool::new()
+            .execute(r#"{"pattern":"NEEDLE_LOG","glob":"*.log"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            by_glob.content.contains("logs/app.log"),
+            "explicit glob=*.log must auto-open log files: {}",
+            by_glob.content
+        );
+
+        let opened = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE_LOG","include_logs":true}"#,
                 &ctx(d.path()),
@@ -2115,7 +2399,7 @@ mod tests {
             .await;
         assert!(
             opened.content.contains("logs/app.log"),
-            "include_logs must open log files: {}",
+            "legacy include_logs alias must still open log files: {}",
             opened.content
         );
     }
@@ -2128,7 +2412,7 @@ mod tests {
         std::fs::write(d.path().join(".codegraphignore.graph"), ".env\n.env.*\n").unwrap();
         std::fs::write(d.path().join(".env.local"), "SECRET\n").unwrap();
 
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE_LOG"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("No matches found"), "{}", r.content);
@@ -2137,7 +2421,11 @@ mod tests {
             "zero-match must explain the default log exclusion: {}",
             r.content
         );
-        assert!(r.content.contains("include_logs=true"), "{}", r.content);
+        assert!(
+            r.content.contains("include_ignored=true") && r.content.contains("glob=\"*.log\""),
+            "{}",
+            r.content
+        );
         assert!(
             r.content.contains("Sensitive path hint"),
             "sensitive and log hints must coexist: {}",
@@ -2152,17 +2440,24 @@ mod tests {
         std::fs::write(d.path().join(".env.local"), "NEEDLE_SECRET\n").unwrap();
         std::fs::write(d.path().join("keep.rs"), "NEEDLE_SECRET\n").unwrap();
 
-        let default = GrepTool
+        let default = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE_SECRET"}"#, &ctx(d.path()))
             .await;
         assert!(default.content.contains("keep.rs"), "{}", default.content);
         assert!(
-            !default.content.contains(".env.local"),
-            "sensitive files are default-excluded from grep: {}",
+            !default.content.contains(".env.local:1:"),
+            "sensitive files are never searched by default: {}",
+            default.content
+        );
+        assert!(
+            default
+                .content
+                .contains("[Skipped sensitive paths (not searched): .env.local]"),
+            "trailing skipped sensitive badge must surface .env.local: {}",
             default.content
         );
 
-        let opened = GrepTool
+        let opened = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE_SECRET","include_sensitive":true}"#,
                 &ctx(d.path()),
@@ -2246,7 +2541,7 @@ mod tests {
         std::fs::write(d.path().join("src/a.rs"), "NEEDLE rust\n").unwrap();
         std::fs::write(d.path().join("src/a.txt"), "NEEDLE text\n").unwrap();
         std::fs::write(d.path().join("top.rs"), "NEEDLE top\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE","glob":"*.rs"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -2263,7 +2558,7 @@ mod tests {
     async fn default_context_is_zero() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("f.txt"), "line 1\nNEEDLE two\nline 3\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE"}"#, &ctx(d.path()))
             .await;
         assert!(r.content.contains("f.txt:2:NEEDLE two"), "{}", r.content);
@@ -2276,9 +2571,10 @@ mod tests {
 
     #[test]
     fn description_and_schema_steer_to_code_explore() {
-        let d = GrepTool.description();
+        let tool = GrepTool::new();
+        let d = tool.description();
         assert!(d.contains("Search file contents"), "{d}");
-        let schema = GrepTool.parameters_schema();
+        let schema = GrepTool::new().parameters_schema();
         let pat = schema["properties"]["pattern"]["description"]
             .as_str()
             .unwrap_or("");
@@ -2289,7 +2585,7 @@ mod tests {
     async fn recovers_pattern_from_query_alias_and_constraint_description() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "首次运行 ok\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"path":".","description":" [Constraint: pattern: 首次运行]"}"#,
                 &ctx(d.path()),
@@ -2299,7 +2595,7 @@ mod tests {
         assert!(r.content.contains("recovered"), "{}", r.content);
         assert!(r.content.contains("a.txt:1:"), "{}", r.content);
 
-        let r2 = GrepTool
+        let r2 = GrepTool::new()
             .execute(r#"{"path":".","query":"首次运行"}"#, &ctx(d.path()))
             .await;
         assert!(!r2.is_error, "{}", r2.content);
@@ -2312,7 +2608,7 @@ mod tests {
             "GetSalePostSettingData() {}\n",
         )
         .unwrap();
-        let r3 = GrepTool
+        let r3 = GrepTool::new()
             .execute(
                 r#"{"description":" [Constraint: path: Models/Service/CustomerRelationService.cs, pattern: GetSalePostSettingData]"}"#,
                 &ctx(d.path()),
@@ -2332,7 +2628,7 @@ mod tests {
 
         // Weak-model payload: pattern-only Constraint, no top-level pattern.
         std::fs::write(d.path().join("track.txt"), "positionTracking here\n").unwrap();
-        let r4 = GrepTool
+        let r4 = GrepTool::new()
             .execute(
                 r#"{"description":" [Constraint: pattern: positionTracking]"}"#,
                 &ctx(d.path()),
@@ -2347,27 +2643,90 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("file.txt"), "hello world\n").unwrap();
 
-        // Pattern has uppercase; by default agent exploration is case-insensitive:
-        let r1 = GrepTool
+        // C5 smart-case: 纯小写不区分大小写，含大写字母精确区分大小写
+        let r_lower = GrepTool::new()
+            .execute(r#"{"pattern":"hello"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            r_lower.content.contains("hello world"),
+            "{}",
+            r_lower.content
+        );
+
+        let r_upper = GrepTool::new()
             .execute(r#"{"pattern":"HELLO"}"#, &ctx(d.path()))
             .await;
-        assert!(r1.content.contains("hello world"), "{}", r1.content);
+        assert!(
+            r_upper.content.contains("No matches found"),
+            "smart-case must treat uppercase pattern as case-sensitive: {}",
+            r_upper.content
+        );
 
-        // With case_insensitive: false, it is strictly case-sensitive:
-        let r2 = GrepTool
-            .execute(
-                r#"{"pattern":"HELLO","case_insensitive":false}"#,
-                &ctx(d.path()),
-            )
-            .await;
-        assert!(r2.content.contains("No matches found"), "{}", r2.content);
-
-        // Alias "i" also works:
-        let r3 = GrepTool
+        // Explicit case_insensitive=true / alias "i" overrides smart-case:
+        let r3 = GrepTool::new()
             .execute(r#"{"pattern":"HELLO","i":true}"#, &ctx(d.path()))
             .await;
         assert!(!r3.is_error, "{}", r3.content);
         assert!(r3.content.contains("hello world"), "{}", r3.content);
+    }
+
+    #[tokio::test]
+    async fn grep_schema_8_params_and_adaptive_artifact_spill_over_20kib() {
+        // C5: 精确 8 个参数，保留 is_regex
+        let tool = GrepTool::new();
+        let schema = tool.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(
+            props.len(),
+            8,
+            "grep schema must expose 8 params: {props:?}"
+        );
+        for k in [
+            "pattern",
+            "path",
+            "glob",
+            "output_mode",
+            "context",
+            "max_results",
+            "is_regex",
+            "include_ignored",
+        ] {
+            assert!(props.contains_key(k), "missing {k}");
+        }
+
+        // N3: > 20 KiB 自适应双模降级落盘 ArtifactStore，返回分布表 + 样本 + artifact:// 句柄
+        let d = tempfile::tempdir().unwrap();
+        let art_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(art_dir.path()));
+        for f in 0..5 {
+            let mut body = String::new();
+            for line in 0..40 {
+                body.push_str(&format!(
+                    "needle_token_line_{f}_{line}: {}\n",
+                    "payload_data_".repeat(12)
+                ));
+            }
+            std::fs::write(d.path().join(format!("mod_{f}.rs")), body).unwrap();
+        }
+        let grep = GrepTool::new()
+            .with_artifact_store(Arc::clone(&store))
+            .with_inline_budget_bytes(20 * 1024);
+        let r = grep
+            .execute(r#"{"pattern":"needle_token_line"}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content.contains("Matches by file:")
+                && r.content.contains("Sample matches:")
+                && r.content.contains("read(path=\"artifact://"),
+            "broad grep > 20 KiB must degrade to distribution table + samples + artifact handle: {}",
+            r.content
+        );
+        assert!(
+            r.content.len() < 8 * 1024,
+            "degraded summary must stay compact, got {} bytes",
+            r.content.len()
+        );
     }
 
     #[tokio::test]
@@ -2377,7 +2736,7 @@ mod tests {
         std::fs::write(d.path().join("b.rs"), "no match\n").unwrap();
         std::fs::write(d.path().join("c.rs"), "NEEDLE here\n").unwrap();
 
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"NEEDLE","output_mode":"files_with_matches"}"#,
                 &ctx(d.path()),
@@ -2399,7 +2758,7 @@ mod tests {
         std::fs::write(d.path().join("app.rs"), "TOKEN\n").unwrap();
         std::fs::write(d.path().join("app.txt"), "TOKEN\n").unwrap();
 
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"TOKEN","type":"rust"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -2419,7 +2778,7 @@ mod tests {
         std::fs::write(d.path().join("ignore.txt"), "COMMON_MARKER\n").unwrap();
 
         // c# / cs
-        let r_csharp = GrepTool
+        let r_csharp = GrepTool::new()
             .execute(r#"{"pattern":"COMMON_MARKER","type":"c#"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -2434,7 +2793,7 @@ mod tests {
         );
 
         // vue
-        let r_vue = GrepTool
+        let r_vue = GrepTool::new()
             .execute(
                 r#"{"pattern":"COMMON_MARKER","type":"vue"}"#,
                 &ctx(d.path()),
@@ -2444,7 +2803,7 @@ mod tests {
         assert!(!r_vue.content.contains("Program.cs"), "{}", r_vue.content);
 
         // react (tsx/jsx/ts/js)
-        let r_react = GrepTool
+        let r_react = GrepTool::new()
             .execute(
                 r#"{"pattern":"COMMON_MARKER","type":"react"}"#,
                 &ctx(d.path()),
@@ -2462,7 +2821,7 @@ mod tests {
         );
 
         // java
-        let r_java = GrepTool
+        let r_java = GrepTool::new()
             .execute(
                 r#"{"pattern":"COMMON_MARKER","type":"java"}"#,
                 &ctx(d.path()),
@@ -2476,13 +2835,13 @@ mod tests {
         assert!(!r_java.content.contains("Program.cs"), "{}", r_java.content);
 
         // c
-        let r_c = GrepTool
+        let r_c = GrepTool::new()
             .execute(r#"{"pattern":"COMMON_MARKER","type":"c"}"#, &ctx(d.path()))
             .await;
         assert!(r_c.content.contains("main.c"), "{}", r_c.content);
         assert!(!r_c.content.contains("Program.cs"), "{}", r_c.content);
 
-        let r_alias = GrepTool
+        let r_alias = GrepTool::new()
             .execute(r#"{"pattern":"COMMON_MARKER","type":"js"}"#, &ctx(d.path()))
             .await;
         assert!(r_alias.content.contains("index.js"), "{}", r_alias.content);
@@ -2494,7 +2853,7 @@ mod tests {
     async fn file_path_with_glob_still_searches_the_file() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("event.rs"), "cached tokens here\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"cached","path":"event.rs","glob":"*.rs"}"#,
                 &ctx(d.path()),
@@ -2517,7 +2876,7 @@ mod tests {
     async fn glob_matching_nothing_explains_zero_files() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.rs"), "NEEDLE\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE","glob":"*.zig"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
@@ -2528,12 +2887,12 @@ mod tests {
     async fn explicit_case_sensitive_false_disables_smart_case() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "Hello\nhello\n").unwrap();
-        let r_smart = GrepTool
+        let r_smart = GrepTool::new()
             .execute(r#"{"pattern":"hello"}"#, &ctx(d.path()))
             .await;
         assert!(r_smart.content.contains("Hello"), "{}", r_smart.content);
         assert!(r_smart.content.contains("hello"), "{}", r_smart.content);
-        let r_strict = GrepTool
+        let r_strict = GrepTool::new()
             .execute(
                 r#"{"pattern":"hello","case_insensitive":false}"#,
                 &ctx(d.path()),
@@ -2555,7 +2914,7 @@ mod tests {
         std::fs::write(nm.join("index.js"), "export const TARGET = 42;\n").unwrap();
 
         // Searching root directory ignores node_modules by default (zero noise):
-        let r_root = GrepTool
+        let r_root = GrepTool::new()
             .execute(r#"{"pattern":"TARGET"}"#, &ctx(d.path()))
             .await;
         assert!(
@@ -2565,7 +2924,7 @@ mod tests {
         );
 
         // Explicitly targeting the sub-package path allows searching it:
-        let r_pkg = GrepTool
+        let r_pkg = GrepTool::new()
             .execute(
                 r#"{"pattern":"TARGET","path":"node_modules/my-lib"}"#,
                 &ctx(d.path()),
@@ -2616,7 +2975,7 @@ mod tests {
         .unwrap();
 
         // 精确复现用户上报案例：模型习惯性对标点加转义并且传递 regex: false
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"\\.register\\(","regex":false}"#,
                 &ctx(d.path()),
@@ -2630,7 +2989,7 @@ mod tests {
         );
 
         // 默认字面量模式（未传 regex 字段）时带有反斜杠转义，同样自愈救活
-        let r_default = GrepTool
+        let r_default = GrepTool::new()
             .execute(r#"{"pattern":"\\.register\\("}"#, &ctx(d.path()))
             .await;
         assert!(!r_default.is_error, "{}", r_default.content);
@@ -2647,7 +3006,7 @@ mod tests {
         std::fs::write(d.path().join("app.ts"), "function setupApp(config) {\n").unwrap();
 
         // 模型传入 setupApp\(，未闭合括号在正则中是非法的，但去转义字面量能完美救活
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"setupApp\\(","is_regex":false}"#,
                 &ctx(d.path()),
@@ -2671,7 +3030,7 @@ mod tests {
         .unwrap();
 
         // 模型在字面量模式下传递复合正则 fn\s+register
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"fn\\s+register","regex":false}"#,
                 &ctx(d.path()),
@@ -2696,7 +3055,7 @@ mod tests {
         )
         .unwrap();
 
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"\\.register\\(","regex":false}"#,
                 &ctx(d.path()),
@@ -2721,7 +3080,7 @@ mod tests {
             ".app-sidebar {\n  width: 12px;\n}\n",
         )
         .unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":".sidebar {","is_regex":true}"#,
                 &ctx(d.path()),
@@ -2733,7 +3092,7 @@ mod tests {
 
         // 合法量词不受影响，仍按重复语义工作
         std::fs::write(d.path().join("rep.txt"), "aab\n").unwrap();
-        let r2 = GrepTool
+        let r2 = GrepTool::new()
             .execute(r#"{"pattern":"a{2}b","is_regex":true}"#, &ctx(d.path()))
             .await;
         assert!(!r2.is_error, "{}", r2.content);
@@ -2750,7 +3109,7 @@ mod tests {
             ".sidebar-rail {\n  width: 48px;\n}\n",
         )
         .unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(
                 r#"{"pattern":"side.*rail {","regex":false}"#,
                 &ctx(d.path()),
@@ -2766,14 +3125,14 @@ mod tests {
     async fn zero_match_with_ambiguous_metachars_hints_is_regex() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.css"), ".other {\n}\n").unwrap();
-        let r = GrepTool
+        let r = GrepTool::new()
             .execute(r#"{"pattern":".sidebar {","path":"a.css"}"#, &ctx(d.path()))
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("No matches found"), "{}", r.content);
         assert!(r.content.contains("is_regex=true"), "{}", r.content);
 
-        let plain = GrepTool
+        let plain = GrepTool::new()
             .execute(r#"{"pattern":"absent_xyz"}"#, &ctx(d.path()))
             .await;
         assert!(!plain.content.contains("is_regex"), "{}", plain.content);

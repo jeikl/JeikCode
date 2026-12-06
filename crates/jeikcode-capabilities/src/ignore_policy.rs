@@ -147,12 +147,20 @@ impl IgnorePolicy {
     /// scan is only needed by full graph indexing and search walks, not by every
     /// explicit `read`.
     pub fn load_deep(root: &Path) -> Self {
+        Self::load_deep_with_cancel(root, None)
+    }
+
+    /// 带取消令牌与硬上限的深度加载：仅限工作区内调用，受 500ms 超时与 5,000 目录上限保护。
+    pub fn load_deep_with_cancel(
+        root: &Path,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Self {
         let mut policy = Self::load(root);
         let root = policy.root.clone();
         let mut hasher = DefaultHasher::new();
         policy.fingerprint.hash(&mut hasher);
 
-        for path in nested_ignore_files(&root) {
+        for path in nested_ignore_files(&root, cancel) {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -504,11 +512,20 @@ fn fast_policy_cache() -> &'static Mutex<HashMap<PathBuf, (u64, IgnorePolicy)>> 
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 嵌套忽略文件扫描硬限制（F4 防卡死）：最多扫 500ms、最多 5,000 个目录，并响应取消令牌。
+const NESTED_IGNORE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const NESTED_IGNORE_MAX_DIRS: usize = 5_000;
+
 /// Nested ignore files under `root` (depth > 0). The project `.jeikcode`
 /// directory is loaded by [`IgnorePolicy::load`] already; VCS/build/vendor trees
 /// are skipped so this stays a directory-only scan.
-fn nested_ignore_files(root: &Path) -> Vec<PathBuf> {
+fn nested_ignore_files(
+    root: &Path,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + NESTED_IGNORE_TIMEOUT;
+    let mut dirs_scanned = 0usize;
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -535,6 +552,15 @@ fn nested_ignore_files(root: &Path) -> Vec<PathBuf> {
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
+        dirs_scanned += 1;
+        if dirs_scanned > NESTED_IGNORE_MAX_DIRS {
+            break;
+        }
+        if dirs_scanned % 128 == 0 {
+            if cancel.is_some_and(|c| c.is_cancelled()) || std::time::Instant::now() >= deadline {
+                break;
+            }
+        }
         for name in [
             ".codegraphignore",
             ".codegraignore",
@@ -556,6 +582,8 @@ fn is_nested_skip_dir(name: &str) -> bool {
         name,
         ".git"
             | ".jeikcode"
+            | ".jeik"
+            | ".claude"
             | "node_modules"
             | "target"
             | "dist"

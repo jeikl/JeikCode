@@ -14,7 +14,12 @@
 //! for discovery. Results are sorted by modification time, capped at 300 by default
 //! (raise `limit`).
 
-use super::{err, for_each_project_entry, is_absolute_path, not_found_hint, ok, resolve_path};
+use super::{
+    check_hard_skip_pattern_conflict, effective_search_timeout_secs, err,
+    for_each_project_entry_with_options, for_each_upload_store_entry,
+    format_skipped_sensitive_badge, is_absolute_path, is_os_mega_root, mega_root_downgrade_listing,
+    not_found_hint, ok, path_in_upload_store, resolve_path, WalkReport,
+};
 use crate::tool_feedback::{format_path_not_found, parse_tool_args};
 use async_trait::async_trait;
 use globset::GlobBuilder;
@@ -24,8 +29,10 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const DEFAULT_MAX_RESULTS: usize = 300;
+const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_RESULTS_CAP: usize = 2000;
+/// `glob` 单次返回字节软上限（16 KiB，防止超长路径列表灌爆上下文）。
+const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub struct GlobTool;
 
@@ -66,34 +73,19 @@ impl Tool for GlobTool {
         "glob"
     }
     fn description(&self) -> &str {
-        "Find files matching a glob pattern under a base directory. Defaults exclude build/cache/dependency paths; logs are included. Sensitive paths require include_sensitive=true (approval)."
+        "Find files matching a glob pattern under a base directory (default limit: 100, 16 KiB cap). Respects .gitignore and .codegraphignore by default; set include_ignored=true or pass an explicit directory path to include ignored dirs. Sensitive paths are skipped by default and reported in a trailing badge."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Glob pattern (e.g. '*.rs', '**/*.toml')." },
+                "pattern": { "type": "string", "description": "Glob pattern (e.g. '*.rs', 'src/**/*.toml')." },
                 "path": { "type": "string", "default": ".", "description": "Base directory to search in (default '.'). Must be a directory." },
-                "limit": { "type": "integer", "default": 300, "description": "Maximum number of paths to return (default 300)." },
-                "case_sensitive": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Whether to match case-sensitively (default false)."
-                },
-                "include_dirs": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Whether to include matching directory paths (default false)."
-                },
+                "limit": { "type": "integer", "default": 100, "description": "Maximum number of paths to return (default 100)." },
                 "include_ignored": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include non-sensitive paths filtered from search: build artifacts, caches, and dependencies. Log paths are already included by glob."
-                },
-                "include_sensitive": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Include sensitive credential paths (default false). Requires approval outside Auto mode."
+                    "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies)."
                 }
             },
             "required": ["pattern"]
@@ -145,6 +137,19 @@ impl Tool for GlobTool {
         // Models often prefix a pattern with `./`; the walked relative path never has that prefix.
         let normalized_pattern = normalize_match_pattern(&match_pattern);
         let has_separator = normalized_pattern.contains('/');
+
+        // 防线 2（N5②）：HARD_SKIP_DIRS 冲突 0ms 快纠偏（如 pattern 含 `.jeikcode/` 而 path 非该目录）。
+        if let Some(redirect) = check_hard_skip_pattern_conflict(&normalized_pattern, &base, "glob")
+        {
+            return ok(redirect);
+        }
+
+        // 防线 3（N5①④）：OS 巨型根无界深递归 1ms 软降级，返回第 1 层子目录清单（最多 30 条）。
+        let unbounded_recursive = !has_separator || normalized_pattern.contains("**");
+        if unbounded_recursive && is_os_mega_root(&base, &ctx.working_dir) {
+            return ok(mega_root_downgrade_listing(&base, "glob", &a.pattern));
+        }
+
         let matcher = match GlobBuilder::new(&normalized_pattern)
             .literal_separator(true)
             .case_insensitive(!a.case_sensitive)
@@ -156,6 +161,7 @@ impl Tool for GlobTool {
 
         let wd = ctx.working_dir.clone();
         let hint_wd = wd.clone();
+        let badge_wd = wd.clone();
         let base2 = base.clone();
         let hint_base = base.clone();
         let hint_matcher = matcher.clone();
@@ -166,10 +172,11 @@ impl Tool for GlobTool {
         let include_sensitive = a.include_sensitive;
         let case_sensitive = a.case_sensitive;
         let match_pattern_clone = match_pattern.clone();
-        let search_secs = super::tool_timeouts().search_secs;
+        let search_secs = effective_search_timeout_secs(&base, &ctx.working_dir);
+        let cancel = ctx.cancel.clone();
         let res = tokio::task::spawn_blocking(move || {
             let deadline = Instant::now() + Duration::from_secs(search_secs);
-            let (mut hits, mut timed_out) = run_glob_walk(
+            let (mut hits, mut timed_out, mut walk_report) = run_glob_walk(
                 &base2,
                 &wd,
                 &matcher,
@@ -178,12 +185,14 @@ impl Tool for GlobTool {
                 include_ignored,
                 include_sensitive,
                 deadline,
+                Some(&cancel),
             );
 
             // 零额外交互静默自愈：若首轮搜索 0 匹配且检测到反斜杠转义通配符/标点（例如 `\*.rs`、`foo\.rs` 等），
             // 剥离防卫性转义后重新构建 matcher 重试一次，救活大模型常见模式
             if hits.is_empty()
                 && !timed_out
+                && !walk_report.cancelled
                 && has_escaped_glob_metachars(&match_pattern_clone)
                 && Instant::now() < deadline
             {
@@ -197,7 +206,7 @@ impl Tool for GlobTool {
                         .build()
                     {
                         let retry_matcher = g.compile_matcher();
-                        let (retry_hits, retry_timed_out) = run_glob_walk(
+                        let (retry_hits, retry_timed_out, retry_report) = run_glob_walk(
                             &base2,
                             &wd,
                             &retry_matcher,
@@ -206,29 +215,82 @@ impl Tool for GlobTool {
                             include_ignored,
                             include_sensitive,
                             deadline,
+                            Some(&cancel),
                         );
                         if !retry_hits.is_empty() {
                             hits = retry_hits;
                             timed_out = retry_timed_out;
+                            walk_report = retry_report;
                         }
                     }
                 }
             }
 
+            // N4②：主遍历 0 命中时兜底扫描 `<base>/.jeikcode_store`（显式指向或零命中才触达）。
+            if hits.is_empty()
+                && !timed_out
+                && !walk_report.cancelled
+                && !path_in_upload_store(&base2)
+                && Instant::now() < deadline
+            {
+                for_each_upload_store_entry(&base2, Some(&cancel), |entry| {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        return false;
+                    }
+                    let path = entry.path();
+                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+                    if !is_file && !(include_dirs && is_dir) {
+                        return true;
+                    }
+                    let matched = if has_separator {
+                        let rel = path.strip_prefix(&base2).unwrap_or(path);
+                        matcher.is_match(rel)
+                    } else {
+                        matcher.is_match(entry.file_name())
+                    };
+                    if matched {
+                        let mut shown =
+                            crate::pathnorm::to_display(path.strip_prefix(&wd).unwrap_or(path));
+                        if is_dir && !shown.ends_with('/') {
+                            shown.push('/');
+                        }
+                        let mtime = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        hits.push((shown, mtime));
+                    }
+                    true
+                });
+            }
+
             // Sort by modification time descending (most recently modified first)
             hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let file_paths: Vec<String> = hits.into_iter().map(|(shown, _)| shown).collect();
-            (file_paths, timed_out)
+            (file_paths, timed_out, walk_report)
         })
         .await;
 
         match res {
-            Ok((hits, timed_out)) if hits.is_empty() => {
+            Ok((hits, timed_out, walk_report)) if hits.is_empty() => {
                 let noun = if include_dirs { "paths" } else { "files" };
                 let mut msg = format!("No {noun} matching \"{pattern}\"");
+                if walk_report.cancelled {
+                    msg.push_str("\n[Search cancelled]");
+                    return ok(msg);
+                }
                 if timed_out {
                     msg.push_str(&format!(
                         "\n[Search timed out after {search_secs}s; narrow the pattern/path]"
+                    ));
+                }
+                if walk_report.hit_entry_cap {
+                    msg.push_str(&format!(
+                        "\n[Walk cap reached ({} entries); narrow `path` or `pattern`]",
+                        walk_report.max_entries
                     ));
                 }
                 let hint = super::search_visibility_hint(
@@ -260,15 +322,20 @@ impl Tool for GlobTool {
                 };
                 if !hint.sensitive.is_empty() {
                     msg.push_str(&format!(
-                        "\n[Sensitive path hint: {} credential file(s) under this path are excluded from search (e.g. {}).{} Use `read` with explicit approval, or retry with include_sensitive=true (approval required outside Auto mode).]",
+                        "\n[Sensitive path hint: {} credential file(s) under this path are excluded from search (e.g. {}).{} Use `read` with explicit path/approval.]",
                         hint.sensitive.len(),
                         examples(&hint.sensitive),
                         rule(&hint.sensitive_source)
                     ));
+                } else if let Some(badge) =
+                    format_skipped_sensitive_badge(&walk_report.skipped_sensitive, &badge_wd)
+                {
+                    msg.push('\n');
+                    msg.push_str(&badge);
                 }
                 if !a.include_ignored && !hint.noise.is_empty() {
                     msg.push_str(&format!(
-                        "\n[Search ignore hint: {} file(s) under this path are excluded by `.codegraphignore` (e.g. {}).{} If the target is one of them, retry with include_ignored=true.]",
+                        "\n[Search ignore hint: {} file(s) under this path are excluded by `.gitignore` / `.codegraphignore` (e.g. {}).{} If the target is one of them, retry with include_ignored=true.]",
                         hint.noise.len(),
                         examples(&hint.noise),
                         rule(&hint.noise_source)
@@ -276,7 +343,7 @@ impl Tool for GlobTool {
                 }
                 ok(msg)
             }
-            Ok((mut hits, timed_out)) => {
+            Ok((mut hits, timed_out, walk_report)) => {
                 let cap = a
                     .limit
                     .unwrap_or(DEFAULT_MAX_RESULTS)
@@ -285,14 +352,28 @@ impl Tool for GlobTool {
                 if total > cap {
                     hits.truncate(cap);
                 }
+                // C4: 16 KiB 字节上限保护
+                let mut shown_lines: Vec<String> = Vec::with_capacity(hits.len());
+                let mut byte_len = 0usize;
+                let mut byte_capped = false;
+                for line in hits {
+                    if !shown_lines.is_empty()
+                        && byte_len + line.len() + 1 > MAX_OUTPUT_BYTES.saturating_sub(512)
+                    {
+                        byte_capped = true;
+                        break;
+                    }
+                    byte_len += line.len() + 1;
+                    shown_lines.push(line);
+                }
                 let noun = if include_dirs { "paths" } else { "files" };
                 let mut out = format!(
                     "{total} {noun} found (sorted by modification time, most recent first):\n{}",
-                    hits.join("\n")
+                    shown_lines.join("\n")
                 );
                 let hint = glob_overflow_hint(
                     total,
-                    cap,
+                    if byte_capped { shown_lines.len() } else { cap },
                     timed_out,
                     a.include_ignored,
                     &a.pattern,
@@ -301,6 +382,22 @@ impl Tool for GlobTool {
                 if !hint.is_empty() {
                     out.push_str("\n\n");
                     out.push_str(&hint);
+                }
+                if walk_report.hit_entry_cap {
+                    out.push_str(&format!(
+                        "\n[Walk cap reached ({} entries); narrow `path` or `pattern` for complete results]",
+                        walk_report.max_entries
+                    ));
+                }
+                if walk_report.cancelled {
+                    out.push_str("\n[Search cancelled; partial results shown]");
+                }
+                // N4④ 顺路敏感角标：即使命中了非敏感文件（如 `.env.example`），仍附 1 行提示被跳过敏感路径。
+                if let Some(badge) =
+                    format_skipped_sensitive_badge(&walk_report.skipped_sensitive, &badge_wd)
+                {
+                    out.push('\n');
+                    out.push_str(&badge);
                 }
                 ok(out)
             }
@@ -345,7 +442,8 @@ fn glob_overflow_hint(
     hint
 }
 
-/// 执行单次文件系统遍历并搜集命中项
+/// 执行单次文件系统遍历并搜集命中项（贯通 `cancel` 与顺路敏感角标）
+#[allow(clippy::too_many_arguments)]
 fn run_glob_walk(
     base: &Path,
     wd: &Path,
@@ -355,18 +453,18 @@ fn run_glob_walk(
     include_ignored: bool,
     include_sensitive: bool,
     deadline: Instant,
-) -> (Vec<(String, std::time::SystemTime)>, bool) {
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> (Vec<(String, std::time::SystemTime)>, bool, WalkReport) {
     let mut timed_out = false;
     let mut hits: Vec<(String, std::time::SystemTime)> = Vec::new();
-    // hidden=false: glob searches hidden files by default. `.gitignore` is not
-    // applied to search; `.jeikcode_store` is always visited.
-    for_each_project_entry(
+    let report = for_each_project_entry_with_options(
         base,
         wd,
         false,
         include_ignored,
         true,
         include_sensitive,
+        cancel,
         |entry| {
             if Instant::now() >= deadline {
                 timed_out = true;
@@ -412,7 +510,7 @@ fn run_glob_walk(
             true
         },
     );
-    (hits, timed_out)
+    (hits, timed_out, report)
 }
 
 /// 检查模式串是否包含反斜杠转义的 glob/regex 元字符或点号（例如 `\*`、`\.`、`\?` 等）
@@ -989,25 +1087,151 @@ mod tests {
         std::fs::create_dir(d.path().join(".git")).unwrap();
         std::fs::write(
             d.path().join(".gitignore"),
-            ".jeikcode_store/\nsecret.txt\n",
+            ".jeikcode_store/\n.jeik/\nsecret.txt\n",
         )
         .unwrap();
         std::fs::write(d.path().join("secret.txt"), "").unwrap();
+        std::fs::create_dir_all(d.path().join(".jeik")).unwrap();
+        std::fs::write(d.path().join(".jeik/noise.md"), "noise").unwrap();
         std::fs::create_dir_all(d.path().join(".jeikcode_store")).unwrap();
         std::fs::write(d.path().join(".jeikcode_store/notes.md"), "hello").unwrap();
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
+
+        // N4: 默认遵循 `.gitignore`（滤掉 secret.txt 与 .jeik/），普通有命中搜索不扫描 .jeikcode_store
         let r = GlobTool.execute(r#"{"pattern":"*"}"#, &ctx(d.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("keep.rs"), "{}", r.content);
+        assert!(!r.content.contains("secret.txt"), "{}", r.content);
+        assert!(!r.content.contains("noise.md"), "{}", r.content);
+
+        // N4②: 显式指向 `.jeikcode_store` 或主遍历 0 命中时自动触达上传附件目录
+        let store_direct = GlobTool
+            .execute(
+                r#"{"pattern":"*","path":".jeikcode_store"}"#,
+                &ctx(d.path()),
+            )
+            .await;
         assert!(
-            r.content.contains("notes.md"),
-            "upload store must remain visible: {}",
-            r.content
+            store_direct.content.contains("notes.md"),
+            "{}",
+            store_direct.content
+        );
+
+        let zero_hit_fallback = GlobTool
+            .execute(r#"{"pattern":"notes.md"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            zero_hit_fallback.content.contains("notes.md"),
+            "zero-match fallback must discover upload store files: {}",
+            zero_hit_fallback.content
+        );
+
+        // 显式指向忽略目录 `.jeik` 或传 `include_ignored=true` 自动穿透
+        let explicit_jeik = GlobTool
+            .execute(r#"{"pattern":"*.md","path":".jeik"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            explicit_jeik.content.contains("noise.md"),
+            "{}",
+            explicit_jeik.content
+        );
+
+        let with_ignored = GlobTool
+            .execute(r#"{"pattern":"*","include_ignored":true}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            with_ignored.content.contains("secret.txt"),
+            "{}",
+            with_ignored.content
+        );
+    }
+
+    #[tokio::test]
+    async fn anti_blind_scan_defenses_schema_cancel_and_sensitive_badge() {
+        // C4: Schema 精简为 4 个参数
+        let schema = GlobTool.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(
+            props.len(),
+            4,
+            "glob schema must expose exactly 4 params: {props:?}"
+        );
+        for k in ["pattern", "path", "limit", "include_ignored"] {
+            assert!(props.contains_key(k), "missing {k}");
+        }
+
+        // N5②: HARD_SKIP_DIRS 冲突 0ms 快纠偏
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("keep.rs"), "").unwrap();
+        std::fs::write(d.path().join(".env"), "SECRET=1").unwrap();
+        std::fs::write(d.path().join(".env.example"), "SECRET=demo").unwrap();
+        let conflict = GlobTool
+            .execute(r#"{"pattern":"**/.jeikcode/sessions/*"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            conflict.content.contains("HARD_SKIP_DIRS"),
+            "must redirect HARD_SKIP_DIRS pattern conflict: {}",
+            conflict.content
+        );
+
+        // N4④: 命中 `.env.example` 时末尾仍附顺路敏感角标 `.env`
+        let env_hits = GlobTool
+            .execute(r#"{"pattern":".env*"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            env_hits.content.contains(".env.example"),
+            "{}",
+            env_hits.content
         );
         assert!(
-            r.content.contains("secret.txt"),
-            ".gitignore must not hide a searchable file: {}",
-            r.content
+            env_hits
+                .content
+                .contains("[Skipped sensitive paths (not searched):")
+                && env_hits.content.contains(".env"),
+            "must attach trailing skipped sensitive badge even on non-zero hit: {}",
+            env_hits.content
+        );
+
+        // N5①④: OS 巨型根精确拦截，而临时目录/兄弟项目目录 100% 放行
+        let home = crate::pathutil::home_dir().expect("home dir");
+        assert!(
+            crate::tools::is_os_mega_root(&home, d.path()),
+            "home dir must be classified as mega-root when not working_dir"
+        );
+        assert!(
+            !crate::tools::is_os_mega_root(d.path(), d.path()),
+            "working_dir itself must never be blocked as mega-root"
+        );
+        let sibling = d.path().join("sibling_project");
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert!(
+            !crate::tools::is_os_mega_root(&sibling, d.path()),
+            "concrete subdirectory / sibling project must pass through"
+        );
+        let mega_res = GlobTool
+            .execute(
+                &serde_json::json!({"pattern":"**/*.rs","path":home.to_string_lossy()}).to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            mega_res
+                .content
+                .contains("blocked unbounded recursive scan on OS mega-root"),
+            "mega-root unbounded ** must downgrade in 1ms: {}",
+            mega_res.content
+        );
+
+        // F5: 取消令牌立即中断
+        let cancelled_ctx = ctx(d.path());
+        cancelled_ctx.cancel.cancel();
+        let cancelled = GlobTool
+            .execute(r#"{"pattern":"*.rs"}"#, &cancelled_ctx)
+            .await;
+        assert!(
+            cancelled.content.contains("cancelled") || cancelled.content.contains("No files"),
+            "{}",
+            cancelled.content
         );
     }
 

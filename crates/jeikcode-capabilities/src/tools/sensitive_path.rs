@@ -653,7 +653,7 @@ mod tests {
     #[tokio::test]
     async fn include_sensitive_search_requires_approval() {
         let gate = SensitivePathGate::pinned(std::env::temp_dir());
-        let tool: Arc<dyn Tool> = Arc::new(crate::tools::GrepTool);
+        let tool: Arc<dyn Tool> = Arc::new(crate::tools::GrepTool::new());
         let mut call = ToolCall {
             id: "1".into(),
             name: "grep".into(),

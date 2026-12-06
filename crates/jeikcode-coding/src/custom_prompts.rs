@@ -56,7 +56,8 @@ const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 - No proactive configuration reads: When the user asks about current tools, MCP, Skills, rules, what we have discussed, or similar, answer directly from the interaction history visible in your current context and from the visible `<available_skills>`, `<mcp_server_instructions>`, `<system_rules>`, `<memory>`, `<user_preferences>`, `<project_instructions>`, etc. Read configuration proactively only when the user explicitly asks to inspect the configured models, query session file records, troubleshoot JeikCode logs, or makes another equally explicit request.
 
 ## Configuration Directories
-- Global configuration, sessions, and logs live under `~/.jeikcode/`; project configuration lives under `./` or `./.jeikcode/`. Do not read configuration proactively unless the user has a clear intent for you to do so.
+- Global configuration, sessions, and logs live under `{jeikcode_data_dir}` (also reachable via `~/.jeikcode/`); project configuration lives under `./` or `./.jeikcode/`. Do not read configuration proactively unless the user has a clear intent for you to do so.
+- `~` is automatically expanded to `{user_home}` by built-in tools; when inspecting sessions, config, or logs, pass exact paths under `{jeikcode_data_dir}/...` (or `~/.jeikcode/...`) directly.
 - Preference and rule files (for example, `AGENTS.md`, `JEIKCODE.md`, `CLAUDE.md`, `rules.md`, `glossary.md`, `dbwords.md`, `preferences/memory.md`, `preferences/user-wrap.md`) take effect immediately upon modification. When the user asks you to change project standards, only scan and modify `./AGENTS.md`.
 
 ## PRECEDENCE:
@@ -71,8 +72,11 @@ const BUILTIN_ENVIRONMENT_TEMPLATE: &str = "\
 ## Runtime Environment
 - Platform: {os_platform}.
 - Hardware: {hardware_spec}.
+- User home: `{user_home}`.
+- JeikCode data directory: `{jeikcode_data_dir}`.
 - Project working directory: `{working_dir}`.
 - Command habit: {command_habit}.
+- Prohibited actions: never run unbounded `**` recursive `glob`/`grep` scans on OS mega-roots (`C:/Users`, `/`, `$HOME`).
 - Temp files: use `\"$TMPDIR\"` instead of hardcoding `/tmp`; it works for shell-internal paths and as an argument to native Windows programs (python / node / curl, etc.); use `\"$TMPDIR_WIN\"` for nested non-bash shells.
 - Desktop: use `\"$DESKTOP\"` instead of assuming `~/Desktop`; it honors a relocated or redirected desktop; `\"$DESKTOP_WIN\"` is the equivalent alias.
 - Resource constraint: Do not run resource-heavy builds or tests (such as Rust or Go compilation/test suites) on machines with less than 1 GB of RAM.{github_coauthor_section}
@@ -1096,6 +1100,12 @@ pub fn render_builtin_environment_with_options(
                 .map(|p| jeikcode_capabilities::pathnorm::to_display(&p))
                 .unwrap_or_else(|_| ".".to_string())
         });
+    let user_home = dirs::home_dir()
+        .map(|p| jeikcode_capabilities::pathnorm::to_display(&p))
+        .unwrap_or_else(|| "~".to_string());
+    let jeikcode_data_dir = resolve_global_home_dir()
+        .map(|p| jeikcode_capabilities::pathnorm::to_display(&p))
+        .unwrap_or_else(|| "~/.jeikcode".to_string());
     let github_coauthor_section = if include_github_coauthor {
         format!("\n\n{BUILTIN_GITHUB_COAUTHOR_SECTION}")
     } else {
@@ -1104,6 +1114,8 @@ pub fn render_builtin_environment_with_options(
     BUILTIN_ENVIRONMENT_TEMPLATE
         .replace("{os_platform}", &os_platform)
         .replace("{hardware_spec}", &hardware_spec)
+        .replace("{user_home}", &user_home)
+        .replace("{jeikcode_data_dir}", &jeikcode_data_dir)
         .replace("{working_dir}", &cwd)
         .replace("{command_habit}", &command_habit)
         .replace("{github_coauthor_section}", &github_coauthor_section)

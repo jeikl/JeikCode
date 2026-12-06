@@ -8,11 +8,11 @@ use crate::hook::{
     Continuation, ContinuationKind, ContinuationVisibility, HookChain, LifecycleHooks, TurnCtx,
 };
 use crate::message::{
-    CompactReport, CompactTrigger, CompactionStrategy, CompactionView, Conversation, ImageContent,
-    Message, MessageMeta, MessageNoticeMeta, NoCompaction, SessionSnapshot, SNAPSHOT_VERSION,
-    TURN_DIAGNOSTIC_ORIGIN,
+    CompactReport, CompactTrigger, CompactionStage, CompactionStrategy, CompactionView,
+    Conversation, ImageContent, Message, MessageMeta, MessageNoticeMeta, NoCompaction,
+    SessionSnapshot, SNAPSHOT_VERSION, TURN_DIAGNOSTIC_ORIGIN,
 };
-use crate::middleware::{AfterOutcome, BeforeOutcome, ToolMiddleware};
+use crate::middleware::{AfterOutcome, BatchToolOutput, BeforeOutcome, ToolMiddleware};
 use crate::provider::{ChatOptions, LlmProvider};
 use crate::request::RequestCtx;
 use crate::retry::{self, RetryClass, RetryEngine, RetryStep};
@@ -37,6 +37,13 @@ const MODEL_PERF_MAX_TPS: f64 = 10_000.0;
 const MODEL_PERF_HELD_SHARE: u64 = 4;
 const MODEL_PERF_THINK_PACE: u128 = 20;
 const MODEL_PERF_HELD_WINDOW_MS: u64 = 1_000;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn estimate_output_tokens_from_counts(cjk_chars: u64, other_chars: u64) -> u64 {
     let tokens = cjk_chars as f64 + (other_chars as f64 / 4.0);
@@ -2004,6 +2011,20 @@ impl RunningAgent {
     }
 
     fn should_compact(&self, convo: &Conversation) -> Option<CompactTrigger> {
+        self.should_compact_with_mode(convo, false)
+    }
+
+    /// 任务边界自动压缩评估：既覆盖高水位（Tier-1.5 / Tier-2），也允许在完整 Turn 边界
+    /// 由策略只读预检唤醒 Tier-1 轻量无损脱脂（冷缓存 5 分钟免费清 / 热脉冲三锁）。
+    fn should_compact_at_boundary(&self, convo: &Conversation) -> Option<CompactTrigger> {
+        self.should_compact_with_mode(convo, true)
+    }
+
+    fn should_compact_with_mode(
+        &self,
+        convo: &Conversation,
+        at_turn_boundary: bool,
+    ) -> Option<CompactTrigger> {
         let thresh = self.compact_threshold?;
         let include_reasoning = !self.provider.excludes_reasoning_history();
         // Measure the context the NEXT request will carry: the provider's prompt
@@ -2032,7 +2053,31 @@ impl RunningAgent {
         let live = self.provider.context_window();
         let window = if live > 0 { live } else { recorded_window };
         let budget = input_watermark_budget(window);
-        auto_compact_trigger(used, budget, thresh)
+        if let Some(trigger) = auto_compact_trigger(used, budget, thresh) {
+            return Some(trigger);
+        }
+        // 未达大压缩线时，仅在完整 Turn 边界由策略决定是否执行一次 Tier-1 零 LLM 脱脂。
+        if at_turn_boundary && self.compaction.is_enabled() && budget > 0 {
+            let utilization = used as f32 / budget as f32;
+            let trigger = CompactTrigger::Auto { utilization };
+            let view = CompactionView {
+                messages: &convo.messages,
+                trigger: trigger.clone(),
+                ctx_window: budget,
+                used_tokens: used,
+                utilization,
+                sacred_floor: convo.sacred_floor(),
+                at_turn_boundary: true,
+                now_ms: now_epoch_ms(),
+                compact_threshold: self.compact_threshold,
+                allow_tier15_fallback: true,
+                compaction_baseline_tokens: convo.compaction_baseline_tokens,
+            };
+            if self.compaction.classify_stage(&view) == CompactionStage::Lightweight {
+                return Some(trigger);
+            }
+        }
+        None
     }
 
     /// Give an in-kernel continuation the same automatic-compaction opportunity as
@@ -2083,42 +2128,61 @@ impl RunningAgent {
         (ctx_window, used_tokens, utilization)
     }
 
-    /// 返回当前触发对应的策略阶段索引：0 = 非摘要阶段（如轻量存根），1 = 摘要阶段。
-    fn compaction_trigger_stage(&self, convo: &Conversation, trigger: &CompactTrigger) -> usize {
+    /// 返回当前触发对应的策略分级阶段（0 = 非摘要阶段，1 = 摘要阶段）。
+    fn compaction_trigger_stage(
+        &self,
+        convo: &Conversation,
+        trigger: &CompactTrigger,
+        at_turn_boundary: bool,
+        allow_tier15_fallback: bool,
+    ) -> CompactionStage {
         let floor = convo.sacred_floor();
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, trigger);
-        usize::from(self.compaction.will_summarize(&CompactionView {
+        self.compaction.classify_stage(&CompactionView {
             messages: &convo.messages,
             trigger: trigger.clone(),
             ctx_window,
             used_tokens,
             utilization,
             sacred_floor: floor,
-        }))
+            at_turn_boundary,
+            now_ms: now_epoch_ms(),
+            compact_threshold: self.compact_threshold,
+            allow_tier15_fallback,
+            compaction_baseline_tokens: convo.compaction_baseline_tokens,
+        })
     }
 
     async fn compact_before_internal_continuation(
         &self,
         convo: &mut Conversation,
         attempted_stages: &mut [bool; 2],
-        midturn_auto_attempted: &mut bool,
+        midturn_tier15_attempted: &mut bool,
+        midturn_tier2_attempted: &mut bool,
         ctx: Option<&TurnCtx>,
     ) {
         let Some(trigger) = self.should_compact(convo) else {
             return;
         };
-        let stage = self.compaction_trigger_stage(convo, &trigger);
+        let stage_kind =
+            self.compaction_trigger_stage(convo, &trigger, false, !*midturn_tier15_attempted);
+        let stage = usize::from(stage_kind == CompactionStage::Summarize);
         if attempted_stages[stage] {
             return;
         }
         attempted_stages[stage] = true;
-        let report = self.run_compaction(convo, trigger, ctx).await;
+        let report = self
+            .run_compaction(convo, trigger, ctx, false, !*midturn_tier15_attempted)
+            .await;
+        if stage_kind == CompactionStage::EngineeringFallback {
+            *midturn_tier15_attempted = true;
+        }
         // 内部续跑的 stage 1 本质上与回合内 mid-turn Auto 同一摘要阶段；
-        // 若该次尝试未实际移除历史（noop 或仅改写），同步锁存 midturn_auto，
+        // 若该次尝试未实际移除历史（noop 或仅改写），同步锁存 midturn_tier2，
         // 避免下一轮请求前紧接着重复触发一次无意义的摘要规划。
         if stage == 1 && !midturn_auto_should_rearm(report) {
-            *midturn_auto_attempted = true;
+            *midturn_tier2_attempted = true;
         }
     }
 
@@ -2142,6 +2206,8 @@ impl RunningAgent {
         convo: &mut Conversation,
         trigger: CompactTrigger,
         ctx: Option<&TurnCtx>,
+        at_turn_boundary: bool,
+        allow_tier15_fallback: bool,
     ) -> Option<CompactReport> {
         let trigger_for_event = trigger.clone(); // `trigger` is moved into the view below
         let floor = convo.sacred_floor();
@@ -2157,6 +2223,11 @@ impl RunningAgent {
                 used_tokens,
                 utilization,
                 sacred_floor: floor,
+                at_turn_boundary,
+                now_ms: now_epoch_ms(),
+                compact_threshold: self.compact_threshold,
+                allow_tier15_fallback,
+                compaction_baseline_tokens: convo.compaction_baseline_tokens,
             };
             // Announce BEFORE the plan/summary so drivers render a live
             // "Compacting..." status for EVERY compaction pass — stub-only passes
@@ -2261,6 +2332,7 @@ impl RunningAgent {
                 let mut c = Conversation {
                     messages: snap.messages.clone(),
                     cache_epoch: snap.cache_epoch,
+                    compaction_baseline_tokens: snap.compaction_baseline_tokens,
                 };
                 // An externally-supplied or mid-turn-persisted snapshot may be
                 // API-INVALID: a DANGLING assistant tool_call (a tool_use with no
@@ -2369,7 +2441,13 @@ impl RunningAgent {
                 // plan (no epoch burn).
                 AgentCommand::Compact { focus } => {
                     let _ = self
-                        .run_compaction(&mut convo, CompactTrigger::Manual { focus }, None)
+                        .run_compaction(
+                            &mut convo,
+                            CompactTrigger::Manual { focus },
+                            None,
+                            true,
+                            false,
+                        )
                         .await;
                 }
                 AgentCommand::SendMessage { text, images } => {
@@ -2569,10 +2647,11 @@ impl RunningAgent {
         // compaction opens a NEW epoch, then the fresh user message + turn run
         // append-only on the compacted history. NEVER fired inside run_turn's round
         // loop (that would reopen the within-turn cache break).
-        let boundary_summary_latched = if let Some(trigger) = self.should_compact(convo) {
-            let stage = self.compaction_trigger_stage(convo, &trigger);
-            let report = self.run_compaction(convo, trigger, None).await;
-            stage == 1 && !midturn_auto_should_rearm(report)
+        let boundary_summary_latched = if let Some(trigger) = self.should_compact_at_boundary(convo)
+        {
+            let stage = self.compaction_trigger_stage(convo, &trigger, true, true);
+            let report = self.run_compaction(convo, trigger, None, true, true).await;
+            stage == CompactionStage::Summarize && !midturn_auto_should_rearm(report)
         } else {
             false
         };
@@ -2948,7 +3027,7 @@ impl RunningAgent {
                 // cache-safe trigger point.
                 AgentCommand::Compact { focus } => {
                     let _ = self
-                        .run_compaction(convo, CompactTrigger::Manual { focus }, None)
+                        .run_compaction(convo, CompactTrigger::Manual { focus }, None, true, false)
                         .await;
                 }
                 AgentCommand::CancelSteer { text, message_id } => {
@@ -3423,11 +3502,12 @@ impl RunningAgent {
         // both in one round (the observed q2 -> q3 -> assistant bug).
         let mut initial_prompt_round = true;
         let mut over_window_warned = false;
-        // Whether the mid-turn AUTO compaction pass has run this turn. Mainstream
-        // agents check the context threshold before every model call; we do the
-        // same, but at most ONCE per turn so a no-op pass cannot thrash. The
-        // 100%-watermark emergency block below remains the hard backstop.
-        let mut midturn_auto_attempted = boundary_summary_latched;
+        // 中回合自动压缩拆为独立双闩锁：
+        // - `midturn_tier15_attempted`：本 Turn 是否已尝试过 Tier-1.5 工程降级（无 LLM 收窄至当前 Turn 存根）；
+        // - `midturn_tier2_attempted`：本 Turn 是否已锁死 Tier-2 锚定摘要（避免无损缩减时每轮空转）。
+        // 两者解耦后，Tier-1.5 抢救成功压回水位时不会卡死同 Turn 后续真正涨到 0.88 * W 后的 Tier-2 升级。
+        let mut midturn_tier15_attempted = false;
+        let mut midturn_tier2_attempted = boundary_summary_latched;
         // Per-turn state for the always-on coarse fuse. Unlike the exact guard's
         // session-owned streak, this only describes consecutive rounds of this
         // running turn.
@@ -3589,6 +3669,8 @@ impl RunningAgent {
                     let mut message =
                         Message::user_with_images(input.text.clone(), input.images.clone());
                     message.display_text = display_text.clone();
+                    // 标记为回合中途转向消息，压缩划定完整 Turn 边界时将其归入当前 Turn。
+                    message.is_steer = true;
                     // 身份契约：折叠的转向沿用客户端铸造的 id（若有），
                     // 否则内核照旧分配。两者都必须进 snapshot/display/事件三处。
                     message.id = input.message_id.clone();
@@ -3619,28 +3701,18 @@ impl RunningAgent {
             // provider can spuriously compact persistent conversation state, while
             // synthesized results can make the final wire larger than estimated.
             Conversation::repair_pairing(&mut messages);
-            // MID-TURN AUTO COMPACTION (mainstream timing): pi / opencode /
-            // grok-build all check the context threshold before EVERY model call,
-            // not only at task boundaries. Do the same with the gentle `Auto`
-            // strategy (recent-window kept verbatim, old span drained+summarized)
-            // instead of waiting for the 100% overflow ladder. A pass re-arms a
-            // later round ONLY when it actually removed history (drain+summary);
-            // a stub rewrite or a refused/no-op pass latches for the rest of the
-            // turn (stub-only passes exist to protect the prefix cache). If it
-            // cannot shrink (single huge input), the emergency block below still
-            // owns the hard backstop.
-            if !midturn_auto_attempted && self.compaction.is_enabled() {
+            // 中回合自动压缩检查（严格禁跑 Tier-1 破热缓存，仅在大压缩线 >= threshold 时介入）：
+            // 先按需尝试 Tier-1.5 工程降级（收窄至仅保护当前完整 Turn）；若仍超线或同 Turn 后续再涨到线，
+            // 凭借独立双闩锁平滑升级 Tier-2 锚定摘要，彻底根除单闩锁卡死升级的缺陷。
+            if (!midturn_tier15_attempted || !midturn_tier2_attempted)
+                && self.compaction.is_enabled()
+            {
                 let window = self.provider.context_window();
-                let estimated_prompt =
+                let mut estimated_prompt =
                     self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, window);
                 if let Some(utilization) =
                     midturn_auto_utilization(window, self.compact_threshold, estimated_prompt)
                 {
-                    // Only the HIGH-QUALITY drain+summary path is worth a mid-turn
-                    // cache break. A pure-stub strategy keeps the task-boundary
-                    // cadence it was designed for (the stub exists to protect the
-                    // prefix cache, and mid-turn stubbing would rewrite a prefix the
-                    // current turn already sent).
                     let view = CompactionView {
                         messages: &convo.messages,
                         trigger: CompactTrigger::Auto { utilization },
@@ -3648,30 +3720,87 @@ impl RunningAgent {
                         used_tokens: estimated_prompt,
                         utilization,
                         sacred_floor: convo.sacred_floor(),
+                        at_turn_boundary: false,
+                        now_ms: now_epoch_ms(),
+                        compact_threshold: self.compact_threshold,
+                        allow_tier15_fallback: !midturn_tier15_attempted,
+                        compaction_baseline_tokens: convo.compaction_baseline_tokens,
                     };
-                    if self.compaction.will_summarize(&view) {
-                        let report = self
+                    let stage = self.compaction.classify_stage(&view);
+                    if stage == CompactionStage::EngineeringFallback && !midturn_tier15_attempted {
+                        let _ = self
                             .run_compaction(
                                 convo,
                                 CompactTrigger::Auto { utilization },
                                 Some(&turn_ctx),
+                                false,
+                                true,
                             )
                             .await;
-                        // Re-arm only when the pass actually REMOVED history
-                        // (drain+summary). `cache_epoch` alone is insufficient: an
-                        // in-place stub rewrite also bumps the epoch while leaving
-                        // every message in place, so keying on it would rewrite the
-                        // prefix (and bust the provider cache) on every round.
-                        if !midturn_auto_should_rearm(report) {
-                            midturn_auto_attempted = true;
-                            internal_auto_compaction_attempted_stages[1] = true;
-                        }
+                        midturn_tier15_attempted = true;
                         messages = convo.model_history();
                         self.hooks.pre_request(&mut messages, &turn_ctx).await;
                         let stored_wire = convo.model_history();
                         appended_only &= messages.len() >= stored_wire.len()
                             && messages[..stored_wire.len()] == stored_wire[..];
                         Conversation::repair_pairing(&mut messages);
+                        estimated_prompt = self.estimate_wire_prompt_tokens(
+                            convo,
+                            &messages,
+                            tool_defs_est,
+                            window,
+                        );
+                    }
+                    // 若 Tier-1.5 未介入，或 Tier-1.5 抢救后仍未降回阈值以下，继续评估 Tier-2 锚定摘要。
+                    if !midturn_tier2_attempted {
+                        if let Some(tier2_util) = midturn_auto_utilization(
+                            window,
+                            self.compact_threshold,
+                            estimated_prompt,
+                        ) {
+                            let tier2_view = CompactionView {
+                                messages: &convo.messages,
+                                trigger: CompactTrigger::Auto {
+                                    utilization: tier2_util,
+                                },
+                                ctx_window: input_watermark_budget(window),
+                                used_tokens: estimated_prompt,
+                                utilization: tier2_util,
+                                sacred_floor: convo.sacred_floor(),
+                                at_turn_boundary: false,
+                                now_ms: now_epoch_ms(),
+                                compact_threshold: self.compact_threshold,
+                                allow_tier15_fallback: false,
+                                compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                            };
+                            if self.compaction.classify_stage(&tier2_view)
+                                == CompactionStage::Summarize
+                            {
+                                let report = self
+                                    .run_compaction(
+                                        convo,
+                                        CompactTrigger::Auto {
+                                            utilization: tier2_util,
+                                        },
+                                        Some(&turn_ctx),
+                                        false,
+                                        false,
+                                    )
+                                    .await;
+                                if !midturn_auto_should_rearm(report) {
+                                    midturn_tier2_attempted = true;
+                                    internal_auto_compaction_attempted_stages[1] = true;
+                                } else {
+                                    midturn_tier15_attempted = false;
+                                }
+                                messages = convo.model_history();
+                                self.hooks.pre_request(&mut messages, &turn_ctx).await;
+                                let stored_wire = convo.model_history();
+                                appended_only &= messages.len() >= stored_wire.len()
+                                    && messages[..stored_wire.len()] == stored_wire[..];
+                                Conversation::repair_pairing(&mut messages);
+                            }
+                        }
                     }
                 }
             }
@@ -3707,6 +3836,8 @@ impl RunningAgent {
                             convo,
                             CompactTrigger::Overflow { attempt: attempts },
                             Some(&turn_ctx),
+                            false,
+                            false,
                         )
                         .await;
                     attempts += 1;
@@ -3953,6 +4084,8 @@ impl RunningAgent {
                                 attempt: overflow_attempt,
                             },
                             Some(&turn_ctx),
+                            false,
+                            false,
                         )
                         .await;
                     overflow_attempt += 1;
@@ -5165,6 +5298,8 @@ impl RunningAgent {
                                         attempt: overflow_attempt,
                                     },
                                     Some(&turn_ctx),
+                                    false,
+                                    false,
                                 )
                                 .await;
                             overflow_attempt += 1;
@@ -5711,7 +5846,8 @@ impl RunningAgent {
                     self.compact_before_internal_continuation(
                         convo,
                         &mut internal_auto_compaction_attempted_stages,
-                        &mut midturn_auto_attempted,
+                        &mut midturn_tier15_attempted,
+                        &mut midturn_tier2_attempted,
                         Some(&turn_ctx),
                     )
                     .await;
@@ -5756,7 +5892,8 @@ impl RunningAgent {
                     self.compact_before_internal_continuation(
                         convo,
                         &mut internal_auto_compaction_attempted_stages,
-                        &mut midturn_auto_attempted,
+                        &mut midturn_tier15_attempted,
+                        &mut midturn_tier2_attempted,
                         Some(&turn_ctx),
                     )
                     .await;
@@ -6303,7 +6440,16 @@ impl RunningAgent {
                 (String, String),
                 ToolCallOutcome,
             > = std::collections::HashMap::new();
-            for (plan, result_slot) in plans.iter().zip(results.iter_mut()) {
+            // Phase ③-A：先逐个执行单工具 `mw.after` 链与单条硬顶，保留批量元信息。
+            struct PendingBatchMeta {
+                plan_idx: usize,
+                effective_cwd: Option<std::path::PathBuf>,
+                post_block: Option<String>,
+            }
+            let mut batch_metas: Vec<PendingBatchMeta> = Vec::with_capacity(plans.len());
+            let mut batch_outputs: Vec<BatchToolOutput> = Vec::with_capacity(plans.len());
+            for (plan_idx, (plan, result_slot)) in plans.iter().zip(results.iter_mut()).enumerate()
+            {
                 let Some(ExecutedCallResult {
                     mut result,
                     effective_cwd,
@@ -6311,11 +6457,6 @@ impl RunningAgent {
                 else {
                     continue; // Skip plan (no result to apply)
                 };
-                // ToolMiddleware after-chain: transform / observe the result and
-                // collect any CONTINUATION decision. Middleware sees the RAW
-                // (uncapped) result. The first `Block` reason wins. The executing
-                // tool (when one ran) is threaded in so after-hooks can make
-                // tool-aware decisions (e.g. skip truncation for structured output).
                 let mut post_block: Option<String> = None;
                 let executed_tool: Option<Arc<dyn crate::tool::Tool>> = match plan {
                     CallPlan::Execute { tool, .. } => Some(Arc::clone(tool)),
@@ -6328,21 +6469,35 @@ impl RunningAgent {
                         post_block.get_or_insert(reason);
                     }
                 }
-                // KERNEL TOOL-RESULT SIZE CAP — the kernel's only built-in safety
-                // at this altitude (it cannot sandbox). Applied AFTER the
-                // after-chain and BEFORE the push+emit, so the stored history, the
-                // model (next round), and the driver all see the CAPPED result —
-                // keeping context bounded and history growth predictable
-                // (deterministic → prefix-cache safe). The tiny `(cancelled)`/error
-                // stubs never reach the cap, so they pass through untouched.
-                // A tool that opted its results out of truncation (e.g. code_explore's
-                // complete payload) is honored here too.
                 let tool_opted_out = executed_tool
                     .as_ref()
                     .is_some_and(|t| t.never_truncate_result());
                 if !tool_opted_out {
                     cap_tool_result(&mut result, self.max_tool_result_bytes);
                 }
+                batch_metas.push(PendingBatchMeta {
+                    plan_idx,
+                    effective_cwd,
+                    post_block,
+                });
+                batch_outputs.push(BatchToolOutput {
+                    result,
+                    tool: executed_tool,
+                });
+            }
+            // Phase ③-B：单批次跨工具聚合预算治理（例如并发工具总输出超限时按降序折叠大结果）。
+            if !batch_outputs.is_empty() {
+                for mw in &self.middlewares {
+                    mw.after_batch(&mut batch_outputs).await;
+                }
+            }
+            // Phase ③-C：将最终结果一致落入指纹、事件流与持久对话历史。
+            for (meta, BatchToolOutput { mut result, .. }) in
+                batch_metas.into_iter().zip(batch_outputs.into_iter())
+            {
+                let plan = &plans[meta.plan_idx];
+                let effective_cwd = meta.effective_cwd;
+                let post_block = meta.post_block;
 
                 // Build the fingerprint from what ACTUALLY executed and what the
                 // model will ACTUALLY see: middleware-final args, execution-time
@@ -9331,6 +9486,7 @@ mod output_budget_tests {
                 drain_to: 4,
                 summary: Some("compacted summary".into()),
                 rewrites: Vec::new(),
+                clear_images: Vec::new(),
                 resume_note: None,
             },
             floor,
@@ -9817,6 +9973,7 @@ mod synthetic_send_tests {
                             drain_to: view.messages.len() - 1,
                             summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
                             rewrites: vec![],
+                            clear_images: vec![],
                             resume_note: None,
                         };
                     }
@@ -9933,6 +10090,7 @@ mod synthetic_send_tests {
                         drain_to: view.messages.len() - 1,
                         summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
                         rewrites: vec![],
+                        clear_images: vec![],
                         resume_note: None,
                     };
                 }

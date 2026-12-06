@@ -30,6 +30,12 @@ use std::sync::Arc;
 /// takes down the whole session / process. Treat all injected code as
 /// must-not-panic (the SAME trust posture as the tool-sandbox contract — see
 /// [`crate::tool`]): to BLOCK a call, return [`BeforeOutcome::Deny`] from `before`; never panic.
+/// 同一并发工具批次中单条已执行结果，供 [`ToolMiddleware::after_batch`] 做跨工具聚合预算治理。
+pub struct BatchToolOutput {
+    pub result: ToolResult,
+    pub tool: Option<Arc<dyn Tool>>,
+}
+
 #[async_trait]
 pub trait ToolMiddleware: Send + Sync {
     /// Before a tool executes (after lookup). May REWRITE the call (`&mut` — change
@@ -58,6 +64,11 @@ pub trait ToolMiddleware: Send + Sync {
     async fn after(&self, _result: &mut ToolResult, _tool: Option<&dyn Tool>) -> AfterOutcome {
         AfterOutcome::Proceed
     }
+
+    /// 在同一批次全部工具调用的 `after` 与单条硬顶完成后执行（按注册顺序）。
+    /// 用于跨工具聚合预算裁剪（例如单轮并发返回过多大结果时按降序折叠为 `artifact://` 预览），
+    /// 避免单批次并发工具雪崩灌爆上下文。默认空实现保持向后兼容。
+    async fn after_batch(&self, _batch: &mut [BatchToolOutput]) {}
 }
 
 /// Gate decision returned by [`ToolMiddleware::before`]. Aligns with Claude Code's
