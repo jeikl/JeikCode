@@ -407,7 +407,7 @@ impl ToolTimeoutsConfig {
 pub struct ToolOutputConfig {
     /// Compression threshold in bytes. Results larger than this are replaced by
     /// a head/tail preview plus an `artifact_id` handle. `None` (or missing) →
-    /// the built-in default (64 KiB). `0` disables compression entirely.
+    /// adaptive window-tiered default. `0` disables compression entirely.
     #[serde(
         default = "default_tool_output_max_bytes",
         skip_serializing_if = "Option::is_none"
@@ -415,8 +415,8 @@ pub struct ToolOutputConfig {
     pub max_bytes: Option<usize>,
     /// Terminal (shell) compression threshold in bytes — the earlier line for
     /// console streams (`run_command` / `bash`). The effective line for terminal
-    /// tools is `min(max_bytes, terminal_max_bytes)`. `None` (or missing) → the
-    /// built-in default (24 KiB). `0` drops the terminal early line (terminal
+    /// tools is `min(max_bytes, terminal_max_bytes)`. `None` (or missing) →
+    /// adaptive window-tiered default. `0` drops the terminal early line (terminal
     /// tools then follow `max_bytes`).
     #[serde(
         default = "default_tool_output_terminal_max_bytes",
@@ -3899,10 +3899,10 @@ context_window = 131072
 
     #[test]
     fn tool_output_config_defaults_and_parses() {
-        // Absent section → fork defaults (64 KiB + 24 KiB terminal + whitelist).
+        // Absent section → window-adaptive defaults (`None`) + default no-fold whitelist.
         let defaulted: Config = toml::from_str("").unwrap();
-        assert_eq!(defaulted.tools.tool_output.max_bytes, Some(65536));
-        assert_eq!(defaulted.tools.tool_output.terminal_max_bytes, Some(24576));
+        assert_eq!(defaulted.tools.tool_output.max_bytes, None);
+        assert_eq!(defaulted.tools.tool_output.terminal_max_bytes, None);
         assert_eq!(
             defaulted.tools.tool_output.no_fold_tools,
             default_no_fold_tools()

@@ -3431,8 +3431,9 @@ mod tests {
         assert!(defs.contains(&"grep"), "explore subagent must have grep");
         assert!(defs.contains(&"glob"), "explore subagent must have glob");
 
-        // Mounted tools carry the REAL schema: the two visibility switches must
-        // reach subagents, otherwise they cannot search logs/sensitive paths.
+        // Mounted tools carry the REAL streamlined schema (glob 4 params, grep 8 params):
+        // `include_ignored` reaches subagents, while removed `include_sensitive` and
+        // `include_logs` stay absent from the advertised schema.
         for name in ["grep", "glob"] {
             let def = explore_defs
                 .iter()
@@ -3444,20 +3445,19 @@ mod tests {
                 "{name} must expose include_ignored to subagents"
             );
             assert!(
-                props.get("include_sensitive").is_some(),
-                "{name} must expose include_sensitive to subagents"
+                props.get("include_sensitive").is_none(),
+                "{name} schema must not re-expose removed include_sensitive"
             );
-            if name == "grep" {
-                assert!(
-                    props.get("include_logs").is_some(),
-                    "grep must expose include_logs to subagents"
-                );
-            } else {
-                assert!(
-                    props.get("include_logs").is_none(),
-                    "glob must not expose grep-only include_logs"
-                );
-            }
+            assert!(
+                props.get("include_logs").is_none(),
+                "{name} schema must not expose merged include_logs"
+            );
+            let expected_len = if name == "grep" { 8 } else { 4 };
+            assert_eq!(
+                props.as_object().map(|m| m.len()),
+                Some(expected_len),
+                "{name} must expose streamlined parameter count"
+            );
         }
 
         let worker = child_reg.mount(&[

@@ -1984,8 +1984,8 @@ mod tests {
     #[cfg(feature = "codeintel")]
     #[tokio::test]
     async fn large_code_file_returns_the_body_not_a_skeleton() {
-        // Plan A: an unsliced read of a ~1400-line source file must dump the body
-        // in one page, not replace it with a symbol outline that forces offset/limit.
+        // An unsliced read of a ~1400-line source file must return the real numbered
+        // body across the default 900-line page, never replace it with a symbol outline.
         let d = tempfile::tempdir().unwrap();
         let mut src = String::from("fn alpha() {\n");
         for _ in 0..1400 {
@@ -1993,24 +1993,35 @@ mod tests {
         }
         src.push_str("}\nfn beta() {}\n");
         std::fs::write(d.path().join("big.rs"), &src).unwrap();
-        let r = ReadFileTool::default()
+        let page1 = ReadFileTool::default()
             .execute(r#"{"file_path":"big.rs"}"#, &ctx(d.path()))
             .await;
-        assert!(!r.is_error, "{}", r.content);
+        assert!(!page1.is_error, "{}", page1.content);
         assert!(
-            !r.content.contains("File skeleton"),
+            !page1.content.contains("File skeleton"),
             "unsliced read must not hijack into a skeleton: {}",
-            r.content
+            page1.content
         );
+        assert!(page1.content.contains("alpha"), "{}", page1.content);
         assert!(
-            r.content.contains("alpha") && r.content.contains("beta"),
-            "{}",
-            r.content
-        );
-        assert!(
-            r.content.contains("let _ = 1;"),
+            page1.content.contains("let _ = 1;"),
             "body must be present: {}",
-            r.content
+            page1.content
+        );
+        assert!(
+            page1.content.contains("Showing lines 1-900") && page1.content.contains("offset=901"),
+            "1403-line file must paginate at 900 lines: {}",
+            page1.content
+        );
+
+        let page2 = ReadFileTool::default()
+            .execute(r#"{"file_path":"big.rs","offset":901}"#, &ctx(d.path()))
+            .await;
+        assert!(!page2.is_error, "{}", page2.content);
+        assert!(
+            page2.content.contains("beta"),
+            "tail page must contain trailing symbol: {}",
+            page2.content
         );
     }
 
