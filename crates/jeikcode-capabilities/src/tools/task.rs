@@ -24,7 +24,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_GLOBAL_SUBAGENT_CONCURRENCY: usize = 64;
-const DEFAULT_SESSION_SUBAGENT_CONCURRENCY: usize = 3;
 
 static GLOBAL_SUBAGENT_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
     let cap = std::env::var("JEIKCODE_MAX_GLOBAL_SUBAGENTS")
@@ -503,7 +502,7 @@ pub struct TaskTool {
     make_explore_tools: Box<dyn Fn() -> MountedTools + Send + Sync>,
     make_worker_tools: Box<dyn Fn() -> MountedTools + Send + Sync>,
     /// `Some(n)` bounds how many children run at once across all `task` calls in this
-    /// session; `None` = follow session default (3 when session-bound, else global pool cap).
+    /// session; `None` = no per-session cap (the global safety pool still applies).
     max_concurrent: Option<usize>,
     session_sem: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     max_rounds: Option<u32>,
@@ -537,17 +536,12 @@ impl TaskTool {
     }
 
     /// Resolve the persistent per-session semaphore (lazy-initialized once).
-    fn resolve_session_semaphore(
-        &self,
-        has_parent_session: bool,
-    ) -> Option<Arc<tokio::sync::Semaphore>> {
+    fn resolve_session_semaphore(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         let mut guard = self.session_sem.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sem) = guard.as_ref() {
             return Some(Arc::clone(sem));
         }
-        let cap = self
-            .max_concurrent
-            .or_else(|| has_parent_session.then_some(DEFAULT_SESSION_SUBAGENT_CONCURRENCY))?;
+        let cap = self.max_concurrent?;
         let sem = Arc::new(tokio::sync::Semaphore::new(cap));
         *guard = Some(Arc::clone(&sem));
         Some(sem)
@@ -576,8 +570,8 @@ impl TaskTool {
         self
     }
 
-    /// Bound how many children run at once. `0` clears explicit overrides so session-bound
-    /// instances use the default fair session cap and standalone instances use global cap.
+    /// Bound how many children run at once. `0` disables the per-session cap; the global
+    /// safety pool still applies.
     pub fn with_max_concurrent(mut self, n: usize) -> Self {
         self.max_concurrent = (n != 0).then_some(n);
         *self.session_sem.lock().unwrap_or_else(|e| e.into_inner()) = self
@@ -709,12 +703,7 @@ impl Tool for TaskTool {
             .parent_session
             .as_ref()
             .and_then(|slot| slot.get().cloned());
-        #[cfg(not(feature = "session"))]
-        let has_parent_session = false;
-        #[cfg(feature = "session")]
-        let has_parent_session = parent_session_info.is_some();
-
-        let sem = self.resolve_session_semaphore(has_parent_session);
+        let sem = self.resolve_session_semaphore();
         let max_rounds = self.max_rounds;
         let tool_loop_policy = self.tool_loop_policy;
         let inherited_worker_middlewares = self.inherited_worker_middlewares.clone();
@@ -1995,6 +1984,18 @@ mod tests {
         assert_eq!(dummy().max_rounds, Some(300));
         assert_eq!(dummy().with_max_rounds(500).max_rounds, Some(500));
         assert_eq!(dummy().with_max_rounds(0).max_rounds, None);
+    }
+
+    #[test]
+    fn child_concurrency_zero_is_unbounded_and_positive_is_capped() {
+        let unbounded = dummy().with_max_concurrent(0);
+        assert_eq!(unbounded.max_concurrent, None);
+        assert!(unbounded.resolve_session_semaphore().is_none());
+
+        let capped = dummy().with_max_concurrent(2);
+        assert_eq!(capped.max_concurrent, Some(2));
+        let sem = capped.resolve_session_semaphore().unwrap();
+        assert_eq!(sem.available_permits(), 2);
     }
 
     #[test]
