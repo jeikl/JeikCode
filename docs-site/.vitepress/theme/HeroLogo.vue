@@ -40,7 +40,7 @@ onMounted(async () => {
     <div class="brand-stage">
       <span class="brand-coordinate brand-coordinate-top">JEIKCODE / CORE</span>
       <img src="/logo.svg" alt="JeikCode" class="brand-logo" />
-      <span class="brand-coordinate brand-coordinate-bottom">RUST · MIT</span>
+      <span class="brand-coordinate brand-coordinate-bottom">RUST · COMMERCIAL AUTH</span>
     </div>
 
     <div class="version-row">

@@ -13,45 +13,29 @@
       <img src="https://img.shields.io/github/v/release/jeikl/JeikCode?color=blue&label=version" alt="version">
     </a>
     <img src="https://img.shields.io/badge/rust-1.93%2B-orange.svg" alt="rust">
-    <img src="https://img.shields.io/badge/license-Non--Commercial%20(CC--BY--NC--4.0)-red.svg" alt="license">
+    <img src="https://img.shields.io/badge/license-Commercial%20Use%20Requires%20Authorization-blue.svg" alt="license">
     <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="platform">
     <a href="https://github.com/jeikl/JeikCode" target="_blank">
       <img src="https://img.shields.io/github/stars/jeikl/JeikCode?style=social" alt="GitHub Stars"/>
     </a>
   </p>
-  <p>
-    <a href="https://jeikcode.top">
-      <img src="https://img.shields.io/badge/📖_Official_Documentation-jeikcode.top-0284c7?style=for-the-badge" alt="Docs">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode">
-      <img src="https://img.shields.io/badge/⭐_Star_on_GitHub-Support_Project-2563eb?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Repo">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode/releases">
-      <img src="https://img.shields.io/badge/📥_Download_Releases-Latest-0ea5e9?style=for-the-badge" alt="Releases">
-    </a>
-  </p>
-  <p>
-    🌐 <strong>公式ドキュメント</strong>: <a href="https://jeikcode.top"><strong>https://jeikcode.top</strong></a> · 
-    ⭐ <strong>ソースコード</strong>: <a href="https://github.com/jeikl/JeikCode"><strong>https://github.com/jeikl/JeikCode</strong></a>
-  </p>
+  <p>⭐ <a href="https://jeikcode.top"><strong>公式ウェブサイトとドキュメント</strong></a></p>
 </div>
 
 ---
 
-## 📌 JeikCode とは？
+## ✨ 主な特徴
 
-**JeikCode** は、100% ピュアな **Rust** で構築された次世代のクロスプラットフォーム・フル機能オープンソース AI コーディングエージェントです。複雑な実稼働ソフトウェアエンジニアリング専用に設計され、圧倒的な軽量性と高速性、完全な制御、エンドツーエンドのマルチデバイスワークフローを提供します：
+JeikCode は実際のリポジトリ向けに作られた Rust ベースの AI コーディングエージェントです。自然言語によるコードグラフ検索、安定したプロンプトキャッシュ、カスタマイズ可能なツール体系をターミナル、デスクトップ、WebUI で提供します。
 
-- 🔍 **セマンティックコードグラフ (CodeExplore)**: 12以上の主要言語に対応する Tree-Sitter 駆動。ビジネス自然言語でコード構造や呼び出し関係を高速検索、1〜3ms のインクリメンタルパッチを実現；
-- 🛡️ **98〜99% KVキャッシュ保護 (Sacred Floor)**: 厳格な追記専用（append-only）バイト不変性とメモリ保護により、マルチターン対話でもプレフィックスを固定。キャッシュ消失を根絶し、トークン費用を90%以上削減、ミリ秒単位の TTFT を実現；
-- ⚡ **9k ミニマルプロンプトと高い規律**: 30〜50k トークンの肥大化を排除。標準対話のシステム消費は約 9〜11k トークンに抑えられ、コンテキストウィンドウを最大限コードベースに開放；
-- 📱 **オムニプラットフォームワークフロー**: ターミナル TUI、最新の WebUI、Tauri デスクトップアプリ、バックグラウンドデーモン、OpenWrt ルーター/ゲートウェイ（x86_64 / aarch64）を完全網羅。Windows、macOS、Linux、OpenWrt 間で一貫した開発体験を提供；
-- 🔒 **Gitスタイルの状態マシンアトミック保護**: ファイル編集の並行境界を厳格に保護し、ダーティライトを防止。ワンクリックの取り消し・ロールバックチェックポイントを完備；
-- 🔄 **4大業界プロトコルのネイティブサポート**: `OpenAI Chat`、`OpenAI Responses`、`Anthropic Claude`、`Google Gemini` フォーマットを統合、アカウントとモデルを完全に分離；
-- 🧩 **トリプロトコルゲートウェイとオープンエコシステム**: OpenAI / Anthropic / Gemini 互換のサーバーエンドポイントを公開し、OpenClaw や翻訳プラグインなどの外部ツールがシームレスに接続可能；
-- 🚀 **高速イテレーションとアジャイルレビュー**: コミュニティの Issue と PR を高速にレビュー・マージし、ベータビルドを迅速に提供。オープンソース共創を歓迎。
+- **CodeExplore**: 自然言語でシンボル、呼び出しチェーン、依存関係を検索。
+- **安定キャッシュ**: プロンプトのプレフィックスを安定させ、レイテンシとトークンコストを削減。
+- **軽量ツール**: 繰り返し作業と回避可能なツールエラーを削減。
+- **クロスプラットフォーム制御**: TUI、WebUI、デスクトップ、ヘッドレスサーバーで同じエージェントを使用でき、プロンプト、ツール、MCP、Skills をカスタマイズ可能。
 
----
+<p align="center">
+  <img src="./assets/jeikcode-desktop.png" width="900" alt="JeikCode Desktop ワークスペース" />
+</p>
 
 ## 🚀 インストールとクイックスタート
 
@@ -82,6 +66,26 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > ヘッドレス機器（ボックス、NAS、ソフトルーター）は CLI バイナリのみで動作します。対応表は [Supported Platforms](https://jeikcode.top/guide/supported-platforms) を参照。
+
+---
+
+## 🖼️ 製品プレビュー
+
+### CodeExplore
+
+WebUI で `/init` と入力すると、現在のワークスペースのコードグラフを直接構築できます。
+
+<p align="center">
+  <img src="./assets/jeikcode-codegraph.png" width="900" alt="WebUI からコードグラフを構築" />
+</p>
+
+### キャッシュ効率
+
+各リクエスト後にトークンとキャッシュの使用量を確認できます。
+
+<p align="center">
+  <img src="./assets/jeikcode-cache.png" width="900" alt="JeikCode キャッシュ命中統計" />
+</p>
 
 ---
 
@@ -130,10 +134,7 @@ JeikCode が開発効率の向上に役立つと感じたら、プロジェク�
 
 ---
 
+
 ## 📄 ライセンス
 
-本プロジェクトは **JeikCode 非商用・表示必須ライセンス（CC BY-NC 4.0 準拠）** で公開されています。詳細は [LICENSE](./LICENSE) を参照：
-
-1. **非商用制限**：原作者の事前の書面許可なく、本ソフトウェアの全部または一部を商業目的、商用製品への統合、収益化サービス、SaaS ホスティング、商業再配布に使用することはできません。
-2. **表示義務**：公開デプロイ、配布、フォーク、派生作品では、元の著作権表示、プロジェクト名（**JeikCode**）、作者クレジット、公式リポジトリ URL（`https://github.com/jeikl/JeikCode`）を目立つ形で保持する必要があります。
-3. **商用ライセンス**：商用ライセンス、企業統合、提携については、公式リポジトリ経由で作者にご連絡ください。
+このプロジェクトは **JeikCode Commercial Authorization License** を採用しています。非商用の利用・改変・配布は自由です。商用利用には作者の事前の書面による許可が必要です。詳細は [LICENSE](./LICENSE) を参照してください。

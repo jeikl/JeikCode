@@ -166,7 +166,7 @@ export default defineConfig({
           text: 'Edit this page on GitHub',
         },
         footer: {
-          message: 'Released under the Apache-2.0 / MIT License.',
+          message: 'Commercial use requires author authorization.',
           copyright: 'Copyright © 2026 JeikCode Contributors',
         },
         docFooter: {
@@ -249,7 +249,7 @@ export default defineConfig({
           text: '在 GitHub 上编辑此页',
         },
         footer: {
-          message: 'Released under the Apache-2.0 / MIT License.',
+          message: '商业使用必须获得作者授权。',
           copyright: 'Copyright © 2026 JeikCode Contributors',
         },
         docFooter: {

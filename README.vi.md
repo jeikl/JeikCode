@@ -13,45 +13,29 @@
       <img src="https://img.shields.io/github/v/release/jeikl/JeikCode?color=blue&label=version" alt="version">
     </a>
     <img src="https://img.shields.io/badge/rust-1.93%2B-orange.svg" alt="rust">
-    <img src="https://img.shields.io/badge/license-Non--Commercial%20(CC--BY--NC--4.0)-red.svg" alt="license">
+    <img src="https://img.shields.io/badge/license-Commercial%20Use%20Requires%20Authorization-blue.svg" alt="license">
     <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="platform">
     <a href="https://github.com/jeikl/JeikCode" target="_blank">
       <img src="https://img.shields.io/github/stars/jeikl/JeikCode?style=social" alt="GitHub Stars"/>
     </a>
   </p>
-  <p>
-    <a href="https://jeikcode.top">
-      <img src="https://img.shields.io/badge/📖_Tài_liệu_chính_thức-jeikcode.top-0284c7?style=for-the-badge" alt="Docs">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode">
-      <img src="https://img.shields.io/badge/⭐_Star_trên_GitHub-Ủng_hộ_dự_án-2563eb?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Repo">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode/releases">
-      <img src="https://img.shields.io/badge/📥_Tải_bản_phát_hành-Mới_nhất-0ea5e9?style=for-the-badge" alt="Releases">
-    </a>
-  </p>
-  <p>
-    🌐 <strong>Cổng tài liệu chính thức</strong>: <a href="https://jeikcode.top"><strong>https://jeikcode.top</strong></a> · 
-    ⭐ <strong>Mã nguồn</strong>: <a href="https://github.com/jeikl/JeikCode"><strong>https://github.com/jeikl/JeikCode</strong></a>
-  </p>
+  <p>⭐ <a href="https://jeikcode.top"><strong>Trang web chính thức và tài liệu hướng dẫn</strong></a></p>
 </div>
 
 ---
 
-## 📌 JeikCode là gì?
+## ✨ Điểm nổi bật
 
-**JeikCode** là một AI coding agent mã nguồn mở thế hệ mới, đa nền tảng và đầy đủ tính năng, được xây dựng thuần **Rust**. Thiết kế cho kỹ thuật phần mềm production phức tạp, nó mang lại sự nhẹ nhàng tối đa, kiểm soát hoàn toàn và quy trình đa thiết bị đầu-cuối:
+JeikCode là agent lập trình AI dựa trên Rust dành cho kho mã thực tế. Kết hợp tìm kiếm đồ thị mã bằng ngôn ngữ tự nhiên, cache prompt ổn định và hệ thống công cụ tùy chỉnh trên terminal, desktop và WebUI.
 
-- 🔍 **Đồ thị mã ngữ nghĩa (CodeExplore)**: dựa trên Tree-Sitter cho 12+ ngôn ngữ. Từ điển song ngữ theo miền (`thesaurus`) cho phép truy vấn mã và chuỗi gọi bằng ngôn ngữ nghiệp vụ tự nhiên, với bản vá tăng dần 1–3 ms;
-- 🛡️ **Bảo vệ KV-Cache 98–99% (Sacred Floor)**: bất biến byte append-only nghiêm ngặt và bảo toàn bộ nhớ giữ prefix hệ thống cố định qua các lượt. Loại bỏ cache thrashing, giảm chi phí token hơn 90% và nén TTFT xuống mili giây;
-- ⚡ **Prompt tối giản 9k và kỷ luật cao**: tránh prompt hệ thống phình 30–50k token. Một lượt tiêu chuẩn chỉ dùng ~9–11k token, dành tối đa ngữ cảnh cho mã nguồn; quy tắc được nạp lại nóng;
-- 📱 **Quy trình đa nền tảng và agent thống nhất**: TUI terminal, WebUI hiện đại, ứng dụng Tauri, daemon nền và router/gateway OpenWrt (x86_64 / aarch64). Trải nghiệm nhất quán trên Windows, macOS, Linux và OpenWrt;
-- 🔒 **Bảo vệ nguyên tử kiểu Git**: ranh giới chỉnh sửa đồng thời nghiêm ngặt loại bỏ ghi bẩn. Hoạt động ổn định với cả mô hình mạnh và nhẹ, kèm undo và điểm khôi phục một chạm;
-- 🔄 **Hỗ trợ gốc 4 giao thức**: `OpenAI Chat`, `OpenAI Responses`, `Anthropic Claude` và `Google Gemini`, tách biệt hoàn toàn tài khoản và mô hình;
-- 🧩 **Gateway ba giao thức và hệ sinh thái mở**: cung cấp endpoint máy chủ tương thích OpenAI, Anthropic và Gemini, cho phép OpenClaw hoặc plugin dịch kết nối dễ dàng;
-- 🚀 **Lặp nhanh và review linh hoạt**: Issue và PR cộng đồng được review, merge với tốc độ cao, kèm các bản beta nhanh.
+- **CodeExplore**: tìm ký hiệu, chuỗi gọi và phụ thuộc bằng ngôn ngữ tự nhiên.
+- **Cache ổn định**: giữ tiền tố prompt ổn định để giảm độ trễ và chi phí token.
+- **Công cụ gọn**: giảm việc lặp lại và lỗi công cụ có thể tránh.
+- **Điều khiển đa nền tảng**: dùng cùng agent trên TUI, WebUI, desktop và máy chủ headless, với prompt, công cụ, MCP và Skills tùy chỉnh.
 
----
+<p align="center">
+  <img src="./assets/jeikcode-desktop.png" width="900" alt="Không gian làm việc JeikCode Desktop" />
+</p>
 
 ## 🚀 Cài đặt và bắt đầu nhanh
 
@@ -82,6 +66,26 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > Thiết bị không giao diện (box, NAS, router phần mềm) chỉ cần binary CLI. Ma trận hỗ trợ: [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+
+---
+
+## 🖼️ Xem trước sản phẩm
+
+### CodeExplore
+
+Xây dựng đồ thị mã ngay trong WebUI bằng `/init`.
+
+<p align="center">
+  <img src="./assets/jeikcode-codegraph.png" width="900" alt="Xây dựng đồ thị mã từ WebUI" />
+</p>
+
+### Hiệu quả cache
+
+Kiểm tra lượng token và cache sau mỗi yêu cầu.
+
+<p align="center">
+  <img src="./assets/jeikcode-cache.png" width="900" alt="Thống kê cache hit của JeikCode" />
+</p>
 
 ---
 
@@ -130,10 +134,7 @@ Nếu JeikCode hữu ích cho quy trình của bạn, hãy ủng hộ quá trìn
 
 ---
 
+
 ## 📄 Giấy phép
 
-Dự án được phát hành theo **Giấy phép JeikCode Phi thương mại & Ghi công (phỏng theo CC BY-NC 4.0)**. Xem [LICENSE](./LICENSE):
-
-1. **Hạn chế phi thương mại**: không được sử dụng phần mềm hoặc tác phẩm phái sinh, toàn bộ hoặc một phần, cho mục đích thương mại, tích hợp sản phẩm thương mại, dịch vụ kiếm tiền, lưu trữ SaaS hoặc phân phối thương mại mà không có sự cho phép bằng văn bản trước của tác giả.
-2. **Ghi công bắt buộc**: mọi triển khai công khai, phân phối, fork hoặc tác phẩm phái sinh phải giữ nổi bật thông báo bản quyền gốc, tên dự án (**JeikCode**), ghi công tác giả và URL kho chính thức `https://github.com/jeikl/JeikCode`.
-3. **Cấp phép thương mại**: cho cấp phép thương mại, tích hợp doanh nghiệp hoặc hợp tác, vui lòng liên hệ tác giả qua kho chính thức.
+Dự án sử dụng **Giấy phép Cho phép Thương mại JeikCode**. Việc sử dụng, sửa đổi và phân phối phi thương mại được tự do. Mọi hình thức sử dụng thương mại đều cần được tác giả cho phép bằng văn bản trước. Xem [LICENSE](./LICENSE).
