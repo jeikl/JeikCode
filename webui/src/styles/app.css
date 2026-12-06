@@ -13276,18 +13276,26 @@ html[data-keyboard-open] .chat-landing {
     cursor: pointer;
     flex-shrink: 0;
   }
+  /* 手机端隐藏刷新按钮：浏览器原生刷新已足够，顶栏只保留设置与语言等常用操作 */
+  .session-header .top-nav-refresh-btn,
+  .session-header .top-nav-more-refresh-item {
+    display: none !important;
+  }
   /* 手机端仅在开启折叠模式（.is-collapsible）时收纳操作按钮至 ⋮ 菜单；默认展开为纯图标以最大化利用顶栏空间 */
   .session-header.is-collapsible .top-nav-desktop-action {
     display: none !important;
   }
-  .session-header.is-collapsible .top-nav-actions > button[title="刷新"],
-  .session-header.is-collapsible .top-nav-actions > button[aria-label="刷新"],
-  .session-header.is-collapsible .top-nav-actions > button[aria-label="Refresh"] {
-    display: none !important;
-  }
+  /* 设置与语言始终外显：语言在左，设置紧邻其右侧 */
   .session-header.is-collapsible .top-nav-lang-btn,
-  .session-header.is-collapsible .top-nav-theme-btn {
-    display: none !important;
+  .session-header.is-collapsible .top-nav-lang-wrap .top-nav-lang-btn,
+  .session-header .top-nav-lang-btn,
+  .session-header.is-collapsible .top-nav-settings-btn,
+  .session-header.is-collapsible .top-nav-settings-btn.top-nav-settings-btn,
+  .session-header .top-nav-settings-btn {
+    display: inline-flex !important;
+  }
+  .session-header .top-nav-more-wrap {
+    order: -1;
   }
   .session-header.is-collapsible .top-nav-more-wrap {
     display: inline-flex !important;
@@ -24890,7 +24898,6 @@ button.prompt-tag-chip.is-copyable.is-copied {
     min-width: 0;
   }
 }
-
 
 
 

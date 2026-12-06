@@ -43,6 +43,15 @@ function MobileChatGlyph() {
   );
 }
 
+function SettingsGlyph() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
+  );
+}
+
 /** 每个懒加载弹窗独占一个 Suspense 边界：共享边界时，一次 import 解析后的
  *  retry 会连带重渲染仍 pending 的兄弟 lazy 组件，Preact 在分离子树上可能把
  *  抛出的 Promise 变成 unhandled rejection（控制台 “Uncaught (in promise) Promise”）。 */
@@ -1986,7 +1995,17 @@ export function App() {
               )}
             </div>
 
-            {/* 更多收纳菜单（桌面宽屏隐藏；缩放窄屏或手机时动态显现并承载收纳项） */}
+            {/* 设置入口常驻语言右侧：桌面和手机都保持一致的右上角位置 */}
+            <button
+              type="button"
+              class="top-nav-btn top-nav-settings-btn"
+              onClick={() => setSettingsSection('system')}
+              title={t('settings.systemSettings')}
+              aria-label={t('settings.systemSettings')}
+            >
+              <SettingsGlyph />
+            </button>
+
             <div class="top-nav-more-wrap" ref={topNavMoreRef}>
               <button
                 type="button"
@@ -2006,7 +2025,7 @@ export function App() {
                 <div class="top-nav-more-menu" role="menu">
                   <button
                     type="button"
-                    class="top-nav-more-item"
+                    class="top-nav-more-item top-nav-more-refresh-item"
                     onClick={() => {
                       setTopNavMoreOpen(false);
                       window.location.reload();
