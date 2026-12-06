@@ -815,6 +815,11 @@ fn format_input_for_responses_full(
                             if let Some(Value::Object(raw_map)) = &block.raw_item {
                                 let mut clean = raw_map.clone();
                                 clean.remove("status");
+                                if clean.get("encrypted_content").is_some_and(|value| {
+                                    value.is_null() || value.as_str() == Some("")
+                                }) {
+                                    clean.remove("encrypted_content");
+                                }
                                 out.push(Value::Object(clean));
                                 echoed_block = true;
                                 continue;
@@ -2391,6 +2396,46 @@ mod tests {
         );
         assert_eq!(switched_input[1]["content"][0]["type"], "reasoning_text");
         assert_eq!(switched_input[1]["summary"][0]["type"], "summary_text");
+    }
+
+    #[test]
+    fn responses_passthrough_drops_empty_encrypted_content() {
+        let mut cfg = ResponsesConfig::new("k", "https://api.stepfun.com/v1", "step-5");
+        cfg.provider_identity = Some("step".into());
+        let scope = responses_provider_scope(&cfg);
+        let mut assistant = Message::assistant("done", vec![]);
+        assistant.reasoning_blocks = vec![ReasoningBlock {
+            text: "step".into(),
+            opaque: None,
+            provider: Some(scope.clone()),
+            id: Some("rs_1".into()),
+            raw_item: Some(json!({
+                "type": "reasoning",
+                "id": "rs_1",
+                "summary": [],
+                "content": [{ "type": "reasoning_text", "text": "step" }],
+                "encrypted_content": "",
+                "status": "completed",
+            })),
+            rejected_for: vec![],
+        }];
+
+        let body = build_request_body(
+            "step-5",
+            &[Message::user("q1"), assistant, Message::user("q2")],
+            &[],
+            &ChatOptions::default(),
+            &cfg,
+            ReasoningPolicy::Include,
+            "sess-1",
+        );
+        let input = body["input"].as_array().unwrap();
+        let reasoning = input
+            .iter()
+            .find(|item| item.get("type") == Some(&json!("reasoning")))
+            .unwrap();
+        assert!(reasoning.get("encrypted_content").is_none());
+        assert_eq!(reasoning["id"], "rs_1");
     }
 
     #[test]
