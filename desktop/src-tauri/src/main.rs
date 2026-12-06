@@ -38,6 +38,11 @@ struct WebuiOrigin {
 enum LinkAction {
     StayInWebview,
     OpenExternal,
+    Block,
+}
+
+fn is_allowed_external_scheme(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
 }
 
 /// Tauri 自己的页面。交给系统浏览器会去连一个不存在的 `tauri.localhost`。
@@ -78,37 +83,31 @@ fn is_launched_webui(url: &tauri::Url, origin: &WebuiOrigin) -> bool {
 
 /// 顶层导航：只有壳页面和这次的 WebUI 留在窗口里。
 /// `http://localhost:3000` 这类本机开发服务改由系统浏览器打开，避免盖掉当前界面。
+/// 非 `http`/`https` 外部协议（如 `file://`、`ms-msdt:`、`search-ms:` 等）一律拦截，
+/// 防止页面内链接触发系统任意程序或本地文件执行。
 fn navigation_action(url: &tauri::Url, origin: Option<&WebuiOrigin>) -> LinkAction {
     if is_shell_internal_url(url) {
         return LinkAction::StayInWebview;
     }
-    // 回环地址上的内部重载、端口变更或携带 desktop=1 标志的均保留在窗口内，绝不弹出到系统浏览器
-    if let Some(host) = url.host_str() {
-        if is_loopback_host(host) {
-            if url.query().is_some_and(|q| q.contains("desktop=")) {
-                return LinkAction::StayInWebview;
-            }
-            if origin.is_some() {
-                let (_h, saved_port, _t) = saved_webui_listen();
-                if url.port() == Some(saved_port) {
-                    return LinkAction::StayInWebview;
-                }
-            }
-        }
-    }
     if origin.is_some_and(|origin| is_launched_webui(url, origin)) {
         return LinkAction::StayInWebview;
     }
-    LinkAction::OpenExternal
+    if is_allowed_external_scheme(url) {
+        LinkAction::OpenExternal
+    } else {
+        LinkAction::Block
+    }
 }
 
 /// Markdown 链接带 `target="_blank"`，走新窗口而不是顶层导航。
-/// 除 Tauri 虚拟地址外一律交给系统浏览器，包括本机其它端口。
+/// 除 Tauri 虚拟地址外，仅 `http`/`https` 允许交给系统浏览器，其余协议一律拦截。
 fn new_window_action(url: &tauri::Url) -> LinkAction {
     if is_shell_internal_url(url) {
         LinkAction::StayInWebview
-    } else {
+    } else if is_allowed_external_scheme(url) {
         LinkAction::OpenExternal
+    } else {
+        LinkAction::Block
     }
 }
 
@@ -426,14 +425,23 @@ fn external_browser_url(url: &tauri::Url) -> String {
     url.to_string()
 }
 
-fn open_in_external_browser(url: &str) {
-    if url.contains("tauri.localhost")
-        || url.starts_with("tauri://")
-        || url.starts_with("about:")
-        || url.starts_with("data:")
-    {
-        return;
+fn sanitize_external_browser_url(raw: &str) -> Option<String> {
+    let parsed = tauri::Url::parse(raw.trim()).ok()?;
+    if !is_allowed_external_scheme(&parsed) || is_shell_internal_url(&parsed) {
+        return None;
     }
+    let host = parsed.host_str()?;
+    if host.is_empty() || host.eq_ignore_ascii_case("tauri.localhost") {
+        return None;
+    }
+    Some(parsed.as_str().to_string())
+}
+
+fn open_in_external_browser(url: &str) {
+    let Some(safe_url) = sanitize_external_browser_url(url) else {
+        return;
+    };
+    let url = safe_url.as_str();
     #[cfg(target_os = "windows")]
     {
         use std::ffi::OsStr;
@@ -1090,16 +1098,12 @@ fn main() {
                     navigation_action(url, guard.as_ref())
                 };
                 match action {
-                    LinkAction::StayInWebview => {
-                        if !is_shell_internal_url(url) {
-                            remember_webui_origin(&nav_origin, url.as_str());
-                        }
-                        true
-                    }
+                    LinkAction::StayInWebview => true,
                     LinkAction::OpenExternal => {
                         open_in_external_browser(&external_browser_url(url));
                         false
                     }
+                    LinkAction::Block => false,
                 }
             })
             .on_new_window(move |url, _features| {
@@ -2289,11 +2293,31 @@ fn read_url(
 }
 
 pub fn extract_webui_url(text: &str) -> Option<String> {
-    let start = text.find("http://").or_else(|| text.find("https://"))?;
-    let rest = &text[start..];
-    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
-    let url = rest[..end].trim_end_matches(|c: char| matches!(c, ')' | '。' | '，' | '"' | '\''));
-    url.contains("token=").then(|| url.to_string())
+    let mut offset = 0usize;
+    while let Some(slice) = text.get(offset..) {
+        let Some(rel_start) = [slice.find("http://"), slice.find("https://")]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
+            break;
+        };
+        let abs_start = offset + rel_start;
+        let rest = &text[abs_start..];
+        let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        let candidate =
+            rest[..end].trim_end_matches(|c: char| matches!(c, ')' | '。' | '，' | '"' | '\''));
+        if let Ok(parsed) = tauri::Url::parse(candidate) {
+            if parsed
+                .query_pairs()
+                .any(|(k, v)| k == "token" && !v.is_empty())
+            {
+                return Some(candidate.to_string());
+            }
+        }
+        offset = abs_start + 4;
+    }
+    None
 }
 
 fn health_ready(port: u16) -> bool {
@@ -2630,6 +2654,71 @@ mod tests {
         }
         let webui = parse_url("http://127.0.0.1:13457/?token=abc");
         assert_eq!(new_window_action(&webui), LinkAction::OpenExternal);
+
+        // Non-http(s) external URI schemes must be blocked (never ShellExecuteW / open / xdg-open).
+        for dangerous in [
+            "file:///C:/Windows/System32/calc.exe",
+            "file://attacker/share/doc.pdf",
+            "ms-msdt:/id%20PCWDiagnostic",
+            "search-ms:query=secret",
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "smb://10.0.0.1/share",
+        ] {
+            let parsed = parse_url(dangerous);
+            assert_eq!(
+                navigation_action(&parsed, Some(&launched)),
+                LinkAction::Block,
+                "navigation_action must block {dangerous}"
+            );
+            assert_eq!(
+                new_window_action(&parsed),
+                LinkAction::Block,
+                "new_window_action must block {dangerous}"
+            );
+            assert_eq!(
+                super::sanitize_external_browser_url(dangerous),
+                None,
+                "sanitize_external_browser_url must reject {dangerous}"
+            );
+        }
+        assert_eq!(
+            super::sanitize_external_browser_url("https://example.com/path?q=1").as_deref(),
+            Some("https://example.com/path?q=1")
+        );
+        assert_eq!(
+            super::sanitize_external_browser_url("https://evil.example/?ref=tauri.localhost")
+                .as_deref(),
+            Some("https://evil.example/?ref=tauri.localhost")
+        );
+        assert_eq!(
+            super::sanitize_external_browser_url("http://tauri.localhost/index.html"),
+            None
+        );
+
+        // Unlaunched loopback ports (even with ?desktop=1) must NOT stay in WebView.
+        assert_eq!(
+            navigation_action(
+                &parse_url("http://127.0.0.1:13459/?desktop=1"),
+                Some(&launched)
+            ),
+            LinkAction::OpenExternal
+        );
+    }
+
+    #[test]
+    fn extract_webui_url_skips_preceding_non_token_urls() {
+        let log = "warning: proxy at https://proxy.example.local:8443/health\n\
+                   notice: docs at http://127.0.0.1:8080/\n\
+                   WebUI ready: http://127.0.0.1:13457/?token=desk-tok-123)\n";
+        assert_eq!(
+            super::extract_webui_url(log).as_deref(),
+            Some("http://127.0.0.1:13457/?token=desk-tok-123")
+        );
+        assert_eq!(
+            super::extract_webui_url("http://127.0.0.1:13457/?token="),
+            None
+        );
     }
 
     #[test]
