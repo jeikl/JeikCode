@@ -375,3 +375,43 @@ test('latestActiveProcessItem and latestReasoningSingleLine track newest streami
   ]);
   assert.equal(settledLatestReasoning?.kind, 'reasoning');
 });
+
+test('standalone compaction or notice dividers without reasoning/tools render directly without Completed analysis wrapper', () => {
+  const messages: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '总结规则' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        { kind: 'reasoning', text: '先检查历史记录' },
+        { kind: 'tool', tool: { id: 'c1', name: 'read', args: '{"path":"AGENTS.md"}', status: 'done' } },
+        { kind: 'text', text: '规则已整理完毕。' },
+      ]),
+      origIdx: 1,
+    },
+    {
+      msg: {
+        role: 'system',
+        id: 'compact:epoch:5',
+        parts: [
+          {
+            kind: 'notice',
+            eventId: 'compact:epoch:5',
+            text: 'Tool output folded · saved ~54.2K tok',
+            noticeKind: 'compaction',
+            status: 'settled',
+          },
+        ],
+      },
+      origIdx: 2,
+    },
+  ];
+
+  const projected = projectTimelineForKeyDetails(messages, {
+    busy: false,
+    lastNonSystemIdx: 1,
+  });
+  const turn = projected[1];
+  assert.equal(turn?.kind, 'assistant_turn');
+  if (turn?.kind !== 'assistant_turn') return;
+  assert.equal(turn.processGroups.length, 1);
+  assert.deepEqual(turn.blocks.map((block) => block.kind), ['process_group', 'reply', 'notice']);
+});

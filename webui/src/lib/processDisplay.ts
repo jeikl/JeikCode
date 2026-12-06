@@ -71,7 +71,8 @@ export type TurnAssistantBlock =
   | ProcessGroupBlock
   | { kind: 'reply'; key: string; text: string; origIdx: number }
   | { kind: 'notice'; key: string; part: Extract<MsgPart, { kind: 'notice' }>; origIdx: number }
-  | { kind: 'rate_limited'; key: string; text: string; origIdx: number };
+  | { kind: 'rate_limited'; key: string; text: string; origIdx: number }
+  | { kind: 'model_switch'; key: string; model: string; origIdx: number };
 
 export interface AssistantTurnSegment {
   kind: 'assistant_turn';
@@ -391,6 +392,35 @@ export function buildAssistantTurnSegment(
     const ownerOrigIndices = [...pendingOrigSet];
     pendingProcess = [];
     pendingOrigSet = new Set<number>();
+
+    // 若组内没有任何思考或工具调用（仅包含压缩横线、状态提示、限流或切模型标记），
+    // 则直接平铺在外层渲染，避免套上“已完成分析”的虚构折叠标题。
+    const hasSubstantiveProcess = items.some(
+      (item) => item.kind === 'tool' || item.kind === 'reasoning',
+    );
+    if (!hasSubstantiveProcess) {
+      for (const item of items) {
+        if (item.kind === 'notice') {
+          blocks.push({ kind: 'notice', key: item.key, part: item.part, origIdx: item.origIdx });
+        } else if (item.kind === 'rate_limited') {
+          blocks.push({
+            kind: 'rate_limited',
+            key: item.key,
+            text: item.text,
+            origIdx: item.origIdx,
+          });
+        } else if (item.kind === 'model_switch') {
+          blocks.push({
+            kind: 'model_switch',
+            key: item.key,
+            model: item.model,
+            origIdx: item.origIdx,
+          });
+        }
+      }
+      return;
+    }
+
     const hasSearchHit = Boolean(
       opts.searchTrim &&
         items.some((item) => {
