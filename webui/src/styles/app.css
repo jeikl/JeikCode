@@ -11236,18 +11236,6 @@ html[data-keyboard-open] .chat-landing {
   border-radius: 8px !important;
 }
 
-.add-model-recommendations {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 4px 0 8px;
-}
-
-.add-model-recommendations .field-hint {
-  margin: 0;
-}
-
 /* 现代高质感胶囊开关药丸 (Toggle Pills) */
 .add-model-pills-row {
   display: flex;

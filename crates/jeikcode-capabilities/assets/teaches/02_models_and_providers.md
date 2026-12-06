@@ -118,7 +118,7 @@ reasoning_history = "exclude"
 | `context_window` | 整数 | 上下文总窗口 Token 限制（如 64000, 128000）。压缩水位 = 窗口 − 20K 固定缓冲（**输出上限不参与计算**）；自动压缩默认在**水位的 90%**（可在 `[coding]` 中通过 `compact_threshold` / `compact_max_tokens` 或 `/compact threshold` 调整）触发——上下文在窗口内动态增长。 |
 | `max_tokens` | 整数 | **模型输出能力声明**（面板档位：32K / 64K / 128K / 256K / 384K / 自定义；未配置时默认 64K），作为各协议的 max budget 原样下发给模型，模型真实输出以实际生成为准。**完全不参与上下文统计与压缩水位计算**。 |
 | `reasoning_model` | 布尔值 | 声明是否为深度推理模型（如 DeepSeek R1、o1、GLM-Zero 等）。 |
-| **`reasoning_history`** | `"exclude"` \| `"include"` | **思考历史多轮回传控制**：<br>• `"exclude"`（普通 Chat 模型默认）：多轮对话中不把前序轮次的 `<think>` 内容发回后端，节省 Token 并避免旧模型报错。<br>• `"include"`（Responses / Gemini 原生或 `reasoning_model = true` 默认启用）：保留并原样回传同协议同模型的思考项与签名锚点（`encrypted_content` / `signature` / `thoughtSignature` / `raw_item`）；跨模型/跨协议切换遇 400/422 时会自动瞬态剥离并记住拒绝范围，切回原模型自动无损恢复。 |
+| **`reasoning_history`** | `"exclude"` \| `"include"` | **思考历史多轮回传控制**：<br>• `"exclude"`（WebUI / TUI 新增模型默认）：多轮对话中不把前序轮次的 `<think>` 内容发回后端，节省 Token 并避免旧模型报错。<br>• `"include"`：保留并原样回传同协议同模型的思考项与签名锚点（`encrypted_content` / `signature` / `thoughtSignature` / `raw_item`）；跨模型/跨协议切换遇 400/422 时会自动瞬态剥离并记住拒绝范围，切回原模型自动无损恢复。未显式配置时，Responses / Gemini 等协议仍按运行时兼容策略处理。 |
 | **`reasoning_effort`** | `"low"` \| `"medium"` \| `"high"` \| `"max"` | **推理深度档位**。用于 OpenAI、DeepSeek、Gemini 3+（自动映射为 `thinkingLevel: LOW/MEDIUM/HIGH`），以及 Claude 4.7+（adaptive + `output_config.effort`）。 |
 | `reasoning_levels` | 字符串数组 | TUI 界面中通过快捷键 `Ctrl+T` 循环切换思考强度的候选列表（如 `["low", "medium", "high", "max"]`）。 |
 | **`thinking_budget`** | 整数 | **数值型思考 Token 预算**。Claude ≤4.6 设置 `thinking.budget_tokens`；Gemini 2.5 映射为 `thinkingBudget`（设为 0 关闭思考）。预算只会向下夹取（始终保留 1024 答案空间），**绝不抬升 `max_tokens`**。Claude 4.7+、Gemini 3+、OpenAI、Responses 不使用该字段。 |

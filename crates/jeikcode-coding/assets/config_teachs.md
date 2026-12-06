@@ -193,7 +193,7 @@ context_window = 128000
 - `reasoning_model` (布尔值):
   是否为思考/推理大模型。
 - `reasoning_history` (`"include"` | `"exclude"`):
-  推理过程历史回显策略（DeepSeek V4 的 `deepseek-v4-pro` / `deepseek-flash` 通常使用 `"include"`；DeepSeek R1/V3 旧模型使用 `"exclude"`，Kimi K2 常用 `"include"`）。
+  推理过程历史回显策略（WebUI / TUI 新增模型默认 `"exclude"`，用户可手动改为 `"include"`；DeepSeek V4 的 `deepseek-v4-pro` / `deepseek-flash` 通常使用 `"include"`；DeepSeek R1/V3 旧模型使用 `"exclude"`，Kimi K2 常用 `"include"`）。
 - `reasoning_effort` (`"low"` | `"medium"` | `"high"` | `"max"`):
   设定推理深度/思考强度档位。
 - `reasoning_levels` (字符串数组，例如 `["low", "medium", "high", "max"]`):

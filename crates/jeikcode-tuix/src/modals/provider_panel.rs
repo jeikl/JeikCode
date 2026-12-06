@@ -1380,6 +1380,7 @@ impl ProviderPanel {
         // gates never re-guess after save.
         let supports_vision = form.supports_vision;
         let reasoning_model = form.reasoning_model;
+        let persist_reasoning_history = form.edit_id.is_none() && reasoning_model;
         // VL tip: when image input is on, runtime skips VL and sends base64 to
         // this model. Capture whether a VL preprocessor is already configured so
         // the success notice can tell the user how to switch back.
@@ -1459,8 +1460,8 @@ impl ProviderPanel {
                             if model.reasoning_effort.is_none() {
                                 model.reasoning_effort = default_reasoning_effort_for(&model_name);
                             }
-                            if model.reasoning_history.is_none() {
-                                model.reasoning_history = Some("include".into());
+                            if persist_reasoning_history {
+                                model.reasoning_history = Some("exclude".into());
                             }
                         }
                     } else if let Some(provider) = persisted.providers.get_mut(id) {
@@ -1486,8 +1487,8 @@ impl ProviderPanel {
                                 provider.reasoning_effort =
                                     default_reasoning_effort_for(&model_name);
                             }
-                            if provider.reasoning_history.is_none() {
-                                provider.reasoning_history = Some("include".into());
+                            if persist_reasoning_history {
+                                provider.reasoning_history = Some("exclude".into());
                             }
                         }
                     } else {
@@ -1518,7 +1519,7 @@ impl ProviderPanel {
                             thinking_type: None,
                             thinking_keep: None,
                             reasoning_history: (signed_thinking || reasoning_model)
-                                .then(|| "include".to_string()),
+                                .then(|| "exclude".to_string()),
                             reasoning_effort: default_reasoning_effort_for(&model_name),
                             reasoning_levels: persist_reasoning.then(|| {
                                 recommended_reasoning_levels

@@ -21,7 +21,6 @@ import {
   fetchUpstreamModels,
   fetchModelCapabilities,
   probeUpstreamModel,
-  CapabilitySource,
   ModelCapabilities,
   UpstreamModel,
 } from '../api';
@@ -1085,18 +1084,6 @@ function ProviderFormDialog({
     { value: 'max', label: t('effort.max') },
   ];
 
-  const capabilitySourceLabel = (source: CapabilitySource): string => {
-    switch (source) {
-      case 'vendor_list': return t('settings.capabilitySource.vendor_list');
-      case 'models_dev': return t('settings.capabilitySource.models_dev');
-      case 'name_inference': return t('settings.capabilitySource.name_inference');
-      default: return t('settings.capabilitySource.unknown');
-    }
-  };
-
-  const recommendationLabel = (value: string | number | boolean, source: CapabilitySource): string =>
-    `${t('settings.recommendedValue', { value: String(value) })} · ${capabilitySourceLabel(source)}`;
-
   const initialAccount =
     editing?.account ||
     defaultAccount ||
@@ -1123,7 +1110,7 @@ function ProviderFormDialog({
     editing?.thinking_budget ?? '',
   );
   const [reasoningHistory, setReasoningHistory] = useState(
-    editing?.reasoning_history === 'exclude' ? 'exclude' : 'include',
+    editing?.reasoning_history ?? 'exclude',
   );
   const [setDefault, setSetDefault] = useState(editing?.is_default ?? false);
   const [saving, setSaving] = useState(false);
@@ -1141,6 +1128,7 @@ function ProviderFormDialog({
     maxTokens: false,
     supportsVision: false,
     reasoningModel: false,
+    reasoningHistory: false,
   });
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   // 探活：用当前账号 key/url 按协议发一次极小「Hi」，展示 OK+延迟 / Failed。
@@ -1242,6 +1230,7 @@ function ProviderFormDialog({
       maxTokens: capabilities.max_output_tokens !== null,
       supportsVision: capabilities.supports_vision !== null,
       reasoningModel: capabilities.reasoning_model !== null,
+      reasoningHistory: false,
     };
   };
 
@@ -1344,7 +1333,11 @@ function ProviderFormDialog({
       supports_vision: finalSupportsVision,
       reasoning_model: finalReasoningModel,
       reasoning_effort: finalReasoningModel && reasoningEffort ? reasoningEffort : null,
-      reasoning_history: finalReasoningModel ? reasoningHistory : null,
+      reasoning_history: finalReasoningModel
+        ? (isEdit && !touchedRef.current.reasoningHistory && !editing?.reasoning_history
+            ? null
+            : reasoningHistory)
+        : null,
       thinking_enabled: finalReasoningModel ? !isOff : (isEdit ? null : undefined),
       // Only write an explicit disabled marker. "enabled" is protocol-specific
       // (Claude legacy budget, Kimi K2, ...), so the adapters decide the mode
@@ -1485,6 +1478,8 @@ function ProviderFormDialog({
                 setModel((e.target as HTMLInputElement).value);
                 setModelMenuOpen(true);
                 setProbeResult(null);
+                capabilityRequestRef.current += 1;
+                setCapabilities(null);
               }}
               onBlur={() => {
                 if (model.trim()) void queryCapabilities(model);
@@ -1602,11 +1597,6 @@ function ProviderFormDialog({
                 }}
               />
             </div>
-            {capabilities?.context_window != null && (
-              <span class="field-hint">
-                {recommendationLabel(capabilities.context_window, capabilities.context_window_source)}
-              </span>
-            )}
           </div>
 
           <div class="add-model-field">
@@ -1656,11 +1646,6 @@ function ProviderFormDialog({
                 }}
               />
             </div>
-            {capabilities?.max_output_tokens != null && (
-              <span class="field-hint">
-                {recommendationLabel(capabilities.max_output_tokens, capabilities.max_output_tokens_source)}
-              </span>
-            )}
           </div>
         </div>
 
@@ -1696,39 +1681,26 @@ function ProviderFormDialog({
               touchedRef.current.reasoningModel = true;
               const next = !reasoningModel;
               setReasoningModel(next);
-              if (next) {
-                setReasoningHistory('include');
+              if (next && !touchedRef.current.reasoningHistory) {
+                setReasoningHistory('exclude');
               }
             }}
           >
             <span class="pill-dot" />
             <span class="pill-text">{t('settings.reasoningModel')}</span>
           </button>
-        </div>
 
-        {capabilities && (
-          <div class="add-model-recommendations">
-            {capabilities.supports_vision != null && (
-              <span class="field-hint">
-                {t('settings.supportsVision')}: {recommendationLabel(
-                  capabilities.supports_vision ? t('settings.yes') : t('settings.no'),
-                  capabilities.supports_vision_source,
-                )}
-              </span>
-            )}
-            {capabilities.reasoning_model != null && (
-              <span class="field-hint">
-                {t('settings.reasoningModel')}: {recommendationLabel(
-                  capabilities.reasoning_model ? t('settings.yes') : t('settings.no'),
-                  capabilities.reasoning_model_source,
-                )}
-              </span>
-            )}
-            <button type="button" class="btn" onClick={adoptRecommendations}>
+          {capabilities && (
+            capabilities.context_window != null
+            || capabilities.max_output_tokens != null
+            || capabilities.supports_vision != null
+            || capabilities.reasoning_model != null
+          ) && (
+            <button type="button" class="capsule-toggle-pill" onClick={adoptRecommendations}>
               {t('settings.adoptRecommendations')}
             </button>
-          </div>
-        )}
+          )}
+        </div>
 
         {/* 思考模型专属胶囊卡片 */}
         {reasoningModel && (
@@ -1812,14 +1784,20 @@ function ProviderFormDialog({
                   <button
                     type="button"
                     class={'history-pill' + (reasoningHistory === 'include' ? ' active' : '')}
-                    onClick={() => setReasoningHistory('include')}
+                    onClick={() => {
+                      setReasoningHistory('include');
+                      touchedRef.current.reasoningHistory = true;
+                    }}
                   >
                     {t('settings.historyInclude')}
                   </button>
                   <button
                     type="button"
                     class={'history-pill' + (reasoningHistory === 'exclude' ? ' active' : '')}
-                    onClick={() => setReasoningHistory('exclude')}
+                    onClick={() => {
+                      setReasoningHistory('exclude');
+                      touchedRef.current.reasoningHistory = true;
+                    }}
                   >
                     {t('settings.historyExclude')}
                   </button>
