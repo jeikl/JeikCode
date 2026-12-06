@@ -72,7 +72,11 @@ fn estimate_output_tokens(text: &str) -> u64 {
 #[derive(Default)]
 struct ModelPerfAccumulator {
     chunks: VecDeque<(tokio::time::Instant, String)>,
+    flow_marks: VecDeque<(tokio::time::Instant, u64)>,
+    flow_bytes: u64,
     first_token_at: Option<tokio::time::Instant>,
+    first_output_at: Option<tokio::time::Instant>,
+    last_output_at: Option<tokio::time::Instant>,
     last_emit: Option<tokio::time::Instant>,
     total_cjk_chars: u64,
     total_other_chars: u64,
@@ -80,10 +84,17 @@ struct ModelPerfAccumulator {
 
 impl ModelPerfAccumulator {
     fn start_first_token(&mut self, now: tokio::time::Instant) {
+        self.first_output_at.get_or_insert(now);
+        self.last_output_at = Some(now);
         if self.first_token_at.is_none() {
             self.first_token_at = Some(now);
             self.last_emit = Some(now);
         }
+    }
+
+    fn start_tool_output(&mut self, now: tokio::time::Instant) {
+        self.first_output_at.get_or_insert(now);
+        self.last_output_at = Some(now);
     }
 
     fn push(&mut self, text: &str, now: tokio::time::Instant) {
@@ -101,6 +112,9 @@ impl ModelPerfAccumulator {
             }
         }
         self.chunks.push_back((now, text.to_string()));
+        self.flow_bytes = self.flow_bytes.saturating_add(text.len() as u64);
+        self.flow_marks.push_back((now, self.flow_bytes));
+        self.last_output_at = Some(now);
         self.trim(now);
     }
 
@@ -122,19 +136,55 @@ impl ModelPerfAccumulator {
         ready
     }
 
+    /// 与 magpie flowMs 同口径：取内容字节到达的中间 80% 时间跨度，
+    /// 再还原为完整窗口，避免流中长停顿把模型真实输出速度拉低。
+    fn flow_window_ms(&self) -> Option<u64> {
+        if self.flow_marks.len() < 2 || self.flow_bytes == 0 {
+            return None;
+        }
+        let at_share = |share: u64| {
+            let target = self.flow_bytes.saturating_mul(share) / 100;
+            self.flow_marks
+                .iter()
+                .find(|(_, bytes)| *bytes >= target)
+                .map(|(at, _)| *at)
+                .unwrap_or_else(|| self.flow_marks.back().map(|(at, _)| *at).unwrap())
+        };
+        let from = at_share(10);
+        let to = at_share(90);
+        let span = to.saturating_duration_since(from).as_millis() as u64;
+        if span == 0 {
+            return None;
+        }
+        // 分位点恰好覆盖首尾时，区间已经是完整窗口，不能再放大。
+        // 只有长停顿落在中间、被 10% / 90% 分位点裁掉时才还原。
+        let first = self.flow_marks.front().map(|(at, _)| *at);
+        let last = self.flow_marks.back().map(|(at, _)| *at);
+        Some(if first == Some(from) && last == Some(to) {
+            span
+        } else {
+            span.saturating_mul(10) / 8
+        })
+    }
+
     fn current_tps(&self, now: tokio::time::Instant) -> Option<f32> {
-        let first = self.first_token_at?;
+        let first = self.first_output_at?;
         let elapsed = now.saturating_duration_since(first);
-        let window = elapsed.min(MODEL_PERF_WINDOW);
-        if window.is_zero() {
+        let window = self
+            .flow_window_ms()
+            .unwrap_or_else(|| elapsed.min(MODEL_PERF_WINDOW).as_millis() as u64)
+            .min(elapsed.as_millis() as u64)
+            .min(MODEL_PERF_WINDOW.as_millis() as u64);
+        if window == 0 {
             return None;
         }
         let text: String = self.chunks.iter().map(|(_, text)| text.as_str()).collect();
         let tokens = estimate_output_tokens(&text);
-        (tokens > 0).then(|| tokens as f32 * 1000.0 / window.as_millis() as f32)
+        (tokens > 0).then(|| tokens as f32 * 1000.0 / window as f32)
     }
 
-    fn final_tps(&self, completion_tokens: u32, generation_ms: u64) -> Option<f32> {
+    fn final_tps(&self, completion_tokens: u32) -> Option<f32> {
+        let generation_ms = self.flow_window_ms()?;
         // 与 magpie 的 DecodeWindow 同口径：不足 100ms 或超过 10,000 tok/s
         // 视为整段突发/计时噪声，不覆盖前端已有的实时值。
         if generation_ms < 100 {
@@ -2875,10 +2925,7 @@ impl RunningAgent {
         model_perf: &ModelPerfAccumulator,
     ) -> MessageMeta {
         let elapsed_ms = self.clock.now_millis().saturating_sub(started_at);
-        let output_tps = model_perf.final_tps(
-            usage.completion,
-            elapsed_ms.saturating_sub(ttft_ms.unwrap_or(0)),
-        );
+        let output_tps = model_perf.final_tps(usage.completion);
         MessageMeta {
             tokens: usage,
             elapsed_ms,
@@ -4384,6 +4431,14 @@ impl RunningAgent {
                             }
                         }
                     }
+                    // 工具参数也是模型输出 Token。只在完整调用处计数一次，
+                    // 不重复累计 ToolCallDelta；并行调用各自到达时分别计入。
+                    // 工具执行时长不进入窗口，首/末输出之间的墙钟停顿也不进入终态窗口。
+                    StreamEvent::ToolCall(call) => {
+                        let now = tokio::time::Instant::now();
+                        model_perf.start_tool_output(now);
+                        model_perf.push(&call.arguments, now);
+                    }
                     _ => {}
                 }
                 if ev.is_thinking() {
@@ -5325,10 +5380,7 @@ impl RunningAgent {
                 output_tps: None,
                 anchor_stale: false,
             };
-            meta.output_tps = model_perf.final_tps(
-                meta.tokens.completion,
-                meta.elapsed_ms.saturating_sub(ttft_ms.unwrap_or(0)),
-            );
+            meta.output_tps = model_perf.final_tps(meta.tokens.completion);
             let current_internal_continuation = active_internal_continuation.take();
             let mut assistant_msg =
                 Message::assistant(assistant_text.clone(), pending_calls.clone());
@@ -7753,7 +7805,7 @@ mod partial_stream_persistence_tests {
     use crate::message::Role;
 
     #[test]
-    fn model_perf_accumulator_computes_backend_owned_tps() {
+    fn model_perf_accumulator_excludes_stalls_and_counts_parallel_tools() {
         let start = tokio::time::Instant::now();
         let mut perf = ModelPerfAccumulator::default();
         perf.start_first_token(start);
@@ -7763,7 +7815,18 @@ mod partial_stream_persistence_tests {
 
         assert!(perf.should_emit(later));
         assert!(perf.current_tps(later).is_some());
-        assert!(perf.final_tps(20, 1_000).is_some());
+        assert!(perf.final_tps(20).is_some());
+        assert!(
+            perf.final_tps(20).unwrap() < 100.0,
+            "terminal stalls must not lower TPS"
+        );
+
+        let mut parallel = ModelPerfAccumulator::default();
+        let start = tokio::time::Instant::now();
+        parallel.start_tool_output(start);
+        parallel.push("{\"a\":1}", start);
+        parallel.push("{\"b\":2}", start + std::time::Duration::from_millis(200));
+        assert_eq!(parallel.final_tps(20), Some(100.0));
     }
 
     #[test]
