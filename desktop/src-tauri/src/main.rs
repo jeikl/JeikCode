@@ -32,6 +32,7 @@ const RESTART_REQUESTED_EXIT_CODE: i32 = 75;
 struct WebuiOrigin {
     host: String,
     port: u16,
+    token: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,9 +119,20 @@ fn remember_webui_origin(slot: &Mutex<Option<WebuiOrigin>>, url: &str) {
     let (Some(host), Some(port)) = (parsed.host_str(), parsed.port()) else {
         return;
     };
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(WebuiOrigin {
+    let token = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "token")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty());
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let preserved_token = guard
+        .as_ref()
+        .filter(|prev| prev.port == port && prev.host.eq_ignore_ascii_case(host))
+        .and_then(|prev| prev.token.clone());
+    *guard = Some(WebuiOrigin {
         host: host.to_string(),
         port,
+        token: token.or(preserved_token),
     });
 }
 
@@ -334,8 +346,16 @@ fn terminate_managed_child(app: &tauri::AppHandle) {
             let _ = child.wait();
         }
     }
-    // 兜底 1：读取当前配置端口，向 /shutdown 发送优雅关停请求（即使子进程句柄丢失也能通知关停）
-    let (_host, port, token) = saved_webui_listen();
+    // 兜底 1：优先使用运行中子进程的 WebuiOriginSlot（含真实端口与临时/运行期 token），
+    // 若尚未记录再回退读取配置文件中的端口，向 /shutdown 发送优雅关停请求
+    let live_origin = app
+        .try_state::<WebuiOriginSlot>()
+        .and_then(|slot| slot.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let (_host, cfg_port, cfg_token) = saved_webui_listen();
+    let (port, token) = match live_origin {
+        Some(origin) if origin.port > 0 => (origin.port, origin.token.or(cfg_token)),
+        _ => (cfg_port, cfg_token),
+    };
     if port > 0 {
         send_desktop_shutdown(port, token.as_deref());
     }
@@ -2520,6 +2540,7 @@ mod tests {
         WebuiOrigin {
             host: host.to_string(),
             port,
+            token: None,
         }
     }
 
@@ -2742,7 +2763,14 @@ mod tests {
         let slot = Mutex::new(None);
         remember_webui_origin(&slot, "http://127.0.0.1:13480/?token=abc&desktop=1");
         let stored = slot.lock().unwrap().clone().unwrap();
-        assert_eq!(stored, origin("127.0.0.1", 13480));
+        assert_eq!(stored.host, "127.0.0.1");
+        assert_eq!(stored.port, 13480);
+        assert_eq!(stored.token.as_deref(), Some("abc"));
+
+        // Subsequent navigation on the same origin without ?token= preserves the active token.
+        remember_webui_origin(&slot, "http://127.0.0.1:13480/session/123");
+        let after_nav = slot.lock().unwrap().clone().unwrap();
+        assert_eq!(after_nav.token.as_deref(), Some("abc"));
     }
 
     #[test]
