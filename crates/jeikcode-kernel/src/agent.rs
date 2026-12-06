@@ -31,8 +31,10 @@ const MODEL_PERF_WINDOW: std::time::Duration = std::time::Duration::from_millis(
 const MODEL_PERF_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const MODEL_PERF_PAUSE_RESET_GAP: std::time::Duration = std::time::Duration::from_millis(600);
 const MODEL_PERF_PHASE_SWITCH_GAP: std::time::Duration = std::time::Duration::from_millis(400);
-const MODEL_PERF_MIN_LIVE_SPAN: std::time::Duration = std::time::Duration::from_millis(200);
-const MODEL_PERF_MIN_DECODE_MS: u64 = 100;
+// 去掉 200ms 延迟与 100ms 终态门槛：仅过滤极短粘包分片（<20ms 实时 / <15ms 终态），极快模型也能即时出数。
+const MODEL_PERF_MIN_LIVE_SPAN: std::time::Duration = std::time::Duration::from_millis(20);
+const MODEL_PERF_MIN_DECODE_MS: u64 = 15;
+const MODEL_PERF_BURST_TAIL_MS: u64 = 200;
 const MODEL_PERF_MAX_TPS: f64 = 10_000.0;
 const MODEL_PERF_HELD_SHARE: u64 = 4;
 const MODEL_PERF_THINK_PACE: u128 = 20;
@@ -134,7 +136,7 @@ impl ModelPerfAccumulator {
         if self.first_token_at.is_none() {
             self.first_token_at = Some(now);
             self.last_output_at = Some(now);
-            self.last_emit = Some(now);
+            // 不预先锁定 last_emit：极快或短响应在首个有效样本达到时即可立即广播，后续再按 250ms 节流。
         }
     }
 
@@ -373,23 +375,33 @@ impl ModelPerfAccumulator {
         if tps > MODEL_PERF_MAX_TPS {
             return None;
         }
-        // 对齐 magpie `DecodeOf` 的三项突发/攒包过滤：
-        // 1) 正文流式有效跨度不足尾窗 1/4（`flow * HeldShare < tail`）
+        // 1) 长尾正文流式有效跨度不足尾窗 1/4（`flow * HeldShare < tail`）：
+        //    只对 >= 200ms 的尾窗做攒包突发检测，避免 20~199ms 的极快短答因首包字节较小被误判成攒包。
         let from_at = if self.has_streamed_reasoning() {
             self.first_text_at.unwrap_or(decode_start)
         } else {
             decode_start
         };
         let tail_ms = end_at.saturating_duration_since(from_at).as_millis() as u64;
-        if let Some(flow_ms) = self.flow_ms_from(from_at) {
-            if flow_ms.saturating_mul(MODEL_PERF_HELD_SHARE) < tail_ms {
-                return None;
+        if tail_ms >= MODEL_PERF_BURST_TAIL_MS {
+            if let Some(flow_ms) = self.flow_ms_from(from_at) {
+                if flow_ms.saturating_mul(MODEL_PERF_HELD_SHARE) < tail_ms {
+                    return None;
+                }
             }
         }
-        // 2) 短窗口高等待突发（`w < HeldWindowMs && start > HeldShare * w`）
+        // 2) 短窗口高等待且存在未流式隐藏思考膨胀时才拦截（`w < HeldWindowMs && start > HeldShare * w` 且
+        //    completion 远超可见流式估算 token）；长上下文 prefill 造成的高 TTFT + 极快真实短答不得误杀成 “—”。
+        let visible_est = estimate_output_tokens_from_counts(
+            self.reasoning_cjk_chars
+                .saturating_add(self.answer_cjk_chars),
+            self.reasoning_other_chars
+                .saturating_add(self.answer_other_chars),
+        );
         if let Some(ttft_ms) = self.ttft_ms {
             if generation_ms < MODEL_PERF_HELD_WINDOW_MS
                 && ttft_ms > MODEL_PERF_HELD_SHARE.saturating_mul(generation_ms)
+                && tokens > visible_est.saturating_mul(2).max(10)
             {
                 return None;
             }
@@ -8362,6 +8374,25 @@ mod partial_stream_persistence_tests {
         sealed.push_text("ok ", start + std::time::Duration::from_millis(100));
         sealed.push_text("done", start + std::time::Duration::from_millis(400));
         assert_eq!(sealed.final_tps(1500), None);
+
+        // 4) 高 TTFT 长上下文 + 极快短答（<200ms）：不因 200ms/100ms/4xTTFT 门槛显示 “—”。
+        let mut fast_short = ModelPerfAccumulator::default();
+        fast_short.start_first_token(start);
+        fast_short.set_ttft_ms(2_740);
+        fast_short.push_text("嗯", start);
+        fast_short.push_text("嗯，有", start + std::time::Duration::from_millis(30));
+        fast_short.push_text(
+            "问题随时来找我。",
+            start + std::time::Duration::from_millis(80),
+        );
+        let fast_live = fast_short
+            .poll_live_tps(start + std::time::Duration::from_millis(80))
+            .expect("fast <200ms reply should emit live TPS without waiting 200ms");
+        assert!(fast_live > 50.0);
+        let fast_final = fast_short.final_tps(11).expect(
+            "fast short reply with matching completion must report final TPS even at 2.74s TTFT",
+        );
+        assert!((fast_final - 137.5).abs() < 1.0, "got {fast_final}");
     }
 
     #[test]
