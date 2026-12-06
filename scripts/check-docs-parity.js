@@ -117,10 +117,6 @@ function docsErrors() {
     }
   }
 
-  const config = fs.readFileSync(path.join(docsRoot, '.vitepress/config.mts'), 'utf8');
-  for (const link of ['/guide/supported-platforms', '/zh/guide/supported-platforms']) {
-    if (!config.includes(link)) errors.push(`docs-site/.vitepress/config.mts: sidebar is missing ${link}`);
-  }
   return errors;
 }
 

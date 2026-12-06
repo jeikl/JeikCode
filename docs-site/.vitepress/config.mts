@@ -13,12 +13,10 @@ export default defineConfig({
       { id: 'theme-init' },
       `
       (function() {
+        document.documentElement.classList.add('dark');
+        document.documentElement.style.colorScheme = 'dark';
         try {
-          var t = localStorage.getItem('vitepress-theme-appearance');
-          if (!t) {
-            document.documentElement.classList.add('dark');
-            localStorage.setItem('vitepress-theme-appearance', 'dark');
-          }
+          localStorage.removeItem('vitepress-theme-appearance');
         } catch (e) {}
       })();
       `,
@@ -119,7 +117,7 @@ export default defineConfig({
         ['meta', { name: 'twitter:description', content: 'Rust-powered AI Coding Agent driven by CodeExplore and KV cache protection.' }],
       ],
       themeConfig: {
-        siteTitle: 'JeikCode Docs',
+        siteTitle: 'JeikCode',
         nav: [
           { text: 'Docs', link: '/guide/introduction' },
           { text: 'Changelog', link: 'https://github.com/jeikl/JeikCode/releases' },
@@ -129,9 +127,8 @@ export default defineConfig({
             text: 'Getting Started',
             collapsed: false,
             items: [
-              { text: 'Introduction', link: '/guide/introduction' },
+              { text: 'What is JeikCode?', link: '/guide/introduction' },
               { text: 'Quick Installation (Terminal, Desktop, Docker, Standalone)', link: '/guide/installation' },
-              { text: 'Supported Platforms', link: '/guide/supported-platforms' },
               { text: 'Quickstart', link: '/guide/getting-started' },
               { text: 'Autostart & Remote Access', link: '/guide/autostart-and-remote' },
               { text: 'Updates & Uninstall', link: '/guide/updates' },
@@ -203,7 +200,7 @@ export default defineConfig({
         ['meta', { name: 'twitter:description', content: '代码图谱与极致缓存驱动的开源 AI 编程助手。' }],
       ],
       themeConfig: {
-        siteTitle: 'JeikCode Docs',
+        siteTitle: 'JeikCode',
         nav: [
           { text: 'Docs', link: '/zh/guide/introduction' },
           { text: '更新日志', link: 'https://github.com/jeikl/JeikCode/releases' },
@@ -213,9 +210,8 @@ export default defineConfig({
             text: '起步指南',
             collapsed: false,
             items: [
-              { text: '产品简介', link: '/zh/guide/introduction' },
+              { text: 'JeikCode 是什么', link: '/zh/guide/introduction' },
               { text: '快速安装（终端、桌面端、Docker、单文件）', link: '/zh/guide/installation' },
-              { text: '支持的平台', link: '/zh/guide/supported-platforms' },
               { text: '快速开始', link: '/zh/guide/getting-started' },
               { text: '开机自启与远程访问', link: '/zh/guide/autostart-and-remote' },
               { text: '更新与卸载', link: '/zh/guide/updates' },
