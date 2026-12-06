@@ -162,6 +162,8 @@ import {
 import { createPortal, memo } from 'preact/compat';
 import { Markdown } from './Markdown';
 import { ModelSelector } from './ModelSelector';
+import { ModelPerfBadge } from './ModelPerfBadge';
+import { modelPerfStore } from '../lib/modelPerfStore';
 import { ModeSelector } from './ModeSelector';
 import { getPageZoom } from '../lib/pageZoom';
 import {
@@ -1619,6 +1621,10 @@ export function Chat({
       const windowLimit = serverUsage.ctx_window ?? null;
       if (!isStackedTurnBillingUsage(serverUsage, windowLimit)) {
         applyServerTokenUsage(serverUsage);
+        if (!running) modelPerfStore.hydrate(sid, {
+          ttftMs: serverUsage.ttft_ms ?? null,
+          tps: serverUsage.output_tps ?? null,
+        });
         saveTokenSnapshot(sid, true);
         return;
       }
@@ -9723,6 +9729,16 @@ export function Chat({
       insertBeforeMessageId?: string;
     },
   ) {
+    const eventSessionId =
+      opts?.targetSid ??
+      ('session_id' in event ? event.session_id : undefined) ??
+      activeIdRef.current ??
+      sessionId;
+    modelPerfStore.handleEvent(eventSessionId, event, {
+      replay:
+        opts?.requireReplayDedup === true ||
+        (event as { replay?: boolean }).replay === true,
+    });
     if (opts?.targetSid && activeIdRef.current !== opts.targetSid) {
       applyEventToSessionCache(
         opts.targetSid,
@@ -14407,9 +14423,14 @@ export function Chat({
         </div>
 
         <div class="input-footer-actions">
-          {tokens && (
-            <div class="composer-meta-group">
-              {(() => {
+          <div class="composer-meta-group">
+            {(activeIdRef.current ?? sessionId) && (
+              <span class="composer-model-perf">
+                <ModelPerfBadge sessionId={activeIdRef.current ?? sessionId} />
+              </span>
+            )}
+            {tokens && (
+              (() => {
                 const prompt = tokens.prompt ?? 0;
                 const completion = tokens.completion ?? 0;
                 const cached = tokens.cached ?? 0;
@@ -14605,9 +14626,9 @@ export function Chat({
                     )}
                   </div>
                 );
-              })()}
-            </div>
-          )}
+              })()
+            )}
+          </div>
 
           <ModeSelector
             value={modeState.displayMode}
@@ -14718,13 +14739,14 @@ export function Chat({
             }}
             collapsed={rightPanelCollapsed}
             onCollapse={() => setRightPanelCollapsed(true)}
+            modelPerfSessionId={activeIdRef.current ?? sessionId}
             counts={{
               questions: turnNavItems.length,
               git: gitChangedCount,
               terminal: terminalCount,
               preview: previewCount,
             }}
-            onResizeStart={handleResizerPointerDown}
+                        onResizeStart={handleResizerPointerDown}
             turnNav={{
               items: turnNavItems,
               filtered: filteredTurnNavItems,
@@ -15287,13 +15309,14 @@ export function Chat({
         }}
         collapsed={rightPanelCollapsed}
         onCollapse={() => setRightPanelCollapsed(true)}
+            modelPerfSessionId={activeIdRef.current ?? sessionId}
         counts={{
           questions: turnNavItems.length,
           git: gitChangedCount,
           terminal: terminalCount,
           preview: previewCount,
         }}
-        onResizeStart={handleResizerPointerDown}
+                onResizeStart={handleResizerPointerDown}
         turnNav={{
           items: turnNavItems,
           filtered: filteredTurnNavItems,

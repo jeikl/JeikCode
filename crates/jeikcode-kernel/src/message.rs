@@ -162,6 +162,10 @@ pub struct MessageMeta {
     /// `None` if unavailable or from an older snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
+    /// 后端按实际输出 chunk 与时间窗口计算的输出速度，绝不采用上游 TPS。
+    /// 仅在消息落盘时写入，流式过程通过内存事件广播。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f32>,
     /// 该条助手元数据的 `tokens.prompt` / `used_tokens` 是否已因压缩而按比例缩放，
     /// 不再代表当前发送前缀的真实上游计数；直到下一轮收到新回复为止。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2288,6 +2292,7 @@ mod tests {
             session_id: Some("sess-1".into()),
             finish_reason: "stop".into(),
             ttft_ms: Some(42),
+            output_tps: Some(56.5),
             anchor_stale: false,
         });
         with_meta.reasoning = Some("thinking…".to_string());

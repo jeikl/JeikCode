@@ -764,7 +764,10 @@ export type SSEEvent =
       applied_at: number;
     }
   | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number }
-  | { type: 'tokens'; prompt: number; completion: number; total: number; cached?: number; cached_estimated?: boolean; reasoning?: number }
+  | { type: 'model_request_started'; request_id: number }
+  | { type: 'model_first_token'; request_id: number; message_id: string; ttft_ms: number }
+  | { type: 'model_perf_update'; request_id: number; message_id: string; ttft_ms: number; tps: number }
+  | { type: 'tokens'; prompt: number; completion: number; total: number; cached?: number; cached_estimated?: boolean; reasoning?: number; request_id?: number; message_id?: string; ttft_ms?: number; output_tps?: number }
   | { type: 'permission_request'; session_id: string; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: unknown }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
@@ -1935,6 +1938,8 @@ export interface SessionTokenUsage {
   cached: number;
   cached_estimated?: boolean;
   ctx_window?: number;
+  ttft_ms?: number;
+  output_tps?: number;
 }
 
 // NOTE: `/sessions` caps at the 50 most-recent sessions ACROSS ALL projects.

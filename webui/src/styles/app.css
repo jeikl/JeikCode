@@ -3312,7 +3312,12 @@ body {
   text-overflow: ellipsis;
   padding-left: 2px;
 }
-
+.right-panel-model-perf {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  margin-left: 8px;
+}
 .right-panel-collapse-btn {
   display: inline-flex;
   flex: 0 0 22px;
@@ -3377,6 +3382,9 @@ body {
 }
 .widget-drag-handle:active {
   cursor: grabbing;
+}
+.rail-model-perf {
+  display: none;
 }
 .right-panel-collapsed-rail .right-panel-tab-btn {
   width: 32px;
@@ -6419,6 +6427,36 @@ html[data-keyboard-open] .chat-landing {
   align-items: center;
   gap: 6px;
   margin-right: 2px;
+}
+.model-perf-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  min-width: 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--app-warning-accent, #f59e0b);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.model-perf-label,
+.model-perf-value {
+  color: inherit;
+}
+.model-perf-sep {
+  color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.composer-model-perf {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
 }
 .composer-floating-elapsed {
   font-size: 11px;
@@ -13437,6 +13475,12 @@ html[data-keyboard-open] .chat-landing {
   .right-inspector-panel .turn-nav { display: flex !important; height: 100% !important; width: 100% !important; }
   /* 移动端是整宽底部抽屉，桌面拖拽条在这里没有意义，还会挡住左边缘手势。 */
   .right-panel-resizer { display: none !important; }
+  .right-panel-model-perf .model-perf-badge {
+    gap: 5px;
+    padding: 0 2px;
+    font-size: 10.5px;
+  }
+  .composer-model-perf { display: none !important; }
   .chat-stage.has-right-panel .right-inspector-panel {
     display: flex !important;
     position: fixed !important;
@@ -22364,6 +22408,18 @@ select option {
     -webkit-backdrop-filter: none !important;
   }
   .chat-stage.has-rail .right-panel-collapsed-rail .widget-drag-handle { display: none !important; }
+  .chat-stage.has-rail .right-panel-collapsed-rail .rail-model-perf {
+    display: inline-flex !important;
+    align-items: center;
+    flex: 0 0 auto;
+    margin-left: auto;
+    margin-right: auto;
+  }
+  .chat-stage.has-rail .right-panel-collapsed-rail .rail-model-perf .model-perf-badge {
+    gap: 5px;
+    padding: 0 2px;
+    font-size: 10.5px;
+  }
   .chat-stage.has-rail .right-panel-collapsed-rail .right-panel-tab-btn {
     width: 38px !important;
     min-width: 38px !important;

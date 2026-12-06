@@ -688,3 +688,79 @@ async fn same_round_resume_then_second_drop_opens_distinct_anchored_incidents() 
         "card1 必须在打开 card2 之前完成 Settled"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn model_perf_events_mark_request_and_first_content_token() {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use jeikcode_kernel::message::Message;
+    use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+    use jeikcode_kernel::stream::ProviderError;
+    use jeikcode_kernel::tool::ToolDef;
+
+    struct DelayedProvider;
+
+    #[async_trait]
+    impl LlmProvider for DelayedProvider {
+        fn model_name(&self) -> &str {
+            "delayed"
+        }
+
+        fn context_window(&self) -> u32 {
+            0
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            Ok(Box::pin(futures::stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Some((StreamEvent::TextDelta("hi".into()), 1))
+                    }
+                    1 => Some((StreamEvent::Done { truncated: false }, 2)),
+                    _ => None,
+                }
+            })))
+        }
+    }
+
+    let mut handle = Agent::builder()
+        .provider(Arc::new(DelayedProvider))
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let (started, first) = tokio::time::timeout(OUTER_GUARD, async {
+        let mut started = None;
+        let mut first = None;
+        while let Some(event) = handle.events.recv().await {
+            match event {
+                AgentEvent::ModelRequestStarted { request_id } => started = Some(request_id),
+                AgentEvent::ModelFirstToken {
+                    request_id,
+                    message_id,
+                    ttft_ms,
+                } => {
+                    first = Some((request_id, message_id, ttft_ms));
+                }
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        (started, first)
+    })
+    .await
+    .expect("model perf events must not stall the turn");
+
+    assert!(started.is_some());
+    let (request_id, message_id, ttft_ms) = first.expect("first content token must emit metrics");
+    assert_eq!(started, Some(request_id));
+    assert!(!message_id.is_empty());
+    let _ = ttft_ms;
+}

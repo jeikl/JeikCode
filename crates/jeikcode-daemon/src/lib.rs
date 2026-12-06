@@ -3467,6 +3467,10 @@ pub struct SessionTokenUsage {
     pub cached_estimated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctx_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f32>,
 }
 
 fn estimate_prefix_cached_tokens(current_prompt: usize, previous_prompt: usize) -> usize {
@@ -3551,6 +3555,8 @@ fn footer_from_last_request(
     cached: usize,
     ctx_window: Option<usize>,
     cached_estimated: bool,
+    ttft_ms: Option<u64>,
+    output_tps: Option<f32>,
 ) -> SessionTokenUsage {
     let cached = if prompt == 0 { 0 } else { cached.min(prompt) };
     SessionTokenUsage {
@@ -3560,12 +3566,23 @@ fn footer_from_last_request(
         cached,
         cached_estimated,
         ctx_window,
+        ttft_ms,
+        output_tps,
     }
+}
+
+struct LastAssistantRequestUsage {
+    prompt: usize,
+    completion: usize,
+    cached: usize,
+    ctx_window: usize,
+    ttft_ms: Option<u64>,
+    output_tps: Option<f32>,
 }
 
 fn last_assistant_request_usage(
     messages: &[jeikcode_kernel::message::Message],
-) -> Option<(usize, usize, usize, usize)> {
+) -> Option<LastAssistantRequestUsage> {
     use jeikcode_kernel::message::Role;
     let meta = messages
         .iter()
@@ -3584,7 +3601,14 @@ fn last_assistant_request_usage(
     if prompt == 0 && completion == 0 {
         return None;
     }
-    Some((prompt, completion, cached, ctx_window))
+    Some(LastAssistantRequestUsage {
+        prompt,
+        completion,
+        cached,
+        ctx_window,
+        ttft_ms: meta.ttft_ms,
+        output_tps: meta.output_tps,
+    })
 }
 
 fn estimate_cache_from_previous_turn(
@@ -3621,26 +3645,28 @@ pub(crate) fn session_token_usage_from_session(
             0,
             None,
             false,
+            None,
+            None,
         ));
     }
-    if let Some((prompt, completion, cached, ctx_window)) =
-        last_assistant_request_usage(&snapshot.messages)
-    {
+    if let Some(usage) = last_assistant_request_usage(&snapshot.messages) {
         let mut cached_estimated = false;
-        let cached = if cached > 0 && cached <= prompt {
-            cached
-        } else if let Some(estimated) = estimate_cache_from_previous_turn(meta, prompt) {
+        let cached = if usage.cached > 0 && usage.cached <= usage.prompt {
+            usage.cached
+        } else if let Some(estimated) = estimate_cache_from_previous_turn(meta, usage.prompt) {
             cached_estimated = true;
             estimated
         } else {
             0
         };
         return Some(footer_from_last_request(
-            prompt,
-            completion,
+            usage.prompt,
+            usage.completion,
             cached,
-            (ctx_window > 0).then_some(ctx_window),
+            (usage.ctx_window > 0).then_some(usage.ctx_window),
             cached_estimated,
+            usage.ttft_ms,
+            usage.output_tps,
         ));
     }
     session_token_usage_from_meta(meta)
@@ -3679,6 +3705,8 @@ pub(crate) fn session_token_usage_from_meta(
         cached,
         ctx_window,
         cached_estimated,
+        None,
+        None,
     ))
 }
 
@@ -14693,6 +14721,24 @@ pub enum ChatEvent {
     /// on the later `tool_result` frame. Purely observational.
     #[serde(rename = "tool_finished")]
     ToolFinished { id: String, success: bool },
+    /// Provider 请求已打开。仅用于驱动 TTFT 等待计时，不落盘。
+    #[serde(rename = "model_request_started")]
+    ModelRequestStarted { request_id: u64 },
+    /// 本轮首个有效内容 Token 已到达，携带权威 TTFT。
+    #[serde(rename = "model_first_token")]
+    ModelFirstToken {
+        request_id: u64,
+        message_id: String,
+        ttft_ms: u64,
+    },
+    /// 后端统一计算的实时 TPS，广播给所有实例。
+    #[serde(rename = "model_perf_update")]
+    ModelPerfUpdate {
+        request_id: u64,
+        message_id: String,
+        ttft_ms: u64,
+        tps: f32,
+    },
     /// Token usage update
     #[serde(rename = "tokens")]
     TokenUsage {
@@ -14703,6 +14749,14 @@ pub enum ChatEvent {
         /// so clients can tell an explicit miss apart from absent telemetry.
         #[serde(default)]
         cached: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttft_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tps: Option<f32>,
     },
     /// Artifact started - detected code block or HTML
     #[serde(rename = "artifact_start")]
@@ -15022,6 +15076,8 @@ mod session_token_usage_tests {
                 cached: 32_540,
                 cached_estimated: false,
                 ctx_window: Some(1_000_000),
+                ttft_ms: None,
+                output_tps: None,
             }
         );
     }
@@ -15107,6 +15163,8 @@ mod session_token_usage_tests {
                 cached: 48_000,
                 cached_estimated: true,
                 ctx_window: Some(1_000_000),
+                ttft_ms: None,
+                output_tps: None,
             }
         );
         assert!(
@@ -15160,6 +15218,9 @@ mod session_token_usage_tests {
             },
             used_tokens: 200_000,
             ctx_window: 1_000_000,
+            ttft_ms: Some(800),
+            output_tps: Some(42.5),
+            elapsed_ms: 5_000,
             ..MessageMeta::default()
         });
         let snapshot = SessionSnapshot::new(vec![Message::user("go"), assistant]);
@@ -15199,6 +15260,8 @@ mod session_token_usage_tests {
                 cached: 180_000,
                 cached_estimated: false,
                 ctx_window: Some(1_000_000),
+                ttft_ms: Some(800),
+                output_tps: Some(42.5),
             }
         );
         assert_eq!(
@@ -15678,6 +15741,9 @@ mod chat_event_type_tests {
                 completion: 5,
                 cached: 2,
             },
+            request_id: 42,
+            ttft_ms: Some(120),
+            elapsed_ms: 1_000,
             ..Default::default()
         };
         let events = projector.project_agent(
@@ -15692,9 +15758,62 @@ mod chat_event_type_tests {
                 completion: 5,
                 total: 12,
                 cached: 2,
+                request_id: Some(42),
+                message_id: None,
+                ttft_ms: Some(120),
+                output_tps: None,
             }]
         ));
         assert_eq!(projector.total_tokens, 12);
+    }
+
+    #[test]
+    fn model_perf_events_reach_chat_projection() {
+        let mut projector = ChatRuntimeProjector::default();
+        let started = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelRequestStarted { request_id: 7 },
+            "test-session",
+        );
+        assert!(matches!(
+            started.as_slice(),
+            [ChatEvent::ModelRequestStarted { request_id: 7 }]
+        ));
+
+        let first = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelFirstToken {
+                request_id: 7,
+                message_id: "m-1".into(),
+                ttft_ms: 120,
+            },
+            "test-session",
+        );
+        assert!(matches!(
+            first.as_slice(),
+            [ChatEvent::ModelFirstToken {
+                request_id: 7,
+                message_id,
+                ttft_ms: 120,
+            }] if message_id == "m-1"
+        ));
+
+        let update = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelPerfUpdate {
+                request_id: 7,
+                message_id: "m-1".into(),
+                ttft_ms: 120,
+                tps: 96.5,
+            },
+            "test-session",
+        );
+        assert!(matches!(
+            update.as_slice(),
+            [ChatEvent::ModelPerfUpdate {
+                request_id: 7,
+                message_id,
+                ttft_ms: 120,
+                tps,
+            }] if message_id == "m-1" && (*tps - 96.5).abs() < 0.01
+        ));
     }
 
     #[test]
@@ -17774,6 +17893,29 @@ impl ChatRuntimeProjector {
                 }
                 events
             }
+            Agent::ModelRequestStarted { request_id } => {
+                vec![ChatEvent::ModelRequestStarted { request_id }]
+            }
+            Agent::ModelFirstToken {
+                request_id,
+                message_id,
+                ttft_ms,
+            } => vec![ChatEvent::ModelFirstToken {
+                request_id,
+                message_id,
+                ttft_ms,
+            }],
+            Agent::ModelPerfUpdate {
+                request_id,
+                message_id,
+                ttft_ms,
+                tps,
+            } => vec![ChatEvent::ModelPerfUpdate {
+                request_id,
+                message_id,
+                ttft_ms,
+                tps,
+            }],
             Agent::Usage(meta) => {
                 let prompt = meta.tokens.prompt as usize;
                 let completion = meta.tokens.completion as usize;
@@ -17785,6 +17927,10 @@ impl ChatRuntimeProjector {
                     completion,
                     total,
                     cached,
+                    request_id: Some(meta.request_id),
+                    message_id: self.current_message_id.clone(),
+                    ttft_ms: meta.ttft_ms,
+                    output_tps: meta.output_tps,
                 }]
             }
             Agent::SystemNotice(notice) => {
