@@ -3,8 +3,8 @@
 # ------------------------------------------------------------------------------
 # 本文件同时用于两块：
 # 1) codegraph 建图读取（codeintel::index::load_codegraph_ignore）；
-# 2) grep / glob 的默认敏感排除：include_ignored 不会包含；
-#    include_sensitive=true 经审批后可包含（Build 弹审核，Auto 自动继续）。
+# 2) grep / glob 的无条件敏感排除：include_ignored 不会包含，也不提供绕过参数；
+#    如需查看敏感文件，只能用 `read` 指定显式路径并经 SensitivePathGate 审批（Build 弹审核，Auto 自动继续）。
 # read / grep / glob 的显式敏感访问统一走 SensitivePathGate。
 # 生效范围：项目根 / 项目 .jeikcode / 用户配置目录（~/.jeikcode）。
 # 噪声类规则（构建产物、依赖目录等）放在 .codegraphignore —— 两者分工，勿重复。

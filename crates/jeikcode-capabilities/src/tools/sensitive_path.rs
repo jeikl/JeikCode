@@ -473,19 +473,7 @@ impl ToolMiddleware for SensitivePathGate {
             tool.name(),
             "read" | "read_file" | "grep" | "glob" | "code_explore"
         );
-        // `include_sensitive` is the explicit approval switch for directory
-        // searches; the walker cannot see individual credential files before
-        // the call, so gate the whole search here.
-        let includes_sensitive = matches!(tool.name(), "grep" | "glob")
-            && serde_json::from_str::<serde_json::Value>(&call.arguments)
-                .ok()
-                .and_then(|v| {
-                    v.get("include_sensitive")
-                        .and_then(serde_json::Value::as_bool)
-                })
-                .unwrap_or(false);
-
-        let mut sensitive = raw_sensitive || includes_sensitive;
+        let mut sensitive = raw_sensitive;
         let mut canonical_identity = None::<String>;
         let mut rememberable = true;
 
@@ -651,18 +639,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn include_sensitive_search_requires_approval() {
-        let gate = SensitivePathGate::pinned(std::env::temp_dir());
+    async fn removed_include_sensitive_key_does_not_open_search_bypass() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".codegraphignore.graph"), ".env\n.env.*\n").unwrap();
+        std::fs::write(d.path().join(".env.local"), "SECRET_TOKEN=1\n").unwrap();
+        let gate = SensitivePathGate::pinned(d.path().to_path_buf());
         let tool: Arc<dyn Tool> = Arc::new(crate::tools::GrepTool::new());
         let mut call = ToolCall {
             id: "1".into(),
             name: "grep".into(),
-            arguments: r#"{"pattern":"x","include_sensitive":true}"#.into(),
+            arguments: r#"{"pattern":"SECRET_TOKEN","include_sensitive":true}"#.into(),
         };
-        let res = gate.before(&mut call, &tool, &silent_rt()).await;
+        // `include_sensitive` 已彻底移除：普通目录搜索不再触发目录级审批，且工具执行层 fail-closed 忽略该未知键。
         assert!(
-            res.is_deny(),
-            "include_sensitive must request approval (silent driver fails closed)"
+            !gate.before(&mut call, &tool, &silent_rt()).await.is_deny(),
+            "unknown include_sensitive key on non-sensitive dir should not double-gate"
+        );
+        // 显式指向敏感路径的 `read` 仍必须走 SensitivePathGate 审批拦截。
+        let read_tool: Arc<dyn Tool> = Arc::new(crate::tools::read::ReadFileTool::default());
+        let mut read_call = ToolCall {
+            id: "2".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":".env.local"}"#.into(),
+        };
+        assert!(
+            gate.before(&mut read_call, &read_tool, &silent_rt())
+                .await
+                .is_deny(),
+            "explicit sensitive read must still require approval"
         );
     }
 

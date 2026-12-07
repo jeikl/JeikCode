@@ -38,7 +38,7 @@ The system supports 3 specialized domain knowledge files within the project, che
 | **Project MCP** | `<workspace>/.jeikcode/mcp.json` (preferred) or legacy `<workspace>/.mcp.json` |
 | **Project Thesaurus** | `<workspace>/.jeikcode/thesaurus/*.txt` |
 | **Index/Search Ignore** | `<workspace>/.codegraphignore` (Noise rules for code graph and the default glob/grep filter; `include_ignored=true` opens them) |
-| **Sensitive Credential Rules (Graph + Default Search Exclusion)** | `<workspace>/.codegraphignore.graph` (`.env`, secrets, SSH keys are hidden from graph indexing and excluded from glob/grep by default; `include_sensitive=true` enables approved search) |
+| **Sensitive Credential Rules (Unconditional Graph + Search Exclusion)** | `<workspace>/.codegraphignore.graph` (`.env`, secrets, SSH keys are unconditionally excluded from graph indexing and glob/grep; inspect only via explicit `read` with approval) |
 
 ---
 

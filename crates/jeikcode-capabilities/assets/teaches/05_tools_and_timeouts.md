@@ -43,13 +43,13 @@ long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test
 ### 1.3 grep / glob 搜索可见性、防盲扫与精简参数
 
 - **三层搜索可见性**：
-  1. **隐私层不变**：`.codegraphignore.graph` 与硬敏感基线（`.env*`、私钥、`.ssh`、`.jeikcode/auth.toml` 等）永远拦截，显式路径读取或目录检索走 `SensitivePathGate` 审批；单次遍历零额外 I/O 顺路收集最多 5 个跳过的敏感路径，无论是否命中非敏感文件均在末尾附 1 行 `[Skipped sensitive paths (not searched): ...]` 角标。
+  1. **隐私层无条件拦截**：`.codegraphignore.graph` 与硬敏感基线（`.env*`、私钥、`.ssh`、`.jeikcode/auth.toml` 等）在所有 `grep` / `glob` 遍历中无条件排除（不提供任何参数绕过）；仅输出零路径泄露的下限计数与规则来源（`[Excluded by policy: at least N sensitive path(s). Rule: ...]`），查看敏感文件只能用 `read` 指定显式路径并走 `SensitivePathGate` 审批。
   2. **噪音层恢复 `.gitignore` + `.codegraphignore`**：默认遵循仓库 `.gitignore` 与 `.codegraphignore`，彻底滤掉 `.jeik/` 等忽略目录；显式指向忽略目录（如 `path=".jeik"`、`path="logs"`）或 `glob="*.log"` 时自动穿透；`.jeikcode_store` 仅在显式指向或零命中兜底时触达。
-  3. **零命中提示**：零命中时自动扫描被 `.gitignore` / `.codegraphignore` 过滤的候选文件，提示使用 `include_ignored=true`。
+  3. **零命中三档披露与完整性状态**：完整扫描 0 命中时单次 `< 1ms` 列出顶层非敏感硬跳过/忽略目录名（或紧凑条目/`read` 翻页提示），并用 400ms 有界扫描给出 `.gitignore` / `.codegraphignore` 候选提示；超时、遍历上限或取消等不完整扫描明确标注 `partial scan` 且禁止断言不存在。
 - **精简 Schema 与智能默认**：
   - `glob`（4 参数）：`pattern`、`path`、`limit`（默认 `100`，硬字节上限 `16 KiB`）、`include_ignored`。
   - `grep`（8 参数）：`pattern`（默认 smart-case：纯小写不区分大小写，含大写精确匹配）、`path`、`glob`、`output_mode`、`context`、`max_results`、`is_regex`、`include_ignored`（已合并日志开关，显式日志路径或 `glob="*.log"` 自动放行）。
-  - `grep` 自适应双模输出：命中正文 `<= 20 KiB`（小窗 `<= 64K` 为 `16 KiB`）直接返回完整正文；超限时完整结果落盘 `artifact://`，上下文返回「按文件计数分布表 + 头部样本 + `artifact://` 句柄」（单文件 `path` 或显式 `context` 直接走正文窗口）。
+  - `grep` 自适应双模输出：目录 `content` 搜索命中正文 `<= 20 KiB`（小窗 `<= 64K` 为 `16 KiB`）直接返回完整正文；超限时（含带 `context > 0` 的宽搜）完整结果落盘 `artifact://`，上下文返回「带完整性标记的状态行 + 按文件计数分布表（最多 30 文件 / 3 KiB）+ 样本（最多 8 行 / 2 KiB）+ `artifact://` 句柄」（单文件 `path`、`files_with_matches` 与 `count` 不走分布表降级，仍受 `max_results` 与 `40 KiB` 硬上限保护）。
 - **跨平台防盲扫三道防线**：
   - 提示词注入真实解析的 `{user_home}` 与 `{jeikcode_data_dir}`；
   - `HARD_SKIP_DIRS`（`.git`、`.jeikcode`、`.jeik`、`.claude`）冲突 0ms 纠偏至 `path`；工作区外禁止 `load_deep`，工作区内嵌套忽略扫描限 `500ms / 5,000 目录`；遍历接入 `cancel` 中断与 `MAX_WALK_ENTRIES`（工作区内 `100,000` / 外 `50,000`）硬顶；
