@@ -31,9 +31,13 @@ const MODEL_PERF_WINDOW: std::time::Duration = std::time::Duration::from_millis(
 const MODEL_PERF_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 const MODEL_PERF_PAUSE_RESET_GAP: std::time::Duration = std::time::Duration::from_millis(600);
 const MODEL_PERF_PHASE_SWITCH_GAP: std::time::Duration = std::time::Duration::from_millis(400);
-// 去掉 200ms 延迟与 100ms 终态门槛：仅过滤极短粘包分片（<20ms 实时 / <15ms 终态），极快模型也能即时出数。
-const MODEL_PERF_MIN_LIVE_SPAN: std::time::Duration = std::time::Duration::from_millis(20);
-const MODEL_PERF_MIN_DECODE_MS: u64 = 15;
+// 兼顾极快短答即时出数与抗微粘包抖动：首帧至少 60ms 且满足 4 个分片（<200ms 时），
+// 中途停顿清窗重入至少稳定 150ms 再刷新，避免 120 -> 400/2000 -> 120 瞬间飙峰。
+const MODEL_PERF_MIN_LIVE_SPAN: std::time::Duration = std::time::Duration::from_millis(60);
+const MODEL_PERF_POST_RESET_LIVE_SPAN: std::time::Duration = std::time::Duration::from_millis(150);
+const MODEL_PERF_MIN_LIVE_CHUNKS_AFTER_FIRST: usize = 3;
+const MODEL_PERF_MIN_DECODE_MS: u64 = 35;
+const MODEL_PERF_SHORT_FLOW_MIN_MARKS_MS: u64 = 80;
 const MODEL_PERF_BURST_TAIL_MS: u64 = 200;
 const MODEL_PERF_MAX_TPS: f64 = 10_000.0;
 const MODEL_PERF_HELD_SHARE: u64 = 4;
@@ -125,6 +129,7 @@ struct ModelPerfAccumulator {
     reasoning_again: bool,
     saw_sealed_reasoning: bool,
     saw_tool_output: bool,
+    chunks_reset: bool,
     reasoning_cjk_chars: u64,
     reasoning_other_chars: u64,
     answer_cjk_chars: u64,
@@ -241,6 +246,9 @@ impl ModelPerfAccumulator {
                     && gap >= MODEL_PERF_PHASE_SWITCH_GAP);
             if gap >= MODEL_PERF_PAUSE_RESET_GAP || phase_switch_gap {
                 self.chunks.clear();
+                if self.last_emit.is_some() {
+                    self.chunks_reset = true;
+                }
             }
         }
         self.last_chunk_channel = Some(channel);
@@ -268,6 +276,7 @@ impl ModelPerfAccumulator {
         }
         let tps = self.current_tps(now)?;
         self.last_emit = Some(now);
+        self.chunks_reset = false;
         Some(tps)
     }
 
@@ -326,9 +335,20 @@ impl ModelPerfAccumulator {
             return None;
         }
         // 只用窗口内首末 chunk 的真实跨度计算，严禁拿全局 flow_window_ms 当分母。
-        // 首 chunk 仅作区间左边界，不计入其到来前未知耗时产出的 token，避免开局飙到 400+。
+        // 首 chunk 仅作区间左边界，不计入其到来前未知耗时产出的 token；<200ms 窗口需足够分片数，
+        // 中途清窗重入需更长稳定期，防止两包微粘包打出 300+/400+/2000 瞬间假峰值。
         let span = last_at.saturating_duration_since(first_at);
-        if span < MODEL_PERF_MIN_LIVE_SPAN {
+        let min_span = if self.chunks_reset {
+            MODEL_PERF_POST_RESET_LIVE_SPAN
+        } else {
+            MODEL_PERF_MIN_LIVE_SPAN
+        };
+        if span < min_span {
+            return None;
+        }
+        if span < std::time::Duration::from_millis(MODEL_PERF_BURST_TAIL_MS)
+            && count_after_first < MODEL_PERF_MIN_LIVE_CHUNKS_AFTER_FIRST
+        {
             return None;
         }
         let tokens = estimate_output_tokens_from_counts(cjk, other);
@@ -356,6 +376,9 @@ impl ModelPerfAccumulator {
         let end_at = self.last_output_at?;
         let generation_ms = end_at.saturating_duration_since(decode_start).as_millis() as u64;
         if generation_ms < MODEL_PERF_MIN_DECODE_MS {
+            return None;
+        }
+        if generation_ms < MODEL_PERF_SHORT_FLOW_MIN_MARKS_MS && self.flow_marks.len() < 3 {
             return None;
         }
         let tokens = if completion_tokens > 0 {
@@ -8375,24 +8398,63 @@ mod partial_stream_persistence_tests {
         sealed.push_text("done", start + std::time::Duration::from_millis(400));
         assert_eq!(sealed.final_tps(1500), None);
 
-        // 4) 高 TTFT 长上下文 + 极快短答（<200ms）：不因 200ms/100ms/4xTTFT 门槛显示 “—”。
+        // 4) 高 TTFT 长上下文 + 极快短答（<200ms）：只要满足 >=60ms 与 4+ 分片，实时与终态均可正常出数；
+        //    但两包微粘包（<60ms 或 <3 个到达点）绝不打出 400/2000 假峰值。
         let mut fast_short = ModelPerfAccumulator::default();
         fast_short.start_first_token(start);
         fast_short.set_ttft_ms(2_740);
         fast_short.push_text("嗯", start);
-        fast_short.push_text("嗯，有", start + std::time::Duration::from_millis(30));
+        fast_short.push_text("嗯，", start + std::time::Duration::from_millis(25));
+        fast_short.push_text("有问", start + std::time::Duration::from_millis(50));
         fast_short.push_text(
-            "问题随时来找我。",
+            "题随时来找我。",
             start + std::time::Duration::from_millis(80),
         );
         let fast_live = fast_short
             .poll_live_tps(start + std::time::Duration::from_millis(80))
-            .expect("fast <200ms reply should emit live TPS without waiting 200ms");
-        assert!(fast_live > 50.0);
+            .expect("fast <200ms multi-chunk reply should emit live TPS cleanly");
+        assert!(fast_live > 50.0 && fast_live < 250.0, "got {fast_live}");
         let fast_final = fast_short.final_tps(11).expect(
             "fast short reply with matching completion must report final TPS even at 2.74s TTFT",
         );
         assert!((fast_final - 137.5).abs() < 1.0, "got {fast_final}");
+
+        // 5) 抗微粘包假峰值：开局/清窗后的 2 包微攒包不发 400/2000，中途清窗重入需稳定 >=150ms。
+        let mut tcp_coalesce = ModelPerfAccumulator::default();
+        tcp_coalesce.start_first_token(start);
+        tcp_coalesce.push_text("好", start);
+        tcp_coalesce.push_text(
+            &"字".repeat(40),
+            start + std::time::Duration::from_millis(20),
+        );
+        assert_eq!(
+            tcp_coalesce.poll_live_tps(start + std::time::Duration::from_millis(20)),
+            None
+        );
+        assert_eq!(tcp_coalesce.final_tps(41), None);
+
+        let mut mid_reset = ModelPerfAccumulator::default();
+        mid_reset.start_first_token(start);
+        for step in 0..=4u64 {
+            mid_reset.push_text(
+                "12345678",
+                start + std::time::Duration::from_millis(step * 25),
+            );
+        }
+        assert!(mid_reset
+            .poll_live_tps(start + std::time::Duration::from_millis(100))
+            .is_some());
+        let after_reset = start + std::time::Duration::from_millis(800);
+        mid_reset.push_text("ab", after_reset);
+        mid_reset.push_text(
+            &"字".repeat(10),
+            after_reset + std::time::Duration::from_millis(70),
+        );
+        assert_eq!(
+            mid_reset.poll_live_tps(after_reset + std::time::Duration::from_millis(70)),
+            None,
+            "post-pause 2-chunk burst under 150ms must not bounce from 120 to 300+/400+"
+        );
     }
 
     #[test]
