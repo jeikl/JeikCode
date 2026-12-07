@@ -20,6 +20,9 @@ use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_updater::UpdaterExt;
 
+#[cfg(windows)]
+mod windows_autostart;
+
 static DESKTOP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// 与 `jeikcode_updater::RESTART_REQUESTED_EXIT_CODE` 对齐的显式重启退出码。
@@ -746,7 +749,7 @@ fn windows_autostart_command_line(exe_path: &Path) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_autostart_windows(enabled: bool) -> Result<(), String> {
+fn apply_autostart_windows_registry(enabled: bool) -> Result<(), String> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     const HKEY_CURRENT_USER: isize = -2147483647i32 as isize;
@@ -927,7 +930,12 @@ fn apply_autostart(app: &tauri::AppHandle, enabled: bool) {
     #[cfg(target_os = "windows")]
     {
         let _ = app;
-        if let Err(error) = apply_autostart_windows(enabled) {
+        let result = std::env::current_exe()
+            .map_err(|error| format!("current_exe failed: {error}"))
+            .and_then(|exe| {
+                windows_autostart::apply(enabled, &exe, apply_autostart_windows_registry)
+            });
+        if let Err(error) = result {
             eprintln!("[desktop] autostart apply failed: {error}");
         }
     }
