@@ -54,6 +54,19 @@ test('queued card wire serialization preserves the selected approval mode and im
   assert.equal('clientInputId' in legacy, false);
 });
 
+test('structured references and labels survive the server queue wire round trip', () => {
+  const card = {
+    id: 'ref', text: '请看 &项目/会话', kind: 'queue' as const,
+    contextReferences: [{ project_hash: 'hash', session_id: 'full-id' }],
+    referenceLabels: [{ label: '&项目/会话', project_hash: 'hash', session_id: 'full-id' }],
+  };
+  const wire = JSON.parse(JSON.stringify(serializeQueuedCard(card)));
+  assert.deepEqual(wire.context_references, card.contextReferences);
+  assert.deepEqual(wire.reference_labels, card.referenceLabels);
+  assert.equal('contextReferences' in wire, false);
+  assert.deepEqual(deserializeQueuedCard(wire), card);
+});
+
 test('all established approval modes survive the wire contract, while legacy missing mode stays missing', () => {
   for (const approvalMode of ['build', 'plan', 'bypass', 'accept_edits'] as const) {
     const wire = serializeQueuedCard({ id: 'wire-id', kind: 'steer' as const, text: 'same', approvalMode });

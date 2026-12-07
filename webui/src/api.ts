@@ -893,7 +893,10 @@ export interface SessionMutationEvent {
   ts?: number;
 }
 
+export interface ContextReference { project_hash: string; session_id?: string }
+
 export interface StreamChatBody {
+  context_references?: ContextReference[];
   message: string;
   session_id?: string;
   request_id?: string;
@@ -1159,6 +1162,8 @@ export interface QueuedMessageApiItem {
    *  prompt id. Minted when the card is created; absent on legacy cards. */
   client_input_id?: string;
   text: string;
+  context_references?: ContextReference[];
+  reference_labels?: (ContextReference & { label: string })[];
   images?: ImageData[];
   kind: 'queue' | 'steering' | 'steer';
   approval_mode?: ApprovalMode;

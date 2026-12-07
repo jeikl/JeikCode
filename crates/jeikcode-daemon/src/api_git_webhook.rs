@@ -550,6 +550,7 @@ pub(crate) async fn execute_git_workflow(
         images: vec![],
         approval_mode: Some(crate::approval_mode::ApprovalMode::Auto),
         extra_system_append: Some(dynamic_system_prompt),
+        context_references: Vec::new(),
         session_title: Some(format!(
             "Git Review: {} #{}",
             event.repo_full_name, pr_or_issue_number

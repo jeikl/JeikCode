@@ -833,6 +833,40 @@ fn extract_user_input(m: &KernelMessage) -> (String, Vec<ImageContent>) {
     }
 }
 
+fn chat_turn_input(
+    message: Option<&KernelMessage>,
+    id: Option<String>,
+) -> jeikcode_coding::UserInput {
+    let (text, images) = message.map(extract_user_input).unwrap_or_default();
+    jeikcode_coding::UserInput {
+        text,
+        images,
+        id,
+        display_text: message.and_then(|message| message.display_text.clone()),
+    }
+}
+
+#[cfg(test)]
+mod chat_turn_input_tests {
+    use super::*;
+
+    #[test]
+    fn reference_payload_survives_submission_and_snapshot_roundtrip_without_leaking_into_display() {
+        let mut message = KernelMessage::user("question\n\nReferenced context: secret history");
+        message.display_text = Some("question".into());
+        let input = chat_turn_input(Some(&message), Some("request-id".into()));
+        assert!(input.text.contains("secret history"));
+        assert_eq!(input.display_text.as_deref(), Some("question"));
+        assert_eq!(input.id.as_deref(), Some("request-id"));
+        let snapshot = SessionSnapshot::new(vec![message]);
+        let restored: SessionSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        let recovered = chat_turn_input(restored.messages.last(), None);
+        assert!(recovered.text.contains("secret history"));
+        assert_eq!(recovered.display_text.as_deref(), Some("question"));
+    }
+}
+
 /// Re-attach the VL-stripped originals onto the terminal snapshot. The runtime
 /// strips image bytes from the caption it sends a text-only model, so the
 /// authoritative terminal messages come back image-less; match each real user
@@ -1317,6 +1351,7 @@ async fn submit_as_new_turn(
 /// One queued WebUI steer waiting for the running `/chat` turn to fold it in.
 pub(crate) struct PendingChatSteer {
     pub text: String,
+    pub display_text: Option<String>,
     pub images: Vec<ImageContent>,
     /// 客户端关联键 = 落盘消息 id（新契约下两者同值）。
     pub client_input_id: Option<String>,
@@ -1341,6 +1376,7 @@ pub(crate) async fn steer_into_running_turn(
     text: String,
     images: Vec<ImageContent>,
     client_input_id: Option<String>,
+    display_text: Option<String>,
 ) -> Result<(), String> {
     if !phase_blocks_new_turn(handle.status().phase) {
         return Err("turn is not running".into());
@@ -1350,7 +1386,7 @@ pub(crate) async fn steer_into_running_turn(
             text,
             images,
             id: client_input_id,
-            display_text: None,
+            display_text,
         })
         .await
     {
@@ -1412,13 +1448,13 @@ pub(crate) async fn run_chat_turn_v2(
     // synthetic messages), so the prefix IS a `SessionSnapshot` of the remaining
     // messages — no core round-trip. The prefix is imported/initialized under the
     // target session's lease.
-    let (prefix, user_text, user_images, turn_base) = {
+    let (prefix, mut input, turn_base) = {
         let c = conv.lock().await;
         let turn_base = c.clone();
         let mut msgs = c.clone();
         let last = msgs.pop();
-        let (text, images) = last.as_ref().map(extract_user_input).unwrap_or_default();
-        (SessionSnapshot::new(msgs), text, images, turn_base)
+        let input = chat_turn_input(last.as_ref(), client_input_id.clone());
+        (SessionSnapshot::new(msgs), input, turn_base)
     };
     // Stash the ORIGINAL image to the display-only sidecar BEFORE it is stripped from the
     // model conversation below (`user_images = Vec::new()`), so a reloading client refills
@@ -1427,8 +1463,8 @@ pub(crate) async fn run_chat_turn_v2(
     stash_vl_display_images_async(
         &runtime_cfg.working_dir,
         &session_id,
-        &user_text,
-        &user_images,
+        &input.text,
+        &input.images,
     )
     .await;
     let naming_session_id = session_id.clone();
@@ -1474,11 +1510,9 @@ pub(crate) async fn run_chat_turn_v2(
     }
     // VL 预处理后的文本已包含图片描述，原图不再发给 kernel
     // （非视觉模型的 provider adapter 会因原图而报 400 错误）
-    let user_images = if text_carries_vl_caption(&user_text) {
-        Vec::new()
-    } else {
-        user_images
-    };
+    if text_carries_vl_caption(&input.text) {
+        input.images.clear();
+    }
     if let Err(error) = handle.set_mode(native_runtime_mode(approval_mode)).await {
         send_chat_start_failure(&runtime_event_tx, format!("切换模式失败：{error}"));
         if let Some(task) = owned_task {
@@ -1487,13 +1521,6 @@ pub(crate) async fn run_chat_turn_v2(
         }
         return;
     }
-    let input = jeikcode_coding::UserInput {
-        text: user_text,
-        images: user_images,
-        // 身份契约：`/chat` 的 request_id 即落盘消息 id。
-        id: client_input_id,
-        display_text: None,
-    };
     let mut expected_turn_id = match submit_as_new_turn(&handle, &mut events, input, &cancel).await
     {
         Ok(turn_id) => turn_id,
@@ -1527,7 +1554,7 @@ pub(crate) async fn run_chat_turn_v2(
                         let counter = unfolded_steers.clone();
                         tokio::spawn(async move {
                             let outcome =
-                                steer_into_running_turn(&handle, req.text, req.images, req.client_input_id)
+                                steer_into_running_turn(&handle, req.text, req.images, req.client_input_id, req.display_text)
                                     .await;
                             if outcome.is_ok() {
                                 counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);

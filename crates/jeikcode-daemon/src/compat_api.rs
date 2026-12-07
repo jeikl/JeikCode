@@ -1013,6 +1013,7 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         images: turn.images,
         approval_mode: Some(ApprovalMode::Auto),
         extra_system_append: turn.system_append,
+        context_references: Vec::new(),
         // On create, native runtime names the session exactly as this key
         // (`user_renamed=true`) so later lookups by `user` stay stable.
         session_title: Some(session_key_raw.clone()),
