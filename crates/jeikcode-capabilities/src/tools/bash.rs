@@ -1327,7 +1327,6 @@ fn shell_tool_description(
         () => {
             "Run a shell command and return stdout, stderr, and exit code. \
              Use for builds, tests, package management, Git operations, binaries, and process checks. \
-             Prefer dedicated tools for files: `read` (also lists directories), `grep`, `glob`, `edit`, `write`. \
              `&&`, `||`, and `|` are supported. Use `;` only when the next command must run even if the previous failed. \
              Shell pipelines and aggregation (such as wc, sort, uniq, git log) are supported."
         };
@@ -1372,7 +1371,7 @@ fn shell_tool_description(
              syntax error. Always quote paths \
              containing spaces, e.g. `if exist \"C:\\Program Files\"` — an unquoted spaced path \
              splits into two tokens and reports a false \"not found\".\n\
-             The dedicated file tools above (read / grep / glob) also \
+             The dedicated file tools (read / grep / glob) also \
              sidestep cmd's type/find/dir and all the quoting pitfalls here."
         };
     }
@@ -1394,7 +1393,7 @@ fn shell_tool_description(
              Do NOT nest `pwsh -Command` inside Bash.\n\
              Windows-native tools (where, reg, tasklist, sc) are still callable by name. Do \
              NOT emit cmd.exe builtins (`dir`, `type`, `copy`, `%VAR%`) — use their bash \
-             equivalents (`ls`, `cat`, `cp`, `$VAR`) or the dedicated file tools above.\n\
+             equivalents (`ls`, `cat`, `cp`, `$VAR`) or dedicated file tools.\n\
              OUTPUT: discard a stream with `>/dev/null` (or `2>/dev/null`) — no special \
              spelling is needed.\n\
              PATHS & FLAGS: hand paths to native Windows programs as `$TMPDIR`/`$DESKTOP` \
@@ -7115,8 +7114,12 @@ mod tests {
         assert!(BashTool.aliases().contains(&"bash"));
         let desc = shell_tool_description(false, false, false);
         assert!(
-            desc.contains("`read`") && desc.contains("`grep`") && desc.contains("`edit`"),
-            "schema must steer file work to dedicated tools: {desc}"
+            desc.contains("Use for builds, tests"),
+            "schema must advertise shell scope: {desc}"
+        );
+        assert!(
+            !desc.contains("Prefer dedicated tools for files"),
+            "removed redundant dedicated-tools steering clause: {desc}"
         );
         assert!(
             !desc.contains("read_file"),
@@ -7743,10 +7746,10 @@ mod tests {
             win.contains(r#""C:\Program Files""#),
             "must show quoting a spaced path: {win}"
         );
-        // Prefer jeikcode's native file tools over shell file ops.
+        // Prefer jeikcode's native file tools over cmd's quoting pitfalls.
         assert!(win.contains("glob"), "must steer to glob: {win}");
         assert!(win.contains("grep"), "must steer to grep: {win}");
-        assert!(win.contains("`read`"), "must steer to read: {win}");
+        assert!(win.contains("read"), "must steer to read: {win}");
         // The unix description stays lean (no Windows shell noise).
         let unix = shell_tool_description(false, false, false);
         assert!(
@@ -7783,10 +7786,10 @@ mod tests {
             lc.contains("forward slash") || lc.contains("/c/") || lc.contains("c:/"),
             "must steer to forward-slash / POSIX paths: {d}"
         );
-        // Base steering (native file tools) still present.
+        // Base shell scope still present; redundant dedicated-tools clause removed.
         assert!(
-            d.contains("`read`") && d.contains("glob"),
-            "base steering retained: {d}"
+            d.contains("Use for builds, tests") && !d.contains("Prefer dedicated tools for files"),
+            "base scope retained: {d}"
         );
         // Must steer output-discard to /dev/null, NOT `nul`: under Git Bash `> nul`
         // creates a stray, undeletable file (we also rewrite it defensively).
@@ -7845,12 +7848,14 @@ mod tests {
     #[test]
     fn unix_description_steers_file_ops_to_native_tools() {
         let unix = shell_tool_description(false, false, false);
-        for tool in ["read", "grep", "glob"] {
-            assert!(
-                unix.contains(tool),
-                "unix desc must steer to {tool}: {unix}"
-            );
-        }
+        assert!(
+            unix.contains("Use for builds, tests"),
+            "unix desc must advertise shell scope: {unix}"
+        );
+        assert!(
+            !unix.contains("Prefer dedicated tools for files"),
+            "unix desc must omit removed dedicated-tools clause: {unix}"
+        );
         assert!(
             !unix.contains("read_file"),
             "unix desc must not advertise purged/legacy tool names: {unix}"

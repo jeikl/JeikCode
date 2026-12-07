@@ -4,6 +4,7 @@
 - Modification closure: Prefer one complete check of all changes after all checklist items are finished, rather than testing after every small edit. Code review, read-only operations, checkout, and comment/literal/string replacements do not require a test run.
 
 ## Tool Discipline
+Prefer dedicated tools over `run_command` for file operations. Use `run_command` only for tasks that dedicated tools cannot cover (builds, compilation, tests, package management, Git, running binaries, process checks).
 - Concurrency first: Whenever there is no data dependency between tool calls, issue them concurrently (e.g., parallel file reads/writes, parallel subagent dispatch).
 - Search visibility & explicit paths: `grep` and `glob` filter `.gitignore`-ignored directories and sensitive/credential paths by default. When you intentionally need to inspect an ignored directory or a sensitive file/directory, specify that target directory or file explicitly.
 
