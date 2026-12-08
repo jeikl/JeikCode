@@ -1,26 +1,92 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
 use jeikcode_kernel::message::Message;
-use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ToolSignatureBypassMode};
+use jeikcode_kernel::provider::{
+    ChatOptions, LlmProvider, PinnedProviderSnapshot, ToolSignatureBypassMode,
+};
 use jeikcode_kernel::stream::{ProviderError, StreamEvent, TokenUsage};
 use jeikcode_kernel::tool::ToolDef;
 
-use super::{DetachedUsageRecorder, TokenBreakdown};
+use super::{DetachedUsageRecorder, ModelPricing, TokenBreakdown};
 
 /// Records usage for an out-of-loop provider call without changing the stream
 /// observed by its consumer. Persistence is best-effort: a metadata I/O failure
 /// must not turn an otherwise successful model response into a provider failure.
 pub struct UsageRecordingProvider {
     inner: Arc<dyn LlmProvider>,
-    recorder: DetachedUsageRecorder,
+    /// 动态模型归属句柄：运行中热切换模型生效时由 `on_applied` 同步刷新；
+    /// 后台异步预压缩起飞时通过 `pinned_snapshot()` 克隆当时的归属快照，与后续切模型完全隔离。
+    recorder: Arc<RwLock<DetachedUsageRecorder>>,
 }
 
 impl UsageRecordingProvider {
     pub fn new(inner: Arc<dyn LlmProvider>, recorder: DetachedUsageRecorder) -> Self {
-        Self { inner, recorder }
+        Self {
+            inner,
+            recorder: Arc::new(RwLock::new(recorder)),
+        }
     }
+
+    /// 同步刷新脱环调用的模型与计费归属（在热切换模型真正生效的边界调用）。
+    pub fn set_model_attribution(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        pricing: Option<ModelPricing>,
+    ) {
+        let mut guard = self.recorder.write().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.with_model_attribution(provider_id, model_id, pricing);
+    }
+
+    fn snapshot_recorder(&self) -> DetachedUsageRecorder {
+        self.recorder
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+fn wrap_usage_stream(
+    inner: BoxStream<'static, StreamEvent>,
+    recorder: DetachedUsageRecorder,
+) -> BoxStream<'static, StreamEvent> {
+    let stream = futures::stream::unfold(
+        (inner, TokenUsage::default(), Some(recorder)),
+        |(mut stream, mut usage, mut recorder)| async move {
+            match stream.next().await {
+                Some(event) => {
+                    if let StreamEvent::Usage(next) = &event {
+                        usage.merge_max(*next);
+                    }
+                    if matches!(event, StreamEvent::Done { .. }) {
+                        if let Some(recorder) = recorder.take() {
+                            let cached = usage.cached.min(usage.prompt);
+                            let _ = recorder.record(TokenBreakdown {
+                                input: u64::from(usage.prompt.saturating_sub(cached)),
+                                output: u64::from(usage.completion),
+                                cached_input: u64::from(cached),
+                            });
+                        }
+                    }
+                    Some((event, (stream, usage, recorder)))
+                }
+                None => {
+                    if let Some(recorder) = recorder.take() {
+                        let cached = usage.cached.min(usage.prompt);
+                        let _ = recorder.record(TokenBreakdown {
+                            input: u64::from(usage.prompt.saturating_sub(cached)),
+                            output: u64::from(usage.completion),
+                            cached_input: u64::from(cached),
+                        });
+                    }
+                    None
+                }
+            }
+        },
+    );
+    Box::pin(stream)
 }
 
 #[async_trait]
@@ -68,42 +134,32 @@ impl LlmProvider for UsageRecordingProvider {
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
         let inner = self.inner.chat_stream(messages, tools, options).await?;
-        let recorder = self.recorder.clone();
-        let stream = futures::stream::unfold(
-            (inner, TokenUsage::default(), Some(recorder)),
-            |(mut stream, mut usage, mut recorder)| async move {
-                match stream.next().await {
-                    Some(event) => {
-                        if let StreamEvent::Usage(next) = &event {
-                            usage.merge_max(*next);
-                        }
-                        if matches!(event, StreamEvent::Done { .. }) {
-                            if let Some(recorder) = recorder.take() {
-                                let cached = usage.cached.min(usage.prompt);
-                                let _ = recorder.record(TokenBreakdown {
-                                    input: u64::from(usage.prompt.saturating_sub(cached)),
-                                    output: u64::from(usage.completion),
-                                    cached_input: u64::from(cached),
-                                });
-                            }
-                        }
-                        Some((event, (stream, usage, recorder)))
-                    }
-                    None => {
-                        if let Some(recorder) = recorder.take() {
-                            let cached = usage.cached.min(usage.prompt);
-                            let _ = recorder.record(TokenBreakdown {
-                                input: u64::from(usage.prompt.saturating_sub(cached)),
-                                output: u64::from(usage.completion),
-                                cached_input: u64::from(cached),
-                            });
-                        }
-                        None
-                    }
-                }
-            },
-        );
-        Ok(Box::pin(stream))
+        Ok(wrap_usage_stream(inner, self.snapshot_recorder()))
+    }
+
+    async fn chat_stream_pinned(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        options: &ChatOptions,
+    ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+        let recorder = self.snapshot_recorder();
+        let inner = self
+            .inner
+            .chat_stream_pinned(messages, tools, options)
+            .await?;
+        Ok(wrap_usage_stream(inner, recorder))
+    }
+
+    fn pinned_snapshot(&self) -> PinnedProviderSnapshot {
+        let recorder = self.snapshot_recorder();
+        let mut snap = self.inner.pinned_snapshot();
+        let pinned_inner = snap.provider.unwrap_or_else(|| Arc::clone(&self.inner));
+        snap.provider = Some(Arc::new(UsageRecordingProvider::new(
+            pinned_inner,
+            recorder,
+        )));
+        snap
     }
 }
 

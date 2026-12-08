@@ -227,9 +227,13 @@ pub struct CodingAgentConfig {
     ///
     /// [`StubCompaction`]: jeikcode_capabilities::compaction::StubCompaction
     pub compact_threshold: f32,
-    /// Optional fixed token ceiling for auto-compaction (e.g. `350_000`). When set,
-    /// the effective threshold is the stricter of this ceiling and `compact_threshold`.
+    /// Optional fixed token ceiling for auto-compaction (legacy compatibility only;
+    /// runtime watermarks follow `compaction_config` / `shared_compaction_config`).
     pub compact_max_tokens: Option<u32>,
+    /// 前端「上下文与压缩」5 项配置值快照（唯一基准）。
+    pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
+    /// 可选进程级热更新共享配置句柄（Daemon 注入后，前端点保存实时生效于全部存活会话）。
+    pub shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     /// `web_search` backend: `"exa"` (default, globally reachable, keyless) or
     /// `"duckduckgo"`/`"ddg"` (legacy HTML scraping, blocked in some regions). `None`/empty
     /// /unknown ⇒ Exa. Mirrors v1's `[web_search] provider` config knob — without this the
@@ -325,6 +329,10 @@ pub struct CodingRuntimeConfig {
     pub turn_max_rounds: u32,
     pub compact_threshold: f32,
     pub compact_max_tokens: Option<u32>,
+    /// 前端「上下文与压缩」5 项配置快照（唯一基准）。
+    pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
+    /// 可选热更新共享配置句柄（Daemon 全局共享，确保保存后热生效）。
+    pub shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     /// Unified transport + three-phase content clocks.
     pub timeouts: jeikcode_kernel::timeouts::TimeoutPolicy,
     /// How many times the round is re-issued after a first-token timeout.
@@ -433,15 +441,18 @@ impl CodingRuntimeConfig {
                 config.coding.max_rounds,
                 std::env::var("JEIKCODE_TURN_MAX_ROUNDS").ok().as_deref(),
             ),
-            compact_threshold: jeikcode_config::config::sanitize_compact_threshold(
-                config.coding.compact_threshold,
-            )
-            .unwrap_or(jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD)
-                as f32,
-            compact_max_tokens: config
-                .coding
-                .compact_max_tokens
-                .and_then(jeikcode_config::config::sanitize_compact_max_tokens),
+            compact_threshold: {
+                let cc = runtime_compaction_config_from_settings(
+                    config.coding.context_compaction_settings(),
+                );
+                cc.compact_threshold
+            },
+            // 运行期统一以前端 5 项配置为唯一基准，旧 TOML 里的 `compact_max_tokens` 不再偷偷覆盖前端水位。
+            compact_max_tokens: None,
+            compaction_config: runtime_compaction_config_from_settings(
+                config.coding.context_compaction_settings(),
+            ),
+            shared_compaction_config: None,
             timeouts: resolve_timeout_policy(&config.coding),
             first_token_timeout_retries: {
                 std::env::var("JEIKCODE_FIRST_TOKEN_RETRIES")
@@ -512,6 +523,8 @@ impl CodingRuntimeConfig {
         config.max_rounds = self.turn_max_rounds;
         config.compact_threshold = self.compact_threshold;
         config.compact_max_tokens = self.compact_max_tokens;
+        config.compaction_config = self.compaction_config;
+        config.shared_compaction_config = self.shared_compaction_config.clone();
         config.timeouts = self.timeouts;
         config.first_token_timeout_retries = self.first_token_timeout_retries;
         config.subagent_config = self.subagent_config.clone();
@@ -769,6 +782,50 @@ pub fn watermark_input_budget(window: u32) -> u32 {
     jeikcode_kernel::agent::input_watermark_budget(window)
 }
 
+/// 将持久化配置层（`jeikcode-config`）的 5 项设置转换为内核运行期配置。
+pub fn runtime_compaction_config_from_settings(
+    settings: jeikcode_config::config::ContextCompactionSettings,
+) -> jeikcode_kernel::message::ContextCompactionRuntimeConfig {
+    let norm = settings.normalized();
+    jeikcode_kernel::message::ContextCompactionRuntimeConfig {
+        compaction_strategy: match norm.compaction_strategy {
+            jeikcode_config::config::CompactionStrategyMode::Precompute => {
+                jeikcode_kernel::message::CompactionStrategyKind::Precompute
+            }
+            jeikcode_config::config::CompactionStrategyMode::Legacy => {
+                jeikcode_kernel::message::CompactionStrategyKind::Legacy
+            }
+        },
+        compact_threshold: norm.compact_threshold as f32,
+        precompact_lead_tokens: norm.precompact_lead_tokens,
+        precompact_max_threshold: norm.precompact_max_threshold as f32,
+        fresh_keep_ratio: norm.fresh_keep_ratio as f32,
+    }
+    .normalized()
+}
+
+/// 将内核运行期配置转换回前端 5 项设置契约。
+pub fn settings_from_runtime_compaction_config(
+    cfg: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
+) -> jeikcode_config::config::ContextCompactionSettings {
+    let norm = cfg.normalized();
+    jeikcode_config::config::ContextCompactionSettings {
+        compaction_strategy: match norm.compaction_strategy {
+            jeikcode_kernel::message::CompactionStrategyKind::Precompute => {
+                jeikcode_config::config::CompactionStrategyMode::Precompute
+            }
+            jeikcode_kernel::message::CompactionStrategyKind::Legacy => {
+                jeikcode_config::config::CompactionStrategyMode::Legacy
+            }
+        },
+        compact_threshold: norm.compact_threshold as f64,
+        precompact_lead_tokens: norm.precompact_lead_tokens,
+        precompact_max_threshold: norm.precompact_max_threshold as f64,
+        fresh_keep_ratio: norm.fresh_keep_ratio as f64,
+    }
+    .normalized()
+}
+
 /// Resolve the effective auto-compaction watermark fraction (`>= 1.0` disables),
 /// taking the stricter (lower) of `compact_threshold` and `compact_max_tokens`.
 pub fn effective_compact_threshold_for(
@@ -870,6 +927,8 @@ impl CodingAgentConfig {
             thinking_keep: None,
             compact_threshold: jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD as f32,
             compact_max_tokens: None,
+            compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig::default(),
+            shared_compaction_config: None,
             web_search_provider: None,
             keep_interrupted_context: false,
             user_agent: None,
@@ -1350,6 +1409,7 @@ mod tests {
             compact_threshold: Some(eff),
             allow_tier15_fallback: true,
             compaction_baseline_tokens: None,
+            ..CompactionView::default()
         };
         assert!(
             strategy.will_summarize(&view),

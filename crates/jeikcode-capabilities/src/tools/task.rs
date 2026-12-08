@@ -34,11 +34,23 @@ static GLOBAL_SUBAGENT_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLo
     Arc::new(tokio::sync::Semaphore::new(cap))
 });
 
+/// 压缩提交时刻采集的在飞子代理只读快照（用于注入 `<subagents>` 实时清单）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSubagentSnapshot {
+    pub description: String,
+    pub kind: &'static str,
+    pub uptime_secs: u64,
+    pub child_session_id: Option<String>,
+}
+
 #[cfg(feature = "session")]
 struct ActiveSubagentEntry {
     reg_id: u64,
     cancel: CancellationToken,
     child_session_id: Option<String>,
+    description: String,
+    kind: &'static str,
+    started_at: std::time::Instant,
 }
 
 #[cfg(feature = "session")]
@@ -60,6 +72,8 @@ impl SubagentActiveGuard {
         parent_session_id: String,
         cancel: CancellationToken,
         child_session_id: Option<String>,
+        description: String,
+        kind: &'static str,
     ) -> Self {
         let reg_id = SUBAGENT_REG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut map = ACTIVE_SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -69,11 +83,44 @@ impl SubagentActiveGuard {
                 reg_id,
                 cancel,
                 child_session_id,
+                description,
+                kind,
+                started_at: std::time::Instant::now(),
             });
         Self {
             parent_session_id,
             reg_id,
         }
+    }
+}
+
+/// 采集指定会话当前仍在运行的子代理快照（至多 10 条，按启动顺序排列）。
+pub fn snapshot_active_subagents(parent_session_id: &str) -> Vec<ActiveSubagentSnapshot> {
+    #[cfg(not(feature = "session"))]
+    {
+        let _ = parent_session_id;
+        Vec::new()
+    }
+    #[cfg(feature = "session")]
+    {
+        if parent_session_id.trim().is_empty() {
+            return Vec::new();
+        }
+        let map = ACTIVE_SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(parent_session_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .take(10)
+                    .map(|e| ActiveSubagentSnapshot {
+                        description: e.description.clone(),
+                        kind: e.kind,
+                        uptime_secs: e.started_at.elapsed().as_secs(),
+                        child_session_id: e.child_session_id.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -847,6 +894,8 @@ impl Tool for TaskTool {
                                 parent_sid.clone(),
                                 child_cancel.clone(),
                                 Some(child_id.clone()),
+                                desc.clone(),
+                                if is_worker { "worker" } else { "explore" },
                             )
                         });
                 #[cfg(feature = "session")]
@@ -3746,13 +3795,22 @@ mod session_persistence_tests {
             "sess-parent-test".to_string(),
             parent_token.clone(),
             Some("sess-child-test".to_string()),
+            "parent subtask".to_string(),
+            "explore",
         );
-        let _g2 =
-            SubagentActiveGuard::register("sess-child-test".to_string(), child_token.clone(), None);
+        let _g2 = SubagentActiveGuard::register(
+            "sess-child-test".to_string(),
+            child_token.clone(),
+            None,
+            "nested worker".to_string(),
+            "worker",
+        );
         let _g3 = SubagentActiveGuard::register(
             "sess-other-test".to_string(),
             unrelated_token.clone(),
             None,
+            "other subtask".to_string(),
+            "explore",
         );
 
         let cancelled = cancel_subagents_for_session("sess-parent-test");

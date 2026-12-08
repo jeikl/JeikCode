@@ -210,6 +210,22 @@ fn exec_native_undo(session: NativeCommandSession, arg: &str) -> anyhow::Result<
             Ok(())
         },
     )?;
+    // 回溯 /undo 提交主快照后，立即校准并清理在飞与落盘预压缩侧文件，杜绝幽灵复活。
+    {
+        let sid = session.lease.id().to_string();
+        jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(
+            &sid,
+            &undo.snapshot.messages,
+        );
+        if let Ok(pre_path) = session.manager.precompact_path(&sid) {
+            let arch = session.manager.artifacts_dir(&sid).ok();
+            jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
+                &pre_path,
+                arch.as_deref(),
+                &undo.snapshot.messages,
+            );
+        }
+    }
     // /undo is an explicit truncate: rewrite the v4 log in place when the last
     // surviving message is addressable. Only a legacy/empty target falls back to
     // invalidate + rebuild.
@@ -400,12 +416,17 @@ async fn exec_native_compact(
         .map_err(|e| anyhow::anyhow!("provider build task panicked: {e}"))?
         .map_err(|e| anyhow::anyhow!("provider construction failed: {e}"))?;
 
-    // 阶段登记与广播由 `exec_compact` 在受理那一刻统一负责；这里只做压缩与提交。
-
-    let compact_fut = jeikcode_coding::runtime::compact_snapshot(
+    // 阶段登记与广播由 `exec_compact` 在受理那一刻统一负责（预压缩 0ms 命中除外）；这里只做压缩与提交。
+    let precompact_path = session.manager.precompact_path(&sid_for_notice).ok();
+    let compact_fut = jeikcode_coding::runtime::compact_snapshot_with_context(
         session.loaded.snapshot.messages.clone(),
         provider,
         (!arg.trim().is_empty()).then(|| arg.trim().to_string()),
+        Some(jeikcode_coding::runtime::SnapshotCompactionContext {
+            manager: NativeSessionManager::with_root(session.manager.root()),
+            session_id: sid_for_notice.clone(),
+            compaction_config: Some(crate::api_config::shared_context_compaction_config()),
+        }),
     );
     let compacted = tokio::select! {
         _ = cancellation.cancelled() => {
@@ -428,6 +449,12 @@ async fn exec_native_compact(
             compacted.mutation,
             compacted.outcome.estimated_tokens_after as u64,
         )?;
+        // 断电幂等顺序：主快照安全落盘提交后再删预压缩侧文件。
+        if compacted.consumed_precompute {
+            if let Some(ref p) = precompact_path {
+                let _ = std::fs::remove_file(p);
+            }
+        }
         let mark = jeikcode_config::i18n::format_compaction_mark(
             compacted.outcome.removed_messages,
             compacted.outcome.estimated_tokens_before,
@@ -680,24 +707,37 @@ async fn exec_compact(
         compact_owner: compact_owner.clone(),
     };
 
-    // 从受理那一刻起就是压缩阶段：登记权威起点并立即广播，不等 provider 构建。
-    // 否则异地实例只会先收到 admit 的无阶段 activity，把计时器错锁到上一条提问。
-    crate::note_compaction_started(sid, &compact_owner);
-    active_chats
-        .set_operation_status(&admission.operation_id, Some("compacting".to_string()))
-        .await;
-    active_chats
-        .broadcast_to_session(
-            sid,
-            crate::ChatEvent::SessionStatus {
-                session_id: sid.to_string(),
-                status: "compacting".to_string(),
-            },
-        )
-        .await;
+    // 预压缩 0ms 门控：仅在前端处于 `precompute` 策略、无自定义 focus 且磁盘上已有有效侧文件时，
+    // 跳过 `note_compaction_started` 与 `"compacting"` 广播，避免 0ms 瞬间完成时前端提示闪烁；
+    // `legacy` 策略完全保留原生 Broadcast 行为。
+    let preloaded_native = load_native_command_session(&working_dir, project_hash.as_deref(), sid);
+    let skip_compacting_broadcast = match &preloaded_native {
+        Ok(Some(native)) => {
+            is_zero_ms_precompute_ready_for_compact(native, &arg, provider.as_deref())
+        }
+        _ => false,
+    };
+
+    if !skip_compacting_broadcast {
+        // 从受理那一刻起就是压缩阶段：登记权威起点并立即广播，不等 provider 构建。
+        // 否则异地实例只会先收到 admit 的无阶段 activity，把计时器错锁到上一条提问。
+        crate::note_compaction_started(sid, &compact_owner);
+        active_chats
+            .set_operation_status(&admission.operation_id, Some("compacting".to_string()))
+            .await;
+        active_chats
+            .broadcast_to_session(
+                sid,
+                crate::ChatEvent::SessionStatus {
+                    session_id: sid.to_string(),
+                    status: "compacting".to_string(),
+                },
+            )
+            .await;
+    }
 
     let operation_id = admission.operation_id.clone();
-    let outcome = match load_native_command_session(&working_dir, project_hash.as_deref(), sid) {
+    let outcome = match preloaded_native {
         Ok(Some(native)) => {
             exec_native_compact(
                 provider.as_deref(),
@@ -796,17 +836,83 @@ async fn exec_compact(
             crate::publish_session_upsert(&working_dir, sid);
         }
     }
-    // 无论结果如何都显式结束阶段：空操作/失败也不能让观察者挂在 Compacting…。
-    active_chats
-        .broadcast_to_session(
-            sid,
-            crate::ChatEvent::SessionStatus {
-                session_id: sid.to_string(),
-                status: "idle".to_string(),
-            },
-        )
-        .await;
+    // 无论结果如何都显式结束阶段（若预压缩 0ms 跳过了 compacting 广播则不发多余状态）。
+    if !skip_compacting_broadcast {
+        active_chats
+            .broadcast_to_session(
+                sid,
+                crate::ChatEvent::SessionStatus {
+                    session_id: sid.to_string(),
+                    status: "idle".to_string(),
+                },
+            )
+            .await;
+    }
     outcome.map(|outcome| outcome.result)
+}
+
+/// 仅当前端配置处于 `precompute`（预压缩）策略、无自定义 focus 且磁盘上已有可消费的
+/// `<id>.precompact.json` 侧文件时返回 `true`，使无参 `/compact` 0ms 跳过 `"compacting"` 状态防闪烁。
+fn is_zero_ms_precompute_ready_for_compact(
+    session: &NativeCommandSession,
+    arg: &str,
+    provider_name: Option<&str>,
+) -> bool {
+    if !arg.trim().is_empty() {
+        return false;
+    }
+    let shared = crate::api_config::shared_context_compaction_config();
+    let Ok(guard) = shared.read() else {
+        return false;
+    };
+    let rt_cfg = guard.normalized();
+    drop(guard);
+    if !rt_cfg.is_precompute() {
+        return false;
+    }
+    let sid = session.lease.id();
+    let Ok(pre_path) = session.manager.precompact_path(sid) else {
+        return false;
+    };
+    if !pre_path.exists() {
+        return false;
+    }
+    let msgs = &session.loaded.snapshot.messages;
+    let convo = jeikcode_kernel::message::Conversation {
+        messages: msgs.clone(),
+        cache_epoch: 0,
+        compaction_baseline_tokens: None,
+    };
+    let (recorded_window, used_tokens, _) = convo.last_pressure();
+    let config_window =
+        jeikcode_config::config::Config::load(&jeikcode_config::config::Config::default_path())
+            .ok()
+            .map(|config| {
+                let effective = provider_name.or(session.loaded.meta.preferred_model.as_deref());
+                let resolved = crate::live_api::resolve_provider_name(&config, effective);
+                config
+                    .providers
+                    .get(&resolved)
+                    .map(|p| p.context_window as u32)
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+    let raw_window = if config_window > 0 {
+        config_window
+    } else {
+        recorded_window
+    };
+    if raw_window == 0 {
+        return false;
+    }
+    let budget = jeikcode_kernel::agent::input_watermark_budget(raw_window);
+    jeikcode_capabilities::compaction::has_ready_sidecar_on_disk(
+        &pre_path,
+        msgs,
+        used_tokens,
+        &rt_cfg,
+        budget,
+    )
 }
 
 fn exec_config() -> anyhow::Result<CommandResult> {

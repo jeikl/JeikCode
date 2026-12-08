@@ -1661,6 +1661,8 @@ pub struct Agent {
     /// thresholds (5K/13K, coding-mode, etc.) are policy, NOT a kernel default —
     /// the neutral default is OFF.
     compact_threshold: Option<f32>,
+    /// 前端「上下文与压缩」5 项配置热更新共享句柄；注入后实时覆盖静态 `compact_threshold`。
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     /// Optional durable writer for committed manual compactions. `None` is an
     /// explicitly ephemeral agent; session-bound production assembly injects one.
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
@@ -1773,6 +1775,7 @@ impl Agent {
             max_parallel_tools: self.max_parallel_tools,
             compaction: self.compaction,
             compact_threshold: self.compact_threshold,
+            compaction_config: self.compaction_config,
             compaction_checkpoint: self.compaction_checkpoint,
             timeouts: self.timeouts,
             first_token_retries: self.first_token_retries,
@@ -1882,6 +1885,7 @@ struct RunningAgent {
     max_parallel_tools: Option<usize>,
     compaction: Arc<dyn CompactionStrategy>,
     compact_threshold: Option<f32>,
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
     /// LIVENESS: three-phase content clocks + transport defaults.
     timeouts: crate::timeouts::TimeoutPolicy,
@@ -2016,22 +2020,103 @@ impl RunningAgent {
         est.min(u32::MAX as u64) as u32
     }
 
+    /// 读取当前生效的 5 项「上下文与压缩」运行期配置（有热更新句柄时实时读取）。
+    fn effective_compaction_config(
+        &self,
+    ) -> Option<crate::message::ContextCompactionRuntimeConfig> {
+        self.compaction_config
+            .as_ref()
+            .map(|cfg| cfg.read().unwrap_or_else(|e| e.into_inner()).normalized())
+    }
+
+    /// 读取当前生效的标准压缩水位（优先使用热更新共享配置，未注入时回退静态 `compact_threshold`）。
+    fn effective_compact_threshold(&self) -> Option<f32> {
+        if let Some(cfg) = self.effective_compaction_config() {
+            return Some(cfg.compact_threshold);
+        }
+        self.compact_threshold
+    }
+
+    /// 当前是否处于前端「预压缩（`precompute`）」模式（`legacy` 或未启用时均为 `false`）。
+    fn is_precompute_mode(&self) -> bool {
+        self.effective_compaction_config()
+            .is_some_and(|cfg| cfg.is_precompute())
+    }
+
     fn should_compact(&self, convo: &Conversation) -> Option<CompactTrigger> {
-        self.should_compact_with_mode(convo, false)
+        self.should_compact_with_mode(convo, false, 0)
     }
 
     /// 任务边界自动压缩评估：既覆盖高水位（Tier-1.5 / Tier-2），也允许在完整 Turn 边界
-    /// 由策略只读预检唤醒 Tier-1 轻量无损脱脂（冷缓存 5 分钟免费清 / 热脉冲三锁）。
-    fn should_compact_at_boundary(&self, convo: &Conversation) -> Option<CompactTrigger> {
-        self.should_compact_with_mode(convo, true)
+    /// 由策略只读预检唤醒 Tier-1 轻量无损脱脂或预压缩 0ms 换入。
+    fn should_compact_at_boundary_with_incoming(
+        &self,
+        convo: &Conversation,
+        incoming_user_tokens: u32,
+    ) -> Option<CompactTrigger> {
+        self.should_compact_with_mode(convo, true, incoming_user_tokens)
+    }
+
+    /// 电平触发异步预压缩起飞检查（严格受 `compaction_strategy == Precompute` 门控）。
+    /// 仅在热前缀未变更（`appended_only`）且当前槽空无在飞时起飞，单轮正常结束绝不取消后台任务。
+    fn maybe_start_precompute_now(
+        &self,
+        convo: &Conversation,
+        wire_msgs: &[Message],
+        defs: &[crate::tool::ToolDef],
+        est_used: u32,
+        appended_only: bool,
+    ) {
+        if !self.compaction.is_enabled() || !self.is_precompute_mode() || !appended_only {
+            return;
+        }
+        let Some(rt_cfg) = self.effective_compaction_config() else {
+            return;
+        };
+        let pinned = self.provider.pinned_snapshot();
+        let raw_window = pinned.context_window;
+        if raw_window == 0 {
+            return;
+        }
+        let budget = input_watermark_budget(raw_window);
+        let used = est_used.max(convo.last_pressure().1);
+        let util = if budget > 0 {
+            used as f32 / budget as f32
+        } else {
+            0.0
+        };
+        let view = CompactionView {
+            messages: &convo.messages,
+            trigger: CompactTrigger::Auto { utilization: util },
+            ctx_window: budget,
+            used_tokens: used,
+            utilization: util,
+            sacred_floor: convo.sacred_floor(),
+            at_turn_boundary: true,
+            now_ms: now_epoch_ms(),
+            compact_threshold: self.effective_compact_threshold(),
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: convo.compaction_baseline_tokens,
+            wire_messages: Some(wire_msgs),
+            tools: defs,
+            chat_options: pinned.chat_options.as_ref(),
+            model_id: &pinned.model_name,
+            provider_scope: &pinned.provider_scope,
+            raw_ctx_window: raw_window,
+            anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+            runtime_config: Some(rt_cfg),
+        };
+        let _ = self.compaction.maybe_start_precompute(&view);
     }
 
     fn should_compact_with_mode(
         &self,
         convo: &Conversation,
         at_turn_boundary: bool,
+        incoming_user_tokens: u32,
     ) -> Option<CompactTrigger> {
-        let thresh = self.compact_threshold?;
+        let thresh = self.effective_compact_threshold()?;
+        let runtime_cfg = self.effective_compaction_config();
         let include_reasoning = !self.provider.excludes_reasoning_history();
         // Measure the context the NEXT request will carry: the provider's prompt
         // PLUS that response's completion (the assistant output is now part of the
@@ -2039,7 +2124,7 @@ impl RunningAgent {
         // used to arrive "20K under" the real pressure. Fall back to the
         // conservative estimator when the provider reported no usage.
         // 跳过没有统计元数据的诊断行（如 503/限流/截断通知），防止上一轮异常收尾屏蔽自动压缩。
-        let (recorded_window, used) = convo.last_measured_meta().map(|meta| {
+        let (recorded_window, mut used) = convo.last_measured_meta().map(|meta| {
             let used = if meta.used_tokens > 0 {
                 meta.used_tokens
             } else if meta.tokens.prompt > 0 {
@@ -2053,6 +2138,11 @@ impl RunningAgent {
             };
             (meta.ctx_window, used)
         })?;
+        // 仅在前端配置为 `precompute`（预压缩）模式下，任务边界计入即将入队的新用户消息估算值，
+        // 使刚好跨过标准水位时在新消息入队前 0ms 换入，紫线干净平铺在两轮之间；`legacy` 保持原生节奏。
+        if at_turn_boundary && self.is_precompute_mode() {
+            used = used.saturating_add(incoming_user_tokens);
+        }
         // Prefer the live window; fall back to the recorded one only when the live
         // window is unknown (0) — mirrors `run_compaction`, and reproduces the old
         // stored-ratio behavior for the unknown-window case (no regression there).
@@ -2062,7 +2152,7 @@ impl RunningAgent {
         if let Some(trigger) = auto_compact_trigger(used, budget, thresh) {
             return Some(trigger);
         }
-        // 未达大压缩线时，仅在完整 Turn 边界由策略决定是否执行一次 Tier-1 零 LLM 脱脂。
+        // 未达大压缩线时，仅在完整 Turn 边界由策略决定是否执行一次 Tier-1 零 LLM 脱脂或预压缩换入。
         if at_turn_boundary && self.compaction.is_enabled() && budget > 0 {
             let utilization = used as f32 / budget as f32;
             let trigger = CompactTrigger::Auto { utilization };
@@ -2075,10 +2165,17 @@ impl RunningAgent {
                 sacred_floor: convo.sacred_floor(),
                 at_turn_boundary: true,
                 now_ms: now_epoch_ms(),
-                compact_threshold: self.compact_threshold,
+                compact_threshold: Some(thresh),
                 allow_tier15_fallback: true,
                 compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                raw_ctx_window: window,
+                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                runtime_config: runtime_cfg,
+                ..CompactionView::default()
             };
+            if self.is_precompute_mode() && self.compaction.has_ready_precompute(&view) {
+                return Some(trigger);
+            }
             if self.compaction.classify_stage(&view) == CompactionStage::Lightweight {
                 return Some(trigger);
             }
@@ -2145,6 +2242,15 @@ impl RunningAgent {
         let floor = convo.sacred_floor();
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, trigger);
+        let live_window = self.provider.context_window();
+        let raw_window = if live_window > 0 {
+            live_window
+        } else {
+            convo
+                .last_measured_meta()
+                .map(|m| m.ctx_window)
+                .unwrap_or(ctx_window)
+        };
         self.compaction.classify_stage(&CompactionView {
             messages: &convo.messages,
             trigger: trigger.clone(),
@@ -2154,9 +2260,13 @@ impl RunningAgent {
             sacred_floor: floor,
             at_turn_boundary,
             now_ms: now_epoch_ms(),
-            compact_threshold: self.compact_threshold,
+            compact_threshold: self.effective_compact_threshold(),
             allow_tier15_fallback,
             compaction_baseline_tokens: convo.compaction_baseline_tokens,
+            raw_ctx_window: raw_window,
+            anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+            runtime_config: self.effective_compaction_config(),
+            ..CompactionView::default()
         })
     }
 
@@ -2219,9 +2329,26 @@ impl RunningAgent {
         let floor = convo.sacred_floor();
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, &trigger);
+        let pinned = self.provider.pinned_snapshot();
+        let raw_window = if pinned.context_window > 0 {
+            pinned.context_window
+        } else {
+            convo
+                .last_measured_meta()
+                .map(|m| m.ctx_window)
+                .unwrap_or(ctx_window)
+        };
+        let wire_messages = convo.model_history();
+        let tool_defs = self.tools.defs();
+        let effective_options = pinned
+            .chat_options
+            .clone()
+            .unwrap_or_else(|| self.chat_options.clone());
+        let runtime_cfg = self.effective_compaction_config();
+        let eff_threshold = self.effective_compact_threshold();
         // The view borrows `&convo.messages`; confine that borrow to this block so
         // it is released before the &mut apply below.
-        let plan = {
+        let mut plan = {
             let view = CompactionView {
                 messages: &convo.messages,
                 trigger,
@@ -2231,20 +2358,32 @@ impl RunningAgent {
                 sacred_floor: floor,
                 at_turn_boundary,
                 now_ms: now_epoch_ms(),
-                compact_threshold: self.compact_threshold,
+                compact_threshold: eff_threshold,
                 allow_tier15_fallback,
                 compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                wire_messages: Some(&wire_messages),
+                tools: &tool_defs,
+                chat_options: Some(&effective_options),
+                model_id: &pinned.model_name,
+                provider_scope: &pinned.provider_scope,
+                raw_ctx_window: raw_window,
+                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                runtime_config: runtime_cfg,
             };
-            // Announce BEFORE the plan/summary so drivers render a live
-            // "Compacting..." status for EVERY compaction pass — stub-only passes
-            // included. (For a no-op pass the matching `Compacted`/terminal event
-            // clears the status immediately; a brief flash is preferable to the UI
-            // showing "Working..." while a stub/summary is actually running.)
-            self.rt.emit(AgentEvent::CompactionStarted {
-                trigger: trigger_for_event.clone(),
-            });
+            // 仅在前端配置为 `precompute`（预压缩）模式且命中已就绪暂存（0ms 瞬换）时
+            // 跳过 `CompactionStarted` 避免前端闪烁；`legacy` 模式完全保持原生广播。
+            let skip_started =
+                self.is_precompute_mode() && self.compaction.has_ready_precompute(&view);
+            if !skip_started {
+                self.rt.emit(AgentEvent::CompactionStarted {
+                    trigger: trigger_for_event.clone(),
+                });
+            }
             self.compaction.plan(&view).await
         };
+        let mut plan_metrics = plan.metrics.take();
+        let consumed_precompute = plan.consumed_precompute;
+        let commit_started_at = std::time::Instant::now();
         // Prepare the complete next conversation without changing the live state.
         // A committed MANUAL compaction is checkpointed while this session loop
         // still has exclusive ownership; only a successful save unlocks the final,
@@ -2283,9 +2422,14 @@ impl RunningAgent {
         }
 
         let report = convo.commit_prepared(prepared);
+        if let Some(metrics) = plan_metrics.as_mut() {
+            metrics.commit_ms = commit_started_at.elapsed().as_millis() as u64;
+        }
         let mut post_compact_notice = None;
         if report.committed {
             self.anchor_stale.store(true, Ordering::Relaxed);
+            // 断电幂等：仅在主快照落盘与 `commit_prepared` 均成功后通知策略删侧文件并重置熔断。
+            self.compaction.on_compaction_committed(consumed_precompute);
             let est_before = if used_tokens > 0 {
                 used_tokens as usize
             } else {
@@ -2322,6 +2466,7 @@ impl RunningAgent {
             bytes_after: report.bytes_after,
             committed: report.committed,
             snapshot,
+            metrics: plan_metrics,
         });
         if let Some(notice) = post_compact_notice {
             self.rt.emit(AgentEvent::SystemNotice(notice));
@@ -2432,7 +2577,10 @@ impl RunningAgent {
                 // here (turn just returned) must still flush any orphaned parked request
                 // → Null (fail-closed), so a stranded approval oneshot can't linger. A
                 // no-op map (the common case) is harmless.
-                AgentCommand::Cancel => self.rt.cancel_pending(),
+                AgentCommand::Cancel => {
+                    self.compaction.cancel_inflight_precompute();
+                    self.rt.cancel_pending();
+                }
                 AgentCommand::CancelSteer { text, message_id } => {
                     cancel_pending_steers(&mut pending, text.as_deref(), message_id.as_deref());
                 }
@@ -2603,6 +2751,7 @@ impl RunningAgent {
                 }
             }
         }
+        self.compaction.cancel_inflight_precompute();
         self.hooks.session_end(&convo).await;
     }
 
@@ -2653,7 +2802,17 @@ impl RunningAgent {
         // compaction opens a NEW epoch, then the fresh user message + turn run
         // append-only on the compacted history. NEVER fired inside run_turn's round
         // loop (that would reopen the within-turn cache break).
-        let boundary_summary_latched = if let Some(trigger) = self.should_compact_at_boundary(convo)
+        let incoming_est = if self.is_precompute_mode() {
+            let mut probe = Message::user_with_images(text.clone(), images.clone());
+            if let Some(ctx_text) = synthetic_context.as_deref() {
+                probe.text.push_str(ctx_text);
+            }
+            probe.estimate_tokens_conservative_for_wire(false)
+        } else {
+            0
+        };
+        let boundary_summary_latched = if let Some(trigger) =
+            self.should_compact_at_boundary_with_incoming(convo, incoming_est)
         {
             let stage = self.compaction_trigger_stage(convo, &trigger, true, true);
             let report = self.run_compaction(convo, trigger, None, true, true).await;
@@ -3532,6 +3691,11 @@ impl RunningAgent {
         let mut round_cap = self.max_rounds;
         // 轮次上限触顶后进入“仅总结、禁用工具”的软着陆状态锁，防重试重入叠加卡片与提示词。
         let mut soft_landing_active = false;
+        let init_pinned = self.provider.pinned_snapshot();
+        let mut observed_model_window =
+            (init_pinned.model_name.clone(), init_pinned.context_window);
+        let mut last_wire_est: u32;
+        let mut last_appended_only: bool;
         loop {
             round += 1;
             // 同一逻辑轮的稳定身份：重试时 `round -= 1; continue` 会回到同一个值，
@@ -3707,6 +3871,88 @@ impl RunningAgent {
             // provider can spuriously compact persistent conversation state, while
             // synthesized results can make the final wire larger than estimated.
             Conversation::repair_pairing(&mut messages);
+            let round_pinned = self.provider.pinned_snapshot();
+            if round_pinned.model_name != observed_model_window.0
+                || round_pinned.context_window != observed_model_window.1
+            {
+                self.compaction.on_model_switched(
+                    input_watermark_budget(round_pinned.context_window),
+                    &convo.messages,
+                );
+                observed_model_window =
+                    (round_pinned.model_name.clone(), round_pinned.context_window);
+            }
+            {
+                let win = round_pinned.context_window;
+                last_appended_only = appended_only;
+                last_wire_est =
+                    self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, win);
+            }
+            if self.compaction.is_enabled() && self.is_precompute_mode() {
+                let win = round_pinned.context_window;
+                let budget = input_watermark_budget(win);
+                let util = if budget > 0 {
+                    last_wire_est as f32 / budget as f32
+                } else {
+                    0.0
+                };
+                let rt_cfg_opt = self.effective_compaction_config();
+                let pre_view = CompactionView {
+                    messages: &convo.messages,
+                    trigger: CompactTrigger::Auto { utilization: util },
+                    ctx_window: budget,
+                    used_tokens: last_wire_est,
+                    utilization: util,
+                    sacred_floor: convo.sacred_floor(),
+                    at_turn_boundary: false,
+                    now_ms: now_epoch_ms(),
+                    compact_threshold: self.effective_compact_threshold(),
+                    allow_tier15_fallback: true,
+                    compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                    wire_messages: Some(&messages),
+                    tools: &defs,
+                    chat_options: round_pinned.chat_options.as_ref(),
+                    model_id: &round_pinned.model_name,
+                    provider_scope: &round_pinned.provider_scope,
+                    raw_ctx_window: win,
+                    anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                    runtime_config: rt_cfg_opt.clone(),
+                };
+                let hit_max_takeover = self.compaction.has_inflight_precompute()
+                    && rt_cfg_opt
+                        .as_ref()
+                        .is_some_and(|c| budget > 0 && last_wire_est >= c.max_mark(budget));
+                if self.compaction.has_ready_precompute(&pre_view) || hit_max_takeover {
+                    let report = self
+                        .run_compaction(
+                            convo,
+                            CompactTrigger::Auto { utilization: util },
+                            Some(&turn_ctx),
+                            false,
+                            false,
+                        )
+                        .await;
+                    if report.is_some_and(|r| r.committed) {
+                        messages = convo.model_history();
+                        self.hooks.pre_request(&mut messages, &turn_ctx).await;
+                        let stored_wire = convo.model_history();
+                        appended_only &= messages.len() >= stored_wire.len()
+                            && messages[..stored_wire.len()] == stored_wire[..];
+                        Conversation::repair_pairing(&mut messages);
+                        last_appended_only = appended_only;
+                        last_wire_est =
+                            self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, win);
+                    }
+                } else if !self.compaction.has_inflight_precompute() && appended_only {
+                    self.maybe_start_precompute_now(
+                        convo,
+                        &messages,
+                        &defs,
+                        last_wire_est,
+                        appended_only,
+                    );
+                }
+            }
             // 中回合自动压缩检查（严格禁跑 Tier-1 破热缓存，仅在大压缩线 >= threshold 时介入）：
             // 先按需尝试 Tier-1.5 工程降级（收窄至仅保护当前完整 Turn）；若仍超线或同 Turn 后续再涨到线，
             // 凭借独立双闩锁平滑升级 Tier-2 锚定摘要，彻底根除单闩锁卡死升级的缺陷。
@@ -3716,8 +3962,10 @@ impl RunningAgent {
                 let window = self.provider.context_window();
                 let mut estimated_prompt =
                     self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, window);
+                let eff_thresh = self.effective_compact_threshold();
+                let runtime_cfg = self.effective_compaction_config();
                 if let Some(utilization) =
-                    midturn_auto_utilization(window, self.compact_threshold, estimated_prompt)
+                    midturn_auto_utilization(window, eff_thresh, estimated_prompt)
                 {
                     let view = CompactionView {
                         messages: &convo.messages,
@@ -3728,9 +3976,13 @@ impl RunningAgent {
                         sacred_floor: convo.sacred_floor(),
                         at_turn_boundary: false,
                         now_ms: now_epoch_ms(),
-                        compact_threshold: self.compact_threshold,
+                        compact_threshold: eff_thresh,
                         allow_tier15_fallback: !midturn_tier15_attempted,
                         compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                        raw_ctx_window: window,
+                        anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                        runtime_config: runtime_cfg,
+                        ..CompactionView::default()
                     };
                     let stage = self.compaction.classify_stage(&view);
                     if stage == CompactionStage::EngineeringFallback && !midturn_tier15_attempted {
@@ -3759,11 +4011,9 @@ impl RunningAgent {
                     }
                     // 若 Tier-1.5 未介入，或 Tier-1.5 抢救后仍未降回阈值以下，继续评估 Tier-2 锚定摘要。
                     if !midturn_tier2_attempted {
-                        if let Some(tier2_util) = midturn_auto_utilization(
-                            window,
-                            self.compact_threshold,
-                            estimated_prompt,
-                        ) {
+                        if let Some(tier2_util) =
+                            midturn_auto_utilization(window, eff_thresh, estimated_prompt)
+                        {
                             let tier2_view = CompactionView {
                                 messages: &convo.messages,
                                 trigger: CompactTrigger::Auto {
@@ -3775,9 +4025,13 @@ impl RunningAgent {
                                 sacred_floor: convo.sacred_floor(),
                                 at_turn_boundary: false,
                                 now_ms: now_epoch_ms(),
-                                compact_threshold: self.compact_threshold,
+                                compact_threshold: eff_thresh,
                                 allow_tier15_fallback: false,
                                 compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                                raw_ctx_window: window,
+                                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                                runtime_config: runtime_cfg,
+                                ..CompactionView::default()
                             };
                             if self.compaction.classify_stage(&tier2_view)
                                 == CompactionStage::Summarize
@@ -5826,6 +6080,7 @@ impl RunningAgent {
             // From the next boundary on, parked steers fold normally.
             initial_prompt_round = false;
             self.hooks.on_turn_progress(convo).await;
+            self.compaction.on_main_turn_succeeded();
             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
             if pending_calls.is_empty() {
                 if soft_landing_active {
@@ -5953,6 +6208,23 @@ impl RunningAgent {
                     )
                     .await;
                 }
+                let post_reply_wire = convo.model_history();
+                let post_reply_win = self.provider.context_window();
+                let post_reply_est = self
+                    .estimate_wire_prompt_tokens(
+                        convo,
+                        &post_reply_wire,
+                        tool_defs_est,
+                        post_reply_win,
+                    )
+                    .max(last_wire_est);
+                self.maybe_start_precompute_now(
+                    convo,
+                    &post_reply_wire,
+                    &defs,
+                    post_reply_est,
+                    last_appended_only,
+                );
                 self.finish_turn(convo, StopReason::Stopped, &turn_ctx)
                     .await;
                 return;
@@ -6630,6 +6902,7 @@ impl RunningAgent {
                 ));
             }
             self.hooks.on_turn_progress(convo).await;
+            self.compaction.on_main_turn_succeeded();
             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
             // ── Cancel during the batch: close batch + roll back the turn ──
             // Reached only when Phase ② observed a cancel. The results that DID
@@ -6911,6 +7184,7 @@ pub struct AgentBuilder {
     max_parallel_tools: Option<usize>,
     compaction: Arc<dyn CompactionStrategy>,
     compact_threshold: Option<f32>,
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
     timeouts: crate::timeouts::TimeoutPolicy,
     /// Max re-issues after a first-token timeout before failing the turn.
@@ -6968,6 +7242,7 @@ impl Default for AgentBuilder {
             // no threshold → the kernel NEVER auto-compacts unless an embedder opts in.
             compaction: Arc::new(NoCompaction),
             compact_threshold: None,
+            compaction_config: None,
             compaction_checkpoint: None,
             // NEUTRAL default: content clocks off. Production fills TimeoutPolicy
             // so a stalled provider cannot park a turn forever.
@@ -7134,6 +7409,11 @@ impl AgentBuilder {
         self.compact_threshold = Some(frac);
         self
     }
+    /// 注入前端「上下文与压缩」5 项配置热更新共享句柄，使存活会话实时响应前端保存。
+    pub fn compaction_config(mut self, config: crate::message::SharedCompactionConfig) -> Self {
+        self.compaction_config = Some(config);
+        self
+    }
     /// Install the full transport + three-phase content policy. Production
     /// assembly uses [`crate::timeouts::TimeoutPolicy::production`] (or the
     /// config-resolved equivalent). Tests that only need a single idle bound
@@ -7279,6 +7559,7 @@ impl AgentBuilder {
             max_parallel_tools: self.max_parallel_tools,
             compaction: self.compaction,
             compact_threshold: self.compact_threshold,
+            compaction_config: self.compaction_config,
             compaction_checkpoint: self.compaction_checkpoint,
             timeouts: self.timeouts,
             first_token_retries: self.first_token_retries,
@@ -9586,9 +9867,7 @@ mod output_budget_tests {
                 drain_from: 2,
                 drain_to: 4,
                 summary: Some("compacted summary".into()),
-                rewrites: Vec::new(),
-                clear_images: Vec::new(),
-                resume_note: None,
+                ..CompactionPlan::default()
             },
             floor,
         );
@@ -10073,9 +10352,7 @@ mod synthetic_send_tests {
                             drain_from: view.sacred_floor,
                             drain_to: view.messages.len() - 1,
                             summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
-                            rewrites: vec![],
-                            clear_images: vec![],
-                            resume_note: None,
+                            ..CompactionPlan::default()
                         };
                     }
                 }
@@ -10190,9 +10467,7 @@ mod synthetic_send_tests {
                         drain_from: view.sacred_floor,
                         drain_to: view.messages.len() - 1,
                         summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
-                        rewrites: vec![],
-                        clear_images: vec![],
-                        resume_note: None,
+                        ..CompactionPlan::default()
                     };
                 }
                 CompactionPlan::noop()

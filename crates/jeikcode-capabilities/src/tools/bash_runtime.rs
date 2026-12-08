@@ -593,6 +593,12 @@ pub fn active_background_tasks() -> Vec<ActiveBackgroundTask> {
     legacy_bash_runtime_state().active_background_tasks()
 }
 
+/// 读取指定会话名下仍在后台运行的命令快照（按运行态隔离，供压缩提交时注入 `<background-work>`）。
+pub fn active_background_tasks_for_session(session_id: &str) -> Vec<ActiveBackgroundTask> {
+    with_bound_session_state(session_id, |state| state.active_background_tasks())
+        .unwrap_or_default()
+}
+
 /// Returns the last `lines` logs for a background task by pid.
 pub fn get_background_logs(pid: u32, lines: usize) -> Option<Vec<String>> {
     legacy_bash_runtime_state().get_background_logs(pid, lines)

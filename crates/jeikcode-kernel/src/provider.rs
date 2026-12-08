@@ -4,6 +4,7 @@ use crate::tool::ToolDef;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// NEUTRAL per-call request knobs handed to the provider on each `chat_stream`.
 ///
@@ -45,6 +46,10 @@ pub struct ChatOptions {
     /// so waits remain cancellable and visible.
     #[serde(skip)]
     pub rate_limit_retry_owner: RateLimitRetryOwner,
+    /// 冷态同步摘要专用开关：为 `true` 时，支持显式缓存断点的适配器（如 Anthropic）
+    /// 跳过 `cache_control` 注入，避免为一次性摘要支付 1.25x 冷写缓存溢价。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_cache_write: bool,
 }
 
 /// Per-call ownership of HTTP 429 retry policy.
@@ -144,6 +149,22 @@ impl ToolSignatureBypassMode {
     }
 }
 
+/// 当前已生效模型的原子只读快照，供后台异步预压缩等脱环任务使用。
+///
+/// 对于支持热切模型的包装器（`SwappableProvider`），此快照严格只读取当前已生效的
+/// 模型连接、窗口、请求选项与计费归属，**绝不读取或消费排队中的 `pending` 切换请求**。
+#[derive(Clone)]
+pub struct PinnedProviderSnapshot {
+    /// 当包装器内部持有可独立克隆的底层/计费连接时提供；静态叶子 provider 可置 `None`
+    /// 由调用方直接调用 `chat_stream_pinned`。
+    pub provider: Option<Arc<dyn LlmProvider>>,
+    pub model_name: String,
+    pub context_window: u32,
+    pub chat_options: Option<ChatOptions>,
+    pub provider_scope: String,
+    pub excludes_reasoning_history: bool,
+}
+
 /// LLM backend abstraction. The turn loop never names a specific wire protocol — it
 /// only calls `chat_stream` once per turn and consumes the event stream.
 #[async_trait]
@@ -209,6 +230,30 @@ pub trait LlmProvider: Send + Sync {
         tools: &[ToolDef],
         options: &ChatOptions,
     ) -> Result<BoxStream<'static, StreamEvent>, ProviderError>;
+
+    /// 使用当前已生效模型发包，绝不消费热切队列中的 `pending` 切换候选。
+    /// 静态 provider 默认直接委托给 `chat_stream`。
+    async fn chat_stream_pinned(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        options: &ChatOptions,
+    ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+        self.chat_stream(messages, tools, options).await
+    }
+
+    /// 原子捕获当前已生效模型的只读快照（模型名、窗口、请求选项、作用域及可选独立连接），
+    /// 供后台预压缩在起飞瞬间与主会话的切模型队列完全解耦。
+    fn pinned_snapshot(&self) -> PinnedProviderSnapshot {
+        PinnedProviderSnapshot {
+            provider: None,
+            model_name: self.model_name().to_string(),
+            context_window: self.context_window(),
+            chat_options: self.effective_chat_options(),
+            provider_scope: self.provider_scope(),
+            excludes_reasoning_history: self.excludes_reasoning_history(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -284,6 +329,7 @@ mod tests {
             temperature: Some(0.2),
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: RateLimitRetryOwner::Provider,
+            ..ChatOptions::default()
         };
         let back: ChatOptions =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();

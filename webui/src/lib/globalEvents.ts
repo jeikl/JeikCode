@@ -74,6 +74,15 @@ export function emitGlobalEvent(event: GlobalWireEvent): void {
       );
     } catch {}
   }
+  if (event.type === 'context_settings') {
+    try {
+      window.dispatchEvent(
+        new CustomEvent('jeikcode:context_settings_changed', {
+          detail: { settings: event.settings },
+        }),
+      );
+    } catch {}
+  }
   if (event.type === 'schedules_updated') {
     try {
       window.dispatchEvent(new CustomEvent('jeikcode:schedules_updated'));

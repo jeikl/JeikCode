@@ -1,7 +1,9 @@
+use crate::provider::ChatOptions;
 use crate::stream::TokenUsage;
-use crate::tool::ToolCall;
+use crate::tool::{ToolCall, ToolDef};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
 
 /// Reserved synthetic-message origin used when a runtime without a dedicated
 /// cold-summary lane persists a legacy cold-summary snapshot inline as a
@@ -1697,10 +1699,168 @@ pub fn complete_turn_starts(messages: &[Message]) -> Vec<usize> {
     starts
 }
 
+/// 内核态压缩策略枚举（以前端「上下文与压缩」配置为唯一基准）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionStrategyKind {
+    #[default]
+    Precompute,
+    Legacy,
+}
+
+impl CompactionStrategyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Precompute => "precompute",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+/// 运行期「上下文与压缩」5 项配置快照（前后端热更新共享真源）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextCompactionRuntimeConfig {
+    pub compaction_strategy: CompactionStrategyKind,
+    pub compact_threshold: f32,
+    pub precompact_lead_tokens: u32,
+    pub precompact_max_threshold: f32,
+    pub fresh_keep_ratio: f32,
+}
+
+pub type SharedCompactionConfig = Arc<RwLock<ContextCompactionRuntimeConfig>>;
+
+impl Default for ContextCompactionRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            compaction_strategy: CompactionStrategyKind::Precompute,
+            compact_threshold: 0.88,
+            precompact_lead_tokens: 45_000,
+            precompact_max_threshold: 0.95,
+            fresh_keep_ratio: 0.25,
+        }
+    }
+}
+
+impl ContextCompactionRuntimeConfig {
+    /// 规范化运行期配置，保证水位、提前量与新鲜保底比例严格落在安全区间内。
+    pub fn normalized(self) -> Self {
+        let round2 = |v: f32| ((v as f64) * 100.0).round() as f32 / 100.0;
+        let compact_threshold = if self.compact_threshold.is_finite() {
+            round2(self.compact_threshold.clamp(0.50, 0.95))
+        } else {
+            0.88
+        };
+        let precompact_lead_tokens = self.precompact_lead_tokens.clamp(5_000, 200_000);
+        let raw_max = if self.precompact_max_threshold.is_finite() {
+            round2(self.precompact_max_threshold)
+        } else {
+            0.95
+        };
+        let precompact_max_threshold = raw_max.max(compact_threshold).min(0.99);
+        let max_fresh = round2((compact_threshold - 0.10).max(0.10)).min(0.50);
+        let fresh_keep_ratio = if self.fresh_keep_ratio.is_finite() {
+            round2(self.fresh_keep_ratio).clamp(0.0, max_fresh)
+        } else {
+            0.25f32.min(max_fresh)
+        };
+        Self {
+            compaction_strategy: self.compaction_strategy,
+            compact_threshold,
+            precompact_lead_tokens,
+            precompact_max_threshold,
+            fresh_keep_ratio,
+        }
+    }
+
+    pub fn is_precompute(&self) -> bool {
+        self.compaction_strategy == CompactionStrategyKind::Precompute
+    }
+
+    /// 标准压缩水位（tokens）：`floor(budget * compact_threshold)`。
+    pub fn watermark(&self, budget: u32) -> u32 {
+        ((budget as f64) * (self.compact_threshold as f64)).floor() as u32
+    }
+
+    /// 预压缩期间的最大压缩水位（tokens）：`floor(budget * precompact_max_threshold)`。
+    pub fn max_mark(&self, budget: u32) -> u32 {
+        let wm = self.watermark(budget);
+        let mm = ((budget as f64) * (self.precompact_max_threshold as f64)).floor() as u32;
+        mm.max(wm)
+    }
+
+    /// 新鲜会话保底额度（tokens）：`floor(budget * fresh_keep_ratio)`。
+    pub fn fresh_min(&self, budget: u32) -> u32 {
+        ((budget as f64) * (self.fresh_keep_ratio as f64)).floor() as u32
+    }
+
+    /// 半窗巨型单轮拆轮红线：`floor(min(budget * 0.50, watermark * 0.65))`。
+    pub fn half_mark(&self, budget: u32) -> u32 {
+        let half_budget = ((budget as f64) * 0.50).floor() as u32;
+        let scaled_wm = ((self.watermark(budget) as f64) * 0.65).floor() as u32;
+        half_budget.min(scaled_wm)
+    }
+
+    /// 预压缩起飞点（tokens）：`watermark - lead`。
+    pub fn prefire(&self, budget: u32) -> u32 {
+        self.watermark(budget)
+            .saturating_sub(self.precompact_lead_tokens)
+    }
+
+    /// 小窗静默门控：`watermark >= lead + 15_000` 时才允许后台异步预压缩。
+    pub fn precompute_window_eligible(&self, budget: u32) -> bool {
+        self.is_precompute()
+            && budget > 0
+            && self.watermark(budget) >= self.precompact_lead_tokens.saturating_add(15_000)
+    }
+
+    /// 换入安全上限：`min(floor(watermark * 0.92), max(floor(watermark * 0.75), fresh_min + floor(budget * 0.12)))`。
+    pub fn swap_safe(&self, budget: u32) -> u32 {
+        let wm = self.watermark(budget) as f64;
+        let cap = (wm * 0.92).floor() as u32;
+        let base = (wm * 0.75).floor() as u32;
+        let fresh_plus = self
+            .fresh_min(budget)
+            .saturating_add(((budget as f64) * 0.12).floor() as u32);
+        base.max(fresh_plus).min(cap)
+    }
+
+    /// 巨型单轮 3 步保底的安全尾窗上限：`min(budget * 0.45, watermark * 0.70)`。
+    pub fn giant_turn_tail_ceiling(&self, budget: u32) -> u32 {
+        let b_cap = ((budget as f64) * 0.45).floor() as u32;
+        let w_cap = ((self.watermark(budget) as f64) * 0.70).floor() as u32;
+        b_cap.min(w_cap)
+    }
+}
+
+/// 全链路压缩观测指标（透传至 `AgentEvent::Compacted` 供遥测与验收验证）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionMetrics {
+    pub strategy: String,
+    pub stage: String,
+    pub summary_mode: String,
+    pub cache_warm: bool,
+    pub summary_ms: u64,
+    pub commit_ms: u64,
+    pub summary_tokens_in: u32,
+    pub summary_tokens_out: u32,
+    pub summary_cache_read: u32,
+    pub held_hit: bool,
+    pub held_wait_ms: u64,
+    pub held_discard_reason: Option<String>,
+    pub suppressed_reason: Option<String>,
+    pub summary_nudged: bool,
+    pub summary_degenerate: bool,
+    pub lookahead_skipped_fold: bool,
+    pub max_watermark_takeover: bool,
+    pub intra_turn_step_split: bool,
+}
+
 /// READ-ONLY view handed to a [`CompactionStrategy`]: a borrow of the current
 /// history plus the pressure facts the kernel already records, and the
 /// kernel-computed `sacred_floor`. A strategy reads these to PLAN a drain; it can
 /// never mutate the conversation (the kernel is the sole writer via `apply_plan`).
+#[derive(Clone)]
 pub struct CompactionView<'a> {
     pub messages: &'a [Message],
     pub trigger: CompactTrigger,
@@ -1728,6 +1888,48 @@ pub struct CompactionView<'a> {
     pub allow_tier15_fallback: bool,
     /// 会话级持久化的最近一次压缩后估算 history tokens 基线（用于计算距上次压缩的上下文净增量）。
     pub compaction_baseline_tokens: Option<u32>,
+    /// 主对话线上完整前缀消息视图（用于热缓存全前缀对齐自然对话摘要）。
+    pub wire_messages: Option<&'a [Message]>,
+    /// 主对话工具定义列表（热态摘要原样透传以对齐缓存前缀）。
+    pub tools: &'a [ToolDef],
+    /// 主对话请求参数快照（含 `reasoning_effort` / 思考参数，热态逐字继承对齐前缀）。
+    pub chat_options: Option<&'a ChatOptions>,
+    /// 当前生效模型 ID。
+    pub model_id: &'a str,
+    /// 当前生效 Provider 作用域标识。
+    pub provider_scope: &'a str,
+    /// 原始模型上下文窗口（未扣 20K 输出预留，用于 `fit_summary_output_tokens` 与收缩阶梯）。
+    pub raw_ctx_window: u32,
+    /// 最近一次主对话估算锚点是否已陈旧（刚提交过压缩/改写）。
+    pub anchor_stale: bool,
+    /// 当前生效的 5 项「上下文与压缩」运行期配置快照。
+    pub runtime_config: Option<ContextCompactionRuntimeConfig>,
+}
+
+impl<'a> Default for CompactionView<'a> {
+    fn default() -> Self {
+        Self {
+            messages: &[],
+            trigger: CompactTrigger::Manual { focus: None },
+            ctx_window: 0,
+            used_tokens: 0,
+            utilization: 0.0,
+            sacred_floor: 0,
+            at_turn_boundary: false,
+            now_ms: 0,
+            compact_threshold: None,
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: None,
+            wire_messages: None,
+            tools: &[],
+            chat_options: None,
+            model_id: "",
+            provider_scope: "",
+            raw_ctx_window: 0,
+            anchor_stale: false,
+            runtime_config: None,
+        }
+    }
 }
 
 /// 策略对给定 `CompactionView` 的无副作用分级判定，供内核进行事件播报与中回合双闩锁调度。
@@ -1772,6 +1974,10 @@ pub struct CompactionPlan {
     /// 需要原地清空内联 Base64 图片的消息索引（与 `rewrites` 共享原始 `self.messages` 索引空间）。
     pub clear_images: Vec<usize>,
     pub resume_note: Option<String>,
+    /// 本次压缩计划携带的观测指标（由内核补全 `commit_ms` 后随 `AgentEvent::Compacted` 发出）。
+    pub metrics: Option<CompactionMetrics>,
+    /// 标记本次计划是否消费了已落盘的预压缩暂存结果（提交成功后用于删除侧文件并保留 `.pin`）。
+    pub consumed_precompute: bool,
 }
 
 impl CompactionPlan {
@@ -1836,6 +2042,36 @@ pub trait CompactionStrategy: Send + Sync {
             CompactionStage::None
         }
     }
+
+    /// 仅在 `precompute` 模式下，是否存在可直接 0ms 换入的有效预压缩暂存结果（用于跳过 `CompactionStarted` 闪烁与压缩高于折叠调度）。
+    fn has_ready_precompute(&self, _view: &CompactionView<'_>) -> bool {
+        false
+    }
+
+    /// 当前是否有正在后台运行的异步预压缩任务。
+    fn has_inflight_precompute(&self) -> bool {
+        false
+    }
+
+    /// 在助手回复完成且前缀稳定时按电平触发尝试起飞异步后台预压缩（仅 `precompute` 模式生效）。
+    fn maybe_start_precompute(&self, _view: &CompactionView<'_>) -> bool {
+        false
+    }
+
+    /// 历史发生编辑/删除/回溯后主动校验并作废失配的预压缩暂存或取消在飞任务。
+    fn invalidate_precompute_if_stale(&self, _messages: &[Message]) {}
+
+    /// 取消正在后台运行的预压缩任务（用户点停止、切换回 `legacy` 模式或会话关闭）。
+    fn cancel_inflight_precompute(&self) {}
+
+    /// 压缩计划在主快照成功提交后的收尾钩子（删除已消费的 `<id>.precompact.json` 侧文件并重置熔断计数）。
+    fn on_compaction_committed(&self, _consumed_precompute: bool) {}
+
+    /// 主对话请求成功返回 200 后回调（用于解锁 `CreditBlock` 分级抑制）。
+    fn on_main_turn_succeeded(&self) {}
+
+    /// 切换模型/Provider 后回调（解锁 `Auth`/`CreditBlock`/`Schema`/`Other`，按新窗口预判兼容并清理不兼容暂存或在飞任务）。
+    fn on_model_switched(&self, _new_budget: u32, _messages: &[Message]) {}
 }
 
 /// The neutral DEFAULT strategy: never compacts (always returns a noop plan).
@@ -2810,9 +3046,7 @@ mod tests {
             drain_from: 0,
             drain_to: c.messages.len(),
             summary: Some("SUMMARIZED".into()),
-            rewrites: vec![],
-            clear_images: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(report.committed, "drain of post-floor history must commit");
@@ -2844,9 +3078,7 @@ mod tests {
             drain_from: 2,
             drain_to: 5,
             summary: Some("summary".into()),
-            rewrites: vec![],
-            clear_images: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
 
@@ -2899,9 +3131,7 @@ mod tests {
             drain_from: 2,
             drain_to: 4,
             summary: Some("S".repeat(100)),
-            rewrites: vec![],
-            clear_images: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
 
@@ -2930,9 +3160,7 @@ mod tests {
             drain_from: 2,
             drain_to: 3,
             summary: Some("a very long summary that is bigger".into()),
-            rewrites: vec![],
-            clear_images: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(!report.committed, "net-loss plan must REFUSE");
@@ -2965,9 +3193,7 @@ mod tests {
             drain_from: 0,
             drain_to: 4,
             summary: Some("s".into()),
-            rewrites: vec![],
-            clear_images: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(report.committed);
@@ -3001,12 +3227,8 @@ mod tests {
 
         // Rewrite the tool_result (idx 3) in place to a short stub; no drain.
         let plan = CompactionPlan {
-            drain_from: 0,
-            drain_to: 0,
-            summary: None,
             rewrites: vec![(3, "[stubbed]".into())],
-            clear_images: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(report.committed, "rewrite that shrinks bytes must commit");
@@ -3028,12 +3250,8 @@ mod tests {
         let epoch2 = c2.cache_epoch;
         let report2 = c2.apply_plan(
             CompactionPlan {
-                drain_from: 0,
-                drain_to: 0,
-                summary: None,
                 rewrites: vec![(999, "x".into())],
-                clear_images: vec![],
-                resume_note: None,
+                ..CompactionPlan::default()
             },
             c2.sacred_floor(),
         );
@@ -3159,6 +3377,7 @@ mod tests {
                 compact_threshold: None,
                 allow_tier15_fallback: true,
                 compaction_baseline_tokens: None,
+                ..CompactionView::default()
             };
             let plan = SummarizeOldestStrategy { keep_recent }.plan(&view).await;
             c.apply_plan(plan, floor);
@@ -3276,16 +3495,12 @@ mod tests {
         // Rewrites at idx 0 (system) and idx 1 (first real user) MUST be ignored;
         // the in-range rewrite at idx 2 (shrinking the middle) applies → commit.
         let plan = CompactionPlan {
-            drain_from: 0,
-            drain_to: 0,
-            summary: None,
             rewrites: vec![
                 (0, "HACKED".into()),
                 (1, "HACKED".into()),
                 (2, "short".into()),
             ],
-            clear_images: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(
@@ -3355,8 +3570,7 @@ mod tests {
                 (3, "SHOULD-BE-SKIPPED-DRAINED".into()),
                 (0, "HACKED".into()),
             ],
-            clear_images: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(report.committed, "net-smaller combining plan must commit");
@@ -3427,6 +3641,7 @@ mod tests {
             compact_threshold: Some(0.88),
             allow_tier15_fallback: true,
             compaction_baseline_tokens: None,
+            ..CompactionView::default()
         };
         let plan = NoCompaction.plan(&view).await;
         assert!(plan.is_noop(), "NoCompaction must return a noop plan");

@@ -286,6 +286,14 @@ pub struct CodingParts {
     /// the runtime can queue a provider change for the next kernel round without
     /// stopping the in-flight turn (`runtime model switch` setting).
     pub(crate) primary_provider_swap: Option<Arc<crate::provider_swap::SwappableProvider>>,
+    /// 脱环摘要调用的动态计费归属包装器（随热切换模型 `on_applied` 同步刷新模型归属）。
+    pub(crate) summary_usage_provider:
+        Option<Arc<jeikcode_capabilities::session::UsageRecordingProvider>>,
+    /// 当前会话的「上下文与压缩」5 项配置热更新共享句柄（与内核和策略共享）。
+    pub(crate) shared_compaction_config: jeikcode_kernel::message::SharedCompactionConfig,
+    /// 当前已装配的 `OverflowCompaction` 实例，供运行期切策略/切模型/盘外改历史同步清理在飞任务。
+    pub(crate) compaction_strategy:
+        Option<Arc<jeikcode_capabilities::compaction::OverflowCompaction>>,
     /// User/project CC external hooks (`$JEIKCODE_HOME/hooks.json` + `<root>/.hooks.json`).
     /// ONE instance is registered as BOTH a [`LifecycleHooks`] (already pushed into `hooks`)
     /// and a [`ToolMiddleware`](jeikcode_kernel::middleware::ToolMiddleware) (registered by
@@ -898,6 +906,11 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         review_provider,
         subagent_provider,
         primary_provider_swap: None,
+        summary_usage_provider: None,
+        shared_compaction_config: cfg.shared_compaction_config.clone().unwrap_or_else(|| {
+            Arc::new(std::sync::RwLock::new(cfg.compaction_config.normalized()))
+        }),
+        compaction_strategy: None,
         supports_vision: Arc::new(std::sync::atomic::AtomicBool::new(cfg.supports_vision)),
         cc_external_hooks: cc_external,
         rate_limit_source: opts.rate_limit_source,
@@ -972,8 +985,15 @@ impl CodingParts {
     ) -> (
         Option<Arc<SnapshotHook>>,
         Option<Arc<jeikcode_capabilities::session::SessionTraceHook>>,
+        Option<Arc<jeikcode_capabilities::session::UsageRecordingProvider>>,
+        Option<Arc<jeikcode_capabilities::compaction::OverflowCompaction>>,
     ) {
-        (self.snapshot_hook.clone(), self.trace_hook.clone())
+        (
+            self.snapshot_hook.clone(),
+            self.trace_hook.clone(),
+            self.summary_usage_provider.clone(),
+            self.compaction_strategy.clone(),
+        )
     }
 
     /// The host-owned CodingPlan quota source, if any. Used at `/goal` start to
@@ -1420,7 +1440,10 @@ pub fn assemble(
     // on_model_response), so without this their token spend is invisible. The host loop's
     // PRIMARY provider stays bare below: the TelemetryHook already meters it, and wrapping
     // it too would double-count. `None` ⇒ telemetry off ⇒ the bare provider (zero overhead).
-    let out_of_loop_provider: Arc<dyn LlmProvider> = match &parts.session {
+    let (out_of_loop_provider, summary_usage_handle): (
+        Arc<dyn LlmProvider>,
+        Option<Arc<jeikcode_capabilities::session::UsageRecordingProvider>>,
+    ) = match &parts.session {
         Some(session) => {
             let mut recorder = jeikcode_capabilities::session::DetachedUsageRecorder::new(
                 session.manager.clone(),
@@ -1432,13 +1455,16 @@ pub fn assemble(
             if let Some(status) = parts.snapshot_persistence_status() {
                 recorder = recorder.with_persistence_status(status);
             }
-            Arc::new(jeikcode_capabilities::session::UsageRecordingProvider::new(
-                provider.clone(),
-                recorder,
-            ))
+            let usage_provider =
+                Arc::new(jeikcode_capabilities::session::UsageRecordingProvider::new(
+                    provider.clone(),
+                    recorder,
+                ));
+            (usage_provider.clone(), Some(usage_provider))
         }
-        None => provider.clone(),
+        None => (provider.clone(), None),
     };
+    parts.summary_usage_provider = summary_usage_handle;
     let metered_provider: Arc<dyn LlmProvider> = match &cfg.telemetry {
         Some(tel) => Arc::new(crate::telemetry::MeteredProvider::new(
             out_of_loop_provider.clone(),
@@ -1668,9 +1694,17 @@ pub fn assemble(
                         jeikcode_capabilities::tools::output_artifact::ArtifactStore::new(dir),
                     ));
                 }
+                if let Ok(pre_path) = binding.manager.precompact_path(&binding.id) {
+                    strategy = strategy.with_precompute_path(pre_path);
+                }
+                strategy = strategy.with_session_id(&binding.id);
             }
-            Arc::new(strategy)
+            strategy = strategy.with_compaction_config(Arc::clone(&parts.shared_compaction_config));
+            let strategy = Arc::new(strategy);
+            parts.compaction_strategy = Some(Arc::clone(&strategy));
+            strategy
         })
+        .compaction_config(Arc::clone(&parts.shared_compaction_config))
         .timeouts(cfg.timeouts)
         .first_token_timeout_retries(cfg.first_token_timeout_retries)
         .max_continuations(cfg.max_continuations)

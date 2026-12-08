@@ -87,6 +87,19 @@ impl ArtifactStore {
         std::fs::write(self.dir.join(format!("{id}.pin")), b"")
     }
 
+    /// 解除归档的 `.pin` 保护标记（供作废或覆盖预压缩暂存时释放磁盘配额）。
+    pub fn unpin(&self, id: &str) -> std::io::Result<()> {
+        if !is_valid_id(id) {
+            return Ok(());
+        }
+        let path = self.dir.join(format!("{id}.pin"));
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn get(&self, id: &str, offset: usize, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
         if !is_valid_id(id) {
             return Ok(None);
