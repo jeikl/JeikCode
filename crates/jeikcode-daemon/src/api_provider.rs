@@ -1897,6 +1897,7 @@ pub async fn fetch_upstream_models(
         skip_tls_verify,
         force_tls12: false,
         user_agent: None,
+        ..Default::default()
     };
     let client = jeikcode_capabilities::http_pool::shared_http_client(&spec)?;
 

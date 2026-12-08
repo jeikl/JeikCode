@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::proxy::ProxyConfig;
+use crate::security::SecurityConfig;
 use jeikcode_telemetry::TelemetryConfig;
 use provider::{ModelProfileConfig, ProviderAccountConfig, ProviderConfig, ResolvedModelConfig};
 
@@ -758,6 +759,9 @@ pub struct Config {
     /// Network behavior shared by every outbound HTTP client.
     #[serde(default, skip_serializing)]
     pub network: NetworkConfig,
+    /// Outbound network & SSRF security policies (`[security.network]`).
+    #[serde(default, skip_serializing)]
+    pub security: SecurityConfig,
     /// When true, jeikcode polls for new releases every hour while running
     /// and stages any newer version it finds. The stage is applied on the
     /// next startup (see `self_update::apply_pending_upgrade`).
@@ -1139,6 +1143,7 @@ impl Default for Config {
             datalog: Default::default(),
             notifications: Default::default(),
             network: Default::default(),
+            security: Default::default(),
             auto_update: false,
             auto_update_interval_mins: 30,
             update_manifest_url: None,
@@ -2003,6 +2008,50 @@ fn render_network_section(cfg: &NetworkConfig) -> String {
     out
 }
 
+fn render_security_section(cfg: &SecurityConfig) -> String {
+    let net = cfg.network.normalized();
+    let mut out = String::new();
+    out.push_str("\n# Outbound network & SSRF security policies (cloud metadata endpoints are always blocked).\n");
+    out.push_str("# Modes: strict | local | custom\n");
+    out.push_str("[security.network.web_fetch]\n");
+    out.push_str(&format!("mode = \"{}\"\n", net.web_fetch.mode.label()));
+    out.push_str(&format!(
+        "allow_loopback = {}\n",
+        net.web_fetch.allow_loopback
+    ));
+    out.push_str(&format!(
+        "allow_private = {}\n",
+        net.web_fetch.allow_private
+    ));
+    out.push_str(&format!(
+        "allow_link_local = {}\n",
+        net.web_fetch.allow_link_local
+    ));
+    out.push_str(&format!("allow_cgnat = {}\n", net.web_fetch.allow_cgnat));
+    out.push_str("\n[security.network.upstream_models]\n");
+    out.push_str(&format!(
+        "mode = \"{}\"\n",
+        net.upstream_models.mode.label()
+    ));
+    out.push_str(&format!(
+        "allow_loopback = {}\n",
+        net.upstream_models.allow_loopback
+    ));
+    out.push_str(&format!(
+        "allow_private = {}\n",
+        net.upstream_models.allow_private
+    ));
+    out.push_str(&format!(
+        "allow_link_local = {}\n",
+        net.upstream_models.allow_link_local
+    ));
+    out.push_str(&format!(
+        "allow_cgnat = {}\n",
+        net.upstream_models.allow_cgnat
+    ));
+    out
+}
+
 fn render_telemetry_section(cfg: &TelemetryConfig) -> String {
     if cfg.enabled.is_none() && cfg.endpoint.is_none() {
         return String::new();
@@ -2229,6 +2278,7 @@ impl Config {
         content.push_str(&render_datalog_section(&self.datalog));
         content.push_str(&render_notifications_section(&self.notifications));
         content.push_str(&render_network_section(&self.network));
+        content.push_str(&render_security_section(&self.security));
         content.push_str(&render_telemetry_section(&self.telemetry));
         content.push_str(&render_instructions_section());
         content.push_str(&render_hooks_json_section());
@@ -2898,6 +2948,7 @@ model = "missing-type"
             },
             notifications: NotificationConfig::default(),
             network: NetworkConfig::default(),
+            security: SecurityConfig::default(),
             auto_update: true,
             auto_update_interval_mins: 30,
             update_manifest_url: None,
@@ -2988,6 +3039,32 @@ model = "missing-type"
         let rendered = render_network_section(&NetworkConfig::default());
         assert!(rendered.contains("[network.proxy]"));
         assert!(rendered.contains("mode = \"follow_system\""));
+    }
+
+    #[test]
+    fn render_security_section_emits_and_round_trips_defaults() {
+        let rendered = render_security_section(&SecurityConfig::default());
+        assert!(rendered.contains("[security.network.web_fetch]"));
+        assert!(rendered.contains("mode = \"strict\""));
+        assert!(rendered.contains("[security.network.upstream_models]"));
+        assert!(rendered.contains("mode = \"local\""));
+
+        let mut cfg = Config::default();
+        cfg.security.network.web_fetch = crate::security::NetworkPolicyConfig {
+            mode: crate::security::NetworkSecurityMode::Custom,
+            allow_loopback: true,
+            allow_private: false,
+            allow_link_local: false,
+            allow_cgnat: true,
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "jeikcode_security_roundtrip_{}.toml",
+            std::process::id()
+        ));
+        cfg.save(&tmp).unwrap();
+        let reloaded = Config::load(&tmp).unwrap();
+        assert_eq!(reloaded.security, cfg.security);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

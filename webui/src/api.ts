@@ -453,6 +453,7 @@ const CONFIG_MUTATION_PREFIXES = [
   '/providers',
   '/provider-accounts',
   '/config',
+  '/api/config',
   '/live/provider',
   '/live/reasoning_effort',
 ];
@@ -2590,6 +2591,45 @@ export async function postConfigReload(): Promise<void> {
     headers: authHeaders(),
   });
   if (!resp.ok) throw new Error(`config reload failed: ${resp.status}`);
+}
+
+export type NetworkSecurityMode = 'strict' | 'local' | 'custom';
+
+export interface NetworkPolicyConfig {
+  mode: NetworkSecurityMode;
+  allow_loopback: boolean;
+  allow_private: boolean;
+  allow_link_local: boolean;
+  allow_cgnat: boolean;
+}
+
+export interface NetworkSecurityConfig {
+  web_fetch: NetworkPolicyConfig;
+  upstream_models: NetworkPolicyConfig;
+}
+
+export async function getNetworkSecurity(): Promise<NetworkSecurityConfig> {
+  const resp = await apiFetch('/api/config/security/network', { headers: authHeaders() });
+  if (!resp.ok) {
+    throw new Error(`failed to load network security policy: ${resp.status}`);
+  }
+  return resp.json();
+}
+
+export async function postNetworkSecurity(
+  payload: NetworkSecurityConfig,
+): Promise<NetworkSecurityConfig> {
+  const resp = await apiFetch('/api/config/security/network', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    throw new Error(text || `failed to save network security policy: ${resp.status}`);
+  }
+  invalidateConfigCache();
+  return resp.json();
 }
 
 // --- Projects types ---

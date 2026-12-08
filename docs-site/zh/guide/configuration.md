@@ -51,7 +51,37 @@ long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "mak
 
 ---
 
-## 4. 更多专项配置指引
+## 4. 网络安全策略（`[security.network]`）
+
+用户与管理员可在 `config.toml` 或 **系统设置** 界面中配置 `[security.network]`，精细控制出站 SSRF 防护与内网访问边界：
+
+```toml
+[security.network.web_fetch]
+mode = "strict"           # "strict"（默认）| "local" | "custom"
+allow_loopback = false
+allow_private = false
+allow_link_local = false
+allow_cgnat = false
+
+[security.network.upstream_models]
+mode = "local"            # "local"（默认，支持 Ollama/vLLM）| "strict" | "custom"
+allow_loopback = true
+allow_private = true
+allow_link_local = false
+allow_cgnat = true
+```
+
+| 模式 | 回环地址 | 私有内网（RFC1918 / ULA） | 链路本地 | 非元数据 CGNAT | 云元数据端点 |
+| --- | --- | --- | --- | --- | --- |
+| `strict` | 拦截 | 拦截 | 拦截 | 拦截 | 始终拦截 |
+| `local` | 允许 | 允许 | 拦截 | 允许 | 始终拦截 |
+| `custom` | 按开关 | 按开关 | 按开关 | 按开关 | 始终拦截 |
+
+> 无论选择何种模式，云元数据端点（`169.254.169.254`、`169.254.170.2`、`100.100.100.200`、`fd00:ec2::254`、`metadata.google.internal`、`metadata.goog`、`instance-data`）、凭据隔离、DNS 固定（Pinning）与重定向拦截都会始终强制生效。
+
+---
+
+## 5. 更多专项配置指引
 
 JeikCode 将各项能力的配置进行了模块化解耦，你可以前往专门的配置板块深入了解：
 

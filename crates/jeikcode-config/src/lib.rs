@@ -46,6 +46,9 @@ pub mod test_util;
 /// and macOS `scutil --proxy` output → normalized HTTP(S)_PROXY / NO_PROXY values.
 pub mod system_proxy;
 
+/// Outbound network security policy config (`[security.network]`).
+pub mod security;
+
 /// Local scheduled-task model, file store, and next-run calculator.
 pub mod schedule;
 
