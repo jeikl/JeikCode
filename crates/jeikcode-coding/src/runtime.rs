@@ -4743,10 +4743,16 @@ fn spawn_runtime_owner_with_optional_agent(
                         runtime.config.context_window = next.context_window;
                         runtime.config.supports_vision = next.supports_vision;
                         runtime.config.chat_options = next.chat_options;
+                        runtime.config.reasoning_history = next.reasoning_history;
+                        runtime.config.thinking_enabled = next.thinking_enabled;
+                        runtime.config.thinking_budget = next.thinking_budget;
+                        runtime.config.thinking_type = next.thinking_type;
+                        runtime.config.thinking_keep = next.thinking_keep;
+                        runtime.config.reasoning_model = next.reasoning_model;
+                        runtime.config.compat = next.compat;
                         runtime.config.timeouts = next.timeouts;
                         runtime.config.first_token_timeout_retries =
                             next.first_token_timeout_retries;
-                        runtime.config.request_timeout = next.request_timeout;
                         let _ = done.send(Ok(requested_at));
                     }
                     Some(CodingRuntimeControl::DeactivateProvider {

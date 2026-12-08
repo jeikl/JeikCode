@@ -1035,6 +1035,38 @@ pub(crate) fn live_runtime_config(
     runtime
 }
 
+fn apply_effort_override_fields(
+    runtime: &mut jeikcode_coding::CodingRuntimeConfig,
+    effort: &Option<String>,
+    budget: Option<u32>,
+) {
+    if let Some(eff) = effort {
+        runtime.reasoning_effort = Some(eff.clone());
+        let lower = eff.trim().to_ascii_lowercase();
+        if lower == "off" || lower == "none" {
+            // 会话显式关闭思考：同步禁用开关，避免全局 default 仍启用导致误开思考。
+            runtime.thinking_enabled = Some(false);
+            runtime.thinking_type = Some("disabled".to_string());
+            runtime.thinking_budget = Some(budget.unwrap_or(0));
+        } else {
+            // 会话显式指定思考强度：启用思考；若未传自定义预算则清空全局遗留预算（如 off 留下的 0），
+            // 让 provider_factory 按当前 `reasoning_effort` 重新推导默认预算。
+            runtime.thinking_enabled = Some(true);
+            runtime.thinking_type = Some("enabled".to_string());
+            runtime.thinking_budget = budget;
+        }
+    } else if let Some(b) = budget {
+        runtime.thinking_budget = Some(b);
+        if b == 0 {
+            runtime.thinking_enabled = Some(false);
+            runtime.thinking_type = Some("disabled".to_string());
+        } else {
+            runtime.thinking_enabled = Some(true);
+            runtime.thinking_type = Some("enabled".to_string());
+        }
+    }
+}
+
 /// Overlay this session's own reasoning-effort choice onto its runtime config.
 ///
 /// Effort is otherwise provider-wide in `config.toml`; scoping it to the session
@@ -1051,21 +1083,11 @@ pub(crate) fn apply_session_effort_override(
     // 直接读已知项目桶内的 meta：一次小块读，不做会话目录扫描；草稿会话尚无 meta.json 时回读草稿槽。
     let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
     if let Ok(meta) = manager.read_meta(sid) {
-        if meta.reasoning_effort.is_some() {
-            runtime.reasoning_effort = meta.reasoning_effort;
-        }
-        if meta.thinking_budget.is_some() {
-            runtime.thinking_budget = meta.thinking_budget;
-        }
+        apply_effort_override_fields(runtime, &meta.reasoning_effort, meta.thinking_budget);
         return;
     }
     if let Some((effort, budget)) = crate::native_live::get_session_draft_effort(sid) {
-        if effort.is_some() {
-            runtime.reasoning_effort = effort;
-        }
-        if budget.is_some() {
-            runtime.thinking_budget = budget;
-        }
+        apply_effort_override_fields(runtime, &effort, budget);
     }
 }
 
@@ -3968,6 +3990,13 @@ fn model_config_queued(session_id: Option<&str>, provider: &str) -> Json<serde_j
     }))
 }
 
+enum QueueRuntimeSwitchOutcome {
+    /// 已排入下一小轮边界生效。
+    Queued,
+    /// 未启用运行中切换或无法排队，延后至下个完整回合。
+    Deferred,
+}
+
 /// Queue a provider for the next kernel round without stopping the active turn.
 /// Returns `(requested_at, provider_name, model)` for the ops log/UI.
 async fn queue_runtime_model_switch(
@@ -3983,46 +4012,95 @@ async fn queue_runtime_model_switch(
     Ok((requested_at, provider_name, model))
 }
 
+/// 若已开启运行中切换模型，则在活跃运行态上排队登记下一小轮热切换（切模型与改思考等级共用）。
+#[allow(clippy::too_many_arguments)]
+async fn try_queue_runtime_switch(
+    handle: &jeikcode_coding::CodingRuntimeHandle,
+    config: &Config,
+    provider_selection: &str,
+    working_dir: &std::path::Path,
+    session_id: Option<&str>,
+    telemetry: Arc<crate::Telemetry>,
+    registry_managed: bool,
+    hub_binding: Option<&crate::live_hub::LiveBinding>,
+) -> QueueRuntimeSwitchOutcome {
+    if !crate::api_config::runtime_model_switch_enabled() {
+        return QueueRuntimeSwitchOutcome::Deferred;
+    }
+    let Some(sid) = session_id else {
+        return QueueRuntimeSwitchOutcome::Deferred;
+    };
+    let runtime_config = if registry_managed {
+        session_live_runtime_config(
+            config,
+            provider_selection,
+            working_dir,
+            Some(sid),
+            telemetry,
+        )
+    } else {
+        session_chat_runtime_config(
+            config,
+            provider_selection,
+            working_dir,
+            Some(sid),
+            telemetry,
+        )
+    };
+    if let Ok((requested_at, provider_name, model)) =
+        queue_runtime_model_switch(handle, &runtime_config).await
+    {
+        log_model_switch_queued_async(
+            working_dir.to_path_buf(),
+            sid.to_string(),
+            provider_name,
+            model,
+            requested_at,
+        )
+        .await;
+        if registry_managed {
+            // 仅已排队尚未应用时清空旧指纹，避免本轮直接结束而未消费切换时误判后续切换为已命中。
+            jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                .set_provider_fingerprint(&sid.to_string(), None);
+        }
+        if let Some(binding) = hub_binding {
+            crate::native_live::clear_hub_provider_fingerprint(binding);
+        }
+        return QueueRuntimeSwitchOutcome::Queued;
+    }
+    QueueRuntimeSwitchOutcome::Deferred
+}
+
 /// 若已开启运行中切换模型，则在活跃运行态上排队登记下一小轮的模型切换。
+#[allow(clippy::too_many_arguments)]
 async fn try_queue_active_runtime_switch(
     handle: &jeikcode_coding::CodingRuntimeHandle,
     config: &Config,
     provider_selection: &str,
     requested_provider: &str,
-    requested_fingerprint: Option<&str>,
     working_dir: &std::path::Path,
     session_id: Option<&str>,
     telemetry: Arc<crate::Telemetry>,
-    record_registry_fp: bool,
+    registry_managed: bool,
+    hub_binding: Option<&crate::live_hub::LiveBinding>,
 ) -> Json<serde_json::Value> {
-    if crate::api_config::runtime_model_switch_enabled() {
-        if let Some(sid) = session_id {
-            let mut runtime_config =
-                chat_runtime_config(config, provider_selection, working_dir, telemetry);
-            apply_session_effort_override(&mut runtime_config, working_dir, Some(sid));
-            if let Ok((requested_at, provider_name, model)) =
-                queue_runtime_model_switch(handle, &runtime_config).await
-            {
-                log_model_switch_queued_async(
-                    working_dir.to_path_buf(),
-                    sid.to_string(),
-                    provider_name,
-                    model,
-                    requested_at,
-                )
-                .await;
-                if record_registry_fp {
-                    jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
-                        .set_provider_fingerprint(
-                            &sid.to_string(),
-                            requested_fingerprint.map(str::to_string),
-                        );
-                }
-                return model_config_queued(Some(sid), requested_provider);
-            }
+    match try_queue_runtime_switch(
+        handle,
+        config,
+        provider_selection,
+        working_dir,
+        session_id,
+        telemetry,
+        registry_managed,
+        hub_binding,
+    )
+    .await
+    {
+        QueueRuntimeSwitchOutcome::Queued => model_config_queued(session_id, requested_provider),
+        QueueRuntimeSwitchOutcome::Deferred => {
+            model_config_ok(session_id, requested_provider, true)
         }
     }
-    model_config_ok(session_id, requested_provider, true)
 }
 
 async fn log_model_switch_queued_async(
@@ -4175,6 +4253,15 @@ pub(crate) async fn live_provider(
         .await
         {
             Ok(_) => {
+                if let Some(sid) = requested_session_id.as_deref() {
+                    if crate::native_live::existing_runner_handle(sid).is_some() {
+                        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                            .set_provider_fingerprint(
+                                &sid.to_string(),
+                                Some(requested_fingerprint.clone()),
+                            );
+                    }
+                }
                 persist_selection();
                 return model_config_ok(
                     requested_session_id.as_deref(),
@@ -4189,21 +4276,23 @@ pub(crate) async fn live_provider(
             // turn exactly as before.
             Err(crate::live_hub::HubError::ActiveTurn) => {
                 if let Some(sid) = requested_session_id.as_deref() {
-                    if let Some(handle) =
-                        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
-                            .handle(&sid.to_string())
-                    {
+                    let (handle, registry_managed) =
+                        match crate::native_live::existing_runner_handle(sid) {
+                            Some(handle) => (Some(handle), true),
+                            None => (state.active_chats.runtime_handle(sid).await, false),
+                        };
+                    if let Some(handle) = handle {
                         persist_selection();
                         return try_queue_active_runtime_switch(
                             &handle,
                             &config,
                             &req.provider,
                             &requested_provider,
-                            Some(&requested_fingerprint),
                             &join.binding.working_dir,
                             Some(sid),
                             state.telemetry.clone(),
-                            true,
+                            registry_managed,
+                            Some(&join.binding),
                         )
                         .await;
                     }
@@ -4277,11 +4366,11 @@ pub(crate) async fn live_provider(
                 &config,
                 &req.provider,
                 &requested_provider,
-                Some(&requested_fingerprint),
                 &session_wd,
                 requested_session_id.as_deref(),
                 state.telemetry.clone(),
                 registry_managed,
+                None,
             )
             .await;
         }
@@ -4320,11 +4409,11 @@ pub(crate) async fn live_provider(
                 &config,
                 &req.provider,
                 &requested_provider,
-                Some(&requested_fingerprint),
                 &session_wd,
                 requested_session_id.as_deref(),
                 state.telemetry.clone(),
                 registry_managed,
+                None,
             )
             .await
         }
@@ -4682,6 +4771,7 @@ pub(crate) async fn live_reasoning_effort(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let mut deferred = false;
+    let mut queued = false;
 
     if let Some(sid) = session_scope.as_deref() {
         // 会话级思考强度调整：绝不改写全局 config.toml，避免同模型的其他并发会话及新建会话被篡改。
@@ -4701,8 +4791,20 @@ pub(crate) async fn live_reasoning_effort(
                 }
             },
         };
+        let working_dir = { state.project.read().await.working_dir.clone() };
+        let session_wd = crate::resolve_session_by_id(sid)
+            .ok()
+            .flatten()
+            .map(|r| std::path::PathBuf::from(r.meta.working_dir))
+            .unwrap_or_else(|| live_current_working_dir(&working_dir));
+
+        let manager = jeikcode_capabilities::session::SessionManager::for_project(&session_wd);
+        let meta_before = manager.read_meta(sid).ok();
+        // 未显式传 provider 时优先跟随当前会话已选模型，再回退全局默认模型。
         let target = requested
             .clone()
+            .or_else(|| meta_before.as_ref().and_then(|m| m.preferred_model.clone()))
+            .or_else(|| crate::native_live::get_session_draft_provider(sid))
             .or_else(|| config.effective_model_selection())
             .unwrap_or_default();
         if !config.selection_exists(&target) {
@@ -4715,17 +4817,10 @@ pub(crate) async fn live_reasoning_effort(
             )
                 .into_response();
         }
-        let working_dir = { state.project.read().await.working_dir.clone() };
-        let session_wd = crate::resolve_session_by_id(sid)
-            .ok()
-            .flatten()
-            .map(|r| std::path::PathBuf::from(r.meta.working_dir))
-            .unwrap_or_else(|| live_current_working_dir(&working_dir));
 
-        let manager = jeikcode_capabilities::session::SessionManager::for_project(&session_wd);
         let prev_meta_state: Option<(Option<String>, Option<u32>)>;
         let mut updated_meta = false;
-        if let Ok(before) = manager.read_meta(sid) {
+        if let Some(before) = meta_before {
             prev_meta_state = Some((before.reasoning_effort, before.thinking_budget));
             if manager
                 .update_meta(sid, |meta| {
@@ -4745,72 +4840,31 @@ pub(crate) async fn live_reasoning_effort(
             );
         }
 
+        let rollback_session_effort = || {
+            if updated_meta {
+                if let Some((prev_eff, prev_bud)) = prev_meta_state.as_ref() {
+                    let _ = manager.update_meta(sid, |meta| {
+                        meta.reasoning_effort = prev_eff.clone();
+                        meta.thinking_budget = *prev_bud;
+                    });
+                }
+            } else if let Some((prev_eff, prev_bud)) = prev_meta_state.as_ref() {
+                crate::native_live::set_session_draft_effort(
+                    sid.to_string(),
+                    prev_eff.clone(),
+                    *prev_bud,
+                );
+            } else {
+                let _ = crate::native_live::take_session_draft_effort(sid);
+            }
+        };
+
         let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
         let sid_key = sid.to_string();
-        if let Some(handle) = registry.handle(&sid_key) {
-            use jeikcode_coding::runtime::RuntimePhase;
-            let phase = handle.status().phase;
-            let runtime_config = session_live_runtime_config(
-                &config,
-                &target,
-                &session_wd,
-                Some(sid),
-                state.telemetry.clone(),
-            );
-            let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
-            if matches!(
-                phase,
-                RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring
-            ) {
-                if crate::api_config::runtime_model_switch_enabled() {
-                    let pname = next.provider_name.clone();
-                    let mname = next.model.clone();
-                    match handle
-                        .swap_provider_for_next_round(next, pname.clone(), mname.clone())
-                        .await
-                    {
-                        Ok(requested_at) => {
-                            log_model_switch_queued_async(
-                                session_wd.clone(),
-                                sid.to_string(),
-                                pname,
-                                mname,
-                                requested_at,
-                            )
-                            .await;
-                            if let Ok(fp) = crate::native_live::session_provider_fingerprint(
-                                &config,
-                                &target,
-                                &session_wd,
-                                Some(sid),
-                            ) {
-                                registry.set_provider_fingerprint(&sid_key, Some(fp));
-                            }
-                        }
-                        Err(_) => deferred = true,
-                    }
-                } else {
-                    deferred = true;
-                }
-            } else {
-                match handle.reassemble_provider(next).await {
-                    Ok(_) => {
-                        if let Ok(fp) = crate::native_live::session_provider_fingerprint(
-                            &config,
-                            &target,
-                            &session_wd,
-                            Some(sid),
-                        ) {
-                            registry.set_provider_fingerprint(&sid_key, Some(fp));
-                        }
-                    }
-                    Err(jeikcode_coding::runtime::RuntimeError::Busy) => {
-                        deferred = true;
-                    }
-                    Err(_) => {}
-                }
-            }
-        } else if let Ok(join) = crate::native_live::join_for_provider(Some(sid)) {
+        let mut hub_handled = false;
+
+        // 纳入与切模型一致的路由逻辑：先经 LiveViewHub 重载/监听活跃轮次并排队热切换。
+        if let Ok(join) = crate::native_live::join_for_provider(Some(sid)) {
             if join.binding.session_id == sid {
                 let runtime_config = session_chat_runtime_config(
                     &config,
@@ -4819,48 +4873,156 @@ pub(crate) async fn live_reasoning_effort(
                     Some(sid),
                     state.telemetry.clone(),
                 );
-                let reload_result = match crate::native_live::session_provider_fingerprint(
+                let fp_res = crate::native_live::session_provider_fingerprint(
                     &config,
                     &target,
                     &join.binding.working_dir,
                     Some(sid),
-                ) {
+                );
+                let reload_result = match &fp_res {
                     Ok(fingerprint) => {
                         crate::native_live::reload_provider(
                             &join.binding,
                             crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
-                            fingerprint,
+                            fingerprint.clone(),
                         )
                         .await
                     }
-                    Err(error) => Err(crate::live_hub::HubError::RuntimeRejected(error)),
+                    Err(error) => Err(crate::live_hub::HubError::RuntimeRejected(error.clone())),
                 };
-                if let Err(error) = reload_result {
-                    match error {
-                        crate::live_hub::HubError::ActiveTurn => deferred = true,
-                        other => {
-                            if updated_meta {
-                                if let Some((prev_eff, prev_bud)) = prev_meta_state {
-                                    let _ = manager.update_meta(sid, |meta| {
-                                        meta.reasoning_effort = prev_eff;
-                                        meta.thinking_budget = prev_bud;
-                                    });
-                                }
-                            } else if let Some((prev_eff, prev_bud)) = prev_meta_state {
-                                crate::native_live::set_session_draft_effort(
-                                    sid.to_string(),
-                                    prev_eff,
-                                    prev_bud,
-                                );
-                            } else {
-                                let _ = crate::native_live::take_session_draft_effort(sid);
+                match reload_result {
+                    Ok(_) => {
+                        hub_handled = true;
+                        if crate::native_live::existing_runner_handle(sid).is_some() {
+                            if let Ok(fp) = fp_res {
+                                registry.set_provider_fingerprint(&sid_key, Some(fp));
                             }
-                            return Json(serde_json::json!({
-                                "ok": false,
-                                "error": format!("provider reload rejected: {other:?}"),
-                            }))
-                            .into_response();
                         }
+                    }
+                    Err(crate::live_hub::HubError::ActiveTurn) => {
+                        hub_handled = true;
+                        let (handle, registry_managed) =
+                            match crate::native_live::existing_runner_handle(sid) {
+                                Some(handle) => (Some(handle), true),
+                                None => (state.active_chats.runtime_handle(sid).await, false),
+                            };
+                        if let Some(handle) = handle {
+                            match try_queue_runtime_switch(
+                                &handle,
+                                &config,
+                                &target,
+                                &join.binding.working_dir,
+                                Some(sid),
+                                state.telemetry.clone(),
+                                registry_managed,
+                                Some(&join.binding),
+                            )
+                            .await
+                            {
+                                QueueRuntimeSwitchOutcome::Queued => queued = true,
+                                QueueRuntimeSwitchOutcome::Deferred => deferred = true,
+                            }
+                        } else {
+                            deferred = true;
+                        }
+                    }
+                    Err(
+                        crate::live_hub::HubError::StaleBinding
+                        | crate::live_hub::HubError::Unbound
+                        | crate::live_hub::HubError::RuntimeUnavailable,
+                    ) => {}
+                    Err(other) => {
+                        rollback_session_effort();
+                        return Json(serde_json::json!({
+                            "ok": false,
+                            "error": format!("provider reload rejected: {other:?}"),
+                        }))
+                        .into_response();
+                    }
+                }
+            }
+        }
+
+        if !hub_handled {
+            // Hub 未绑定该执行会话时，统一查找 SessionRuntimeRegistry 与 WebUI `/chat` 的 ActiveChatRegistry。
+            let (handle, registry_managed) = match crate::native_live::existing_runner_handle(sid) {
+                Some(handle) => (Some(handle), true),
+                None => (state.active_chats.runtime_handle(sid).await, false),
+            };
+            if let Some(handle) = handle {
+                use jeikcode_coding::runtime::RuntimePhase;
+                let phase = handle.status().phase;
+                let runtime_config = if registry_managed {
+                    session_live_runtime_config(
+                        &config,
+                        &target,
+                        &session_wd,
+                        Some(sid),
+                        state.telemetry.clone(),
+                    )
+                } else {
+                    session_chat_runtime_config(
+                        &config,
+                        &target,
+                        &session_wd,
+                        Some(sid),
+                        state.telemetry.clone(),
+                    )
+                };
+                let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
+                if matches!(
+                    phase,
+                    RuntimePhase::InTurn
+                        | RuntimePhase::WaitingApproval
+                        | RuntimePhase::Reconfiguring
+                ) {
+                    match try_queue_runtime_switch(
+                        &handle,
+                        &config,
+                        &target,
+                        &session_wd,
+                        Some(sid),
+                        state.telemetry.clone(),
+                        registry_managed,
+                        None,
+                    )
+                    .await
+                    {
+                        QueueRuntimeSwitchOutcome::Queued => queued = true,
+                        QueueRuntimeSwitchOutcome::Deferred => deferred = true,
+                    }
+                } else {
+                    match handle.reassemble_provider(next).await {
+                        Ok(_) => {
+                            if registry_managed {
+                                if let Ok(fp) = crate::native_live::session_provider_fingerprint(
+                                    &config,
+                                    &target,
+                                    &session_wd,
+                                    Some(sid),
+                                ) {
+                                    registry.set_provider_fingerprint(&sid_key, Some(fp));
+                                }
+                            }
+                        }
+                        Err(jeikcode_coding::runtime::RuntimeError::Busy) => {
+                            match try_queue_runtime_switch(
+                                &handle,
+                                &config,
+                                &target,
+                                &session_wd,
+                                Some(sid),
+                                state.telemetry.clone(),
+                                registry_managed,
+                                None,
+                            )
+                            .await
+                            {
+                                QueueRuntimeSwitchOutcome::Queued => queued = true,
+                                QueueRuntimeSwitchOutcome::Deferred => deferred = true,
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -4876,7 +5038,13 @@ pub(crate) async fn live_reasoning_effort(
             deferred,
         );
         crate::publish_session_upsert(&session_wd, sid);
-        return Json(serde_json::json!({ "ok": true, "deferred": deferred })).into_response();
+        return Json(serde_json::json!({
+            "ok": true,
+            "deferred": deferred,
+            "active_turn": queued || deferred,
+            "queued": queued,
+        }))
+        .into_response();
     }
 
     // 无会话作用域时调整的是 provider 默认思考参数：持久化到 config.toml 并广播 ConfigReloaded。
@@ -4952,57 +5120,99 @@ pub(crate) async fn live_reasoning_effort(
     let config = commit.snapshot.config.clone();
 
     if let Ok(binding) = crate::native_live::binding() {
-        let runtime_config = session_chat_runtime_config(
-            &config,
-            &target,
-            &binding.working_dir,
-            Some(&binding.session_id),
-            state.telemetry.clone(),
-        );
-        let reload_result = match crate::native_live::session_provider_fingerprint(
-            &config,
-            &target,
-            &binding.working_dir,
-            Some(&binding.session_id),
-        ) {
-            Ok(fingerprint) => {
-                crate::native_live::reload_provider(
-                    &binding,
-                    crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
-                    fingerprint,
-                )
-                .await
-            }
-            Err(error) => Err(crate::live_hub::HubError::RuntimeRejected(error)),
+        // 仅当当前绑定会话正使用目标模型且未设置会话级覆写时才重载/排队，避免误切其他模型。
+        let inherits_global = {
+            let mgr =
+                jeikcode_capabilities::session::SessionManager::for_project(&binding.working_dir);
+            let meta_override = mgr
+                .read_meta(&binding.session_id)
+                .ok()
+                .is_some_and(|m| m.reasoning_effort.is_some() || m.thinking_budget.is_some());
+            let draft_override = crate::native_live::get_session_draft_effort(&binding.session_id)
+                .is_some_and(|(e, b)| e.is_some() || b.is_some());
+            !meta_override && !draft_override
         };
-        if let Err(error) = reload_result {
-            match error {
-                crate::live_hub::HubError::ActiveTurn => deferred = true,
-                other => {
-                    // 真正的拒绝：完整回滚所有被改写的 provider 思考配置字段。
-                    let rollback_error =
-                        match store.update_if_revision(&commit.snapshot.revision, |config| {
-                            config.update_selection_reasoning(&target, |r| {
-                                *r.reasoning_effort = previous_effort.clone();
-                                *r.thinking_enabled = previous_thinking_enabled;
-                                *r.thinking_type = previous_thinking_type.clone();
-                                *r.thinking_budget = previous_thinking_budget;
-                            });
-                            Ok(())
-                        }) {
-                            Ok(Some(_)) | Ok(None) => None,
-                            Err(error) => Some(error.to_string()),
-                        };
-                    return Json(serde_json::json!({
-                        "ok": false,
-                        "error": match rollback_error {
-                            Some(rollback) => format!(
-                                "provider reload rejected: {other:?}; config rollback failed: {rollback}"
-                            ),
-                            None => format!("provider reload rejected: {other:?}"),
-                        },
-                    }))
-                    .into_response();
+        if binding.provider == target && inherits_global {
+            let runtime_config = session_chat_runtime_config(
+                &config,
+                &target,
+                &binding.working_dir,
+                Some(&binding.session_id),
+                state.telemetry.clone(),
+            );
+            let reload_result = match crate::native_live::session_provider_fingerprint(
+                &config,
+                &target,
+                &binding.working_dir,
+                Some(&binding.session_id),
+            ) {
+                Ok(fingerprint) => {
+                    crate::native_live::reload_provider(
+                        &binding,
+                        crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
+                        fingerprint,
+                    )
+                    .await
+                }
+                Err(error) => Err(crate::live_hub::HubError::RuntimeRejected(error)),
+            };
+            if let Err(error) = reload_result {
+                match error {
+                    crate::live_hub::HubError::ActiveTurn => {
+                        let (handle, registry_managed) =
+                            match crate::native_live::existing_runner_handle(&binding.session_id) {
+                                Some(handle) => (Some(handle), true),
+                                None => (
+                                    state.active_chats.runtime_handle(&binding.session_id).await,
+                                    false,
+                                ),
+                            };
+                        if let Some(handle) = handle {
+                            match try_queue_runtime_switch(
+                                &handle,
+                                &config,
+                                &target,
+                                &binding.working_dir,
+                                Some(&binding.session_id),
+                                state.telemetry.clone(),
+                                registry_managed,
+                                Some(&binding),
+                            )
+                            .await
+                            {
+                                QueueRuntimeSwitchOutcome::Queued => queued = true,
+                                QueueRuntimeSwitchOutcome::Deferred => deferred = true,
+                            }
+                        } else {
+                            deferred = true;
+                        }
+                    }
+                    other => {
+                        // 真正的拒绝：完整回滚所有被改写的 provider 思考配置字段。
+                        let rollback_error =
+                            match store.update_if_revision(&commit.snapshot.revision, |config| {
+                                config.update_selection_reasoning(&target, |r| {
+                                    *r.reasoning_effort = previous_effort.clone();
+                                    *r.thinking_enabled = previous_thinking_enabled;
+                                    *r.thinking_type = previous_thinking_type.clone();
+                                    *r.thinking_budget = previous_thinking_budget;
+                                });
+                                Ok(())
+                            }) {
+                                Ok(Some(_)) | Ok(None) => None,
+                                Err(error) => Some(error.to_string()),
+                            };
+                        return Json(serde_json::json!({
+                            "ok": false,
+                            "error": match rollback_error {
+                                Some(rollback) => format!(
+                                    "provider reload rejected: {other:?}; config rollback failed: {rollback}"
+                                ),
+                                None => format!("provider reload rejected: {other:?}"),
+                            },
+                        }))
+                        .into_response();
+                    }
                 }
             }
         }
@@ -5020,7 +5230,13 @@ pub(crate) async fn live_reasoning_effort(
     );
     // provider 级默认强度也变了：让各端重读模型列表（默认 effort/预算展示同源）。
     crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
-    Json(serde_json::json!({ "ok": true, "deferred": deferred })).into_response()
+    Json(serde_json::json!({
+        "ok": true,
+        "deferred": deferred,
+        "active_turn": queued || deferred,
+        "queued": queued,
+    }))
+    .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -7070,5 +7286,329 @@ mod tests {
             crate::native_live::take_session_draft_effort("draft-s1"),
             Some((Some("high".into()), Some(16384)))
         );
+    }
+
+    #[test]
+    fn apply_session_effort_override_syncs_thinking_flags_and_clears_stale_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = jeikcode_capabilities::session::SessionManager::for_project(dir.path());
+        let session_id = "sess-effort-override";
+        let lease = manager.acquire_lease(session_id).unwrap();
+        let mut meta = jeikcode_capabilities::session::SessionMeta::new(
+            session_id,
+            dir.path().to_string_lossy(),
+            1,
+        );
+        meta.owner = jeikcode_capabilities::session::StorageOwner::Native;
+        meta.reasoning_effort = Some("high".into());
+        meta.thinking_budget = None;
+        manager
+            .commit_native_import(
+                &lease,
+                Some(&jeikcode_kernel::message::SessionSnapshot::new(Vec::new())),
+                Some(&jeikcode_capabilities::session::PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        drop(lease);
+
+        let config = jeikcode_config::config::Config::default();
+        let mut runtime = jeikcode_coding::CodingRuntimeConfig::from_config(
+            &config,
+            dir.path(),
+            None,
+            None,
+            false,
+            false,
+        );
+        // 模拟全局 config.toml 对同一模型默认禁用思考并遗留旧预算
+        runtime.reasoning_effort = Some("low".into());
+        runtime.thinking_enabled = Some(false);
+        runtime.thinking_type = Some("disabled".into());
+        runtime.thinking_budget = Some(16384);
+
+        apply_session_effort_override(&mut runtime, dir.path(), Some(session_id));
+        assert_eq!(runtime.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(runtime.thinking_enabled, Some(true));
+        assert_eq!(runtime.thinking_type.as_deref(), Some("enabled"));
+        assert_eq!(runtime.thinking_budget, None);
+
+        // 会话显式切换为 off 时，需同步禁用 thinking_enabled 并清零预算
+        manager
+            .update_meta(session_id, |m| {
+                m.reasoning_effort = Some("off".into());
+                m.thinking_budget = None;
+            })
+            .unwrap();
+        apply_session_effort_override(&mut runtime, dir.path(), Some(session_id));
+        assert_eq!(runtime.reasoning_effort.as_deref(), Some("off"));
+        assert_eq!(runtime.thinking_enabled, Some(false));
+        assert_eq!(runtime.thinking_type.as_deref(), Some("disabled"));
+        assert_eq!(runtime.thinking_budget, Some(0));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn live_reasoning_effort_queues_next_round_swap_for_active_chat_runtime() {
+        use jeikcode_coding::{
+            CodingAgentConfig, CodingProviderFactory, CodingRuntime, CodingRuntimeEvent,
+            CodingRuntimeStart, PrepareOptions, ProviderBuildError,
+        };
+        use jeikcode_kernel::message::Message as KernelMessage;
+        use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ReasoningEffort};
+        use jeikcode_kernel::stream::{ProviderError, StreamEvent};
+        use jeikcode_kernel::tool::{ToolCall, ToolDef};
+
+        struct RuntimeModelSwitchGuard(bool);
+        impl RuntimeModelSwitchGuard {
+            fn enable() -> Self {
+                let prev = crate::api_config::runtime_model_switch_enabled();
+                crate::api_config::set_runtime_model_switch(true);
+                Self(prev)
+            }
+        }
+        impl Drop for RuntimeModelSwitchGuard {
+            fn drop(&mut self) {
+                crate::api_config::set_runtime_model_switch(self.0);
+            }
+        }
+
+        struct GatedEffortRoundOneProvider {
+            round1_streaming: Arc<tokio::sync::Notify>,
+            round1_release: Arc<tokio::sync::Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for GatedEffortRoundOneProvider {
+            fn model_name(&self) -> &str {
+                "model-a"
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[KernelMessage],
+                _tools: &[ToolDef],
+                _options: &ChatOptions,
+            ) -> Result<futures::stream::BoxStream<'static, StreamEvent>, ProviderError>
+            {
+                use futures::StreamExt as _;
+                let round1_streaming = Arc::clone(&self.round1_streaming);
+                let round1_release = Arc::clone(&self.round1_release);
+                let tail = futures::stream::once(async move {
+                    round1_streaming.notify_one();
+                    round1_release.notified().await;
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "call-effort-swap-1".into(),
+                        name: "glob".into(),
+                        arguments: r#"{"pattern":"*.nonexistent"}"#.into(),
+                    })
+                })
+                .chain(futures::stream::iter([StreamEvent::Done {
+                    truncated: false,
+                }]));
+                let stream =
+                    futures::stream::once(async { StreamEvent::TextDelta("round1-low".into()) })
+                        .chain(tail);
+                Ok(Box::pin(stream))
+            }
+        }
+
+        struct EffortRoundTwoProvider {
+            observed_efforts: Arc<std::sync::Mutex<Vec<Option<ReasoningEffort>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for EffortRoundTwoProvider {
+            fn model_name(&self) -> &str {
+                "model-a"
+            }
+
+            async fn chat_stream(
+                &self,
+                _messages: &[KernelMessage],
+                _tools: &[ToolDef],
+                options: &ChatOptions,
+            ) -> Result<futures::stream::BoxStream<'static, StreamEvent>, ProviderError>
+            {
+                self.observed_efforts
+                    .lock()
+                    .unwrap()
+                    .push(options.reasoning_effort.clone());
+                Ok(Box::pin(futures::stream::iter(vec![
+                    StreamEvent::TextDelta("round2-high".into()),
+                    StreamEvent::Done { truncated: false },
+                ])))
+            }
+        }
+
+        struct EffortSwapTestFactory {
+            round1_streaming: Arc<tokio::sync::Notify>,
+            round1_release: Arc<tokio::sync::Notify>,
+            observed_efforts: Arc<std::sync::Mutex<Vec<Option<ReasoningEffort>>>>,
+        }
+
+        impl CodingProviderFactory for EffortSwapTestFactory {
+            fn build(
+                &self,
+                config: &CodingAgentConfig,
+                _session_id: Option<&str>,
+            ) -> Result<Arc<dyn LlmProvider>, ProviderBuildError> {
+                if config.chat_options.reasoning_effort == Some(ReasoningEffort::High) {
+                    Ok(Arc::new(EffortRoundTwoProvider {
+                        observed_efforts: Arc::clone(&self.observed_efforts),
+                    }))
+                } else {
+                    Ok(Arc::new(GatedEffortRoundOneProvider {
+                        round1_streaming: Arc::clone(&self.round1_streaming),
+                        round1_release: Arc::clone(&self.round1_release),
+                    }))
+                }
+            }
+        }
+
+        let home = crate::tests::ScopedChatHome::new();
+        let state = crate::tests::chat_test_state(&home);
+        let _switch_guard = RuntimeModelSwitchGuard::enable();
+
+        let cfg_path = Config::default_path();
+        if let Some(parent) = cfg_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(
+            &cfg_path,
+            r#"default_provider = "p-test"
+
+[providers.p-test]
+type = "openai"
+api_key = "test-key"
+base_url = "https://example.test/v1"
+model = "model-a"
+reasoning_effort = "low"
+"#,
+        )
+        .unwrap();
+
+        let round1_streaming = Arc::new(tokio::sync::Notify::new());
+        let round1_release = Arc::new(tokio::sync::Notify::new());
+        let observed_efforts = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let mut agent = CodingAgentConfig::new(
+            "test-key",
+            "https://example.test/v1",
+            "model-a",
+            home.path(),
+        );
+        agent.provider_name = "p-test".into();
+
+        let start = CodingRuntimeStart {
+            agent,
+            prepare: PrepareOptions {
+                request_user_input: true,
+                session: jeikcode_coding::SessionMode::Disabled,
+                skill_dirs: Some(Vec::new()),
+                plugin_skill_dirs: Vec::new(),
+                shared_mcp_registry: None,
+                mcp: false,
+                memory: false,
+                web: false,
+                review: false,
+                rate_limit_source: None,
+            },
+            provider_factory: Arc::new(EffortSwapTestFactory {
+                round1_streaming: Arc::clone(&round1_streaming),
+                round1_release: Arc::clone(&round1_release),
+                observed_efforts: Arc::clone(&observed_efforts),
+            }),
+            plugin_hooks: Arc::new(jeikcode_coding::StaticPluginHookSource::default()),
+            image_preprocessor: None,
+        };
+
+        let mut runtime = CodingRuntime::start(start).await.unwrap();
+        let session_id = "chat-effort-hot-swap".to_string();
+        let admission = state
+            .active_chats
+            .admit(Some(&session_id), None)
+            .await
+            .expect("admit active chat");
+        state
+            .active_chats
+            .install_runtime_handle(&admission.operation_id, runtime.handle.clone())
+            .await;
+
+        runtime
+            .handle
+            .submit(jeikcode_coding::UserInput::from(
+                "run tool then swap effort",
+            ))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            round1_streaming.notified(),
+        )
+        .await
+        .expect("round 1 did not start streaming");
+
+        let response = live_reasoning_effort(
+            State(state.clone()),
+            Json(LiveReasoningEffortReq {
+                provider: Some("p-test".into()),
+                session_id: Some(session_id),
+                reasoning_effort: Some("high".into()),
+                thinking_budget: None,
+                clear_thinking_budget: true,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status().as_u16(), 200);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["deferred"], false);
+        assert_eq!(json["active_turn"], true);
+        assert_eq!(json["queued"], true);
+
+        round1_release.notify_one();
+
+        let mut saw_model_switched = false;
+        let mut saw_round2_text = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), runtime.events.recv())
+                .await
+            {
+                Ok(Some(seq)) => match seq.event {
+                    CodingRuntimeEvent::ModelSwitched {
+                        provider, model, ..
+                    } => {
+                        assert_eq!(provider, "p-test");
+                        assert_eq!(model, "model-a");
+                        assert!(!saw_round2_text, "ModelSwitched 必须在第二轮正文前到达");
+                        saw_model_switched = true;
+                    }
+                    CodingRuntimeEvent::Agent(jeikcode_kernel::event::AgentEvent::TextDelta(
+                        ref t,
+                    )) if t == "round2-high" => {
+                        saw_round2_text = true;
+                    }
+                    CodingRuntimeEvent::TurnFinished(_) => break,
+                    _ => {}
+                },
+                _ => break,
+            }
+        }
+        assert!(
+            saw_model_switched,
+            "仅修改同模型思考等级时也应触发 ModelSwitched 事件"
+        );
+        assert!(saw_round2_text, "第二轮应切换至 high 思考等级的 provider");
+        assert_eq!(
+            *observed_efforts.lock().unwrap(),
+            vec![Some(ReasoningEffort::High)]
+        );
+        let _ = runtime.handle.shutdown().await;
     }
 }

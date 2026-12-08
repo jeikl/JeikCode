@@ -9999,14 +9999,16 @@ fn build_session_detail_response(
                 turns: Vec::new(),
                 input_cursor: jeikcode_capabilities::session::inputs::cursor_global(&id),
                 messages: Vec::new(),
-                preferred_model: None,
+                preferred_model: crate::native_live::get_session_draft_provider(&id),
                 approval_mode: Some(
                     live_api::live_session_approval_mode(Some(&id))
                         .wire()
                         .to_string(),
                 ),
-                reasoning_effort: None,
-                thinking_budget: None,
+                reasoning_effort: crate::native_live::get_session_draft_effort(&id)
+                    .and_then(|(effort, _)| effort),
+                thinking_budget: crate::native_live::get_session_draft_effort(&id)
+                    .and_then(|(_, budget)| budget),
                 token_usage: None,
                 origin: jeikcode_capabilities::session::SessionOrigin::Manual,
                 todos: Vec::new(),
@@ -19480,6 +19482,13 @@ fn publish_chat_session_assignment(
         );
         meta.owner = jeikcode_capabilities::session::StorageOwner::Native;
         meta.preferred_model = preferred_model.map(str::to_string);
+        // 新建会话首轮落盘 meta.json 时，一并迁移草稿思考等级，避免草稿选择在首轮后丢失。
+        if let Some((draft_effort, draft_budget)) =
+            crate::native_live::take_session_draft_effort(session_id)
+        {
+            meta.reasoning_effort = draft_effort;
+            meta.thinking_budget = draft_budget;
+        }
         let has_protocol_title = session_title
             .map(str::trim)
             .is_some_and(|title| !title.is_empty());
