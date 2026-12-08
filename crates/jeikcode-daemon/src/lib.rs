@@ -19216,12 +19216,15 @@ pub(crate) async fn process_chat_request(
         // Server-owned display text: the live echo must not make every client
         // re-parse the steer envelope / reminders / VL annotation.
         let display_text = {
-            let (display, _) = strip_vision_marker(
-                &jeikcode_capabilities::session::user_text_for_display(
+            let (display, _) =
+                strip_vision_marker(&jeikcode_capabilities::session::user_text_for_display(
                     &working_dir,
-                    if reference_text.is_empty() { &runtime_text } else { &base_message },
-                ),
-            );
+                    if reference_text.is_empty() {
+                        &runtime_text
+                    } else {
+                        &base_message
+                    },
+                ));
             display
         };
         active_chats
@@ -21584,7 +21587,8 @@ mod chat_queue_tests {
         let json = serde_json::to_string(&vec![card.clone()]).unwrap();
         let (restored, _) = decode_queue_file(&json).unwrap();
         assert_eq!(restored, vec![card]);
-        let (legacy, _) = decode_queue_file(r#"[{"id":1,"text":"&project:literal","kind":"queue"}]"#).unwrap();
+        let (legacy, _) =
+            decode_queue_file(r#"[{"id":1,"text":"&project:literal","kind":"queue"}]"#).unwrap();
         assert!(legacy[0].context_references.is_empty());
         assert!(legacy[0].reference_labels.is_empty());
     }
@@ -23454,19 +23458,18 @@ async fn chat_steer(
             _ => {}
         }
     }
-    let steer_reference_text =
-        match reference_context(&req.context_references) {
-            Ok(text) => text,
-            Err(error) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ChatSteerResponse {
-                        accepted: false,
-                        error: Some(format!("reference resolution failed: {error:#}")),
-                    }),
-                )
-            }
-        };
+    let steer_reference_text = match reference_context(&req.context_references) {
+        Ok(text) => text,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ChatSteerResponse {
+                    accepted: false,
+                    error: Some(format!("reference resolution failed: {error:#}")),
+                }),
+            )
+        }
+    };
     let existing_admitted = existing
         .as_ref()
         .is_some_and(|row| row.status == "admitted");
