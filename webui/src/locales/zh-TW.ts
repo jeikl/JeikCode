@@ -1,6 +1,10 @@
 import type { en } from '../i18n';
 
 export const zhTw: Record<keyof typeof en, string> = {
+  "commit.files": "變更檔案",
+  "commit.empty": "此提交沒有變更檔案",
+  "commit.detailError": "載入提交詳情失敗",
+  "commit.diffError": "載入檔案差異失敗",
   'ask.title': '询问輸入',
   'attach.dismissError': '關闭提示',
   'attach.dropHint': '松開以上傳檔案',

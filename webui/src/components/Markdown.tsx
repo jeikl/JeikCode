@@ -4,6 +4,7 @@ import { useMemo, useRef, useEffect, useLayoutEffect, useState } from 'preact/ho
 import { render } from 'preact';
 import { createPortal } from 'preact/compat';
 import { markdownToHtml } from '../lib/markdownRender';
+import { isCommitHash } from '../lib/markdownCommit';
 import { enhanceMarkdownTables } from '../lib/markdownTables';
 import { MermaidDiagram } from './MermaidDiagram';
 import { useSettings } from '../settings';
@@ -148,6 +149,20 @@ function rewriteImageSources(html: string, basePath?: string, cwd?: string): str
   return doc.body.innerHTML;
 }
 
+function commitHashForCode(code: HTMLElement, root: HTMLElement): string | null {
+  if (code.closest('pre, a') || !root.contains(code)) return null;
+  const block = code.closest('p, li, td, th, blockquote, h1, h2, h3, h4, h5, h6') || code.parentElement;
+  if (!block) return null;
+  const before = document.createRange();
+  before.selectNodeContents(block);
+  before.setEndBefore(code);
+  const after = document.createRange();
+  after.selectNodeContents(block);
+  after.setStartAfter(code);
+  const hash = (code.textContent || '').trim();
+  return isCommitHash(hash, before.toString(), after.toString()) ? hash : null;
+}
+
 /** Deepest trailing text node of a rendered markdown root (append target). */
 function lastTextNode(root: Element): Text | null {
   let node: Node | null = root.lastChild;
@@ -224,6 +239,7 @@ export function Markdown({
     fileUri: string | null;
     href: string | null;
     codeText: string | null;
+    commitHash: string | null;
   } | null>(null);
   useLayoutEffect(() => {
     const root = rootRef.current;
@@ -323,7 +339,19 @@ export function Markdown({
     const codes = rootRef.current.querySelectorAll<HTMLElement>(':not(pre) > code');
     codes.forEach((code) => {
       const text = (code.textContent || '').trim();
-      if (/^(https?:|\/\/)/i.test(text) || /^www\./i.test(text)) {
+      const commitHash = targetContext === 'chat' ? commitHashForCode(code, rootRef.current!) : null;
+      if (code.classList.contains('commit-hash-badge') && !commitHash) {
+        code.classList.remove('commit-hash-badge', 'file-path-badge');
+        code.removeAttribute('title');
+        code.removeAttribute('tabindex');
+        code.removeAttribute('role');
+      }
+      if (commitHash) {
+        code.classList.add('file-path-badge', 'commit-hash-badge');
+        code.setAttribute('title', `${t('commit.files')}: ${commitHash}`);
+        code.setAttribute('tabindex', '0');
+        code.setAttribute('role', 'link');
+      } else if (/^(https?:|\/\/)/i.test(text) || /^www\./i.test(text)) {
         code.classList.add('file-path-badge', 'web-link-badge');
         code.setAttribute('title', `${text} (${t('preview.clickToOpenExternal')})`);
         code.setAttribute('tabindex', '0');
@@ -397,7 +425,7 @@ export function Markdown({
         }
       }
     });
-  }, [renderedHtml, lang, t]);
+  }, [renderedHtml, lang, t, targetContext]);
 
   // 监听鼠标长按拖拽划词事件：拖选文字时光标自适应切换为点击形 (text)，松开即恢复；
   // 同步记录按下时的可点击目标快照，避免流式重排恰好在按下-松开间替换节点导致点击丢失。
@@ -420,6 +448,7 @@ export function Markdown({
           fileUri: clickable.dataset.fileUri || null,
           href: clickable.getAttribute('href') || clickable.dataset.filePath || null,
           codeText: clickable.tagName?.toLowerCase() === 'code' ? (clickable.textContent || '').trim() : null,
+          commitHash: clickable.classList.contains('commit-hash-badge') ? (clickable.textContent || '').trim() : null,
         };
       } else {
         pendingClickRef.current = null;
@@ -588,6 +617,18 @@ export function Markdown({
           href = pending.codeText;
         }
       }
+    }
+
+    const commitHash = targetContext === 'chat' && clickable?.tagName?.toLowerCase() === 'code'
+      ? commitHashForCode(clickable, rootRef.current!)
+      : !clickable && pending && Math.abs(e.clientX - pending.x) <= 4 && Math.abs(e.clientY - pending.y) <= 4
+        ? pending.commitHash : null;
+    if (commitHash && targetContext === 'chat') {
+      if (window.getSelection()?.toString().trim()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      window.dispatchEvent(new CustomEvent('jeikcode:open_commit', { detail: { hash: commitHash, cwd } }));
+      return;
     }
 
     if (isFileUriTarget) {

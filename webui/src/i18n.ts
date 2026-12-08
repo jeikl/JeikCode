@@ -23,6 +23,10 @@ export const languageOptions: { value: Lang; label: string }[] = [
 ];
 
 const zh = {
+  "commit.files": "变更文件",
+  "commit.empty": "此提交没有变更文件",
+  "commit.detailError": "加载提交详情失败",
+  "commit.diffError": "加载文件差异失败",
   'settings.languageSaveFailed': '无法保存语言设置，请重试。',
   // Header
   'header.remainingTabs': '展开剩余标签页',
@@ -1705,6 +1709,10 @@ const zh = {
 export type MsgKey = keyof typeof zh;
 
 export const en: Record<MsgKey, string> = {
+  "commit.files": "Changed files",
+  "commit.empty": "This commit has no changed files",
+  "commit.detailError": "Failed to load commit details",
+  "commit.diffError": "Failed to load file diff",
   'settings.languageSaveFailed': 'Could not save the language setting. Please try again.',
   'header.remainingTabs': 'Show remaining tabs',
   'header.hiddenTabs': 'Hidden tabs ({n})',

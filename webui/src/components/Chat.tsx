@@ -7201,6 +7201,23 @@ export function Chat({
   useEffect(() => { timelineFollow.changed(); }, [activeMainTabId, timelineFollow]);
   const setActiveMainTabId = externalSetActiveMainTabId ?? setInternalActiveMainTabId;
 
+  useEffect(() => {
+    const openCommit = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (typeof detail?.hash !== 'string' || !detail.hash.trim() || (detail.cwd != null && typeof detail.cwd !== 'string')) return;
+      const hash = detail.hash.trim();
+      const repoCwd = detail.cwd || cwd || undefined;
+      const id = `commit:${JSON.stringify([repoCwd || '', hash])}`;
+      setDiffTabs((tabs: OpenDiffTab[]) => tabs.some((tab) => tab.id === id) ? tabs : [...tabs, {
+        id, type: 'commit' as const, commitHash: hash, commitShortHash: hash.slice(0, 8), commitCwd: repoCwd,
+        commitMessage: '', filePath: hash, fileName: hash.slice(0, 8), fileStatus: 'C', diffText: '', loading: false,
+      }]);
+      setActiveMainTabId(id);
+    };
+    window.addEventListener('jeikcode:open_commit', openCommit);
+    return () => window.removeEventListener('jeikcode:open_commit', openCommit);
+  }, [cwd, setDiffTabs, setActiveMainTabId]);
+
   const handleOpenFileDiff = async (commit: GitCommitItem, file: GitCommitFile, repoRoot?: string) => {
     const projectRoot = effectiveWorkingDir || cwd || '';
     const fullRelativePath = getRelativePathToProject(file.path, repoRoot, projectRoot);

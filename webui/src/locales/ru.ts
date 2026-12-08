@@ -1,6 +1,10 @@
 import type { en } from '../i18n';
 
 export const ru: Record<keyof typeof en, string> = {
+  "commit.files": "Изменённые файлы",
+  "commit.empty": "В этом коммите нет изменённых файлов",
+  "commit.detailError": "Не удалось загрузить детали коммита",
+  "commit.diffError": "Не удалось загрузить изменения файла",
   'ask.title': 'Input Request',
   'attach.dismissError': 'Dismiss',
   'attach.dropHint': 'Drop files to upload',
