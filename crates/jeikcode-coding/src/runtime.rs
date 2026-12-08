@@ -14500,9 +14500,38 @@ mod tests {
             Message::assistant("y".repeat(40_000), Vec::new()),
             Message::user("active turn"),
         ];
+        let structured_summary = "\
+anchored summary
+## 1. Primary Request & Intent
+- Complete the requested workspace task cleanly
+## 2. Constraints & Preferences
+- Preserve existing behavior
+## 3. All User Messages
+- original task; follow-up
+## 4. Key Technical Concepts
+- Session snapshot compaction
+## 5. Files & Code Sections
+- (none)
+## 6. Errors & Fixes
+- (none)
+## 7. Problem Solving
+- Summarized prior turns accurately
+## 8. Progress
+### Done
+- Finished prior milestone
+## 9. Key Decisions
+- Retain recent turn verbatim
+## 10. Current Work
+- Continuing with active turn
+## 11. Pending Tasks
+- Process active turn request
+## 12. Next Step
+- Respond to the active turn
+## 13. Relevant Files
+- (none)";
         let provider = Arc::new(
             MockProvider::new(vec![vec![
-                StreamEvent::TextDelta("anchored summary".into()),
+                StreamEvent::TextDelta(structured_summary.into()),
                 StreamEvent::Done { truncated: false },
             ]])
             .with_ctx_window(128_000),

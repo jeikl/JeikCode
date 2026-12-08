@@ -5411,6 +5411,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn saved_precompute_holds_while_warm_and_swaps_on_four_triggers() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pre_path = tmp.path().join("sess-4trig.precompact.json");
@@ -5483,6 +5484,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn precompute_survives_turn_end_level_rearms_after_edit_or_syncs_on_jump() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pre_path = tmp.path().join("sess-rearm.precompact.json");
@@ -5582,6 +5584,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn inflight_precompute_glides_until_max_threshold_then_reclaims() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pre_path = tmp.path().join("sess-glide.precompact.json");
@@ -5712,6 +5715,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn precompute_sidecar_survives_restart_and_prevents_double_consume() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pre_path = tmp.path().join("sess-restart.precompact.json");
@@ -5832,6 +5836,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn precompute_cross_model_swap_compatibility_and_no_wasted_wait() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pre_path = tmp.path().join("sess-xmodel.precompact.json");
@@ -5920,6 +5925,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn manual_compact_reuses_or_cancels_and_stop_aborts_prefire() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pre_path = tmp.path().join("sess-manual.precompact.json");
@@ -6030,6 +6036,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
+    #[serial_test::serial(precompute_global)]
     async fn precompute_ui_silent_no_flash_on_ready_swap_and_divider_rules() {
         let tmp = tempfile::TempDir::new().unwrap();
         let pre_path = tmp.path().join("sess-ui.precompact.json");
