@@ -1638,6 +1638,12 @@ enum McpCli {
         /// Server key in mcpServers.
         name: String,
     },
+    /// Run a stdio MCP server exposing JeikCode's native code graph (`code_explore`, `codegraph_init`).
+    Serve {
+        /// Default workspace directory (defaults to current directory or top-level `-C/--dir`)
+        #[arg(short = 'C', long, value_hint = clap::ValueHint::DirPath)]
+        dir: Option<PathBuf>,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -2376,6 +2382,22 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
             Commands::Init { dir, force } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
                 let exit_code = run_init_command(dir, force);
+                telemetry
+                    .shutdown(std::time::Duration::from_millis(500))
+                    .await;
+                return Ok(exit_code);
+            }
+            Commands::Mcp(McpCli::Serve { dir }) => {
+                // stdout is the MCP JSON-RPC channel — no banner or diagnostic output here.
+                HEADLESS_MODE.store(true, Ordering::Relaxed);
+                let working_dir = resolve_working_dir(dir.or_else(|| cli.dir.clone()));
+                let exit_code = match jeikcode::mcp_server::run_stdio_server(working_dir).await {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("mcp serve: {e}");
+                        1
+                    }
+                };
                 telemetry
                     .shutdown(std::time::Duration::from_millis(500))
                     .await;
@@ -4182,6 +4204,9 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
                 println!("  No saved OAuth token found for MCP server {:?}", name);
             }
             Ok(())
+        }
+        Commands::Mcp(McpCli::Serve { .. }) => {
+            unreachable!("McpCli::Serve is handled inline in run() before handle_command")
         }
         Commands::Acp => {
             unreachable!("Acp is handled inline in run() before handle_command")

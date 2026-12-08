@@ -1973,6 +1973,7 @@ dependencies = [
  "sysinfo 0.32.1",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml 0.8.23",
  "toml_edit",
  "tracing",

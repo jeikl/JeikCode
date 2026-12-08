@@ -26,3 +26,7 @@ pub mod uninstall;
 /// subcommand in `main.rs`; the engine/dispatch/translate/permission internals
 /// live here. Does not depend on `jeikcode-core` (v2 stack only).
 pub mod acp;
+
+/// Stdio MCP server exposing JeikCode's native code graph (`code_explore`,
+/// `codegraph_init`) so external MCP-capable agents can share `.jeikcode/codegraph/`.
+pub mod mcp_server;
