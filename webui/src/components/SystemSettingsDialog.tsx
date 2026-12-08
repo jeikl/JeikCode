@@ -31,6 +31,7 @@ import {
 import { bakedAppVersion, normalizeAppVersion } from '../lib/appVersion';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { loadSettingsUiState, patchSettingsUiState, type SystemSettingsTabKey } from '../lib/settingsUiState';
+import { canSyncNetworkSecurity } from '../lib/networkSecurityState';
 import { normalizeProcessDisplayMode, useSettings } from '../settings';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ContextCompactionSettingsPane } from './ContextCompactionSettingsPane';
@@ -108,6 +109,8 @@ export function SystemSettingsDialog({
   });
   const [networkSecurityLoaded, setNetworkSecurityLoaded] = useState(false);
   const [networkSecurityDirty, setNetworkSecurityDirty] = useState(false);
+  const networkSecurityDirtyRef = useRef(false);
+  const networkSecuritySavingRef = useRef(false);
   const [desktopLoaded, setDesktopLoaded] = useState(false);
   const [aboutLoaded, setAboutLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -239,9 +242,12 @@ export function SystemSettingsDialog({
           setDesktopLoaded(true);
         }
         if (netSec) {
-          setNetworkSecurity(netSec);
+          // 初始 GET 返回前用户可能已开始编辑；陈旧快照不能覆盖本地改动。
+          if (canSyncNetworkSecurity(networkSecurityDirtyRef.current, networkSecuritySavingRef.current)) {
+            setNetworkSecurity(netSec);
+            setNetworkSecurityDirty(false);
+          }
           setNetworkSecurityLoaded(true);
-          setNetworkSecurityDirty(false);
         }
       })
       .finally(() => {
@@ -279,6 +285,7 @@ export function SystemSettingsDialog({
     scenario: 'web_fetch' | 'upstream_models',
     mode: NetworkSecurityMode,
   ) {
+    networkSecurityDirtyRef.current = true;
     setNetworkSecurityDirty(true);
     setNetworkSecurity((prev) => {
       const current = prev[scenario];
@@ -322,6 +329,7 @@ export function SystemSettingsDialog({
 
   async function handleSaveDesktopSettings() {
     if (saving) return;
+    networkSecuritySavingRef.current = true;
     setSaving(true);
     setSavedSuccess(false);
     setSaveError(null);
@@ -337,10 +345,11 @@ export function SystemSettingsDialog({
         hide_taskbar_icon: hideTaskbarIcon,
         toggle_shortcut: toggleShortcut,
       });
-      if (networkSecurityLoaded || networkSecurityDirty) {
+      if (networkSecurityDirty) {
         const savedNet = await postNetworkSecurity(networkSecurity);
         setNetworkSecurity(savedNet);
         setNetworkSecurityLoaded(true);
+        networkSecurityDirtyRef.current = false;
         setNetworkSecurityDirty(false);
       }
       invalidateBootstrapCache();
@@ -375,6 +384,7 @@ export function SystemSettingsDialog({
       const msg = err instanceof Error ? err.message : String(err);
       setSaveError(msg || t('settings.netSecSaveFailed'));
     } finally {
+      networkSecuritySavingRef.current = false;
       setSaving(false);
     }
   }
@@ -410,8 +420,12 @@ export function SystemSettingsDialog({
       setDesktopLoaded(true);
     };
     const onConfigReloaded = () => {
+      // 其他实例保存时，保留本地未保存编辑；GET 返回前也要再次检查，
+      // 避免请求期间产生的新编辑被陈旧响应覆盖。
+      if (!canSyncNetworkSecurity(networkSecurityDirtyRef.current, networkSecuritySavingRef.current)) return;
       getNetworkSecurity()
         .then((netSec) => {
+          if (!canSyncNetworkSecurity(networkSecurityDirtyRef.current, networkSecuritySavingRef.current)) return;
           setNetworkSecurity(netSec);
           setNetworkSecurityLoaded(true);
           setNetworkSecurityDirty(false);
@@ -947,6 +961,7 @@ export function SystemSettingsDialog({
                               <label class="ds-netsec-check">
                                 <input
                                   type="checkbox"
+                                  disabled={saving}
                                   checked={policy.allow_loopback}
                                   onChange={(e) =>
                                     toggleNetworkFlag(
@@ -961,6 +976,7 @@ export function SystemSettingsDialog({
                               <label class="ds-netsec-check">
                                 <input
                                   type="checkbox"
+                                  disabled={saving}
                                   checked={policy.allow_private}
                                   onChange={(e) =>
                                     toggleNetworkFlag(
@@ -975,6 +991,7 @@ export function SystemSettingsDialog({
                               <label class="ds-netsec-check">
                                 <input
                                   type="checkbox"
+                                  disabled={saving}
                                   checked={policy.allow_link_local}
                                   onChange={(e) =>
                                     toggleNetworkFlag(
@@ -989,6 +1006,7 @@ export function SystemSettingsDialog({
                               <label class="ds-netsec-check">
                                 <input
                                   type="checkbox"
+                                  disabled={saving}
                                   checked={policy.allow_cgnat}
                                   onChange={(e) =>
                                     toggleNetworkFlag(
@@ -1012,6 +1030,7 @@ export function SystemSettingsDialog({
                               >
                                 <input
                                   type="radio"
+                                  disabled={saving}
                                   class="ds-sr-only"
                                   name={`netsec_${scenario}`}
                                   value={mode}
