@@ -4387,9 +4387,6 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
             println!("\nHook Configuration Files:");
             println!("─────────────────────────────────────────────");
             print_paths();
-            println!("\nDocumentation:");
-            println!("─────────────────────────────────────────────");
-            println!("  docs/hooks.md - Hook usage guide");
             println!();
             Ok(())
         }
