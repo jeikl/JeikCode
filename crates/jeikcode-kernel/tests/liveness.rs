@@ -764,3 +764,130 @@ async fn model_perf_events_mark_request_and_first_content_token() {
     assert!(!message_id.is_empty());
     let _ = ttft_ms;
 }
+
+#[tokio::test(start_paused = true)]
+async fn model_perf_events_mark_tool_call_first_token() {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use jeikcode_kernel::message::Message;
+    use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+    use jeikcode_kernel::stream::ProviderError;
+    use jeikcode_kernel::tool::{ToolCall, ToolDef};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ToolThenStopProvider {
+        round: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ToolThenStopProvider {
+        fn model_name(&self) -> &str {
+            "tool-only-first-token"
+        }
+
+        fn context_window(&self) -> u32 {
+            0
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let round = self.round.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::unfold(
+                0u8,
+                move |step| async move {
+                    match (round, step) {
+                        (0, 0) => {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            Some((
+                                StreamEvent::ToolCallDelta {
+                                    index: 0,
+                                    id: Some("c1".into()),
+                                    name: Some("unknown_tool".into()),
+                                    arguments: "{\"cmd\":".into(),
+                                },
+                                1,
+                            ))
+                        }
+                        (0, 1) => {
+                            tokio::time::sleep(Duration::from_millis(260)).await;
+                            Some((
+                                StreamEvent::ToolCallDelta {
+                                    index: 0,
+                                    id: None,
+                                    name: None,
+                                    arguments: "\"git diff\"}".into(),
+                                },
+                                2,
+                            ))
+                        }
+                        (0, 2) => Some((
+                            StreamEvent::ToolCall(ToolCall {
+                                id: "c1".into(),
+                                name: "unknown_tool".into(),
+                                arguments: "{\"cmd\":\"git diff\"}".into(),
+                            }),
+                            3,
+                        )),
+                        (0, 3) => Some((StreamEvent::Done { truncated: false }, 4)),
+                        (1, 0) => Some((StreamEvent::TextDelta("done".into()), 1)),
+                        (1, 1) => Some((StreamEvent::Done { truncated: false }, 2)),
+                        _ => None,
+                    }
+                },
+            )))
+        }
+    }
+
+    let mut handle = Agent::builder()
+        .provider(Arc::new(ToolThenStopProvider {
+            round: AtomicUsize::new(0),
+        }))
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .build()
+        .spawn();
+    handle.commands.send(send("run tool")).unwrap();
+
+    let mut first_tokens = Vec::new();
+    let mut perf_updates = Vec::new();
+    let mut usage_metas = Vec::new();
+    tokio::time::timeout(OUTER_GUARD, async {
+        while let Some(event) = handle.events.recv().await {
+            match event {
+                AgentEvent::ModelFirstToken { request_id, .. } => first_tokens.push(request_id),
+                AgentEvent::ModelPerfUpdate {
+                    request_id, tps, ..
+                } => {
+                    perf_updates.push((request_id, tps));
+                }
+                AgentEvent::Usage(meta) => usage_metas.push((meta.ttft_ms, meta.output_tps)),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("tool call round must emit ModelFirstToken");
+
+    assert_eq!(
+        first_tokens.len(),
+        2,
+        "both tool-only round 0 and final round 1 must emit ModelFirstToken"
+    );
+    assert!(
+        !perf_updates.is_empty(),
+        "streaming ToolCallDelta must emit live ModelPerfUpdate"
+    );
+    assert_eq!(usage_metas.len(), 2);
+    assert!(
+        usage_metas[0].0.is_some(),
+        "tool-only round MessageMeta.ttft_ms must be set"
+    );
+    assert!(
+        usage_metas[0].1.is_some(),
+        "streamed tool-only round MessageMeta.output_tps must be set"
+    );
+}

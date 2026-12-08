@@ -668,14 +668,103 @@ fn format_input(messages: &[Message], supports_vision: bool, echo_reasoning: boo
     )
 }
 
-/// 判断是否为 Gemini 等协议写入的纯签名锚点块（不含真实可读推理文本，跨协议时必须跳过）。
+/// 判断是否为仅承载协议元数据或签名锚点的块（不含真实可读推理文本，跨协议时必须跳过）。
 fn is_pure_signature_anchor(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
     block
         .raw_item
         .as_ref()
         .and_then(|v| v.get("kind"))
         .and_then(Value::as_str)
-        .is_some_and(|k| matches!(k, "text_signature" | "tool_signature" | "media_signature"))
+        .is_some_and(|k| {
+            matches!(
+                k,
+                "text_signature" | "tool_signature" | "media_signature" | "message_meta"
+            )
+        })
+}
+
+/// 消息级元数据禁止透传/覆盖核心结构与正文字段。
+fn is_non_passthrough_message_meta_key(key: &str) -> bool {
+    matches!(key, "type" | "role" | "content" | "status")
+}
+
+/// 提取 `message` 项可安全保留与回放的非正文元数据（如 `id`、`phase` 及厂商扩展字段）。
+fn sanitize_message_meta_map(
+    src: &Map<String, Value>,
+    include_encrypted: bool,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in src {
+        if is_non_passthrough_message_meta_key(k) || v.is_null() {
+            continue;
+        }
+        if k == "id" && v.as_str().is_some_and(str::is_empty) {
+            continue;
+        }
+        if k == "encrypted_content" && (!include_encrypted || v.as_str().is_some_and(str::is_empty))
+        {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
+/// 识别消息元数据载体与历史污染的 `message`/`function_call` 原始块，避免当成独立推理块回放。
+fn is_message_or_call_raw_block(block: &jeikcode_kernel::message::ReasoningBlock) -> bool {
+    let Some(obj) = block.raw_item.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    if obj.get("kind").and_then(Value::as_str) == Some("message_meta") {
+        return true;
+    }
+    matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("message" | "function_call")
+    )
+}
+
+/// 从 `message_meta` 块或历史已污染 `type == "message"` 块中提取需合并到唯一正文消息的元数据。
+fn extract_replay_message_meta(
+    block: &jeikcode_kernel::message::ReasoningBlock,
+    include_encrypted: bool,
+) -> Option<Map<String, Value>> {
+    let obj = block.raw_item.as_ref()?.as_object()?;
+    let fields_obj = if obj.get("kind").and_then(Value::as_str) == Some("message_meta") {
+        obj.get("fields")?.as_object()?
+    } else if obj.get("type").and_then(Value::as_str) == Some("message") {
+        let role_ok = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r == "assistant");
+        if !role_ok {
+            return None;
+        }
+        obj
+    } else {
+        return None;
+    };
+    let clean = sanitize_message_meta_map(fields_obj, include_encrypted);
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn is_exact_or_same_host_block(
+    block: &jeikcode_kernel::message::ReasoningBlock,
+    target_scope: &str,
+    target_base_url: Option<&str>,
+    allow_same_host_raw: bool,
+) -> bool {
+    block.provider.as_deref() == Some(target_scope)
+        || (allow_same_host_raw
+            && super::is_same_host_same_protocol(
+                block.provider.as_deref(),
+                target_scope,
+                target_base_url,
+            ))
 }
 
 fn has_foreign_opaque_reasoning(
@@ -800,18 +889,34 @@ fn format_input_for_responses_full(
                     continue;
                 }
                 seen_non_system = true;
+                let mut message_extras = Map::new();
+                for block in &m.reasoning_blocks {
+                    if is_exact_or_same_host_block(
+                        block,
+                        target_scope,
+                        target_base_url,
+                        allow_same_host_raw,
+                    ) {
+                        if let Some(meta) = extract_replay_message_meta(block, echo_reasoning) {
+                            message_extras.extend(meta);
+                        }
+                    }
+                }
                 if echo_reasoning {
                     let mut echoed_block = false;
+                    let mut has_real_reasoning_blocks = false;
                     for block in &m.reasoning_blocks {
-                        let exact_scope = block.provider.as_deref() == Some(target_scope);
-                        let same_host_proto = allow_same_host_raw
-                            && super::is_same_host_same_protocol(
-                                block.provider.as_deref(),
-                                target_scope,
-                                target_base_url,
-                            );
+                        if is_message_or_call_raw_block(block) {
+                            continue;
+                        }
+                        has_real_reasoning_blocks = true;
                         // 1. 同源或（未降级时）同协议同 Host 跨模型：克隆盲捕 `raw_item`，仅剥离 `"status"`。
-                        if exact_scope || same_host_proto {
+                        if is_exact_or_same_host_block(
+                            block,
+                            target_scope,
+                            target_base_url,
+                            allow_same_host_raw,
+                        ) {
                             if let Some(Value::Object(raw_map)) = &block.raw_item {
                                 let mut clean = raw_map.clone();
                                 clean.remove("status");
@@ -869,7 +974,7 @@ fn format_input_for_responses_full(
                         out.push(Value::Object(item));
                         echoed_block = true;
                     }
-                    if !echoed_block && m.reasoning_blocks.is_empty() {
+                    if !echoed_block && !has_real_reasoning_blocks {
                         if let Some(reasoning) = m.reasoning.as_deref().filter(|s| !s.is_empty()) {
                             out.push(json!({
                                 "type": "reasoning",
@@ -880,13 +985,22 @@ fn format_input_for_responses_full(
                     }
                 }
                 if !m.text.is_empty() {
-                    // 对齐 Responses 规范：assistant 历史消息采用标准 `output_text` 内容数组 + completed 状态。
-                    out.push(json!({
-                        "type": "message",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [{ "type": "output_text", "text": m.text }],
-                    }));
+                    // 对齐 Responses 规范：assistant 历史消息采用标准 `output_text` 内容数组 + completed 状态，
+                    // 并将同源捕获的消息级非正文元数据（如 `id`、`phase` 等）合并到唯一消息对象上。
+                    let mut msg = Map::new();
+                    msg.insert("type".into(), json!("message"));
+                    msg.insert("role".into(), json!("assistant"));
+                    msg.insert("status".into(), json!("completed"));
+                    msg.insert(
+                        "content".into(),
+                        json!([{ "type": "output_text", "text": m.text }]),
+                    );
+                    for (k, v) in message_extras {
+                        if !is_non_passthrough_message_meta_key(&k) {
+                            msg.insert(k, v);
+                        }
+                    }
+                    out.push(Value::Object(msg));
                 }
                 for tc in &m.tool_calls {
                     let args = super::repair_tool_arguments_for_wire(&tc.name, &tc.arguments);
@@ -981,6 +1095,7 @@ struct ResponsesSseDecoder {
     pending_reasoning: BTreeMap<String, PendingReasoningState>,
     completed_reasoning_keys: HashSet<String>,
     completed_reasoning_ids: HashSet<String>,
+    completed_message_keys: HashSet<String>,
     completed_extra_keys: HashSet<String>,
     emitted_done: bool,
     /// True once a visible `TextDelta` has been emitted. Short tool-less calls
@@ -1011,6 +1126,7 @@ impl ResponsesSseDecoder {
             pending_reasoning: BTreeMap::new(),
             completed_reasoning_keys: HashSet::new(),
             completed_reasoning_ids: HashSet::new(),
+            completed_message_keys: HashSet::new(),
             completed_extra_keys: HashSet::new(),
             emitted_done: false,
             emitted_output_text: false,
@@ -1101,6 +1217,12 @@ impl ResponsesSseDecoder {
             }
             entry.saw_delta |= rs.saw_delta;
             entry.saw_plain_delta |= rs.saw_plain_delta;
+        }
+        if self.completed_message_keys.remove(old_key) {
+            self.completed_message_keys.insert(new_key.to_string());
+        }
+        if self.completed_extra_keys.remove(old_key) {
+            self.completed_extra_keys.insert(new_key.to_string());
         }
     }
 
@@ -1275,12 +1397,54 @@ impl ResponsesSseDecoder {
         evs
     }
 
+    fn emit_message_meta_item(&mut self, key: &str, item: &Value, evs: &mut Vec<StreamEvent>) {
+        let Some(obj) = item.as_object() else {
+            return;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("message") {
+            return;
+        }
+        if let Some(role) = obj.get("role").and_then(Value::as_str) {
+            if role != "assistant" {
+                return;
+            }
+        }
+        if !self.completed_message_keys.insert(key.to_string()) {
+            return;
+        }
+        // 仅保留非正文元数据（如 `id`、`phase` 等），禁止将 `content` 原文重复存入 `reasoning_blocks`。
+        let fields = sanitize_message_meta_map(obj, true);
+        if fields.is_empty() {
+            return;
+        }
+        let id = fields
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        evs.push(StreamEvent::ReasoningItem {
+            text: None,
+            opaque: None,
+            provider: self.provider_scope.clone(),
+            id,
+            raw_item: Some(json!({
+                "protocol": "responses",
+                "kind": "message_meta",
+                "fields": Value::Object(fields),
+            })),
+        });
+    }
+
     fn emit_unknown_output_item(&mut self, key: &str, item: &Value, evs: &mut Vec<StreamEvent>) {
         let Some(obj) = item.as_object() else {
             return;
         };
         let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if item_type.is_empty() || !self.completed_extra_keys.insert(key.to_string()) {
+        // 已知核心输出项必须走专用分支，禁止作为未知项原文落入 `reasoning_blocks` 引发下一轮重复回放。
+        if item_type.is_empty()
+            || matches!(item_type, "message" | "reasoning" | "function_call")
+            || !self.completed_extra_keys.insert(key.to_string())
+        {
             return;
         }
         let mut raw_map = obj.clone();
@@ -1309,14 +1473,25 @@ impl ResponsesSseDecoder {
         };
         for (i, item) in output.iter().enumerate() {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let indexed_key = self.output_index_to_key.get(&(i as u32)).cloned();
             let key = item
                 .get("id")
                 .or_else(|| item.get("call_id"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
+                .or_else(|| indexed_key.clone())
                 .unwrap_or_else(|| format!("idx:{i}"));
             match item_type {
+                "message" => {
+                    if indexed_key
+                        .as_deref()
+                        .is_some_and(|k| self.completed_message_keys.contains(k))
+                    {
+                        continue;
+                    }
+                    self.emit_message_meta_item(&key, item, evs);
+                }
                 "reasoning" => {
                     self.emit_reasoning_done_item(&key, item, evs);
                 }
@@ -1373,6 +1548,12 @@ impl ResponsesSseDecoder {
                     }
                 }
                 _ => {
+                    if indexed_key
+                        .as_deref()
+                        .is_some_and(|k| self.completed_extra_keys.contains(k))
+                    {
+                        continue;
+                    }
                     self.emit_unknown_output_item(&key, item, evs);
                 }
             }
@@ -1610,16 +1791,18 @@ impl ResponsesSseDecoder {
                         Some(vec![])
                     }
                     "message" => {
-                        if self.emitted_output_text {
-                            return Some(vec![]);
-                        }
-                        match message_item_text(item) {
-                            Some(text) => {
+                        let key = self.resolve_item_key(v, Some(item), "msg");
+                        let mut evs = Vec::new();
+                        if !self.emitted_output_text {
+                            if let Some(text) = message_item_text(item) {
                                 self.emitted_output_text = true;
-                                Some(vec![StreamEvent::TextDelta(text)])
+                                evs.push(StreamEvent::TextDelta(text));
                             }
-                            None => Some(vec![]),
                         }
+                        if ty == "response.output_item.done" {
+                            self.emit_message_meta_item(&key, item, &mut evs);
+                        }
+                        Some(evs)
                     }
                     "reasoning" => {
                         let key = self.resolve_item_key(v, Some(item), "rs");
@@ -2818,5 +3001,302 @@ mod tests {
             .unwrap()
             .contains("switched this session to a new working directory"));
         assert_eq!(parts[1], json!({ "type": "input_text", "text": "next" }));
+    }
+
+    #[test]
+    fn message_item_captures_only_metadata_and_merges_into_single_message_on_replay() {
+        let mut cfg = ResponsesConfig::new(
+            "k",
+            "https://api.magpie.local/v1",
+            "deepseek-v4.1-flash-1017",
+        );
+        cfg.provider_identity = Some("magpie".into());
+        let scope = responses_provider_scope(&cfg);
+        let mut dec = ResponsesSseDecoder::with_scope(scope.clone());
+
+        let sse = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"delta\":\"think\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"completed\",\"encrypted_content\":\"enc_r1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"think\"}]}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":1,\"delta\":\"hello world\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"phase\":\"commentary\",\"vendor_tag\":\"v1\",\"encrypted_content\":\"enc_msg\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"\"}}\n\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":2,\"delta\":\"{}\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":3,\"item\":{\"type\":\"vendor_state\",\"id\":\"vs_1\",\"status\":\"completed\",\"opaque_blob\":\"blob_1\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"completed\",\"encrypted_content\":\"enc_r1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"think\"}]},{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"phase\":\"commentary\",\"vendor_tag\":\"v1\",\"encrypted_content\":\"enc_msg\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\",\"arguments\":\"{}\"},{\"type\":\"vendor_state\",\"id\":\"vs_1\",\"status\":\"completed\",\"opaque_blob\":\"blob_1\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n\n",
+        );
+
+        let evs = dec.feed(sse.as_bytes());
+        let text_deltas: Vec<String> = evs
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_deltas, vec!["hello world".to_string()]);
+
+        let blocks: Vec<ReasoningBlock> = evs
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ReasoningItem {
+                    text,
+                    opaque,
+                    provider,
+                    id,
+                    raw_item,
+                } => Some(ReasoningBlock {
+                    text: text.clone().unwrap_or_default(),
+                    opaque: opaque.clone(),
+                    provider: Some(provider.clone()),
+                    id: id.clone(),
+                    raw_item: raw_item.clone(),
+                    rejected_for: vec![],
+                }),
+                _ => None,
+            })
+            .collect();
+
+        // 应精确捕获 3 项：reasoning + message_meta + vendor_state（去重 output_item.done 与 completed，不抓 function_call）。
+        assert_eq!(blocks.len(), 3, "got blocks: {blocks:?}");
+        let meta_blocks: Vec<&ReasoningBlock> = blocks
+            .iter()
+            .filter(|b| {
+                b.raw_item
+                    .as_ref()
+                    .and_then(|v| v.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("message_meta")
+            })
+            .collect();
+        assert_eq!(meta_blocks.len(), 1);
+        let meta_raw = meta_blocks[0].raw_item.as_ref().unwrap();
+        assert_eq!(meta_raw["protocol"], json!("responses"));
+        let meta_fields = meta_raw["fields"].as_object().unwrap();
+        assert_eq!(meta_fields.get("id"), Some(&json!("msg_1")));
+        assert_eq!(meta_fields.get("phase"), Some(&json!("commentary")));
+        assert_eq!(meta_fields.get("vendor_tag"), Some(&json!("v1")));
+        assert_eq!(
+            meta_fields.get("encrypted_content"),
+            Some(&json!("enc_msg"))
+        );
+        assert!(!meta_fields.contains_key("type"));
+        assert!(!meta_fields.contains_key("role"));
+        assert!(!meta_fields.contains_key("status"));
+        assert!(!meta_fields.contains_key("content"));
+        assert!(
+            !meta_raw.to_string().contains("hello world"),
+            "message_meta must never duplicate message body text"
+        );
+
+        let mut assistant = Message::assistant(
+            "hello world",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        assistant.reasoning = Some("think".into());
+        assistant.reasoning_blocks = blocks;
+
+        // 同源 + echo_reasoning=true：reasoning 与 vendor_state 独立回放，但 message 只发唯一 1 条并合并元数据。
+        let same_input =
+            format_input_for_responses(std::slice::from_ref(&assistant), false, true, &scope);
+        let msg_items: Vec<&Value> = same_input
+            .iter()
+            .filter(|v| v.get("type") == Some(&json!("message")))
+            .collect();
+        assert_eq!(
+            msg_items.len(),
+            1,
+            "assistant body must only appear once: {same_input:?}"
+        );
+        assert_eq!(msg_items[0]["role"], json!("assistant"));
+        assert_eq!(msg_items[0]["status"], json!("completed"));
+        assert_eq!(
+            msg_items[0]["content"],
+            json!([{ "type": "output_text", "text": "hello world" }])
+        );
+        assert_eq!(msg_items[0]["id"], json!("msg_1"));
+        assert_eq!(msg_items[0]["phase"], json!("commentary"));
+        assert_eq!(msg_items[0]["vendor_tag"], json!("v1"));
+        assert_eq!(msg_items[0]["encrypted_content"], json!("enc_msg"));
+        assert_eq!(
+            same_input
+                .iter()
+                .filter(|v| v.get("type") == Some(&json!("reasoning")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            same_input
+                .iter()
+                .filter(|v| v.get("type") == Some(&json!("vendor_state")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            same_input
+                .iter()
+                .filter(|v| v.get("type") == Some(&json!("function_call")))
+                .count(),
+            1
+        );
+
+        // echo_reasoning=false：剥离 reasoning/vendor_state 与 message 上的 encrypted_content，但保留 id/phase/vendor_tag。
+        let no_echo_input =
+            format_input_for_responses(std::slice::from_ref(&assistant), false, false, &scope);
+        let no_echo_msgs: Vec<&Value> = no_echo_input
+            .iter()
+            .filter(|v| v.get("type") == Some(&json!("message")))
+            .collect();
+        assert_eq!(no_echo_msgs.len(), 1);
+        assert_eq!(no_echo_msgs[0]["id"], json!("msg_1"));
+        assert_eq!(no_echo_msgs[0]["phase"], json!("commentary"));
+        assert_eq!(no_echo_msgs[0]["vendor_tag"], json!("v1"));
+        assert!(no_echo_msgs[0].get("encrypted_content").is_none());
+        assert_eq!(
+            no_echo_input
+                .iter()
+                .filter(|v| v.get("type") == Some(&json!("reasoning")))
+                .count(),
+            0
+        );
+
+        // 跨 scope：保留 1 条纯净 message，不泄露原 scope 的 id/phase/vendor_tag/encrypted_content。
+        let cross_input =
+            format_input_for_responses(&[assistant], false, true, "responses:other::gpt-5");
+        let cross_msgs: Vec<&Value> = cross_input
+            .iter()
+            .filter(|v| v.get("type") == Some(&json!("message")))
+            .collect();
+        assert_eq!(cross_msgs.len(), 1);
+        assert!(cross_msgs[0].get("id").is_none());
+        assert!(cross_msgs[0].get("phase").is_none());
+        assert!(cross_msgs[0].get("vendor_tag").is_none());
+        assert!(cross_msgs[0].get("encrypted_content").is_none());
+    }
+
+    #[test]
+    fn legacy_polluted_message_raw_item_replays_single_message_and_preserves_metadata() {
+        let mut cfg_a = ResponsesConfig::new(
+            "k",
+            "https://api.magpie.local/v1",
+            "deepseek-v4.1-flash-1017",
+        );
+        cfg_a.provider_identity = Some("magpie".into());
+        let scope_a = responses_provider_scope(&cfg_a);
+
+        let mut cfg_b = ResponsesConfig::new("k", "https://api.magpie.local/v1", "meta-muse");
+        cfg_b.provider_identity = Some("magpie".into());
+        let scope_b = responses_provider_scope(&cfg_b);
+
+        let mut assistant = Message::assistant("current body", vec![]);
+        assistant.reasoning = Some("flat thought".into());
+        assistant.reasoning_blocks = vec![
+            ReasoningBlock {
+                text: String::new(),
+                opaque: None,
+                provider: Some(scope_a.clone()),
+                id: Some("msg_legacy".into()),
+                raw_item: Some(json!({
+                    "type": "message",
+                    "id": "msg_legacy",
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "commentary",
+                    "vendor_flag": true,
+                    "content": [{ "type": "output_text", "text": "stale duplicate text" }],
+                })),
+                rejected_for: vec![],
+            },
+            ReasoningBlock {
+                text: String::new(),
+                opaque: None,
+                provider: Some(scope_a.clone()),
+                id: Some("fc_legacy".into()),
+                raw_item: Some(json!({
+                    "type": "function_call",
+                    "call_id": "call_legacy",
+                    "name": "read",
+                    "arguments": "{}",
+                })),
+                rejected_for: vec![],
+            },
+        ];
+
+        // 1. 同 scope 回放旧快照：不发出第二条 message，不放出 stale 正文，仍回放 flat reasoning 并合并元数据。
+        let same_out =
+            format_input_for_responses(std::slice::from_ref(&assistant), false, true, &scope_a);
+        let msg_items: Vec<&Value> = same_out
+            .iter()
+            .filter(|v| v.get("type") == Some(&json!("message")))
+            .collect();
+        assert_eq!(
+            msg_items.len(),
+            1,
+            "legacy polluted snapshot must emit only 1 message: {same_out:?}"
+        );
+        assert_eq!(
+            msg_items[0]["content"],
+            json!([{ "type": "output_text", "text": "current body" }])
+        );
+        assert_eq!(msg_items[0]["id"], json!("msg_legacy"));
+        assert_eq!(msg_items[0]["phase"], json!("commentary"));
+        assert_eq!(msg_items[0]["vendor_flag"], json!(true));
+        assert_eq!(
+            same_out
+                .iter()
+                .filter(|v| v.get("type") == Some(&json!("reasoning")))
+                .count(),
+            1,
+            "flat m.reasoning fallback must still work when only message_meta/legacy blocks exist"
+        );
+        assert_eq!(
+            same_out
+                .iter()
+                .filter(|v| v.get("type") == Some(&json!("function_call")))
+                .count(),
+            0
+        );
+
+        // 2. 同 Host 跨模型（未降级）：可继承 id/phase，仍只有 1 条 message。
+        let same_host_out = format_input_for_responses_full(
+            std::slice::from_ref(&assistant),
+            false,
+            true,
+            &scope_b,
+            Some("https://api.magpie.local/v1"),
+            false,
+            true,
+        );
+        let same_host_msgs: Vec<&Value> = same_host_out
+            .iter()
+            .filter(|v| v.get("type") == Some(&json!("message")))
+            .collect();
+        assert_eq!(same_host_msgs.len(), 1);
+        assert_eq!(same_host_msgs[0]["id"], json!("msg_legacy"));
+        assert_eq!(same_host_msgs[0]["phase"], json!("commentary"));
+
+        // 3. 同 Host 跨模型触发降级（allow_same_host_raw = false）：只发纯净 1 条 message，剥离 phase/id。
+        let downgraded_out = format_input_for_responses_full(
+            &[assistant],
+            false,
+            true,
+            &scope_b,
+            Some("https://api.magpie.local/v1"),
+            false,
+            false,
+        );
+        let downgraded_msgs: Vec<&Value> = downgraded_out
+            .iter()
+            .filter(|v| v.get("type") == Some(&json!("message")))
+            .collect();
+        assert_eq!(downgraded_msgs.len(), 1);
+        assert!(downgraded_msgs[0].get("id").is_none());
+        assert!(downgraded_msgs[0].get("phase").is_none());
     }
 }

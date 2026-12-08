@@ -2464,7 +2464,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 }
                 let _ = jeikcode::config_sync::set_last_seen_version(
                     &home,
-                    &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    &jeikcode::config_sync::current_assets_marker(),
                 );
                 return Ok(0);
             }
@@ -4387,9 +4387,6 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
             println!("\nHook Configuration Files:");
             println!("─────────────────────────────────────────────");
             print_paths();
-            println!("\nDocumentation:");
-            println!("─────────────────────────────────────────────");
-            println!("  docs/hooks.md - Hook usage guide");
             println!();
             Ok(())
         }
@@ -5077,7 +5074,7 @@ async fn run_upgrade_cli(
                     }
                     let _ = jeikcode::config_sync::set_last_seen_version(
                         &home,
-                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        &jeikcode::config_sync::current_assets_marker(),
                     );
                 }
             }

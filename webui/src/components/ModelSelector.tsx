@@ -737,7 +737,9 @@ export function ModelSelector({
         sessionId,
       ).then((res) => {
         if (reqSeq !== effortRequestSeqRef.current) return;
-        if (res?.deferred) {
+        if (res?.queued) {
+          showToast(t('cmd.model.queued'), 'info');
+        } else if (res?.deferred) {
           showToast(t('cmd.model.deferred'), 'warning');
         }
       }).catch((err) => {

@@ -6,6 +6,7 @@ import {
   Cpu,
   FileText,
   Info,
+  Layers,
   Settings2,
   SlidersHorizontal,
   Terminal,
@@ -32,6 +33,7 @@ import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { loadSettingsUiState, patchSettingsUiState, type SystemSettingsTabKey } from '../lib/settingsUiState';
 import { normalizeProcessDisplayMode, useSettings } from '../settings';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ContextCompactionSettingsPane } from './ContextCompactionSettingsPane';
 import { ModelConfigView } from './SettingsDialogs';
 import { McpSkillsSettingsPane } from './McpSkillsSettingsPane';
 import { PromptsSettingsPane } from './PromptsSettingsPane';
@@ -137,7 +139,7 @@ export function SystemSettingsDialog({
   const requestClose = () => runGuarded(onClose);
 
   useEffect(() => {
-    if (activeTab !== 'mcp_skills' && activeTab !== 'prompts') {
+    if (activeTab !== 'mcp_skills' && activeTab !== 'prompts' && activeTab !== 'context') {
       hasUnsavedChangesRef.current = () => false;
     }
   }, [activeTab]);
@@ -174,6 +176,12 @@ export function SystemSettingsDialog({
       labelKey: 'settings.tabModels',
       defaultLabel: '提供商与模型',
       icon: <Cpu size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
+    {
+      key: 'context',
+      labelKey: 'settings.tabContext',
+      defaultLabel: '上下文与压缩',
+      icon: <Layers size={15} strokeWidth={1.8} aria-hidden="true" />,
     },
     {
       key: 'mcp_skills',
@@ -503,6 +511,14 @@ export function SystemSettingsDialog({
           >
             {activeTab === 'models' && (
               <ModelConfigView key="models" onDone={onClose} />
+            )}
+            {activeTab === 'context' && (
+              <ContextCompactionSettingsPane
+                key="context"
+                onRegisterDirtyCheck={(fn) => {
+                  hasUnsavedChangesRef.current = fn;
+                }}
+              />
             )}
             {activeTab === 'mcp_skills' && (
               <McpSkillsSettingsPane

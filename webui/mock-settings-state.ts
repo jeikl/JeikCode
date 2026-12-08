@@ -323,6 +323,15 @@ export class MockSettingsStore {
     toggle_shortcut: 'Ctrl+Alt+J',
   };
 
+  /** 上下文与压缩设置的本地 Mock 状态（与前端 ContextCompactionSettings 字段保持一致）。 */
+  contextSettings = {
+    compaction_strategy: 'precompute' as 'precompute' | 'legacy',
+    compact_threshold: 0.88,
+    precompact_lead_tokens: 45_000,
+    precompact_max_threshold: 0.95,
+    fresh_keep_ratio: 0.25,
+  };
+
   private globalMcp: MockMcpScopeDoc;
   private workspaceMcp = new Map<string, MockMcpScopeDoc>();
 

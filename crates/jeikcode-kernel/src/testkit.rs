@@ -981,8 +981,7 @@ impl CompactionStrategy for SummarizeOldestStrategy {
             drain_from: floor,
             drain_to,
             summary: Some(format!("[summary of {n} earlier messages]")),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         }
     }
 
@@ -1025,11 +1024,8 @@ impl CompactionStrategy for StubToolResultsStrategy {
             .map(|&i| (i, "[elided]".to_string()))
             .collect();
         CompactionPlan {
-            drain_from: 0,
-            drain_to: 0,
-            summary: None,
             rewrites,
-            resume_note: None,
+            ..CompactionPlan::default()
         }
     }
 }
@@ -1054,8 +1050,7 @@ impl CompactionStrategy for NeverShrinksStrategy {
             drain_from: floor,
             drain_to: floor + 1,
             summary: Some("X".repeat(100_000)),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         }
     }
 }

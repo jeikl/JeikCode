@@ -905,6 +905,10 @@ pub async fn reload_provider(
         .await
 }
 
+pub(crate) fn clear_hub_provider_fingerprint(expected: &LiveBinding) {
+    hub().invalidate_provider_fingerprint(expected);
+}
+
 pub fn provider_fingerprint(
     config: &jeikcode_config::config::Config,
     provider_name: &str,

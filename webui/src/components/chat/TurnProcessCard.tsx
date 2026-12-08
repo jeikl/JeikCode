@@ -659,6 +659,17 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
             </div>
           );
         }
+        if (block.kind === 'model_switch') {
+          return (
+            <div
+              key={block.key}
+              class="turn-notice-segment"
+              ref={(el) => registerItemRef(block.origIdx, el)}
+            >
+              <ModelSwitchBadge model={block.model} />
+            </div>
+          );
+        }
         return null;
       })}
 

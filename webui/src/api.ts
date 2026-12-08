@@ -2505,6 +2505,85 @@ export async function postDesktopSettings(settings: DesktopSettingsUpdate): Prom
   }
 }
 
+export type CompactionStrategyMode = 'precompute' | 'legacy';
+
+export interface ContextCompactionSettings {
+  /** 压缩策略：预压缩（内置智能折叠协同、热缓存保护、持久化、巨型单轮切分与静默后台）或传统（自然对话同步压缩）。 */
+  compaction_strategy: CompactionStrategyMode;
+  /** 标准压缩水位（0.50 ~ 0.95，支持 80% / 88% / 92% 与自定义百分比）。 */
+  compact_threshold: number;
+  /** 预压缩提前量（单位 Token，默认 45_000，推荐 35K ~ 65K，可自定义 5K ~ 200K）。 */
+  precompact_lead_tokens: number;
+  /** 预压缩期间的最大压缩水位（不小于标准压缩水位，上限 0.99，默认 0.95）。 */
+  precompact_max_threshold: number;
+  /** 新鲜会话保底比例（0.00 ~ 0.50，默认 0.25；最新完整轮次无条件保留，不足则往前取至首个累计比例 >= 设定值的轮次）。 */
+  fresh_keep_ratio: number;
+}
+
+export type ContextCompactionSettingsUpdate = Partial<ContextCompactionSettings>;
+
+export const DEFAULT_CONTEXT_COMPACTION_SETTINGS: ContextCompactionSettings = {
+  compaction_strategy: 'precompute',
+  compact_threshold: 0.88,
+  precompact_lead_tokens: 45_000,
+  precompact_max_threshold: 0.95,
+  fresh_keep_ratio: 0.25,
+};
+
+function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSettings {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const compactThreshold =
+    typeof obj.compact_threshold === 'number' && Number.isFinite(obj.compact_threshold)
+      ? Math.min(0.95, Math.max(0.5, Number(obj.compact_threshold.toFixed(2))))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.compact_threshold;
+  const precompactLeadTokens =
+    typeof obj.precompact_lead_tokens === 'number' && Number.isFinite(obj.precompact_lead_tokens)
+      ? Math.min(200_000, Math.max(5_000, Math.round(obj.precompact_lead_tokens)))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_lead_tokens;
+  const rawMaxThreshold =
+    typeof obj.precompact_max_threshold === 'number' && Number.isFinite(obj.precompact_max_threshold)
+      ? Number(obj.precompact_max_threshold.toFixed(2))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_threshold;
+  const precompactMaxThreshold = Math.min(0.99, Math.max(compactThreshold, rawMaxThreshold));
+  const maxFreshRatio = Math.min(0.5, Number(Math.max(0.1, compactThreshold - 0.1).toFixed(2)));
+  const freshKeepRatio =
+    typeof obj.fresh_keep_ratio === 'number' && Number.isFinite(obj.fresh_keep_ratio)
+      ? Math.min(maxFreshRatio, Math.max(0, Number(obj.fresh_keep_ratio.toFixed(2))))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.fresh_keep_ratio;
+  return {
+    compaction_strategy:
+      obj.compaction_strategy === 'legacy' || obj.compaction_strategy === 'precompute'
+        ? obj.compaction_strategy
+        : DEFAULT_CONTEXT_COMPACTION_SETTINGS.compaction_strategy,
+    compact_threshold: compactThreshold,
+    precompact_lead_tokens: precompactLeadTokens,
+    precompact_max_threshold: precompactMaxThreshold,
+    fresh_keep_ratio: freshKeepRatio,
+  };
+}
+
+export async function getContextCompactionSettings(): Promise<ContextCompactionSettings> {
+  const resp = await apiFetch('/api/system/context-settings', { headers: authHeaders() });
+  if (!resp.ok) {
+    return { ...DEFAULT_CONTEXT_COMPACTION_SETTINGS };
+  }
+  return normalizeContextCompactionSettings(await resp.json());
+}
+
+export async function postContextCompactionSettings(
+  settings: ContextCompactionSettingsUpdate,
+): Promise<ContextCompactionSettings> {
+  const resp = await apiFetch('/api/system/context-settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(settings),
+  });
+  if (!resp.ok) throw new Error('failed to save context compaction settings');
+  invalidateBootstrapCache();
+  const body = (await resp.json()) as { settings?: ContextCompactionSettings };
+  return normalizeContextCompactionSettings(body?.settings ?? settings);
+}
+
 /** Trigger a hot-reload of config from disk (POST /config/reload). */
 export async function postConfigReload(): Promise<void> {
   const resp = await apiFetch('/config/reload', {
@@ -3874,6 +3953,8 @@ export type GlobalWireEvent =
   | { type: 'prompts_changed'; scope: string; working_dir?: string | null }
   /** Desktop/runtime settings changed in another instance. */
   | { type: 'desktop_settings'; settings: DesktopSettings }
+  /** 上下文与压缩设置在其他端保存后广播同步。 */
+  | { type: 'context_settings'; settings: ContextCompactionSettings }
   /** Scheduled task configs/status changed, notify all clients to refresh schedules. */
   | { type: 'schedules_updated' }
   /** Remote access configuration or TLS provisioning state changed across instances. */
@@ -4144,7 +4225,7 @@ export async function postLiveReasoningEffort(
   thinkingBudget?: number | null,
   clearThinkingBudget?: boolean,
   sessionId?: string | null,
-): Promise<{ deferred?: boolean }> {
+): Promise<{ deferred?: boolean; queued?: boolean }> {
   const resp = await apiFetch('/live/reasoning_effort', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -4157,9 +4238,14 @@ export async function postLiveReasoningEffort(
     }),
   });
   if (!resp.ok) throw new Error(`set live reasoning effort failed: ${resp.status}`);
-  const body = await resp.json() as { ok?: boolean; error?: string; deferred?: boolean };
+  const body = await resp.json() as {
+    ok?: boolean;
+    error?: string;
+    deferred?: boolean;
+    queued?: boolean;
+  };
   if (!body.ok) throw new Error(body.error ?? 'live runtime rejected reasoning effort');
-  return { deferred: body.deferred };
+  return { deferred: body.deferred, queued: body.queued };
 }
 
 export interface UserInputQuestion {

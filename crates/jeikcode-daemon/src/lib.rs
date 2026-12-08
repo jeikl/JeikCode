@@ -3247,6 +3247,23 @@ fn prune_rewound_turn_stats(
     )
 }
 
+/// 会话快照遭 WebUI 编辑 / 删除 / 回溯改写后，统一校验并作废过期的在飞预压缩及侧文件。
+fn invalidate_session_precompute_after_mutation(
+    manager: &NativeSessionManager,
+    id: &str,
+    messages: &[jeikcode_kernel::message::Message],
+) {
+    jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(id, messages);
+    if let Ok(pre_path) = manager.precompact_path(id) {
+        let arch = manager.artifacts_dir(id).ok();
+        jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
+            &pre_path,
+            arch.as_deref(),
+            messages,
+        );
+    }
+}
+
 fn resync_todo_board_after_rewind(id: &str, messages: &[jeikcode_kernel::message::Message]) {
     // 删除/回溯只回退被删掉的那些 todo 动作，保留更早轮次建立/修改过的项。
     // 按**剩余转录**重新推导；板身份（id + 单调 seq）原地重绑，撤销不会被
@@ -5367,6 +5384,11 @@ pub(crate) enum GlobalWireEvent {
     #[serde(rename = "desktop_settings")]
     DesktopSettingsChanged {
         settings: crate::api_config::DesktopSettingsPayload,
+    },
+    /// 上下文与压缩 5 项设置保存后跨实例实时广播同步。
+    #[serde(rename = "context_settings")]
+    ContextSettingsChanged {
+        settings: jeikcode_config::config::ContextCompactionSettings,
     },
     /// 定时任务配置、开关或执行状态变更，通知所有前端实例刷新定时任务列表
     #[serde(rename = "schedules_updated")]
@@ -10000,14 +10022,16 @@ fn build_session_detail_response(
                 turns: Vec::new(),
                 input_cursor: jeikcode_capabilities::session::inputs::cursor_global(&id),
                 messages: Vec::new(),
-                preferred_model: None,
+                preferred_model: crate::native_live::get_session_draft_provider(&id),
                 approval_mode: Some(
                     live_api::live_session_approval_mode(Some(&id))
                         .wire()
                         .to_string(),
                 ),
-                reasoning_effort: None,
-                thinking_budget: None,
+                reasoning_effort: crate::native_live::get_session_draft_effort(&id)
+                    .and_then(|(effort, _)| effort),
+                thinking_budget: crate::native_live::get_session_draft_effort(&id)
+                    .and_then(|(_, budget)| budget),
                 token_usage: None,
                 origin: jeikcode_capabilities::session::SessionOrigin::Manual,
                 todos: Vec::new(),
@@ -13292,6 +13316,7 @@ async fn patch_session_message(
                 .into_response();
         }
         manager.clear_inflight_snapshot(&id);
+        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
         if truncate_after {
             // Identity, not timestamp: any durable input whose user row is not
             // in the surviving snapshot belongs to a removed branch. This also
@@ -13532,6 +13557,7 @@ async fn delete_session_message(
                 .into_response();
         }
         manager.clear_inflight_snapshot(&id);
+        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
         // Deleting a user turn removes its input identity; deleting a model run
         // keeps the user prompt. In both cases only inputs represented in the
         // surviving snapshot may remain projectable.
@@ -13732,6 +13758,7 @@ async fn truncate_session(
                 .into_response();
         }
         manager.clear_inflight_snapshot(&id);
+        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
         // Identity-based cleanup: the target survives or disappears according
         // to `inclusive`; either way, only rows represented in the surviving
         // snapshot may remain projectable.
@@ -19481,6 +19508,13 @@ fn publish_chat_session_assignment(
         );
         meta.owner = jeikcode_capabilities::session::StorageOwner::Native;
         meta.preferred_model = preferred_model.map(str::to_string);
+        // 新建会话首轮落盘 meta.json 时，一并迁移草稿思考等级，避免草稿选择在首轮后丢失。
+        if let Some((draft_effort, draft_budget)) =
+            crate::native_live::take_session_draft_effort(session_id)
+        {
+            meta.reasoning_effort = draft_effort;
+            meta.thinking_budget = draft_budget;
+        }
         let has_protocol_title = session_title
             .map(str::trim)
             .is_some_and(|title| !title.is_empty());
@@ -27215,6 +27249,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/api/config/security/network",
             get(api_security::get_network_security).post(api_security::post_network_security),
+        )
+        .route(
+            "/api/system/context-settings",
+            get(api_config::get_context_settings).post(api_config::post_context_settings),
         )
         // Provider API (P0)
         .route(

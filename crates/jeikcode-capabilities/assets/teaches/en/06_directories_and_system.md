@@ -34,7 +34,7 @@ Global root directory path: `~/.jeikcode/` (or `$JEIKCODE_HOME`).
 | **`preferences/user-wrap.md`** | User prompt outer wrapping template (auto-migrated from root `user-wrap.md`; hidden in UI bubbles) | **Automatic hot-reload** (Takes effect on next turn) |
 | **`preferences/AGENTS.md`** | Global personal preference instructions (auto-migrated from root `AGENTS.md` / `JEIKCODE.md`) | **Automatic hot-reload** (Read each turn) |
 | `.codegraphignore` | Symbol index and graph ignore patterns (Noise: build artifacts, dependencies; **also the default** glob/grep filter, opened by `include_ignored=true`) | Takes effect on the next index build/search |
-| `.codegraphignore.graph` | Sensitive-credential rules (`.env`/`.env.*`, `*.pem`, `*.key`, `id_rsa*`, `.ssh/`): graph indexing **and** glob/grep default exclusion; `include_sensitive=true` includes them after approval (Build prompts, Auto continues) | Takes effect on the next index build/search |
+| `.codegraphignore.graph` | Sensitive-credential rules (`.env`/`.env.*`, `*.pem`, `*.key`, `id_rsa*`, `.ssh/`): **unconditionally excluded** from graph indexing and glob/grep; use `read` with an explicit path for approval-gated access (Build prompts, Auto continues) | Takes effect on the next index build/search |
 | `webui-listen.json` | Desktop and WebUI port and token registry | Updated at runtime |
 | `builtin-tools.txt` | Read-only summary catalog of all built-in tools | Read-only reference |
 

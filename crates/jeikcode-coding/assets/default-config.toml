@@ -57,7 +57,7 @@ long_bash_command_keyword = []
 # Short budgets — not the spawned-command hard lifetime above.
 # Values are Grok-like categories, ~20% more lenient than Grok (keep longer
 # ones that already exceed that, e.g. MCP 180 > Grok 60s).
-search_secs = 72          # grep / glob walk (Grok WSL 60s +20%)
+search_secs = 20          # grep / glob walk (default 20s in workspace; 10s outside)
 web_connect_secs = 12     # HTTP connect (web_fetch); Grok 10s +20%
 web_request_secs = 72     # web_fetch idle / web_search request; Grok 60s +20%
 mcp_secs = 180            # MCP tool-call default when mcp.json omits timeout_ms
@@ -73,11 +73,12 @@ fs_gate_secs = 36         # hung NFS canonicalize; Grok 30s +20%
 idle_ttl_secs = 600       # unused session MCP process reaped after 10 minutes
 
 [tools.tool_output]
-max_bytes = 65536
-terminal_max_bytes = 24576
+# 旧版静态字节阈值配置已由新版按模型上下文窗口 4 档自适应动态压缩机制取代，不再从 config.toml 读取：
+# Legacy static thresholds below have been superseded by window-adaptive dynamic compaction and are no longer read:
+# max_bytes = 65536
+# terminal_max_bytes = 24576
 no_fold_tools = [
     "code_explore",
-    "web_fetch",
     "web_search",
 ]
 

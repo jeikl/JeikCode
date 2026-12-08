@@ -9,7 +9,8 @@ export interface OpenDiffTab {
   diffText: string;
   loading: boolean;
   /** 'editor' 为普通文件编辑标签（App 头部标签栏创建）；缺省表示 git diff 标签。 */
-  type?: 'editor';
+  type?: 'editor' | 'commit';
+  commitCwd?: string;
   startLine?: number;
   endLine?: number;
 }

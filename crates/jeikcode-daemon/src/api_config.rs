@@ -2236,6 +2236,96 @@ pub(crate) async fn post_desktop_settings(
     Json(serde_json::json!({ "success": true, "settings": payload }))
 }
 
+/// 前端 `POST /api/system/context-settings` 的部分更新请求体。
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct ContextCompactionSettingsUpdate {
+    #[serde(default)]
+    pub compaction_strategy: Option<jeikcode_config::config::CompactionStrategyMode>,
+    #[serde(default)]
+    pub compact_threshold: Option<f64>,
+    #[serde(default)]
+    pub precompact_lead_tokens: Option<u32>,
+    #[serde(default)]
+    pub precompact_max_threshold: Option<f64>,
+    #[serde(default)]
+    pub fresh_keep_ratio: Option<f64>,
+}
+
+/// 进程级「上下文与压缩」热更新共享配置句柄：注入所有存活 `CodingRuntime` 与 `RunningAgent`，
+/// 前端点保存后 0ms 生效于全部存活会话。
+pub(crate) fn shared_context_compaction_config() -> jeikcode_kernel::message::SharedCompactionConfig
+{
+    static SHARED: std::sync::OnceLock<jeikcode_kernel::message::SharedCompactionConfig> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(SHARED.get_or_init(|| {
+        let initial = load_config()
+            .map(|cfg| cfg.coding.context_compaction_settings())
+            .unwrap_or_default();
+        std::sync::Arc::new(std::sync::RwLock::new(
+            jeikcode_coding::runtime_compaction_config_from_settings(initial),
+        ))
+    }))
+}
+
+/// 将最新的 5 项持久化配置同步写入进程级共享热配置句柄。
+pub(crate) fn sync_shared_context_compaction_config(
+    settings: jeikcode_config::config::ContextCompactionSettings,
+) -> jeikcode_kernel::message::ContextCompactionRuntimeConfig {
+    let runtime_cfg = jeikcode_coding::runtime_compaction_config_from_settings(settings);
+    let shared = shared_context_compaction_config();
+    *shared.write().unwrap_or_else(|e| e.into_inner()) = runtime_cfg;
+    runtime_cfg
+}
+
+pub(crate) async fn get_context_settings() -> impl IntoResponse {
+    let settings = load_config()
+        .map(|cfg| cfg.coding.context_compaction_settings())
+        .unwrap_or_default();
+    sync_shared_context_compaction_config(settings);
+    Json(settings)
+}
+
+pub(crate) async fn post_context_settings(
+    Json(update): Json<ContextCompactionSettingsUpdate>,
+) -> impl IntoResponse {
+    let saved = match ConfigStore::default_store().update(|cfg| {
+        let mut merged = cfg.coding.context_compaction_settings();
+        if let Some(strategy) = update.compaction_strategy {
+            merged.compaction_strategy = strategy;
+        }
+        if let Some(threshold) = update.compact_threshold {
+            merged.compact_threshold = threshold;
+        }
+        if let Some(lead) = update.precompact_lead_tokens {
+            merged.precompact_lead_tokens = lead;
+        }
+        if let Some(max_threshold) = update.precompact_max_threshold {
+            merged.precompact_max_threshold = max_threshold;
+        }
+        if let Some(fresh_keep) = update.fresh_keep_ratio {
+            merged.fresh_keep_ratio = fresh_keep;
+        }
+        cfg.coding.apply_context_compaction_settings(merged);
+        Ok(())
+    }) {
+        Ok(commit) => commit.snapshot.config.coding.context_compaction_settings(),
+        Err(error) => {
+            return json_error(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to persist context compaction settings: {error:#}"),
+            )
+            .into_response();
+        }
+    };
+    let runtime_cfg = sync_shared_context_compaction_config(saved);
+    if !runtime_cfg.is_precompute() {
+        // 严格模式隔离：运行中切换至 `legacy` 策略时，立刻取消所有存活会话的在飞预压缩并清理侧文件。
+        jeikcode_capabilities::compaction::cancel_all_active_precomputes_and_purge();
+    }
+    crate::publish_global(crate::GlobalWireEvent::ContextSettingsChanged { settings: saved });
+    Json(serde_json::json!({ "success": true, "settings": saved })).into_response()
+}
+
 /// POST /config/reload - Reloads config.toml from disk, remounts MCP/skills on
 /// the live runtime, and returns the sanitized config view.
 pub(crate) async fn reload_config(State(state): State<AppState>) -> impl IntoResponse {
@@ -2245,8 +2335,16 @@ pub(crate) async fn reload_config(State(state): State<AppState>) -> impl IntoRes
             return json_error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
         }
     };
+    let context_settings = config.coding.context_compaction_settings();
+    let runtime_cfg = sync_shared_context_compaction_config(context_settings);
+    if !runtime_cfg.is_precompute() {
+        jeikcode_capabilities::compaction::cancel_all_active_precomputes_and_purge();
+    }
     let _ = crate::reload_mcp_and_live_runtime(&state, true, None).await;
     crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+    crate::publish_global(crate::GlobalWireEvent::ContextSettingsChanged {
+        settings: context_settings,
+    });
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged { working_dir: None });
     Json(config_response(&config)).into_response()
 }
@@ -3071,5 +3169,39 @@ mod tests {
         assert!(validate_provider_name("..").is_err());
         assert!(validate_provider_name("bad\nname").is_err());
         assert!(validate_provider_name("bad\0name").is_err());
+    }
+
+    #[test]
+    #[serial_test::serial(context_settings)]
+    fn context_settings_sync_and_strategy_switch_updates_shared_handle() {
+        use jeikcode_config::config::{CompactionStrategyMode, ContextCompactionSettings};
+        use jeikcode_kernel::message::CompactionStrategyKind;
+
+        let initial = sync_shared_context_compaction_config(ContextCompactionSettings::default());
+        assert_eq!(
+            initial.compaction_strategy,
+            CompactionStrategyKind::Precompute
+        );
+        assert!((initial.compact_threshold - 0.88).abs() < 1e-6);
+        assert_eq!(initial.precompact_lead_tokens, 45_000);
+
+        let updated = ContextCompactionSettings {
+            compaction_strategy: CompactionStrategyMode::Legacy,
+            compact_threshold: 0.80,
+            precompact_lead_tokens: 60_000,
+            precompact_max_threshold: 0.92,
+            fresh_keep_ratio: 0.30,
+        };
+        let rt = sync_shared_context_compaction_config(updated);
+        assert_eq!(rt.compaction_strategy, CompactionStrategyKind::Legacy);
+        let shared = shared_context_compaction_config();
+        let guard = shared.read().expect("shared lock");
+        assert_eq!(guard.compaction_strategy, CompactionStrategyKind::Legacy);
+        assert!((guard.compact_threshold - 0.80).abs() < 1e-6);
+        assert!((guard.fresh_keep_ratio - 0.30).abs() < 1e-6);
+        drop(guard);
+
+        // 恢复默认值，避免污染同进程其余 Daemon 单测。
+        let _ = sync_shared_context_compaction_config(ContextCompactionSettings::default());
     }
 }

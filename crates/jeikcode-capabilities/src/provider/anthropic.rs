@@ -613,7 +613,12 @@ fn build_request_body_full(
     );
 
     // 动态 4-breakpoint 缓存预算分配器（Tools -> System[最多2个] -> 末尾消息），确保总计永不超 4。
-    let mut remaining_breakpoints = 4usize;
+    // 冷态同步摘要显式开启 `disable_cache_write` 时跳过所有 `cache_control` 注入，避免 1.25x 冷写费。
+    let mut remaining_breakpoints = if options.disable_cache_write {
+        0usize
+    } else {
+        4usize
+    };
 
     let mut tools_payload: Option<Vec<Value>> = None;
     if !tools.is_empty() {
@@ -2253,6 +2258,7 @@ mod tests {
             temperature: Some(0.5),
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: Default::default(),
+            ..Default::default()
         };
         let tools = vec![ToolDef {
             name: "read".into(),

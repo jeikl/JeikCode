@@ -40,17 +40,21 @@ long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test
 - 未定义变量**原样保留**（绝不静默删除），因此写错变量名时路径会以相对形式落在工作区内并在
   报错信息中暴露，而不是逃逸到盘根。
 
-### 1.3 grep / glob 搜索可见性
+### 1.3 grep / glob 搜索可见性、防盲扫与精简参数
 
-- 默认搜索源码、文档、测试、普通配置；构建产物/缓存/依赖默认忽略。
-- `glob` 默认包含日志路径（只列路径）；`grep` 默认跳过日志内容。
-- `include_ignored=true`：打开构建产物/缓存/依赖。
-- `include_logs=true`：独立打开 grep 的日志内容（默认 false，与 `include_ignored` 独立）；glob 默认包含日志路径。
-- `include_sensitive=true`：打开敏感凭据路径；Build/AcceptEdits/Plan 弹审核，Auto 自动继续。
-- `read` 的显式路径不套 ignore；敏感路径统一走 `SensitivePathGate`。
-- ignore 来源与优先级：全局 `~/.jeikcode` < 项目根 < 项目 `.jeikcode`；项目规则覆盖全局。`.codegraphignore.graph` 是独立的敏感门，`include_ignored=true` 绝不能打开它；项目噪音规则也不能用 `!` 重开敏感路径。
-- 图谱索引与 grep/glob 共用同一套 ignore policy，但 profile 不同：图谱还遵循 `.gitignore`，grep/glob 为保持全面检索**故意不应用** `.gitignore`。图谱的 warm/编辑路径同样检查 ignore；改 ignore 规则会通过指纹使图谱/查询缓存失效。
-- 嵌套 `.codegraphignore` / `.graph` 由 deep policy 加载：子目录规则覆盖父级；搜索与全量图谱索引使用 deep policy。`.env*`、密钥、`.ssh`、`.jeikcode/auth.toml` 等硬敏感基线独立于 `.graph`，`.graph` 缺失时仍生效。
+- **三层搜索可见性**：
+  1. **隐私层无条件拦截**：`.codegraphignore.graph` 与硬敏感基线（`.env*`、私钥、`.ssh`、`.jeikcode/auth.toml` 等）在所有 `grep` / `glob` 遍历中无条件排除（不提供任何参数绕过）；仅输出零路径泄露的下限计数与规则来源（`[Excluded by policy: at least N sensitive path(s). Rule: ...]`），查看敏感文件只能用 `read` 指定显式路径并走 `SensitivePathGate` 审批。
+  2. **噪音层恢复 `.gitignore` + `.codegraphignore`**：默认遵循仓库 `.gitignore` 与 `.codegraphignore`，彻底滤掉 `.jeik/` 等忽略目录；显式指向忽略目录（如 `path=".jeik"`、`path="logs"`）或 `glob="*.log"` 时自动穿透；`.jeikcode_store` 仅在显式指向或零命中兜底时触达。
+  3. **零命中三档披露与完整性状态**：完整扫描 0 命中时单次 `< 1ms` 列出顶层非敏感硬跳过/忽略目录名（或紧凑条目/`read` 翻页提示），并用 400ms 有界扫描给出 `.gitignore` / `.codegraphignore` 候选提示；超时、遍历上限或取消等不完整扫描明确标注 `partial scan` 且禁止断言不存在。
+- **精简 Schema 与智能默认**：
+  - `glob`（4 参数）：`pattern`、`path`、`limit`（默认 `100`，硬字节上限 `16 KiB`）、`include_ignored`。
+  - `grep`（8 参数）：`pattern`（默认 smart-case：纯小写不区分大小写，含大写精确匹配）、`path`、`glob`、`output_mode`、`context`、`max_results`、`is_regex`、`include_ignored`（已合并日志开关，显式日志路径或 `glob="*.log"` 自动放行）。
+  - `grep` 自适应双模输出：目录 `content` 搜索命中正文 `<= 20 KiB`（小窗 `<= 64K` 为 `16 KiB`）直接返回完整正文；超限时（含带 `context > 0` 的宽搜）完整结果落盘 `artifact://`，上下文返回「带完整性标记的状态行 + 按文件计数分布表（最多 30 文件 / 3 KiB）+ 样本（最多 8 行 / 2 KiB）+ `artifact://` 句柄」（单文件 `path`、`files_with_matches` 与 `count` 不走分布表降级，仍受 `max_results` 与 `40 KiB` 硬上限保护）。
+- **跨平台防盲扫三道防线**：
+  - 提示词注入真实解析的 `{user_home}` 与 `{jeikcode_data_dir}`；
+  - `HARD_SKIP_DIRS`（`.git`、`.jeikcode`、`.jeik`、`.claude`）冲突 0ms 纠偏至 `path`；工作区外禁止 `load_deep`，工作区内嵌套忽略扫描限 `500ms / 5,000 目录`；遍历接入 `cancel` 中断与 `MAX_WALK_ENTRIES`（工作区内 `100,000` / 外 `50,000`）硬顶；
+  - 对 Windows / macOS / Linux 精确匹配的 OS 级巨型根（如 `C:\Users`、`/`、`$HOME`，跳过 `working_dir`）的无界深递归 `**` / 递归 `grep`，1ms 软降级返回第一层子目录清单（最多 30 个），兄弟项目目录与 `$TMPDIR` / `~/Downloads` 等子目录 100% 放行。
+- `read` 单页默认窗口：本地源码 **`900 行 / 50 KiB`**，`artifact://` 回读 **`250 行 / 24 KiB`**（优先使用 `keyword` 查询）。
 
 ---
 
@@ -60,7 +64,7 @@ long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test
 
 ```toml
 [tools.timeouts]
-search_secs = 72            # grep / glob 文件遍历超时（秒）
+search_secs = 20            # grep / glob 工作区内遍历超时（秒，默认 20；工作区外自动收口为 10，显式配置优先）
 web_connect_secs = 12       # HTTP 连接超时（秒）
 web_request_secs = 72       # web_fetch / web_search 请求单次超时（秒）
 mcp_secs = 180              # MCP 单次工具调用超时（秒）
@@ -80,18 +84,23 @@ idle_ttl_secs = 600         # scope="session" 的 MCP 进程闲置回收超时�
 
 ```toml
 [tools.tool_output]
-max_bytes = 65536               # 通用压缩阈值（字节，默认 65536 = 64KiB；0 完全禁用压缩）
-terminal_max_bytes = 24576      # 终端（run_command/bash）更早的压缩线（字节，默认 24KiB；0 表示跟随 max_bytes）
-no_fold_tools = [               # 白名单工具列表：输出直接原样返回，绝不压缩
+# 旧版 max_bytes / terminal_max_bytes 配置已由新版按模型上下文窗口 4 档动态压缩机制取代，不再从 config.toml 读取：
+#   <= 64K:       通用 16 KiB / 终端 16 KiB / 单批并发软预算 48 KiB
+#   (64K, 256K]:  通用 24 KiB / 终端 20 KiB / 单批并发软预算 72 KiB
+#   (256K, 500K]: 通用 32 KiB / 终端 20 KiB / 单批并发软预算 96 KiB
+#   > 500K:       通用 40 KiB / 终端 20 KiB / 单批并发软预算 128 KiB
+# max_bytes = 65536             # 已废弃：不再从 config.toml 读取
+# terminal_max_bytes = 24576    # 已废弃：不再从 config.toml 读取
+no_fold_tools = [               # 白名单工具列表：输出直接原样返回，绝不折叠
     "code_explore",
-    "web_fetch",
     "web_search"
 ]
 ```
 
-- 终端类工具的生效阈值 = `min(max_bytes, terminal_max_bytes)`；调低任意一项都会对终端收紧。
+- 采用懒落盘：仅当语义去噪确实缩减输出、单条超限折叠、单批并发超软预算折叠或 Tier-1/1.5 历史存根淘汰时才写入 `ArtifactStore`。
+- 预览保留：成功态保留头 `2 KiB` + 尾 `4 KiB`；失败态保留头 `2 KiB` + 尾 `6 KiB` 以完整保留报错堆栈。
 - 豁免工具（`no_fold_tools` 名单 + 工具自带 `never_truncate_result()`）完全跳过压缩。
-- 两个阈值均支持 env 覆盖：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`（env 优先于 config.toml）。
+- 如需临时调试覆盖，可使用环境变量：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`。
 
 ---
 
@@ -116,7 +125,7 @@ ttft_secs = 180                 # 首个思考/正文/工具 token（别名 firs
 transition_secs = 360           # 思考结束到正文/工具首字
 streaming_sliding_secs = 360    # 相邻业务 token 滑动窗口
 first_token_timeout_retries = 6 # 首 Token 超时后自动重试次数
-compact_threshold = 0.9         # 自动压缩触发水位比例（0.1–1.0；>= 1.0 关闭按比例触发）
+compact_threshold = 0.88        # 自动大压缩（Tier-1.5 / Tier-2）水位比例（默认 0.88；>= 1.0 关闭按比例触发；Tier-1 独立运行在下方）
 # compact_max_tokens = 350000   # 可选固定自动压缩 Token 上限（取与比例换算值中更严格的一方）
 ```
 

@@ -974,6 +974,20 @@ impl LiveViewHub {
         Ok(generation)
     }
 
+    /// 使绑定实例的 provider 指纹失效，避免同模型切换思考等级后误命中旧指纹跳过重装。
+    pub fn invalidate_provider_fingerprint(&self, expected: &LiveBinding) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(current) = state.binding.as_mut() else {
+            return;
+        };
+        if current.identity.id == expected.id
+            && current.identity.session_id == expected.session_id
+            && current.identity.working_dir == expected.working_dir
+        {
+            current.identity.provider_fingerprint.clear();
+        }
+    }
+
     pub async fn resume_session_with_lease(
         &self,
         session_id: String,
@@ -1473,6 +1487,12 @@ impl LiveViewHub {
                 if current.identity.provider != *provider {
                     current.identity.provider_fingerprint.clear();
                 }
+                current.identity.provider = provider.clone();
+            }
+            CodingRuntimeEvent::ModelSwitched { provider, .. } => {
+                let current = state.binding.as_mut().expect("binding checked above");
+                // 运行时热切换（含同模型切换思考等级）已生效，清空旧指纹确保后续切回也能重新构建。
+                current.identity.provider_fingerprint.clear();
                 current.identity.provider = provider.clone();
             }
             _ => {}
@@ -3025,5 +3045,56 @@ mod tests {
             LiveViewEvent::Runtime(CodingRuntimeEvent::Agent(AgentEvent::TextDelta(text)))
                 if text == "scanning…"
         )));
+    }
+
+    #[test]
+    fn model_switched_and_invalidate_clear_provider_fingerprint() {
+        let hub = LiveViewHub::new();
+        let (ctl1, _) = control();
+        let binding = hub
+            .bind_with_provider(
+                "session-1",
+                PathBuf::from("/one"),
+                "provider-a",
+                "fingerprint-a",
+                snapshot("committed"),
+                ctl1,
+            )
+            .unwrap();
+
+        // 同 provider 热切换（例如仅改思考等级）也必须清空 provider_fingerprint
+        hub.publish(
+            &binding,
+            SequencedRuntimeEvent {
+                generation: 1,
+                sequence: 1,
+                event: CodingRuntimeEvent::ModelSwitched {
+                    provider: "provider-a".into(),
+                    model: "model-a".into(),
+                    requested_at: 10,
+                    applied_at: 11,
+                },
+            },
+        )
+        .unwrap();
+        let projected = hub.binding().unwrap();
+        assert_eq!(projected.provider, "provider-a");
+        assert!(projected.provider_fingerprint.is_empty());
+
+        // 入队未消费前显式失效也应清空指纹
+        let hub2 = LiveViewHub::new();
+        let (ctl2, _) = control();
+        let binding2 = hub2
+            .bind_with_provider(
+                "session-2",
+                PathBuf::from("/two"),
+                "provider-a",
+                "fingerprint-a",
+                snapshot("committed"),
+                ctl2,
+            )
+            .unwrap();
+        hub2.invalidate_provider_fingerprint(&binding2);
+        assert!(hub2.binding().unwrap().provider_fingerprint.is_empty());
     }
 }

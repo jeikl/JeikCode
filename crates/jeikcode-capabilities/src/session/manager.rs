@@ -864,6 +864,23 @@ impl DetachedUsageRecorder {
         self
     }
 
+    /// 克隆一份替换了模型与计费归属的新记账句柄（供热切换模型后同步更新 `UsageRecordingProvider`）。
+    pub fn with_model_attribution(
+        &self,
+        provider_id: impl Into<String>,
+        model_id: impl Into<String>,
+        pricing: Option<ModelPricing>,
+    ) -> Self {
+        Self {
+            manager: Arc::clone(&self.manager),
+            session_id: self.session_id.clone(),
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+            pricing,
+            persistence_status: self.persistence_status.clone(),
+        }
+    }
+
     pub fn record(&self, tokens: TokenBreakdown) -> SessionResult<()> {
         if tokens.total() == 0 {
             return Ok(());
@@ -1159,6 +1176,11 @@ impl SessionManager {
 
     pub fn snapshot_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.path_for(id, "snapshot")
+    }
+
+    /// 预压缩暂存侧文件路径：`<root>/<id>.precompact.json`（与 `<id>.snapshot` 平级）。
+    pub fn precompact_path(&self, id: &str) -> SessionResult<PathBuf> {
+        self.path_for(id, "precompact.json")
     }
 
     pub fn trace_path(&self, id: &str) -> SessionResult<PathBuf> {
@@ -1658,6 +1680,7 @@ impl SessionManager {
         let mut convo = Conversation {
             messages: inflight.snapshot.messages,
             cache_epoch: inflight.snapshot.cache_epoch,
+            compaction_baseline_tokens: inflight.snapshot.compaction_baseline_tokens,
         };
         let has_pending = self
             .load_pending_permission(lease.id())
@@ -1668,6 +1691,7 @@ impl SessionManager {
         }
         loaded.snapshot.messages = convo.messages;
         loaded.snapshot.cache_epoch = convo.cache_epoch;
+        loaded.snapshot.compaction_baseline_tokens = convo.compaction_baseline_tokens;
         loaded.snapshot.turn_counter = inflight.snapshot.turn_counter;
         loaded.snapshot.request_counter = inflight.snapshot.request_counter;
         Ok((loaded, None))
@@ -3545,6 +3569,7 @@ impl SessionManager {
             self.bashkw_path(id)?,
             self.todo_board_path(id)?,
             self.pending_permission_path(id)?,
+            self.precompact_path(id)?,
         ];
         for path in &targets {
             validate_delete_target(path)?;

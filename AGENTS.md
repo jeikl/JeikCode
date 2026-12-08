@@ -74,7 +74,7 @@ Prefer CI for every command below; run locally only under the CI-first exception
 
 ## 5. Automated Release Pipeline
 
-The release process strictly adheres to [`docs/release-tutorial.md`](./docs/release-tutorial.md):
+The release process strictly follows `.github/workflows/build.yml`, `scripts/platforms.json`, and the steps below:
 
 1. **Version Bump**: Run `npm run bump[:beta|patch|minor|major]` to cascade version numbers repository-wide.
 2. **Changelog**: Document updates at the top of `CHANGELOG.md` following the bilingual template (English section + single line `---` + Chinese section, direct feature and bug fix bullet points without internal technical mechanism paragraphs). The 3 README files maintain a single authoritative reference.

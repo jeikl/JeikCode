@@ -942,6 +942,15 @@ pub struct SnapshotCompaction {
     pub messages: Vec<Message>,
     pub outcome: CompactionOutcome,
     pub mutation: SnapshotCompactionMutation,
+    pub consumed_precompute: bool,
+}
+
+/// Optional persistent session context passed when running idle `/compact` on disk,
+/// wiring artifact archive, `<id>.precompact.json`, and shared UI context settings.
+pub struct SnapshotCompactionContext {
+    pub manager: jeikcode_capabilities::session::SessionManager,
+    pub session_id: String,
+    pub compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
 }
 
 /// Shape of the committed snapshot mutation. Stateless drivers use this to
@@ -968,28 +977,59 @@ pub async fn compact_snapshot(
     provider: Arc<dyn LlmProvider>,
     focus: Option<String>,
 ) -> SnapshotCompaction {
+    compact_snapshot_with_context(messages, provider, focus, None).await
+}
+
+/// Same as [`compact_snapshot`] with optional session persistence & precompute context.
+pub async fn compact_snapshot_with_context(
+    messages: Vec<Message>,
+    provider: Arc<dyn LlmProvider>,
+    focus: Option<String>,
+    ctx: Option<SnapshotCompactionContext>,
+) -> SnapshotCompaction {
     let mut conversation = Conversation {
         messages,
         cache_epoch: 0,
+        compaction_baseline_tokens: None,
     };
     let floor = conversation.sacred_floor();
     let (recorded_window, used_tokens, _) = conversation.last_pressure();
-    let live_window = provider.context_window();
-    let ctx_window = if live_window > 0 {
+    let pinned = provider.pinned_snapshot();
+    let live_window = provider.context_window().max(pinned.context_window);
+    let raw_ctx_window = if live_window > 0 {
         live_window
     } else {
         recorded_window
     };
+    let ctx_window = jeikcode_kernel::agent::input_watermark_budget(raw_ctx_window);
     let utilization = if ctx_window > 0 {
         used_tokens as f32 / ctx_window as f32
     } else {
         0.0
     };
     let trigger = CompactTrigger::Manual { focus };
-    let strategy = jeikcode_capabilities::compaction::OverflowCompaction::new(
+    let mut strategy = jeikcode_capabilities::compaction::OverflowCompaction::new(
         jeikcode_capabilities::compaction::StubCompaction::default(),
-        Some(provider),
+        Some(Arc::clone(&provider)),
     );
+    let mut runtime_cfg = None;
+    if let Some(c) = ctx {
+        if let Ok(dir) = c.manager.artifacts_dir(&c.session_id) {
+            strategy = strategy.with_archive(Arc::new(
+                jeikcode_capabilities::tools::output_artifact::ArtifactStore::new(dir),
+            ));
+        }
+        if let Ok(pre_path) = c.manager.precompact_path(&c.session_id) {
+            strategy = strategy.with_precompute_path(pre_path);
+        }
+        strategy = strategy.with_session_id(&c.session_id);
+        if let Some(shared) = c.compaction_config {
+            if let Ok(g) = shared.read() {
+                runtime_cfg = Some(g.normalized());
+            }
+            strategy = strategy.with_compaction_config(shared);
+        }
+    }
     let plan = strategy
         .plan(&CompactionView {
             messages: &conversation.messages,
@@ -998,8 +1038,23 @@ pub async fn compact_snapshot(
             used_tokens,
             utilization,
             sacred_floor: floor,
+            at_turn_boundary: true,
+            now_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            compact_threshold: runtime_cfg.as_ref().map(|c| c.compact_threshold),
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: conversation.compaction_baseline_tokens,
+            chat_options: pinned.chat_options.as_ref(),
+            model_id: &pinned.model_name,
+            provider_scope: &pinned.provider_scope,
+            raw_ctx_window,
+            runtime_config: runtime_cfg,
+            ..CompactionView::default()
         })
         .await;
+    let consumed_precompute = plan.consumed_precompute;
     let mutation = snapshot_mutation(&conversation, &plan);
     let report = conversation.apply_plan(plan, floor);
     let outcome = CompactionOutcome::from_kernel(
@@ -1020,6 +1075,7 @@ pub async fn compact_snapshot(
         messages: conversation.messages,
         outcome,
         mutation,
+        consumed_precompute,
     }
 }
 
@@ -3960,6 +4016,24 @@ fn spawn_runtime_owner_with_optional_agent(
                             RewindFinalization::Recover => hook.recover_rewind(receipt),
                         })
                         .await;
+                        if outcome == RewindFinalization::Commit && matches!(&result, Ok(Ok(()))) {
+                            if let Some(binding) = runtime.parts.session.as_ref() {
+                                if let Ok(snap) = binding.manager.load_snapshot(&binding.id) {
+                                    jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(
+                                        &binding.id,
+                                        &snap.messages,
+                                    );
+                                    if let Ok(pre_path) = binding.manager.precompact_path(&binding.id) {
+                                        let arch = binding.manager.artifacts_dir(&binding.id).ok();
+                                        jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
+                                            &pre_path,
+                                            arch.as_deref(),
+                                            &snap.messages,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         let failure = match result {
                             Ok(Ok(())) => None,
                             Ok(Err(error)) => Some(format!(
@@ -4696,10 +4770,12 @@ fn spawn_runtime_owner_with_optional_agent(
                         if let Some(tx) = swap_event_tx.as_ref() {
                             swap.set_event_sender(tx.clone());
                         }
-                        let (snapshot_hook, trace_hook) = runtime.parts.clone_attribution_hooks();
+                        let (snapshot_hook, trace_hook, summary_usage_provider, compaction_strategy) =
+                            runtime.parts.clone_attribution_hooks();
                         let supports_vision = Arc::clone(&runtime.parts.supports_vision);
                         let next_supports_vision = next.supports_vision;
                         let next_chat_options = next.chat_options.clone();
+                        let next_window = next.context_window;
                         let attr_provider = provider_name.clone();
                         let attr_model = model.clone();
                         let attr_pricing = next.pricing;
@@ -4723,6 +4799,18 @@ fn spawn_runtime_owner_with_optional_agent(
                                 if let Some(hook) = trace_hook {
                                     hook.set_model_attribution(&attr_provider, &attr_model);
                                 }
+                                if let Some(usage) = summary_usage_provider {
+                                    usage.set_model_attribution(
+                                        &attr_provider,
+                                        &attr_model,
+                                        attr_pricing,
+                                    );
+                                }
+                                if let Some(strat) = compaction_strategy {
+                                    let new_budget =
+                                        jeikcode_kernel::agent::input_watermark_budget(next_window);
+                                    strat.on_model_switched(new_budget, &[]);
+                                }
                             })),
                         );
                         // Keep the runtime's provider projection in sync for the next
@@ -4737,10 +4825,16 @@ fn spawn_runtime_owner_with_optional_agent(
                         runtime.config.context_window = next.context_window;
                         runtime.config.supports_vision = next.supports_vision;
                         runtime.config.chat_options = next.chat_options;
+                        runtime.config.reasoning_history = next.reasoning_history;
+                        runtime.config.thinking_enabled = next.thinking_enabled;
+                        runtime.config.thinking_budget = next.thinking_budget;
+                        runtime.config.thinking_type = next.thinking_type;
+                        runtime.config.thinking_keep = next.thinking_keep;
+                        runtime.config.reasoning_model = next.reasoning_model;
+                        runtime.config.compat = next.compat;
                         runtime.config.timeouts = next.timeouts;
                         runtime.config.first_token_timeout_retries =
                             next.first_token_timeout_retries;
-                        runtime.config.request_timeout = next.request_timeout;
                         let _ = done.send(Ok(requested_at));
                     }
                     Some(CodingRuntimeControl::DeactivateProvider {
@@ -7298,6 +7392,18 @@ fn persist_runtime_undo(
                 NativePersistenceError::from(error)
             }
         })?;
+    jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(
+        &binding.id,
+        &snapshot.messages,
+    );
+    if let Ok(pre_path) = binding.manager.precompact_path(&binding.id) {
+        let arch = binding.manager.artifacts_dir(&binding.id).ok();
+        jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
+            &pre_path,
+            arch.as_deref(),
+            &snapshot.messages,
+        );
+    }
     Ok(Some(sidecars))
 }
 
@@ -7468,6 +7574,7 @@ fn handle_compaction_event(
             bytes_after,
             committed,
             snapshot,
+            metrics: _,
         } => {
             compactions.finished(&trigger);
             let mut outcome = CompactionOutcome::from_kernel(
@@ -7920,6 +8027,7 @@ pub fn noop_agent_handle() -> AgentHandle {
                         bytes_after: 0,
                         committed: false,
                         snapshot: None,
+                        metrics: None,
                     });
                 }
                 AgentCommand::Shutdown => break,
@@ -10529,6 +10637,7 @@ mod tests {
                                     bytes_after: 50,
                                     committed: true,
                                     snapshot: compacted_snapshot.take(),
+                                    metrics: None,
                                 });
                             }
                         }
@@ -10678,6 +10787,7 @@ mod tests {
                 bytes_after: 100,
                 committed: true,
                 snapshot: Some(committed_snapshot.clone()),
+                metrics: None,
             })
             .unwrap();
 
@@ -14390,9 +14500,38 @@ mod tests {
             Message::assistant("y".repeat(40_000), Vec::new()),
             Message::user("active turn"),
         ];
+        let structured_summary = "\
+anchored summary
+## 1. Primary Request & Intent
+- Complete the requested workspace task cleanly
+## 2. Constraints & Preferences
+- Preserve existing behavior
+## 3. All User Messages
+- original task; follow-up
+## 4. Key Technical Concepts
+- Session snapshot compaction
+## 5. Files & Code Sections
+- (none)
+## 6. Errors & Fixes
+- (none)
+## 7. Problem Solving
+- Summarized prior turns accurately
+## 8. Progress
+### Done
+- Finished prior milestone
+## 9. Key Decisions
+- Retain recent turn verbatim
+## 10. Current Work
+- Continuing with active turn
+## 11. Pending Tasks
+- Process active turn request
+## 12. Next Step
+- Respond to the active turn
+## 13. Relevant Files
+- (none)";
         let provider = Arc::new(
             MockProvider::new(vec![vec![
-                StreamEvent::TextDelta("anchored summary".into()),
+                StreamEvent::TextDelta(structured_summary.into()),
                 StreamEvent::Done { truncated: false },
             ]])
             .with_ctx_window(128_000),

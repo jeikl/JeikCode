@@ -163,7 +163,11 @@ import { createPortal, memo } from 'preact/compat';
 import { Markdown } from './Markdown';
 import { ModelSelector } from './ModelSelector';
 import { ModelPerfBadge } from './ModelPerfBadge';
-import { modelPerfStore } from '../lib/modelPerfStore';
+import {
+  consumePreActivationModelPerfEvent,
+  isModelPerfReplayFrame,
+  modelPerfStore,
+} from '../lib/modelPerfStore';
 import { ModeSelector } from './ModeSelector';
 import { getPageZoom } from '../lib/pageZoom';
 import {
@@ -2884,6 +2888,8 @@ export function Chat({
         }
         const isCurrentView = activeIdRef.current === params.loadId;
         if (!isCurrentView) {
+          // 后台会话切走期间同样保持 TTFT/TPS 状态机同步，切回时无需重新拉盘。
+          forwardModelPerfEvent(params.loadId, anchoredFrame);
           // 会话在后台运行时，总线推流实时反哺进会话专属缓存 messageCacheRef。
           applyEventToSessionCache(params.loadId, anchoredFrame);
           if (frameIsTerminal) {
@@ -2905,6 +2911,7 @@ export function Chat({
           sessionGenerationRef.current !== params.loadGeneration &&
           activeIdRef.current !== params.loadId
         ) {
+          forwardModelPerfEvent(params.loadId, anchoredFrame);
           applyEventToSessionCache(params.loadId, anchoredFrame);
           continue;
         }
@@ -2936,6 +2943,7 @@ export function Chat({
           }
         }
         if (activeIdRef.current !== params.loadId) {
+          forwardModelPerfEvent(params.loadId, anchoredFrame);
           applyEventToSessionCache(params.loadId, anchoredFrame);
           // Background cache retry: the anchor assistant row may have just landed.
           retryDeferredSteers(params.loadId);
@@ -3876,8 +3884,10 @@ export function Chat({
           } else if (isSessionInManualStopGuard(loadId)) {
             // 用户刚手动点击了停止或会话刚完成终端结算，后端正在退出期间可能重放残余事件，坚决不能误激活为新轮次！
             return 'skip';
-          } else if (!isWatchTurnActivationEvent(frame.type)) {
-            return 'skip';
+          } else {
+            const perfGate = consumePreActivationModelPerfEvent(loadId, frame);
+            if (perfGate !== null) return perfGate;
+            if (!isWatchTurnActivationEvent(frame.type)) return 'skip';
           }
           activated = true;
           idleWatchFlashDisconnectsRef.current.delete(loadId);
@@ -6410,6 +6420,15 @@ export function Chat({
     return needsReplayDedupFromFrame(frame, attachNeedsDedup);
   }
 
+  function forwardModelPerfEvent(
+    targetSid: string | null | undefined,
+    event: SSEEvent,
+  ) {
+    modelPerfStore.handleEvent(targetSid, event, {
+      replay: isModelPerfReplayFrame(event),
+    });
+  }
+
   function flushPendingText() {
     if (textRafRef.current != null) {
       window.cancelAnimationFrame(textRafRef.current);
@@ -7181,6 +7200,23 @@ export function Chat({
   const activeMainTabId = externalActiveMainTabId ?? internalActiveMainTabId;
   useEffect(() => { timelineFollow.changed(); }, [activeMainTabId, timelineFollow]);
   const setActiveMainTabId = externalSetActiveMainTabId ?? setInternalActiveMainTabId;
+
+  useEffect(() => {
+    const openCommit = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (typeof detail?.hash !== 'string' || !detail.hash.trim() || (detail.cwd != null && typeof detail.cwd !== 'string')) return;
+      const hash = detail.hash.trim();
+      const repoCwd = detail.cwd || cwd || undefined;
+      const id = `commit:${JSON.stringify([repoCwd || '', hash])}`;
+      setDiffTabs((tabs: OpenDiffTab[]) => tabs.some((tab) => tab.id === id) ? tabs : [...tabs, {
+        id, type: 'commit' as const, commitHash: hash, commitShortHash: hash.slice(0, 8), commitCwd: repoCwd,
+        commitMessage: '', filePath: hash, fileName: hash.slice(0, 8), fileStatus: 'C', diffText: '', loading: false,
+      }]);
+      setActiveMainTabId(id);
+    };
+    window.addEventListener('jeikcode:open_commit', openCommit);
+    return () => window.removeEventListener('jeikcode:open_commit', openCommit);
+  }, [cwd, setDiffTabs, setActiveMainTabId]);
 
   const handleOpenFileDiff = async (commit: GitCommitItem, file: GitCommitFile, repoRoot?: string) => {
     const projectRoot = effectiveWorkingDir || cwd || '';
@@ -9734,11 +9770,7 @@ export function Chat({
       ('session_id' in event ? event.session_id : undefined) ??
       activeIdRef.current ??
       sessionId;
-    modelPerfStore.handleEvent(eventSessionId, event, {
-      replay:
-        opts?.requireReplayDedup === true ||
-        (event as { replay?: boolean }).replay === true,
-    });
+    forwardModelPerfEvent(eventSessionId, event);
     if (opts?.targetSid && activeIdRef.current !== opts.targetSid) {
       applyEventToSessionCache(
         opts.targetSid,
