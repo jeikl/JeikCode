@@ -27,6 +27,10 @@ use std::path::PathBuf;
 /// Any other name returns `None`, so callers keep the "undefined variables stay
 /// verbatim" rule (see [`expand`]).
 pub fn lookup(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if name.eq_ignore_ascii_case("JEIKCODE_HOME_WIN") {
+        return jeikcode_home_win();
+    }
     if name.eq_ignore_ascii_case("TMPDIR")
         || name.eq_ignore_ascii_case("TMP")
         || name.eq_ignore_ascii_case("TEMP")
@@ -40,6 +44,20 @@ pub fn lookup(name: &str) -> Option<PathBuf> {
         return home_dir();
     }
     None
+}
+
+/// 以配置存储使用的同一数据目录为准，拒绝无盘符的根路径
+#[cfg(windows)]
+pub(crate) fn jeikcode_home_win() -> Option<PathBuf> {
+    let dir = jeikcode_config::Config::config_dir();
+    let dir = if dir.is_absolute() {
+        dir
+    } else if !dir.has_root() {
+        std::env::current_dir().ok()?.join(dir)
+    } else {
+        return None;
+    };
+    dir.is_absolute().then_some(dir)
 }
 
 /// The process temp dir, GUARANTEED to be in native form on Windows.
@@ -253,6 +271,10 @@ pub fn expand(raw: &str) -> Option<String> {
 /// Windows `TEMP`/`USERPROFILE`), and [`lookup`] covers the names that only exist
 /// inside shell children, so a tool expands exactly what the shell would see.
 fn resolve_var(name: &str) -> Option<String> {
+    #[cfg(windows)]
+    if name.eq_ignore_ascii_case("JEIKCODE_HOME_WIN") {
+        return lookup(name).map(|dir| dir.to_string_lossy().into_owned());
+    }
     if let Some(value) = std::env::var_os(name) {
         if !value.is_empty() {
             return Some(value.to_string_lossy().into_owned());

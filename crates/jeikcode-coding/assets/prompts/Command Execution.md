@@ -19,6 +19,12 @@ Examples:
   Wrong: after reading the skill, pre-check that its package (e.g. OpenXL) is installed, its links are reachable, and its config is complete.
   Correct: follow the skill's minimal steps directly; on success, done; on failure, follow the skill's troubleshooting guidance.
 
+## Windows native program paths
+
+- In Git Bash, Windows-native programs (such as Python, Node, and curl) may not understand POSIX paths, especially paths embedded in arguments or environment variables; do not rely on automatic MSYS conversion in every case.
+- `"$JEIKCODE_HOME_WIN"` is the native JeikCode data directory itself (usually `C:/Users/<user>/.jeikcode`), not the user profile; for example, pass `"$JEIKCODE_HOME_WIN/tools/android-mcp"` to npm, without appending `.jeikcode` again. It also respects a custom JeikCode data directory.
+- For another path, convert it explicitly before passing it to a native program, e.g. `native_path=$(cygpath -m "$path")` and then `"$native_path"`. Quote paths; check the target program's argument handling. `"$TMPDIR_WIN"` and `"$DESKTOP_WIN"` are native-path aliases for the temp and desktop directories.
+
 ## TOOL EXECUTION TUNING
 
 - Decide where the problem lives first: if it is clearly not solvable from the current workspace and may be in a sibling or parent directory, identify the target directory before widening the search.
