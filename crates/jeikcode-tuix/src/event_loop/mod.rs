@@ -21076,7 +21076,9 @@ fn handle_agent_event(
             // Short bash that printed then went silent: process is still live.
             // Keep the inflight pane so later stdout / kill / promote lines
             // land on the same window. add/kill tools have their own rows.
-            if is_shell_tool_name(&name) && output.contains("[bash-await-decision]") {
+            if is_shell_tool_name(&name)
+                && jeikcode_capabilities::tools::bash_runtime::is_await_decision_output(&output)
+            {
                 renderer.flush();
                 return;
             }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { reduceCanvasEvent } from './actions.ts';
+import { subtasksFromTaskArgs, type SubtaskItem } from '../subtasks.ts';
 
 type Row = {
   role: string;
@@ -39,6 +40,42 @@ test('tool typed actions: start, live append, replay replace, finish', () => {
 
   rows = reduceCanvasEvent(rows, { type: 'tool_finished', id: 't1', success: true });
   assert.equal(toolOf(rows, 't1')?.status, 'done');
+});
+
+test('repeated task tool_start never regresses running subtasks to waiting', () => {
+  const args = JSON.stringify({
+    tasks: [
+      { subagent_type: 'explore', description: 'frontend' },
+      { subagent_type: 'explore', description: 'backend' },
+      { subagent_type: 'explore', description: 'tokens' },
+    ],
+  });
+  const running: SubtaskItem[] = subtasksFromTaskArgs(args)!.map((item, index) => ({
+    ...item,
+    model: 'model',
+    activity: index === 1 ? 'reading files' : 'running',
+    outputTokens: index === 1 ? 60398 : 0,
+    status: 'running',
+  }));
+  let rows: Row[] = reduceCanvasEvent([{ role: 'assistant', parts: [], seq: 1 }], {
+    type: 'tool_start',
+    tool: { id: 'task-1', name: 'task', args, status: 'pending', subtasks: running },
+  });
+
+  rows = reduceCanvasEvent(rows, {
+    type: 'tool_start',
+    tool: {
+      id: 'task-1',
+      name: 'task',
+      args,
+      status: 'pending',
+      subtasks: subtasksFromTaskArgs(args),
+    },
+  });
+  const task = toolOf(rows, 'task-1') as { subtasks: SubtaskItem[] };
+  assert.equal(task.subtasks.filter((item) => item.status === 'running').length, 3);
+  assert.equal(task.subtasks[1]!.activity, 'reading files');
+  assert.equal(task.subtasks[1]!.outputTokens, 60398);
 });
 
 test('tool_start on an empty canvas creates an assistant row', () => {

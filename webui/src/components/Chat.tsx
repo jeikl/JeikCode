@@ -233,6 +233,7 @@ import {
 } from '../lib/atMention';
 import {
   finalizeToolsAfterTurn,
+  mergeToolStateIntoDiskRows,
   settleToolRow,
   toolResultStatus,
   withTrailingTodoList,
@@ -3346,7 +3347,12 @@ export function Chat({
       knownRevision > 0 &&
       meta.revision > knownRevision;
     const hasCausalGap = revisionAdvanced || (canvas.length > 0 && !cachedHeadIsContiguous(canvas, diskOffset));
-    const merged = hasCausalGap ? diskTail : mergeAuthoritativeTail(diskTail, canvas, diskOffset);
+    // 子代理进度是临时状态；即使 revision 跃迁需要丢弃旧正文，也要按稳定工具调用 ID
+    // 保留仍有效的运行状态，避免权威切片把面板重置回等待态。
+    const diskWithLiveToolState = mergeToolStateIntoDiskRows(diskTail, canvas);
+    const merged = hasCausalGap
+      ? diskWithLiveToolState
+      : mergeAuthoritativeTail(diskWithLiveToolState, canvas, diskOffset);
     // 保全本地尚未在磁盘落盘的系统命令通知（如 /compact 本地回退或尚在当前窗口的实时通知）：
     // 按锚点归位，历史窗口外的旧通知绝不追加到对话结尾。
     const unpersistedLocalNotices = filterUnpersistedLocalNotices(canvas, diskTail);

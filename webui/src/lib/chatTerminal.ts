@@ -12,6 +12,13 @@ export interface ChatDoneTerminal {
   message?: string;
 }
 
+/** 用户主动取消的线协议终态；各前端状态机必须共用同一判定。 */
+export function isCancelledChatStopReason(stopReason: string | undefined): boolean {
+  return stopReason === 'cancelled'
+    || stopReason === 'manual_stop'
+    || stopReason === 'interrupted_by_user';
+}
+
 export type ChatDoneDisposition =
   | { kind: 'completed'; discardQueued: false }
   /** 用户主动取消（停止按钮 / 立即发送交接 / 撞上回合边界的转向）：收尾但不报异常。 */
@@ -40,11 +47,7 @@ export function classifyChatDone(terminal: ChatDoneTerminal): ChatDoneDispositio
 
   const message = terminal.message?.trim();
   const detail = message || terminal.stopReason || 'unknown_terminal';
-  if (
-    terminal.stopReason === 'cancelled'
-    || terminal.stopReason === 'manual_stop'
-    || terminal.stopReason === 'interrupted_by_user'
-  ) {
+  if (isCancelledChatStopReason(terminal.stopReason)) {
     return { kind: 'cancelled', discardQueued: true, detail };
   }
   return { kind: 'incomplete', discardQueued: true, detail };
@@ -60,8 +63,9 @@ export function createLiveLifecycleState(): LiveLifecycleState {
 }
 
 import { spliceAuthoritativeDiskTail } from './sessionProjection.ts';
+import { mergeToolStateIntoDiskRows, type ToolRow } from './toolRows.ts';
 
-type TailPart = { kind: string; text?: string };
+type TailPart = { kind: string; text?: string; tool?: ToolRow };
 type TailMessage = { role: string; parts: TailPart[]; images?: unknown[]; id?: string; clientInputId?: string };
 
 function tailPlain(message: TailMessage | undefined): string {
@@ -242,6 +246,9 @@ export function mergeDiskWithUnpersistedTail<T extends TailMessage>(
 
   const openTail =
     transcriptHasOpenUserTurn(canvas) || transcriptHasInFlightAssistant(canvas);
+  // Tool progress is ephemeral. Even a settled disk slice must not erase a
+  // running child before its authoritative result reaches the transcript.
+  disk = mergeToolStateIntoDiskRows(disk, canvas);
   if (!openTail && opts?.diskCoversTail !== false) return disk;
 
   const byIdentity = unpersistedTailStart(canvas, coverage);

@@ -699,6 +699,14 @@ impl Tool for TaskTool {
         }
     }
 
+    fn parallel_safe(&self, args: &str) -> bool {
+        // 只读子代理有自己的独立批次锁，可以与同批只读工具重叠。
+        // 一旦包含 worker（或参数无法通过 execute 的同一修复解析），仍持独占写锁。
+        parse_task_args(args).is_ok_and(|parsed| {
+            !parsed.tasks.is_empty() && parsed.tasks.iter().all(|task| !task.is_worker())
+        })
+    }
+
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let parsed: Args = match parse_task_args(args) {
             Ok(a) => a,
@@ -2275,6 +2283,23 @@ mod tests {
         let explore = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"explore"}]}"#;
         assert!(matches!(t.risk(worker), RiskLevel::Risky));
         assert!(matches!(t.risk(explore), RiskLevel::Safe));
+    }
+
+    #[test]
+    fn only_all_explore_dispatches_share_the_read_only_tool_lane() {
+        let t = dummy();
+        let explore = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"explore"}]}"#;
+        let two_explore = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"explore"},{"description":"y","prompt":"q","subagent_type":"explore"}]}"#;
+        let default_explore = r#"{"tasks":[{"description":"x","prompt":"p"}]}"#;
+        let worker = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"worker","scope":["src/**"]}]}"#;
+        let mixed = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"explore"},{"description":"y","prompt":"q","subagent_type":"worker","scope":["src/**"]}]}"#;
+        assert!(t.parallel_safe(explore));
+        assert!(t.parallel_safe(two_explore));
+        assert!(t.parallel_safe(default_explore));
+        assert!(!t.parallel_safe(worker));
+        assert!(!t.parallel_safe(mixed));
+        assert!(!t.parallel_safe(r#"{"tasks":[]}"#));
+        assert!(!t.parallel_safe("not json"));
     }
 
     #[tokio::test]
