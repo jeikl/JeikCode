@@ -130,6 +130,7 @@ struct ModelPerfAccumulator {
     saw_sealed_reasoning: bool,
     saw_tool_output: bool,
     chunks_reset: bool,
+    chunks_in_epoch: usize,
     reasoning_cjk_chars: u64,
     reasoning_other_chars: u64,
     answer_cjk_chars: u64,
@@ -246,6 +247,7 @@ impl ModelPerfAccumulator {
                     && gap >= MODEL_PERF_PHASE_SWITCH_GAP);
             if gap >= MODEL_PERF_PAUSE_RESET_GAP || phase_switch_gap {
                 self.chunks.clear();
+                self.chunks_in_epoch = 0;
                 if self.last_emit.is_some() {
                     self.chunks_reset = true;
                 }
@@ -253,6 +255,7 @@ impl ModelPerfAccumulator {
         }
         self.last_chunk_channel = Some(channel);
         self.chunks.push_back((now, cjk, other));
+        self.chunks_in_epoch = self.chunks_in_epoch.saturating_add(1);
         self.last_output_at = Some(now);
         self.trim(now);
     }
@@ -318,10 +321,10 @@ impl ModelPerfAccumulator {
         }
         let cutoff = now.checked_sub(MODEL_PERF_WINDOW).unwrap_or(now);
         let mut iter = self.chunks.iter().filter(|(at, _, _)| *at >= cutoff);
-        let (first_at, _, _) = *iter.next()?;
+        let (first_at, first_cjk, first_other) = *iter.next()?;
         let mut last_at = first_at;
-        let mut cjk = 0u64;
-        let mut other = 0u64;
+        let mut cjk = first_cjk;
+        let mut other = first_other;
         let mut count_after_first = 0usize;
         for (at, chunk_cjk, chunk_other) in iter {
             last_at = *at;
@@ -335,8 +338,13 @@ impl ModelPerfAccumulator {
             return None;
         }
         // 只用窗口内首末 chunk 的真实跨度计算，严禁拿全局 flow_window_ms 当分母。
-        // 首 chunk 仅作区间左边界，不计入其到来前未知耗时产出的 token；<200ms 窗口需足够分片数，
+        // 仅在整个 epoch 的首个输出事件处排除未知的首 token 耗时；滑窗已经跨过该事件后，
+        // 窗口内的首个 chunk 必须正常计入，否则每次滑动都会重复少算一包。<200ms 窗口需足够分片数，
         // 中途清窗重入需更长稳定期，防止两包微粘包打出 300+/400+/2000 瞬间假峰值。
+        if count_after_first + 1 == self.chunks_in_epoch {
+            cjk = cjk.saturating_sub(first_cjk);
+            other = other.saturating_sub(first_other);
+        }
         let span = last_at.saturating_duration_since(first_at);
         let min_span = if self.chunks_reset {
             MODEL_PERF_POST_RESET_LIVE_SPAN
@@ -1716,7 +1724,8 @@ pub struct Agent {
     session_id: Option<Arc<str>>,
     /// Injectable monotonic clock for the turn `elapsed_ms` sidecar — the kernel's one
     /// TIME-determinism seam (default [`SystemClock`]; a `FixedClock` makes a run's
-    /// snapshots byte-reproducible for eval/replay). See [`crate::clock`].
+    /// snapshots byte-reproducible for eval/replay). TTFT/TPS use Tokio's monotonic
+    /// clock directly and are intentionally unaffected. See [`crate::clock`].
     clock: Arc<dyn Clock>,
     /// When `true`, a cancelled turn PRESERVES its partial assistant/tool work in
     /// history (backfilled to stay API-valid) instead of rolling back. Default
@@ -4249,7 +4258,8 @@ impl RunningAgent {
             self.hooks
                 .on_request(&messages, &defs, &request_options, &turn_ctx)
                 .await;
-            let open_started_at = self.clock.now_millis();
+            // TTFT 使用独立单调时钟，避免可注入的毫秒时钟截断或回拨影响首 Token 延迟。
+            let open_started_at = tokio::time::Instant::now();
             self.rt.emit(AgentEvent::ModelRequestStarted { request_id });
             // A failed OPEN cleanly fails the turn — no bogus assistant message,
             // no empty-success illusion. The session-level `chat_options` (the
@@ -5030,10 +5040,12 @@ impl RunningAgent {
                         None => break,
                     },
                 };
+                let now = tokio::time::Instant::now();
                 if stream_has_answer_content(&ev) && ttft_ms.is_none() {
-                    let measured = self.clock.now_millis().saturating_sub(open_started_at);
+                    let measured =
+                        now.saturating_duration_since(open_started_at).as_millis() as u64;
                     ttft_ms = Some(measured);
-                    model_perf.start_first_token(tokio::time::Instant::now());
+                    model_perf.start_first_token(now);
                     model_perf.set_ttft_ms(measured);
                     self.rt.emit(AgentEvent::ModelFirstToken {
                         request_id,
@@ -5042,7 +5054,6 @@ impl RunningAgent {
                     });
                 }
                 if ttft_ms.is_some() {
-                    let now = tokio::time::Instant::now();
                     match &ev {
                         StreamEvent::TextDelta(text) => model_perf.push_text(text, now),
                         StreamEvent::Reasoning(text) => model_perf.push_reasoning(text, now),
@@ -7531,7 +7542,8 @@ impl AgentBuilder {
     }
     /// Inject a custom [`Clock`] — e.g. a [`FixedClock`](crate::clock::FixedClock) so the
     /// turn `elapsed_ms` sidecar (and thus snapshots) is reproducible for eval/replay.
-    /// The default is [`SystemClock`]. Nothing else in the kernel reads time.
+    /// The default is [`SystemClock`]. Only turn `elapsed_ms` reads this clock;
+    /// TTFT/TPS use Tokio's monotonic clock directly.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -8571,6 +8583,28 @@ mod partial_stream_persistence_tests {
         assert!(
             (resumed - 120.0).abs() < 5.0,
             "resumed steady stream should read ~120 tok/s, got {resumed}"
+        );
+    }
+
+    #[test]
+    fn model_perf_live_tps_counts_the_first_chunk_after_window_slides() {
+        let start = tokio::time::Instant::now();
+        let mut perf = ModelPerfAccumulator::default();
+        perf.start_first_token(start);
+        for step in 0..=7u64 {
+            perf.push_text(
+                "1234567890123456",
+                start + std::time::Duration::from_millis(step * 500),
+            );
+        }
+
+        let now = start + std::time::Duration::from_millis(3_500);
+        let tps = perf
+            .current_tps(now)
+            .expect("sliding window should retain enough samples");
+        assert!(
+            (tps - 28.0 / 3.0).abs() < 0.1,
+            "the first chunk inside an already-slid window must count, got {tps}"
         );
     }
 
