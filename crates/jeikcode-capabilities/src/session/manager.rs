@@ -3762,7 +3762,7 @@ struct CachedCatalog {
     checked_at: std::time::Instant,
 }
 
-const CATALOG_DISK_VERSION: u32 = 2;
+const CATALOG_DISK_VERSION: u32 = 3;
 
 /// On-disk snapshot of the same scan. It is only reused when the cheap
 /// `catalog_signature` still matches and the schema version matches, so
@@ -4065,6 +4065,7 @@ fn session_auxiliary_artifact(name: &str) -> bool {
         ".images.json",
         ".bashkw.json",
         ".pending_permission.json",
+        ".precompact.json",
     ];
     AUXILIARY_SUFFIXES
         .iter()
@@ -7245,6 +7246,7 @@ mod tests {
             format!("{id}.images.json"),
             format!("{id}.bashkw.json"),
             format!("{id}.pending_permission.json"),
+            format!("{id}.precompact.json"),
         ] {
             std::fs::write(bucket.join(name), b"{}").unwrap();
         }
@@ -7268,30 +7270,46 @@ mod tests {
         std::fs::write(&trace, b"{}").unwrap();
 
         let sig = catalog_signature(root.path());
-        let stale_legacy_cache = serde_json::json!({
-            "sig": sig,
-            "scan": {
-                "entries": [],
-                "diagnostics": [{
-                    "project_bucket": null,
-                    "path": root.path().join(".catalog-index.json"),
-                    "kind": "InvalidId",
-                    "message": "stale false positive"
-                }]
-            }
-        });
-        std::fs::write(
-            catalog_index_path(root.path()),
-            serde_json::to_vec(&stale_legacy_cache).unwrap(),
-        )
-        .unwrap();
+        for stale_payload in [
+            serde_json::json!({
+                "sig": sig,
+                "scan": {
+                    "entries": [],
+                    "diagnostics": [{
+                        "project_bucket": null,
+                        "path": root.path().join(".catalog-index.json"),
+                        "kind": "InvalidId",
+                        "message": "stale false positive"
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "version": 2,
+                "sig": sig,
+                "scan": {
+                    "entries": [],
+                    "diagnostics": [{
+                        "project_bucket": "0123456789abcdef",
+                        "path": bucket.join("bae75c33-b339-49cd-9e0a-f8dd3ea881a6.precompact.json"),
+                        "kind": "Corrupt",
+                        "message": "corrupt legacy session: missing field `id`"
+                    }]
+                }
+            }),
+        ] {
+            std::fs::write(
+                catalog_index_path(root.path()),
+                serde_json::to_vec(&stale_payload).unwrap(),
+            )
+            .unwrap();
 
-        let scan = SessionManager::scan_catalog(root.path());
-        assert!(
-            scan.diagnostics.is_empty(),
-            "unversioned legacy disk catalog cache must not replay stale diagnostics: {:?}",
-            scan.diagnostics
-        );
+            let scan = SessionManager::scan_catalog(root.path());
+            assert!(
+                scan.diagnostics.is_empty(),
+                "stale disk catalog cache must not replay obsolete diagnostics: {:?}",
+                scan.diagnostics
+            );
+        }
     }
 
     #[test]

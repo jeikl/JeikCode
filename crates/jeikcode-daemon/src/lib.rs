@@ -5416,7 +5416,7 @@ pub(crate) enum GlobalWireEvent {
     DesktopSettingsChanged {
         settings: crate::api_config::DesktopSettingsPayload,
     },
-    /// 上下文与压缩 5 项设置保存后跨实例实时广播同步。
+    /// 上下文与压缩 6 项设置保存后跨实例实时广播同步。
     #[serde(rename = "context_settings")]
     ContextSettingsChanged {
         settings: jeikcode_config::config::ContextCompactionSettings,

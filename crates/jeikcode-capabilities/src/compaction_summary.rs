@@ -304,18 +304,20 @@ pub(super) fn plan_giant_turn_step_split(
         return None;
     }
 
-    // 锁定四锚点前三项文字原文（第 4 项为归档 .pin，在 apply_plan/archive_span 落盘）。
+    // 锁定四锚点前三项文字原文（第 4 项为归档 .pin，在 apply_plan/archive_span 落盘），
+    // 剥离运行时注入的 `<system-reminder>` 与 `[jeikcode-steer]` 调度八股文，避免锚点冗余膨胀。
     let preserved_turn_prompt = msgs
         .get(active_start)
-        .map(|m| m.text.trim().to_string())
+        .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "(empty turn prompt)".to_string());
 
     let steer_start = (active_start + 1).min(drain_to);
     let preserved_steers: Vec<String> = msgs[steer_start..drain_to]
         .iter()
-        .filter(|m| m.role == Role::User && m.is_steer && !m.text.trim().is_empty())
-        .map(|m| m.text.trim().to_string())
+        .filter(|m| m.role == Role::User && m.is_steer)
+        .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
+        .filter(|t| !t.is_empty())
         .collect();
 
     // 采集在 `[floor..drain_to)` 区间内对本轮活跃编辑文件所做的最新 read 原文摘录。
@@ -514,11 +516,21 @@ fn sanitize_cold_natural_messages(span: &[Message]) -> (Option<String>, Vec<Mess
             continue;
         }
         let mut cloned = m.clone();
+        let had_images = !cloned.images.is_empty();
         cloned.images.clear();
         cloned.reasoning = None;
         cloned.reasoning_provider = None;
         cloned.reasoning_blocks.clear();
-        if cloned.role == Role::Tool && cloned.text.chars().count() > 2_400 {
+        if cloned.role == Role::User && !cloned.synthetic {
+            let cleaned = crate::reminder::strip_compaction_user_boilerplate(&cloned.text);
+            cloned.text = if !cleaned.is_empty() {
+                cleaned
+            } else if had_images {
+                "(user attached image(s))".to_string()
+            } else {
+                "(empty user message)".to_string()
+            };
+        } else if cloned.role == Role::Tool && cloned.text.chars().count() > 2_400 {
             // 冷态初版适度控制单条巨量工具正文，保留首尾上下文。
             let head: String = cloned.text.chars().take(1_600).collect();
             let total_chars = cloned.text.chars().count();
@@ -791,25 +803,40 @@ pub(super) fn append_runtime_work_sections(
     out
 }
 
-/// 为完整锚定摘要补上 `ANCHOR_SENTINEL`、`SUMMARY_FRAMING`（已内置 recall 引导）、巨型单轮锁死前置块与 `artifact://` 尾指针。
+/// 压缩后代码层去重检测：清理正文中可能回吐的归档恢复引导，并在尾部 `\n\n` 至多追加一次规范归档引导。
+pub(super) fn attach_archive_pointer_deduped(out: &mut String, pointer: Option<&str>) {
+    let Some(ptr) = pointer.map(str::trim).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    if out.contains(crate::compaction::ARCHIVE_POINTER_PREFIX)
+        || out.contains(crate::compaction::ARCHIVE_RECOVERY_GUIDANCE_PREFIX)
+    {
+        return;
+    }
+    let has_body_above = !out.ends_with(&format!("{SUMMARY_FRAMING}\n"));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if has_body_above {
+        out.push('\n');
+    }
+    out.push_str(ptr);
+}
+
+/// 为完整锚定摘要补上 `ANCHOR_SENTINEL`、`SUMMARY_FRAMING`（已内置 recall 引导）、巨型单轮锁死前置块与去重后的 `artifact://` 恢复引导尾块。
 pub(super) fn assemble_anchored_summary(
     raw_body: &str,
     pointer: Option<&str>,
     giant_prefix: Option<&str>,
 ) -> String {
+    let clean_body = crate::compaction::strip_embedded_archive_guidance(raw_body);
     let mut out = format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n");
     if let Some(gp) = giant_prefix.map(str::trim).filter(|g| !g.is_empty()) {
         out.push_str(gp);
         out.push('\n');
     }
-    out.push_str(raw_body);
-    if let Some(ptr) = pointer {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push('\n');
-        out.push_str(ptr);
-    }
+    out.push_str(&clean_body);
+    attach_archive_pointer_deduped(&mut out, pointer);
     let mut max_end = out.len().min(MAX_SUMMARY_BYTES);
     while !out.is_char_boundary(max_end) {
         max_end -= 1;
@@ -1284,17 +1311,12 @@ pub(super) async fn execute_legacy_direct_summary(
         &raw,
         MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2),
     );
-    if body.is_empty() {
+    let clean_body = crate::compaction::strip_embedded_archive_guidance(&body);
+    if clean_body.is_empty() {
         return pointer.as_deref().map(pointer_only_summary);
     }
-    let mut summary = format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n{body}");
-    if let Some(ref ptr) = pointer {
-        if !summary.ends_with('\n') {
-            summary.push('\n');
-        }
-        summary.push('\n');
-        summary.push_str(ptr);
-    }
+    let mut summary = format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n{clean_body}");
+    attach_archive_pointer_deduped(&mut summary, pointer.as_deref());
     let mut end = summary.len().min(MAX_SUMMARY_BYTES);
     while !summary.is_char_boundary(end) {
         end -= 1;

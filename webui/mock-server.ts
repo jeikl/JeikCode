@@ -2174,6 +2174,15 @@ export function mockApiPlugin(): Plugin {
               } else if (next.precompact_max_threshold < next.compact_threshold) {
                 next.precompact_max_threshold = next.compact_threshold;
               }
+              if (
+                typeof body?.precompact_max_wait_secs === 'number' &&
+                Number.isFinite(body.precompact_max_wait_secs)
+              ) {
+                next.precompact_max_wait_secs = Math.min(
+                  180,
+                  Math.max(0, Math.round(body.precompact_max_wait_secs)),
+                );
+              }
               if (typeof body?.fresh_keep_ratio === 'number' && Number.isFinite(body.fresh_keep_ratio)) {
                 const maxFresh = Math.min(0.5, Number(Math.max(0.1, next.compact_threshold - 0.1).toFixed(2)));
                 next.fresh_keep_ratio = Math.min(maxFresh, Math.max(0, Number(body.fresh_keep_ratio.toFixed(2))));

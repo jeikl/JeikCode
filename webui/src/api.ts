@@ -2516,6 +2516,8 @@ export interface ContextCompactionSettings {
   precompact_lead_tokens: number;
   /** 预压缩期间的最大压缩水位（不小于标准压缩水位，上限 0.99，默认 0.95）。 */
   precompact_max_threshold: number;
+  /** 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，0 ~ 180，默认 10）。 */
+  precompact_max_wait_secs: number;
   /** 新鲜会话保底比例（0.00 ~ 0.50，默认 0.25；最新完整轮次无条件保留，不足则往前取至首个累计比例 >= 设定值的轮次）。 */
   fresh_keep_ratio: number;
 }
@@ -2527,6 +2529,7 @@ export const DEFAULT_CONTEXT_COMPACTION_SETTINGS: ContextCompactionSettings = {
   compact_threshold: 0.88,
   precompact_lead_tokens: 45_000,
   precompact_max_threshold: 0.95,
+  precompact_max_wait_secs: 10,
   fresh_keep_ratio: 0.25,
 };
 
@@ -2545,6 +2548,10 @@ function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSett
       ? Number(obj.precompact_max_threshold.toFixed(2))
       : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_threshold;
   const precompactMaxThreshold = Math.min(0.99, Math.max(compactThreshold, rawMaxThreshold));
+  const precompactMaxWaitSecs =
+    typeof obj.precompact_max_wait_secs === 'number' && Number.isFinite(obj.precompact_max_wait_secs)
+      ? Math.min(180, Math.max(0, Math.round(obj.precompact_max_wait_secs)))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_wait_secs;
   const maxFreshRatio = Math.min(0.5, Number(Math.max(0.1, compactThreshold - 0.1).toFixed(2)));
   const freshKeepRatio =
     typeof obj.fresh_keep_ratio === 'number' && Number.isFinite(obj.fresh_keep_ratio)
@@ -2558,6 +2565,7 @@ function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSett
     compact_threshold: compactThreshold,
     precompact_lead_tokens: precompactLeadTokens,
     precompact_max_threshold: precompactMaxThreshold,
+    precompact_max_wait_secs: precompactMaxWaitSecs,
     fresh_keep_ratio: freshKeepRatio,
   };
 }

@@ -96,6 +96,9 @@ pub struct CodingConfig {
     /// 预压缩期间的最大压缩水位（默认 0.95，范围 `[compact_threshold, 0.99]`，仅 `precompute` 生效）。
     #[serde(default = "default_precompact_max_threshold")]
     pub precompact_max_threshold: f64,
+    /// 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，默认 10，范围 `0~180`，仅 `precompute` 生效）。
+    #[serde(default = "default_precompact_max_wait_secs")]
+    pub precompact_max_wait_secs: u32,
     /// 新鲜会话保底比例（默认 0.25，范围 `0.00～0.50` 且不高于 `max(0.10, compact_threshold - 0.10)`）。
     #[serde(default = "default_fresh_keep_ratio")]
     pub fresh_keep_ratio: f64,
@@ -121,7 +124,7 @@ impl CompactionStrategyMode {
     }
 }
 
-/// 前端「上下文与压缩」模块的 5 项规范化设置契约（与 `webui/src/api.ts` 一一对应）。
+/// 前端「上下文与压缩」模块的 6 项规范化设置契约（与 `webui/src/api.ts` 一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextCompactionSettings {
@@ -129,6 +132,7 @@ pub struct ContextCompactionSettings {
     pub compact_threshold: f64,
     pub precompact_lead_tokens: u32,
     pub precompact_max_threshold: f64,
+    pub precompact_max_wait_secs: u32,
     pub fresh_keep_ratio: f64,
 }
 
@@ -139,13 +143,14 @@ impl Default for ContextCompactionSettings {
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
             precompact_lead_tokens: DEFAULT_PRECOMPACT_LEAD_TOKENS,
             precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
+            precompact_max_wait_secs: DEFAULT_PRECOMPACT_MAX_WAIT_SECS,
             fresh_keep_ratio: DEFAULT_FRESH_KEEP_RATIO,
         }
     }
 }
 
 impl ContextCompactionSettings {
-    /// 按前端与白皮书约束规范化全部 5 项字段，确保水位、提前量与保底比例永不冲突。
+    /// 按前端与白皮书约束规范化全部 6 项字段，确保水位、提前量、超时与保底比例永不冲突。
     pub fn normalized(self) -> Self {
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
         let compact_threshold = if self.compact_threshold.is_finite() {
@@ -167,6 +172,9 @@ impl ContextCompactionSettings {
         let precompact_max_threshold = raw_max
             .max(compact_threshold)
             .min(MAX_PRECOMPACT_MAX_THRESHOLD);
+        let precompact_max_wait_secs = self
+            .precompact_max_wait_secs
+            .min(MAX_PRECOMPACT_MAX_WAIT_SECS);
         let max_fresh = round2((compact_threshold - 0.10).max(0.10)).min(MAX_FRESH_KEEP_RATIO);
         let fresh_keep_ratio = if self.fresh_keep_ratio.is_finite() {
             round2(self.fresh_keep_ratio).clamp(0.0, max_fresh)
@@ -178,25 +186,27 @@ impl ContextCompactionSettings {
             compact_threshold,
             precompact_lead_tokens,
             precompact_max_threshold,
+            precompact_max_wait_secs,
             fresh_keep_ratio,
         }
     }
 }
 
 impl CodingConfig {
-    /// 导出规范化后的 5 项「上下文与压缩」前端配置快照。
+    /// 导出规范化后的 6 项「上下文与压缩」前端配置快照。
     pub fn context_compaction_settings(&self) -> ContextCompactionSettings {
         ContextCompactionSettings {
             compaction_strategy: self.compaction_strategy,
             compact_threshold: self.compact_threshold,
             precompact_lead_tokens: self.precompact_lead_tokens,
             precompact_max_threshold: self.precompact_max_threshold,
+            precompact_max_wait_secs: self.precompact_max_wait_secs,
             fresh_keep_ratio: self.fresh_keep_ratio,
         }
         .normalized()
     }
 
-    /// 将前端保存的 5 项设置写回 `[coding]`，并清理历史遗留的 `compact_max_tokens`。
+    /// 将前端保存的 6 项设置写回 `[coding]`，并清理历史遗留的 `compact_max_tokens`。
     pub fn apply_context_compaction_settings(
         &mut self,
         settings: ContextCompactionSettings,
@@ -206,6 +216,7 @@ impl CodingConfig {
         self.compact_threshold = norm.compact_threshold;
         self.precompact_lead_tokens = norm.precompact_lead_tokens;
         self.precompact_max_threshold = norm.precompact_max_threshold;
+        self.precompact_max_wait_secs = norm.precompact_max_wait_secs;
         self.fresh_keep_ratio = norm.fresh_keep_ratio;
         self.compact_max_tokens = None;
         norm
@@ -587,6 +598,8 @@ pub const MIN_PRECOMPACT_LEAD_TOKENS: u32 = 5_000;
 pub const MAX_PRECOMPACT_LEAD_TOKENS: u32 = 200_000;
 pub const DEFAULT_PRECOMPACT_MAX_THRESHOLD: f64 = 0.95;
 pub const MAX_PRECOMPACT_MAX_THRESHOLD: f64 = 0.99;
+pub const DEFAULT_PRECOMPACT_MAX_WAIT_SECS: u32 = 10;
+pub const MAX_PRECOMPACT_MAX_WAIT_SECS: u32 = 180;
 pub const DEFAULT_FRESH_KEEP_RATIO: f64 = 0.25;
 pub const MAX_FRESH_KEEP_RATIO: f64 = 0.50;
 
@@ -600,6 +613,10 @@ fn default_precompact_lead_tokens() -> u32 {
 
 fn default_precompact_max_threshold() -> f64 {
     DEFAULT_PRECOMPACT_MAX_THRESHOLD
+}
+
+fn default_precompact_max_wait_secs() -> u32 {
+    DEFAULT_PRECOMPACT_MAX_WAIT_SECS
 }
 
 fn default_fresh_keep_ratio() -> f64 {
@@ -649,6 +666,7 @@ impl Default for CodingConfig {
             compaction_strategy: CompactionStrategyMode::Precompute,
             precompact_lead_tokens: DEFAULT_PRECOMPACT_LEAD_TOKENS,
             precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
+            precompact_max_wait_secs: DEFAULT_PRECOMPACT_MAX_WAIT_SECS,
             fresh_keep_ratio: DEFAULT_FRESH_KEEP_RATIO,
         }
     }
@@ -4310,6 +4328,7 @@ context_window = 131072
             compact_threshold: 0.50,
             precompact_lead_tokens: 1_000_000,
             precompact_max_threshold: 0.40,
+            precompact_max_wait_secs: 999,
             fresh_keep_ratio: 0.48,
         }
         .normalized();
@@ -4318,6 +4337,10 @@ context_window = 131072
         assert_eq!(clamped.precompact_lead_tokens, MAX_PRECOMPACT_LEAD_TOKENS);
         // max_threshold 不得低于 compact_threshold
         assert!((clamped.precompact_max_threshold - 0.50).abs() < 1e-6);
+        assert_eq!(
+            clamped.precompact_max_wait_secs,
+            MAX_PRECOMPACT_MAX_WAIT_SECS
+        );
         // fresh_keep_ratio 上限受 min(0.50, max(0.10, compact_threshold - 0.10)) 约束 = 0.40
         assert!((clamped.fresh_keep_ratio - 0.40).abs() < 1e-6);
 
@@ -4327,7 +4350,7 @@ context_window = 131072
         let parsed: Config = toml::from_str(&serialized).expect("deserialize");
         assert_eq!(parsed.coding.context_compaction_settings(), clamped);
 
-        // 历史遗留 compact_max_tokens 兼容解析但不覆盖新 5 项契约。
+        // 历史遗留 compact_max_tokens 兼容解析但不覆盖新 6 项契约。
         let legacy: Config =
             toml::from_str("[coding]\ncompact_max_tokens = 12345\n").expect("parse legacy");
         assert_eq!(legacy.coding.compact_max_tokens, Some(12345));

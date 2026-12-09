@@ -329,6 +329,7 @@ export class MockSettingsStore {
     compact_threshold: 0.88,
     precompact_lead_tokens: 45_000,
     precompact_max_threshold: 0.95,
+    precompact_max_wait_secs: 10,
     fresh_keep_ratio: 0.25,
   };
 

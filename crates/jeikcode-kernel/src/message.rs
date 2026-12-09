@@ -1717,7 +1717,7 @@ impl CompactionStrategyKind {
     }
 }
 
-/// 运行期「上下文与压缩」5 项配置快照（前后端热更新共享真源）。
+/// 运行期「上下文与压缩」6 项配置快照（前后端热更新共享真源）。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextCompactionRuntimeConfig {
@@ -1725,6 +1725,8 @@ pub struct ContextCompactionRuntimeConfig {
     pub compact_threshold: f32,
     pub precompact_lead_tokens: u32,
     pub precompact_max_threshold: f32,
+    /// 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，默认 10s，范围 0~180s）。
+    pub precompact_max_wait_secs: u32,
     pub fresh_keep_ratio: f32,
 }
 
@@ -1737,13 +1739,14 @@ impl Default for ContextCompactionRuntimeConfig {
             compact_threshold: 0.88,
             precompact_lead_tokens: 45_000,
             precompact_max_threshold: 0.95,
+            precompact_max_wait_secs: 10,
             fresh_keep_ratio: 0.25,
         }
     }
 }
 
 impl ContextCompactionRuntimeConfig {
-    /// 规范化运行期配置，保证水位、提前量与新鲜保底比例严格落在安全区间内。
+    /// 规范化运行期配置，保证水位、提前量、超时与新鲜保底比例严格落在安全区间内。
     pub fn normalized(self) -> Self {
         let round2 = |v: f32| ((v as f64) * 100.0).round() as f32 / 100.0;
         let compact_threshold = if self.compact_threshold.is_finite() {
@@ -1758,6 +1761,7 @@ impl ContextCompactionRuntimeConfig {
             0.95
         };
         let precompact_max_threshold = raw_max.max(compact_threshold).min(0.99);
+        let precompact_max_wait_secs = self.precompact_max_wait_secs.min(180);
         let max_fresh = round2((compact_threshold - 0.10).max(0.10)).min(0.50);
         let fresh_keep_ratio = if self.fresh_keep_ratio.is_finite() {
             round2(self.fresh_keep_ratio).clamp(0.0, max_fresh)
@@ -1769,6 +1773,7 @@ impl ContextCompactionRuntimeConfig {
             compact_threshold,
             precompact_lead_tokens,
             precompact_max_threshold,
+            precompact_max_wait_secs,
             fresh_keep_ratio,
         }
     }

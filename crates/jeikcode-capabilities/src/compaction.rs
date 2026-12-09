@@ -1546,23 +1546,75 @@ impl OverflowCompaction {
     }
 }
 
-/// Pointer appended to a compaction summary. Uses the SAME `artifact://` recovery syntax
-/// the stub/artifact middleware already teaches the model.
+pub(super) const ARCHIVE_POINTER_PREFIX: &str = "[Verbatim archive] artifact=";
+pub(super) const ARCHIVE_RECOVERY_GUIDANCE_PREFIX: &str =
+    "Prior context has been compressed into the summary above and includes verbatim archive artifact=";
+const LEGACY_ARCHIVE_RECOVERY_PREFIX: &str =
+    "Recover exact code, error strings, or full tool output with:";
+
+/// Pointer and English post-compaction recovery guidance appended to a compaction summary.
+/// Uses the SAME `artifact://` recovery syntax the stub/artifact middleware already teaches the model.
 fn archive_pointer(id: &str) -> String {
     format!(
-        "[Verbatim archive] artifact={id}\n\
-         Recover exact code, error strings, or full tool output with:\n\
-         - read(path=\"artifact://{id}\", keyword=\"<term>\")\n\
-         - read(path=\"artifact://{id}\", offset=<line>, limit=<lines>)"
+        "{ARCHIVE_POINTER_PREFIX}{id}\n\
+         {ARCHIVE_RECOVERY_GUIDANCE_PREFIX}{id}. \
+         If you need to re-verify code details or line numbers from before compaction, \
+         use read(path=\"artifact://{id}\", keyword=\"<symbol>\") (or read(path=\"artifact://{id}\", offset=<line>, limit=<lines>)) to inspect the archive of previously read content, \
+         or read targeted regions around the key line numbers, keywords, or symbols referenced in the summary. \
+         Only re-read full source files if the compacted summary and archive genuinely lack the essential information you need."
     )
+}
+
+fn is_archive_guidance_start(trimmed: &str) -> bool {
+    let candidate = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim_start();
+    candidate.starts_with(ARCHIVE_POINTER_PREFIX)
+        || candidate == "[Verbatim archive]"
+        || candidate.starts_with(ARCHIVE_RECOVERY_GUIDANCE_PREFIX)
+        || candidate == LEGACY_ARCHIVE_RECOVERY_PREFIX
+}
+
+/// 剥离摘要正文或旧锚点中可能被模型回吐的归档指针与英文恢复引导段落，保证压后结果与 UPDATE 基础锚点不重复。
+pub(super) fn strip_embedded_archive_guidance(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut skipping_block = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if is_archive_guidance_start(trimmed) {
+            skipping_block = true;
+            continue;
+        }
+        if skipping_block {
+            if trimmed.is_empty()
+                || trimmed.starts_with("## ")
+                || trimmed.starts_with("### ")
+                || trimmed.starts_with('<')
+            {
+                skipping_block = false;
+            } else {
+                continue;
+            }
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim_end().to_string()
 }
 
 /// Strip a previous summary's archive pointer (the new summary carries THIS drain's id).
 fn strip_archive_pointer(anchor: &str) -> String {
-    match anchor.rfind("\n[Verbatim archive]") {
-        Some(pos) => anchor[..pos].trim_end().to_string(),
-        None => anchor.to_string(),
+    let trimmed_start = anchor.trim_start();
+    if trimmed_start.starts_with("[Verbatim archive]")
+        || trimmed_start.starts_with(ARCHIVE_RECOVERY_GUIDANCE_PREFIX)
+    {
+        return String::new();
     }
+    let guidance_needle = format!("\n{ARCHIVE_RECOVERY_GUIDANCE_PREFIX}");
+    let mut tail_cut = anchor.len();
+    for needle in ["\n[Verbatim archive]", guidance_needle.as_str()] {
+        if let Some(pos) = anchor.rfind(needle) {
+            tail_cut = tail_cut.min(pos);
+        }
+    }
+    strip_embedded_archive_guidance(&anchor[..tail_cut])
 }
 
 /// The archived history alone, when no usable LLM summary exists: still an anchored
@@ -1700,6 +1752,13 @@ fn render_transcript(span: &[Message]) -> String {
                 s.push_str("[error] ");
             }
             s.push_str(&render_tool_body(&m.text));
+        } else if m.role == Role::User && !m.synthetic {
+            let cleaned = crate::reminder::strip_compaction_user_boilerplate(&m.text);
+            if !cleaned.is_empty() {
+                s.push_str(&cleaned);
+            } else if !m.images.is_empty() {
+                s.push_str("(user attached image(s))");
+            }
         } else {
             s.push_str(&m.text);
         }
@@ -1802,7 +1861,7 @@ Output exactly this Markdown structure, in this order, every section present:
 - [all explicit user requests + underlying intent, scope boundaries, or (none)]
 
 ## 2. Constraints & Preferences
-- [user constraints/specs/prohibitions, or (none)]
+- [session-specific user constraints/specs/prohibitions added or narrowed in conversation; do NOT repeat permanent baseline rules already present in system/project instructions (AGENTS.md), or (none)]
 
 ## 3. All User Messages
 - [every real user message, in chronological order; omit synthetic/compaction instructions]
@@ -1811,7 +1870,7 @@ Output exactly this Markdown structure, in this order, every section present:
 - [languages/frameworks/libraries/tools/patterns, or (none)]
 
 ## 5. Files & Code Sections
-- [path: why it matters; include the most recent full snippets of code written/changed]
+- [path: why it matters; record key symbols, critical constants/thresholds, and exact line ranges inspected even for unmodified read-only files, plus the most recent full snippets of code written/changed]
 
 ## 6. Errors & Fixes
 - [error/failing command/test, root cause, exact fix; quote user feedback verbatim]
@@ -2427,23 +2486,33 @@ impl CompactionStrategy for OverflowCompaction {
                         }
                         return fold_plan;
                     }
-                    // 折不动且仍 >= max_mark：再尝试 take_handle 短等收尾直接换入，超时再取消转同步收缩。
-                    let takeover_handle = {
-                        let mut g = self.rt().slot.lock().unwrap_or_else(|e| e.into_inner());
-                        g.inflight.as_mut().and_then(|inf| inf.join_handle.take())
-                    };
-                    if let Some(jh) = takeover_handle {
-                        let wait_start = std::time::Instant::now();
-                        let _ = tokio::time::timeout(Duration::from_secs(10), jh).await;
-                        if let Some(mut plan) =
-                            self.evaluate_and_take_saved_sidecar(view, &rt_cfg, true)
-                        {
-                            if let Some(ref mut m) = plan.metrics {
-                                m.max_watermark_takeover = true;
-                                m.held_wait_ms = wait_start.elapsed().as_millis() as u64;
+                    // 折不动且仍 >= max_mark：按配置的超时上限短等收尾直接换入，超时（或设为 0s 时立即）强杀并转同步收缩。
+                    let wait_secs = u64::from(rt_cfg.precompact_max_wait_secs);
+                    if wait_secs > 0 {
+                        let takeover_handle = {
+                            let mut g = self.rt().slot.lock().unwrap_or_else(|e| e.into_inner());
+                            g.inflight.as_mut().and_then(|inf| inf.join_handle.take())
+                        };
+                        if let Some(jh) = takeover_handle {
+                            let wait_start = std::time::Instant::now();
+                            let _ = tokio::time::timeout(Duration::from_secs(wait_secs), jh).await;
+                            if let Some(mut plan) =
+                                self.evaluate_and_take_saved_sidecar(view, &rt_cfg, true)
+                            {
+                                if let Some(ref mut m) = plan.metrics {
+                                    m.max_watermark_takeover = true;
+                                    m.held_wait_ms = wait_start.elapsed().as_millis() as u64;
+                                }
+                                return plan;
                             }
-                            return plan;
                         }
+                    } else if let Some(mut plan) =
+                        self.evaluate_and_take_saved_sidecar(view, &rt_cfg, true)
+                    {
+                        if let Some(ref mut m) = plan.metrics {
+                            m.max_watermark_takeover = true;
+                        }
+                        return plan;
                     }
                     self.rt().cancel_inflight_only();
                     return self
@@ -4869,6 +4938,48 @@ Dependencies verified.
         assert!(stripped.contains("## 1. Primary Request & Intent"));
     }
 
+    #[test]
+    fn post_compaction_guidance_is_english_and_deduplicated_on_assembly() {
+        let ptr = archive_pointer("feedbeef01234567");
+        assert!(ptr.contains("Prior context has been compressed into the summary above"));
+        assert!(ptr.contains("artifact=feedbeef01234567"));
+        assert!(ptr.contains("read(path=\"artifact://feedbeef01234567\", keyword=\"<symbol>\")"));
+        assert!(ptr.contains("Only re-read full source files"));
+
+        let parroted_body = format!(
+            "## 1. Primary Request & Intent\n- work\n\n\
+             [Verbatim archive] artifact=old0000000000001\n\
+             {ARCHIVE_RECOVERY_GUIDANCE_PREFIX}old0000000000001. stale line.\n\n\
+             - {ARCHIVE_RECOVERY_GUIDANCE_PREFIX}old0000000000002. bullet stale.\n\n\
+             ## 13. Relevant Files\n- crates/foo.rs"
+        );
+        let assembled =
+            compaction_summary::assemble_anchored_summary(&parroted_body, Some(&ptr), None);
+        assert_eq!(
+            assembled.matches(ARCHIVE_POINTER_PREFIX).count(),
+            1,
+            "dedup must keep only the single fresh [Verbatim archive] pointer"
+        );
+        assert_eq!(
+            assembled.matches(ARCHIVE_RECOVERY_GUIDANCE_PREFIX).count(),
+            1,
+            "dedup must keep only one English recovery guidance block"
+        );
+        assert!(assembled.contains("## 13. Relevant Files\n- crates/foo.rs"));
+        assert!(assembled.ends_with(&ptr));
+        assert!(!assembled.contains("old0000000000001"));
+        assert!(!assembled.contains("old0000000000002"));
+
+        // Re-summarization stripping also peels bare guidance and trailing stale sections cleanly.
+        let bare_update = format!(
+            "{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n## 1. Primary Request & Intent\n- x\n\n\
+             {ARCHIVE_RECOVERY_GUIDANCE_PREFIX}feedbeef01234567. check symbol."
+        );
+        let stripped = strip_archive_pointer(&bare_update);
+        assert!(!stripped.contains(ARCHIVE_RECOVERY_GUIDANCE_PREFIX));
+        assert!(stripped.ends_with("- x"));
+    }
+
     #[tokio::test]
     async fn successive_compactions_keep_exactly_one_anchor() {
         // Old turns must exceed the verbatim-recent keep budget (4000 tokens ≈ 16k bytes for
@@ -5011,6 +5122,53 @@ Dependencies verified.
             "small tool output kept verbatim"
         );
         assert!(out.contains(&big_user), "user text is never truncated");
+    }
+
+    #[test]
+    fn render_transcript_and_giant_turn_prefix_strip_runtime_user_boilerplate() {
+        let prompt_with_reminder = "当前仓库tps偏低\n\n<system-reminder>\nCurrent date: 2026-12-08 (Tue)\n\nCurrent session ID: sid-xyz — Use this ONLY when needed.\n</system-reminder>";
+        let steer_with_rules = "<user-query>\n顺便查下TTFT\n</user-query>\n\n[jeikcode-steer]\nYou are currently in the middle of executing a task. Follow these execution principles:";
+        let span = vec![
+            Message::user(prompt_with_reminder),
+            Message::assistant("ok", vec![]),
+            Message::user(steer_with_rules),
+        ];
+        let transcript = render_transcript(&span);
+        assert!(transcript.contains("当前仓库tps偏低"));
+        assert!(transcript.contains("顺便查下TTFT"));
+        assert!(!transcript.contains("Current session ID: sid-xyz"));
+        assert!(!transcript.contains("[jeikcode-steer]"));
+        assert!(!transcript.contains("Follow these execution principles"));
+
+        let rt_cfg = ContextCompactionRuntimeConfig::default();
+        let mut msgs = vec![Message::system("sys"), Message::user(prompt_with_reminder)];
+        for i in 1..=6 {
+            msgs.push(Message::assistant(
+                format!("step {i}"),
+                vec![ToolCall {
+                    id: format!("c{i}"),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ));
+            msgs.push(Message::tool_result(
+                &format!("c{i}"),
+                &"Y".repeat(24_000),
+                false,
+            ));
+            if i == 1 {
+                let mut steer = Message::user(steer_with_rules);
+                steer.is_steer = true;
+                msgs.push(steer);
+            }
+        }
+        let split = compaction_summary::plan_giant_turn_step_split(&msgs, 2, 1, &rt_cfg, 100_000)
+            .expect("giant turn split");
+        let prefix = compaction_summary::format_giant_turn_preserved_prefix(&split);
+        assert!(prefix.contains("<original-turn-prompt>\n当前仓库tps偏低\n</original-turn-prompt>"));
+        assert!(prefix.contains("<active-turn-steers>\n- 顺便查下TTFT\n</active-turn-steers>"));
+        assert!(!prefix.contains("<system-reminder>"));
+        assert!(!prefix.contains("[jeikcode-steer]"));
     }
 
     #[tokio::test]
@@ -5632,6 +5790,76 @@ Dependencies verified.
         };
         let p = strat.plan(&reclaim_96).await;
         assert!(!p.is_noop());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(precompute_global)]
+    async fn max_watermark_wait_timeout_cancels_inflight_and_takes_over() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pre_path = tmp.path().join("sess-timeout.precompact.json");
+        let cfg = ContextCompactionRuntimeConfig {
+            precompact_max_wait_secs: 1,
+            ..ContextCompactionRuntimeConfig::default()
+        };
+        assert_eq!(cfg.normalized().precompact_max_wait_secs, 1);
+        assert_eq!(
+            ContextCompactionRuntimeConfig {
+                precompact_max_wait_secs: 999,
+                ..ContextCompactionRuntimeConfig::default()
+            }
+            .normalized()
+            .precompact_max_wait_secs,
+            180
+        );
+        let shared = Arc::new(std::sync::RwLock::new(cfg));
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let provider =
+            Arc::new(ScriptedStructuredProvider::new(vec![], 1_000_000).with_gate(gate_rx));
+        let strat = OverflowCompaction::new(StubCompaction::default(), Some(provider.clone()))
+            .with_precompute_path(pre_path)
+            .with_session_id("sess-timeout")
+            .with_compaction_config(Arc::clone(&shared));
+
+        let msgs = build_large_multi_turn_history(6, 4_000);
+        let takeoff = CompactionView {
+            messages: &msgs,
+            trigger: CompactTrigger::Auto { utilization: 0.85 },
+            ctx_window: 980_000,
+            used_tokens: 830_000,
+            utilization: 0.85,
+            sacred_floor: 2,
+            at_turn_boundary: true,
+            now_ms: 1_001_000,
+            ..CompactionView::default()
+        };
+        assert!(strat.maybe_start_precompute(&takeoff));
+        assert!(strat.has_inflight_precompute());
+        for _ in 0..50 {
+            if !provider.seen_calls.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(provider.seen_calls.lock().unwrap().len(), 1);
+
+        // 等待超过配置的 1s 超时后才放行门控，验证按 1s（而非旧硬编码 10s）强杀在飞预压缩并转同步接管。
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let _ = gate_tx.send(true);
+        });
+        let reclaim_96 = CompactionView {
+            used_tokens: 940_000,
+            utilization: 0.96,
+            ..takeoff.clone()
+        };
+        let started = std::time::Instant::now();
+        let p = strat.plan(&reclaim_96).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(850));
+        assert!(elapsed < Duration::from_secs(4));
+        assert!(!p.is_noop());
+        assert!(!strat.has_inflight_precompute());
+        assert_eq!(provider.seen_calls.lock().unwrap().len(), 2);
     }
 
     #[test]

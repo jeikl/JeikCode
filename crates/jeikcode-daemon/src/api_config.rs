@@ -2248,6 +2248,8 @@ pub(crate) struct ContextCompactionSettingsUpdate {
     #[serde(default)]
     pub precompact_max_threshold: Option<f64>,
     #[serde(default)]
+    pub precompact_max_wait_secs: Option<u32>,
+    #[serde(default)]
     pub fresh_keep_ratio: Option<f64>,
 }
 
@@ -2267,7 +2269,7 @@ pub(crate) fn shared_context_compaction_config() -> jeikcode_kernel::message::Sh
     }))
 }
 
-/// 将最新的 5 项持久化配置同步写入进程级共享热配置句柄。
+/// 将最新的 6 项持久化配置同步写入进程级共享热配置句柄。
 pub(crate) fn sync_shared_context_compaction_config(
     settings: jeikcode_config::config::ContextCompactionSettings,
 ) -> jeikcode_kernel::message::ContextCompactionRuntimeConfig {
@@ -2301,6 +2303,9 @@ pub(crate) async fn post_context_settings(
         }
         if let Some(max_threshold) = update.precompact_max_threshold {
             merged.precompact_max_threshold = max_threshold;
+        }
+        if let Some(max_wait_secs) = update.precompact_max_wait_secs {
+            merged.precompact_max_wait_secs = max_wait_secs;
         }
         if let Some(fresh_keep) = update.fresh_keep_ratio {
             merged.fresh_keep_ratio = fresh_keep;
@@ -3184,12 +3189,14 @@ mod tests {
         );
         assert!((initial.compact_threshold - 0.88).abs() < 1e-6);
         assert_eq!(initial.precompact_lead_tokens, 45_000);
+        assert_eq!(initial.precompact_max_wait_secs, 10);
 
         let updated = ContextCompactionSettings {
             compaction_strategy: CompactionStrategyMode::Legacy,
             compact_threshold: 0.80,
             precompact_lead_tokens: 60_000,
             precompact_max_threshold: 0.92,
+            precompact_max_wait_secs: 25,
             fresh_keep_ratio: 0.30,
         };
         let rt = sync_shared_context_compaction_config(updated);
@@ -3198,6 +3205,7 @@ mod tests {
         let guard = shared.read().expect("shared lock");
         assert_eq!(guard.compaction_strategy, CompactionStrategyKind::Legacy);
         assert!((guard.compact_threshold - 0.80).abs() < 1e-6);
+        assert_eq!(guard.precompact_max_wait_secs, 25);
         assert!((guard.fresh_keep_ratio - 0.30).abs() < 1e-6);
         drop(guard);
 

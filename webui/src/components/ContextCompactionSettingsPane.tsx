@@ -17,6 +17,8 @@ const STANDARD_THRESHOLD_PRESETS = [0.80, 0.88, 0.92] as const;
 const MIN_STANDARD_PCT = 50;
 const MAX_STANDARD_PCT = 95;
 const MAX_PRECOMPACT_LIMIT_PCT = 99;
+const MIN_PRECOMPACT_MAX_WAIT_SECS = 0;
+const MAX_PRECOMPACT_MAX_WAIT_SECS = 180;
 const MIN_FRESH_KEEP_PCT = 0;
 const MAX_FRESH_KEEP_PCT = 50;
 const MIN_PRECOMPACT_LEAD_K = 5;
@@ -50,6 +52,7 @@ function settingsEqual(a: ContextCompactionSettings, b: ContextCompactionSetting
     Math.abs(a.compact_threshold - b.compact_threshold) < 0.001 &&
     a.precompact_lead_tokens === b.precompact_lead_tokens &&
     Math.abs(a.precompact_max_threshold - b.precompact_max_threshold) < 0.001 &&
+    a.precompact_max_wait_secs === b.precompact_max_wait_secs &&
     Math.abs(a.fresh_keep_ratio - b.fresh_keep_ratio) < 0.001
   );
 }
@@ -78,6 +81,11 @@ export function ContextCompactionSettingsPane({
   // 预压缩期间的最大压缩水位行内下划线编辑状态
   const [maxThresholdText, setMaxThresholdText] = useState(
     String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_threshold * 100)),
+  );
+
+  // 预压缩最大水位超限后等待预压缩结果的最大超时时间行内编辑状态（秒）
+  const [precompactMaxWaitText, setPrecompactMaxWaitText] = useState(
+    String(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_wait_secs),
   );
 
   // 新鲜会话保底比例行内下划线编辑状态
@@ -113,6 +121,7 @@ export function ContextCompactionSettingsPane({
     setEditingStandardCustom(false);
     setPrecompactLeadText(String(Math.round(res.precompact_lead_tokens / 1_000)));
     setMaxThresholdText(String(Math.round(res.precompact_max_threshold * 100)));
+    setPrecompactMaxWaitText(String(res.precompact_max_wait_secs));
     setFreshKeepText(String(Math.round(res.fresh_keep_ratio * 100)));
   };
 
@@ -190,6 +199,10 @@ export function ContextCompactionSettingsPane({
         MAX_PRECOMPACT_LIMIT_PCT / 100,
         Math.max(draft.compact_threshold, draft.precompact_max_threshold),
       );
+      const normalizedMaxWaitSecs = Math.min(
+        MAX_PRECOMPACT_MAX_WAIT_SECS,
+        Math.max(MIN_PRECOMPACT_MAX_WAIT_SECS, Math.round(draft.precompact_max_wait_secs)),
+      );
       const normalizedFresh = Math.min(
         maxAllowedFreshPct / 100,
         Math.max(MIN_FRESH_KEEP_PCT / 100, draft.fresh_keep_ratio),
@@ -197,6 +210,7 @@ export function ContextCompactionSettingsPane({
       const saved = await postContextCompactionSettings({
         ...draft,
         precompact_max_threshold: normalizedMax,
+        precompact_max_wait_secs: normalizedMaxWaitSecs,
         fresh_keep_ratio: normalizedFresh,
       });
       syncUiFromSettings(saved);
@@ -250,6 +264,9 @@ export function ContextCompactionSettingsPane({
     );
     setMaxThresholdText(
       String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_threshold * 100)),
+    );
+    setPrecompactMaxWaitText(
+      String(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_wait_secs),
     );
     setFreshKeepText(
       String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.fresh_keep_ratio * 100)),
@@ -315,6 +332,29 @@ export function ContextCompactionSettingsPane({
       : Math.max(standardPct, maxThresholdPct);
     setMaxThresholdText(String(clamped));
     updateDraft('precompact_max_threshold', Number((clamped / 100).toFixed(2)));
+  };
+
+  // 预压缩最大压缩水位超限后的最大等待超时（0 ~ 180 秒，默认 10 秒）
+  const handlePrecompactMaxWaitInput = (raw: string) => {
+    const digits = raw.replace(/[^\d]/g, '').slice(0, 3);
+    setPrecompactMaxWaitText(digits);
+    const parsed = Number.parseInt(digits, 10);
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= MIN_PRECOMPACT_MAX_WAIT_SECS &&
+      parsed <= MAX_PRECOMPACT_MAX_WAIT_SECS
+    ) {
+      updateDraft('precompact_max_wait_secs', parsed);
+    }
+  };
+
+  const commitPrecompactMaxWait = () => {
+    const parsed = Number.parseInt(precompactMaxWaitText.trim(), 10);
+    const clamped = Number.isFinite(parsed)
+      ? Math.min(MAX_PRECOMPACT_MAX_WAIT_SECS, Math.max(MIN_PRECOMPACT_MAX_WAIT_SECS, parsed))
+      : draft.precompact_max_wait_secs;
+    setPrecompactMaxWaitText(String(clamped));
+    updateDraft('precompact_max_wait_secs', clamped);
   };
 
   // 新鲜会话保底比例输入处理（0% ~ 50%）
@@ -433,7 +473,6 @@ export function ContextCompactionSettingsPane({
                 </span>
               </span>
             </span>
-            <span class="ds-setting-desc">{t('settings.contextStrategyDesc')}</span>
           </div>
           <div class="ds-setting-control">
             <div
@@ -640,6 +679,45 @@ export function ContextCompactionSettingsPane({
                 onBlur={commitMaxThreshold}
               />
               <span class="cc-underline-unit" aria-hidden="true">%</span>
+            </label>
+          </div>
+        </div>
+
+        {/* 预压缩最大压缩水位超限后，等待预压缩结果的最大超时时间：_10_S */}
+        <div
+          class={'ds-setting-row' + (!isPrecompute ? ' cc-row-inactive' : '')}
+          aria-disabled={!isPrecompute ? 'true' : undefined}
+        >
+          <div class="ds-setting-info">
+            <span class="ds-setting-title-row">
+              <span class="ds-setting-title">{t('settings.contextMaxWaitTitle')}</span>
+              {!isPrecompute && (
+                <span class="cc-section-badge">{t('settings.contextPrecomputeOnlyBadge')}</span>
+              )}
+            </span>
+            <span class="ds-setting-desc">{t('settings.contextMaxWaitDesc')}</span>
+          </div>
+          <div class="ds-setting-control">
+            <label class={'cc-underline-field' + (!isPrecompute ? ' is-disabled' : '')}>
+              <input
+                type="text"
+                inputMode="numeric"
+                class="cc-underline-input"
+                aria-label={t('settings.contextMaxWaitAria')}
+                disabled={!isPrecompute}
+                value={precompactMaxWaitText}
+                onFocus={(e) => (e.target as HTMLInputElement).select()}
+                onInput={(e) => handlePrecompactMaxWaitInput((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitPrecompactMaxWait();
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+                onBlur={commitPrecompactMaxWait}
+              />
+              <span class="cc-underline-unit" aria-hidden="true">S</span>
             </label>
           </div>
         </div>

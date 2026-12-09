@@ -782,7 +782,7 @@ pub fn watermark_input_budget(window: u32) -> u32 {
     jeikcode_kernel::agent::input_watermark_budget(window)
 }
 
-/// 将持久化配置层（`jeikcode-config`）的 5 项设置转换为内核运行期配置。
+/// 将持久化配置层（`jeikcode-config`）的 6 项设置转换为内核运行期配置。
 pub fn runtime_compaction_config_from_settings(
     settings: jeikcode_config::config::ContextCompactionSettings,
 ) -> jeikcode_kernel::message::ContextCompactionRuntimeConfig {
@@ -799,12 +799,13 @@ pub fn runtime_compaction_config_from_settings(
         compact_threshold: norm.compact_threshold as f32,
         precompact_lead_tokens: norm.precompact_lead_tokens,
         precompact_max_threshold: norm.precompact_max_threshold as f32,
+        precompact_max_wait_secs: norm.precompact_max_wait_secs,
         fresh_keep_ratio: norm.fresh_keep_ratio as f32,
     }
     .normalized()
 }
 
-/// 将内核运行期配置转换回前端 5 项设置契约。
+/// 将内核运行期配置转换回前端 6 项设置契约。
 pub fn settings_from_runtime_compaction_config(
     cfg: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
 ) -> jeikcode_config::config::ContextCompactionSettings {
@@ -821,6 +822,7 @@ pub fn settings_from_runtime_compaction_config(
         compact_threshold: norm.compact_threshold as f64,
         precompact_lead_tokens: norm.precompact_lead_tokens,
         precompact_max_threshold: norm.precompact_max_threshold as f64,
+        precompact_max_wait_secs: norm.precompact_max_wait_secs,
         fresh_keep_ratio: norm.fresh_keep_ratio as f64,
     }
     .normalized()
