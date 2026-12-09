@@ -13,9 +13,9 @@ keep_interrupted_context = true
 offline_mode = "off"
 
 [subagent]
-# Live knobs: max_concurrent / max_rounds. enabled / initial_turns / max_turns /
-# timeout_secs are kept only so old config files still parse.
-# max_concurrent: 0 = unbounded (no queueing) — the shipped default.
+# The `task` tool is unmounted by default while subagents are experimental.
+# Set JEIKCODE_SUBAGENT=1 to opt in; max_rounds can also be overridden by
+# JEIKCODE_SUBAGENT_MAX_ROUNDS.
 max_concurrent = 0
 max_rounds = 300
 

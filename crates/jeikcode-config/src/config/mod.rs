@@ -674,13 +674,13 @@ impl Default for LoopConfig {
 /// `max_concurrent` and `max_rounds` are the LIVE knobs: `coding::parts` reads them via
 /// `subagent_runtime_knobs` and wires them into `TaskTool`.
 /// The tool's master ON/OFF is the env gate `JEIKCODE_SUBAGENT`
-/// (default ON, opt out with `JEIKCODE_SUBAGENT=0`) — NOT `enabled` here; `enabled`,
-/// `initial_turns`, and `max_turns` are vestigial from the retired `parallel_edit` dispatch
-/// path and are not currently consulted.
+/// (default OFF while experimental; opt in with `JEIKCODE_SUBAGENT=1`) — NOT `enabled`
+/// here; `enabled`, `initial_turns`, and `max_turns` are vestigial from the retired
+/// `parallel_edit` dispatch path and are not currently consulted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubAgentConfig {
-    /// Vestigial: the live master switch is the env gate `JEIKCODE_SUBAGENT` (default ON),
+    /// Vestigial: the live master switch is the env gate `JEIKCODE_SUBAGENT` (default OFF),
     /// not this field. Kept for config back-compat.
     pub enabled: bool,
     /// Vestigial (retired resilience path); not currently read.

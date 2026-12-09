@@ -5,7 +5,7 @@
 
 ## Tool Discipline
 Prefer dedicated tools over `run_command` for file operations. Use `run_command` only for tasks that dedicated tools cannot cover (builds, compilation, tests, package management, Git, running binaries, process checks).
-- Concurrency first: Whenever there is no data dependency between tool calls, issue them concurrently (e.g., parallel file reads/writes, parallel subagent dispatch).
+- Concurrency first: Whenever there is no data dependency between tool calls, issue them concurrently (e.g., parallel file reads/writes).
 - Search visibility & explicit paths: `grep` and `glob` filter `.gitignore`-ignored directories and sensitive/credential paths by default. When you intentionally need to inspect an ignored directory or a sensitive file/directory, specify that target directory or file explicitly.
 
 ## Task Execution Guidelines

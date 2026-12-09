@@ -294,7 +294,7 @@ no_fold_tools = [
 # =============================================================================
 # Subagent 设置（`task` 工具：主 agent 把子任务派发给隔离上下文的子 agent）
 # =============================================================================
-# 总开关是环境变量 JEIKCODE_SUBAGENT（默认开启）——用 `JEIKCODE_SUBAGENT=0` 关闭。
+# 总开关是环境变量 JEIKCODE_SUBAGENT（默认关闭，子代理仍处于实验阶段）——设置 `JEIKCODE_SUBAGENT=1` 显式开启。
 # max_rounds 可由 JEIKCODE_SUBAGENT_MAX_ROUNDS 覆盖。
 [subagent]
 max_concurrent = 0      # 并发子 agent 上限（0 = 不限制，默认；>0 表示上限）
