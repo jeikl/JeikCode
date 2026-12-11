@@ -77,6 +77,9 @@ pub struct DisplayRecord {
     pub synthetic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_origin: Option<String>,
+    /// 是否属于当前回合内的 mid-turn steer 用户输入（与 `promoted_steer` 或原始 steer 包裹一致）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_steer: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<DisplayToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +125,7 @@ impl Default for DisplayRecord {
             reasoning: None,
             synthetic: false,
             internal_origin: None,
+            is_steer: false,
             tool_calls: Vec::new(),
             tool_call_id: None,
             is_error: false,
@@ -228,6 +232,7 @@ impl DisplayRecord {
                 .filter(|reasoning| !reasoning.is_empty()),
             synthetic: message.synthetic,
             internal_origin: message.internal_origin.clone(),
+            is_steer: message.is_steer,
             tool_calls: message
                 .tool_calls
                 .iter()
@@ -3548,5 +3553,18 @@ mod tests {
                 .any(|row| row.synthetic && !row.images.is_empty()),
             "synthetic_user_with_images must never be written into display.jsonl"
         );
+    }
+
+    #[test]
+    fn from_message_preserves_is_steer_when_display_text_unwraps_envelope() {
+        let mut msg = Message::user("[jeikcode-steer]\n请改用严格模式");
+        msg.is_steer = true;
+        let rec = DisplayRecord::from_message("s-steer", std::path::Path::new("."), 3, 1, &msg);
+        assert!(rec.is_steer);
+        assert!(!rec.content.contains("[jeikcode-steer]"));
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains("\"is_steer\":true"));
+        let parsed: DisplayRecord = serde_json::from_str(&json).unwrap();
+        assert!(parsed.is_steer);
     }
 }

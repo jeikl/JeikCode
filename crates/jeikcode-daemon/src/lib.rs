@@ -3016,6 +3016,7 @@ fn append_promoted_steers(
             reasoning: None,
             synthetic: false,
             internal_origin: Some("promoted_steer".into()),
+            is_steer: true,
             tool_calls: None,
             tool_result: None,
             artifacts: None,
@@ -4574,16 +4575,8 @@ impl ActiveChatRegistry {
                                     skipped,
                                     "standby chat watcher lagged; disconnecting for resync"
                                 );
-                                let _ = tx.send((
-                                    0,
-                                    ChatEvent::Error {
-                                        message: format!(
-                                            "chat stream lagged by {skipped} events; reconnect"
-                                        ),
-                                        message_id: None,
-                                        event_id: None,
-                                    },
-                                ));
+                                // 滞后丢失事件必须通知前端重同步，不能伪装成 ChatEvent::Error 终结回合
+                                let _ = tx.send((0, ChatEvent::Resync { skipped }));
                                 break;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -6430,145 +6423,218 @@ impl ReplayLog {
         let seq = self.next_seq;
         // SystemNotice 必须按 event_id 在整段缓冲内原位合并：重试过程往往夹杂 TextDelta/ToolCall，
         // 若仅检查 last_mut()，非相邻的进度修订会在重连回放时再次吐出多张卡。
-        let coalesced = if let ChatEvent::SystemNotice {
-            event_id,
-            revision,
-            status,
-            severity,
-            text,
-            part_id,
-            kind,
-            anchor_message_id,
-            anchor_part_id,
-            created_at,
-            ..
-        } = &event
-        {
-            if let Some((
-                prev_seq,
-                ChatEvent::SystemNotice {
-                    event_id: _,
-                    revision: prev_revision,
-                    status: prev_status,
-                    severity: prev_severity,
-                    text: prev_text,
+        let coalesced = match &event {
+            ChatEvent::SystemNotice {
+                event_id,
+                revision,
+                status,
+                severity,
+                text,
+                part_id,
+                kind,
+                anchor_message_id,
+                anchor_part_id,
+                created_at,
+                ..
+            } => {
+                if let Some((
+                    prev_seq,
+                    ChatEvent::SystemNotice {
+                        event_id: _,
+                        revision: prev_revision,
+                        status: prev_status,
+                        severity: prev_severity,
+                        text: prev_text,
+                        part_id: prev_part_id,
+                        kind: prev_kind,
+                        anchor_message_id: prev_anchor_message_id,
+                        anchor_part_id: prev_anchor_part_id,
+                        created_at: prev_created_at,
+                        ..
+                    },
+                )) = self.events.iter_mut().rev().find(|(_, candidate)| {
+                    matches!(
+                        candidate,
+                        ChatEvent::SystemNotice { event_id: prev_id, .. } if prev_id == event_id
+                    )
+                }) {
+                    let prev_settled = *prev_status == jeikcode_kernel::event::NoticeStatus::Settled;
+                    let incoming_settled = *status == jeikcode_kernel::event::NoticeStatus::Settled;
+                    if (!prev_settled || incoming_settled) && *revision >= *prev_revision {
+                        *prev_revision = *revision;
+                        *prev_status = *status;
+                        *prev_severity = *severity;
+                        *prev_text = text.clone();
+                        *prev_part_id = part_id.clone();
+                        *prev_kind = *kind;
+                        if anchor_message_id.is_some() {
+                            *prev_anchor_message_id = anchor_message_id.clone();
+                        }
+                        if anchor_part_id.is_some() {
+                            *prev_anchor_part_id = anchor_part_id.clone();
+                        }
+                        if prev_created_at.is_none() {
+                            *prev_created_at = *created_at;
+                        }
+                    }
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
+            // 每 250ms 广播一次的 ModelPerfUpdate 与 ToolProgress 属于覆盖型状态遥测，原地合并避免塞爆重放队列
+            ChatEvent::ModelPerfUpdate {
+                request_id,
+                message_id,
+                ttft_ms,
+                tps,
+            } => {
+                if let Some((
+                    prev_seq,
+                    ChatEvent::ModelPerfUpdate {
+                        ttft_ms: prev_ttft,
+                        tps: prev_tps,
+                        ..
+                    },
+                )) = self.events.iter_mut().rev().find(|(_, candidate)| {
+                    matches!(
+                        candidate,
+                        ChatEvent::ModelPerfUpdate {
+                            request_id: prev_req,
+                            message_id: prev_msg,
+                            ..
+                        } if prev_req == request_id && prev_msg == message_id
+                    )
+                }) {
+                    *prev_ttft = *ttft_ms;
+                    *prev_tps = *tps;
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
+            ChatEvent::ToolProgress { id, progress } => {
+                if let Some((prev_seq, ChatEvent::ToolProgress { progress: prev, .. })) =
+                    self.events.iter_mut().rev().find(|(_, candidate)| {
+                        matches!(candidate, ChatEvent::ToolProgress { id: prev_id, .. } if prev_id == id)
+                    })
+                {
+                    *prev = progress.clone();
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
+            // TextDelta / ReasoningDelta 允许跨越透明遥测帧向前合并；ToolOutputChunk 允许跨越遥测与其它工具输出向前合并
+            ChatEvent::TextDelta {
+                content,
+                message_id,
+                part_id,
+                part_rev,
+                ..
+            } => Self::coalesce_trailing_slot(&mut self.events, false, |prev_seq, candidate| {
+                if let ChatEvent::TextDelta {
+                    content: prev,
+                    message_id: prev_message_id,
                     part_id: prev_part_id,
-                    kind: prev_kind,
-                    anchor_message_id: prev_anchor_message_id,
-                    anchor_part_id: prev_anchor_part_id,
-                    created_at: prev_created_at,
+                    part_rev: prev_part_rev,
                     ..
-                },
-            )) = self.events.iter_mut().rev().find(|(_, candidate)| {
-                matches!(
-                    candidate,
-                    ChatEvent::SystemNotice { event_id: prev_id, .. } if prev_id == event_id
-                )
-            }) {
-                let prev_settled = *prev_status == jeikcode_kernel::event::NoticeStatus::Settled;
-                let incoming_settled = *status == jeikcode_kernel::event::NoticeStatus::Settled;
-                if (!prev_settled || incoming_settled) && *revision >= *prev_revision {
-                    *prev_revision = *revision;
-                    *prev_status = *status;
-                    *prev_severity = *severity;
-                    *prev_text = text.clone();
-                    *prev_part_id = part_id.clone();
-                    *prev_kind = *kind;
-                    if anchor_message_id.is_some() {
-                        *prev_anchor_message_id = anchor_message_id.clone();
-                    }
-                    if anchor_part_id.is_some() {
-                        *prev_anchor_part_id = anchor_part_id.clone();
-                    }
-                    if prev_created_at.is_none() {
-                        *prev_created_at = *created_at;
+                } = candidate
+                {
+                    if message_id == prev_message_id && part_id == prev_part_id {
+                        prev.push_str(content);
+                        if part_rev.is_some() {
+                            *prev_part_rev = *part_rev;
+                        }
+                        *prev_seq = seq;
+                        return true;
                     }
                 }
-                *prev_seq = seq;
-                true
-            } else {
                 false
-            }
-        } else {
-            false
-        };
-        let coalesced = if coalesced {
-            true
-        } else {
-            match (&event, self.events.last_mut()) {
-                (
-                    ChatEvent::TextDelta {
-                        content,
-                        message_id,
-                        part_id,
-                        part_rev,
-                        ..
-                    },
-                    Some((
-                        prev_seq,
-                        ChatEvent::TextDelta {
-                            content: prev,
-                            message_id: prev_message_id,
-                            part_id: prev_part_id,
-                            part_rev: prev_part_rev,
-                            ..
-                        },
-                    )),
-                ) if message_id == prev_message_id && part_id == prev_part_id => {
-                    prev.push_str(content);
-                    if part_rev.is_some() {
-                        *prev_part_rev = *part_rev;
+            }),
+            ChatEvent::ReasoningDelta {
+                content,
+                message_id,
+                part_id,
+                part_rev,
+                ..
+            } => Self::coalesce_trailing_slot(&mut self.events, false, |prev_seq, candidate| {
+                if let ChatEvent::ReasoningDelta {
+                    content: prev,
+                    message_id: prev_message_id,
+                    part_id: prev_part_id,
+                    part_rev: prev_part_rev,
+                    ..
+                } = candidate
+                {
+                    if message_id == prev_message_id && part_id == prev_part_id {
+                        prev.push_str(content);
+                        if part_rev.is_some() {
+                            *prev_part_rev = *part_rev;
+                        }
+                        *prev_seq = seq;
+                        return true;
                     }
-                    *prev_seq = seq;
-                    true
                 }
-                (
-                    ChatEvent::ReasoningDelta {
-                        content,
-                        message_id,
-                        part_id,
-                        part_rev,
-                        ..
-                    },
-                    Some((
-                        prev_seq,
-                        ChatEvent::ReasoningDelta {
-                            content: prev,
-                            message_id: prev_message_id,
-                            part_id: prev_part_id,
-                            part_rev: prev_part_rev,
-                            ..
-                        },
-                    )),
-                ) if message_id == prev_message_id && part_id == prev_part_id => {
-                    prev.push_str(content);
-                    if part_rev.is_some() {
-                        *prev_part_rev = *part_rev;
+                false
+            }),
+            ChatEvent::ToolOutputChunk { id, chunk } => {
+                Self::coalesce_trailing_slot(&mut self.events, true, |prev_seq, candidate| {
+                    if let ChatEvent::ToolOutputChunk {
+                        id: prev_id,
+                        chunk: prev,
+                    } = candidate
+                    {
+                        if id == prev_id {
+                            prev.push_str(chunk);
+                            *prev_seq = seq;
+                            return true;
+                        }
                     }
-                    *prev_seq = seq;
-                    true
-                }
-                (
-                    ChatEvent::ToolOutputChunk { id, chunk },
-                    Some((
-                        prev_seq,
-                        ChatEvent::ToolOutputChunk {
-                            id: prev_id,
-                            chunk: prev,
-                        },
-                    )),
-                ) if id == prev_id => {
-                    prev.push_str(chunk);
-                    *prev_seq = seq;
-                    true
-                }
-                _ => false,
+                    false
+                })
             }
+            _ => false,
         };
         if !coalesced {
             self.events.push((seq, event));
         }
         seq
+    }
+
+    fn is_transparent_telemetry(event: &ChatEvent) -> bool {
+        matches!(
+            event,
+            ChatEvent::ModelPerfUpdate { .. }
+                | ChatEvent::ModelFirstToken { .. }
+                | ChatEvent::ToolProgress { .. }
+        )
+    }
+
+    fn coalesce_trailing_slot<F>(
+        events: &mut [(u64, ChatEvent)],
+        skip_other_tool_output: bool,
+        mut try_merge: F,
+    ) -> bool
+    where
+        F: FnMut(&mut u64, &mut ChatEvent) -> bool,
+    {
+        for (prev_seq, candidate) in events.iter_mut().rev() {
+            if Self::is_transparent_telemetry(candidate) {
+                continue;
+            }
+            if try_merge(prev_seq, candidate) {
+                return true;
+            }
+            if skip_other_tool_output && matches!(candidate, ChatEvent::ToolOutputChunk { .. }) {
+                continue;
+            }
+            break;
+        }
+        false
     }
 }
 
@@ -7301,6 +7367,9 @@ pub struct MessageInfo {
     pub synthetic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_origin: Option<String>,
+    /// 是否属于当前回合内 mid-turn steer 注入的用户输入（与原始 steer 包裹及 `promoted_steer` 一致）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_steer: bool,
     /// User-facing text. For user rows the display pipeline already unwraps the
     /// user envelope and strips injected reminders; clients must render THIS
     /// instead of re-parsing protocol strings out of `content`.
@@ -7675,6 +7744,7 @@ impl MessageInfo {
             reasoning: msg.reasoning.clone(),
             synthetic: msg.synthetic,
             internal_origin: msg.internal_origin.clone(),
+            is_steer: msg.is_steer,
             display_text,
             internal: Some(internal),
             editable,
@@ -10218,7 +10288,8 @@ pub(crate) fn attach_display_images(
 
 fn is_steer_user_message(msg: &MessageInfo) -> bool {
     msg.role.eq_ignore_ascii_case("user")
-        && (msg.internal_origin.as_deref() == Some("promoted_steer")
+        && (msg.is_steer
+            || msg.internal_origin.as_deref() == Some("promoted_steer")
             || msg.content.contains("[jeikcode-steer]")
             || (msg.content.contains("<user-query>") && msg.content.contains("</user-query>")))
 }
@@ -11563,6 +11634,7 @@ fn display_record_to_message_info(
         reasoning: record.reasoning.clone(),
         synthetic: record.synthetic,
         internal_origin: record.internal_origin.clone(),
+        is_steer: record.is_steer || record.internal_origin.as_deref() == Some("promoted_steer"),
         display_text,
         internal: Some(internal),
         editable,
@@ -11687,6 +11759,7 @@ fn display_record_from_message_info(
         reasoning: message.reasoning.clone(),
         synthetic: message.synthetic,
         internal_origin: message.internal_origin.clone(),
+        is_steer: message.is_steer || message.internal_origin.as_deref() == Some("promoted_steer"),
         tool_calls: message
             .tool_calls
             .as_ref()
@@ -15069,6 +15142,9 @@ pub enum ChatEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
+    /// 广播通道发生滞后丢帧时通知客户端重同步（而非当作致命错误终止回合）。
+    #[serde(rename = "resync")]
+    Resync { skipped: u64 },
     /// AI session title generated / renamed
     #[serde(rename = "session_renamed")]
     SessionRenamed { session_id: String, name: String },
@@ -20486,14 +20562,7 @@ fn spawn_chat_watch_bus_pump(
                         skipped,
                         "chat_watch stream lagged; disconnecting client for resync"
                     );
-                    let _ = tx.send((
-                        0,
-                        ChatEvent::Error {
-                            message: format!("chat stream lagged by {skipped} events; reconnect"),
-                            message_id: None,
-                            event_id: None,
-                        },
-                    ));
+                    let _ = tx.send((0, ChatEvent::Resync { skipped }));
                     break;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -20528,6 +20597,7 @@ async fn chat_watch(
     tokio::spawn(async move {
         let mut cached_wire: Option<Arc<std::sync::Mutex<SharedChatWireCache>>> = None;
         while let Some((seq, event)) = raw_rx.recv().await {
+            let is_resync = matches!(event, ChatEvent::Resync { .. });
             if cached_wire.is_none() {
                 cached_wire = chats.wire_cache_for_session(&live_session_id).await;
             }
@@ -20550,6 +20620,10 @@ async fn chat_watch(
                     live_operation_id.as_deref(),
                 ))
             };
+            if is_resync {
+                let _ = tokio::time::timeout(Duration::from_secs(5), sse_tx.send(watch_json)).await;
+                break;
+            }
             match sse_tx.try_send(watch_json) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -20624,26 +20698,54 @@ async fn stream_ws_handler(
     ws.on_upgrade(move |socket| handle_stream_ws_socket(socket, state))
 }
 
-const STREAM_WS_OUTBOUND_CAP: usize = 1024;
+const STREAM_WS_OUTBOUND_CAP: usize = 2048;
+const STREAM_WS_SEND_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_WS_WRITER_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn try_push_ws_frame(
+/// 带异步背压等待的 WebSocket 出站发送：允许 writer 消费大段 head_json 重放而不在 2048 帧处误杀连接。
+async fn send_ws_frame_with_backpressure(
     tx: &mpsc::Sender<axum::extract::ws::Message>,
     socket_cancel: &CancellationToken,
     msg: axum::extract::ws::Message,
     context: &str,
 ) -> bool {
-    match tx.try_send(msg) {
-        Ok(()) => true,
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-            tracing::warn!(
-                context,
-                "closing lagging /stream/ws client (outbound queue full)"
-            );
-            socket_cancel.cancel();
-            false
+    tokio::select! {
+        _ = socket_cancel.cancelled() => false,
+        res = tokio::time::timeout(STREAM_WS_SEND_BACKPRESSURE_TIMEOUT, tx.send(msg)) => match res {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => {
+                socket_cancel.cancel();
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    context,
+                    "closing stalled /stream/ws client (outbound backpressure timed out)"
+                );
+                socket_cancel.cancel();
+                false
+            }
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            socket_cancel.cancel();
+    }
+}
+
+async fn send_ws_sink_with_timeout<S>(
+    sender: &mut S,
+    msg: axum::extract::ws::Message,
+    cancel: &CancellationToken,
+) -> bool
+where
+    S: futures::Sink<axum::extract::ws::Message> + Unpin,
+{
+    match tokio::time::timeout(
+        STREAM_WS_WRITER_TIMEOUT,
+        futures::SinkExt::send(sender, msg),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) | Err(_) => {
+            cancel.cancel();
             false
         }
     }
@@ -20651,7 +20753,7 @@ fn try_push_ws_frame(
 
 async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: AppState) {
     use axum::extract::ws::Message as WsMessage;
-    use futures::{SinkExt, StreamExt};
+    use futures::StreamExt;
 
     let active_conns = state.active_connections.clone();
     active_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -20671,8 +20773,7 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                 maybe_msg = out_rx.recv() => {
                     match maybe_msg {
                         Some(msg) => {
-                            if ws_sender.send(msg).await.is_err() {
-                                writer_cancel.cancel();
+                            if !send_ws_sink_with_timeout(&mut ws_sender, msg, &writer_cancel).await {
                                 break;
                             }
                         }
@@ -20680,8 +20781,11 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                     }
                 }
                 _ = ping_interval.tick() => {
-                    if ws_sender.send(WsMessage::Ping(Vec::new())).await.is_err() {
-                        writer_cancel.cancel();
+                    if !send_ws_sink_with_timeout(
+                        &mut ws_sender,
+                        WsMessage::Ping(Vec::new()),
+                        &writer_cancel,
+                    ).await {
                         break;
                     }
                 }
@@ -20693,12 +20797,14 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
     let global_out = out_tx.clone();
     let global_cancel = socket_cancel.clone();
     let global_task = tokio::spawn(async move {
-        if !try_push_ws_frame(
+        if !send_ws_frame_with_backpressure(
             &global_out,
             &global_cancel,
             WsMessage::Text(r#"{"channel":"global","event":{"type":"sync"}}"#.to_string()),
             "global-sync",
-        ) {
+        )
+        .await
+        {
             return;
         }
         let mut rx = global_wire_frames().subscribe();
@@ -20707,23 +20813,27 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                 _ = global_cancel.cancelled() => break,
                 res = rx.recv() => match res {
                     Ok(frame) => {
-                        if !try_push_ws_frame(
+                        if !send_ws_frame_with_backpressure(
                             &global_out,
                             &global_cancel,
                             WsMessage::Text(frame.ws_frame.as_ref().to_string()),
                             "global-event",
-                        ) {
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "/stream/ws global bus lagged; requesting client resync");
-                        if !try_push_ws_frame(
+                        if !send_ws_frame_with_backpressure(
                             &global_out,
                             &global_cancel,
                             WsMessage::Text(r#"{"channel":"global","event":{"type":"sync"}}"#.to_string()),
                             "global-resync",
-                        ) {
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -20751,12 +20861,14 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                 };
                 match cmd {
                     StreamWsClientCmd::Ping => {
-                        if !try_push_ws_frame(
+                        if !send_ws_frame_with_backpressure(
                             &out_tx,
                             &socket_cancel,
                             WsMessage::Text(r#"{"channel":"pong"}"#.to_string()),
                             "pong",
-                        ) {
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -20790,27 +20902,32 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                             Ok(mut prepared) => {
                                 let sid_json = serde_json::to_string(&prepared.session_id)
                                     .unwrap_or_else(|_| "\"\"".to_string());
-                                for head in &prepared.head_json {
-                                    let frame = wrap_chat_ws_frame(&sid_json, head);
-                                    if !try_push_ws_frame(
-                                        &out_tx,
-                                        &socket_cancel,
-                                        WsMessage::Text(frame),
-                                        "chat-head",
-                                    ) {
-                                        break;
-                                    }
-                                }
+                                let head_json = std::mem::take(&mut prepared.head_json);
                                 let pump_out = out_tx.clone();
                                 let pump_cancel = socket_cancel.clone();
                                 let live_sid = prepared.session_id.clone();
                                 let live_op_id = prepared.operation_id.clone();
                                 let chats = state.active_chats.clone();
                                 let handle = tokio::spawn(async move {
+                                    // 把全量回放头移入异步订阅任务内部背压发送：不阻塞 ws_receiver，也不会因 >1024 帧瞬时 try_send 爆队列而假断流
+                                    for head in head_json {
+                                        let frame = wrap_chat_ws_frame(&sid_json, &head);
+                                        if !send_ws_frame_with_backpressure(
+                                            &pump_out,
+                                            &pump_cancel,
+                                            WsMessage::Text(frame),
+                                            "chat-head",
+                                        )
+                                        .await
+                                        {
+                                            return;
+                                        }
+                                    }
                                     let mut cached_wire: Option<
                                         Arc<std::sync::Mutex<SharedChatWireCache>>,
                                     > = chats.wire_cache_for_session(&live_sid).await;
                                     while let Some((seq, event)) = prepared.rx.recv().await {
+                                        let is_resync = matches!(event, ChatEvent::Resync { .. });
                                         if cached_wire.is_none() {
                                             cached_wire =
                                                 chats.wire_cache_for_session(&live_sid).await;
@@ -20836,24 +20953,44 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                                                 );
                                                 Arc::from(wrap_chat_ws_frame(&sid_json, &ev_json))
                                             };
-                                        if !try_push_ws_frame(
+                                        if !send_ws_frame_with_backpressure(
                                             &pump_out,
                                             &pump_cancel,
                                             WsMessage::Text(ws_frame.as_ref().to_string()),
-                                            "chat-live",
-                                        ) {
+                                            if is_resync {
+                                                "chat-resync"
+                                            } else {
+                                                "chat-live"
+                                            },
+                                        )
+                                        .await
+                                        {
+                                            return;
+                                        }
+                                        if is_resync {
+                                            let ended_lagged = format!(
+                                                r#"{{"channel":"chat","session_id":{sid_json},"ended":true,"reason":"lagged"}}"#
+                                            );
+                                            let _ = send_ws_frame_with_backpressure(
+                                                &pump_out,
+                                                &pump_cancel,
+                                                WsMessage::Text(ended_lagged),
+                                                "chat-ended-lagged",
+                                            )
+                                            .await;
                                             return;
                                         }
                                     }
                                     let ended = format!(
                                         r#"{{"channel":"chat","session_id":{sid_json},"ended":true}}"#
                                     );
-                                    let _ = try_push_ws_frame(
+                                    let _ = send_ws_frame_with_backpressure(
                                         &pump_out,
                                         &pump_cancel,
                                         WsMessage::Text(ended),
                                         "chat-ended",
-                                    );
+                                    )
+                                    .await;
                                 });
                                 watch_tasks.insert(sid, handle);
                             }
@@ -20863,12 +21000,14 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                                 let ended = format!(
                                     r#"{{"channel":"chat","session_id":{sid_json},"ended":true,"error":"invalid_session"}}"#
                                 );
-                                if !try_push_ws_frame(
+                                if !send_ws_frame_with_backpressure(
                                     &out_tx,
                                     &socket_cancel,
                                     WsMessage::Text(ended),
                                     "chat-invalid",
-                                ) {
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
@@ -23829,6 +23968,7 @@ async fn chat_runtime(
     };
     Json(serde_json::json!({
         "running": running,
+        "server_ts": u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0),
         "source": source,
         "status": status,
         "phase": compaction_phase_started_at.map(|_| "compacting"),
@@ -35485,5 +35625,194 @@ mod session_b95e_regression_tests {
         let f2 = recv_matching(&mut rx2);
         assert!(Arc::ptr_eq(&f1.event_json, &f2.event_json));
         assert!(Arc::ptr_eq(&f1.ws_frame, &f2.ws_frame));
+    }
+
+    #[test]
+    fn replay_log_coalesces_text_reasoning_and_tool_output_across_perf_telemetry() {
+        let mut log = ReplayLog::new(0);
+        log.push(ChatEvent::TextDelta {
+            content: "你".into(),
+            message_id: Some("a-1".into()),
+            part_id: Some("p-1".into()),
+            part_seq: None,
+            part_rev: Some(1),
+        });
+        // 模拟长时间生成期间连续插入 500 帧 250ms ModelPerfUpdate 与 ToolProgress
+        for i in 1..=500 {
+            log.push(ChatEvent::ModelPerfUpdate {
+                request_id: 1,
+                message_id: "a-1".into(),
+                ttft_ms: 300,
+                tps: i as f32,
+            });
+            log.push(ChatEvent::ToolProgress {
+                id: "call-1".into(),
+                progress: format!("step {i}"),
+            });
+        }
+        let latest_text_seq = log.push(ChatEvent::TextDelta {
+            content: "好".into(),
+            message_id: Some("a-1".into()),
+            part_id: Some("p-1".into()),
+            part_seq: None,
+            part_rev: Some(2),
+        });
+        log.push(ChatEvent::ReasoningDelta {
+            content: "思".into(),
+            message_id: Some("a-1".into()),
+            part_id: Some("r-1".into()),
+            part_seq: None,
+            part_rev: Some(1),
+        });
+        log.push(ChatEvent::ModelFirstToken {
+            request_id: 1,
+            message_id: "a-1".into(),
+            ttft_ms: 250,
+        });
+        log.push(ChatEvent::ReasoningDelta {
+            content: "考".into(),
+            message_id: Some("a-1".into()),
+            part_id: Some("r-1".into()),
+            part_seq: None,
+            part_rev: Some(2),
+        });
+
+        // 同 ID 的 ToolOutputChunk 跨越并发工具输出与遥测帧仍可合并
+        log.push(ChatEvent::ToolOutputChunk {
+            id: "call-a".into(),
+            chunk: "a1".into(),
+        });
+        log.push(ChatEvent::ToolOutputChunk {
+            id: "call-b".into(),
+            chunk: "b1".into(),
+        });
+        log.push(ChatEvent::ModelPerfUpdate {
+            request_id: 2,
+            message_id: "a-2".into(),
+            ttft_ms: 100,
+            tps: 12.0,
+        });
+        log.push(ChatEvent::ToolOutputChunk {
+            id: "call-a".into(),
+            chunk: "a2".into(),
+        });
+
+        assert!(
+            log.events.len() <= 10,
+            "unexpected bloat: {}",
+            log.events.len()
+        );
+        let text_entry = log
+            .events
+            .iter()
+            .find(|(_, e)| matches!(e, ChatEvent::TextDelta { part_id: Some(p), .. } if p == "p-1"))
+            .unwrap();
+        assert_eq!(text_entry.0, latest_text_seq);
+        assert!(matches!(&text_entry.1, ChatEvent::TextDelta { content, .. } if content == "你好"));
+        assert!(log.events.iter().any(|(_, e)| matches!(
+            e,
+            ChatEvent::ReasoningDelta { content, .. } if content == "思考"
+        )));
+        assert!(log.events.iter().any(|(_, e)| matches!(
+            e,
+            ChatEvent::ModelPerfUpdate { request_id: 1, tps, .. } if (*tps - 500.0).abs() < 0.01
+        )));
+        assert!(log.events.iter().any(|(_, e)| matches!(
+            e,
+            ChatEvent::ToolProgress { id, progress } if id == "call-1" && progress == "step 500"
+        )));
+        assert!(log.events.iter().any(|(_, e)| matches!(
+            e,
+            ChatEvent::ToolOutputChunk { id, chunk } if id == "call-a" && chunk == "a1a2"
+        )));
+    }
+
+    #[tokio::test]
+    async fn lagged_broadcast_emits_resync_instead_of_fatal_error() {
+        let (bus_tx, bus_rx) = tokio::sync::broadcast::channel::<(u64, ChatEvent)>(2);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(u64, ChatEvent)>();
+        spawn_chat_watch_bus_pump("sess-lag".to_string(), bus_rx, out_tx);
+        for i in 1..=10u64 {
+            let _ = bus_tx.send((
+                i,
+                ChatEvent::ModelPerfUpdate {
+                    request_id: 1,
+                    message_id: "a-1".into(),
+                    ttft_ms: 100,
+                    tps: i as f32,
+                },
+            ));
+        }
+        drop(bus_tx);
+        let mut seen = Vec::new();
+        while let Some((_, ev)) = out_rx.recv().await {
+            seen.push(ev);
+        }
+        assert!(
+            seen.iter()
+                .any(|ev| matches!(ev, ChatEvent::Resync { skipped } if *skipped > 0)),
+            "expected ChatEvent::Resync on broadcast lag, got {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|ev| matches!(ev, ChatEvent::Error { .. })),
+            "broadcast lag must not emit fatal ChatEvent::Error"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_ws_frame_with_backpressure_delivers_more_than_outbound_cap_frames() {
+        use axum::extract::ws::Message as WsMessage;
+
+        let (tx, mut rx) = mpsc::channel::<WsMessage>(STREAM_WS_OUTBOUND_CAP);
+        let cancel = CancellationToken::new();
+        let total_frames = STREAM_WS_OUTBOUND_CAP + 500;
+        let reader = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(_msg) = rx.recv().await {
+                count += 1;
+                if count == total_frames {
+                    break;
+                }
+            }
+            count
+        });
+
+        for idx in 0..total_frames {
+            let ok = send_ws_frame_with_backpressure(
+                &tx,
+                &cancel,
+                WsMessage::Text(format!("{idx}")),
+                "test-head",
+            )
+            .await;
+            assert!(ok, "frame {idx} aborted unexpectedly");
+        }
+        assert!(!cancel.is_cancelled());
+        assert_eq!(reader.await.unwrap(), total_frames);
+    }
+
+    #[test]
+    fn promoted_steer_and_display_record_preserve_is_steer() {
+        let promoted = message_info! {
+            turn_id: Some(1),
+            role: "user".into(),
+            id: Some("u-steer".into()),
+            content: "补充一条要求".into(),
+            internal_origin: Some("promoted_steer".into()),
+            is_steer: true,
+        };
+        assert!(is_steer_user_message(&promoted));
+
+        let record = display_record_from_message_info("sess-1", 1, &promoted);
+        assert!(record.is_steer);
+        let restored = display_record_to_message_info(&record);
+        assert!(restored.is_steer);
+        assert!(is_steer_user_message(&restored));
+
+        let mut legacy_record = record;
+        legacy_record.is_steer = false;
+        let restored_legacy = display_record_to_message_info(&legacy_record);
+        assert!(restored_legacy.is_steer);
+        assert!(is_steer_user_message(&restored_legacy));
     }
 }

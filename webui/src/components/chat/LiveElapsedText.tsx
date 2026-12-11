@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { useT } from '../../settings';
 import { formatTurnElapsed } from '../../lib/turnTimer';
+import { serverNowMs } from '../../lib/serverClock';
 import { ElapsedBadge } from './ElapsedBadge';
 
 /**
@@ -15,13 +16,24 @@ export function LiveElapsedText({
   className?: string;
 }) {
   const t = useT();
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => serverNowMs());
 
   useEffect(() => {
     if (anchorMs == null || !Number.isFinite(anchorMs)) return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    setNowMs(serverNowMs());
+    const id = window.setInterval(() => setNowMs(serverNowMs()), 1000);
+    const snap = () => {
+      if (document.visibilityState !== 'hidden') {
+        setNowMs(serverNowMs());
+      }
+    };
+    document.addEventListener('visibilitychange', snap);
+    window.addEventListener('focus', snap);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', snap);
+      window.removeEventListener('focus', snap);
+    };
   }, [anchorMs]);
 
   if (anchorMs == null || !Number.isFinite(anchorMs)) return null;

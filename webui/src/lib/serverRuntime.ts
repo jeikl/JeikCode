@@ -77,6 +77,7 @@ export function resolveRuntimeBusyAction(input: {
 /** 服务端 `/chat/runtime` 快照（字段缺失时按空闲处理）。 */
 export interface ServerChatRuntime {
   running?: boolean;
+  server_ts?: number;
   source?: string | null;
   status?: string | null;
   /** 权威执行阶段；`compacting` 时与 `compaction_started_at` 一起恢复标记与计时。 */

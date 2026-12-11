@@ -790,7 +790,8 @@ export type SSEEvent =
   | { type: 'stopped'; session_id?: string; operation_id?: string }
   | { type: 'error'; message: string; message_id?: string; operation_id?: string; event_id?: string }
   /** 连上来的第一帧权威运行状态：不靠 replay/轮询收尾。 */
-  | { type: 'state'; running: boolean; stop_reason?: string; message?: string }
+  | { type: 'state'; running: boolean; stop_reason?: string; message?: string; server_ts?: number }
+  | { type: 'resync'; session_id?: string; skipped?: number }
   | { type: 'warning'; message: string; message_id?: string; /** Live path: committed compaction's post-context tokens. */ tokens_after?: number }
   /** Committed compaction: update the context meter immediately (no usage follows). */
   | { type: 'context_compacted'; session_id?: string; tokens: number }
@@ -1426,7 +1427,9 @@ export async function getChatRuntime(sessionId: string): Promise<ServerChatRunti
     { headers: authHeaders() },
   );
   if (!resp.ok) throw new Error(`chat runtime failed: ${resp.status}`);
-  return (await resp.json()) as ServerChatRuntime;
+  const data = (await resp.json()) as ServerChatRuntime;
+  observeServerTime(data.server_ts);
+  return data;
 }
 
 /** Unanswered interactive prompts for an active turn (Build / AcceptEdits / Plan).
@@ -1575,9 +1578,14 @@ export async function watchChatSession(
       const decoder = new TextDecoder();
       let buffer = '';
       let terminalSeen = false;
+      let resyncRequested = false;
 
       const emit = (event: SSEEvent & SeqTaggedFrame) => {
         observeServerTime(event.server_ts);
+        if (event.type === 'resync') {
+          resyncRequested = true;
+          return;
+        }
         if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
           terminalSeen = true;
         }
@@ -1625,6 +1633,9 @@ export async function watchChatSession(
       }
       if (hiddenPaused) {
         continue;
+      }
+      if (resyncRequested && !terminalSeen) {
+        throw new Error('watch_resync');
       }
       if (!terminalSeen) {
         onEvent({
@@ -1907,6 +1918,7 @@ export interface SessionMessage {
   synthetic?: boolean;
   internal_origin?: string;
   internalOrigin?: string;
+  is_steer?: boolean;
   tool_calls?: ToolCallInfo[];
   tool_result?: ToolResultInfo;
   artifacts?: unknown;

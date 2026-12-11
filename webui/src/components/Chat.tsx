@@ -426,6 +426,13 @@ import {
   shouldAdoptAuthoritativeTail,
   tailAssistantHasUnresolvedTools,
 } from '../lib/chatSettle';
+import { serverNowMs } from '../lib/serverClock';
+import {
+  canUseStreamMux,
+  isMuxChatWatcherSubscribed,
+  isMuxFallbackActive,
+  probeMuxOnWakeup,
+} from '../lib/streamMux';
 
 /**
  * Freeze a todo snapshot onto the last assistant message's trailing `todo_list`
@@ -657,6 +664,7 @@ export function Chat({
   // message) when the turn's final body returns / is cancelled.
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
   const turnStartedAtRef = useRef<number | null>(null);
+  const turnStartedAtIsLocalFallbackRef = useRef<boolean>(false);
   const turnStartedAtBySessionRef = useRef<Map<string, number>>(new Map());
   /** A real terminal ended the previous task. The next clock start must treat the
    *  following user row as a NEW root, even when it is a steer card. A programmatic
@@ -710,18 +718,19 @@ export function Chat({
   function markTurnTerminal(sid?: string | null) {
     if (!sid) return;
     terminalSeenBySessionRef.current.add(sid);
-    terminalAtBySessionRef.current.set(sid, Date.now());
+    terminalAtBySessionRef.current.set(sid, serverNowMs());
   }
 
   function startTurnClock(sessionId?: string | null, explicitStartTs?: number) {
     // 同一 turn 内（含中途 steer / 立即发送的方向改变）绝不重置计时器。
     // 只有真正的 turn 终态会经由 finishTurnClock 清空 epoch，下一 turn 才会重新计时。
     if (turnStartedAtRef.current != null) return;
-    const now = Date.now();
+    const now = serverNowMs();
     const targetId = sessionId ?? activeIdRef.current;
     const afterTerminal = !!targetId && terminalSeenBySessionRef.current.has(targetId);
     const terminalAt = targetId ? terminalAtBySessionRef.current.get(targetId) : undefined;
     let epoch = explicitStartTs;
+    let usedLocalFallback = false;
     if (epoch == null && targetId && !afterTerminal) {
       const stored = getStoredTurnClock(targetId);
       if (stored && stored > 0 && stored <= now) epoch = stored;
@@ -736,11 +745,16 @@ export function Chat({
         epoch = afterTerminal ? Math.max(lastUserTs, terminalAt ?? 0) : lastUserTs;
       } else if (!afterTerminal && transcriptHasOpenUserTurn(messagesRef.current)) {
         epoch = resumeTurnClockEpoch(now, lastUserTs);
+        usedLocalFallback = lastUserTs == null || !Number.isFinite(lastUserTs) || lastUserTs <= 0;
       }
     }
     if (epoch == null && afterTerminal && terminalAt) epoch = terminalAt;
-    if (epoch == null || epoch > now) epoch = now;
+    if (epoch == null || epoch > now) {
+      epoch = now;
+      usedLocalFallback = true;
+    }
     turnStartedAtRef.current = epoch;
+    turnStartedAtIsLocalFallbackRef.current = usedLocalFallback;
     if (targetId) {
       turnStartedAtBySessionRef.current.set(targetId, epoch);
       setStoredTurnClock(targetId, epoch);
@@ -752,10 +766,16 @@ export function Chat({
   }
   function adoptTurnUserTs(ts?: number, force = false) {
     if (ts == null || !Number.isFinite(ts) || ts <= 0) return;
-    const now = Date.now();
+    const now = serverNowMs();
     const effectiveTs = ts > now ? now : ts;
-    if (force || turnStartedAtRef.current == null || effectiveTs < turnStartedAtRef.current) {
+    if (
+      force ||
+      turnStartedAtIsLocalFallbackRef.current ||
+      turnStartedAtRef.current == null ||
+      effectiveTs < turnStartedAtRef.current
+    ) {
       turnStartedAtRef.current = effectiveTs;
+      turnStartedAtIsLocalFallbackRef.current = false;
       setTurnStartedAt(effectiveTs);
       const sid = activeIdRef.current;
       if (sid) {
@@ -772,10 +792,12 @@ export function Chat({
       setStoredTurnClock(targetId, null);
     }
     turnStartedAtRef.current = null;
+    turnStartedAtIsLocalFallbackRef.current = false;
     setTurnStartedAt(null);
     if (started == null || opts?.stamp === false) return;
-    const totalElapsed = Date.now() - started;
-    const stamped = stampLastAssistantElapsed(messagesRef.current, totalElapsed, Date.now(), { overwrite: true });
+    const now = serverNowMs();
+    const totalElapsed = now - started;
+    const stamped = stampLastAssistantElapsed(messagesRef.current, totalElapsed, now, { overwrite: true });
     messagesRef.current = stamped;
     if (targetId) {
       messageCacheRef.current.set(targetId, stamped);
@@ -807,7 +829,7 @@ export function Chat({
   function setBusyAndClock(next: boolean, explicitStartTs?: number, opts?: { stamp?: boolean }) {
     if (next) {
       startTurnClock(undefined, explicitStartTs);
-      lastLiveContentRef.current = Date.now();
+      lastLiveContentRef.current = serverNowMs();
     } else finishTurnClock(opts);
     busyRef.current = next;
     setBusy(next);
@@ -936,12 +958,19 @@ export function Chat({
       hasPendingTurnHandover: pendingHandover,
       inManualStopGuard: guarded,
     });
+    const authStartedAt =
+      typeof runtime?.compaction_started_at === 'number' && runtime.compaction_started_at > 0
+        ? runtime.compaction_started_at
+        : typeof runtime?.started_at === 'number' && runtime.started_at > 0
+          ? runtime.started_at
+          : undefined;
     if (action === 'arm') {
-      armRunningForSession(
-        sid,
-        runtime?.compaction_started_at ?? runtime?.started_at ?? undefined,
-      );
+      armRunningForSession(sid, authStartedAt);
       return;
+    }
+    // 已处于 busy 时也要校准计时器：若之前仅以本地时钟兜底或比服务端 started_at 更晚，立刻拉齐（保留更早的连续 send-now 起点）。
+    if (running && authStartedAt !== undefined) {
+      adoptTurnUserTs(authStartedAt, false);
     }
     if (action === 'settle') {
       suppressedIdleBySessionRef.current.delete(sid);
@@ -3110,6 +3139,7 @@ export function Chat({
 
     return (event: SSEEvent) => {
       params.onValidEvent?.();
+      if (event.type === 'resync') return;
       // 握手帧带 cursor。回放帧的 seq 要等决定落笔后再推进：
       // 折叠线以上先按住的帧如果提前记账，断线重连会把还没画上的新回合跳过。
       if (event.type === 'session_start') {
@@ -3357,10 +3387,46 @@ export function Chat({
     let lastFrameAt = Date.now();
 
     // 带游标自愈推流循环 (Self-Healing Stream with Cursor)：
-    // 彻底解决网络颠簸、TCP假死超时或无报错静默断流导致的“推流停止卡住”顽疾。
+    // 彻底解决网络颠簸、TCP假死超时或长锁屏断网导致的“推流停止卡住”顽疾；
+    // 只要未收到终态且服务端未明确返回空闲，就在 200ms..15s 退避下持续重连并在联网/亮屏瞬间零延迟唤醒。
+    const waitForRetryOrWakeup = (delayMs: number, signal: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          signal.removeEventListener('abort', finish);
+          if (typeof window !== 'undefined') window.removeEventListener('online', onWake);
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
+          resolve();
+        };
+        const onWake = () => {
+          if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+            finish();
+          }
+        };
+        const timer = setTimeout(finish, delayMs);
+        signal.addEventListener('abort', finish, { once: true });
+        if (typeof window !== 'undefined') window.addEventListener('online', onWake);
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
+      });
+
+    const probeServerRuntime = () =>
+      getChatRuntime(loadId)
+        .catch(() =>
+          getActiveChatSessions().then((actives) => ({
+            running: Array.isArray(actives) && actives.includes(loadId),
+          })),
+        )
+        .catch(() => null);
+
     const runStreamWithAutoRecovery = async () => {
       let retryCount = 0;
-      const maxRetries = 5;
 
       while (!terminalSeen && !watchAbort.signal.aborted) {
         if (
@@ -3446,34 +3512,25 @@ export function Chat({
         // 终态达成或被主动终止：正常退出自愈循环
         if (terminalSeen || watchAbort.signal.aborted) break;
 
-        // 走到这里说明推流意外中断（未收终态 EOF、假死超时被看门狗中断或网络抖动）
-        // 快速探针：检查后端该会话是否仍在运行
-        try {
-          const actives = await getActiveChatSessions();
-          if (!actives.includes(loadId)) {
-            // 后端该回合已收尾（说明是在最终完成阶段断开），退出循环走磁盘对账
-            break;
-          }
-        } catch {
-          // 探针网络异常，继续尝试重连
-        }
-
+        // 走到这里说明推流意外中断（未收终态 EOF、假死超时被看门狗中断、滞后 resync 或网络抖动）。
+        // 只有服务端明确确认空闲时才结束观察；离线探测失败绝对不能误判成空闲！
+        const probed = await probeServerRuntime();
         if (watchAbort.signal.aborted) break;
+        if (probed !== null && !serverRuntimeRunning(probed)) {
+          break;
+        }
+        if (probed && serverRuntimeRunning(probed) && activeIdRef.current === loadId) {
+          applyServerRuntime(loadId, probed);
+        }
 
         retryCount += 1;
-        if (retryCount > maxRetries) {
-          break; // 超过重试上限，降级到磁盘对账
-        }
-
-        // 指数退避：第一次 100ms 极速自愈，后续 300ms, 600ms, 1200ms...
-        const delay = Math.min(100 * Math.pow(2, retryCount - 1), 2000);
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        // 指数退避封顶 15s，且在亮屏 / online 瞬间立即唤醒重连
+        const delay = Math.min(200 * Math.pow(2, Math.min(retryCount - 1, 6)), 15_000);
+        await waitForRetryOrWakeup(delay, watchAbort.signal);
       }
 
-      // 无论何种非正常退出（重试耗尽或后端收尾中断），若尚未送达终态，
-      // 不要在这里“凭本地状态”收尾：立刻重新挂上权威观察流。
-      // 它的首帧会带回真实运行状态，并在回合结束时送达终态；
-      // 同一会话只允许一条订阅（若已存在则不重复挂）。
+      // 无论何种非正常退出（后端收尾确认空闲），若尚未送达终态，仅当服务端明确返回空闲时收尾；
+      // 若此时仍然处于断网状态（runtime === null），延迟重挂而不是假收尾成停止态！
       if (!terminalSeen && !watchAbort.signal.aborted) {
         const currentWatcher = sessionWatchersRef.current.get(loadId);
         if (currentWatcher && currentWatcher !== watchAbort) return;
@@ -3485,48 +3542,51 @@ export function Chat({
         }
         if (isSessionTurnHandoverProtected(loadId)) return;
         const exitGen = sessionGenerationRef.current;
-        void getChatRuntime(loadId)
-          .catch(() =>
-            getActiveChatSessions()
-              .then((actives) => ({ running: Array.isArray(actives) && actives.includes(loadId) }))
-              .catch(() => ({ running: false })),
-          )
-          .then((runtime) => {
-            if (sessionGenerationRef.current !== exitGen) return;
-            if (sessionWatchersRef.current.get(loadId)) return;
-            if (hasRunningLocalSend(loadId) || isSessionTurnHandoverProtected(loadId)) return;
-            if (serverRuntimeRunning(runtime)) {
-              if (!isSessionInManualStopGuard(loadId)) {
-                startDetachedHistoryPoll(effectiveProjectHash, loadId, exitGen, {
-                  localReattach: true,
-                  background: activeIdRef.current !== loadId,
-                });
-              }
-              return;
+        void probeServerRuntime().then((runtime) => {
+          if (sessionGenerationRef.current !== exitGen) return;
+          if (sessionWatchersRef.current.get(loadId)) return;
+          if (hasRunningLocalSend(loadId) || isSessionTurnHandoverProtected(loadId)) return;
+          if (runtime === null || serverRuntimeRunning(runtime)) {
+            if (runtime && activeIdRef.current === loadId) {
+              applyServerRuntime(loadId, runtime);
             }
-            settleSessionRunningState(loadId);
-            if (activeIdRef.current === loadId) {
-              setBusyAndClock(false);
-              busyRef.current = false;
-              if (effectiveProjectHash) {
-                settleToIdleWatch(effectiveProjectHash, loadId, exitGen);
-                void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
-              }
-            } else {
-              // 后台会话收尾绝不能调用前台结算路径污染当前正在运行的前台会话 busy/idleWatch。
-              settleBackgroundSessionFromAuthority(loadId);
+            if (!isSessionInManualStopGuard(loadId)) {
+              startDetachedHistoryPoll(effectiveProjectHash, loadId, exitGen, {
+                localReattach: true,
+                background: activeIdRef.current !== loadId,
+              });
             }
-          });
+            return;
+          }
+          settleSessionRunningState(loadId);
+          if (activeIdRef.current === loadId) {
+            setBusyAndClock(false);
+            busyRef.current = false;
+            if (effectiveProjectHash) {
+              settleToIdleWatch(effectiveProjectHash, loadId, exitGen);
+              void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
+            }
+          } else {
+            // 后台会话收尾绝不能调用前台结算路径污染当前正在运行的前台会话 busy/idleWatch。
+            settleBackgroundSessionFromAuthority(loadId);
+          }
+        });
       }
     };
 
-    // 静默看门狗：本端仍认为回合在跑，却超过 30s 没收到任何帧时，先向后端确认会话是否仍在运行。
-    // 若后端仍在运行（例如超长代码生成静默期），保持 busy 与当前画布不动，绝不用旧磁盘快照抹掉在途内容！
-    // 只有后端已明确空闲时，才拉取磁盘权威快照并收尾。
+    // 静默看门狗：既周期检查 30s 静默期，也即时捕获“复用 WebSocket 已掉线但 AbortController 未知”的孤儿流，
+    // 发现通道死亡立即重构重连并拉齐服务端计时锚点；仅当服务端明确空闲时才收尾。
     const silenceProbe = window.setInterval(() => {
       if (terminalSeen || watchAbort.signal.aborted || !effectiveProjectHash) return;
-      if (Date.now() - lastFrameAt < 30000) return;
+      const silenceMs = Date.now() - lastFrameAt;
+      const muxOrphaned =
+        canUseStreamMux() &&
+        !isMuxFallbackActive() &&
+        !isMuxChatWatcherSubscribed(loadId) &&
+        silenceMs >= 8000;
+      if (!muxOrphaned && silenceMs < 30000) return;
       lastFrameAt = Date.now();
+      probeMuxOnWakeup();
       getChatRuntime(loadId)
         .catch(() =>
           getActiveChatSessions().then((active) => ({
@@ -3536,24 +3596,40 @@ export function Chat({
         .then((runtime) => {
           if (terminalSeen || watchAbort.signal.aborted) return;
           if (hasRunningLocalSend(loadId) || isSessionTurnHandoverProtected(loadId)) return;
-          if (!serverRuntimeRunning(runtime)) {
-            terminalSeen = true;
-            watchAbort.abort();
-            if (sessionWatchersRef.current.get(loadId) === watchAbort) {
-              sessionWatchersRef.current.delete(loadId);
-            }
-            if (localActiveStreamsBySessionRef.current.get(loadId)?.abortController === watchAbort) {
-              localActiveStreamsBySessionRef.current.delete(loadId);
-            }
-            settleSessionRunningState(loadId);
+          if (serverRuntimeRunning(runtime)) {
             if (activeIdRef.current === loadId) {
-              setBusyAndClock(false);
-              busyRef.current = false;
-              settleToIdleWatch(effectiveProjectHash, loadId, sessionGenerationRef.current);
-              void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
-            } else {
-              settleBackgroundSessionFromAuthority(loadId);
+              applyServerRuntime(loadId, runtime);
             }
+            if (muxOrphaned || silenceMs >= 60000) {
+              watchAbort.abort();
+              if (sessionWatchersRef.current.get(loadId) === watchAbort) {
+                sessionWatchersRef.current.delete(loadId);
+              }
+              if (!isSessionInManualStopGuard(loadId)) {
+                startDetachedHistoryPoll(effectiveProjectHash, loadId, loadGeneration, {
+                  localReattach: true,
+                  background: activeIdRef.current !== loadId,
+                });
+              }
+            }
+            return;
+          }
+          terminalSeen = true;
+          watchAbort.abort();
+          if (sessionWatchersRef.current.get(loadId) === watchAbort) {
+            sessionWatchersRef.current.delete(loadId);
+          }
+          if (localActiveStreamsBySessionRef.current.get(loadId)?.abortController === watchAbort) {
+            localActiveStreamsBySessionRef.current.delete(loadId);
+          }
+          settleSessionRunningState(loadId);
+          if (activeIdRef.current === loadId) {
+            setBusyAndClock(false);
+            busyRef.current = false;
+            settleToIdleWatch(effectiveProjectHash, loadId, sessionGenerationRef.current);
+            void syncSessionCacheFromDisk(effectiveProjectHash, loadId);
+          } else {
+            settleBackgroundSessionFromAuthority(loadId);
           }
         })
         .catch(() => {});
@@ -4252,7 +4328,13 @@ export function Chat({
             cur.lastFailedAt = Date.now();
             idleWatchFlashDisconnectsRef.current.set(loadId, cur);
             if (cur.count >= 3) {
-              console.warn(`[watch] Idle watch circuit breaker triggered for ${loadId} after ${cur.count} consecutive flash disconnects.`);
+              const slowDelay = Math.min(5000 * Math.pow(2, Math.min(cur.count - 3, 2)), 15000);
+              idleWatchTimerRef.current = setTimeout(() => {
+                idleWatchTimerRef.current = null;
+                if (activeIdRef.current === loadId && sessionGenerationRef.current === loadGeneration) {
+                  startIdleWatch(projectHash, loadId, loadGeneration);
+                }
+              }, slowDelay);
               return;
             }
           }
@@ -4266,8 +4348,54 @@ export function Chat({
         }
       }
     }).catch((err) => {
-      if (err?.name === 'AbortError') return;
-      // 静默失败：不阻塞空闲态使用，下一次会话聚焦/刷新会重建。
+      if (err?.name === 'AbortError' || abort.signal.aborted) return;
+      if (idleWatchAbortRef.current !== abort && detachedWatchAbortRef.current !== abort) return;
+      if (idleWatchAbortRef.current === abort) idleWatchAbortRef.current = null;
+      if (sessionWatchersRef.current.get(loadId) === abort) {
+        sessionWatchersRef.current.delete(loadId);
+      }
+      if (activeIdRef.current !== loadId || sessionGenerationRef.current !== loadGeneration) return;
+      // WS 重置 / 断网 / lag resync 绝不能让活跃升级或待机监听静默死亡：按权威运行态决定接力推流或带退避重挂待机。
+      if (activated && !terminalSeen) {
+        void getChatRuntime(loadId)
+          .then((runtime) => {
+            if (activeIdRef.current !== loadId || sessionGenerationRef.current !== loadGeneration) return;
+            if (serverRuntimeRunning(runtime)) {
+              applyServerRuntime(loadId, runtime);
+              if (!isSessionInManualStopGuard(loadId)) {
+                startDetachedHistoryPoll(projectHash, loadId, loadGeneration, { localReattach: true });
+              }
+            } else {
+              settleToIdleWatch(projectHash, loadId, loadGeneration);
+              void syncSessionCacheFromDisk(projectHash, loadId);
+            }
+          })
+          .catch(() => {
+            if (activeIdRef.current !== loadId || sessionGenerationRef.current !== loadGeneration) return;
+            if (!isSessionInManualStopGuard(loadId)) {
+              startDetachedHistoryPoll(projectHash, loadId, loadGeneration, { localReattach: true });
+            }
+          });
+        return;
+      }
+      const cur = idleWatchFlashDisconnectsRef.current.get(loadId) ?? { count: 0, lastFailedAt: 0 };
+      const isFlash = Date.now() - connectedAt <= 3000;
+      if (isFlash) {
+        cur.count += 1;
+        cur.lastFailedAt = Date.now();
+        idleWatchFlashDisconnectsRef.current.set(loadId, cur);
+      } else {
+        idleWatchFlashDisconnectsRef.current.delete(loadId);
+      }
+      const backoffMs = isFlash
+        ? Math.min(1500 * Math.pow(2, Math.min(cur.count - 1, 3)), 15000)
+        : 1000;
+      idleWatchTimerRef.current = setTimeout(() => {
+        idleWatchTimerRef.current = null;
+        if (activeIdRef.current === loadId && sessionGenerationRef.current === loadGeneration) {
+          startIdleWatch(projectHash, loadId, loadGeneration);
+        }
+      }, backoffMs);
     });
   }
   // Cache of session messages, used to preserve in-progress streaming turns when switching sessions.
@@ -5770,7 +5898,7 @@ export function Chat({
               seedAppliedTodoIds(loadId, todoCallIdsFromMessages(displayMessages));
             }
             applySessionTokens(loadId, displayMessages, sessionResult.value.token_usage ?? undefined);
-            resumeClockFrom = [...displayMessages].reverse().find((m) => m.role === 'user')?.ts;
+            resumeClockFrom = rootTurnUserTs(displayMessages, displayMessages.length);
           }
           const origin = sessionResult.value.origin;
           protocolSessionRef.current = origin === 'protocol';
@@ -5843,17 +5971,26 @@ export function Chat({
             liveIdleSnapshotRef.current = false;
             heldDuplicateUserRef.current = null;
             liveLifecycleRef.current = { running: true, terminalConsumed: false };
-            const compactionResumeTs =
+            const authoritativeStart =
               hydratedRuntime?.phase === 'compacting' || hydratedRuntime?.status === 'compacting'
                 ? hydratedRuntime.phase_started_at ??
                   hydratedRuntime.compaction_started_at ??
                   hydratedRuntime.started_at ??
                   undefined
-                : undefined;
+                : typeof hydratedRuntime?.compaction_started_at === 'number' &&
+                    hydratedRuntime.compaction_started_at > 0
+                  ? hydratedRuntime.compaction_started_at
+                  : typeof hydratedRuntime?.started_at === 'number' && hydratedRuntime.started_at > 0
+                    ? hydratedRuntime.started_at
+                    : undefined;
+            const fallbackRoot =
+              resumeClockFrom ?? rootTurnUserTs(messagesRef.current, messagesRef.current.length);
             const effectiveResumeTs =
-              compactionResumeTs ??
-              resumeClockFrom ??
-              [...messagesRef.current].reverse().find((m) => m.role === 'user')?.ts;
+              hydratedRuntime?.phase === 'compacting' || hydratedRuntime?.status === 'compacting'
+                ? authoritativeStart ?? fallbackRoot
+                : fallbackRoot && authoritativeStart
+                  ? Math.min(fallbackRoot, authoritativeStart)
+                  : (fallbackRoot ?? authoritativeStart);
             setBusyAndClock(true, effectiveResumeTs);
             busyRef.current = true;
             requestIdRef.current = loadId;
@@ -6202,6 +6339,11 @@ export function Chat({
         networkOfflineRef.current &&
         (typeof navigator === 'undefined' || navigator.onLine !== false);
       if (recoveredFromOffline) networkOfflineRef.current = false;
+      const connectionDoubtful = wasHidden || recoveredFromOffline || hiddenForLong;
+      if (connectionDoubtful) {
+        // 先行主动探测并清理已半开的复用 WebSocket，避免后续活跃校验误把幽灵通道当成存活。
+        probeMuxOnWakeup();
+      }
       {
         getApprovalModeState(activeIdRef.current ?? undefined)
           .then((current) => {
@@ -6224,15 +6366,11 @@ export function Chat({
               if (cancelled || activeIdRef.current !== sid) return;
               const isRunning = Array.isArray(activeSessions) && activeSessions.includes(sid);
               if (isRunning) {
-                // 关键防线：本会话的 watch 通道仍然健在时绝不再订阅一次。
-                // 关键根因修复：移动端或熄屏切后台 (wasHidden / recoveredFromOffline) 时，
-                // 底层 TCP/SSE 极大概率已被系统静默关闭，但 AbortController 绝不会自动变成 aborted。
-                // 若此时盲目依靠 watcherAlive 直接 return，就会陷入“左上角转圈、右下角停止态、
-                // 画面永久卡住不拉最新”的僵死连接灾难！
-                // 只要页面经历过隐藏/离线，旧连接必定不可信，必须强制重新水合最新快照并订阅！
                 const watcher = sessionWatchersRef.current.get(sid);
-                const watcherAlive = !!watcher && !watcher.signal.aborted;
-                const connectionDoubtful = wasHidden || recoveredFromOffline || hiddenForLong;
+                const watcherAlive =
+                  !!watcher &&
+                  !watcher.signal.aborted &&
+                  (!canUseStreamMux() || isMuxFallbackActive() || isMuxChatWatcherSubscribed(sid));
                 if (watcherAlive && !connectionDoubtful) return;
                 if (
                   connectionDoubtful ||
@@ -6517,7 +6655,10 @@ export function Chat({
         if (!internal) closeCompletedTurnTodos();
         if (internal) continue;
         const rawContent = msg.content ?? '';
-        const isSteer = isSteerUserMessage({ role: 'user', content: rawContent });
+        const isSteer =
+          msg.is_steer === true ||
+          displayOrigin === 'promoted_steer' ||
+          isSteerUserMessage({ role: 'user', content: rawContent });
         // Server text wins. The legacy adapter is the only place that parses
         // protocol strings, and only when `display_text` is absent.
         const visible = resolveUserDisplayText(msg);
@@ -10294,8 +10435,12 @@ export function Chat({
         const userTs =
           event.created_at && Number.isFinite(event.created_at) && event.created_at > 0
             ? event.created_at
-            : Date.now();
-        adoptTurnUserTs(userTs, event.created_at != null && event.created_at > 0);
+            : serverNowMs();
+        const incomingIsSteer = isSteerUserMessage({ role: 'user', content: event.content });
+        adoptTurnUserTs(
+          userTs,
+          !incomingIsSteer && event.created_at != null && event.created_at > 0,
+        );
         // 长回合切回/重连时，`/chat/watch` 会在回放头部补发本轮开场提问 `opening_user`（如 16:45）。
         // 若该提问已经退到当前 48 行尾窗折叠线之上（`outlineHit.index < historyOffsetRef.current`），
         // 绝不能把它当成新消息再次贴到画布最底部重走一遍发送流程！
@@ -11829,11 +11974,7 @@ export function Chat({
     stopIdleWatch();
     // 新回合已进入投递：程序化停止（立即发送）的抑制标记到此为止，绝不能影响后续真实的用户停止。
     // 立即发送要等 stopped 先吃掉标记；这里提前清掉会让终态把其余排队卡片回吐到输入框。
-    if (!opts?.alreadyOnCanvas) {
-      programmaticStopMarkRef.current = null;
-      persistProgrammaticStopMark(null);
-    }
-    const now = Date.now();
+    const now = serverNowMs();
     // 乐观气泡的身份：`POST /chat` 的 `request_id` 就是后端落盘的消息 id。
     // 在画之前就铸造，画布从第一帧起就能按 id 判重（不必等回声/身份帧）。
     // Not crypto.randomUUID(): unavailable on http://LAN-IP (non-secure context).
@@ -12799,7 +12940,7 @@ export function Chat({
         return;
       }
     }
-    const now = Date.now();
+    const now = serverNowMs();
     const turnIndex = nextTurnNavIndex();
     rememberTurnOutline(clean || (images.length > 0 ? '[图片]' : ''), turnIndex, nextOutlineOrdinal(), requestId);
     const cur = messagesRef.current;
@@ -13066,7 +13207,7 @@ export function Chat({
     // 2. 关键：立即发送时保持/确立全局运行中（busy）状态，发送按钮立即呈现红色可停止方块。
     //    回合仍在跑 = 中途改变方向，保留连续工作计时器；
     //    回合已经 stop = 上一任务完成，新回合从此刻重新计时。
-    setBusyAndClock(true, wasRunning ? undefined : Date.now());
+    setBusyAndClock(true, wasRunning ? undefined : serverNowMs());
     busyRef.current = true;
     if (currentSid) {
       localTurnSessionsRef.current.add(currentSid);
@@ -15752,13 +15893,7 @@ export function Chat({
             lastRole,
           });
           if (!mode) return null;
-          let lastUserTs: number | undefined = undefined;
-          for (let i = messages.length - 1; i >= 0; i--) {
-            if (messages[i].role === 'user') {
-              lastUserTs = messages[i].ts;
-              break;
-            }
-          }
+          const lastUserTs = rootTurnUserTs(messages, messages.length);
           const statusAnchor = busy
             ? resolveLiveElapsedAnchor({
                 compacting: isCompactingCurrent,
