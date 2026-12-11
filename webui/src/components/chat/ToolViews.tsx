@@ -4,6 +4,7 @@ import { toolMatchesSearch } from '../../lib/canvasSearch';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import {
   compactToolDisplay,
+  isShortToolName,
   computeToolDiffStats,
   formatToolDetail,
   formatToolPayload,
@@ -303,7 +304,16 @@ export function ToolRowView({
         }}
       >
         <span class="tool-glyph" aria-hidden="true">{glyph}</span>
-        <span class="tool-name notranslate" translate={false} title={tool.name}>
+        <span
+          class={
+            'tool-name notranslate' +
+            (isShortToolName(compactDisplay.description.map((p) => p.text).join(''))
+              ? ' is-short'
+              : '')
+          }
+          translate={false}
+          title={tool.name}
+        >
           {compactDisplay.description.map((part, i) => (
             <span key={i} class={'tool-tone-' + part.tone}>
               {highlightText(part.text, search)}

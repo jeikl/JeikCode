@@ -893,6 +893,17 @@ function mcpDescription(name: string): ToolTextPart[] {
   return [{ text: rest || 'MCP', tone: 'name' }];
 }
 
+/**
+ * 短名判定：按渲染后显示名去掉空白与分隔符（` ` `/` `·` `_` `-`）后的字符数 < 5。
+ * 短名（如 Grep/Read/Bash/Task/Edit）在折叠行内绝对优先展示完整，绝不被参数挤压；
+ * 长名（如 Write/CodeExplore/MCP 的 `server / tool`）则按自然宽度与参数竞争。
+ * 使用码点计数，中文与 emoji 不会被拆分。
+ */
+export function isShortToolName(displayText: string): boolean {
+  const stripped = displayText.replace(/[\s/·_-]+/g, '');
+  return [...stripped].length > 0 && [...stripped].length < 5;
+}
+
 function firstLine(text: string, max = 120): string {
   const line = text.trim().split(/\r?\n/, 1)[0] ?? '';
   return line.length > max ? line.slice(0, max - 1) + '…' : line;

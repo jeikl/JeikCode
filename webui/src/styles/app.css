@@ -23339,19 +23339,29 @@ select option {
 }
 .tool-header .tool-name {
   display: block !important;
-  flex: 0 1 auto !important;
+  /* 长名自然宽度竞争：flex-shrink 0.4（参数区为 1），负空间约 71% 由参数先让位；
+     参数触到 6ch 地板后，名字才在残余空间内省略尾部。无百分比硬上限，避免 Grep→Gre。 */
+  flex: 0 0.4 auto !important;
   min-width: 0 !important;
-  max-width: 38% !important;
+  max-width: none !important;
   overflow: hidden !important;
   text-overflow: ellipsis !important;
   white-space: nowrap !important;
   font-size: 13px !important;
   font-weight: 650 !important;
 }
+.tool-header .tool-name.is-short {
+  /* 短名（去分隔符后 <5 字符，如 Grep/Read/Bash）绝对优先：禁止收缩、无上限，
+     参数再长也不能把 Grep 挤成 Gre；极端情况下由参数区吸收收缩。 */
+  flex: 0 0 auto !important;
+  max-width: none !important;
+}
 .tool-header .tool-key-param {
   display: block !important;
-  flex: 1 1 0 !important;
-  min-width: 0 !important;
+  /* 参数先让位：shrink 1 高于长名 0.4，负空间优先从这里扣；min-width 6ch 为可读地板，
+     地板之后剩余缺口再由工具名以 0.4 权重吸收，保证行不溢出。 */
+  flex: 1 1 auto !important;
+  min-width: 6ch !important;
   overflow: hidden !important;
   text-overflow: ellipsis !important;
   white-space: nowrap !important;
@@ -23398,7 +23408,9 @@ select option {
 /* Bash terminal rows: the human-readable summary gets priority, but must stop
    before the fixed status/time/chevron boundary on both desktop and mobile. */
 .tool-body.kind-terminal .tool-name {
-  flex: 0 1 auto !important;
+  /* Bash 名称+摘要混排按长名竞争（shrink 0.4 与通用长名规则对齐），再由 max-width
+     挡住状态/耗时/箭头区。纯短名 Bash（无摘要）走下方 is-short 例外：不收缩。 */
+  flex: 0 0.4 auto !important;
   max-width: calc(100% - 144px) !important;
   min-width: 0 !important;
   height: 20px !important;
@@ -23406,10 +23418,19 @@ select option {
   text-overflow: ellipsis !important;
   white-space: nowrap !important;
 }
+.tool-body.kind-terminal .tool-name.is-short {
+  flex: 0 0 auto !important;
+}
 
 @media (max-width: 768px) {
   .tool-header { align-items: center !important; row-gap: 0 !important; }
-  .tool-header .tool-name { max-width: 42% !important; font-size: 12px !important; }
+  .tool-header .tool-name {
+    /* 窄屏同桌面规则：短名不收缩 > 参数先让位（min-width 6ch）> 长名 shrink 0.4。 */
+    flex-shrink: 0.4 !important;
+    max-width: none !important;
+    font-size: 12px !important;
+  }
+  .tool-header .tool-name.is-short { flex-shrink: 0 !important; }
   .tool-header .tool-key-param { font-size: 11.5px !important; }
 }
 
