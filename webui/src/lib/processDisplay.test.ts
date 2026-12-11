@@ -230,7 +230,7 @@ test('a later process group success clears an earlier group failure badge', () =
   assert.equal(turn.canFoldWholeTurn, true);
 });
 
-test('model switches and notices stay inside the chronological key-details process group', () => {
+test('model switches, notices, and rate-limit markers stay standalone outside the process groups', () => {
   const messages: Array<{ msg: CanvasRecord; origIdx: number }> = [
     { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '继续处理' }] }, origIdx: 0 },
     {
@@ -263,18 +263,31 @@ test('model switches and notices stay inside the chronological key-details proce
     busy: false,
     lastNonSystemIdx: 3,
   });
-  const turn = projected[1];
-  assert.equal(turn?.kind, 'assistant_turn');
-  if (turn?.kind !== 'assistant_turn') return;
-  assert.equal(turn.processGroups.length, 1);
-  assert.deepEqual(turn.blocks.map((block) => block.kind), ['process_group', 'reply']);
+  const turn = projected[1]!;
+  assert.equal(turn.kind, 'assistant_turn');
+  // 系统级事件（通知/限流/模型切换）外置独立成块，按时间顺序插在过程组之间；
+  // 折叠组只收工具与推理。
+  assert.equal(turn.processGroups.length, 3);
+  assert.deepEqual(turn.blocks.map((block) => block.kind), [
+    'process_group',
+    'notice',
+    'process_group',
+    'model_switch',
+    'rate_limited',
+    'process_group',
+    'reply',
+  ]);
   assert.deepEqual(
-    turn.processGroups[0]?.items.map((item) => item.kind),
-    ['reasoning', 'tool', 'notice', 'tool', 'model_switch', 'rate_limited', 'tool'],
+    turn.processGroups[0]!.items.map((item) => item.kind),
+    ['reasoning', 'tool'],
+  );
+  assert.deepEqual(
+    turn.processGroups[1]!.items.map((item) => item.kind),
+    ['tool'],
   );
 });
 
-test('settled system notices and compression lines join the fold while active compaction stays outside', () => {
+test('system notices and compression lines stay standalone while active compaction is also outside', () => {
   const settledMessages: Array<{ msg: CanvasRecord; origIdx: number }> = [
     { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '继续任务' }] }, origIdx: 0 },
     {
@@ -316,16 +329,25 @@ test('settled system notices and compression lines join the fold while active co
     busy: false,
     lastNonSystemIdx: 5,
   });
-  assert.deepEqual(settled.map((item) => item.kind), ['user', 'assistant_turn']);
-  const settledTurn = settled[1];
-  assert.equal(settledTurn?.kind, 'assistant_turn');
-  if (settledTurn?.kind !== 'assistant_turn') return;
+  // 系统级事件（压缩/重试通知）一律外置独立成行，不并入助手回合折叠框。
+  assert.deepEqual(settled.map((item) => item.kind), [
+    'user',
+    'assistant_turn',
+    'system',
+    'system',
+    'assistant_turn',
+  ]);
+  const settledTurn = settled[1]!;
+  assert.equal(settledTurn.kind, 'assistant_turn');
   assert.equal(settledTurn.processGroups.length, 1);
-  assert.deepEqual(settledTurn.blocks.map((block) => block.kind), ['process_group', 'reply']);
+  assert.deepEqual(settledTurn.blocks.map((block) => block.kind), ['process_group']);
   assert.deepEqual(
-    settledTurn.processGroups[0]?.items.map((item) => item.kind),
-    ['reasoning', 'tool', 'notice', 'notice', 'tool'],
+    settledTurn.processGroups[0]!.items.map((item) => item.kind),
+    ['reasoning', 'tool'],
   );
+  const resumedTurn = settled[4]!;
+  assert.equal(resumedTurn.kind, 'assistant_turn');
+  assert.deepEqual(resumedTurn.blocks.map((block) => block.kind), ['process_group', 'reply']);
 
   const activeMessages: Array<{ msg: CanvasRecord; origIdx: number }> = [
     { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '压缩并继续' }] }, origIdx: 0 },
@@ -409,9 +431,55 @@ test('standalone compaction or notice dividers without reasoning/tools render di
     busy: false,
     lastNonSystemIdx: 1,
   });
-  const turn = projected[1];
-  assert.equal(turn?.kind, 'assistant_turn');
-  if (turn?.kind !== 'assistant_turn') return;
+  // 回合已以回复闭合：压缩边界通知必须 flush 后独立成行，不得并入上一轮折叠框。
+  assert.deepEqual(projected.map((item) => item.kind), ['user', 'assistant_turn', 'system']);
+  const turn = projected[1]!;
+  assert.equal(turn.kind, 'assistant_turn');
   assert.equal(turn.processGroups.length, 1);
-  assert.deepEqual(turn.blocks.map((block) => block.kind), ['process_group', 'reply', 'notice']);
+  assert.deepEqual(turn.blocks.map((block) => block.kind), ['process_group', 'reply']);
+});
+
+test('settled compaction boundary between a closed turn and the next user stays a standalone system row', () => {
+  const messages: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '第一轮' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        { kind: 'reasoning', text: '先读取配置' },
+        { kind: 'tool', tool: { id: 'c1', name: 'grep', args: '{}', status: 'done' } },
+        { kind: 'text', text: '回答完毕。' },
+      ]),
+      origIdx: 1,
+    },
+    {
+      msg: {
+        role: 'system',
+        id: 'compact:epoch:9',
+        parts: [
+          {
+            kind: 'notice',
+            eventId: 'compact:epoch:9',
+            text: '已折叠工具输出 · 节省 ~290.5K tok',
+            noticeKind: 'compaction',
+            status: 'settled',
+          },
+        ],
+      },
+      origIdx: 2,
+    },
+    { msg: { role: 'user', id: 'u2', parts: [{ kind: 'text', text: '是吗' }] }, origIdx: 3 },
+  ];
+
+  const projected = projectTimelineForKeyDetails(messages, {
+    busy: false,
+    lastNonSystemIdx: 3,
+  });
+  assert.deepEqual(projected.map((item) => item.kind), [
+    'user',
+    'assistant_turn',
+    'system',
+    'user',
+  ]);
+  const turn = projected[1]!;
+  assert.equal(turn.kind, 'assistant_turn');
+  assert.deepEqual(turn.blocks.map((block) => block.kind), ['process_group', 'reply']);
 });

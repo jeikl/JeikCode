@@ -358,19 +358,6 @@ function clearRecoveredProcessGroupErrors(groups: ProcessGroupBlock[]): void {
   }
 }
 
-function isFoldableSystemNotice(msg: CanvasRecord): boolean {
-  if (msg.role !== 'system') return false;
-  const notice = msg.parts.find((part) => part.kind === 'notice');
-  if (!notice) return false;
-  const isCompaction =
-    notice.noticeKind === 'compaction' ||
-    (typeof notice.eventId === 'string' && notice.eventId.startsWith('compact:')) ||
-    (typeof msg.id === 'string' && msg.id.startsWith('compact:'));
-  // The live "Compacting..." phase stays outside the fold; only its settled
-  // boundary line joins the chronological process path.
-  return !(isCompaction && notice.status === 'active');
-}
-
 export function buildAssistantTurnSegment(
   entries: Array<{ msg: CanvasRecord; origIdx: number }>,
   opts: { isLive: boolean; searchTrim: string },
@@ -392,34 +379,6 @@ export function buildAssistantTurnSegment(
     const ownerOrigIndices = [...pendingOrigSet];
     pendingProcess = [];
     pendingOrigSet = new Set<number>();
-
-    // 若组内没有任何思考或工具调用（仅包含压缩横线、状态提示、限流或切模型标记），
-    // 则直接平铺在外层渲染，避免套上“已完成分析”的虚构折叠标题。
-    const hasSubstantiveProcess = items.some(
-      (item) => item.kind === 'tool' || item.kind === 'reasoning',
-    );
-    if (!hasSubstantiveProcess) {
-      for (const item of items) {
-        if (item.kind === 'notice') {
-          blocks.push({ kind: 'notice', key: item.key, part: item.part, origIdx: item.origIdx });
-        } else if (item.kind === 'rate_limited') {
-          blocks.push({
-            kind: 'rate_limited',
-            key: item.key,
-            text: item.text,
-            origIdx: item.origIdx,
-          });
-        } else if (item.kind === 'model_switch') {
-          blocks.push({
-            kind: 'model_switch',
-            key: item.key,
-            model: item.model,
-            origIdx: item.origIdx,
-          });
-        }
-      }
-      return;
-    }
 
     const hasSearchHit = Boolean(
       opts.searchTrim &&
@@ -448,13 +407,15 @@ export function buildAssistantTurnSegment(
   for (const entry of entries) {
     const { msg, origIdx } = entry;
     if (msg.switchTo) {
-      pendingProcess.push({
+      // 模型切换是轮次属性回执（下一轮回答跑在哪个模型上），外置独立渲染，
+      // 不并入工具/推理折叠组，避免折叠后完全不可见。
+      flushPendingProcess(false);
+      blocks.push({
         kind: 'model_switch',
         key: `${msg.id ?? origIdx}:sw`,
         model: msg.switchTo,
         origIdx,
       });
-      pendingOrigSet.add(origIdx);
     }
     for (let partIdx = 0; partIdx < msg.parts.length; partIdx++) {
       const part = msg.parts[partIdx]!;
@@ -495,23 +456,25 @@ export function buildAssistantTurnSegment(
         continue;
       }
       if (part.kind === 'notice') {
-        pendingProcess.push({
+        // 系统通知（压缩边界/重试等）外置独立成块：折叠组只收工具与推理。
+        flushPendingProcess(false);
+        blocks.push({
           kind: 'notice',
           key: part.id ?? `${msg.id ?? origIdx}:nt-${partIdx}`,
           part,
           origIdx,
         });
-        pendingOrigSet.add(origIdx);
         continue;
       }
       if (part.kind === 'rate_limited') {
-        pendingProcess.push({
+        // 限流/异常提示外置独立成块，保证折叠后仍可见。
+        flushPendingProcess(false);
+        blocks.push({
           kind: 'rate_limited',
           key: `${msg.id ?? origIdx}:rl-${partIdx}`,
           text: part.text,
           origIdx,
         });
-        pendingOrigSet.add(origIdx);
       }
     }
   }
@@ -586,20 +549,16 @@ export function projectTimelineForKeyDetails(
     pendingAssistants = [];
   };
 
-  for (const entry of visibleMessages) {
+  // 系统级事件（压缩、通知、限流、模型切换）一律外置：它们是回合间/轮次的
+  // 边界标记或轮次属性回执，必须在时间线上独立可见，不随工具/推理折叠。
+  for (let [index, entry] of visibleMessages.entries()) {
     if (entry.msg.role === 'user') {
       flushAssistants();
       out.push({ kind: 'user', entry });
       continue;
     }
     if (entry.msg.role === 'system') {
-      if (
-        isFoldableSystemNotice(entry.msg) &&
-        pendingAssistants.some((pending) => pending.msg.role === 'assistant')
-      ) {
-        pendingAssistants.push(entry);
-        continue;
-      }
+      // 系统通知（压缩/重试/限流等）一律外置独立成行，不并入助手回合折叠框。
       flushAssistants();
       out.push({ kind: 'system', entry });
       continue;
