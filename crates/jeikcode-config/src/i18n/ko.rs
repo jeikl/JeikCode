@@ -293,6 +293,18 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RemoteTlsErrNoDomainConfigured => "도메인이 아직 설정되지 않았습니다.".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("도메인 {domain}의 Let's Encrypt 인증서가 아직 발급되지 않았습니다. 적용을 눌러 발급하세요.").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("도메인 {domain}의 개인 키 파일을 찾을 수 없습니다.").into(),
+        Msg::OnboardingStepHeaderInstallCli => "3/4단계 · CLI 설치".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "이 컴퓨터의 시스템 PATH에 JeikCode CLI가 아직 설치되어 있지 않습니다. jeikcode를 시스템 명령어로 설치할까요?".into(),
+        Msg::OnboardingInstallCliYes => "예".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "어느 터미널에서나 실행할 수 있도록 jeikcode를 PATH에 설치합니다".into(),
+        Msg::OnboardingInstallCliNo => "아니요".into(),
+        Msg::OnboardingInstallCliNoHint => "지금은 건너뛰고 설정을 계속합니다".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ JeikCode CLI가 PATH에 설치되었습니다: {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("JeikCode CLI를 PATH에 설치하지 못했습니다: {error}").into(),
         _ => super::en::en(msg),
     }
 }

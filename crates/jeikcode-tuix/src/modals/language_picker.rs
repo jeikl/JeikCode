@@ -112,13 +112,13 @@ mod tests {
 
     // Vietnamese should be selected from the global locale.
     #[test]
-    fn open_selects_vietnamese_with_english_led_label() {
+    fn open_selects_vietnamese_with_native_label() {
         let _g = crate::i18n::test_lock();
         crate::i18n::set_locale(Locale::Vi);
         let picker = LanguagePicker::open();
         assert_eq!(picker.selected, 1);
         assert_eq!(picker.options.len(), 11);
-        assert_eq!(picker.options[1].1, "Vietnamese (Tiếng Việt)");
+        assert_eq!(picker.options[1].1, "Tiếng Việt");
         assert_eq!(picker.options[1].2, "vi-VN");
         let msg = crate::i18n::t(crate::i18n::Msg::LanguageSwitched {
             label: "Tiếng Việt",
@@ -136,20 +136,17 @@ mod tests {
         assert_eq!(picker.selected, 0); // En is first option
     }
 
-    /// Same font-independence contract as onboarding: the label prefix is
-    /// ASCII, so the row survives a terminal that tofus the native script.
     #[test]
-    fn every_option_label_starts_with_an_ascii_english_name() {
+    fn every_option_label_uses_native_name_without_parentheses() {
         let _g = crate::i18n::test_lock();
         crate::i18n::set_locale(Locale::En);
         let picker = LanguagePicker::open();
         for (locale, label, code) in &picker.options {
+            assert_eq!(label, locale.native_name());
             assert!(
-                label.starts_with(locale.english_name()),
-                "{label:?} must lead with {:?}",
-                locale.english_name()
+                !label.contains('(') && !label.contains(')'),
+                "{label:?} must not contain parentheses"
             );
-            assert!(locale.english_name().is_ascii());
             assert_eq!(code, &locale.to_string(), "hint is the /language key");
         }
     }

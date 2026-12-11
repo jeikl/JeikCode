@@ -1228,6 +1228,7 @@ pub enum Msg<'a> {
     //    docs/superpowers/specs/2026-05-11-welcome-wizard-redesign-design.md
     OnboardingStepHeaderWelcome,
     OnboardingStepHeaderLanguage,
+    OnboardingStepHeaderInstallCli,
     OnboardingStepHeaderSetup,
     OnboardingPanelTitle,
     OnboardingIntroVersionLine {
@@ -1245,6 +1246,17 @@ pub enum Msg<'a> {
     OnboardingLanguageOptionEn,
     OnboardingLanguageOptionZhCn,
     OnboardingSetupTitle,
+    OnboardingInstallCliPrompt,
+    OnboardingInstallCliYes,
+    OnboardingInstallCliYesHint,
+    OnboardingInstallCliNo,
+    OnboardingInstallCliNoHint,
+    OnboardingInstallCliSuccess {
+        path: &'a str,
+    },
+    OnboardingInstallCliFailed {
+        error: &'a str,
+    },
     OnboardingNavHint,
     OnboardingConfirmClear,
     CmdWelcomeDescription,

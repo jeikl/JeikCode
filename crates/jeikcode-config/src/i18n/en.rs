@@ -1003,6 +1003,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         // ── OnboardingWizard ──
         Msg::OnboardingStepHeaderWelcome => "Step 1/3 · Welcome".into(),
         Msg::OnboardingStepHeaderLanguage => "Step 2/3 · Language".into(),
+        Msg::OnboardingStepHeaderInstallCli => "Step 3/4 · Install CLI".into(),
         Msg::OnboardingStepHeaderSetup => "Step 3/3 · Setup".into(),
         Msg::OnboardingPanelTitle => "JeikCode".into(),
         Msg::OnboardingIntroVersionLine { v } =>
@@ -1024,8 +1025,19 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::OnboardingLanguageOptionAuto =>
             "Auto-detect (LC_ALL / LANG)".into(),
         Msg::OnboardingLanguageOptionEn => "English".into(),
-        Msg::OnboardingLanguageOptionZhCn => "简体中文 (Simplified Chinese)".into(),
+        Msg::OnboardingLanguageOptionZhCn => "简体中文".into(),
         Msg::OnboardingSetupTitle => "How would you like to set up?".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "JeikCode CLI is not installed on your system PATH yet. Install jeikcode as a system command?".into(),
+        Msg::OnboardingInstallCliYes => "Yes".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "Install jeikcode into PATH so you can run it from anywhere".into(),
+        Msg::OnboardingInstallCliNo => "No".into(),
+        Msg::OnboardingInstallCliNoHint => "Skip for now and continue setup".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ JeikCode CLI installed to PATH: {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("Could not install JeikCode CLI to PATH: {error}").into(),
         // Arrows, not a digit range: step 2 lists every shipped locale
         // (11 rows, and the number-key shortcut only reaches 1-9).
         Msg::OnboardingNavHint =>

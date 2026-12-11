@@ -292,6 +292,18 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RemoteTlsErrNoDomainConfigured => "Домен ещё не настроен.".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("Сертификат Let's Encrypt для {domain} ещё не выпущен; нажмите «Применить».").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("Не найден файл закрытого ключа для домена {domain}.").into(),
+        Msg::OnboardingStepHeaderInstallCli => "Шаг 3/4 · Установка CLI".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "JeikCode CLI ещё не добавлен в системный PATH. Установить jeikcode как системную команду?".into(),
+        Msg::OnboardingInstallCliYes => "Да".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "Установить jeikcode в PATH для запуска из любого терминала".into(),
+        Msg::OnboardingInstallCliNo => "Нет".into(),
+        Msg::OnboardingInstallCliNoHint => "Пропустить сейчас и продолжить настройку".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ JeikCode CLI установлен в PATH: {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("Не удалось установить JeikCode CLI в PATH: {error}").into(),
         _ => super::en::en(msg),
     }
 }
