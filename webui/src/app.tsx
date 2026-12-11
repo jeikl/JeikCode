@@ -2187,6 +2187,7 @@ export function App() {
             activeMainTabId={activeMainTabId}
             setActiveMainTabId={setActiveMainTabId}
             onOpenModelConfig={() => setSettingsSection('model')}
+            onOpenContextConfig={() => setSettingsSection('context')}
             onOpenModeSettings={() => setSettingsSection('agent_mode')}
             onLiveReview={onLiveReview}
             onBindReviewDismiss={onBindReviewDismiss}
@@ -2211,6 +2212,14 @@ export function App() {
       {settingsSection === 'model' && (
         <SystemSettingsDialog
           initialTab="models"
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
+          onClose={() => setSettingsSection(null)}
+        />
+      )}
+      {settingsSection === 'context' && (
+        <SystemSettingsDialog
+          initialTab="context"
           projects={sidebarProjectsList}
           currentCwd={cwd}
           onClose={() => setSettingsSection(null)}

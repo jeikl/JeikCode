@@ -1023,6 +1023,7 @@ export const ru: Record<keyof typeof en, string> = {
   'settings.adoptRecommendations': 'Применить рекомендуемые настройки',
   'settings.menuLang': 'Настройки языка',
   'settings.menuModel': 'Настройки моделей',
+  'settings.menuCompaction': 'Настройки сжатия',
   'settings.menuRemote': 'Удаленный доступ',
   'settings.menuTheme': 'Настройки темы',
   'settings.model': 'Model',

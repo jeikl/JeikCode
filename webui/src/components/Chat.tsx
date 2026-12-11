@@ -509,6 +509,8 @@ interface ChatProps {
   setActiveMainTabId?: (id: string) => void;
   /** 打开模型配置（和模型选择框绑在一起）。 */
   onOpenModelConfig?: () => void;
+  /** 打开上下文与压缩配置（和上下文详情弹窗绑在一起）。 */
+  onOpenContextConfig?: () => void;
   /** 打开模式配置（跳转到系统设置 -> Agent 模式）。 */
   onOpenModeSettings?: () => void;
   /** 当前会话的审批 / 提问，交给右下角通知栈，而不是居中弹层。 */
@@ -560,6 +562,7 @@ export function Chat({
   activeMainTabId: externalActiveMainTabId,
   setActiveMainTabId: externalSetActiveMainTabId,
   onOpenModelConfig,
+  onOpenContextConfig,
   onOpenModeSettings,
   onLiveReview,
   onBindReviewDismiss,
@@ -15005,18 +15008,41 @@ export function Chat({
                           <div class="token-popover-title">
                             <span>{t('tokens.popoverTitle')}</span>
                           </div>
-                          <button
-                            type="button"
-                            class="token-popover-close"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setShowTokenDetails(false);
-                            }}
-                            title={t('tokens.close')}
-                            aria-label={t('tokens.close')}
-                          >
-                            ✕
-                          </button>
+                          <div class="token-popover-header-actions">
+                            {onOpenContextConfig && (
+                              <button
+                                type="button"
+                                class="model-header-config-btn token-popover-config-btn"
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setShowTokenDetails(false);
+                                  onOpenContextConfig();
+                                }}
+                                title={t('settings.menuCompaction')}
+                                aria-label={t('settings.menuCompaction')}
+                              >
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                  <circle cx="12" cy="12" r="3" />
+                                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0-1.51V3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l-.06.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0 1.51 1H3a2 2 0 1 1 0 4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l-.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0 1.51 1H3a2 2 0 1 1 0 4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l-.06.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0 1.51 1H3a2 2 0 1 1 0 4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l-.06.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0 1.51 1H3a2 2 0 1 1 0 4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l-.06.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0 1.51 1H3a2 2 0 1 1 0 4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l-.06.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0 1.51 1H3z" />
+                                </svg>
+                                <span>{t('settings.menuCompaction')}</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              class="token-popover-close"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setShowTokenDetails(false);
+                              }}
+                              title={t('tokens.close')}
+                              aria-label={t('tokens.close')}
+                            >
+                              ✕
+                            </button>
+                          </div>
                         </div>
 
                         {contextLimit && (

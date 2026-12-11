@@ -1023,6 +1023,7 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.adoptRecommendations': 'تطبيق الإعدادات الموصى بها',
   'settings.menuLang': 'إعدادات اللغة',
   'settings.menuModel': 'تكوين النماذج',
+  'settings.menuCompaction': 'تكوين الضغط',
   'settings.menuRemote': 'الوصول عن بعد',
   'settings.menuTheme': 'إعدادات المظهر',
   'settings.model': 'Model',

@@ -586,6 +586,7 @@ const zh = {
   'settings.menuTheme': '主题设置',
   'settings.menuLang': '语言设置',
   'settings.menuModel': '模型配置',
+  'settings.menuCompaction': '压缩配置',
   'settings.menuRemote': '远程访问',
 
   // Remote access (蒲公英 / Oray PGY) dialog
@@ -2281,6 +2282,7 @@ export const en: Record<MsgKey, string> = {
   'settings.menuTheme': 'Theme settings',
   'settings.menuLang': 'Language settings',
   'settings.menuModel': 'Model configuration',
+  'settings.menuCompaction': 'Compaction config',
   'settings.menuRemote': 'Remote access',
 
   'remote.title': 'Remote access',

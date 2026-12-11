@@ -1023,6 +1023,7 @@ export const de: Record<keyof typeof en, string> = {
   'settings.adoptRecommendations': 'Empfohlene Einstellungen übernehmen',
   'settings.menuLang': 'Spracheinstellungen',
   'settings.menuModel': 'Modellkonfiguration',
+  'settings.menuCompaction': 'Komprimierung',
   'settings.menuRemote': 'Fernzugriff',
   'settings.menuTheme': 'Theme-Einstellungen',
   'settings.model': 'Model',

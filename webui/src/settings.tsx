@@ -24,7 +24,7 @@ export { resolveEffectiveTheme };
 export type ChatModifiedFileAction = 'preview' | 'diff';
 
 /** Which settings dialog to open from the sidebar settings menu. */
-export type SettingsSection = 'theme' | 'language' | 'model' | 'system' | 'agent_mode';
+export type SettingsSection = 'theme' | 'language' | 'model' | 'context' | 'system' | 'agent_mode';
 
 export type TParams = Record<string, string | number>;
 

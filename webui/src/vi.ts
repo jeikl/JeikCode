@@ -536,6 +536,7 @@ export const vi: Record<keyof typeof en, string> = {
   'settings.menuTheme': 'Cài đặt giao diện',
   'settings.menuLang': 'Cài đặt ngôn ngữ',
   'settings.menuModel': 'Cấu hình mô hình',
+  'settings.menuCompaction': 'Cấu hình nén',
   'settings.menuRemote': 'Truy cập từ xa',
   'remote.title': 'Truy cập từ xa',
   'remote.intro': 'Truy cập WebUI từ điện thoại hoặc thiết bị khác qua mạng riêng Oray PGY (蒲公英) — một mạng LAN ảo, không công khai ra ngoài.',

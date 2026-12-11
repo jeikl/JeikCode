@@ -1023,6 +1023,7 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.adoptRecommendations': '推奨設定を適用',
   'settings.menuLang': '言語設定',
   'settings.menuModel': 'モデル設定',
+  'settings.menuCompaction': '圧縮設定',
   'settings.menuRemote': 'リモートアクセス',
   'settings.menuTheme': 'テーマ設定',
   'settings.model': 'Model',

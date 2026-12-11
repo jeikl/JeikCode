@@ -1023,6 +1023,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.adoptRecommendations': '採用推薦設定',
   'settings.menuLang': '語言設定',
   'settings.menuModel': '模型設定',
+  'settings.menuCompaction': '壓縮設定',
   'settings.menuRemote': '遠端存取',
   'settings.menuTheme': '主題設定',
   'settings.model': '模型',

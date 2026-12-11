@@ -1023,6 +1023,7 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.adoptRecommendations': '추천 설정 적용',
   'settings.menuLang': '언어 설정',
   'settings.menuModel': '모델 설정',
+  'settings.menuCompaction': '압축 설정',
   'settings.menuRemote': '원격 접속',
   'settings.menuTheme': '테마 설정',
   'settings.model': 'Model',

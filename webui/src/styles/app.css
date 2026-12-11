@@ -6797,8 +6797,21 @@ html[data-keyboard-open] .chat-landing {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   border-bottom: 1px solid var(--app-primary-border-color, #eae6db);
   padding-bottom: 8px;
+}
+
+.token-popover-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.token-popover-config-btn {
+  height: 26px !important;
+  padding: 0 8px !important;
 }
 
 .token-popover-title {
