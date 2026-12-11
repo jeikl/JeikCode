@@ -783,7 +783,7 @@ pub(super) fn classify_provider_failure(err: ProviderError) -> SummarizeFailure 
     }
 }
 
-/// P2-1：将实时运行中的子代理（<= 10 条）与后台 bash 任务注入最终锚定摘要末尾（严禁跨重放/Sidecar 缓存陈旧清单）。
+/// P2-1：将实时运行中的子代理（<= 10 条）、后台 bash 任务及当前会话 TODO 清单注入最终锚定摘要末尾（严禁跨重放/Sidecar 缓存陈旧清单）。
 pub(super) fn append_runtime_work_sections(
     anchor_summary: &str,
     session_id: Option<&str>,
@@ -793,7 +793,10 @@ pub(super) fn append_runtime_work_sections(
     };
     let subagents = crate::tools::task::snapshot_active_subagents(sid);
     let bg_tasks = crate::tools::bash_runtime::active_background_tasks_for_session(sid);
-    if subagents.is_empty() && bg_tasks.is_empty() {
+    let todo_items = crate::tools::read_todo_board(sid)
+        .map(|board| board.items)
+        .unwrap_or_default();
+    if subagents.is_empty() && bg_tasks.is_empty() && todo_items.is_empty() {
         return anchor_summary.to_string();
     }
     let mut out = anchor_summary.to_string();
@@ -821,6 +824,13 @@ pub(super) fn append_runtime_work_sections(
             ));
         }
         out.push_str("</background-work>");
+    }
+    if !todo_items.is_empty() {
+        out.push_str("\n\n<active-and-process-todos>\n");
+        for item in todo_items {
+            out.push_str(&format!("- [{}] {}\n", item.status, item.content));
+        }
+        out.push_str("</active-and-process-todos>");
     }
     out
 }

@@ -6490,6 +6490,47 @@ Dependencies verified.
         }
         assert!(!strat.has_ready_precompute(&manual_no_focus));
     }
+
+    #[test]
+    fn append_runtime_work_sections_injects_live_todos_and_omits_when_empty() {
+        let sid = "test-session-todo-injection-unique-9412";
+        crate::tools::purge_todo_board(sid);
+
+        let base = "## 1. Original User Messages\n- run tests";
+        // 空或无 TODO 面板时不注入标签。
+        assert_eq!(
+            compaction_summary::append_runtime_work_sections(base, Some(sid)),
+            base
+        );
+
+        let items = vec![
+            crate::tools::TodoItem {
+                id: Some("1".into()),
+                content: "Inspect compaction summary".into(),
+                status: crate::tools::TodoStatus::Completed,
+            },
+            crate::tools::TodoItem {
+                id: Some("2".into()),
+                content: "Implement byte payload preflight".into(),
+                status: crate::tools::TodoStatus::InProgress,
+            },
+            crate::tools::TodoItem {
+                id: Some("3".into()),
+                content: "Run targeted unit tests".into(),
+                status: crate::tools::TodoStatus::Pending,
+            },
+        ];
+        crate::tools::commit_todo_board(sid, &items);
+
+        let injected = compaction_summary::append_runtime_work_sections(base, Some(sid));
+        assert!(injected.contains("<active-and-process-todos>"));
+        assert!(injected.contains("- [completed] Inspect compaction summary"));
+        assert!(injected.contains("- [in_progress] Implement byte payload preflight"));
+        assert!(injected.contains("- [pending] Run targeted unit tests"));
+        assert!(injected.ends_with("</active-and-process-todos>"));
+
+        crate::tools::purge_todo_board(sid);
+    }
 }
 
 /// Tiny test helper to chain two assistant tool calls into one message (a real assistant
