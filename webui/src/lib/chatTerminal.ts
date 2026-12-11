@@ -1226,6 +1226,36 @@ export function formatCacheHitRate(
   return `${ratio.toFixed(1)}%`;
 }
 
+export interface ContextRingModel {
+  /** 上下文已用比例（total/limit），钳在 [0,1]。limit 未知或 total 无效时为 null（不画白弧）。 */
+  usedRatio: number | null;
+  /** 缓存命中比例（cached/prompt），钳在 [0,1]。prompt<=0 或 cached<=0 时为 0（不画绿弧）。 */
+  cachedRatio: number;
+  /** 圆圈中心展示的缓存命中数字，如 '99'（即 formatCacheHitRate 去掉 %）。 */
+  centerLabel: string;
+}
+
+/** 双弧圆圈的数据模型：白弧 = 上下文已用占比，绿弧 = 已用部分中的缓存命中占比，中心 = 缓存命中数字。 */
+export function contextRingModel(input: {
+  total: number;
+  limit: number | null | undefined;
+  cached: number;
+  prompt: number;
+  estimated?: boolean;
+}): ContextRingModel {
+  const { total, limit, cached, prompt, estimated = false } = input;
+  const usedRatio =
+    Number.isFinite(total) && limit != null && Number.isFinite(limit) && limit > 0 && total > 0
+      ? Math.min(1, total / limit)
+      : null;
+  const cachedRatio =
+    Number.isFinite(cached) && Number.isFinite(prompt) && cached > 0 && prompt > 0
+      ? Math.min(1, cached / prompt)
+      : 0;
+  const hitLabel = formatCacheHitRate(cached, prompt, estimated);
+  return { usedRatio, cachedRatio, centerLabel: hitLabel ? hitLabel.replace(/%$/, '') : '—' };
+}
+
 /**
  * Detect persisted footer usage that is turn-cumulative billing rather than
  * last-request occupancy. Older daemons summed every LLM round's prompt/cache

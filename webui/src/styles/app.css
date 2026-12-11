@@ -6504,6 +6504,53 @@ html[data-keyboard-open] .chat-landing {
   color: #34d399 !important;
 }
 
+/* 上下文双弧圆圈：白色弧 = 已用上下文占比，绿色弧 = 已用部分中的缓存命中占比，中心 = 缓存命中数字。 */
+.context-ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+}
+.context-ring-svg {
+  display: block;
+  transform: rotate(-90deg);
+}
+.context-ring-svg circle {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+.context-ring-track {
+  stroke: color-mix(in srgb, var(--app-primary-foreground) 18%, transparent);
+}
+.context-ring-used {
+  stroke: var(--app-ring-used, var(--app-primary-foreground));
+}
+.context-ring-cachedArc {
+  stroke: var(--app-success-foreground, #10b981);
+}
+.context-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--app-success-foreground, #047857);
+}
+:root[data-theme='light'] .context-ring-center {
+  color: #047857;
+}
+:root[data-theme='dark'] .context-ring-center {
+  color: #34d399;
+}
+
 .input-turn-controls {
   display: flex;
   align-items: center;
@@ -24115,6 +24162,14 @@ select option {
   .composer-compact-tokens {
     padding: 0 6px !important;
     gap: 2px !important;
+  }
+  .composer-compact-tokens .context-ring {
+    width: 22px;
+    height: 22px;
+  }
+  .composer-compact-tokens .context-ring-svg {
+    width: 22px;
+    height: 22px;
   }
   .composer-compact-tokens .token-total {
     display: none;

@@ -324,6 +324,7 @@ import {
   isWatchTurnActivationEvent,
   resolveTokenCache,
   formatCacheHitRate,
+  contextRingModel,
   createTokenCacheState,
   resetTokenCacheState,
   estimateLocalCached,
@@ -14903,6 +14904,11 @@ export function Chat({
                 const stepPct = formatCacheHitRate(cached, prompt, isEstimated);
                 const cachedPct = stepPct;
                 const pctOfLimit = contextLimit && contextLimit > 0 ? Math.min(100, Math.round((total / contextLimit) * 100)) : null;
+                const ring = contextRingModel({ total, limit: contextLimit, cached, prompt, estimated: isEstimated });
+                const ringCircumference = 2 * Math.PI * 9;
+                const ringUsedDash = ring.usedRatio != null ? ring.usedRatio * ringCircumference : 0;
+                const ringCachedDash = ring.usedRatio != null ? ring.usedRatio * ring.cachedRatio * ringCircumference : 0;
+                const ringCenterLabel = tokens ? (ring.centerLabel !== '—' ? ring.centerLabel : formatTokenMetric(cached)) : '—';
                 const billable = completion + Math.max(0, prompt - cached);
 
                 const promptStr = prompt.toLocaleString();
@@ -14958,8 +14964,29 @@ export function Chat({
                         setShowTokenDetails((v) => !v);
                       }}
                     >
-                      <span class="token-pill token-cached is-green">
-                        <span>{tokens ? (cachedPct != null ? cachedPct : formatTokenMetric(cached)) : '—'}</span>
+                      <span class="context-ring" aria-hidden="true">
+                        <svg class="context-ring-svg" viewBox="0 0 24 24" width="24" height="24">
+                          <circle class="context-ring-track" cx="12" cy="12" r="9" />
+                          {ring.usedRatio != null && ringUsedDash > 0 ? (
+                            <circle
+                              class="context-ring-used"
+                              cx="12"
+                              cy="12"
+                              r="9"
+                              stroke-dasharray={\`${ringUsedDash} ${ringCircumference}\`}
+                            />
+                          ) : null}
+                          {ringCachedDash > 0 ? (
+                            <circle
+                              class="context-ring-cachedArc"
+                              cx="12"
+                              cy="12"
+                              r="9"
+                              stroke-dasharray={\`${ringCachedDash} ${ringCircumference}\`}
+                            />
+                          ) : null}
+                        </svg>
+                        <span class="context-ring-center">{ringCenterLabel}</span>
                       </span>
                       <span class="token-pill token-total">
                         <span>{tokens ? `${formatTokenMetric(total)}${contextLimit ? `/${formatTokenMetric(contextLimit)}` : ''}` : '—'}</span>
