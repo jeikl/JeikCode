@@ -1251,6 +1251,7 @@ pub enum Msg<'a> {
     OnboardingInstallCliYesHint,
     OnboardingInstallCliNo,
     OnboardingInstallCliNoHint,
+    OnboardingInstallCliInstalling,
     OnboardingInstallCliSuccess {
         path: &'a str,
     },

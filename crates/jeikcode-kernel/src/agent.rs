@@ -57,6 +57,7 @@ const MODEL_PERF_EMA_PREV_WEIGHT: f64 = 0.6;
 const MODEL_PERF_EMA_CURR_WEIGHT: f64 = 0.4;
 const MODEL_PERF_MAX_TPS: f64 = 10_000.0;
 const MODEL_PERF_MAX_POINTS_PER_SERIES: usize = 65_536;
+const MODEL_PERF_MEDIAN_SAMPLE_CAP: usize = 256;
 const MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT: f64 = 0.50;
 const MODEL_PERF_UPSTREAM_RATIO_CORE_LOW: f64 = 0.75;
 const MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH: f64 = 1.35;
@@ -228,17 +229,22 @@ fn compute_flow_ratio(eff_points: &[PerfPoint], span_ms: u64) -> f64 {
 
 fn eval_segment_slice(points: &[PerfPoint]) -> Option<SegmentEval> {
     // 冷启动开局离群首间隔剥离：若前 2 点间夹了偶发长停顿，但后续进入稳定快流，从第 1 点起算。
+    // 先检查首间隔门槛再取样算中位数，避免正常快流在长切片上做全量排序。
     let pts = if points.len() >= 5 {
         let g0 = points[1]
             .at
             .saturating_duration_since(points[0].at)
             .as_millis() as u64;
-        if let Some(tail_med) = median_gap_ms(&points[1..]) {
-            if tail_med < MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS
-                && g0 >= MODEL_PERF_FAST_STALL_MIN_MS
-                && g0 > MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(tail_med)
-            {
-                &points[1..]
+        if g0 >= MODEL_PERF_FAST_STALL_MIN_MS {
+            let sample_end = points.len().min(1 + MODEL_PERF_MEDIAN_SAMPLE_CAP);
+            if let Some(tail_med) = median_gap_ms(&points[1..sample_end]) {
+                if tail_med < MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS
+                    && g0 > MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(tail_med)
+                {
+                    &points[1..]
+                } else {
+                    points
+                }
             } else {
                 points
             }
@@ -464,11 +470,16 @@ impl ModelPerfAccumulator {
             }
         }
         // 规则 2：同通道自适应离群停顿切段（仅切 PerfSegment，不切断 ChannelRun 以供卡顿慢流兜底）。
+        // 所有切段分支都要求 gap >= 600ms，因此未达门槛的正常增量直接跳过中位数排序。
         if let Some(seg) = self.active_segment.as_ref() {
             if let Some(last) = seg.points.last() {
                 let gap_ms = now.saturating_duration_since(last.at).as_millis() as u64;
-                if gap_ms >= 1 {
-                    let should_cut = match median_gap_ms(&seg.points) {
+                if gap_ms >= MODEL_PERF_FAST_STALL_MIN_MS {
+                    let med_start = seg
+                        .points
+                        .len()
+                        .saturating_sub(MODEL_PERF_MEDIAN_SAMPLE_CAP);
+                    let should_cut = match median_gap_ms(&seg.points[med_start..]) {
                         Some(med) if med < MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS => {
                             gap_ms >= MODEL_PERF_FAST_STALL_MIN_MS
                                 && gap_ms > MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(med)
@@ -525,7 +536,12 @@ impl ModelPerfAccumulator {
     fn current_tps(&self, now: tokio::time::Instant) -> Option<f32> {
         if let Some(seg) = self.active_segment.as_ref() {
             if let (Some(first), Some(last)) = (seg.points.first(), seg.points.last()) {
-                let med = median_gap_ms(&seg.points);
+                let slow_cutoff = now.checked_sub(MODEL_PERF_SLOW_WINDOW).unwrap_or(now);
+                let recent_start = seg.points.partition_point(|p| p.at < slow_cutoff);
+                let recent = &seg.points[recent_start..];
+                let med_slice =
+                    &recent[recent.len().saturating_sub(MODEL_PERF_MEDIAN_SAMPLE_CAP)..];
+                let med = median_gap_ms(med_slice);
                 let silence_limit_ms = match med {
                     Some(m) if m >= MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS => {
                         MODEL_PERF_SLOW_STALL_MIN_MS
@@ -9077,6 +9093,32 @@ mod partial_stream_persistence_tests {
         }
         let stutter_local = stutter.final_tps(0).unwrap();
         assert!((stutter.final_tps(30).unwrap() - stutter_local).abs() < 1e-4);
+    }
+
+    #[test]
+    fn model_perf_long_5000_chunk_stream_with_mid_stall_settles_accurately() {
+        let start = tokio::time::Instant::now();
+        let mut perf = ModelPerfAccumulator::default();
+        perf.start_first_token(start);
+        // 前半段 2500 个 5ms 分片（每片 1 equiv tok => 200 tok/s）
+        for step in 0..2_500u64 {
+            perf.push_text("aaaa", start + std::time::Duration::from_millis(step * 5));
+        }
+        // 中途停顿 900ms（触发离群停顿切段）
+        let resume = start + std::time::Duration::from_millis(2_499 * 5 + 900);
+        // 后半段 2500 个 5ms 分片（每片 1 equiv tok => 200 tok/s）
+        for step in 0..2_500u64 {
+            perf.push_text("aaaa", resume + std::time::Duration::from_millis(step * 5));
+        }
+        let end = resume + std::time::Duration::from_millis(2_499 * 5);
+        let live = perf
+            .current_tps(end)
+            .expect("long stream should emit live TPS");
+        let settled = perf
+            .final_tps(0)
+            .expect("long 5000-chunk stream with mid stall must settle accurately");
+        assert!((live - 200.0).abs() < 2.0, "got live={live}");
+        assert!((settled - 200.0).abs() < 2.0, "got settled={settled}");
     }
 
     #[test]

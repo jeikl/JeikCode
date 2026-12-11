@@ -1034,6 +1034,7 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             "Install jeikcode into PATH so you can run it from anywhere".into(),
         Msg::OnboardingInstallCliNo => "No".into(),
         Msg::OnboardingInstallCliNoHint => "Skip for now and continue setup".into(),
+        Msg::OnboardingInstallCliInstalling => "Installing JeikCode CLI to PATH...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ JeikCode CLI installed to PATH: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>

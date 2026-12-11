@@ -3385,6 +3385,7 @@ export function Chat({
     // 最后一帧（不含 15s 心跳）的时间。观察流在半开/待机状态下只有心跳，
     // 终态帧可能永远到不了（手机挂起、daemon 重启、回放缓冲已随回合清空）。
     let lastFrameAt = Date.now();
+    let lastProbeAt = Date.now();
 
     // 带游标自愈推流循环 (Self-Healing Stream with Cursor)：
     // 彻底解决网络颠簸、TCP假死超时或长锁屏断网导致的“推流停止卡住”顽疾；
@@ -3455,7 +3456,9 @@ export function Chat({
               allowAboveFoldPaint: true,
               onValidEvent: () => {
                 retryCount = 0; // 成功收到有效事件立即重置重试计数器
-                lastFrameAt = Date.now();
+                const nowMs = Date.now();
+                lastFrameAt = nowMs;
+                lastProbeAt = nowMs;
               },
               onSyntheticDisconnect: () => {
                 // 若当前连接已被新回合的新 watcher 取代，或正处于「立即发送」交接/未吐帧保护期，
@@ -3578,14 +3581,17 @@ export function Chat({
     // 发现通道死亡立即重构重连并拉齐服务端计时锚点；仅当服务端明确空闲时才收尾。
     const silenceProbe = window.setInterval(() => {
       if (terminalSeen || watchAbort.signal.aborted || !effectiveProjectHash) return;
-      const silenceMs = Date.now() - lastFrameAt;
+      const nowMs = Date.now();
+      const silenceMs = nowMs - lastFrameAt;
+      const sinceProbeMs = nowMs - lastProbeAt;
       const muxOrphaned =
         canUseStreamMux() &&
         !isMuxFallbackActive() &&
         !isMuxChatWatcherSubscribed(loadId) &&
         silenceMs >= 8000;
-      if (!muxOrphaned && silenceMs < 30000) return;
-      lastFrameAt = Date.now();
+      if (!muxOrphaned && (silenceMs < 30000 || sinceProbeMs < 30000)) return;
+      // 只更新探测时间，不重置 lastFrameAt：这样后续若持续静默到 60s，才能真正触发重连。
+      lastProbeAt = nowMs;
       probeMuxOnWakeup();
       getChatRuntime(loadId)
         .catch(() =>
@@ -3605,11 +3611,19 @@ export function Chat({
               if (sessionWatchersRef.current.get(loadId) === watchAbort) {
                 sessionWatchersRef.current.delete(loadId);
               }
+              if (localActiveStreamsBySessionRef.current.get(loadId)?.abortController === watchAbort) {
+                localActiveStreamsBySessionRef.current.delete(loadId);
+              }
               if (!isSessionInManualStopGuard(loadId)) {
-                startDetachedHistoryPoll(effectiveProjectHash, loadId, loadGeneration, {
-                  localReattach: true,
-                  background: activeIdRef.current !== loadId,
-                });
+                startDetachedHistoryPoll(
+                  effectiveProjectHash,
+                  loadId,
+                  activeIdRef.current === loadId ? sessionGenerationRef.current : loadGeneration,
+                  {
+                    localReattach: true,
+                    background: activeIdRef.current !== loadId,
+                  },
+                );
               }
             }
             return;
@@ -10482,6 +10496,7 @@ export function Chat({
           row: {
             images: event.images && event.images.length > 0 ? event.images : undefined,
             ts: userTs,
+            ...(incomingIsSteer ? { isSteer: true } : {}),
             ...(event.message_id ? { id: event.message_id } : {}),
             ...(event.editable === false ? { readOnly: true } : {}),
           },
@@ -11974,6 +11989,10 @@ export function Chat({
     stopIdleWatch();
     // 新回合已进入投递：程序化停止（立即发送）的抑制标记到此为止，绝不能影响后续真实的用户停止。
     // 立即发送要等 stopped 先吃掉标记；这里提前清掉会让终态把其余排队卡片回吐到输入框。
+    if (!opts?.alreadyOnCanvas) {
+      programmaticStopMarkRef.current = null;
+      persistProgrammaticStopMark(null);
+    }
     const now = serverNowMs();
     // 乐观气泡的身份：`POST /chat` 的 `request_id` 就是后端落盘的消息 id。
     // 在画之前就铸造，画布从第一帧起就能按 id 判重（不必等回声/身份帧）。
@@ -15052,7 +15071,7 @@ export function Chat({
                 const ringCircumference = 2 * Math.PI * 9;
                 const ringUsedDash = ring.usedRatio != null ? ring.usedRatio * ringCircumference : 0;
                 const ringCachedDash = ring.usedRatio != null ? ring.usedRatio * ring.cachedRatio * ringCircumference : 0;
-                const ringCenterLabel = tokens ? (ring.centerLabel !== '—' ? ring.centerLabel : formatTokenMetric(cached)) : '—';
+                const ringCenterLabel = tokens ? ring.centerLabel : '—';
                 const billable = completion + Math.max(0, prompt - cached);
 
                 const promptStr = prompt.toLocaleString();
@@ -15130,7 +15149,7 @@ export function Chat({
                             />
                           ) : null}
                         </svg>
-                        <span class="context-ring-center">{ringCenterLabel}</span>
+                        <span class={'context-ring-center' + (ringCenterLabel.length >= 3 ? ' is-compact' : '')}>{ringCenterLabel}</span>
                       </span>
                       <span class="token-pill token-total">
                         <span>{tokens ? `${formatTokenMetric(total)}${contextLimit ? `/${formatTokenMetric(contextLimit)}` : ''}` : '—'}</span>

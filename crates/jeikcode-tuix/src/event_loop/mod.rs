@@ -8669,6 +8669,9 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
             Some(()) = ctx.wake_rx.recv(), if matches!(app.state.phase, UiPhase::Idle) => {
                 if let Some(modal) = app.active_modal.as_mut() {
                     if modal.poll_background() {
+                        if modal.clears_screen_on_background_redraw() {
+                            renderer.clear_screen();
+                        }
                         modal.draw(&app.buf, &app.state, &ctx, renderer);
                     }
                 } else {
@@ -9039,6 +9042,9 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
             Some(()) = ctx.wake_rx.recv(), if matches!(app.state.phase, UiPhase::Idle) => {
                 if let Some(modal) = app.active_modal.as_mut() {
                     if modal.poll_background() {
+                        if modal.clears_screen_on_background_redraw() {
+                            renderer.clear_screen();
+                        }
                         modal.draw(&app.buf, &app.state, &ctx, renderer);
                     }
                 } else {

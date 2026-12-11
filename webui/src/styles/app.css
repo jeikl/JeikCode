@@ -6544,6 +6544,10 @@ html[data-keyboard-open] .chat-landing {
   font-variant-numeric: tabular-nums;
   color: var(--app-success-foreground, #047857);
 }
+.context-ring-center.is-compact {
+  font-size: 7.5px;
+  letter-spacing: -0.04em;
+}
 :root[data-theme='light'] .context-ring-center {
   color: #047857;
 }
@@ -14732,6 +14736,15 @@ html[data-keyboard-open] .chat-landing {
   }
   .model-header-config-btn span {
     display: none !important;
+  }
+  .token-popover-header-actions .token-popover-config-btn {
+    height: 26px !important;
+    width: 26px !important;
+    padding: 0 !important;
+  }
+  .token-popover-header-actions .token-popover-close {
+    width: 26px;
+    height: 26px;
   }
   .model-header-effort-btn {
     display: inline-flex !important;
@@ -24204,6 +24217,9 @@ select option {
   .composer-compact-tokens .context-ring-svg {
     width: 22px;
     height: 22px;
+  }
+  .composer-compact-tokens .context-ring-center.is-compact {
+    font-size: 7px;
   }
   .composer-compact-tokens .token-total {
     display: none;

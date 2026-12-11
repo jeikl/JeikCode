@@ -300,6 +300,7 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
             "تثبيت jeikcode في PATH لتشغيله من أي طرفية".into(),
         Msg::OnboardingInstallCliNo => "لا".into(),
         Msg::OnboardingInstallCliNoHint => "تخطي الآن ومتابعة الإعداد".into(),
+        Msg::OnboardingInstallCliInstalling => "جارٍ تثبيت JeikCode CLI في PATH...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ تم تثبيت JeikCode CLI في PATH: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>

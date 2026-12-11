@@ -300,6 +300,7 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
             "jeikcode im PATH installieren, um es aus jedem Terminal zu starten".into(),
         Msg::OnboardingInstallCliNo => "Nein".into(),
         Msg::OnboardingInstallCliNoHint => "Vorerst überspringen und Einrichtung fortsetzen".into(),
+        Msg::OnboardingInstallCliInstalling => "JeikCode CLI wird im PATH installiert...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ JeikCode CLI im PATH installiert: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>

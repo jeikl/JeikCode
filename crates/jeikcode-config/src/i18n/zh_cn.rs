@@ -1020,6 +1020,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             "将 jeikcode 安装到系统 PATH，方便在任意终端直接输入调用".into(),
         Msg::OnboardingInstallCliNo => "否".into(),
         Msg::OnboardingInstallCliNoHint => "暂不安装，继续完成配置".into(),
+        Msg::OnboardingInstallCliInstalling => "正在将 JeikCode CLI 安装为系统命令，请稍候...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ 已将 JeikCode CLI 安装为系统命令：{path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>

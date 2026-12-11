@@ -995,6 +995,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             "Cài jeikcode vào PATH để chạy từ bất kỳ terminal nào".into(),
         Msg::OnboardingInstallCliNo => "Không".into(),
         Msg::OnboardingInstallCliNoHint => "Bỏ qua lúc này và tiếp tục thiết lập".into(),
+        Msg::OnboardingInstallCliInstalling => "Đang cài JeikCode CLI vào PATH, vui lòng đợi...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ Đã cài JeikCode CLI vào PATH: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>

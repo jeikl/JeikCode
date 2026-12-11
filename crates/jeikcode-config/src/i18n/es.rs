@@ -300,6 +300,7 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
             "Instalar jeikcode en el PATH para ejecutarlo desde cualquier terminal".into(),
         Msg::OnboardingInstallCliNo => "No".into(),
         Msg::OnboardingInstallCliNoHint => "Omitir por ahora y continuar la configuración".into(),
+        Msg::OnboardingInstallCliInstalling => "Instalando JeikCode CLI en el PATH...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ JeikCode CLI instalado en el PATH: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>

@@ -301,6 +301,7 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
             "어느 터미널에서나 실행할 수 있도록 jeikcode를 PATH에 설치합니다".into(),
         Msg::OnboardingInstallCliNo => "아니요".into(),
         Msg::OnboardingInstallCliNoHint => "지금은 건너뛰고 설정을 계속합니다".into(),
+        Msg::OnboardingInstallCliInstalling => "JeikCode CLI를 PATH에 설치하는 중입니다...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ JeikCode CLI가 PATH에 설치되었습니다: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>

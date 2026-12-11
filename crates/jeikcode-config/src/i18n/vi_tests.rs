@@ -724,6 +724,7 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
         Msg::OnboardingInstallCliYesHint,
         Msg::OnboardingInstallCliNo,
         Msg::OnboardingInstallCliNoHint,
+        Msg::OnboardingInstallCliInstalling,
         Msg::OnboardingInstallCliSuccess { path: "THAM_SO" },
         Msg::OnboardingInstallCliFailed { error: "THAM_SO" },
         Msg::OnboardingNavHint,

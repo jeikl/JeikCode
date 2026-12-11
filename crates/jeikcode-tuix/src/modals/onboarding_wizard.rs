@@ -371,6 +371,11 @@ pub struct OnboardingWizard {
     /// Optional status notice produced by the InstallCli step,
     /// rendered on the Setup step so `clear_screen()` does not wipe it.
     pub(super) install_cli_notice: Option<String>,
+    /// 后台线程异步检测 PATH 状态，避免在事件循环内阻塞首屏切换。
+    pub(super) pending_path_check: Option<std::sync::mpsc::Receiver<bool>>,
+    /// 后台线程异步执行 CLI 安装与 PATH 注册，避免卡死 TUI 主循环。
+    pub(super) pending_install:
+        Option<std::sync::mpsc::Receiver<std::result::Result<String, String>>>,
     /// Set when constructed via `/welcome` mid-session with non-empty
     /// body. Read by Task 8's slash command path to decide cleanup
     /// behaviour after Close (whether to skip the post-modal idle
@@ -396,6 +401,8 @@ impl OnboardingWizard {
             setup_idx: 0,
             cli_on_path: true,
             install_cli_notice: None,
+            pending_path_check: None,
+            pending_install: None,
             needs_confirm: false,
         }
     }
@@ -411,6 +418,8 @@ impl OnboardingWizard {
             setup_idx: 0,
             cli_on_path: true,
             install_cli_notice: None,
+            pending_path_check: None,
+            pending_install: None,
             needs_confirm: true,
         }
     }
@@ -425,6 +434,8 @@ impl OnboardingWizard {
             setup_idx: 0,
             cli_on_path: true,
             install_cli_notice: None,
+            pending_path_check: None,
+            pending_install: None,
             needs_confirm: false,
         }
     }
@@ -510,7 +521,9 @@ impl OnboardingWizard {
             }
             (Language, KeyCode::Esc) => PureOutcome::Close,
 
-            // InstallCli
+            // InstallCli（安装进行中仅允许 Esc 跳过，屏蔽连按 Enter 误确认下一步 Setup）
+            (InstallCli, KeyCode::Esc) => PureOutcome::Close,
+            (InstallCli, _) if self.pending_install.is_some() => PureOutcome::Noop,
             (InstallCli, KeyCode::Up) => {
                 self.install_cli_idx = self.install_cli_idx.saturating_sub(1);
                 PureOutcome::Redraw
@@ -768,15 +781,22 @@ impl OnboardingWizard {
             inner_text_width,
         ));
         content.push(String::new());
-        for (i, (label, hint)) in options.iter().enumerate() {
-            let bullet = if i == self.install_cli_idx {
-                '●'
-            } else {
-                '○'
-            };
-            let label_padded = pad_to_width(label, 12);
-            let row = format!("{bullet}  [{}] {} {}", i + 1, label_padded, hint);
-            content.extend(wrap_to_width(&row, inner_text_width));
+        if self.pending_install.is_some() {
+            content.extend(wrap_to_width(
+                &t(Msg::OnboardingInstallCliInstalling),
+                inner_text_width,
+            ));
+        } else {
+            for (i, (label, hint)) in options.iter().enumerate() {
+                let bullet = if i == self.install_cli_idx {
+                    '●'
+                } else {
+                    '○'
+                };
+                let label_padded = pad_to_width(label, 12);
+                let row = format!("{bullet}  [{}] {} {}", i + 1, label_padded, hint);
+                content.extend(wrap_to_width(&row, inner_text_width));
+            }
         }
         content.push(String::new());
         content.push(t(Msg::OnboardingNavHint).into_owned());
@@ -889,7 +909,15 @@ impl crate::modals::Modal for OnboardingWizard {
         match outcome {
             PureOutcome::Noop => Ok(ModalAction::Continue),
             PureOutcome::IntroAdvance => {
-                self.cli_on_path = crate::cli_is_on_path();
+                // 放到后台线程检测系统 PATH，防止首屏按 Enter 瞬间卡顿
+                let (tx, rx) = std::sync::mpsc::channel();
+                let wake = ctx.wake_tx.clone();
+                std::thread::spawn(move || {
+                    let on_path = crate::cli_is_on_path();
+                    let _ = tx.send(on_path);
+                    let _ = wake.try_send(());
+                });
+                self.pending_path_check = Some(rx);
                 renderer.clear_screen();
                 self.draw(buf, state, ctx, renderer);
                 Ok(ModalAction::Continue)
@@ -915,6 +943,11 @@ impl crate::modals::Modal for OnboardingWizard {
                     });
                     renderer.render(crate::render::UiLine::CommandOutput(format!("{}\n", msg)));
                 }
+                if let Some(rx) = self.pending_path_check.take() {
+                    if let Ok(on_path) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                        self.cli_on_path = on_path;
+                    }
+                }
                 self.step = if self.cli_on_path {
                     Step::Setup
                 } else {
@@ -926,26 +959,27 @@ impl crate::modals::Modal for OnboardingWizard {
             }
             PureOutcome::ApplyInstallCliThenAdvance => {
                 if self.install_cli_idx == 0 {
-                    let notice = match crate::install_cli_to_path() {
-                        Ok(path) => crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliSuccess {
-                            path: &path,
-                        })
-                        .into_owned(),
-                        Err(error) => {
-                            crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliFailed {
-                                error: &error,
-                            })
-                            .into_owned()
-                        }
-                    };
-                    self.install_cli_notice = Some(notice);
+                    // 安装流程含子进程版本校验与 Windows 注册表广播，必须在后台线程执行，
+                    // 完成时通过 wake_tx 唤醒事件循环切入 Setup。
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let wake = ctx.wake_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = crate::install_cli_to_path();
+                        let _ = tx.send(res);
+                        let _ = wake.try_send(());
+                    });
+                    self.pending_install = Some(rx);
+                    self.step = Step::InstallCli;
+                    renderer.clear_screen();
+                    self.draw(buf, state, ctx, renderer);
+                    Ok(ModalAction::Continue)
                 } else {
                     self.install_cli_notice = None;
+                    self.step = Step::Setup;
+                    renderer.clear_screen();
+                    self.draw(buf, state, ctx, renderer);
+                    Ok(ModalAction::Continue)
                 }
-                self.step = Step::Setup;
-                renderer.clear_screen();
-                self.draw(buf, state, ctx, renderer);
-                Ok(ModalAction::Continue)
             }
             PureOutcome::ApplySetupThenClose => {
                 match self.setup_idx {
@@ -1065,6 +1099,62 @@ impl crate::modals::Modal for OnboardingWizard {
             attachments: Vec::new(),
         });
         renderer.flush();
+    }
+
+    fn clears_screen_on_background_redraw(&self) -> bool {
+        true
+    }
+
+    fn poll_background(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let mut changed = false;
+
+        if let Some(ref rx) = self.pending_path_check {
+            match rx.try_recv() {
+                Ok(on_path) => {
+                    self.cli_on_path = on_path;
+                    self.pending_path_check = None;
+                    if self.step == Step::Language {
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_path_check = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(ref rx) = self.pending_install {
+            match rx.try_recv() {
+                Ok(res) => {
+                    let notice = match res {
+                        Ok(path) => crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliSuccess {
+                            path: &path,
+                        })
+                        .into_owned(),
+                        Err(error) => {
+                            crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliFailed {
+                                error: &error,
+                            })
+                            .into_owned()
+                        }
+                    };
+                    self.install_cli_notice = Some(notice);
+                    self.pending_install = None;
+                    self.step = Step::Setup;
+                    changed = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_install = None;
+                    self.step = Step::Setup;
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        changed
     }
 }
 
@@ -1951,5 +2041,66 @@ mod tests {
             "InstallCli panel rows have different visible widths: {:?}",
             bordered
         );
+    }
+
+    #[test]
+    fn install_cli_blocks_extra_keys_except_esc_and_advances_on_poll_background() {
+        use crate::modals::Modal;
+        let _g = jeikcode_config::i18n::test_lock();
+        jeikcode_config::i18n::set_locale(jeikcode_config::i18n::Locale::En);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut wizard = OnboardingWizard::new().with_cli_on_path(false);
+        wizard.step = Step::InstallCli;
+        wizard.pending_install = Some(rx);
+
+        // 安装期间重复按 Enter / Down / 数字键全部忽略，避免提前误触下一步 Setup
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Enter, KeyModifiers::NONE),
+            PureOutcome::Noop
+        );
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Down, KeyModifiers::NONE),
+            PureOutcome::Noop
+        );
+        assert_eq!(wizard.step, Step::InstallCli);
+        assert_eq!(wizard.install_cli_idx, 0);
+
+        // Esc 仍允许取消退出
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Esc, KeyModifiers::NONE),
+            PureOutcome::Close
+        );
+
+        // 安装中渲染态右边框严格对齐
+        let installing_lines = wizard.draw_install_cli_lines(80, false);
+        let bordered: Vec<String> = installing_lines
+            .iter()
+            .map(|l| strip_sgr(l))
+            .filter(|l| l.contains('|') || l.contains('+'))
+            .collect();
+        let widths: std::collections::HashSet<usize> = bordered
+            .iter()
+            .map(|l| UnicodeWidthStr::width(l.as_str()))
+            .collect();
+        assert_eq!(widths.len(), 1);
+        assert!(installing_lines
+            .iter()
+            .any(|l| l.contains("Installing JeikCode CLI")));
+
+        // 后台未完成时 poll_background 返回 false
+        assert!(!wizard.poll_background());
+        assert_eq!(wizard.step, Step::InstallCli);
+
+        // 后台完成后 poll_background 自动切换至 Setup 并写入结果提示
+        tx.send(Ok("/home/user/.local/bin/jeikcode".to_string()))
+            .unwrap();
+        assert!(wizard.poll_background());
+        assert!(wizard.pending_install.is_none());
+        assert_eq!(wizard.step, Step::Setup);
+        assert!(wizard
+            .install_cli_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("/home/user/.local/bin/jeikcode")));
     }
 }

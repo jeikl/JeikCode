@@ -319,6 +319,7 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             "將 jeikcode 安裝到系統 PATH，方便在任意終端直接輸入呼叫".into(),
         Msg::OnboardingInstallCliNo => "否".into(),
         Msg::OnboardingInstallCliNoHint => "暫不安裝，繼續完成設定".into(),
+        Msg::OnboardingInstallCliInstalling => "正在將 JeikCode CLI 安裝為系統命令，請稍候...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ 已將 JeikCode CLI 安裝為系統命令：{path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>

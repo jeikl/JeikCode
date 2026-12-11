@@ -301,6 +301,7 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
             "どのターミナルからでも実行できるよう jeikcode を PATH に追加します".into(),
         Msg::OnboardingInstallCliNo => "いいえ".into(),
         Msg::OnboardingInstallCliNoHint => "今回はスキップして設定を続行します".into(),
+        Msg::OnboardingInstallCliInstalling => "JeikCode CLI を PATH にインストールしています...".into(),
         Msg::OnboardingInstallCliSuccess { path } =>
             format!("✓ JeikCode CLI を PATH にインストールしました: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>
