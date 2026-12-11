@@ -2915,8 +2915,8 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
             // changes only define the default for sessions opened afterwards;
             // they must not retarget an already-open runtime.
             jeikcode_tuix::register_cli_path_installer(jeikcode_tuix::CliPathInstaller {
-                is_on_path: self_cli::is_cli_on_path,
-                install_to_path: self_cli::install_current_cli_to_path,
+                is_on_path: jeikcode::self_cli::is_cli_on_path,
+                install_to_path: jeikcode::self_cli::install_current_cli_to_path,
             });
             let provider_selection_mode = jeikcode_tuix::ProviderSelectionMode::Pinned;
             tracing::info!(
