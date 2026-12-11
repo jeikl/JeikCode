@@ -300,7 +300,7 @@ export function App() {
               if (!prev || prev.id !== event.session_id) return prev;
               return {
                 ...prev,
-                ...(event.provider ? { preferred_model: event.provider } : {}),
+                ...(event.provider && !event.request_params_only ? { preferred_model: event.provider } : {}),
                 ...(event.effort
                   ? {
                       reasoning_effort: event.effort.reasoning_effort ?? null,

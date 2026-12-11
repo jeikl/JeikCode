@@ -814,6 +814,7 @@ export const vi: Record<keyof typeof en, string> = {
   'settings.customBudget': 'Ngân sách tùy chỉnh',
   'settings.reasoningEffort': 'Mức suy luận',
   'settings.reasoningHistory': 'Lịch sử suy luận',
+  'settings.sessionScope': 'Phiên hiện tại',
   'settings.effortDefault': 'Mặc định',
   'settings.historyInclude': 'Bao gồm',
   'settings.historyExclude': 'Loại trừ',

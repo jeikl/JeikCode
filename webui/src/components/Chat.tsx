@@ -78,7 +78,7 @@ const STEER_NATURAL_DRAIN_GRACE_MS = 1500;
  * （subscribe_live_with_replay），把已画完的正文/思考再落一遍。
  */
 const WATCH_REATTACH_AFTER_HIDDEN_MS = 60000;
-import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent } from '../api';
+import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
 import { ForkSessionPopover, executeForkSession, type ForkActionMode } from './chat/ForkSessionPopover';
 import { pullSession } from '../lib/sessionPull';
 import { InlineBubbleEditor } from './InlineBubbleEditor';
@@ -2231,6 +2231,59 @@ export function Chat({
   const effortCacheRef = useRef(new Map<string, { effort: string | null; budget: number | null }>());
   const [sessionEffort, setSessionEffort] = useState<string | null | undefined>(undefined);
   const [sessionBudget, setSessionBudget] = useState<number | null | undefined>(undefined);
+  const sessionRequestParamsBySessionRef = useRef(
+    new Map<string, Record<string, SessionRequestParams>>(),
+  );
+  const [sessionRequestParams, setSessionRequestParams] = useState<
+    Record<string, SessionRequestParams>
+  >({});
+  const requestParamsLoadSeqRef = useRef(0);
+  const rememberSessionRequestParams = useCallback(
+    (sid: string | null, params: Record<string, SessionRequestParams>) => {
+      if (!sid) return;
+      sessionRequestParamsBySessionRef.current.set(sid, params);
+      if (activeIdRef.current === sid) setSessionRequestParams(params);
+    },
+    [],
+  );
+  const updateSessionRequestParams = useCallback(
+    (sid: string | null, provider: string, params: SessionRequestParams) => {
+      if (!sid) return;
+      const current = sessionRequestParamsBySessionRef.current.get(sid) ?? {};
+      const next = { ...current, [provider]: params };
+      sessionRequestParamsBySessionRef.current.set(sid, next);
+      if (activeIdRef.current === sid) setSessionRequestParams(next);
+    },
+    [],
+  );
+
+  const refreshSessionRequestParams = useCallback(() => {
+    const sid = activeIdRef.current;
+    if (!sid) return;
+    const seq = ++requestParamsLoadSeqRef.current;
+    const loadGeneration = sessionGenerationRef.current;
+    void getSessionRequestParams(sid)
+      .then((result) => {
+        if (
+          seq !== requestParamsLoadSeqRef.current ||
+          activeIdRef.current !== sid ||
+          sessionGenerationRef.current !== loadGeneration
+        ) return;
+        rememberSessionRequestParams(sid, result as Record<string, SessionRequestParams>);
+      })
+      .catch(() => {});
+  }, [rememberSessionRequestParams]);
+
+  useEffect(() => {
+    const sid = sessionId ?? null;
+    if (!sid) {
+      setSessionRequestParams({});
+      return;
+    }
+    const cached = sessionRequestParamsBySessionRef.current.get(sid);
+    setSessionRequestParams(cached ?? {});
+    refreshSessionRequestParams();
+  }, [sessionId, refreshSessionRequestParams]);
   const rememberSessionEffort = useCallback(
     (sid: string | null, effort: string | null, budget: number | null) => {
       setSessionEffort(effort);
@@ -2351,6 +2404,7 @@ export function Chat({
       getModels()
         .then((m) => {
           if (active) setModelCatalog(m);
+          refreshSessionRequestParams();
         })
         .catch(() => {});
     };
@@ -2363,12 +2417,13 @@ export function Chat({
       window.removeEventListener('jeikcode:config-reloaded', fetchCatalog);
       window.removeEventListener('jeikcode:reload-models', fetchCatalog);
     };
-  }, [provider]);
+  }, [provider, refreshSessionRequestParams]);
 
   const activeModelMeta = modelCatalog.find((m) => m.provider === provider)
     ?? modelCatalog.find((m) => m.is_default)
     ?? modelCatalog[0];
-  const contextLimit = activeModelMeta?.context_window;
+  const contextLimit = sessionRequestParams[provider ?? '']?.context_window
+    ?? activeModelMeta?.context_window;
   // 审批模式（build / accept_edits / bypass / plan）。进程级 runtime 状态，
   // 由 /live snapshot + 'mode' 事件同步，切换调 postLiveMode（当前回合立即生效）。
   // confirmedMode 是 daemon 已确认值。--host 新建会话默认 Build；协议会话观察时显示 Auto。
@@ -4323,6 +4378,7 @@ export function Chat({
           activeTokenTurnsRef.current.delete(sid);
           cancelledTokenSessionsRef.current.delete(sid);
           cancelledTokenOperationRef.current.delete(sid);
+          sessionRequestParamsBySessionRef.current.delete(sid);
           modelPerfStore.clear(sid);
           clearStreamCursor(sid);
           void deleteSessionCache(event.project_hash, sid);
@@ -4491,7 +4547,18 @@ export function Chat({
           const hash = sid
             ? (projectHashBySessionRef.current.get(sid) ?? (isActive ? viewedProjectHashRef.current : null))
             : null;
-          if (event.provider) {
+          if (event.request_params) {
+            const request = event.request_params;
+            if (sid) {
+              updateSessionRequestParams(sid, event.provider ?? request.model, request);
+            } else if (activeIdRef.current == null && !providerPinnedRef.current) {
+              setSessionRequestParams((prev) => ({
+                ...prev,
+                [event.provider ?? request.model]: request,
+              }));
+            }
+          }
+          if (!event.request_params_only && event.provider) {
             const provider = event.provider;
             if (sid) {
               providerCacheRef.current.set(sid, provider);
@@ -9007,6 +9074,25 @@ export function Chat({
         setGlobalModeEnabled(previous);
         showToast(t('cmd.mode.failed'), 'error');
       });
+  }
+
+  /** Persist one session-local request parameter without touching model config. */
+  async function changeSessionRequestParams(
+    provider: string,
+    patch: SessionRequestParamsPatch,
+  ): Promise<boolean> {
+    const sid = sessionId ?? activeIdRef.current;
+    if (!sid) return false;
+    try {
+      const result = await patchSessionRequestParams(sid, provider, patch);
+      updateSessionRequestParams(sid, provider, result.request_params);
+      if (result.queued) showToast(t('cmd.model.queued'), 'info');
+      if (result.deferred) showToast(t('cmd.model.deferred'), 'warning');
+      return true;
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), 'error');
+      return false;
+    }
   }
 
   /** Switch the active provider and notify the backend immediately so default model persists and syncs. */
@@ -14785,6 +14871,8 @@ export function Chat({
             sessionId={sessionId ?? activeIdRef.current}
             sessionEffort={sessionEffort}
             sessionBudget={sessionBudget}
+            sessionRequestParams={sessionRequestParams}
+            onSessionRequestParamsChange={changeSessionRequestParams}
             onEffortChange={(effort, budget) =>
               rememberSessionEffort(sessionId ?? activeIdRef.current, effort, budget)
             }

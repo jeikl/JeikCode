@@ -34,6 +34,8 @@ mod mtime_file;
 pub mod partial;
 pub mod presentation;
 pub mod recall;
+#[cfg(feature = "provider")]
+pub mod request_params;
 pub mod rewind;
 pub mod snapshot;
 pub mod status_reminder;
@@ -70,6 +72,10 @@ pub use presentation::{
     PresentationFile, PresentationRole,
 };
 pub use recall::{KeywordIndex, RecallIndex, RecallTool};
+#[cfg(feature = "provider")]
+pub use request_params::{
+    EffectiveSessionRequest, SessionRequestOverride, SessionRequestSource, SESSION_REQUEST_VERSION,
+};
 pub use rewind::{
     FileChangeSummary, RewindPoint, WorkspaceCheckpoint, WorkspaceCheckpointError,
     WorkspaceRestoreReceipt,

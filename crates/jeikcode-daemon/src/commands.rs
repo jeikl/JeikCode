@@ -592,10 +592,15 @@ async fn exec_context(
     let config =
         jeikcode_config::config::Config::load(&jeikcode_config::config::Config::default_path())?;
     let resolved = crate::live_api::resolve_provider_name(&config, provider);
-    let provider_config = config
-        .provider_config_for_selection(&resolved)
-        .ok_or_else(|| anyhow::anyhow!("Provider '{}' not found", resolved))?;
-    let ctx_window = provider_config.context_window as u32;
+    let request = jeikcode_capabilities::session::request_params::resolve_session_request_params(
+        &config,
+        working_dir,
+        Some(sid),
+        &resolved,
+    )
+    .map_err(anyhow::Error::msg)?;
+    let ctx_window = request.context_window;
+    let ctx_name = request.model;
     let used_tokens = snapshot_used_tokens(&session.snapshot.messages);
     let utilization = if ctx_window > 0 {
         used_tokens as f32 / ctx_window as f32
@@ -607,7 +612,7 @@ async fn exec_context(
         total_messages: session.snapshot.messages.len(),
         ctx_window: ctx_window as usize,
         utilization,
-        ctx_name: provider_config.model.clone(),
+        ctx_name,
     })
 }
 

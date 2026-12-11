@@ -1046,6 +1046,7 @@ export const de: Record<keyof typeof en, string> = {
   'settings.providers': 'Providers',
   'settings.reasoningEffort': 'Denkintensität',
   'settings.reasoningHistory': 'Verlauf der Gedankengänge',
+  'settings.sessionScope': 'Aktuelle Sitzung',
   'settings.reasoningModel': 'Denkmodell (Reasoning)',
   'settings.reasoningParamsTitle': 'Parameter für Denkmodelle',
   'settings.resetSearch': 'Clear Search',

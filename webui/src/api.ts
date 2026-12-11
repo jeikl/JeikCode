@@ -853,6 +853,10 @@ export interface ModelInfo {
   reasoning_effort: string | null;
   /** Available reasoning effort levels for this model. */
   reasoning_levels?: string[];
+  /** Whether this is a reasoning model. */
+  reasoning_model?: boolean | null;
+  /** Model-level thinking history policy. */
+  reasoning_history?: 'include' | 'exclude' | null;
   context_window?: number;
   /** Configured thinking budget in tokens, if any. */
   thinking_budget?: number | null;
@@ -862,6 +866,63 @@ export interface ModelInfo {
   last_used_at?: number | null;
   /** Added/created timestamp (ms epoch), if recorded. */
   created_at?: number | null;
+}
+
+export interface SessionRequestParams {
+  model: string;
+  context_window: number;
+  reasoning_history: 'include' | 'exclude';
+  context_window_source: 'session' | 'model';
+  reasoning_history_source: 'session' | 'model';
+}
+
+export async function getSessionRequestParams(
+  sessionId: string,
+  provider?: string,
+): Promise<SessionRequestParams | Record<string, SessionRequestParams>> {
+  const query = new URLSearchParams({ session_id: sessionId });
+  if (provider) query.set('provider', provider);
+  const response = await apiFetch(`/live/session_request_params?${query.toString()}`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error(`get session request params failed: ${response.status}`);
+  const body = await response.json() as {
+    ok?: boolean;
+    request_params: SessionRequestParams | Record<string, SessionRequestParams>;
+    error?: string;
+  };
+  if (body.ok === false) throw new Error(body.error ?? 'get session request params failed');
+  return body.request_params;
+}
+
+export interface SessionRequestParamsPatch {
+  context_window?: number;
+  reasoning_history?: 'include' | 'exclude';
+  clear_context_window?: boolean;
+  clear_reasoning_history?: boolean;
+}
+
+export async function patchSessionRequestParams(
+  sessionId: string,
+  provider: string,
+  patch: SessionRequestParamsPatch,
+): Promise<{ request_params: SessionRequestParams; queued?: boolean; deferred?: boolean }> {
+  const response = await apiFetch('/live/session_request_params', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ session_id: sessionId, provider, ...patch }),
+  });
+  const body = await response.json() as {
+    ok?: boolean;
+    request_params: SessionRequestParams;
+    queued?: boolean;
+    deferred?: boolean;
+    error?: string;
+  };
+  if (!response.ok || body.ok === false) {
+    throw new Error(body.error ?? `patch session request params failed: ${response.status}`);
+  }
+  return body;
 }
 
 export async function getModels(): Promise<ModelInfo[]> {
@@ -3937,6 +3998,9 @@ export type GlobalWireEvent =
       session_id?: string | null;
       provider?: string;
       effort?: { reasoning_effort: string | null; thinking_budget: number | null };
+      request_params?: SessionRequestParams;
+      /** Only request parameters changed; do not switch the active model. */
+      request_params_only?: boolean;
       deferred?: boolean;
     }
   /** 全局配置热重载信号（如 CLI 执行 jeikcode ghimg 或后台配置更新）。 */

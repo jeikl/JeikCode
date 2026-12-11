@@ -1083,17 +1083,48 @@ pub(crate) fn apply_session_effort_override(
     working_dir: &Path,
     session_id: Option<&str>,
 ) {
-    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        // 直接读已知项目桶内的 meta：一次小块读，不做会话目录扫描；草稿会话尚无 meta.json 时回读草稿槽。
+        let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
+        if let Ok(meta) = manager.read_meta(sid) {
+            apply_effort_override_fields(runtime, &meta.reasoning_effort, meta.thinking_budget);
+        } else if let Some((effort, budget)) = crate::native_live::get_session_draft_effort(sid) {
+            apply_effort_override_fields(runtime, &effort, budget);
+        }
+        apply_session_request_params(runtime, working_dir, Some(sid));
+    }
+}
+
+/// Overlay the session's persistent request table onto an already-resolved runtime.
+/// Uses the runtime's model defaults directly, so this path never reloads config.toml.
+fn apply_session_request_params(
+    runtime: &mut jeikcode_coding::CodingRuntimeConfig,
+    working_dir: &Path,
+    session_id: Option<&str>,
+) {
+    let Some(sid) = session_id.map(str::trim).filter(|value| !value.is_empty()) else {
         return;
     };
-    // 直接读已知项目桶内的 meta：一次小块读，不做会话目录扫描；草稿会话尚无 meta.json 时回读草稿槽。
-    let manager = jeikcode_capabilities::session::SessionManager::for_project(working_dir);
-    if let Ok(meta) = manager.read_meta(sid) {
-        apply_effort_override_fields(runtime, &meta.reasoning_effort, meta.thinking_budget);
+    let Ok(params) = jeikcode_capabilities::session::SessionManager::for_project(working_dir)
+        .read_session_request_params(sid)
+    else {
         return;
-    }
-    if let Some((effort, budget)) = crate::native_live::get_session_draft_effort(sid) {
-        apply_effort_override_fields(runtime, &effort, budget);
+    };
+    match jeikcode_capabilities::session::request_params::resolve_request_params(
+        &runtime.model,
+        &runtime.provider_type,
+        &runtime.base_url,
+        runtime.reasoning_model,
+        runtime.thinking_enabled,
+        runtime.context_window,
+        runtime.reasoning_history.as_deref(),
+        params.get(&runtime.provider_name),
+    ) {
+        Ok(request) => {
+            runtime.context_window = request.context_window;
+            runtime.reasoning_history = Some(request.reasoning_history);
+        }
+        Err(error) => tracing::warn!(session_id = sid, %error, "invalid session request params"),
     }
 }
 
@@ -4077,6 +4108,172 @@ async fn try_queue_runtime_switch(
     QueueRuntimeSwitchOutcome::Deferred
 }
 
+/// Reassemble or queue the session's current provider after request parameters
+/// change. Returns `(queued, deferred)` and never interrupts an active turn.
+pub(crate) async fn reload_or_queue_session_provider(
+    state: &AppState,
+    config: &Config,
+    session_id: &str,
+    target: &str,
+    session_wd: &Path,
+) -> Result<(bool, bool), String> {
+    let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let sid_key = session_id.to_string();
+    let mut queued = false;
+    let mut deferred = false;
+    let mut hub_handled = false;
+
+    if let Ok(join) = crate::native_live::join_for_provider(Some(session_id)) {
+        if join.binding.session_id == session_id {
+            let runtime_config = session_chat_runtime_config(
+                config,
+                target,
+                &join.binding.working_dir,
+                Some(session_id),
+                state.telemetry.clone(),
+            );
+            let fingerprint = crate::native_live::session_provider_fingerprint(
+                config,
+                target,
+                &join.binding.working_dir,
+                Some(session_id),
+            )?;
+            match crate::native_live::reload_provider(
+                &join.binding,
+                crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
+                fingerprint.clone(),
+            )
+            .await
+            {
+                Ok(_) => {
+                    hub_handled = true;
+                    if crate::native_live::existing_runner_handle(session_id).is_some() {
+                        registry.set_provider_fingerprint(&sid_key, Some(fingerprint));
+                    }
+                }
+                Err(crate::live_hub::HubError::ActiveTurn) => {
+                    hub_handled = true;
+                    let (handle, registry_managed) =
+                        match crate::native_live::existing_runner_handle(session_id) {
+                            Some(handle) => (Some(handle), true),
+                            None => (state.active_chats.runtime_handle(session_id).await, false),
+                        };
+                    let Some(handle) = handle else {
+                        return Ok((false, true));
+                    };
+                    match try_queue_runtime_switch(
+                        &handle,
+                        config,
+                        target,
+                        &join.binding.working_dir,
+                        Some(session_id),
+                        state.telemetry.clone(),
+                        registry_managed,
+                        Some(&join.binding),
+                    )
+                    .await
+                    {
+                        QueueRuntimeSwitchOutcome::Queued => queued = true,
+                        QueueRuntimeSwitchOutcome::Deferred => deferred = true,
+                    }
+                }
+                Err(
+                    crate::live_hub::HubError::StaleBinding
+                    | crate::live_hub::HubError::Unbound
+                    | crate::live_hub::HubError::RuntimeUnavailable,
+                ) => {}
+                Err(other) => return Err(format!("provider reload rejected: {other:?}")),
+            }
+        }
+    }
+
+    if !hub_handled {
+        let (handle, registry_managed) =
+            match crate::native_live::existing_runner_handle(session_id) {
+                Some(handle) => (Some(handle), true),
+                None => (state.active_chats.runtime_handle(session_id).await, false),
+            };
+        if let Some(handle) = handle {
+            use jeikcode_coding::runtime::RuntimePhase;
+            let runtime_config = if registry_managed {
+                session_live_runtime_config(
+                    config,
+                    target,
+                    session_wd,
+                    Some(session_id),
+                    state.telemetry.clone(),
+                )
+            } else {
+                session_chat_runtime_config(
+                    config,
+                    target,
+                    session_wd,
+                    Some(session_id),
+                    state.telemetry.clone(),
+                )
+            };
+            if matches!(
+                handle.status().phase,
+                RuntimePhase::InTurn | RuntimePhase::WaitingApproval | RuntimePhase::Reconfiguring
+            ) {
+                match try_queue_runtime_switch(
+                    &handle,
+                    config,
+                    target,
+                    session_wd,
+                    Some(session_id),
+                    state.telemetry.clone(),
+                    registry_managed,
+                    None,
+                )
+                .await
+                {
+                    QueueRuntimeSwitchOutcome::Queued => queued = true,
+                    QueueRuntimeSwitchOutcome::Deferred => deferred = true,
+                }
+            } else {
+                match handle
+                    .reassemble_provider(crate::kernel_runtime::coding_config_from_runtime(
+                        &runtime_config,
+                    ))
+                    .await
+                {
+                    Ok(_) => {
+                        if registry_managed {
+                            let fingerprint = crate::native_live::session_provider_fingerprint(
+                                config,
+                                target,
+                                session_wd,
+                                Some(session_id),
+                            )?;
+                            registry.set_provider_fingerprint(&sid_key, Some(fingerprint));
+                        }
+                    }
+                    Err(jeikcode_coding::runtime::RuntimeError::Busy) => {
+                        match try_queue_runtime_switch(
+                            &handle,
+                            config,
+                            target,
+                            session_wd,
+                            Some(session_id),
+                            state.telemetry.clone(),
+                            registry_managed,
+                            None,
+                        )
+                        .await
+                        {
+                            QueueRuntimeSwitchOutcome::Queued => queued = true,
+                            QueueRuntimeSwitchOutcome::Deferred => deferred = true,
+                        }
+                    }
+                    Err(error) => return Err(format!("provider reassemble failed: {error}")),
+                }
+            }
+        }
+    }
+    Ok((queued, deferred))
+}
+
 /// 若已开启运行中切换模型，则在活跃运行态上排队登记下一小轮的模型切换。
 #[allow(clippy::too_many_arguments)]
 async fn try_queue_active_runtime_switch(
@@ -4732,6 +4929,393 @@ pub(crate) struct LiveReasoningEffortReq {
     pub clear_thinking_budget: bool,
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct SessionRequestParamsReq {
+    pub session_id: String,
+    pub provider: String,
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    #[serde(default)]
+    pub reasoning_history: Option<String>,
+    /// Clear one field instead of setting it; used by "restore model default".
+    #[serde(default)]
+    pub clear_context_window: bool,
+    #[serde(default)]
+    pub clear_reasoning_history: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SessionRequestParamsQuery {
+    pub session_id: String,
+    pub provider: Option<String>,
+}
+
+fn session_request_params_wire(
+    config: &Config,
+    working_dir: &Path,
+    session_id: &str,
+    provider: &str,
+) -> Result<crate::SessionRequestParamsWire, String> {
+    jeikcode_capabilities::session::request_params::resolve_session_request_params(
+        config,
+        working_dir,
+        Some(session_id),
+        provider,
+    )
+    .map(Into::into)
+}
+
+fn resolve_request_param_session(session_id: &str) -> Result<PathBuf, String> {
+    if let Some(draft_dir) = crate::native_live::session_draft_working_dir(session_id) {
+        return Ok(draft_dir);
+    }
+    match crate::resolve_session_by_id(session_id) {
+        Ok(Some(record)) => Ok(PathBuf::from(record.meta.working_dir)),
+        Ok(None) => jeikcode_capabilities::session::SessionManager::find_session_request_dir(
+            &jeikcode_capabilities::session::SessionManager::sessions_root(),
+            session_id,
+        )
+        .ok_or_else(|| format!("session {session_id:?} not found")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) async fn get_session_request_params(
+    axum::extract::Query(query): axum::extract::Query<SessionRequestParamsQuery>,
+) -> impl IntoResponse {
+    let sid = query.session_id.trim();
+    let provider = query
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if sid.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "session_id is required"})),
+        )
+            .into_response();
+    }
+    let config = match Config::load(&Config::default_path()) {
+        Ok(config) => config,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    if provider.is_some_and(|provider| !config.selection_exists(provider)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "provider not found"})),
+        )
+            .into_response();
+    }
+    let working_dir = match resolve_request_param_session(sid) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"ok": false, "error": error})),
+            )
+                .into_response()
+        }
+    };
+    let request_params: serde_json::Value = match provider {
+        Some(provider) => match session_request_params_wire(&config, &working_dir, sid, provider) {
+            Ok(request) => serde_json::to_value(request).unwrap_or(serde_json::Value::Null),
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"ok": false, "error": error})),
+                )
+                    .into_response()
+            }
+        },
+        None => {
+            let mut providers: Vec<_> = config.logical_models().into_keys().collect();
+            providers.sort();
+            let overrides =
+                match jeikcode_capabilities::session::SessionManager::for_project(&working_dir)
+                    .read_session_request_params(sid)
+                {
+                    Ok(overrides) => overrides,
+                    Err(error) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({"ok": false, "error": error.to_string()})),
+                        )
+                            .into_response();
+                    }
+                };
+            let mut requests = std::collections::BTreeMap::new();
+            for provider in providers {
+                let resolved = match config.resolve_model(Some(&provider)) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({"ok": false, "error": error.to_string()})),
+                        )
+                            .into_response();
+                    }
+                };
+                match jeikcode_capabilities::session::request_params::resolve_request_params(
+                    &resolved.model,
+                    &resolved.provider_type,
+                    resolved.base_url.as_deref().unwrap_or_default(),
+                    resolved.reasoning_model,
+                    resolved.thinking_enabled,
+                    resolved.context_window as u32,
+                    resolved.reasoning_history.as_deref(),
+                    overrides.get(&provider),
+                ) {
+                    Ok(request) => {
+                        requests.insert(provider, crate::SessionRequestParamsWire::from(request));
+                    }
+                    Err(error) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({"ok": false, "error": error})),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            serde_json::to_value(requests).unwrap_or(serde_json::Value::Null)
+        }
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "request_params": request_params,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn patch_session_request_params(
+    State(state): State<AppState>,
+    Json(req): Json<SessionRequestParamsReq>,
+) -> impl IntoResponse {
+    use jeikcode_capabilities::session::{SessionManager, SessionRequestOverride};
+
+    let sid = req.session_id.trim();
+    let provider = req.provider.trim();
+    if sid.is_empty() || provider.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "session_id and provider are required"})),
+        )
+            .into_response();
+    }
+    if req.context_window == Some(0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "context_window must be greater than zero"})),
+        )
+        .into_response();
+    }
+    if req
+        .reasoning_history
+        .as_deref()
+        .is_some_and(|value| !matches!(value, "include" | "exclude"))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "reasoning_history must be include or exclude"})),
+        )
+        .into_response();
+    }
+    if req.clear_context_window && req.context_window.is_some()
+        || req.clear_reasoning_history && req.reasoning_history.is_some()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "cannot set and clear the same field"})),
+        )
+            .into_response();
+    }
+    if req.context_window.is_none()
+        && req.reasoning_history.is_none()
+        && !req.clear_context_window
+        && !req.clear_reasoning_history
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "at least one request parameter is required"})),
+        )
+        .into_response();
+    }
+    let config = match Config::load(&Config::default_path()) {
+        Ok(config) => config,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let resolved = match config.resolve_model(Some(provider)) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let working_dir = match resolve_request_param_session(sid) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"ok": false, "error": error})),
+            )
+                .into_response()
+        }
+    };
+    let manager = SessionManager::for_project(&working_dir);
+    let before = match manager.read_session_request_params(sid) {
+        Ok(params) => params,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": error.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let before_provider = before.get(provider).cloned();
+    let after_provider = match manager.update_session_request_params(sid, &working_dir, |params| {
+        if req.clear_context_window || req.clear_reasoning_history {
+            if let Some(entry) = params.get_mut(provider) {
+                if req.clear_context_window {
+                    entry.context_window = None;
+                }
+                if req.clear_reasoning_history {
+                    entry.reasoning_history = None;
+                }
+                if entry.context_window.is_none() && entry.reasoning_history.is_none() {
+                    params.remove(provider);
+                }
+            }
+        } else {
+            let entry =
+                params
+                    .entry(provider.to_string())
+                    .or_insert_with(|| SessionRequestOverride {
+                        model: resolved.model.clone(),
+                        context_window: None,
+                        reasoning_history: None,
+                    });
+            if entry.model != resolved.model {
+                entry.model = resolved.model.clone();
+                entry.context_window = None;
+                entry.reasoning_history = None;
+            }
+            if let Some(context_window) = req.context_window {
+                entry.context_window = Some(context_window);
+            }
+            if let Some(reasoning_history) = req.reasoning_history {
+                entry.reasoning_history = Some(reasoning_history);
+            }
+            if entry.context_window.is_none() && entry.reasoning_history.is_none() {
+                params.remove(provider);
+            }
+        }
+        params.get(provider).cloned()
+    }) {
+        Ok(after) => after,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    let request = match session_request_params_wire(&config, &working_dir, sid, provider) {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = manager.update_session_request_params(sid, &working_dir, |params| {
+                // A concurrent writer may have updated this provider after our
+                // successful save. Roll back only our own exact persisted state.
+                if params.get(provider) == after_provider.as_ref() {
+                    if let Some(previous) = before_provider.clone() {
+                        params.insert(provider.to_string(), previous);
+                    } else {
+                        params.remove(provider);
+                    }
+                }
+            });
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"ok": false, "error": error})),
+            )
+                .into_response();
+        }
+    };
+
+    // Editing another provider's row only persists it for later use. Never
+    // disturb the model that is currently running in this session.
+    let active_provider = crate::native_live::live_binding()
+        .filter(|binding| binding.session_id == sid)
+        .map(|binding| binding.provider)
+        .or_else(|| crate::native_live::get_session_draft_provider(sid))
+        .or_else(|| {
+            manager
+                .read_meta(sid)
+                .ok()
+                .and_then(|meta| meta.preferred_model)
+        })
+        .unwrap_or_default();
+    let (mut queued, mut deferred) = (false, false);
+    if provider == active_provider {
+        match reload_or_queue_session_provider(&state, &config, sid, provider, &working_dir).await {
+            Ok((next_queued, next_deferred)) => {
+                queued = next_queued;
+                deferred = next_deferred;
+            }
+            Err(error) => {
+                let _ = manager.update_session_request_params(sid, &working_dir, |params| {
+                    if params.get(provider) == after_provider.as_ref() {
+                        if let Some(previous) = before_provider.clone() {
+                            params.insert(provider.to_string(), previous);
+                        } else {
+                            params.remove(provider);
+                        }
+                    }
+                });
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"ok": false, "error": error})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    crate::publish_model_config_with_request(
+        Some(sid),
+        Some(provider),
+        None,
+        Some(request.clone()),
+        deferred,
+    );
+    crate::publish_session_upsert(&working_dir, sid);
+    Json(serde_json::json!({
+        "ok": true,
+        "request_params": request,
+        "queued": queued,
+        "deferred": deferred,
+        "active_turn": queued || deferred,
+    }))
+    .into_response()
+}
+
 /// POST /live/reasoning_effort — webui 设置模型的 reasoning_effort 与 thinking_budget。
 ///
 /// 与 /live/provider 同源：持久化进目标 provider 的 `config.reasoning_effort` 等字段，
@@ -4865,172 +5449,18 @@ pub(crate) async fn live_reasoning_effort(
             }
         };
 
-        let registry = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
-        let sid_key = sid.to_string();
-        let mut hub_handled = false;
-
-        // 纳入与切模型一致的路由逻辑：先经 LiveViewHub 重载/监听活跃轮次并排队热切换。
-        if let Ok(join) = crate::native_live::join_for_provider(Some(sid)) {
-            if join.binding.session_id == sid {
-                let runtime_config = session_chat_runtime_config(
-                    &config,
-                    &target,
-                    &join.binding.working_dir,
-                    Some(sid),
-                    state.telemetry.clone(),
-                );
-                let fp_res = crate::native_live::session_provider_fingerprint(
-                    &config,
-                    &target,
-                    &join.binding.working_dir,
-                    Some(sid),
-                );
-                let reload_result = match &fp_res {
-                    Ok(fingerprint) => {
-                        crate::native_live::reload_provider(
-                            &join.binding,
-                            crate::kernel_runtime::coding_config_from_runtime(&runtime_config),
-                            fingerprint.clone(),
-                        )
-                        .await
-                    }
-                    Err(error) => Err(crate::live_hub::HubError::RuntimeRejected(error.clone())),
-                };
-                match reload_result {
-                    Ok(_) => {
-                        hub_handled = true;
-                        if crate::native_live::existing_runner_handle(sid).is_some() {
-                            if let Ok(fp) = fp_res {
-                                registry.set_provider_fingerprint(&sid_key, Some(fp));
-                            }
-                        }
-                    }
-                    Err(crate::live_hub::HubError::ActiveTurn) => {
-                        hub_handled = true;
-                        let (handle, registry_managed) =
-                            match crate::native_live::existing_runner_handle(sid) {
-                                Some(handle) => (Some(handle), true),
-                                None => (state.active_chats.runtime_handle(sid).await, false),
-                            };
-                        if let Some(handle) = handle {
-                            match try_queue_runtime_switch(
-                                &handle,
-                                &config,
-                                &target,
-                                &join.binding.working_dir,
-                                Some(sid),
-                                state.telemetry.clone(),
-                                registry_managed,
-                                Some(&join.binding),
-                            )
-                            .await
-                            {
-                                QueueRuntimeSwitchOutcome::Queued => queued = true,
-                                QueueRuntimeSwitchOutcome::Deferred => deferred = true,
-                            }
-                        } else {
-                            deferred = true;
-                        }
-                    }
-                    Err(
-                        crate::live_hub::HubError::StaleBinding
-                        | crate::live_hub::HubError::Unbound
-                        | crate::live_hub::HubError::RuntimeUnavailable,
-                    ) => {}
-                    Err(other) => {
-                        rollback_session_effort();
-                        return Json(serde_json::json!({
-                            "ok": false,
-                            "error": format!("provider reload rejected: {other:?}"),
-                        }))
-                        .into_response();
-                    }
-                }
+        match reload_or_queue_session_provider(&state, &config, sid, &target, &session_wd).await {
+            Ok((next_queued, next_deferred)) => {
+                queued = next_queued;
+                deferred = next_deferred;
             }
-        }
-
-        if !hub_handled {
-            // Hub 未绑定该执行会话时，统一查找 SessionRuntimeRegistry 与 WebUI `/chat` 的 ActiveChatRegistry。
-            let (handle, registry_managed) = match crate::native_live::existing_runner_handle(sid) {
-                Some(handle) => (Some(handle), true),
-                None => (state.active_chats.runtime_handle(sid).await, false),
-            };
-            if let Some(handle) = handle {
-                use jeikcode_coding::runtime::RuntimePhase;
-                let phase = handle.status().phase;
-                let runtime_config = if registry_managed {
-                    session_live_runtime_config(
-                        &config,
-                        &target,
-                        &session_wd,
-                        Some(sid),
-                        state.telemetry.clone(),
-                    )
-                } else {
-                    session_chat_runtime_config(
-                        &config,
-                        &target,
-                        &session_wd,
-                        Some(sid),
-                        state.telemetry.clone(),
-                    )
-                };
-                let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
-                if matches!(
-                    phase,
-                    RuntimePhase::InTurn
-                        | RuntimePhase::WaitingApproval
-                        | RuntimePhase::Reconfiguring
-                ) {
-                    match try_queue_runtime_switch(
-                        &handle,
-                        &config,
-                        &target,
-                        &session_wd,
-                        Some(sid),
-                        state.telemetry.clone(),
-                        registry_managed,
-                        None,
-                    )
-                    .await
-                    {
-                        QueueRuntimeSwitchOutcome::Queued => queued = true,
-                        QueueRuntimeSwitchOutcome::Deferred => deferred = true,
-                    }
-                } else {
-                    match handle.reassemble_provider(next).await {
-                        Ok(_) => {
-                            if registry_managed {
-                                if let Ok(fp) = crate::native_live::session_provider_fingerprint(
-                                    &config,
-                                    &target,
-                                    &session_wd,
-                                    Some(sid),
-                                ) {
-                                    registry.set_provider_fingerprint(&sid_key, Some(fp));
-                                }
-                            }
-                        }
-                        Err(jeikcode_coding::runtime::RuntimeError::Busy) => {
-                            match try_queue_runtime_switch(
-                                &handle,
-                                &config,
-                                &target,
-                                &session_wd,
-                                Some(sid),
-                                state.telemetry.clone(),
-                                registry_managed,
-                                None,
-                            )
-                            .await
-                            {
-                                QueueRuntimeSwitchOutcome::Queued => queued = true,
-                                QueueRuntimeSwitchOutcome::Deferred => deferred = true,
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
+            Err(error) => {
+                rollback_session_effort();
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("provider reload rejected: {error}"),
+                }))
+                .into_response();
             }
         }
 
@@ -7616,5 +8046,134 @@ reasoning_effort = "low"
             vec![Some(ReasoningEffort::High)]
         );
         let _ = runtime.handle.shutdown().await;
+    }
+
+    /// 临时请求参数只写会话 sidecar，绝不污染模型配置；指纹必须随有效参数变化。
+    #[test]
+    fn session_request_params_change_fingerprint_but_not_global_config() {
+        use jeikcode_capabilities::session::{SessionManager, SessionRequestOverride};
+
+        let home = crate::tests::ScopedChatHome::new();
+        let working_dir = home.path();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "default_model": "sel",
+            "provider_accounts": { "acct": { "provider": "openai", "base_url": "https://example.test/v1" } },
+            "models": {
+                "sel": {
+                    "account": "acct",
+                    "model": "gpt-5",
+                    "context_window": 128000,
+                    "reasoning_history": "exclude"
+                }
+            }
+        }))
+        .unwrap();
+        let manager = SessionManager::for_project(working_dir);
+        let base = crate::native_live::session_provider_fingerprint(
+            &config,
+            "sel",
+            working_dir,
+            Some("sid-params"),
+        )
+        .unwrap();
+
+        manager
+            .update_session_request_params("sid-params", working_dir, |params| {
+                params.insert(
+                    "sel".into(),
+                    SessionRequestOverride {
+                        model: "gpt-5".into(),
+                        context_window: Some(262_144),
+                        reasoning_history: None,
+                    },
+                );
+            })
+            .unwrap();
+
+        let with_window = crate::native_live::session_provider_fingerprint(
+            &config,
+            "sel",
+            working_dir,
+            Some("sid-params"),
+        )
+        .unwrap();
+        assert_ne!(base, with_window, "临时上下文窗口必须参与指纹");
+
+        // 其他会话不受影响：临时值不是模型默认值。
+        let other_session = crate::native_live::session_provider_fingerprint(
+            &config,
+            "sel",
+            working_dir,
+            Some("sid-other"),
+        )
+        .unwrap();
+        assert_eq!(base, other_session);
+
+        // 配置对象本身未被修改。
+        let resolved = config.resolve_model(Some("sel")).unwrap();
+        assert_eq!(resolved.context_window, 128_000);
+        assert!(!home.path().join("config.toml").exists());
+    }
+
+    /// PATCH/GET 往返：写入临时值后读到的有效参数来自会话，模型配置保持不变。
+    #[tokio::test]
+    async fn session_request_params_roundtrip_stays_session_scoped() {
+        use jeikcode_capabilities::session::SessionManager;
+
+        let home = crate::tests::ScopedChatHome::new();
+        std::fs::write(
+            home.path().join("config.toml"),
+            r#"
+default_model = "sel"
+
+[provider_accounts.acct]
+provider = "openai"
+base_url = "https://example.test/v1"
+
+[models.sel]
+account = "acct"
+model = "gpt-5"
+context_window = 128000
+reasoning_history = "exclude"
+"#,
+        )
+        .unwrap();
+
+        let working_dir = home.path().to_path_buf();
+        let manager = SessionManager::for_project(&working_dir);
+        let sid = "sid-roundtrip";
+
+        manager
+            .update_session_request_params(sid, &working_dir, |params| {
+                params.insert(
+                    "sel".into(),
+                    jeikcode_capabilities::session::SessionRequestOverride {
+                        model: "gpt-5".into(),
+                        context_window: Some(327_680),
+                        reasoning_history: Some("include".into()),
+                    },
+                );
+            })
+            .unwrap();
+
+        let config = Config::load(&home.path().join("config.toml")).unwrap();
+        let request =
+            jeikcode_capabilities::session::request_params::resolve_session_request_params(
+                &config,
+                &working_dir,
+                Some(sid),
+                "sel",
+            )
+            .unwrap();
+        assert_eq!(request.context_window, 327_680);
+        assert_eq!(
+            request.context_window_source,
+            jeikcode_capabilities::session::SessionRequestSource::Session
+        );
+        assert_eq!(request.reasoning_history, "include");
+
+        let resolved = config.resolve_model(Some("sel")).unwrap();
+        assert_eq!(resolved.context_window, 128_000);
+        assert_eq!(resolved.reasoning_history.as_deref(), Some("exclude"));
     }
 }

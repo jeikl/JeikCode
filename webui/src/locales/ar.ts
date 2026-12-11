@@ -1046,6 +1046,7 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.providers': 'Providers',
   'settings.reasoningEffort': 'مستوى التفكير',
   'settings.reasoningHistory': 'سجل التفكير',
+  'settings.sessionScope': 'الجلسة الحالية',
   'settings.reasoningModel': 'نموذج تفكير',
   'settings.reasoningParamsTitle': 'معلمات نموذج التفكير',
   'settings.resetSearch': 'Clear Search',

@@ -12093,6 +12093,153 @@ html[data-keyboard-open] .chat-landing {
   overflow-y: auto;
 }
 
+.effort-history-section {
+  margin-top: 6px;
+  padding: 10px 8px 4px;
+  border-top: 1px solid var(--app-border, rgba(255, 255, 255, 0.1));
+}
+
+.effort-history-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--app-primary-foreground);
+}
+
+.effort-history-scope {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--app-secondary-foreground);
+}
+
+.effort-history-section .reasoning-history-pills {
+  display: flex;
+  width: 100%;
+}
+
+.effort-history-section .history-pill {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  font-size: 11px;
+}
+
+.effort-history-reset {
+  display: block;
+  margin: 6px auto 0;
+  padding: 2px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.effort-history-reset:hover:not(:disabled) {
+  color: var(--app-brand);
+}
+
+.context-window-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.context-window-select {
+  flex: 1;
+  min-width: 0;
+}
+
+.context-window-input {
+  width: 128px;
+  flex: 0 0 auto;
+}
+
+.context-window-compact-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--app-primary-foreground) 12%, transparent);
+  background: color-mix(in srgb, var(--app-primary-foreground) 5%, transparent);
+  color: var(--app-secondary-foreground);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.context-window-compact-trigger:hover:not(:disabled) {
+  color: var(--app-brand);
+  border-color: color-mix(in srgb, var(--app-brand) 36%, transparent);
+}
+
+.context-window-compact-trigger:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.context-window-compact-chevron {
+  font-size: 9px;
+}
+
+.context-window-compact-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100000;
+}
+
+.context-window-compact-menu {
+  position: fixed;
+  z-index: 100001;
+  padding: 4px;
+  border: 1px solid var(--app-border, rgba(255, 255, 255, 0.12));
+  border-radius: 8px;
+  background: var(--app-menu-background, #1c1c1f);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+
+.context-window-compact-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--app-primary-foreground);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.context-window-compact-option:hover:not(:disabled),
+.context-window-compact-option.selected {
+  background: var(--app-list-hover-background);
+}
+
+.context-window-compact-check {
+  color: var(--app-brand);
+}
+
+.context-window-compact-input {
+  width: 100%;
+  margin-top: 4px;
+  box-sizing: border-box;
+}
+
 .effort-menu-list {
   display: flex;
   flex-direction: column;

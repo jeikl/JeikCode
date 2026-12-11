@@ -1046,6 +1046,7 @@ export const es: Record<keyof typeof en, string> = {
   'settings.providers': 'Providers',
   'settings.reasoningEffort': 'Nivel de razonamiento',
   'settings.reasoningHistory': 'Historial de razonamiento',
+  'settings.sessionScope': 'Sesión actual',
   'settings.reasoningModel': 'Modelo de razonamiento',
   'settings.reasoningParamsTitle': 'Parámetros de razonamiento',
   'settings.resetSearch': 'Clear Search',

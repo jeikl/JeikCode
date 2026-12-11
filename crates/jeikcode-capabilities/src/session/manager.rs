@@ -22,6 +22,8 @@ use serde::{de::IgnoredAny, Deserialize, Serialize};
 use super::presentation::{
     DisplayAnchor, PresentationEntry, PresentationFile, PresentationRole, MAX_PRESENTATION_BYTES,
 };
+#[cfg(feature = "provider")]
+use super::request_params::{SessionRequestOverride, SESSION_REQUEST_VERSION};
 
 /// Fast-listing metadata for ONE session — read to populate a `/resume` picker WITHOUT
 /// parsing the (large) snapshot / transcript files. Persisted as `<id>.meta`.
@@ -1304,6 +1306,192 @@ impl SessionManager {
     /// snapshot so display-only entries can never enter provider context.
     pub fn presentation_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.path_for(id, "ui.json")
+    }
+
+    #[cfg(feature = "provider")]
+    /// Session-local request parameters, persisted separately from `.meta` so a
+    /// draft can remember them without becoming a catalog-visible session.
+    pub fn session_request_path(&self, id: &str) -> SessionResult<PathBuf> {
+        self.path_for(id, "request.json")
+    }
+
+    #[cfg(feature = "provider")]
+    /// Read the sparse session request table. A missing file means no overrides.
+    pub fn read_session_request_params(
+        &self,
+        id: &str,
+    ) -> SessionResult<BTreeMap<String, SessionRequestOverride>> {
+        let path = self.session_request_path(id)?;
+        let bytes = match read_regular_file_bounded(
+            &path,
+            "session request params",
+            super::request_params::MAX_SESSION_REQUEST_BYTES,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(error) => return Err(error),
+        };
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct RequestFile {
+            #[serde(default)]
+            v: u32,
+            #[serde(default)]
+            working_dir: String,
+            #[serde(default)]
+            params: BTreeMap<String, SessionRequestOverride>,
+        }
+        let file: RequestFile =
+            serde_json::from_slice(&bytes).map_err(|source| SessionStoreError::Corrupt {
+                kind: "session request params",
+                message: format!("{}: {source}", path.display()),
+            })?;
+        if file.v > SESSION_REQUEST_VERSION {
+            return Err(SessionStoreError::FutureSchema {
+                kind: "session request params",
+                found: file.v,
+                supported: SESSION_REQUEST_VERSION,
+            });
+        }
+        if file.params.len() > super::request_params::MAX_SESSION_REQUEST_PARAMS {
+            return Err(SessionStoreError::TooLarge {
+                kind: "session request params",
+                limit: super::request_params::MAX_SESSION_REQUEST_PARAMS,
+                actual: file.params.len(),
+            });
+        }
+        for (provider, params) in &file.params {
+            validate_string(
+                "session request provider",
+                provider,
+                MAX_STORED_STRING_BYTES,
+            )?;
+            validate_string(
+                "session request model",
+                &params.model,
+                MAX_STORED_STRING_BYTES,
+            )?;
+            params
+                .validate()
+                .map_err(|message| SessionStoreError::Corrupt {
+                    kind: "session request params",
+                    message,
+                })?;
+        }
+        Ok(file.params)
+    }
+
+    #[cfg(feature = "provider")]
+    /// Update the sparse session request table under the meta lock. The working
+    /// directory is stored in the sidecar so an unsubmitted draft can still be
+    /// resolved after a daemon restart, when the in-memory draft registry is gone.
+    pub fn update_session_request_params<T>(
+        &self,
+        id: &str,
+        working_dir: &Path,
+        update: impl FnOnce(&mut BTreeMap<String, SessionRequestOverride>) -> T,
+    ) -> SessionResult<T> {
+        #[derive(serde::Serialize)]
+        struct RequestFile<'a> {
+            v: u32,
+            working_dir: &'a str,
+            params: &'a BTreeMap<String, SessionRequestOverride>,
+        }
+        self.with_meta_lock(id, || {
+            let mut params = self.read_session_request_params(id)?;
+            let result = update(&mut params);
+            if params.len() > super::request_params::MAX_SESSION_REQUEST_PARAMS {
+                return Err(SessionStoreError::TooLarge {
+                    kind: "session request params",
+                    limit: super::request_params::MAX_SESSION_REQUEST_PARAMS,
+                    actual: params.len(),
+                });
+            }
+            for (provider, entry) in &params {
+                validate_string(
+                    "session request provider",
+                    provider,
+                    MAX_STORED_STRING_BYTES,
+                )?;
+                validate_string(
+                    "session request model",
+                    &entry.model,
+                    MAX_STORED_STRING_BYTES,
+                )?;
+                entry
+                    .validate()
+                    .map_err(|message| SessionStoreError::Corrupt {
+                        kind: "session request params",
+                        message,
+                    })?;
+            }
+            let path = self.session_request_path(id)?;
+            if params.is_empty() {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_at(&path, error)),
+                }
+                return Ok(result);
+            }
+            let file = RequestFile {
+                v: SESSION_REQUEST_VERSION,
+                working_dir: &working_dir.to_string_lossy(),
+                params: &params,
+            };
+            let bytes = serialize_pretty_bounded(
+                &file,
+                "session request params",
+                super::request_params::MAX_SESSION_REQUEST_BYTES,
+            )?;
+            atomic_write(&path, &bytes)?;
+            Ok(result)
+        })
+    }
+
+    #[cfg(feature = "provider")]
+    /// Resolve a request sidecar's original working directory after the
+    /// in-memory draft registry has been lost. Only the sessions root is scanned,
+    /// and only the exact `<id>.request.json` filename is inspected per bucket.
+    pub fn find_session_request_dir(sessions_root: &Path, id: &str) -> Option<PathBuf> {
+        validate_session_id(id).ok()?;
+        let buckets = fs::read_dir(sessions_root).ok()?;
+        for bucket in buckets.flatten() {
+            let Ok(file_type) = bucket.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let bucket_name = bucket.file_name();
+            let Some(bucket_name) = bucket_name.to_str() else {
+                continue;
+            };
+            if !valid_project_bucket(bucket_name) {
+                continue;
+            }
+            let path = bucket.path().join(format!("{id}.request.json"));
+            let Ok(bytes) = read_regular_file_bounded(
+                &path,
+                "session request params",
+                super::request_params::MAX_SESSION_REQUEST_BYTES,
+            ) else {
+                continue;
+            };
+            #[derive(serde::Deserialize)]
+            struct RequestLocation {
+                #[serde(default)]
+                working_dir: String,
+            }
+            let Ok(location) = serde_json::from_slice::<RequestLocation>(&bytes) else {
+                continue;
+            };
+            if !location.working_dir.trim().is_empty() {
+                return Some(PathBuf::from(location.working_dir));
+            }
+        }
+        None
     }
 
     /// Session-scoped temporary long-bash keywords (`persist`/`global=false`).
@@ -3553,7 +3741,7 @@ impl SessionManager {
     pub fn delete(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
         self.validate_lease(lease)?;
-        let targets = [
+        let mut targets = vec![
             self.snapshot_path(id)?,
             self.inflight_path(id)?,
             self.rewind_path(id)?,
@@ -3571,6 +3759,8 @@ impl SessionManager {
             self.pending_permission_path(id)?,
             self.precompact_path(id)?,
         ];
+        #[cfg(feature = "provider")]
+        targets.push(self.session_request_path(id)?);
         for path in &targets {
             validate_delete_target(path)?;
         }
@@ -4066,6 +4256,7 @@ fn session_auxiliary_artifact(name: &str) -> bool {
         ".bashkw.json",
         ".pending_permission.json",
         ".precompact.json",
+        ".request.json",
     ];
     AUXILIARY_SUFFIXES
         .iter()

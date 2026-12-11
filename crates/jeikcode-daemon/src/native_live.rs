@@ -31,6 +31,11 @@ fn hub() -> &'static Arc<LiveViewHub> {
     HUB.get_or_init(|| Arc::new(LiveViewHub::new()))
 }
 
+/// Current live binding projection, if a runtime is bound.
+pub fn live_binding() -> Option<LiveBinding> {
+    hub().binding().ok()
+}
+
 /// Live hub session currently in a turn (TUI / `--host` / `/webui` sync).
 /// `GET /chat/active` unions this so the WebUI sidebar can spin for live tasks.
 pub fn live_running_session_id() -> Option<String> {
@@ -948,13 +953,18 @@ pub(crate) fn session_provider_fingerprint(
         Ok(meta) => (meta.reasoning_effort, meta.thinking_budget),
         Err(_) => get_session_draft_effort(sid).unwrap_or((None, None)),
     };
-    if effort.is_none() && budget.is_none() {
-        return Ok(base);
-    }
+    let request = jeikcode_capabilities::session::request_params::resolve_session_request_params(
+        config,
+        working_dir,
+        Some(sid),
+        provider_name,
+    )
+    .map_err(|error| format!("resolve session request params failed: {error}"))?;
     let payload = serde_json::json!({
         "base": base,
         "effort": effort,
         "thinking_budget": budget,
+        "request": request,
     });
     let bytes = serde_json::to_vec(&payload)
         .map_err(|error| format!("serialize session provider fingerprint failed: {error}"))?;

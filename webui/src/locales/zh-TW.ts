@@ -1046,6 +1046,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.providers': 'Providers',
   'settings.reasoningEffort': '思考档位',
   'settings.reasoningHistory': '思考过程回传',
+  'settings.sessionScope': '目前工作階段',
   'settings.reasoningModel': '思考模型',
   'settings.reasoningParamsTitle': '思考模型擴充參數',
   'settings.resetSearch': '清除搜尋条件',

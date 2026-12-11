@@ -1046,6 +1046,7 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.providers': 'Providers',
   'settings.reasoningEffort': '추론 강도',
   'settings.reasoningHistory': '추론 과정 기록',
+  'settings.sessionScope': '현재 세션',
   'settings.reasoningModel': '추론 모델',
   'settings.reasoningParamsTitle': '추론 모델 확장 매개변수',
   'settings.resetSearch': 'Clear Search',

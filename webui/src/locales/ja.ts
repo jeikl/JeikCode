@@ -1046,6 +1046,7 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.providers': 'Providers',
   'settings.reasoningEffort': '思考レベル',
   'settings.reasoningHistory': '思考プロセスの履歴',
+  'settings.sessionScope': '現在のセッション',
   'settings.reasoningModel': '思考モデル',
   'settings.reasoningParamsTitle': '思考モデル拡張パラメーター',
   'settings.resetSearch': 'Clear Search',

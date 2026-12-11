@@ -1175,7 +1175,7 @@ export function Sidebar({
           if (s.id !== event.session_id) return s;
           return {
             ...s,
-            ...(event.provider ? { preferred_model: event.provider } : {}),
+            ...(event.provider && !event.request_params_only ? { preferred_model: event.provider } : {}),
             ...(event.effort
               ? {
                   reasoning_effort: event.effort.reasoning_effort ?? null,

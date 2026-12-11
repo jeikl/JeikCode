@@ -5349,6 +5349,12 @@ pub(crate) enum GlobalWireEvent {
         provider: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         effort: Option<ModelEffortWire>,
+        /// Complete session-local request parameters, when the change affects them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_params: Option<SessionRequestParamsWire>,
+        /// True when only request parameters changed; clients must not switch models.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        request_params_only: bool,
         /// 本轮仍在跑，参数已落盘、下一轮生效（仅作 UI 提示，不参与合并）。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         deferred: bool,
@@ -5436,6 +5442,28 @@ pub(crate) enum GlobalWireEvent {
 pub(crate) struct ModelEffortWire {
     pub reasoning_effort: Option<String>,
     pub thinking_budget: Option<u32>,
+}
+
+/// Complete effective request parameters for one session/provider pair.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct SessionRequestParamsWire {
+    pub model: String,
+    pub context_window: u32,
+    pub reasoning_history: String,
+    pub context_window_source: jeikcode_capabilities::session::SessionRequestSource,
+    pub reasoning_history_source: jeikcode_capabilities::session::SessionRequestSource,
+}
+
+impl From<jeikcode_capabilities::session::EffectiveSessionRequest> for SessionRequestParamsWire {
+    fn from(request: jeikcode_capabilities::session::EffectiveSessionRequest) -> Self {
+        Self {
+            model: request.model,
+            context_window: request.context_window,
+            reasoning_history: request.reasoning_history,
+            context_window_source: request.context_window_source,
+            reasoning_history_source: request.reasoning_history_source,
+        }
+    }
 }
 
 /// 全局 `steer_folded` 里的单条转向：只带跨端匹配所需的轻量字段。
@@ -5612,10 +5640,25 @@ pub(crate) fn publish_model_config(
     effort: Option<ModelEffortWire>,
     deferred: bool,
 ) {
+    publish_model_config_with_request(session_id, provider, effort, None, deferred);
+}
+
+/// Broadcast a model-config change including the complete effective request
+/// parameters for one session/provider pair.
+pub(crate) fn publish_model_config_with_request(
+    session_id: Option<&str>,
+    provider: Option<&str>,
+    effort: Option<ModelEffortWire>,
+    request_params: Option<SessionRequestParamsWire>,
+    deferred: bool,
+) {
+    let request_params_only = request_params.is_some();
     publish_global(GlobalWireEvent::ModelConfig {
         session_id: session_id.map(str::to_string),
         provider: provider.map(str::to_string),
         effort,
+        request_params,
+        request_params_only,
         deferred,
     });
 }
@@ -12450,7 +12493,35 @@ async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
 /// unexpected storage failure (`500`). Flattening everything into
 /// `io::Error::other` made that distinction impossible.
 fn delete_session_file(project_hash: &str, session_id: &str) -> anyhow::Result<()> {
-    crate::legacy_convert::delete_catalog_session_in_project(project_hash, session_id)?;
+    if let Some(working_dir) = crate::native_live::session_draft_working_dir(session_id) {
+        let manager = NativeSessionManager::for_project(&working_dir);
+        manager.update_session_request_params(session_id, &working_dir, |params| params.clear())?;
+        crate::native_live::take_session_draft(session_id);
+    } else {
+        match crate::legacy_convert::delete_catalog_session_in_project(project_hash, session_id) {
+            Ok(()) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<SessionStoreError>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                // A draft created before a restart has no in-memory registry or
+                // catalog row, but its request sidecar still owns the location.
+                let working_dir =
+                    jeikcode_capabilities::session::SessionManager::find_session_request_dir(
+                        &NativeSessionManager::sessions_root(),
+                        session_id,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("session {session_id:?} not found"))?;
+                NativeSessionManager::for_project(&working_dir).update_session_request_params(
+                    session_id,
+                    &working_dir,
+                    |params| params.clear(),
+                )?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
     sidebar_projects::remove_pinned_session(session_id);
     // 跨实例增量：删行 + 让客户端丢弃该 id 的本地缓存。
     publish_global(GlobalWireEvent::SessionDeleted {
@@ -14369,6 +14440,12 @@ pub struct ModelInfo {
     pub reasoning_effort: Option<String>,
     /// Available reasoning effort levels for this model (e.g. `["low", "medium", "high", "xhigh"]`).
     pub reasoning_levels: Vec<String>,
+    /// Explicit reasoning-model capability, when configured or inferred.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_model: Option<bool>,
+    /// Model-level thinking-history policy; session overrides live separately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_history: Option<String>,
     /// Model's configured context window size in tokens, if known (e.g. 128000, 1000000).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<usize>,
@@ -14417,6 +14494,8 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
                 ),
                 reasoning_effort: p.reasoning_effort.clone(),
                 reasoning_levels: p.effective_reasoning_levels(),
+                reasoning_model: Some(p.is_reasoning_model()),
+                reasoning_history: p.reasoning_history.clone(),
                 context_window: Some(p.context_window).filter(|w| *w > 0),
                 thinking_budget: p.thinking_budget,
                 max_tokens: p.max_tokens,
@@ -27355,6 +27434,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/live/reasoning_effort",
             post(live_api::live_reasoning_effort),
+        )
+        .route(
+            "/live/session_request_params",
+            get(live_api::get_session_request_params).patch(live_api::patch_session_request_params),
         )
         // Skills + user commands API
         .route("/skills", get(get_skills))

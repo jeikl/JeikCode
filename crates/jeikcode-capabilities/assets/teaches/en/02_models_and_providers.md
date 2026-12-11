@@ -132,6 +132,18 @@ After clicking Refresh in the TUI `/provider` or WebUI model form, JeikCode quer
 
 Recommendations are merged in this order: **vendor catalog declaration → models.dev cross-provider consensus → normalized-id match → family/name inference → unknown**. Unknown fields keep their existing defaults and are never presented as recommendations. Recommendations only prefill untouched add-model fields or appear as hints; they **never write back to configuration automatically**. When editing an existing model, only hints are shown and the saved values remain unchanged until the user confirms the save. Fields the user edited are not overwritten by later queries.
 
+### 5.2 Session-Local Request Parameters
+
+The compact context editor beside each model in the WebUI model picker and the Thinking History control below `Max` modify **current-session + current-provider-model** request parameters:
+
+- Parameters persist per session in `<id>.request.json`, survive daemon restarts, and are deleted with the session.
+- Only explicitly changed fields are stored. They **never write back to `config.toml` or model defaults**.
+- Requests and model switches resolve the sparse table into complete, non-empty effective parameters. An unset context inherits the model configuration; unset thinking history inherits the model configuration and then the existing protocol policy, resolving to `include` or `exclude`.
+- Context presets are `256K / 512K / 1M / 2M / Custom Tokens`, shared with model settings. Include/Exclude uses the same two-state control as model settings.
+- Sessions and providers are isolated. Switching back restores that model's temporary values. After a model-id change, old overrides never leak onto the new model.
+- Current-model edits reuse hot switching: immediate while idle, next model round while running, or next full turn when queuing is unavailable. Effective parameters participate in the provider fingerprint, while `provider_scope` remains protocol + endpoint + model identity; effort, window, and history changes do not change thinking-block or signature ownership.
+- `GET/PATCH /live/session_request_params` reads or updates the table. `model_config` broadcasts carry complete effective parameters; other instances synchronize display without writing back.
+
 ---
 
 ## 6. Generic Gateway Compatibility Knobs (Without Built-in Presets)
