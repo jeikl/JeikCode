@@ -1737,7 +1737,7 @@ impl Default for ContextCompactionRuntimeConfig {
         Self {
             compaction_strategy: CompactionStrategyKind::Precompute,
             compact_threshold: 0.88,
-            precompact_lead_tokens: 45_000,
+            precompact_lead_tokens: 0,
             precompact_max_threshold: 0.95,
             precompact_max_wait_secs: 10,
             fresh_keep_ratio: 0.25,
@@ -1754,7 +1754,11 @@ impl ContextCompactionRuntimeConfig {
         } else {
             0.88
         };
-        let precompact_lead_tokens = self.precompact_lead_tokens.clamp(5_000, 200_000);
+        let precompact_lead_tokens = if self.precompact_lead_tokens == 0 {
+            0
+        } else {
+            self.precompact_lead_tokens.clamp(5_000, 200_000)
+        };
         let raw_max = if self.precompact_max_threshold.is_finite() {
             round2(self.precompact_max_threshold)
         } else {
@@ -1806,17 +1810,45 @@ impl ContextCompactionRuntimeConfig {
         half_budget.min(scaled_wm)
     }
 
-    /// 预压缩起飞点（tokens）：`watermark - lead`。
-    pub fn prefire(&self, budget: u32) -> u32 {
-        self.watermark(budget)
-            .saturating_sub(self.precompact_lead_tokens)
+    /// 按有效输入预算解析最终生效的预压缩提前量（tokens）：
+    /// - 手动固定值（`> 0`）直接按设定值生效；
+    /// - 自动模式（`0`）：`clamp(round_1k(48K * (W / 350K)^0.32), 16K, 48K)`，并受 `floor(wm * 0.50 / 1K) * 1K` 护栏约束。
+    pub fn effective_precompact_lead_tokens(&self, budget: u32) -> u32 {
+        if self.precompact_lead_tokens > 0 {
+            return self.precompact_lead_tokens.clamp(5_000, 200_000);
+        }
+        if budget == 0 {
+            return 45_000;
+        }
+        let raw_k = (48.0 * ((budget as f64) / 350_000.0).powf(0.32)).round() as u32;
+        let raw = raw_k.saturating_mul(1_000).clamp(16_000, 48_000);
+        let wm = self.watermark(budget);
+        let half_wm = ((((wm as f64) * 0.50).floor() as u32) / 1_000) * 1_000;
+        raw.min(half_wm)
     }
 
-    /// 小窗静默门控：`watermark >= lead + 15_000` 时才允许后台异步预压缩。
+    /// 异步预压缩所需的最小安全跑道：`clamp(floor(W * 0.15), 6_000, 15_000)`，解锁 64K 小窗预压缩。
+    pub fn min_runway_tokens(budget: u32) -> u32 {
+        if budget == 0 {
+            return 15_000;
+        }
+        (((budget as f64) * 0.15).floor() as u32).clamp(6_000, 15_000)
+    }
+
+    /// 预压缩起飞点（tokens）：`watermark - effective_lead`。
+    pub fn prefire(&self, budget: u32) -> u32 {
+        self.watermark(budget)
+            .saturating_sub(self.effective_precompact_lead_tokens(budget))
+    }
+
+    /// 小窗静默门控：`watermark >= effective_lead + min_runway` 时才允许后台异步预压缩。
     pub fn precompute_window_eligible(&self, budget: u32) -> bool {
         self.is_precompute()
             && budget > 0
-            && self.watermark(budget) >= self.precompact_lead_tokens.saturating_add(15_000)
+            && self.watermark(budget)
+                >= self
+                    .effective_precompact_lead_tokens(budget)
+                    .saturating_add(Self::min_runway_tokens(budget))
     }
 
     /// 换入安全上限：`min(floor(watermark * 0.92), max(floor(watermark * 0.75), fresh_min + floor(budget * 0.12)))`。
@@ -1907,7 +1939,7 @@ pub struct CompactionView<'a> {
     pub raw_ctx_window: u32,
     /// 最近一次主对话估算锚点是否已陈旧（刚提交过压缩/改写）。
     pub anchor_stale: bool,
-    /// 当前生效的 5 项「上下文与压缩」运行期配置快照。
+    /// 当前生效的 6 项「上下文与压缩」运行期配置快照。
     pub runtime_config: Option<ContextCompactionRuntimeConfig>,
 }
 

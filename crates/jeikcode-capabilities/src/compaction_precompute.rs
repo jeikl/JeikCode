@@ -703,7 +703,8 @@ pub(super) fn select_precompute_target(
     let active_start = complete_turn_starts(msgs).last().copied().unwrap_or(floor);
 
     if should_activate_giant_turn_track(msgs, floor, active_start, rt, budget) {
-        if let Some(giant) = plan_giant_turn_step_split(msgs, floor, active_start, rt, budget) {
+        if let Some(giant) = plan_giant_turn_step_split(msgs, floor, active_start, rt, budget, None)
+        {
             return Some(PlannedPrecomputeTarget {
                 drain_to: giant.drain_to,
                 summarized_end: msgs.len(),

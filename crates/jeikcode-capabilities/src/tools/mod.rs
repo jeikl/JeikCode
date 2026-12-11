@@ -90,8 +90,7 @@ pub use grep::GrepTool;
 pub use jeikcode_config_guide::{JeikcodeConfigGuideTool, JeikcodeConfigTool};
 pub use output_artifact::{
     adaptive_tool_output_budgets, artifact_id, AdaptiveToolOutputBudgets, ArtifactMiddleware,
-    ArtifactStore, ARTIFACT_TRUNCATION_MARKER_PREFIX, BATCH_SOFT_BUDGET_BYTES,
-    TERMINAL_THRESHOLD_BYTES, THRESHOLD_BYTES,
+    ArtifactStore, ARTIFACT_TRUNCATION_MARKER_PREFIX, TERMINAL_THRESHOLD_BYTES, THRESHOLD_BYTES,
 };
 pub use read::ReadFileTool;
 pub use repair::{repair_tool_args, RepairToolArgsMiddleware};

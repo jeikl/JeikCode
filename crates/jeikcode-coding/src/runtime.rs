@@ -4773,6 +4773,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         let (snapshot_hook, trace_hook, summary_usage_provider, compaction_strategy) =
                             runtime.parts.clone_attribution_hooks();
                         let supports_vision = Arc::clone(&runtime.parts.supports_vision);
+                        let shared_context_window = Arc::clone(&runtime.parts.context_window);
                         let next_supports_vision = next.supports_vision;
                         let next_chat_options = next.chat_options.clone();
                         let next_window = next.context_window;
@@ -4787,6 +4788,10 @@ fn spawn_runtime_owner_with_optional_agent(
                             Some(Box::new(move || {
                                 supports_vision.store(
                                     next_supports_vision,
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                shared_context_window.store(
+                                    next_window,
                                     std::sync::atomic::Ordering::Release,
                                 );
                                 if let Some(hook) = snapshot_hook {
@@ -14502,33 +14507,15 @@ mod tests {
         ];
         let structured_summary = "\
 anchored summary
-## 1. Primary Request & Intent
-- Complete the requested workspace task cleanly
-## 2. Constraints & Preferences
-- Preserve existing behavior
-## 3. All User Messages
+## 1. Original User Messages
 - original task; follow-up
-## 4. Key Technical Concepts
-- Session snapshot compaction
-## 5. Files & Code Sections
-- (none)
-## 6. Errors & Fixes
-- (none)
-## 7. Problem Solving
-- Summarized prior turns accurately
-## 8. Progress
-### Done
-- Finished prior milestone
-## 9. Key Decisions
-- Retain recent turn verbatim
-## 10. Current Work
-- Continuing with active turn
-## 11. Pending Tasks
-- Process active turn request
-## 12. Next Step
-- Respond to the active turn
-## 13. Relevant Files
-- (none)";
+## 2. Task Breakdown, Artifacts & Status
+- **Task 1: Session snapshot compaction**
+  - Completed: Finished prior milestone cleanly
+  - Current Stage: Continuing with active turn
+  - Next Step: Process and respond to the active turn request
+## 3. Notes & User Preferences
+- Preserve existing behavior and retain recent turn verbatim";
         let provider = Arc::new(
             MockProvider::new(vec![vec![
                 StreamEvent::TextDelta(structured_summary.into()),

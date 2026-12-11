@@ -282,6 +282,8 @@ pub struct CodingParts {
     pub subagent_provider: Option<SharedReviewProvider>,
     /// 热切换兼容：与运行中 `ReadFileTool` 共享的实时视觉能力标记。
     pub(crate) supports_vision: Arc<std::sync::atomic::AtomicBool>,
+    /// 热切换兼容：与 `ReadFileTool` / `GrepTool` / `ArtifactMiddleware` 共享的模型上下文窗口。
+    pub(crate) context_window: Arc<std::sync::atomic::AtomicU32>,
     /// Hot-swap slot for the PRIMARY provider. Reused across `assemble`/respawn so
     /// the runtime can queue a provider change for the next kernel round without
     /// stopping the in-flight turn (`runtime model switch` setting).
@@ -289,7 +291,7 @@ pub struct CodingParts {
     /// 脱环摘要调用的动态计费归属包装器（随热切换模型 `on_applied` 同步刷新模型归属）。
     pub(crate) summary_usage_provider:
         Option<Arc<jeikcode_capabilities::session::UsageRecordingProvider>>,
-    /// 当前会话的「上下文与压缩」5 项配置热更新共享句柄（与内核和策略共享）。
+    /// 当前会话的「上下文与压缩」6 项配置热更新共享句柄（与内核和策略共享）。
     pub(crate) shared_compaction_config: jeikcode_kernel::message::SharedCompactionConfig,
     /// 当前已装配的 `OverflowCompaction` 实例，供运行期切策略/切模型/盘外改历史同步清理在飞任务。
     pub(crate) compaction_strategy:
@@ -912,6 +914,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         }),
         compaction_strategy: None,
         supports_vision: Arc::new(std::sync::atomic::AtomicBool::new(cfg.supports_vision)),
+        context_window: Arc::new(std::sync::atomic::AtomicU32::new(cfg.context_window)),
         cc_external_hooks: cc_external,
         rate_limit_source: opts.rate_limit_source,
     })
@@ -1384,9 +1387,13 @@ pub fn assemble(
     parts
         .supports_vision
         .store(cfg.supports_vision, std::sync::atomic::Ordering::Release);
+    parts
+        .context_window
+        .store(cfg.context_window, std::sync::atomic::Ordering::Release);
     parts.registry.register(Arc::new(
         ReadFileTool::new(cfg.supports_vision)
-            .with_shared_vision(Arc::clone(&parts.supports_vision)),
+            .with_shared_vision(Arc::clone(&parts.supports_vision))
+            .with_shared_context_window(Arc::clone(&parts.context_window)),
     ));
 
     // Runtime model switch: the primary provider lives in a stable hot-swap slot.
@@ -1541,15 +1548,13 @@ pub fn assemble(
     parts.registry.register(Arc::new(
         ReadFileTool::new(cfg.supports_vision)
             .with_shared_vision(Arc::clone(&parts.supports_vision))
+            .with_shared_context_window(Arc::clone(&parts.context_window))
             .with_optional_artifact_store(artifact_store.clone()),
     ));
-    let grep_inline_budget =
-        jeikcode_capabilities::tools::adaptive_tool_output_budgets(cfg.context_window)
-            .grep_inline_bytes;
     parts.registry.register(Arc::new(
         jeikcode_capabilities::tools::GrepTool::new()
             .with_optional_artifact_store(artifact_store.clone())
-            .with_inline_budget_bytes(grep_inline_budget),
+            .with_shared_context_window(Arc::clone(&parts.context_window)),
     ));
 
     // Must pass cfg.working_dir: the live/WebUI path never std::env::set_current_dir,
@@ -1822,30 +1827,19 @@ pub fn assemble(
     // the conversation only carries a preview + handle. Only wired when a session is present
     // (no session = no on-disk store; the fetch_output tool is not registered either).
     // Compression thresholds: `None` → window-adaptive 4-tier defaults (`16/24/32/40 KiB`
-    // general, `16/20/20/20 KiB` terminal). Legacy `[tools.tool_output].max_bytes` and
-    // `terminal_max_bytes` in `config.toml` are superseded by dynamic compaction and
-    // no longer read; only `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` /
-    // `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` env overrides remain active.
+    // P0.2 工具出口预算：`general_fold_bytes` 按窗口连续缩放（16~42 KiB），`bash`/`grep` 保留旧版
+    // `16/20 KiB` 双档；`Shared` 窗口句柄确保运行期热切模型立即生效，仅保留 env 显式覆盖优先。
     if let Some(store) = artifact_store {
-        let adaptive =
-            jeikcode_capabilities::tools::adaptive_tool_output_budgets(cfg.context_window);
-        let threshold = cfg
-            .tool_output_max_bytes
-            .unwrap_or(adaptive.general_fold_bytes);
-        let terminal_threshold = cfg
-            .tool_output_terminal_max_bytes
-            .unwrap_or(adaptive.terminal_fold_bytes);
-        // Config-driven no-fold whitelist (`[tools.tool_output] no_fold_tools`):
-        // listed tool names skip compression entirely, like the intrinsic
-        // `never_truncate_result()` contract (repo_map / code_explore).
-        let no_fold = cfg.tool_output_no_fold_tools.clone();
-        builder = builder.middleware(Arc::new(
-            ArtifactMiddleware::new(store)
-                .with_context_window(cfg.context_window)
-                .with_threshold_bytes(threshold)
-                .with_terminal_threshold_bytes(terminal_threshold)
-                .with_no_fold_tools(no_fold),
-        ));
+        let mut mw = ArtifactMiddleware::new(store)
+            .with_shared_context_window(Arc::clone(&parts.context_window))
+            .with_no_fold_tools(cfg.tool_output_no_fold_tools.clone());
+        if let Some(threshold) = cfg.tool_output_max_bytes {
+            mw = mw.with_threshold_bytes(threshold);
+        }
+        if let Some(terminal_threshold) = cfg.tool_output_terminal_max_bytes {
+            mw = mw.with_terminal_threshold_bytes(terminal_threshold);
+        }
+        builder = builder.middleware(Arc::new(mw));
     }
     // After artifact folding so a wander reminder is not trimmed off a large
     // grep/glob/read_file payload. Per-session meter lives on this shared handle.

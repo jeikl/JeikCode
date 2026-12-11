@@ -1318,6 +1318,7 @@ impl OverflowCompaction {
                 active_start,
                 rt_cfg,
                 view.ctx_window,
+                self.archive.as_deref(),
             ) {
                 drain_to = gp.drain_to;
                 giant_plan = Some(gp);
@@ -1852,57 +1853,69 @@ fn span_has_non_anchor(span: &[Message]) -> bool {
     span.iter().any(|m| !is_anchor_message(m))
 }
 
-/// Fixed Markdown structure for the anchored summary. English section headers; bullet
-/// CONTENT follows the conversation's language (instructed in the system prompt).
+/// Fixed Markdown structure for the anchored summary. English section headers and rules;
+/// output CONTENT follows the conversation's language.
 const SUMMARY_TEMPLATE: &str = "\
-Output exactly this Markdown structure, in this order, every section present:
+### Summary Rules
 
-## 1. Primary Request & Intent
-- [all explicit user requests + underlying intent, scope boundaries, or (none)]
+#### 1. History Summary Update
+- If an earlier compressed summary (or `<previous-summary>`) appears in the conversation, use it as the base for updating: preserve still-valid facts, remove superseded content, and merge in new facts.
 
-## 2. Constraints & Preferences
-- [session-specific user constraints/specs/prohibitions added or narrowed in conversation; do NOT repeat permanent baseline rules already present in system/project instructions (AGENTS.md), or (none)]
+#### 2. Final State & User Correction Path
+- Retain only verified final states and summarize recurring directions from the user's corrections; drop irrelevant tool errors, dead-end paths, and discarded intermediate ideas.
+- Follow an **update-by-overwrite** principle: state the currently effective state directly and replace old phrasing with the latest conclusion once updated, leaving no \"reject old plan / adopt new plan\" contrast clutter:
+  - **Example**: If the user rejects Plan A and switches to Plan B, write only \"Current plan: Plan B\" with its key parameters and landing locations, rather than \"Never use Plan A; execute Plan B\".
+- When summarizing user preferences, distill positive target habits from the user's corrections:
+  - **Code example**: If the user points out a value is injected via config and asks to fix it from the config root, write \"Read from `xxx.config`; start edits at `{config_path:line:symbol}`\", rather than \"Never hardcode; only use config\".
+  - **General example**: If the user notes a report needs no background padding and asks for direct data conclusions, write \"Output style: lead directly with core data conclusions and comparisons without background padding\", rather than \"Do not write fluff or background\".
 
-## 3. All User Messages
-- [every real user message, in chronological order; omit synthetic/compaction instructions]
+#### 3. Exploration & Execution Path Convergence
+- Keep only the converged productive paths and valid evidence after trial-and-error:
+  - **Search/retrieval convergence**: If you checked `A -> B -> C` (only part of `A` relevant) and then `E -> F -> G` (`G` highly relevant), record only `relevant part of A -> relevant part of G`.
+  - **Code investigation example**: After reading `A`, `B`, `C`, keep only the most relevant paths, line numbers, and symbols in `A` and `B` (for key read-only large files, also record core symbols, key constants/thresholds, and exact inspected line ranges), dropping irrelevant files and failed attempts.
+  - **Tool/command execution example**: When tool calls or commands repeatedly errored, provide only the final verified command, arguments, or valid data source directly.
 
-## 4. Key Technical Concepts
-- [languages/frameworks/libraries/tools/patterns, or (none)]
+#### 4. Output & Tool Constraints
+- Respond in the same language as the conversation, output ONLY the summary body in the format below, and do NOT call any tools.
 
-## 5. Files & Code Sections
-- [path: why it matters; record key symbols, critical constants/thresholds, and exact line ranges inspected even for unmodified read-only files, plus the most recent full snippets of code written/changed]
+---
 
-## 6. Errors & Fixes
-- [error/failing command/test, root cause, exact fix; quote user feedback verbatim]
+### Output Format
 
-## 7. Problem Solving
-- [solved problems + in-progress hypotheses still being evaluated, or (none)]
+Output strictly in the following Markdown section order and structure; keep every section (write `(none)` if empty):
 
-## 8. Progress
-### Done
-- [completed work, or (none)]
-### In Progress
-- [current work, or (none)]
-### Blocked
-- [blockers, or (none)]
+## 1. Original User Messages
+- [List every raw user message in chronological order (omit synthetic messages, completed `<system-reminder>` notices, and system/compaction instructions). If a single message contains oversized logs, stack traces, large code blocks, or long text appendices, preserve the user's core instruction verbatim and replace the oversized portion with `[Omitted ~N lines of raw text/logs; key details distilled into Section 2]`, or `(none)`.]
 
-## 9. Key Decisions
-- [decision and why; keep superseded decisions marked as superseded]
+## 2. Task Breakdown, Artifacts & Status
 
-## 10. Current Work
-- [precisely what was happening immediately before this summary: files, commands, state]
+### Task Division & Stage Guidelines
+- Group the conversation by task scope boundaries (omitting casual greetings and small talk) into major tasks and subtasks (if any), stating each task's/subtask's stage and key anchors:
+  - **Completed tasks**: Briefly state the outcome, key locations, and core artifacts (for code: `file_path:line:symbol` plus core constants and inspected line ranges for key read-only large files; for general tasks: `core conclusion / data source / doc section / key parameters`).
+  - **Existing tasks with remaining work**: Describe current progress, converged productive paths, overall progress, and final goal in clear detail.
+  - **In-progress unfinished tasks**: Include key locations, current implementation approach, and core artifact excerpts:
+    - **Code**: Keep local snippets of key files and the most recent complete change diff (`<= 50` lines per snippet; omit unrelated context with `// ...`).
+    - **General**: Keep the active draft/plan/analysis outline and the most recently edited core paragraphs or key data tables.
+- **Environment & verification status (if applicable)**: Briefly note the current objective state (e.g., whether code compiles/passes unit tests, whether services restarted, whether data is verified, or any external blockers), or `(none)`.
+- List tasks in order with completion status, current stage, and next step; give extra weight and detail to unfinished or in-progress work so a successor assistant can take over immediately.
+- Accurately label each task and subtask stage, including: Completed, In Progress (key converged implementation path & core snippets), Current Stage, Next Step, and Pending/Incomplete (deferred by user, blockers, or not yet started).
 
-## 11. Pending Tasks
-- [tasks the user explicitly asked for that are not complete, or (none)]
+### Task Examples
+- Example 1 (Code engineering task):
+  - **Task 1: Review latest issues, PRs, and comments in repo xxx**
+    - `1.` Issues #586 and #587 reviewed; key path: `A -> E -> F -> G`. Issue #965 pending.
+      - Snippet near `key_file:line` symbol explaining its relation to the task goal and core logic.
+  - **Task 2: Fix bug XX and locate root cause of xxx**
+    - Completed. Root cause confirmed as `qqq` (unrelated paths omitted); adjust `xxx` to `yyy`. Fix location: `{file_path:line}`, verified via `xxx`.
+- Example 2 (General analysis / writing task):
+  - **Task 1: Compile Q4 competitor research & feature comparison**
+    - Completed. Confirmed comparison dimensions (pricing, core capabilities, deployment); final data anchored in `Competitor Analysis Table v2` (highlighting Product A's customization cost advantage).
+  - **Task 2: Draft technical-lead product pitch copy**
+    - In Progress (Current Stage: outline & pain-point intro done; Next Step: add ROI calculation cases).
+    - Core artifact excerpt: `[finalized opening and core argument paragraphs]`.
 
-## 12. Next Step
-- [the single next action, with a verbatim quote from the most recent messages]
-
-## 13. Relevant Files
-- [path: why it matters, or (none)]
-
-Rules: terse bullets, never prose paragraphs. Preserve exact file paths, commands, error \
-strings, and identifiers. Keep every section even when empty.";
+## 3. Notes & User Preferences
+- [Summarize recurring focus areas, output styles, formatting rules, or technical preferences distilled from the user's corrections; do NOT repeat permanent baseline rules already present in system instructions or project instructions (`AGENTS.md`), or `(none)`.]";
 
 /// Build the USER-message text for the summary call. With a `previous_anchor` it instructs
 /// an UPDATE and embeds the prior anchor as a `<previous-summary>` block; otherwise a fresh
@@ -1926,7 +1939,9 @@ fn build_summary_prompt(
             p.push_str(&neutralize_summary_delimiters(anchor));
             p.push_str("\n</previous-summary>\n\n");
         }
-        None => p.push_str("Create a new anchored summary from the conversation history.\n\n"),
+        None => p.push_str(
+            "Create a new comprehensive anchored summary from the conversation history so a successor assistant can continue seamlessly.\n\n",
+        ),
     }
     p.push_str(SUMMARY_TEMPLATE);
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {
@@ -2007,8 +2022,15 @@ impl CompactionStrategy for OverflowCompaction {
             view.messages,
             target.summarized_end,
         );
-        let planned_tail_tokens =
-            compaction_summary::span_tokens(&view.messages[target.drain_to..target.summarized_end]);
+        let planned_tail_tokens = target
+            .giant_split
+            .as_ref()
+            .map(|gp| gp.preserved_tail_tokens)
+            .unwrap_or_else(|| {
+                compaction_summary::span_tokens(
+                    &view.messages[target.drain_to..target.summarized_end],
+                )
+            });
 
         let owned_msgs = view.messages.to_vec();
         let owned_wire = view.wire_messages.map(|w| w.to_vec());
@@ -2049,7 +2071,8 @@ impl CompactionStrategy for OverflowCompaction {
         let pinned_bg = pinned_snapshot.clone();
         let fp_bg = semantic_fp.clone();
         let cancel_bg = cancel_tok.clone();
-        let target_bg = target.clone();
+        let mut target_bg = target.clone();
+        let rt_cfg_bg = rt_cfg;
 
         let join_handle = handle.spawn(async move {
             let Ok(_permit) = rt_bg.bg_semaphore.acquire().await else {
@@ -2062,6 +2085,30 @@ impl CompactionStrategy for OverflowCompaction {
                 let g_check = rt_bg.slot.lock().unwrap_or_else(|e| e.into_inner());
                 if g_check.generation != my_gen {
                     return;
+                }
+            }
+
+            // 若存在经候选步局部脱脂的巨型单轮切分，在正式后台任务内写入真实 ArtifactStore 句柄（绝不在前瞻阶段落盘）。
+            if target_bg
+                .giant_split
+                .as_ref()
+                .is_some_and(|gp| !gp.intra_turn_rewrites.is_empty())
+                && archive_bg.is_some()
+            {
+                let active_start_bg = complete_turn_starts(&owned_msgs)
+                    .last()
+                    .copied()
+                    .unwrap_or(floor);
+                if let Some(real_gp) = compaction_summary::plan_giant_turn_step_split(
+                    &owned_msgs,
+                    floor,
+                    active_start_bg,
+                    &rt_cfg_bg,
+                    ctx_window,
+                    archive_bg.as_deref(),
+                ) {
+                    target_bg.drain_to = real_gp.drain_to;
+                    target_bg.giant_split = Some(real_gp);
                 }
             }
 
@@ -2471,6 +2518,8 @@ impl CompactionStrategy for OverflowCompaction {
                             }
                             return plan;
                         }
+                        // P1.6 超时未收获有效侧文件：取消后台遗留任务并清理 inflight 占用槽，避免后续预压缩饿死。
+                        self.rt().cancel_inflight_only();
                     }
                 }
                 if max_watermark_takeover {
@@ -4746,32 +4795,25 @@ Dependencies verified.
         );
         assert!(p.contains("auth"), "focus steer is appended");
         assert!(p.contains("USER: hi"), "new transcript is included");
-        // Every continuity-critical template section is requested.
+        // Every continuity-critical template section & rule is requested.
         for s in [
-            "## 1. Primary Request & Intent",
-            "## 2. Constraints & Preferences",
-            "## 3. All User Messages",
-            "## 4. Key Technical Concepts",
-            "## 5. Files & Code Sections",
-            "## 6. Errors & Fixes",
-            "## 7. Problem Solving",
-            "## 8. Progress",
-            "### Done",
-            "### In Progress",
-            "### Blocked",
-            "## 9. Key Decisions",
-            "## 10. Current Work",
-            "## 11. Pending Tasks",
-            "## 12. Next Step",
-            "## 13. Relevant Files",
+            "## 1. Original User Messages",
+            "## 2. Task Breakdown, Artifacts & Status",
+            "### Task Division & Stage Guidelines",
+            "### Task Examples",
+            "## 3. Notes & User Preferences",
+            "#### 1. History Summary Update",
+            "#### 2. Final State & User Correction Path",
+            "#### 3. Exploration & Execution Path Convergence",
+            "#### 4. Output & Tool Constraints",
         ] {
             assert!(p.contains(s), "template must request section {s}");
         }
 
-        // CREATE path: no prior anchor → no <previous-summary>, instruct create.
+        // CREATE path: no prior anchor → no <previous-summary> block injected, instruct create.
         let c = build_summary_prompt(None, "USER: hi", None);
         assert!(
-            !c.contains("<previous-summary>"),
+            !c.contains("<previous-summary>\n"),
             "no prior block when no anchor"
         );
         assert!(
@@ -5162,8 +5204,9 @@ Dependencies verified.
                 msgs.push(steer);
             }
         }
-        let split = compaction_summary::plan_giant_turn_step_split(&msgs, 2, 1, &rt_cfg, 100_000)
-            .expect("giant turn split");
+        let split =
+            compaction_summary::plan_giant_turn_step_split(&msgs, 2, 1, &rt_cfg, 100_000, None)
+                .expect("giant turn split");
         let prefix = compaction_summary::format_giant_turn_preserved_prefix(&split);
         assert!(prefix.contains("<original-turn-prompt>\n当前仓库tps偏低\n</original-turn-prompt>"));
         assert!(prefix.contains("<active-turn-steers>\n- 顺便查下TTFT\n</active-turn-steers>"));
@@ -5369,19 +5412,13 @@ Dependencies verified.
 
     fn valid_13_section_summary(marker: &str) -> String {
         format!(
-            "## 1. Primary Request & Intent\n- Work on {marker} in workspace\n\
-             ## 2. Constraints & Preferences\n- Strict precompute gating\n\
-             ## 3. All User Messages\n- Initial task request and follow-ups for {marker}\n\
-             ## 4. Key Technical Concepts\n- Precompute sidecar and semantic fingerprint\n\
-             ## 5. Files & Code Sections\n- crates/jeikcode-capabilities/src/compaction.rs\n\
-             ## 6. Errors & Fixes\n- Resolved edge cases with regression tests\n\
-             ## 7. Problem Solving\n- Verified mathematical invariants across windows\n\
-             ## 8. Progress\n- Completed implementation for {marker} with all core modules ready\n\
-             ## 9. Key Decisions\n- Natural multi-turn summarization\n\
-             ## 10. Current Work\n- Finalizing acceptance suite for {marker}\n\
-             ## 11. Pending Tasks\n- Run workspace verification\n\
-             ## 12. Next Step\n- Proceed to final validation for {marker}\n\
-             ## 13. Relevant Files\n- crates/jeikcode-capabilities/src/compaction_precompute.rs"
+            "## 1. Original User Messages\n- Initial task request and follow-ups for {marker}\n\
+             ## 2. Task Breakdown, Artifacts & Status\n\
+             - **Task 1: Precompute compaction for {marker}**\n\
+               - Completed: `crates/jeikcode-capabilities/src/compaction.rs`, `compaction_precompute.rs`\n\
+               - Current Stage: Finalizing acceptance suite and validation for {marker}\n\
+               - Next Step: Proceed to final validation for {marker}\n\
+             ## 3. Notes & User Preferences\n- Strict precompute gating and natural multi-turn summarization"
         )
     }
 
@@ -6102,11 +6139,20 @@ Dependencies verified.
     fn precompact_lead_and_small_window_invariants() {
         let mut cfg = ContextCompactionRuntimeConfig::default();
         assert!((cfg.compact_threshold - 0.88).abs() < 1e-6);
-        assert_eq!(cfg.precompact_lead_tokens, 45_000);
-        // 1M 窗口 budget=980K -> watermark=862_400, prefire=817_400, max_mark=931_000
+        assert_eq!(cfg.precompact_lead_tokens, 0);
+        // P0.3 自动模式全窗口提前量 + 小窗解锁校验
+        assert_eq!(cfg.effective_precompact_lead_tokens(980_000), 48_000);
+        assert_eq!(cfg.effective_precompact_lead_tokens(480_000), 48_000);
+        assert_eq!(cfg.effective_precompact_lead_tokens(300_000), 46_000);
+        assert_eq!(cfg.effective_precompact_lead_tokens(236_000), 42_000);
+        assert_eq!(cfg.effective_precompact_lead_tokens(108_000), 33_000);
+        assert_eq!(cfg.effective_precompact_lead_tokens(48_000), 21_000);
         assert!(cfg.precompute_window_eligible(980_000));
-        assert_eq!(cfg.watermark(980_000) - cfg.prefire(980_000), 45_000);
-        // 64K 小窗口 budget=48K -> watermark=42_240 < 45K + 15K -> 自动关闭后台预压缩
+        assert_eq!(cfg.watermark(980_000) - cfg.prefire(980_000), 48_000);
+        // 64K 小窗口 budget=48K -> 自动 mode lead=21K, min_runway=7.2K -> 解锁后台预压缩
+        assert!(cfg.precompute_window_eligible(48_000));
+        // 若用户显式固定为 45K，则在 64K 下超过安全跑道，继续回退同步压缩
+        cfg.precompact_lead_tokens = 45_000;
         assert!(!cfg.precompute_window_eligible(48_000));
         cfg.precompact_lead_tokens = 10_000;
         assert!(cfg.precompute_window_eligible(48_000));
@@ -6142,14 +6188,147 @@ Dependencies verified.
         assert!(compaction_summary::should_activate_giant_turn_track(
             &msgs, 2, 1, &rt_cfg, 100_000
         ));
-        let split = compaction_summary::plan_giant_turn_step_split(&msgs, 2, 1, &rt_cfg, 100_000)
-            .expect("giant turn with 8 paired steps must split");
+        let split =
+            compaction_summary::plan_giant_turn_step_split(&msgs, 2, 1, &rt_cfg, 100_000, None)
+                .expect("giant turn with 8 paired steps must split");
         assert!(split.drain_to > 2 && split.drain_to < msgs.len());
         // 确保不会切在 Role::Tool 前方（保持配对完好）
         assert_ne!(msgs[split.drain_to].role, Role::Tool);
         let prefix = compaction_summary::format_giant_turn_preserved_prefix(&split);
         assert!(prefix.contains("<original-turn-prompt>"));
         assert!(prefix.contains("<active-turn-steers>"));
+    }
+
+    #[test]
+    fn giant_turn_p01_active_edited_reads_and_p15_fitrung_slimming() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::tools::ArtifactStore::new_standalone(dir.path());
+        let rt_cfg = ContextCompactionRuntimeConfig::default();
+
+        let mut msgs = vec![
+            Message::system("sys"),
+            Message::user("refactor src/target.rs after inspecting logs"),
+        ];
+        // Step 1 (will be drained): read src/target.rs (2_600 chars > old 1_200 cap, <= 4_000 cap)
+        let read_body = format!(
+            "// target_marker_start\n{}\n// target_marker_end",
+            "A".repeat(2_550)
+        );
+        msgs.push(Message::assistant(
+            "reading target file",
+            vec![ToolCall {
+                id: "r1".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"src/target.rs"}"#.into(),
+            }],
+        ));
+        msgs.push(Message::tool_result("r1", &read_body, false));
+
+        // Step 2 (older useful edit step before giant output step, ~2K tokens)
+        msgs.push(Message::assistant(
+            "checking older step note",
+            vec![ToolCall {
+                id: "b2".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+        ));
+        msgs.push(Message::tool_result("b2", &"B".repeat(4_000), false));
+
+        // Step 3 (huge blocking tool output step ~25K tokens, must trigger P1.5 candidate slimming)
+        msgs.push(Message::assistant(
+            "running large test suite",
+            vec![ToolCall {
+                id: "b3".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+        ));
+        msgs.push(Message::tool_result("b3", &"L".repeat(100_000), false));
+
+        // Step 4 (final active step editing src/target.rs, ~2K tokens)
+        msgs.push(Message::assistant(
+            "editing src/target.rs now",
+            vec![ToolCall {
+                id: "e4".into(),
+                name: "edit".into(),
+                arguments: r#"{"path":"src/target.rs","old_string":"x","new_string":"y"}"#.into(),
+            }],
+        ));
+        msgs.push(Message::tool_result("e4", &"E".repeat(4_000), false));
+
+        // budget = 100_000 -> effective_keep = 25_000; Step 4(~2K) + raw Step 3(~25K) > 25K,
+        // so P1.5 slims Step 3 to artifact:// (~1.6K) and fits Step 3 + Step 4 (+ Step 2), leaving Step 1 drained.
+        let split = compaction_summary::plan_giant_turn_step_split(
+            &msgs,
+            2,
+            1,
+            &rt_cfg,
+            100_000,
+            Some(&store),
+        )
+        .expect("giant turn split should succeed with slimming");
+
+        assert!(
+            !split.intra_turn_rewrites.is_empty(),
+            "P1.5 should slim oversized intermediate tool step"
+        );
+        assert!(
+            split
+                .intra_turn_rewrites
+                .iter()
+                .any(|(_, txt)| !txt.contains("0000000000000000") && txt.contains("artifact://")),
+            "real store must write real artifact:// handles: {:?}",
+            split.intra_turn_rewrites
+        );
+        assert!(
+            !split.preserved_active_reads.is_empty(),
+            "P0.1 bugfix must capture drained latest read of active edited file"
+        );
+        assert!(
+            split.preserved_active_reads[0].contains("// target_marker_end"),
+            "P0.1 raised 4000-char excerpt must keep full 2600-char read without 1200 truncation"
+        );
+    }
+
+    #[tokio::test]
+    async fn p16_wait_cold_inflight_timeout_cancels_and_clears_slot() {
+        let strat = OverflowCompaction::new(StubCompaction::default(), None);
+        let rt = strat.rt();
+        let token = rt.cancel_gate.issue_token();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let pending = tokio::spawn(async move {
+            let _ = rx.await;
+        });
+        {
+            let mut g = rt.slot.lock().unwrap_or_else(|e| e.into_inner());
+            g.inflight = Some(compaction_precompute::InFlightPrecompute {
+                generation: 1,
+                drain_to: 2,
+                summarized_end: 4,
+                semantic_fingerprint: "fp".into(),
+                planned_tail_tokens: 10_000,
+                pinned_snapshot: jeikcode_kernel::provider::PinnedProviderSnapshot {
+                    provider: None,
+                    model_name: "m".into(),
+                    context_window: 1_000_000,
+                    chat_options: None,
+                    provider_scope: "p".into(),
+                    excludes_reasoning_history: false,
+                },
+                cancel: token.clone(),
+                join_handle: Some(pending),
+            });
+        }
+        rt.cancel_inflight_only();
+        assert!(token.is_cancelled());
+        assert!(rt
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .inflight
+            .is_none());
+        drop(tx);
     }
 
     #[tokio::test]

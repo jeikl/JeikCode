@@ -58,6 +58,8 @@ const MAX_OUTPUT_BYTES: usize = 40 * 1024;
 pub struct GrepTool {
     artifact_store: Option<Arc<ArtifactStore>>,
     inline_budget_bytes: usize,
+    inline_budget_override: Option<usize>,
+    shared_context_window: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 }
 
 impl Default for GrepTool {
@@ -71,6 +73,8 @@ impl GrepTool {
         Self {
             artifact_store: None,
             inline_budget_bytes: DEFAULT_INLINE_OUTPUT_BYTES,
+            inline_budget_override: None,
+            shared_context_window: None,
         }
     }
 
@@ -87,8 +91,31 @@ impl GrepTool {
     pub fn with_inline_budget_bytes(mut self, bytes: usize) -> Self {
         if bytes > 0 {
             self.inline_budget_bytes = bytes;
+            self.inline_budget_override = Some(bytes);
         }
         self
+    }
+
+    /// 绑定由 runtime 共享的模型上下文窗口，使运行期热切换时同步切换 `<= 64K: 16 KiB` / `> 64K: 20 KiB` 直通线。
+    pub fn with_shared_context_window(
+        mut self,
+        context_window: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Self {
+        self.shared_context_window = Some(context_window);
+        self
+    }
+
+    fn effective_inline_budget_bytes(&self) -> usize {
+        if let Some(bytes) = self.inline_budget_override {
+            return bytes;
+        }
+        if let Some(shared) = &self.shared_context_window {
+            return crate::tools::output_artifact::adaptive_tool_output_budgets(
+                shared.load(std::sync::atomic::Ordering::Acquire),
+            )
+            .grep_inline_bytes;
+        }
+        self.inline_budget_bytes
     }
 }
 
@@ -991,9 +1018,10 @@ impl Tool for GrepTool {
                 // - 目录搜索下所有 `content` 模式（含显式传 `context > 0` 的宽搜）：
                 //   <= inline_budget_bytes 直出完整正文；
                 //   > inline_budget_bytes 一律完整落盘当前会话 `ArtifactStore`，上下文仅返回按文件计数分布表 + 样本 + `artifact://` 句柄。
+                let inline_budget_bytes = self.effective_inline_budget_bytes();
                 let adaptive_degrade = a.output_mode == OutputMode::Content
                     && !root_is_file
-                    && full_out.len() > self.inline_budget_bytes;
+                    && full_out.len() > inline_budget_bytes;
 
                 let mut out = if adaptive_degrade {
                     render_adaptive_grep_summary(
@@ -1001,7 +1029,7 @@ impl Tool for GrepTool {
                         &full_out,
                         matches,
                         files,
-                        self.inline_budget_bytes,
+                        inline_budget_bytes,
                         completeness,
                         truncated_by_max_results,
                         sensitive_badge.as_deref(),

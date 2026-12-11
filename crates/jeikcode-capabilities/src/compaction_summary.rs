@@ -41,15 +41,17 @@ const CHUNK_MAX_DEPTH: u8 = 3;
 
 /// 巨型单轮步骤切分：尾窗按新鲜保底比例封顶 40%（确保单次至少腾出 60% 空间）。
 const GIANT_TURN_TAIL_CAP_RATIO: f32 = 0.40;
-/// 巨型单轮默认保底保留最后步骤数。
-const GIANT_TURN_MIN_STEPS_DEFAULT: usize = 3;
+/// 巨型单轮硬底线：仅硬保底最后 1 个完整工具配对步不断裂，其余全由 Token 预算弹性决定。
+const GIANT_TURN_MIN_STEPS: usize = 1;
+/// 巨型单轮尾窗倒装期间，允许局部轮内脱脂穿透阻塞大步骤的最大步数上限。
+const GIANT_TURN_MAX_SLIMMED_STEPS: usize = 2;
+/// `<active-edited-reads>` 单条活跃文件摘录上限与多文件总字符预算上限。
+const ACTIVE_EDITED_READ_EXCERPT_CHARS: usize = 4_000;
+const ACTIVE_EDITED_READS_TOTAL_CHARS: usize = 16_000;
 
-/// P1-1 核心必填章节前缀（同时检查 13 章节总覆盖度 >= 80%，即至少 11/13）。
-const REQUIRED_CORE_SECTIONS: [&str; 4] = ["## 1.", "## 8.", "## 10.", "## 12."];
-const ALL_TEMPLATE_HEADERS: [&str; 13] = [
-    "## 1.", "## 2.", "## 3.", "## 4.", "## 5.", "## 6.", "## 7.", "## 8.", "## 9.", "## 10.",
-    "## 11.", "## 12.", "## 13.",
-];
+/// P1-1 核心必填章节前缀（3 大章节全部必填）。
+const REQUIRED_CORE_SECTIONS: [&str; 3] = ["## 1.", "## 2.", "## 3."];
+const ALL_TEMPLATE_HEADERS: [&str; 3] = ["## 1.", "## 2.", "## 3."];
 /// P1-2 退化校验门槛：仅当被排水区间达到至少 2_000 tokens 时才判定有效字符 < 200 为退化，
 /// 避免微小单元夹具返回简短测试桩时误杀。
 pub(super) const DEGENERATE_DRAINED_TOKENS_GATE: usize = 2_000;
@@ -58,7 +60,7 @@ const MIN_DEGENERATE_EFFECTIVE_CHARS: usize = 200;
 /// P1-1 质量不合格或误调工具时追加的至多一次 Nudge 提示。
 const SUMMARY_NUDGE_PROMPT: &str = "Your previous response missed required sections or attempted to call a tool. \
 Do NOT call any tools. Output ONLY the anchored summary directly using all sections from \
-`## 1. Primary Request & Intent` through `## 13. Relevant Files` in order (write `(none)` for any empty section).";
+`## 1. Original User Messages` through `## 3. Notes & User Preferences` in order (write `(none)` for any empty section).";
 
 /// 摘要失败类别（供预压缩/Agent 抑制状态机与回退分支精确判别）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +95,7 @@ pub(super) struct SummarizeSuccess {
 #[derive(Debug, Clone)]
 pub(super) struct GiantTurnSplitPlan {
     pub(super) drain_to: usize,
+    pub(super) preserved_tail_tokens: usize,
     pub(super) intra_turn_rewrites: Vec<(usize, String)>,
     pub(super) preserved_turn_prompt: String,
     pub(super) preserved_steers: Vec<String>,
@@ -215,15 +218,18 @@ pub(super) fn should_activate_giant_turn_track(
     active_tokens + estimated_post_anchor_tokens > rt.half_mark(budget) as usize
 }
 
-/// 对巨型单轮尝试按「新鲜会话保底比例（封顶 40%）」+「安全尾窗上限」规划步骤级切分。
+/// 对巨型单轮尝试按「新鲜会话保底比例（封顶 40%）」+「安全尾窗上限」规划步骤级切分：
+/// 仅硬保底最后 `1` 个完整配对步，其余纯按 Token 预算倒装；遇中途单步肥大工具输出拦截时，
+/// 吸收 Grok `FitRung` 先仅对该候选步做轮内工程脱脂，能压回预算则保留并继续往前装入近期步骤。
 ///
-/// 当没有任何可安全切分的前置非空步骤时返回 `None`（由上层立刻放行工程折叠，绝不死锁）。
+/// 当没有任何可安全切分的前置非空步骤或尾步自身即超尾窗上限时返回 `None`（由上层立刻放行工程折叠，绝不死锁）。
 pub(super) fn plan_giant_turn_step_split(
     msgs: &[Message],
     floor: usize,
     active_start: usize,
     rt: &ContextCompactionRuntimeConfig,
     budget: u32,
+    archive: Option<&crate::tools::ArtifactStore>,
 ) -> Option<GiantTurnSplitPlan> {
     if !rt.is_precompute() || active_start >= msgs.len() {
         return None;
@@ -245,61 +251,76 @@ pub(super) fn plan_giant_turn_step_split(
     let tail_ceiling = rt.giant_turn_tail_ceiling(budget) as usize;
     let effective_keep = tail_cap.min(tail_ceiling);
 
-    // 尝试不同最小保底步骤数：默认 3 步 -> 若 3 步本身即爆安全尾窗，先轮内脱脂再逐级放宽至 2 / 1 步。
+    // 硬底线仅保底最后 GIANT_TURN_MIN_STEPS(1) 个完整配对步原文不断裂；若末步自身即超尾窗硬顶则返回 None。
     let total_steps = candidates.len();
-    let max_min_steps = GIANT_TURN_MIN_STEPS_DEFAULT.min(total_steps);
+    let base_pos = total_steps.saturating_sub(GIANT_TURN_MIN_STEPS.min(total_steps));
+    let base_split = candidates[base_pos];
+    let base_tokens = span_tokens(&msgs[base_split..]);
+    if base_tokens > tail_ceiling {
+        return None;
+    }
 
-    let mut chosen: Option<(usize, Vec<(usize, String)>)> = None;
-    for min_steps in (1..=max_min_steps).rev() {
-        let base_pos = total_steps.saturating_sub(min_steps);
-        let base_split = candidates[base_pos];
-        let base_tokens = span_tokens(&msgs[base_split..]);
-
-        let mut intra_rewrites = Vec::new();
-        let effective_base_tokens = if base_tokens > tail_ceiling {
-            // 保护最后一步原文，对其余尾窗步骤先做轮内工具输出脱脂试算。
-            let last_step_start = *candidates.last().unwrap_or(&base_split);
-            let res = build_tier_rewrites(
+    let mut best_pos = base_pos;
+    let mut acc_tokens = base_tokens;
+    let mut slimmed_steps = 0usize;
+    let mut intra_turn_rewrites: Vec<(usize, String)> = Vec::new();
+    let slim_fill_gate = effective_keep.saturating_mul(2) / 3;
+    if base_tokens <= effective_keep {
+        let mut pos = base_pos;
+        while pos > 0 {
+            let prev_split = candidates[pos - 1];
+            let cur_split = candidates[pos];
+            let step_tokens = span_tokens(&msgs[prev_split..cur_split]);
+            if acc_tokens + step_tokens <= effective_keep {
+                acc_tokens += step_tokens;
+                pos -= 1;
+                best_pos = pos;
+                continue;
+            }
+            // 仅当已装入尾窗尚不足 2/3 预算（遇到单步巨型输出拦路）且脱脂次数未超上限时，
+            // 才借鉴 Grok FitRung 对该阻塞步做局部脱脂并继续往前填满近期步骤；已填满 >=2/3 则直接交由摘要压缩。
+            if slimmed_steps >= GIANT_TURN_MAX_SLIMMED_STEPS || acc_tokens >= slim_fill_gate {
+                break;
+            }
+            let sim = build_tier_rewrites(
                 msgs,
-                base_split,
-                last_step_start.max(base_split),
+                prev_split,
+                cur_split,
                 MIN_COLLAPSE_SIZE,
                 false,
                 false,
                 None,
                 true,
             );
-            intra_rewrites = res.rewrites;
-            base_tokens.saturating_sub(res.estimated_saved_tokens)
-        } else {
-            base_tokens
-        };
-
-        if effective_base_tokens > tail_ceiling {
-            continue;
-        }
-
-        // 在不超过 effective_keep（且若尚未脱脂则尽量不超 tail_cap）的前提下，尽量多往前多保留几步最近工作现场。
-        let mut best_pos = base_pos;
-        if effective_base_tokens <= effective_keep {
-            let mut acc_tokens = effective_base_tokens;
-            let mut pos = base_pos;
-            while pos > 0 {
-                let prev_split = candidates[pos - 1];
-                let step_tokens = span_tokens(&msgs[prev_split..candidates[pos]]);
-                if acc_tokens + step_tokens > effective_keep {
-                    break;
+            let slimmed_tokens = step_tokens.saturating_sub(sim.estimated_saved_tokens);
+            if !sim.rewrites.is_empty() && acc_tokens + slimmed_tokens <= effective_keep {
+                if archive.is_some() {
+                    let committed = build_tier_rewrites(
+                        msgs,
+                        prev_split,
+                        cur_split,
+                        MIN_COLLAPSE_SIZE,
+                        false,
+                        false,
+                        archive,
+                        true,
+                    );
+                    intra_turn_rewrites.extend(committed.rewrites);
+                } else {
+                    intra_turn_rewrites.extend(sim.rewrites);
                 }
-                acc_tokens += step_tokens;
+                acc_tokens += slimmed_tokens;
+                slimmed_steps += 1;
                 pos -= 1;
                 best_pos = pos;
+            } else {
+                break;
             }
         }
-        chosen = Some((candidates[best_pos], intra_rewrites));
-        break;
     }
+    intra_turn_rewrites.sort_by_key(|(idx, _)| *idx);
 
-    let (drain_to, intra_turn_rewrites) = chosen?;
+    let drain_to = candidates[best_pos];
     if drain_to <= floor || drain_to >= msgs.len() {
         return None;
     }
@@ -320,23 +341,36 @@ pub(super) fn plan_giant_turn_step_split(
         .filter(|t| !t.is_empty())
         .collect();
 
-    // 采集在 `[floor..drain_to)` 区间内对本轮活跃编辑文件所做的最新 read 原文摘录。
+    // 采集从 `active_start` 起被编辑过的活跃文件，在 `[floor..drain_to)` 区间内对应的最新 read 摘录（P0.1 修复）。
     let meta_map = collect_tool_call_meta(msgs);
-    let active_reads = active_edited_latest_read_indices(msgs, msgs.len(), &meta_map);
+    let mut active_reads: Vec<usize> =
+        active_edited_latest_read_indices(msgs, active_start, &meta_map)
+            .into_iter()
+            .filter(|&idx| idx >= floor && idx < drain_to)
+            .collect();
+    active_reads.sort_unstable();
     let mut preserved_active_reads = Vec::new();
+    let mut total_excerpt_chars = 0usize;
     for idx in active_reads {
-        if idx >= floor && idx < drain_to {
-            if let Some(m) = msgs.get(idx) {
-                let excerpt = clip_read_excerpt(&m.text, 1_200);
-                if !excerpt.is_empty() {
-                    preserved_active_reads.push(excerpt);
-                }
+        let remaining_budget = ACTIVE_EDITED_READS_TOTAL_CHARS.saturating_sub(total_excerpt_chars);
+        if remaining_budget == 0 {
+            break;
+        }
+        if let Some(m) = msgs.get(idx) {
+            let excerpt = clip_read_excerpt(
+                &m.text,
+                ACTIVE_EDITED_READ_EXCERPT_CHARS.min(remaining_budget),
+            );
+            if !excerpt.is_empty() {
+                total_excerpt_chars += excerpt.chars().count();
+                preserved_active_reads.push(excerpt);
             }
         }
     }
 
     Some(GiantTurnSplitPlan {
         drain_to,
+        preserved_tail_tokens: acc_tokens,
         intra_turn_rewrites,
         preserved_turn_prompt,
         preserved_steers,
@@ -470,7 +504,7 @@ pub(super) fn fit_summary_output_tokens(raw_ctx_window: u32, est_input_tokens: u
     }
 }
 
-/// 生成热/冷共用的结构化自然对话摘要末条指令（明确禁止摘要模型调工具翻看 `artifact://`）。
+/// 生成热/冷共用的结构化自然对话摘要末条指令（热态与冷态共用完全一致的规则与输出格式）。
 fn build_natural_aligned_instruction(
     previous_anchor: Option<&str>,
     focus: Option<&str>,
@@ -478,25 +512,13 @@ fn build_natural_aligned_instruction(
 ) -> String {
     if include_prev_block {
         let mut s = build_summary_prompt(previous_anchor, "", focus);
-        // 追加禁止调工具读取 archive 的强约束。
         if let Some(pos) = s.find("Conversation history to summarize:") {
             s.truncate(pos);
         }
-        s.push_str(
-            "\n\nImportant: Everything you need is already in the conversation messages above. \
-             Do NOT call `read`, `grep`, or any other tool (especially not on `artifact://` URIs).",
-        );
         return s;
     }
     let mut p = String::from(
-        "Now produce a comprehensive anchored summary of the conversation so far so a \
-         successor assistant can continue seamlessly.\n\
-         Important rules:\n\
-         - If an earlier anchored summary appears in the conversation, treat it as your base \
-           and UPDATE it: preserve still-valid facts, drop superseded ones, and merge in new facts.\n\
-         - Everything you need is already above; NEVER call `read`, `grep`, or any tool \
-           (including `artifact://` links).\n\
-         - Output ONLY the summary directly.\n\n",
+        "Now produce a comprehensive anchored summary of the conversation so far so a successor assistant can continue seamlessly.\n\n",
     );
     p.push_str(SUMMARY_TEMPLATE);
     if let Some(f) = focus.map(str::trim).filter(|f| !f.is_empty()) {

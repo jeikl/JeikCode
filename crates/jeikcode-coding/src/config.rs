@@ -230,7 +230,7 @@ pub struct CodingAgentConfig {
     /// Optional fixed token ceiling for auto-compaction (legacy compatibility only;
     /// runtime watermarks follow `compaction_config` / `shared_compaction_config`).
     pub compact_max_tokens: Option<u32>,
-    /// 前端「上下文与压缩」5 项配置值快照（唯一基准）。
+    /// 前端「上下文与压缩」6 项配置值快照（唯一基准）。
     pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
     /// 可选进程级热更新共享配置句柄（Daemon 注入后，前端点保存实时生效于全部存活会话）。
     pub shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
@@ -329,7 +329,7 @@ pub struct CodingRuntimeConfig {
     pub turn_max_rounds: u32,
     pub compact_threshold: f32,
     pub compact_max_tokens: Option<u32>,
-    /// 前端「上下文与压缩」5 项配置快照（唯一基准）。
+    /// 前端「上下文与压缩」6 项配置快照（唯一基准）。
     pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
     /// 可选热更新共享配置句柄（Daemon 全局共享，确保保存后热生效）。
     pub shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
@@ -447,7 +447,7 @@ impl CodingRuntimeConfig {
                 );
                 cc.compact_threshold
             },
-            // 运行期统一以前端 5 项配置为唯一基准，旧 TOML 里的 `compact_max_tokens` 不再偷偷覆盖前端水位。
+            // 运行期统一以前端 6 项配置为唯一基准，旧 TOML 里的 `compact_max_tokens` 不再偷偷覆盖前端水位。
             compact_max_tokens: None,
             compaction_config: runtime_compaction_config_from_settings(
                 config.coding.context_compaction_settings(),

@@ -3188,7 +3188,7 @@ mod tests {
             CompactionStrategyKind::Precompute
         );
         assert!((initial.compact_threshold - 0.88).abs() < 1e-6);
-        assert_eq!(initial.precompact_lead_tokens, 45_000);
+        assert_eq!(initial.precompact_lead_tokens, 0);
         assert_eq!(initial.precompact_max_wait_secs, 10);
 
         let updated = ContextCompactionSettings {
@@ -3201,6 +3201,7 @@ mod tests {
         };
         let rt = sync_shared_context_compaction_config(updated);
         assert_eq!(rt.compaction_strategy, CompactionStrategyKind::Legacy);
+        assert_eq!(rt.precompact_lead_tokens, 60_000);
         let shared = shared_context_compaction_config();
         let guard = shared.read().expect("shared lock");
         assert_eq!(guard.compaction_strategy, CompactionStrategyKind::Legacy);

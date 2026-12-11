@@ -2505,6 +2505,8 @@ export async function postDesktopSettings(settings: DesktopSettingsUpdate): Prom
   }
 }
 
+import { normalizePrecompactLeadTokens } from './lib/contextCompaction.ts';
+
 export type CompactionStrategyMode = 'precompute' | 'legacy';
 
 export interface ContextCompactionSettings {
@@ -2512,7 +2514,7 @@ export interface ContextCompactionSettings {
   compaction_strategy: CompactionStrategyMode;
   /** 标准压缩水位（0.50 ~ 0.95，支持 80% / 88% / 92% 与自定义百分比）。 */
   compact_threshold: number;
-  /** 预压缩提前量（单位 Token，默认 45_000，推荐 35K ~ 65K，可自定义 5K ~ 200K）。 */
+  /** 预压缩提前量（单位 Token；`0` 表示自动按模型窗口动态调整且封顶 48K，非 0 可自定义 5K ~ 200K）。 */
   precompact_lead_tokens: number;
   /** 预压缩期间的最大压缩水位（不小于标准压缩水位，上限 0.99，默认 0.95）。 */
   precompact_max_threshold: number;
@@ -2527,7 +2529,7 @@ export type ContextCompactionSettingsUpdate = Partial<ContextCompactionSettings>
 export const DEFAULT_CONTEXT_COMPACTION_SETTINGS: ContextCompactionSettings = {
   compaction_strategy: 'precompute',
   compact_threshold: 0.88,
-  precompact_lead_tokens: 45_000,
+  precompact_lead_tokens: 0,
   precompact_max_threshold: 0.95,
   precompact_max_wait_secs: 10,
   fresh_keep_ratio: 0.25,
@@ -2539,10 +2541,10 @@ function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSett
     typeof obj.compact_threshold === 'number' && Number.isFinite(obj.compact_threshold)
       ? Math.min(0.95, Math.max(0.5, Number(obj.compact_threshold.toFixed(2))))
       : DEFAULT_CONTEXT_COMPACTION_SETTINGS.compact_threshold;
-  const precompactLeadTokens =
-    typeof obj.precompact_lead_tokens === 'number' && Number.isFinite(obj.precompact_lead_tokens)
-      ? Math.min(200_000, Math.max(5_000, Math.round(obj.precompact_lead_tokens)))
-      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_lead_tokens;
+  const precompactLeadTokens = normalizePrecompactLeadTokens(
+    obj.precompact_lead_tokens,
+    DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_lead_tokens,
+  );
   const rawMaxThreshold =
     typeof obj.precompact_max_threshold === 'number' && Number.isFinite(obj.precompact_max_threshold)
       ? Number(obj.precompact_max_threshold.toFixed(2))

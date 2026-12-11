@@ -245,12 +245,10 @@ eager = "auto"
 
 # 工具输出由模型上下文窗口自适应动态预算控制，超出阈值时自动折叠并存成 artifact，
 # 模型可用 read(path="artifact://<id>") 工具按行/关键词取回全文（全量不丢失）。
-# 四档默认预算：
-#   <= 64K 窗口：通用 16 KiB / 终端 16 KiB / grep 16 KiB / 单批并发 48 KiB
-#   64K–256K：   通用 24 KiB / 终端 20 KiB / grep 20 KiB / 单批并发 72 KiB
-#   256K–500K：  通用 32 KiB / 终端 20 KiB / grep 20 KiB / 单批并发 96 KiB
-#   > 500K：     通用 40 KiB / 终端 20 KiB / grep 20 KiB / 单批并发 128 KiB
-# read_file 本地单页默认上限 900 行 / 50 KiB（artifact:// 回读 250 行 / 24 KiB）并跳过折叠。
+# 动态预算规律（以 256K 扣 20K 安全预留后的有效输入预算 W = 236K 为锚点，已移除单批并发软预算）：
+#   通用 L0 折叠线：按 (W / 236K)^0.35 连续缩放在 16～42 KiB（64K 约 16 KiB / 256K 26 KiB / 500K 34 KiB / 1M 42 KiB）
+#   read_file 本地单页：< 256K 按 (W / 236K)^0.28 连续缩放在 500～850 行 / 28～46 KiB，>= 256K 封顶 900 行 / 50 KiB（artifact:// 回读固定 250 行 / 24 KiB）并跳过折叠
+#   终端 bash 与 grep 目录直通线：保持保守双档（<= 64K 为 16 KiB，其余 20 KiB）
 # 环境变量 JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES 可在需要时显式覆盖折叠字节阈值。
 # 命令类工具共用硬寿命：bash / git clone / web_fetch curl 回退 / parallel_edit 构建探测。
 # 模型 bash 不传 timeout。max_timeout_secs = 从启动算子进程最长活多久，到点才杀（bash 保留已有输出）。

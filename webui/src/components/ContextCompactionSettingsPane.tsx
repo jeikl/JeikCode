@@ -7,6 +7,14 @@ import {
   type CompactionStrategyMode,
   type ContextCompactionSettings,
 } from '../api';
+import {
+  DEFAULT_PRECOMPACT_CUSTOM_LEAD_K,
+  MAX_PRECOMPACT_LEAD_K,
+  MIN_PRECOMPACT_LEAD_K,
+  effectivePrecompactLeadTokens,
+  inputWatermarkBudget,
+  minPrecompactRunwayTokens,
+} from '../lib/contextCompaction.ts';
 import { useSettings } from '../settings';
 
 export interface ContextCompactionSettingsPaneProps {
@@ -21,19 +29,21 @@ const MIN_PRECOMPACT_MAX_WAIT_SECS = 0;
 const MAX_PRECOMPACT_MAX_WAIT_SECS = 180;
 const MIN_FRESH_KEEP_PCT = 0;
 const MAX_FRESH_KEEP_PCT = 50;
-const MIN_PRECOMPACT_LEAD_K = 5;
-const MAX_PRECOMPACT_LEAD_K = 200;
-const PRECOMPACT_MIN_RUNWAY_FLOOR_TOKENS = 15_000;
-/** 对齐内核 agent.rs::OUTPUT_WATERMARK_BUFFER，所有水位按扣除输出预留后的有效输入预算计算。 */
-const OUTPUT_WATERMARK_BUFFER = 20_000;
+
+const PREVIEW_WINDOW_PRESETS = [1_000_000, 512_000, 256_000] as const;
+type PreviewWindowPreset = (typeof PREVIEW_WINDOW_PRESETS)[number];
+const MIN_PREVIEW_WINDOW_K = 8;
+const MAX_PREVIEW_WINDOW_K = 2_000;
+const DEFAULT_PREVIEW_CUSTOM_K = 128;
+
+const PREVIEW_WINDOW_LABEL_KEY = {
+  1_000_000: 'settings.contextPreviewWindow1m',
+  512_000: 'settings.contextPreviewWindow512k',
+  256_000: 'settings.contextPreviewWindow256k',
+} as const satisfies Record<PreviewWindowPreset, string>;
 
 function isStandardPreset(value: number): boolean {
   return STANDARD_THRESHOLD_PRESETS.some((p) => Math.abs(p - value) < 0.005);
-}
-
-function inputWatermarkBudget(windowTokens: number): { budget: number; reserve: number } {
-  const reserve = Math.min(OUTPUT_WATERMARK_BUFFER, Math.floor(windowTokens / 4));
-  return { budget: Math.max(0, windowTokens - reserve), reserve };
 }
 
 function formatTokenCount(tokens: number): string {
@@ -73,10 +83,10 @@ export function ContextCompactionSettingsPane({
   const [standardCustomText, setStandardCustomText] = useState('');
   const standardCustomInputRef = useRef<HTMLInputElement>(null);
 
-  // 预压缩提前量行内下划线编辑状态（默认 45K，推荐 35～65K）
-  const [precompactLeadText, setPrecompactLeadText] = useState(
-    String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_lead_tokens / 1_000)),
-  );
+  // 预压缩提前量行内自定义编辑状态（0 = 自动按窗口动态调整，非 0 = 自定义 5～200K）
+  const [editingLeadCustom, setEditingLeadCustom] = useState(false);
+  const [leadCustomText, setLeadCustomText] = useState('');
+  const leadCustomInputRef = useRef<HTMLInputElement>(null);
 
   // 预压缩期间的最大压缩水位行内下划线编辑状态
   const [maxThresholdText, setMaxThresholdText] = useState(
@@ -93,7 +103,10 @@ export function ContextCompactionSettingsPane({
     String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.fresh_keep_ratio * 100)),
   );
 
-  const [previewWindow, setPreviewWindow] = useState<1_000_000 | 500_000 | 256_000>(1_000_000);
+  const [previewWindow, setPreviewWindow] = useState<number>(1_000_000);
+  const [editingPreviewCustom, setEditingPreviewCustom] = useState(false);
+  const [previewCustomText, setPreviewCustomText] = useState('');
+  const previewCustomInputRef = useRef<HTMLInputElement>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
@@ -119,7 +132,8 @@ export function ContextCompactionSettingsPane({
     setDraft(res);
     setSavedSnapshot(res);
     setEditingStandardCustom(false);
-    setPrecompactLeadText(String(Math.round(res.precompact_lead_tokens / 1_000)));
+    setEditingLeadCustom(false);
+    setLeadCustomText('');
     setMaxThresholdText(String(Math.round(res.precompact_max_threshold * 100)));
     setPrecompactMaxWaitText(String(res.precompact_max_wait_secs));
     setFreshKeepText(String(Math.round(res.fresh_keep_ratio * 100)));
@@ -160,6 +174,33 @@ export function ContextCompactionSettingsPane({
   const freshKeepPct = Math.round(draft.fresh_keep_ratio * 100);
   const maxAllowedFreshPct = Math.min(MAX_FRESH_KEEP_PCT, Math.max(10, standardPct - 10));
   const isStandardCustom = !isStandardPreset(draft.compact_threshold);
+  const isCustomLead = draft.precompact_lead_tokens > 0;
+  const customLeadK = Math.round(draft.precompact_lead_tokens / 1_000);
+  const isPreviewCustom = !PREVIEW_WINDOW_PRESETS.some((p) => p === previewWindow);
+
+  const startEditingPreviewCustom = () => {
+    const initialK = isPreviewCustom
+      ? Math.round(previewWindow / 1_000)
+      : DEFAULT_PREVIEW_CUSTOM_K;
+    setPreviewCustomText(String(initialK));
+    setEditingPreviewCustom(true);
+    window.requestAnimationFrame(() => {
+      previewCustomInputRef.current?.focus();
+      previewCustomInputRef.current?.select();
+    });
+  };
+
+  const commitPreviewCustom = () => {
+    const parsed = Number.parseInt(previewCustomText.trim(), 10);
+    setEditingPreviewCustom(false);
+    if (!Number.isFinite(parsed)) return;
+    const clamped = Math.min(MAX_PREVIEW_WINDOW_K, Math.max(MIN_PREVIEW_WINDOW_K, parsed));
+    setPreviewWindow(clamped * 1_000);
+  };
+
+  const cancelPreviewCustom = () => {
+    setEditingPreviewCustom(false);
+  };
 
   // 确保最大压缩水位始终 >= 标准压缩水位，且新鲜保底比例不超过安全上限
   const applyStandardThreshold = (nextThreshold: number) => {
@@ -195,20 +236,64 @@ export function ContextCompactionSettingsPane({
     setSaving(true);
     setSavedSuccess(false);
     try {
-      const normalizedMax = Math.min(
-        MAX_PRECOMPACT_LIMIT_PCT / 100,
-        Math.max(draft.compact_threshold, draft.precompact_max_threshold),
+      let resolvedThreshold = draft.compact_threshold;
+      if (editingStandardCustom) {
+        const parsedStandard = Number.parseInt(standardCustomText.trim(), 10);
+        setEditingStandardCustom(false);
+        if (Number.isFinite(parsedStandard)) {
+          const clampedStandardPct = Math.min(
+            MAX_STANDARD_PCT,
+            Math.max(MIN_STANDARD_PCT, parsedStandard),
+          );
+          resolvedThreshold = Number((clampedStandardPct / 100).toFixed(2));
+        }
+      }
+
+      let resolvedLead = draft.precompact_lead_tokens;
+      if (editingLeadCustom) {
+        const parsedLead = Number.parseInt(leadCustomText.trim(), 10);
+        setEditingLeadCustom(false);
+        if (Number.isFinite(parsedLead)) {
+          const clampedLeadK = Math.min(
+            MAX_PRECOMPACT_LEAD_K,
+            Math.max(MIN_PRECOMPACT_LEAD_K, parsedLead),
+          );
+          resolvedLead = clampedLeadK * 1_000;
+        }
+      }
+
+      const resolvedStandardPct = Math.round(resolvedThreshold * 100);
+      const parsedMaxPct = Number.parseInt(maxThresholdText.trim(), 10);
+      const clampedMaxPct = Number.isFinite(parsedMaxPct)
+        ? Math.min(MAX_PRECOMPACT_LIMIT_PCT, Math.max(resolvedStandardPct, parsedMaxPct))
+        : Math.max(resolvedStandardPct, Math.round(draft.precompact_max_threshold * 100));
+      const normalizedMax = Number((clampedMaxPct / 100).toFixed(2));
+      setMaxThresholdText(String(clampedMaxPct));
+
+      const parsedWait = Number.parseInt(precompactMaxWaitText.trim(), 10);
+      const normalizedMaxWaitSecs = Number.isFinite(parsedWait)
+        ? Math.min(MAX_PRECOMPACT_MAX_WAIT_SECS, Math.max(MIN_PRECOMPACT_MAX_WAIT_SECS, parsedWait))
+        : Math.min(
+            MAX_PRECOMPACT_MAX_WAIT_SECS,
+            Math.max(MIN_PRECOMPACT_MAX_WAIT_SECS, Math.round(draft.precompact_max_wait_secs)),
+          );
+      setPrecompactMaxWaitText(String(normalizedMaxWaitSecs));
+
+      const resolvedMaxFreshPct = Math.min(
+        MAX_FRESH_KEEP_PCT,
+        Math.max(10, resolvedStandardPct - 10),
       );
-      const normalizedMaxWaitSecs = Math.min(
-        MAX_PRECOMPACT_MAX_WAIT_SECS,
-        Math.max(MIN_PRECOMPACT_MAX_WAIT_SECS, Math.round(draft.precompact_max_wait_secs)),
-      );
-      const normalizedFresh = Math.min(
-        maxAllowedFreshPct / 100,
-        Math.max(MIN_FRESH_KEEP_PCT / 100, draft.fresh_keep_ratio),
-      );
+      const parsedFreshPct = Number.parseInt(freshKeepText.trim(), 10);
+      const clampedFreshPct = Number.isFinite(parsedFreshPct)
+        ? Math.min(resolvedMaxFreshPct, Math.max(MIN_FRESH_KEEP_PCT, parsedFreshPct))
+        : Math.min(resolvedMaxFreshPct, Math.round(draft.fresh_keep_ratio * 100));
+      const normalizedFresh = Number((clampedFreshPct / 100).toFixed(2));
+      setFreshKeepText(String(clampedFreshPct));
+
       const saved = await postContextCompactionSettings({
         ...draft,
+        compact_threshold: resolvedThreshold,
+        precompact_lead_tokens: resolvedLead,
         precompact_max_threshold: normalizedMax,
         precompact_max_wait_secs: normalizedMaxWaitSecs,
         fresh_keep_ratio: normalizedFresh,
@@ -259,9 +344,8 @@ export function ContextCompactionSettingsPane({
     setSavedSuccess(false);
     setDraft({ ...DEFAULT_CONTEXT_COMPACTION_SETTINGS });
     setEditingStandardCustom(false);
-    setPrecompactLeadText(
-      String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_lead_tokens / 1_000)),
-    );
+    setEditingLeadCustom(false);
+    setLeadCustomText('');
     setMaxThresholdText(
       String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_threshold * 100)),
     );
@@ -295,24 +379,34 @@ export function ContextCompactionSettingsPane({
     setEditingStandardCustom(false);
   };
 
-  // 预压缩提前量输入处理（5K ~ 200K，默认 45K）
-  const handlePrecompactLeadInput = (raw: string) => {
-    const digits = raw.replace(/[^\d]/g, '').slice(0, 3);
-    setPrecompactLeadText(digits);
-    const parsed = Number.parseInt(digits, 10);
-    if (Number.isFinite(parsed) && parsed >= MIN_PRECOMPACT_LEAD_K && parsed <= MAX_PRECOMPACT_LEAD_K) {
-      updateDraft('precompact_lead_tokens', parsed * 1_000);
-    }
+  // 预压缩提前量：自动（0）vs 行内自定义固定值（5K ~ 200K）
+  const selectAutoLead = () => {
+    setEditingLeadCustom(false);
+    setLeadCustomText('');
+    updateDraft('precompact_lead_tokens', 0);
   };
 
-  const commitPrecompactLead = () => {
-    const parsed = Number.parseInt(precompactLeadText.trim(), 10);
-    const fallback = Math.round(draft.precompact_lead_tokens / 1_000);
-    const clamped = Number.isFinite(parsed)
-      ? Math.min(MAX_PRECOMPACT_LEAD_K, Math.max(MIN_PRECOMPACT_LEAD_K, parsed))
-      : fallback;
-    setPrecompactLeadText(String(clamped));
+  const startEditingLeadCustom = () => {
+    setLeadCustomText(
+      isCustomLead ? String(customLeadK) : String(DEFAULT_PRECOMPACT_CUSTOM_LEAD_K),
+    );
+    setEditingLeadCustom(true);
+    window.requestAnimationFrame(() => {
+      leadCustomInputRef.current?.focus();
+      leadCustomInputRef.current?.select();
+    });
+  };
+
+  const commitLeadCustom = () => {
+    const parsed = Number.parseInt(leadCustomText.trim(), 10);
+    setEditingLeadCustom(false);
+    if (!Number.isFinite(parsed)) return;
+    const clamped = Math.min(MAX_PRECOMPACT_LEAD_K, Math.max(MIN_PRECOMPACT_LEAD_K, parsed));
     updateDraft('precompact_lead_tokens', clamped * 1_000);
+  };
+
+  const cancelLeadCustom = () => {
+    setEditingLeadCustom(false);
   };
 
   // 预压缩期间的最大压缩水位输入处理（不小于标准压缩水位，上限 99%）
@@ -378,11 +472,37 @@ export function ContextCompactionSettingsPane({
 
   // 实时计算当前配置在示例窗口下的生效参数（先扣安全输出预留，与后端 input_watermark_budget 完全一致）
   const previewMetrics = useMemo(() => {
-    const { budget: effectiveBudget, reserve } = inputWatermarkBudget(previewWindow);
+    const parsedInlineWin = editingPreviewCustom
+      ? Number.parseInt(previewCustomText.trim(), 10)
+      : Number.NaN;
+    const effectivePreviewWindow =
+      editingPreviewCustom &&
+      Number.isFinite(parsedInlineWin) &&
+      parsedInlineWin >= MIN_PREVIEW_WINDOW_K &&
+      parsedInlineWin <= MAX_PREVIEW_WINDOW_K
+        ? parsedInlineWin * 1_000
+        : previewWindow;
+    const { budget: effectiveBudget, reserve } = inputWatermarkBudget(effectivePreviewWindow);
     const watermark = Math.floor(effectiveBudget * draft.compact_threshold);
     const freshFloor = Math.floor(effectiveBudget * draft.fresh_keep_ratio);
-    const lead = draft.precompact_lead_tokens;
-    const canPrecompact = watermark >= lead + PRECOMPACT_MIN_RUNWAY_FLOOR_TOKENS;
+    const parsedInlineLead = editingLeadCustom
+      ? Number.parseInt(leadCustomText.trim(), 10)
+      : Number.NaN;
+    const configuredLead =
+      editingLeadCustom &&
+      Number.isFinite(parsedInlineLead) &&
+      parsedInlineLead >= MIN_PRECOMPACT_LEAD_K &&
+      parsedInlineLead <= MAX_PRECOMPACT_LEAD_K
+        ? parsedInlineLead * 1_000
+        : draft.precompact_lead_tokens;
+    const isAutoLead = configuredLead === 0;
+    const lead = effectivePrecompactLeadTokens(
+      configuredLead,
+      effectiveBudget,
+      draft.compact_threshold,
+    );
+    const minRunway = minPrecompactRunwayTokens(effectiveBudget);
+    const canPrecompact = watermark >= lead + minRunway;
     const prefireAt = Math.max(0, watermark - lead);
     const maxGuardAt = Math.floor(effectiveBudget * draft.precompact_max_threshold);
     return {
@@ -390,7 +510,9 @@ export function ContextCompactionSettingsPane({
       budgetText: formatTokenCount(effectiveBudget),
       watermarkText: `${formatTokenCount(watermark)} (${standardPct}%)`,
       prefireText: canPrecompact
-        ? `${formatTokenCount(prefireAt)} (-${formatTokenCount(lead)})`
+        ? `${formatTokenCount(prefireAt)} (-${formatTokenCount(lead)}${
+            isAutoLead ? ` · ${t('settings.contextPreviewAutoTag')}` : ''
+          })`
         : t('settings.contextPreviewFallbackSync'),
       guardText: `${formatTokenCount(maxGuardAt)} (${maxThresholdPct}%)`,
       freshKeepText:
@@ -403,8 +525,12 @@ export function ContextCompactionSettingsPane({
     draft.fresh_keep_ratio,
     draft.precompact_lead_tokens,
     draft.precompact_max_threshold,
+    editingLeadCustom,
+    editingPreviewCustom,
     freshKeepPct,
+    leadCustomText,
     maxThresholdPct,
+    previewCustomText,
     previewWindow,
     standardPct,
     t,
@@ -605,7 +731,7 @@ export function ContextCompactionSettingsPane({
           </div>
         </div>
 
-        {/* 预压缩提前量：_45_ K（仅预压缩策略生效） */}
+        {/* 预压缩提前量：自动 / _自定义_ K（仅预压缩策略生效） */}
         <div
           class={'ds-setting-row' + (!isPrecompute ? ' cc-row-inactive' : '')}
           aria-disabled={!isPrecompute ? 'true' : undefined}
@@ -620,27 +746,77 @@ export function ContextCompactionSettingsPane({
             <span class="ds-setting-desc">{t('settings.contextPrecompactLeadDesc')}</span>
           </div>
           <div class="ds-setting-control">
-            <label class={'cc-underline-field' + (!isPrecompute ? ' is-disabled' : '')}>
-              <input
-                type="text"
-                inputMode="numeric"
-                class="cc-underline-input cc-underline-input-lead"
-                aria-label={t('settings.contextPrecompactLeadAria')}
-                disabled={!isPrecompute}
-                value={precompactLeadText}
-                onFocus={(e) => (e.target as HTMLInputElement).select()}
-                onInput={(e) => handlePrecompactLeadInput((e.target as HTMLInputElement).value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    commitPrecompactLead();
-                    (e.target as HTMLInputElement).blur();
+            <div
+              class="ds-seg-group"
+              role="radiogroup"
+              aria-label={t('settings.contextPrecompactLeadTitle')}
+            >
+              <label
+                class={
+                  'ds-seg-item' + (!editingLeadCustom && !isCustomLead ? ' active' : '')
+                }
+              >
+                <input
+                  type="radio"
+                  class="ds-sr-only"
+                  name="precompact_lead_mode"
+                  value="auto"
+                  disabled={!isPrecompute}
+                  checked={!editingLeadCustom && !isCustomLead}
+                  onChange={selectAutoLead}
+                />
+                <span>{t('settings.contextPrecompactLeadAuto')}</span>
+              </label>
+
+              {editingLeadCustom ? (
+                <span class="ds-seg-item active cc-seg-custom-editing">
+                  <input
+                    ref={leadCustomInputRef}
+                    type="text"
+                    inputMode="numeric"
+                    class="cc-seg-inline-input cc-seg-inline-input-k"
+                    aria-label={t('settings.contextPrecompactLeadAria')}
+                    placeholder={String(DEFAULT_PRECOMPACT_CUSTOM_LEAD_K)}
+                    disabled={!isPrecompute}
+                    value={leadCustomText}
+                    onInput={(e) =>
+                      setLeadCustomText(
+                        (e.target as HTMLInputElement).value.replace(/[^\d]/g, '').slice(0, 3),
+                      )
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitLeadCustom();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cancelLeadCustom();
+                      }
+                    }}
+                    onBlur={commitLeadCustom}
+                  />
+                  <span class="cc-seg-inline-unit" aria-hidden="true">K</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={isCustomLead}
+                  disabled={!isPrecompute}
+                  class={
+                    'ds-seg-item cc-seg-custom-btn' +
+                    (isCustomLead ? ' active is-custom-value' : '')
                   }
-                }}
-                onBlur={commitPrecompactLead}
-              />
-              <span class="cc-underline-unit" aria-hidden="true">K</span>
-            </label>
+                  onClick={startEditingLeadCustom}
+                  title={t('settings.contextPrecompactLeadCustomAria')}
+                >
+                  <span class="cc-seg-custom-label">
+                    {isCustomLead ? `${customLeadK}K` : t('settings.contextThresholdCustom')}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
@@ -766,27 +942,69 @@ export function ContextCompactionSettingsPane({
             </span>
           </div>
           <div class="cc-preview-window-tabs" role="group" aria-label={t('settings.contextPreviewTitle')}>
-            <button
-              type="button"
-              class={'cc-preview-win-btn' + (previewWindow === 1_000_000 ? ' active' : '')}
-              onClick={() => setPreviewWindow(1_000_000)}
-            >
-              {t('settings.contextPreviewWindow1m')}
-            </button>
-            <button
-              type="button"
-              class={'cc-preview-win-btn' + (previewWindow === 500_000 ? ' active' : '')}
-              onClick={() => setPreviewWindow(500_000)}
-            >
-              {t('settings.contextPreviewWindow500k')}
-            </button>
-            <button
-              type="button"
-              class={'cc-preview-win-btn' + (previewWindow === 256_000 ? ' active' : '')}
-              onClick={() => setPreviewWindow(256_000)}
-            >
-              {t('settings.contextPreviewWindow256k')}
-            </button>
+            {PREVIEW_WINDOW_PRESETS.map((win) => (
+              <button
+                key={win}
+                type="button"
+                class={
+                  'cc-preview-win-btn' +
+                  (!editingPreviewCustom && previewWindow === win ? ' active' : '')
+                }
+                onClick={() => {
+                  setEditingPreviewCustom(false);
+                  setPreviewWindow(win);
+                }}
+              >
+                {t(PREVIEW_WINDOW_LABEL_KEY[win])}
+              </button>
+            ))}
+
+            {editingPreviewCustom ? (
+              <span class="cc-preview-win-editing">
+                <input
+                  ref={previewCustomInputRef}
+                  type="text"
+                  inputMode="numeric"
+                  class="cc-preview-win-input"
+                  aria-label={t('settings.contextPreviewCustomAria')}
+                  placeholder={String(DEFAULT_PREVIEW_CUSTOM_K)}
+                  value={previewCustomText}
+                  onInput={(e) =>
+                    setPreviewCustomText(
+                      (e.target as HTMLInputElement).value.replace(/[^\d]/g, '').slice(0, 4),
+                    )
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitPreviewCustom();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelPreviewCustom();
+                    }
+                  }}
+                  onBlur={commitPreviewCustom}
+                />
+                <span class="cc-preview-win-unit" aria-hidden="true">K</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                class={
+                  'cc-preview-win-btn cc-preview-win-custom' +
+                  (isPreviewCustom ? ' active is-custom-value' : '')
+                }
+                onClick={startEditingPreviewCustom}
+                title={t('settings.contextPreviewCustomAria')}
+              >
+                <span class="cc-seg-custom-label">
+                  {isPreviewCustom
+                    ? formatTokenCount(previewWindow)
+                    : t('settings.contextThresholdCustom')}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 

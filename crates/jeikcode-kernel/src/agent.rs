@@ -12,7 +12,7 @@ use crate::message::{
     Conversation, ImageContent, Message, MessageMeta, MessageNoticeMeta, NoCompaction,
     SessionSnapshot, SNAPSHOT_VERSION, TURN_DIAGNOSTIC_ORIGIN,
 };
-use crate::middleware::{AfterOutcome, BatchToolOutput, BeforeOutcome, ToolMiddleware};
+use crate::middleware::{AfterOutcome, BeforeOutcome, ToolMiddleware};
 use crate::provider::{ChatOptions, LlmProvider};
 use crate::request::RequestCtx;
 use crate::retry::{self, RetryClass, RetryEngine, RetryStep};
@@ -1669,7 +1669,7 @@ pub struct Agent {
     /// thresholds (5K/13K, coding-mode, etc.) are policy, NOT a kernel default —
     /// the neutral default is OFF.
     compact_threshold: Option<f32>,
-    /// 前端「上下文与压缩」5 项配置热更新共享句柄；注入后实时覆盖静态 `compact_threshold`。
+    /// 前端「上下文与压缩」6 项配置热更新共享句柄；注入后实时覆盖静态 `compact_threshold`。
     compaction_config: Option<crate::message::SharedCompactionConfig>,
     /// Optional durable writer for committed manual compactions. `None` is an
     /// explicitly ephemeral agent; session-bound production assembly injects one.
@@ -2029,7 +2029,7 @@ impl RunningAgent {
         est.min(u32::MAX as u64) as u32
     }
 
-    /// 读取当前生效的 5 项「上下文与压缩」运行期配置（有热更新句柄时实时读取）。
+    /// 读取当前生效的 6 项「上下文与压缩」运行期配置（有热更新句柄时实时读取）。
     fn effective_compaction_config(
         &self,
     ) -> Option<crate::message::ContextCompactionRuntimeConfig> {
@@ -6745,15 +6745,7 @@ impl RunningAgent {
                 ToolCallOutcome,
             > = std::collections::HashMap::new();
             // Phase ③-A：先逐个执行单工具 `mw.after` 链与单条硬顶，保留批量元信息。
-            struct PendingBatchMeta {
-                plan_idx: usize,
-                effective_cwd: Option<std::path::PathBuf>,
-                post_block: Option<String>,
-            }
-            let mut batch_metas: Vec<PendingBatchMeta> = Vec::with_capacity(plans.len());
-            let mut batch_outputs: Vec<BatchToolOutput> = Vec::with_capacity(plans.len());
-            for (plan_idx, (plan, result_slot)) in plans.iter().zip(results.iter_mut()).enumerate()
-            {
+            for (plan, result_slot) in plans.iter().zip(results.iter_mut()) {
                 let Some(ExecutedCallResult {
                     mut result,
                     effective_cwd,
@@ -6779,29 +6771,6 @@ impl RunningAgent {
                 if !tool_opted_out {
                     cap_tool_result(&mut result, self.max_tool_result_bytes);
                 }
-                batch_metas.push(PendingBatchMeta {
-                    plan_idx,
-                    effective_cwd,
-                    post_block,
-                });
-                batch_outputs.push(BatchToolOutput {
-                    result,
-                    tool: executed_tool,
-                });
-            }
-            // Phase ③-B：单批次跨工具聚合预算治理（例如并发工具总输出超限时按降序折叠大结果）。
-            if !batch_outputs.is_empty() {
-                for mw in &self.middlewares {
-                    mw.after_batch(&mut batch_outputs).await;
-                }
-            }
-            // Phase ③-C：将最终结果一致落入指纹、事件流与持久对话历史。
-            for (meta, BatchToolOutput { mut result, .. }) in
-                batch_metas.into_iter().zip(batch_outputs.into_iter())
-            {
-                let plan = &plans[meta.plan_idx];
-                let effective_cwd = meta.effective_cwd;
-                let post_block = meta.post_block;
 
                 // Build the fingerprint from what ACTUALLY executed and what the
                 // model will ACTUALLY see: middleware-final args, execution-time
@@ -7420,7 +7389,7 @@ impl AgentBuilder {
         self.compact_threshold = Some(frac);
         self
     }
-    /// 注入前端「上下文与压缩」5 项配置热更新共享句柄，使存活会话实时响应前端保存。
+    /// 注入前端「上下文与压缩」6 项配置热更新共享句柄，使存活会话实时响应前端保存。
     pub fn compaction_config(mut self, config: crate::message::SharedCompactionConfig) -> Self {
         self.compaction_config = Some(config);
         self

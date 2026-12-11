@@ -2161,7 +2161,9 @@ export function mockApiPlugin(): Plugin {
                 next.compact_threshold = Math.min(0.95, Math.max(0.5, Number(body.compact_threshold.toFixed(2))));
               }
               if (typeof body?.precompact_lead_tokens === 'number' && Number.isFinite(body.precompact_lead_tokens)) {
-                next.precompact_lead_tokens = Math.min(200_000, Math.max(5_000, Math.round(body.precompact_lead_tokens)));
+                const roundedLead = Math.round(body.precompact_lead_tokens);
+                next.precompact_lead_tokens =
+                  roundedLead <= 0 ? 0 : Math.min(200_000, Math.max(5_000, roundedLead));
               }
               if (
                 typeof body?.precompact_max_threshold === 'number' &&

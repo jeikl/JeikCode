@@ -54,7 +54,7 @@ long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test
   - 提示词注入真实解析的 `{user_home}` 与 `{jeikcode_data_dir}`；
   - `HARD_SKIP_DIRS`（`.git`、`.jeikcode`、`.jeik`、`.claude`）冲突 0ms 纠偏至 `path`；工作区外禁止 `load_deep`，工作区内嵌套忽略扫描限 `500ms / 5,000 目录`；遍历接入 `cancel` 中断与 `MAX_WALK_ENTRIES`（工作区内 `100,000` / 外 `50,000`）硬顶；
   - 对 Windows / macOS / Linux 精确匹配的 OS 级巨型根（如 `C:\Users`、`/`、`$HOME`，跳过 `working_dir`）的无界深递归 `**` / 递归 `grep`，1ms 软降级返回第一层子目录清单（最多 30 个），兄弟项目目录与 `$TMPDIR` / `~/Downloads` 等子目录 100% 放行。
-- `read` 单页默认窗口：本地源码 **`900 行 / 50 KiB`**，`artifact://` 回读 **`250 行 / 24 KiB`**（优先使用 `keyword` 查询）。
+- `read` 单页默认窗口：本地源码在 `>= 256K` 窗口封顶 **`900 行 / 50 KiB`**，`< 256K` 小窗随有效输入预算连续缩放在 **`500～850 行 / 28～46 KiB`**；`artifact://` 回读固定 **`250 行 / 24 KiB`**（优先使用 `keyword` 查询）。
 
 ---
 
@@ -84,11 +84,10 @@ idle_ttl_secs = 600         # scope="session" 的 MCP 进程闲置回收超时�
 
 ```toml
 [tools.tool_output]
-# 旧版 max_bytes / terminal_max_bytes 配置已由新版按模型上下文窗口 4 档动态压缩机制取代，不再从 config.toml 读取：
-#   <= 64K:       通用 16 KiB / 终端 16 KiB / 单批并发软预算 48 KiB
-#   (64K, 256K]:  通用 24 KiB / 终端 20 KiB / 单批并发软预算 72 KiB
-#   (256K, 500K]: 通用 32 KiB / 终端 20 KiB / 单批并发软预算 96 KiB
-#   > 500K:       通用 40 KiB / 终端 20 KiB / 单批并发软预算 128 KiB
+# 旧版 max_bytes / terminal_max_bytes 配置已由按模型有效输入预算自适应的动态预算取代，不再从 config.toml 读取：
+#   通用 L0 折叠线：以 256K（W = 236K）为 26 KiB 基准，按 (W / 236K)^0.35 连续缩放在 16～42 KiB
+#   read 本地源码单页：>= 256K 封顶 900 行 / 50 KiB；< 256K 小窗按 (W / 236K)^0.28 连续缩放在 500～850 行 / 28～46 KiB
+#   bash 终端与 grep 目录直通线：保持保守双档（<= 64K 为 16 KiB，其余 20 KiB），已移除单批并发软预算
 # max_bytes = 65536             # 已废弃：不再从 config.toml 读取
 # terminal_max_bytes = 24576    # 已废弃：不再从 config.toml 读取
 no_fold_tools = [               # 白名单工具列表：输出直接原样返回，绝不折叠
@@ -97,7 +96,7 @@ no_fold_tools = [               # 白名单工具列表：输出直接原样返�
 ]
 ```
 
-- 采用懒落盘：仅当语义去噪确实缩减输出、单条超限折叠、单批并发超软预算折叠或 Tier-1/1.5 历史存根淘汰时才写入 `ArtifactStore`。
+- 采用懒落盘：仅当语义去噪确实缩减输出、单条超限折叠或 Tier-1/1.5 历史存根淘汰时才写入 `ArtifactStore`。
 - 预览保留：成功态保留头 `2 KiB` + 尾 `4 KiB`；失败态保留头 `2 KiB` + 尾 `6 KiB` 以完整保留报错堆栈。
 - 豁免工具（`no_fold_tools` 名单 + 工具自带 `never_truncate_result()`）完全跳过压缩。
 - 如需临时调试覆盖，可使用环境变量：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`。

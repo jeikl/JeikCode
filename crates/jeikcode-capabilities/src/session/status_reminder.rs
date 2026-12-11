@@ -1,9 +1,9 @@
 //! `StatusReminderHook` — a per-turn `<system-reminder>` tail carrying live runtime status
-//! (date + round budget) so the model can pace itself and resolve relative dates ("yesterday")
-//! into concrete `after`/`before` for [`recall`](super::recall). This is the **sole**
-//! model-facing calendar date (the persona no longer freezes a duplicate `Today's date`).
-//! Deliberately DATE-only (no wall-clock time) and with NO context-usage gauge — context
-//! pressure is handled silently by auto-compaction, never pushed to the model (see `render`).
+//! (local timestamp to seconds + round budget) so the model can pace itself and resolve
+//! relative dates ("yesterday") into concrete `after`/`before` for [`recall`](super::recall).
+//! This is the **sole** model-facing calendar clock (the persona no longer freezes a duplicate
+//! `Today's date`), with NO context-usage gauge — context pressure is handled silently by
+//! auto-compaction, never pushed to the model (see `render`).
 //!
 //! Cache-safety: appended once per user turn in [`LifecycleHooks::turn_start`] to the
 //! **BOTTOM of the current real user message**. This keeps one wire-level user block,
@@ -31,6 +31,16 @@ use crate::tools::bash_runtime::{
 };
 
 pub const SESSION_ID_PREFIX: &str = "Current session ID: ";
+
+/// 格式化当前本地时间行（精确到秒并保留 `Current date:` 前缀以兼容历史解析与缓存边界）。
+fn format_current_date_line(now: DateTime<Local>) -> String {
+    format!(
+        "Current date: {} ({}, {})",
+        now.format("%Y-%m-%d %H:%M:%S"),
+        now.format("%a"),
+        now.format("%:z")
+    )
+}
 
 /// 构建单次注入的会话 ID 提示行，严格约束仅在排查配置目录会话文件或传递工具/技能参数时才读取磁盘会话。
 fn format_session_id_line(session_id: &str) -> String {
@@ -131,14 +141,7 @@ impl StatusReminderHook {
 
     fn render_with_runtime(&self, now: DateTime<Local>, ctx: &TurnCtx) -> String {
         let mut lines = Vec::with_capacity(2);
-        // Date + weekday only — NO wall-clock time. The minute-level clock made chatty weak
-        // models (e.g. deepseek-v4-flash) editorialize about the hour ("要休息了吗？快 1 点了")
-        // instead of working, and relative-date resolution for `recall` needs only the date.
-        lines.push(format!(
-            "Current date: {} ({})",
-            now.format("%Y-%m-%d"),
-            now.format("%a")
-        ));
+        lines.push(format_current_date_line(now));
         // NO context-window usage line. Pushing a running "X / Y tokens used (Z%)" gauge to the
         // model is a net negative: weak models (deepseek-v4-flash) read it as "almost full" and
         // either rush to a FALSE completion or start reminding the USER to compact — the exact
@@ -174,11 +177,7 @@ impl StatusReminderHook {
     /// session long-bash list only when that overlay has entries. Never a second
     /// `<system-reminder>` wrap.
     fn date_and_session_keywords(&self, now: DateTime<Local>, session_id: Option<&str>) -> String {
-        let mut lines = vec![format!(
-            "Current date: {} ({})",
-            now.format("%Y-%m-%d"),
-            now.format("%a")
-        )];
+        let mut lines = vec![format_current_date_line(now)];
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
             lines.push(String::new());
             lines.push(format_session_id_line(sid));
@@ -404,15 +403,13 @@ mod tests {
             s.starts_with("<system-reminder>") && s.ends_with("</system-reminder>"),
             "must be wrapped so the model knows it's injected: {s}"
         );
-        // Date + weekday only (no wall-clock HH:MM): the minute-level time made chatty weak
-        // models (deepseek-v4-flash) editorialize ("要休息了吗？快 1 点了"), and relative-date
-        // resolution for `recall` needs only the date.
-        assert!(s.contains("Current date: 2026-06-15 (Mon)"), "{s}");
         assert!(
-            !s.contains("local time"),
-            "must not carry wall-clock time: {s}"
+            s.contains(&format!(
+                "Current date: 2026-06-15 17:34:00 (Mon, {})",
+                dt.format("%:z")
+            )),
+            "{s}"
         );
-        assert!(!s.contains("17:34"), "must not carry wall-clock time: {s}");
         // NO context-usage gauge is pushed to the model, even when the window IS known —
         // pressure is handled silently by auto-compaction (matches codex/opencode).
         assert!(
@@ -469,7 +466,10 @@ mod tests {
             "date and long-bash list must share one reminder: {s}"
         );
         assert!(
-            s.contains("Current date: 2026-06-15 (Mon)"),
+            s.contains(&format!(
+                "Current date: 2026-06-15 09:00:00 (Mon, {})",
+                dt.format("%:z")
+            )),
             "date stays in the same reminder: {s}"
         );
         assert!(

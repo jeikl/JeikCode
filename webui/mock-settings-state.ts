@@ -327,7 +327,7 @@ export class MockSettingsStore {
   contextSettings = {
     compaction_strategy: 'precompute' as 'precompute' | 'legacy',
     compact_threshold: 0.88,
-    precompact_lead_tokens: 45_000,
+    precompact_lead_tokens: 0,
     precompact_max_threshold: 0.95,
     precompact_max_wait_secs: 10,
     fresh_keep_ratio: 0.25,

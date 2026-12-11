@@ -84,13 +84,13 @@ pub struct CodingConfig {
     #[serde(default = "default_compact_threshold")]
     pub compact_threshold: f64,
     /// Optional fixed token ceiling for auto-compaction (legacy TOML compatibility only;
-    /// runtime watermarks follow the 5 frontend Context & Compact fields as single source of truth).
+    /// runtime watermarks follow the 6 frontend Context & Compact fields as single source of truth).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_max_tokens: Option<u32>,
     /// 上下文压缩策略：`precompute`（预压缩，默认）或 `legacy`（传统同步压缩）。
     #[serde(default)]
     pub compaction_strategy: CompactionStrategyMode,
-    /// 预压缩提前量（单位 Token，默认 45_000，推荐 35K～65K，仅 `precompute` 生效）。
+    /// 预压缩提前量（单位 Token；`0` 表示自动按模型窗口动态推算且封顶 48K，非 `0` 可自定义 `5K～200K`，仅 `precompute` 生效）。
     #[serde(default = "default_precompact_lead_tokens")]
     pub precompact_lead_tokens: u32,
     /// 预压缩期间的最大压缩水位（默认 0.95，范围 `[compact_threshold, 0.99]`，仅 `precompute` 生效）。
@@ -161,9 +161,12 @@ impl ContextCompactionSettings {
         } else {
             DEFAULT_COMPACT_THRESHOLD
         };
-        let precompact_lead_tokens = self
-            .precompact_lead_tokens
-            .clamp(MIN_PRECOMPACT_LEAD_TOKENS, MAX_PRECOMPACT_LEAD_TOKENS);
+        let precompact_lead_tokens = if self.precompact_lead_tokens == 0 {
+            0
+        } else {
+            self.precompact_lead_tokens
+                .clamp(MIN_PRECOMPACT_LEAD_TOKENS, MAX_PRECOMPACT_LEAD_TOKENS)
+        };
         let raw_max = if self.precompact_max_threshold.is_finite() {
             round2(self.precompact_max_threshold)
         } else {
@@ -593,7 +596,7 @@ pub const MIN_COMPACT_THRESHOLD: f64 = 0.1;
 pub const MIN_UI_COMPACT_THRESHOLD: f64 = 0.50;
 pub const MAX_UI_COMPACT_THRESHOLD: f64 = 0.95;
 pub const MIN_COMPACT_MAX_TOKENS: u32 = 8_000;
-pub const DEFAULT_PRECOMPACT_LEAD_TOKENS: u32 = 45_000;
+pub const DEFAULT_PRECOMPACT_LEAD_TOKENS: u32 = 0;
 pub const MIN_PRECOMPACT_LEAD_TOKENS: u32 = 5_000;
 pub const MAX_PRECOMPACT_LEAD_TOKENS: u32 = 200_000;
 pub const DEFAULT_PRECOMPACT_MAX_THRESHOLD: f64 = 0.95;
@@ -4335,6 +4338,24 @@ context_window = 131072
         assert_eq!(clamped.compaction_strategy, CompactionStrategyMode::Legacy);
         assert!((clamped.compact_threshold - 0.50).abs() < 1e-6);
         assert_eq!(clamped.precompact_lead_tokens, MAX_PRECOMPACT_LEAD_TOKENS);
+        assert_eq!(
+            ContextCompactionSettings {
+                precompact_lead_tokens: 0,
+                ..Default::default()
+            }
+            .normalized()
+            .precompact_lead_tokens,
+            0
+        );
+        assert_eq!(
+            ContextCompactionSettings {
+                precompact_lead_tokens: 1,
+                ..Default::default()
+            }
+            .normalized()
+            .precompact_lead_tokens,
+            MIN_PRECOMPACT_LEAD_TOKENS
+        );
         // max_threshold 不得低于 compact_threshold
         assert!((clamped.precompact_max_threshold - 0.50).abs() < 1e-6);
         assert_eq!(
