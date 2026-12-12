@@ -8620,22 +8620,70 @@ html[data-keyboard-open] .chat-landing {
 .notify-item {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 .notify-session {
-  align-self: flex-end;
-  max-width: 100%;
-  border: 0;
-  background: transparent;
-  color: var(--app-foreground);
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(100%, 340px);
+  padding: 5px 10px 5px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--app-brand-accent, #3b82f6) 42%, var(--app-menu-border));
+  background: color-mix(in srgb, var(--app-menu-background) 88%, var(--app-brand-accent, #3b82f6) 12%);
+  color: var(--app-primary-foreground, #f5f5f5);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   font: inherit;
   font-size: 12px;
-  opacity: 0.8;
-  text-align: right;
+  font-weight: 600;
+  line-height: 1.25;
+  text-align: left;
   cursor: pointer;
-  padding: 0 4px;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
 }
-.notify-session:hover { opacity: 1; text-decoration: underline; }
+.notify-session-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--app-brand-accent, #3b82f6);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--app-brand-accent, #3b82f6) 28%, transparent);
+}
+.notify-session-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.notify-session-arrow {
+  flex-shrink: 0;
+  font-size: 11px;
+  opacity: 0.72;
+  transition: transform 0.14s ease, opacity 0.14s ease;
+}
+.notify-session:hover {
+  border-color: var(--app-brand-accent, #3b82f6);
+  background: color-mix(in srgb, var(--app-menu-background) 80%, var(--app-brand-accent, #3b82f6) 20%);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+}
+.notify-session:hover .notify-session-arrow {
+  opacity: 1;
+  transform: translate(1px, -1px);
+}
+:root[data-theme='light'] .notify-session {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: color-mix(in srgb, var(--app-brand-accent, #2563eb) 36%, #cbd5e1);
+  color: #0f172a;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+}
+:root[data-theme='light'] .notify-session:hover {
+  background: #ffffff;
+  border-color: var(--app-brand-accent, #2563eb);
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
+}
 .notify-card .modal-card {
   width: 100%;
   max-height: 360px;
@@ -8868,6 +8916,12 @@ html[data-keyboard-open] .chat-landing {
   .notify-dock .notify-card .modal-body {
     max-height: 26dvh !important;
     overflow-y: auto !important;
+  }
+  .notify-session {
+    max-width: 100%;
+  }
+  .permission-header.is-draggable {
+    cursor: default;
   }
 }
 
@@ -17504,6 +17558,29 @@ select option {
   max-height: 80vh;
   overflow-y: auto;
   box-shadow: 0 16px 44px rgba(0, 0, 0, 0.35);
+}
+
+.permission-header.is-draggable {
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.permission-header.is-draggable.is-dragging {
+  cursor: grabbing;
+}
+.card-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--app-secondary-foreground);
+  opacity: 0.45;
+  margin-right: 2px;
+  transition: opacity 0.12s ease;
+}
+.permission-header.is-draggable:hover .card-drag-grip,
+.permission-header.is-draggable.is-dragging .card-drag-grip {
+  opacity: 0.85;
 }
 
 /* Drag grip for the bottom-right notification dock (repositions the whole stack). */
