@@ -785,6 +785,7 @@ export const fr: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': 'Toujours demander',
   'settings.startupTitle': 'Démarrage et fenêtre',
   'settings.autostartLabel': 'Lancer à la connexion',
+  'settings.autostartErrorPrefix': 'Échec de la configuration du démarrage automatique : ',
   'settings.hideTaskbarIconLabel': 'Masquer l’icône de la barre des tâches',
   'settings.shortcutTitle': 'Raccourci global',
   'settings.shortcutRecord': 'Cliquer pour enregistrer un raccourci',

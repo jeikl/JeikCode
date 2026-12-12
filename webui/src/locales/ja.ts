@@ -785,6 +785,7 @@ export const ja: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': '毎回確認',
   'settings.startupTitle': '起動とウィンドウ',
   'settings.autostartLabel': 'ログイン時に自動起動',
+  'settings.autostartErrorPrefix': '自動起動の適用に失敗しました：',
   'settings.hideTaskbarIconLabel': 'タスクバーのアイコンを非表示',
   'settings.shortcutTitle': 'グローバルショートカット',
   'settings.shortcutRecord': 'クリックしてショートカットを記録',

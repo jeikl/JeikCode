@@ -785,6 +785,7 @@ export const ru: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': 'Спрашивать каждый раз',
   'settings.startupTitle': 'Запуск и окно',
   'settings.autostartLabel': 'Запускать при входе',
+  'settings.autostartErrorPrefix': 'Не удалось применить автозапуск: ',
   'settings.hideTaskbarIconLabel': 'Скрыть значок на панели задач',
   'settings.shortcutTitle': 'Глобальное сочетание',
   'settings.shortcutRecord': 'Нажмите, чтобы записать сочетание',

@@ -785,6 +785,7 @@ export const ko: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': '매번 묻기',
   'settings.startupTitle': '시작 및 창',
   'settings.autostartLabel': '로그인 시 자동 시작',
+  'settings.autostartErrorPrefix': '자동 시작 적용 실패: ',
   'settings.hideTaskbarIconLabel': '작업 표시줄 아이콘 숨기기',
   'settings.shortcutTitle': '전역 단축키',
   'settings.shortcutRecord': '클릭하여 단축키 기록',

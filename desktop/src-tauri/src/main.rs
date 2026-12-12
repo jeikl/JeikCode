@@ -642,14 +642,8 @@ fn desktop_settings_path() -> PathBuf {
     jeikcode_dir().join("desktop-settings.json")
 }
 
-/// Persist ONE field without clobbering the rest of `desktop-settings.json`.
-///
-/// The daemon owns `agent_mode_policy` / `agent_global_mode` in the same file.
-/// The old native handler rewrote the whole document with only `close_action`,
-/// so choosing "remember my choice" on the close prompt silently erased the
-/// global Agent mode policy — the setting then snapped back after a refresh or
-/// restart. Read-modify-write keeps native and daemon writers convergent.
-fn save_close_action(action: &str) {
+/// 以读-改-写方式原子更新 `desktop-settings.json` 指定字段，避免覆盖 daemon 或其他写者持有的字段。
+fn patch_desktop_settings(mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
     let path = desktop_settings_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -659,10 +653,7 @@ fn save_close_action(action: &str) {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
-    root.insert(
-        "close_action".to_string(),
-        serde_json::Value::String(action.to_string()),
-    );
+    mutate(&mut root);
     let body = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .unwrap_or_else(|_| "{}".to_string());
     // Atomic replace so the daemon never reads a half-written document.
@@ -670,6 +661,22 @@ fn save_close_action(action: &str) {
     if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+/// Persist ONE field without clobbering the rest of `desktop-settings.json`.
+///
+/// The daemon owns `agent_mode_policy` / `agent_global_mode` in the same file.
+/// The old native handler rewrote the whole document with only `close_action`,
+/// so choosing "remember my choice" on the close prompt silently erased the
+/// global Agent mode policy — the setting then snapped back after a refresh or
+/// restart. Read-modify-write keeps native and daemon writers convergent.
+fn save_close_action(action: &str) {
+    patch_desktop_settings(|root| {
+        root.insert(
+            "close_action".to_string(),
+            serde_json::Value::String(action.to_string()),
+        );
+    });
 }
 
 fn load_close_action() -> String {
@@ -926,32 +933,28 @@ fn apply_autostart_windows_registry(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_autostart(app: &tauri::AppHandle, enabled: bool) {
+fn apply_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let _ = app;
-        let result = std::env::current_exe()
-            .map_err(|error| format!("current_exe failed: {error}"))
-            .and_then(|exe| {
-                windows_autostart::apply(enabled, &exe, apply_autostart_windows_registry)
-            });
-        if let Err(error) = result {
-            eprintln!("[desktop] autostart apply failed: {error}");
-        }
+        let exe =
+            std::env::current_exe().map_err(|error| format!("current_exe failed: {error}"))?;
+        windows_autostart::apply(enabled, &exe, apply_autostart_windows_registry)
     }
     #[cfg(not(target_os = "windows"))]
     {
         let autolaunch = app.autolaunch();
         let current = autolaunch.is_enabled().unwrap_or(false);
-        let result = if enabled && !current {
-            autolaunch.enable()
+        if enabled && !current {
+            autolaunch
+                .enable()
+                .map_err(|error| format!("autolaunch enable failed: {error}"))
         } else if !enabled && current {
-            autolaunch.disable()
+            autolaunch
+                .disable()
+                .map_err(|error| format!("autolaunch disable failed: {error}"))
         } else {
             Ok(())
-        };
-        if let Err(error) = result {
-            eprintln!("[desktop] autostart apply failed: {error}");
         }
     }
 }
@@ -978,8 +981,10 @@ fn apply_toggle_shortcut(app: &tauri::AppHandle, accelerator: &str) {
 }
 
 /// Poll the shared settings file (saved by ANY WebUI instance via the daemon)
-/// and apply OS-level changes on the UI thread. One-second cadence, one small
-/// file — no busy loop and no cross-instance event plumbing needed.
+/// and apply OS-level changes. Autostart on Windows spawns `schtasks.exe`, so it
+/// executes on this background thread instead of blocking the WebView2 UI thread;
+/// failures revert `autostart` and record `autostart_error` so System Settings
+/// never reports a false success.
 fn watch_desktop_shell_settings(app: tauri::AppHandle, mut applied: ShellSettings) {
     std::thread::spawn(move || {
         let path = desktop_settings_path();
@@ -998,7 +1003,7 @@ fn watch_desktop_shell_settings(app: tauri::AppHandle, mut applied: ShellSetting
                 continue;
             }
             last = current;
-            let Some(settings) = load_shell_settings_opt() else {
+            let Some(mut settings) = load_shell_settings_opt() else {
                 // Transient read/parse failure: keep the last applied snapshot.
                 continue;
             };
@@ -1006,23 +1011,71 @@ fn watch_desktop_shell_settings(app: tauri::AppHandle, mut applied: ShellSetting
                 continue;
             }
             let previous = applied.clone();
-            applied = settings.clone();
-            let handle = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                if settings.autostart != previous.autostart {
-                    apply_autostart(&handle, settings.autostart);
-                }
-                if settings.toggle_shortcut != previous.toggle_shortcut {
-                    apply_toggle_shortcut(&handle, &settings.toggle_shortcut);
-                }
-                if settings.hide_taskbar_icon != previous.hide_taskbar_icon {
-                    if let Some(window) = handle.get_webview_window("main") {
-                        if let Err(error) = window.set_skip_taskbar(settings.hide_taskbar_icon) {
-                            eprintln!("[desktop] skip taskbar update failed: {error}");
-                        }
+            if settings.autostart != previous.autostart {
+                #[cfg(target_os = "windows")]
+                let autostart_res = apply_autostart(&app, settings.autostart);
+                #[cfg(not(target_os = "windows"))]
+                let autostart_res = {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    let handle = app.clone();
+                    let next_enabled = settings.autostart;
+                    if app
+                        .run_on_main_thread(move || {
+                            let _ = tx.send(apply_autostart(&handle, next_enabled));
+                        })
+                        .is_err()
+                    {
+                        Err("failed to dispatch autostart on main thread".to_string())
+                    } else {
+                        rx.recv()
+                            .unwrap_or_else(|e| Err(format!("autostart channel failed: {e}")))
+                    }
+                };
+                match autostart_res {
+                    Ok(()) => {
+                        patch_desktop_settings(|root| {
+                            root.remove("autostart_error");
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!("[desktop] autostart apply failed: {error}");
+                        patch_desktop_settings(|root| {
+                            root.insert(
+                                "autostart".to_string(),
+                                serde_json::Value::Bool(previous.autostart),
+                            );
+                            root.insert(
+                                "autostart_error".to_string(),
+                                serde_json::Value::String(error),
+                            );
+                        });
+                        settings.autostart = previous.autostart;
                     }
                 }
-            });
+                // 更新 mtime，防止本次写回 `autostart_error` 或回滚标志被下一轮轮询重复触发。
+                last = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok();
+            }
+            applied = settings.clone();
+            if settings.toggle_shortcut != previous.toggle_shortcut
+                || settings.hide_taskbar_icon != previous.hide_taskbar_icon
+            {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if settings.toggle_shortcut != previous.toggle_shortcut {
+                        apply_toggle_shortcut(&handle, &settings.toggle_shortcut);
+                    }
+                    if settings.hide_taskbar_icon != previous.hide_taskbar_icon {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            if let Err(error) = window.set_skip_taskbar(settings.hide_taskbar_icon)
+                            {
+                                eprintln!("[desktop] skip taskbar update failed: {error}");
+                            }
+                        }
+                    }
+                });
+            }
         }
     });
 }
@@ -1223,7 +1276,22 @@ fn main() {
                 }
             });
             setup_system_tray(app).expect("初始化系统托盘图标失败");
-            apply_autostart(app.handle(), settings.autostart);
+            match apply_autostart(app.handle(), settings.autostart) {
+                Ok(()) => {
+                    patch_desktop_settings(|root| {
+                        root.remove("autostart_error");
+                    });
+                }
+                Err(error) => {
+                    eprintln!("[desktop] autostart apply failed: {error}");
+                    patch_desktop_settings(|root| {
+                        root.insert(
+                            "autostart_error".to_string(),
+                            serde_json::Value::String(error),
+                        );
+                    });
+                }
+            }
             apply_toggle_shortcut(app.handle(), &settings.toggle_shortcut);
             watch_desktop_shell_settings(app.handle().clone(), settings);
 
