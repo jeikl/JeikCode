@@ -421,5 +421,46 @@ test('serverClock calibration and promoted_steer isSteer penetration keep cross-
   }
 });
 
+test('resolveDoneTurnElapsedMs trusts authoritative server duration over raw wall clock', () => {
+  assert.equal(
+    resolveDoneTurnElapsedMs({
+      isLastInTurn: true,
+      isTailNonSystem: false,
+      busy: false,
+      userTs: 1_000,
+      endTs: 68_000,
+      elapsedMs: 7_000,
+      elapsedAuthoritative: true,
+    }),
+    7_000,
+  );
+  // Without authoritative flag, falls back to legacy wall-clock max behavior.
+  assert.equal(
+    resolveDoneTurnElapsedMs({
+      isLastInTurn: true,
+      isTailNonSystem: false,
+      busy: false,
+      userTs: 1_000,
+      endTs: 68_000,
+      elapsedMs: 7_000,
+    }),
+    67_000,
+  );
+});
+
+test('stampLastAssistantElapsed authoritative overwrites larger local estimate', () => {
+  const msgs = [
+    { role: 'user' as const, ts: 1_000 },
+    { role: 'assistant' as const, ts: 68_000, elapsedMs: 67_000 },
+  ];
+  const next = stampLastAssistantElapsed(msgs, 7_000, 68_000, {
+    overwrite: true,
+    authoritative: true,
+  });
+  assert.equal(next[1]!.elapsedMs, 7_000);
+  assert.equal(next[1]!.elapsedAuthoritative, true);
+});
+
+
 
 

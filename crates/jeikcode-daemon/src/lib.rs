@@ -7412,6 +7412,10 @@ pub struct MessageInfo {
     /// span) so refresh / session switch still shows the live "用时" total.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    /// True when `elapsed_ms` came from persisted server `TurnStat.duration_ms`
+    /// (already adjusted for interactive wait pauses) rather than raw wall-clock span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_authoritative: Option<bool>,
     /// Display-only runtime model-switch marker for this assistant round.
     /// Joined from `<session>.model-switches.jsonl` by message id; never part
     /// of the kernel conversation or a provider request.
@@ -7754,6 +7758,7 @@ impl MessageInfo {
             images,
             created_at: (msg.created_at_ms > 0).then_some(msg.created_at_ms),
             elapsed_ms: msg.meta.as_ref().map(|m| m.elapsed_ms).filter(|&ms| ms > 0),
+            elapsed_authoritative: None,
             switch_to: None,
             notice: notice_info_from_kernel_message(msg),
         }
@@ -10496,6 +10501,9 @@ pub(crate) fn stamp_turn_elapsed_on_last_assistants(
             };
             if let Some(total) = total {
                 messages[ai].elapsed_ms = Some(total);
+                if from_stat.is_some_and(|stat_ms| stat_ms == total) {
+                    messages[ai].elapsed_authoritative = Some(true);
+                }
             }
         }
         turn_i += stats_for_turn;
@@ -10586,6 +10594,9 @@ fn stamp_post_stop_steer_subturn(
             };
             if let Some(total) = total {
                 messages[ai].elapsed_ms = Some(total);
+                if from_stat.is_some_and(|stat_ms| stat_ms == total) {
+                    messages[ai].elapsed_authoritative = Some(true);
+                }
             }
         }
         start = j;
@@ -11680,6 +11691,7 @@ fn display_record_to_message_info(
         images,
         created_at: record.created_at,
         elapsed_ms: record.elapsed_ms,
+        elapsed_authoritative: None,
         notice,
     }
 }
@@ -24173,6 +24185,18 @@ async fn chat_runtime(
     } else {
         "idle"
     };
+    let paused_since_ms = if running {
+        meta.as_ref().and_then(|entry| entry.paused_since_ms)
+    } else {
+        None
+    };
+    let accumulated_paused_ms = if running {
+        meta.as_ref()
+            .map(|entry| entry.accumulated_paused_ms)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     Json(serde_json::json!({
         "running": running,
         "server_ts": u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0),
@@ -24184,6 +24208,8 @@ async fn chat_runtime(
         "revision": execution_revision,
         "started_at": chat_started_at,
         "compaction_started_at": compaction_phase_started_at,
+        "paused_since_ms": paused_since_ms,
+        "accumulated_paused_ms": accumulated_paused_ms,
         "turn_id": turn_id,
         "loop": {
             "active": controller.loop_active,
@@ -24578,7 +24604,14 @@ async fn chat_permission(
             // browser request that never settles, and the card's buttons stay
             // disabled with no way back.
             return match tokio::time::timeout(PERMISSION_ACK_WAIT, accepted).await {
-                Ok(Ok(())) => Json(serde_json::json!({ "success": true })),
+                Ok(Ok(())) => {
+                    jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                        .set_activity(
+                            &canonical_session_id,
+                            jeikcode_coding::session_runtime_registry::RuntimeActivity::Running,
+                        );
+                    Json(serde_json::json!({ "success": true }))
+                }
                 Ok(Err(_)) => Json(serde_json::json!({
                     "success": false,
                     "expired": true,
@@ -24672,6 +24705,12 @@ async fn chat_user_input(
     let accepted = state
         .pending_user_inputs
         .deliver(&req.session_id, request_id, value);
+    if accepted {
+        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global().set_activity(
+            &req.session_id,
+            jeikcode_coding::session_runtime_registry::RuntimeActivity::Running,
+        );
+    }
     Json(serde_json::json!({ "accepted": accepted })).into_response()
 }
 

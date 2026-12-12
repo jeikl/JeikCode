@@ -1930,6 +1930,8 @@ export interface SessionMessage {
   /** Whole user-turn wall-clock duration in ms (user send → final answer).
    *  Survives refresh / session switch. Not a single LLM round. */
   elapsed_ms?: number;
+  /** True when `elapsed_ms` came from persisted server TurnStat (already pause-adjusted). */
+  elapsed_authoritative?: boolean;
   /** Display-only `Switch to <model>` marker for this assistant round. */
   switch_to?: string;
   /** v5 结构化显示通知元数据（事件 id / 因果锚点 / 状态与修订号）。 */

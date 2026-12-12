@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { useT } from '../../settings';
 import { formatTurnElapsed } from '../../lib/turnTimer';
+import { computeLiveTurnElapsedMs } from '../../lib/turnTimerPause';
 import { serverNowMs } from '../../lib/serverClock';
 import { ElapsedBadge } from './ElapsedBadge';
 
@@ -10,9 +11,13 @@ import { ElapsedBadge } from './ElapsedBadge';
  */
 export function LiveElapsedText({
   anchorMs,
+  pausedAtMs,
+  pausedOffsetMs = 0,
   className,
 }: {
   anchorMs: number | undefined;
+  pausedAtMs?: number | null;
+  pausedOffsetMs?: number;
   className?: string;
 }) {
   const t = useT();
@@ -20,6 +25,7 @@ export function LiveElapsedText({
 
   useEffect(() => {
     if (anchorMs == null || !Number.isFinite(anchorMs)) return;
+    if (pausedAtMs != null) return;
     setNowMs(serverNowMs());
     const id = window.setInterval(() => setNowMs(serverNowMs()), 1000);
     const snap = () => {
@@ -34,10 +40,15 @@ export function LiveElapsedText({
       document.removeEventListener('visibilitychange', snap);
       window.removeEventListener('focus', snap);
     };
-  }, [anchorMs]);
+  }, [anchorMs, pausedAtMs]);
 
   if (anchorMs == null || !Number.isFinite(anchorMs)) return null;
-  const elapsed = Math.max(0, nowMs - anchorMs);
+  const elapsed = computeLiveTurnElapsedMs({
+    anchorMs,
+    nowMs,
+    pausedAtMs,
+    pausedOffsetMs,
+  });
 
   return (
     <span class={className ? `msg-time is-live ${className}` : 'msg-time is-live'}>

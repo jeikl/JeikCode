@@ -6,10 +6,14 @@ import { LiveElapsedText } from './LiveElapsedText';
 export function StatusRow({
   mode,
   liveAnchorMs,
+  livePausedAtMs,
+  livePausedOffsetMs,
   liveElapsedMs,
 }: {
   mode: 'working' | 'compacting';
   liveAnchorMs?: number;
+  livePausedAtMs?: number | null;
+  livePausedOffsetMs?: number;
   liveElapsedMs?: number;
 }) {
   const t = useT();
@@ -20,7 +24,11 @@ export function StatusRow({
       </span>
       {liveAnchorMs != null ? (
         <span style={{ marginLeft: '8px' }}>
-          <LiveElapsedText anchorMs={liveAnchorMs} />
+          <LiveElapsedText
+            anchorMs={liveAnchorMs}
+            pausedAtMs={livePausedAtMs}
+            pausedOffsetMs={livePausedOffsetMs}
+          />
         </span>
       ) : liveElapsedMs != null ? (
         <span class="msg-time is-live" style={{ marginLeft: '8px' }}>

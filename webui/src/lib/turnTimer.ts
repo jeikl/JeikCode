@@ -90,29 +90,46 @@ export function resolveDoneTurnElapsedMs(input: {
   userTs?: number;
   endTs?: number;
   elapsedMs?: number;
+  elapsedAuthoritative?: boolean;
 }): number | undefined {
-  const { isLastInTurn, isTailNonSystem, busy, userTs, endTs, elapsedMs } = input;
+  const { isLastInTurn, isTailNonSystem, busy, userTs, endTs, elapsedMs, elapsedAuthoritative } = input;
   if (!isLastInTurn) return undefined;
   if (busy && isTailNonSystem) return undefined;
+  if (
+    elapsedAuthoritative === true &&
+    elapsedMs != null &&
+    Number.isFinite(elapsedMs) &&
+    elapsedMs >= 0
+  ) {
+    return elapsedMs;
+  }
   return turnTotalElapsedMs(userTs, endTs, elapsedMs);
 }
 
 /** Stamp `elapsedMs` (and optional completion time) onto the latest assistant
  *  message that does not already have a duration (or overwrite with cumulative duration when `opts.overwrite` is true). */
-export function stampLastAssistantElapsed<T extends { role: string; elapsedMs?: number; ts?: number }>(
+export function stampLastAssistantElapsed<
+  T extends { role: string; elapsedMs?: number; elapsedAuthoritative?: boolean; ts?: number },
+>(
   msgs: T[],
   elapsedMs: number,
   finishedAt?: number,
-  opts?: { overwrite?: boolean },
+  opts?: { overwrite?: boolean; authoritative?: boolean },
 ): T[] {
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i]!.role !== 'assistant') continue;
     const prevElapsed = msgs[i]!.elapsedMs;
     if (prevElapsed != null && !opts?.overwrite) return msgs;
     const next = msgs.slice();
+    const nextElapsed = opts?.authoritative
+      ? elapsedMs
+      : prevElapsed != null
+        ? Math.max(prevElapsed, elapsedMs)
+        : elapsedMs;
     next[i] = {
       ...msgs[i]!,
-      elapsedMs: prevElapsed != null ? Math.max(prevElapsed, elapsedMs) : elapsedMs,
+      elapsedMs: nextElapsed,
+      ...(opts?.authoritative ? { elapsedAuthoritative: true } : {}),
       ts: finishedAt ?? Date.now(),
     };
     return next;

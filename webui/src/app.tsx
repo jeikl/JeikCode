@@ -2145,6 +2145,7 @@ export function App() {
             projects={sidebarProjectsList}
             onSelectSession={handleSelectSession}
             onPermission={setPending}
+            hasPendingPermission={Boolean(pending && (!sessionId || pending.session_id === sessionId))}
             onPermissionResolved={(callId) =>
               setPending((cur: any) =>
                 callId === null ? null : resolvePendingAfterDecision(cur, callId),

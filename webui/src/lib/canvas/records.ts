@@ -47,6 +47,8 @@ export interface CanvasRecord {
   pendingInput?: boolean;
   /** Wall-clock duration of this assistant turn (ms). */
   elapsedMs?: number;
+  /** True when `elapsedMs` came from persisted server TurnStat (pause-adjusted). */
+  elapsedAuthoritative?: boolean;
   /** Absolute index in the persisted raw transcript（= 磁盘行的 seq）。 */
   sourceIndex?: number;
   /** `sourceIndex` 的来源：只有磁盘/服务端映射出的下标是权威排序坐标；

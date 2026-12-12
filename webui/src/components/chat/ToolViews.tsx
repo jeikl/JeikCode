@@ -132,10 +132,17 @@ function formatToolSeconds(ms: number | null | undefined): string {
   return `${m}m ${Math.round(s % 60)}s`;
 }
 
+function isWaitingUserInputTool(tool: ToolRow): boolean {
+  if (tool.status !== 'pending') return false;
+  const lower = tool.name.toLowerCase();
+  return lower === 'request_user_input' || lower === 'ask_user_question';
+}
+
 export function ToolStatusTime({ tool }: { tool: ToolRow }) {
   const t = useT();
+  const waitingInteractive = tool.status === 'waiting_approval' || isWaitingUserInputTool(tool);
   const running =
-    tool.status === 'pending' && tool.duration_ms == null && tool.started_at != null;
+    !waitingInteractive && tool.status === 'pending' && tool.duration_ms == null && tool.started_at != null;
   const [nowMs, setNowMs] = useState(() => serverNowMs());
 
   useEffect(() => {
@@ -148,7 +155,7 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
   const costMs = resolveToolCostMs(tool, nowMs);
   const switchMs = tool.switch_ms;
   const showCost = costMs != null || (tool.started_at != null && tool.status !== 'pending');
-  if (!running && tool.status !== 'waiting_approval' && !showCost) return null;
+  if (!running && !waitingInteractive && !showCost) return null;
 
   // 运行中保持提示文本稳定，避免 500ms 刷新 `title` 导致原生悬浮提示反复闪烁消失。
   const title = t('tool.metricsTip', {
@@ -169,14 +176,14 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
 
   return (
     <span class={'tool-status-time ' + cls} title={title} aria-label={title}>
-      {running || tool.status === 'waiting_approval' ? (
+      {running || waitingInteractive ? (
         <ToolStatusIcon cls="pending" />
       ) : null}
       {tool.status === 'done' && <span class="tool-status-mark" aria-hidden="true">✓</span>}
       {tool.status === 'error' && <span class="tool-status-mark" aria-hidden="true">×</span>}
       {tool.status === 'incomplete' && <span class="tool-status-mark" aria-hidden="true">!</span>}
       <span class="tool-status-time-value">
-        {tool.status === 'waiting_approval' ? t('tool.waiting') : settledSeconds}
+        {waitingInteractive ? t('tool.waiting') : settledSeconds}
       </span>
     </span>
   );

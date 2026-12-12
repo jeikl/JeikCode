@@ -2895,6 +2895,8 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut cancel_pending = false;
         let mut turn_stats = RuntimeTurnStats::default();
         let mut turn_started_at: Option<std::time::Instant> = None;
+        let mut turn_paused_since: Option<std::time::Instant> = None;
+        let mut turn_paused_total = std::time::Duration::ZERO;
         let mut next_prompt_task: Option<tokio::task::JoinHandle<()>> = None;
         let mut pending_local_context = Vec::new();
         let mut next_controller_id = 0u64;
@@ -3803,6 +3805,15 @@ fn spawn_runtime_owner_with_optional_agent(
                                 }
                             }
                             if pending_requests.is_empty() {
+                                if let Some(since) = turn_paused_since.take() {
+                                    turn_paused_total =
+                                        turn_paused_total.saturating_add(since.elapsed());
+                                }
+                                if let Some(hook) =
+                                    resources.as_ref().and_then(|r| r.parts.snapshot_hook())
+                                {
+                                    hook.resume_turn_clock();
+                                }
                                 controls.state.store(
                                     runtime_phase_state(generation, RuntimePhase::InTurn),
                                     Ordering::Release,
@@ -6101,7 +6112,18 @@ fn spawn_runtime_owner_with_optional_agent(
                                     // teardown will fail it closed; never claim success for a
                                     // response that did not reach the kernel.
                                 }
+                                let was_empty = pending_requests.is_empty();
                                 pending_requests.insert(id, kind.clone());
+                                if was_empty {
+                                    if turn_paused_since.is_none() {
+                                        turn_paused_since = Some(std::time::Instant::now());
+                                    }
+                                    if let Some(hook) =
+                                        resources.as_ref().and_then(|r| r.parts.snapshot_hook())
+                                    {
+                                        hook.pause_turn_clock();
+                                    }
+                                }
                                 if kind == APPROVAL_KIND {
                                     if let Some(runtime) = resources.as_ref() {
                                         if let Some(binding) = runtime.parts.session.as_ref() {
@@ -6162,10 +6184,15 @@ fn spawn_runtime_owner_with_optional_agent(
                                     persistence_status.as_ref(),
                                     &runtime_event_tx,
                                 );
+                                if let Some(since) = turn_paused_since.take() {
+                                    turn_paused_total =
+                                        turn_paused_total.saturating_add(since.elapsed());
+                                }
                                 turn_stats.duration = turn_started_at
                                     .take()
-                                    .map(|started| started.elapsed())
+                                    .map(|started| started.elapsed().saturating_sub(turn_paused_total))
                                     .unwrap_or_default();
+                                turn_paused_total = std::time::Duration::ZERO;
                                 if let Some(error) = resources.as_ref().and_then(|runtime| {
                                     runtime.parts.take_snapshot_persistence_uncertain()
                                 }) {
@@ -6609,6 +6636,8 @@ fn spawn_runtime_owner_with_optional_agent(
                                     next_turn_id = next_turn_id.wrapping_add(1);
                                     active_turn = Some(next_turn_id);
                                     turn_stats = RuntimeTurnStats::default();
+                                    turn_paused_since = None;
+                                    turn_paused_total = std::time::Duration::ZERO;
                                 }
                                 controls.state.store(
                                     runtime_phase_state(generation, RuntimePhase::InTurn),
