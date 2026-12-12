@@ -150,7 +150,16 @@ fn build_coding_agent_from_tools(
         .working_dir(cfg.working_dir.clone())
         // Cache-friendly task-boundary stub + hard-overflow recovery ladder (stub→truncate
         // →drain+LLM-summary). The overflow path is off the normal path (typed error only).
-        .compaction(Arc::new(cfg.build_compaction_strategy(summary_provider)))
+        .compaction({
+            let mut strategy = cfg.build_compaction_strategy(summary_provider);
+            if let Some(ref shared) = cfg.shared_compaction_config {
+                strategy = strategy.with_compaction_config(Arc::clone(shared));
+            }
+            Arc::new(strategy)
+        })
+        .compaction_config(cfg.shared_compaction_config.clone().unwrap_or_else(|| {
+            Arc::new(std::sync::RwLock::new(cfg.compaction_config.normalized()))
+        }))
         .timeouts(cfg.timeouts)
         .first_token_timeout_retries(cfg.first_token_timeout_retries)
         .max_continuations(cfg.max_continuations)

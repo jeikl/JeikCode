@@ -243,6 +243,15 @@ impl IgnorePolicy {
         policy.is_sensitive(path)
     }
 
+    /// Cheap O(depth) policy load covering `policy_root`, global/project `.jeikcode`,
+    /// and any `.codegraphignore*` files along `dir`'s ancestor chain (including `dir` itself).
+    pub(crate) fn load_for_dir(policy_root: &Path, dir: &Path) -> Self {
+        let root = canonical_root(policy_root);
+        let mut policy = Self::load(&root);
+        policy.add_nested_ancestor_matchers(&dir.join("_"), &root);
+        policy
+    }
+
     fn add_nested_ancestor_matchers(&mut self, path: &Path, root: &Path) {
         let path = absolute(path, root);
         if strip_base_prefix(&path, root).is_none() {
@@ -578,30 +587,31 @@ fn nested_ignore_files(
 }
 
 fn is_nested_skip_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".jeikcode"
-            | ".jeik"
-            | ".claude"
-            | "node_modules"
-            | "target"
-            | "dist"
-            | "build"
-            | "vendor"
-            | "__pycache__"
-            | ".venv"
-            | "venv"
-            | ".next"
-            | ".cache"
-            | ".idea"
-            | ".vscode"
-    )
+    crate::tools::is_hard_skip_dir(name) || crate::tools::is_default_skip_dir(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_skip_dir_delegates_to_tools_skip_tables() {
+        for dir in [
+            ".git",
+            ".jeikcode",
+            ".jeik",
+            ".claude",
+            "node_modules",
+            "target",
+            "dist",
+            ".venv",
+            ".venv-py312",
+        ] {
+            assert!(is_nested_skip_dir(dir), "{dir} must be skipped");
+        }
+        assert!(!is_nested_skip_dir("src"));
+        assert!(!is_nested_skip_dir("crates"));
+    }
 
     #[test]
     fn project_root_rule_can_be_reopened_by_jeikcode() {

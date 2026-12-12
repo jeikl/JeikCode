@@ -300,7 +300,7 @@ export function App() {
               if (!prev || prev.id !== event.session_id) return prev;
               return {
                 ...prev,
-                ...(event.provider ? { preferred_model: event.provider } : {}),
+                ...(event.provider && !event.request_params_only ? { preferred_model: event.provider } : {}),
                 ...(event.effort
                   ? {
                       reasoning_effort: event.effort.reasoning_effort ?? null,
@@ -2145,6 +2145,7 @@ export function App() {
             projects={sidebarProjectsList}
             onSelectSession={handleSelectSession}
             onPermission={setPending}
+            hasPendingPermission={Boolean(pending && (!sessionId || pending.session_id === sessionId))}
             onPermissionResolved={(callId) =>
               setPending((cur: any) =>
                 callId === null ? null : resolvePendingAfterDecision(cur, callId),
@@ -2187,6 +2188,7 @@ export function App() {
             activeMainTabId={activeMainTabId}
             setActiveMainTabId={setActiveMainTabId}
             onOpenModelConfig={() => setSettingsSection('model')}
+            onOpenContextConfig={() => setSettingsSection('context')}
             onOpenModeSettings={() => setSettingsSection('agent_mode')}
             onLiveReview={onLiveReview}
             onBindReviewDismiss={onBindReviewDismiss}
@@ -2211,6 +2213,14 @@ export function App() {
       {settingsSection === 'model' && (
         <SystemSettingsDialog
           initialTab="models"
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
+          onClose={() => setSettingsSection(null)}
+        />
+      )}
+      {settingsSection === 'context' && (
+        <SystemSettingsDialog
+          initialTab="context"
           projects={sidebarProjectsList}
           currentCwd={cwd}
           onClose={() => setSettingsSection(null)}

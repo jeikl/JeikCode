@@ -33,6 +33,7 @@ import { applySubtaskProgress, settleSubtasksFromOutput } from '../subtasks.ts';
 import {
   appendToolOutput,
   finalizeToolsAfterTurn,
+  mergeToolRow,
   replaceToolOutput,
   settleToolRow,
   shouldAcceptNoticeUpdate,
@@ -248,6 +249,7 @@ function updateToolRow<T extends CanvasRowLike & ProjectionMessage>(
   id: string,
   update: Partial<ToolRow>,
   derive?: (tool: ToolRow) => Partial<ToolRow> | undefined,
+  opts?: { authoritative?: boolean },
 ): T[] {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const message = rows[i]!;
@@ -257,7 +259,11 @@ function updateToolRow<T extends CanvasRowLike & ProjectionMessage>(
       if (part.kind !== 'tool' || part.tool?.id !== id) return part;
       return {
         kind: 'tool' as const,
-        tool: { ...part.tool, ...update, ...(derive?.(part.tool) ?? {}) },
+        tool: mergeToolRow(
+          part.tool,
+          { ...part.tool, ...update, ...(derive?.(part.tool) ?? {}) },
+          opts,
+        ),
       };
     });
     const next = rows.slice();
@@ -287,7 +293,13 @@ function upsertToolRow<T extends CanvasRowLike & ProjectionMessage>(
       messageId,
     );
   }
-  const existing = updateToolRow(rows, tool.id, tool);
+  // A repeated start frame may carry freshly seeded pending subtasks. Merge
+  // those rows into the existing panel instead of replacing live state.
+  const existing = updateToolRow(rows, tool.id, {
+    name: tool.name,
+    args: tool.args,
+    subtasks: tool.subtasks,
+  });
   if (existing !== rows) return existing;
   const owner = identifiedAssistantIndex(rows, messageId);
   if (owner >= 0) {
@@ -852,6 +864,7 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
         action.id,
         { status, duration_ms: action.durationMs, output: action.output, progress: undefined },
         (tool) => settleSubtasksFromOutput(tool, action.output),
+        { authoritative: true },
       );
       if (next === rows) {
         next = upsertToolRow(rows, {

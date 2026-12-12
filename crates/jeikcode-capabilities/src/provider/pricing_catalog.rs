@@ -149,6 +149,7 @@ pub async fn ensure_models_dev_catalog() {
         skip_tls_verify: false,
         force_tls12: jeikcode_config::tls::should_cap_url(MODELS_DEV_URL),
         user_agent: Some("jeikcode".to_string()),
+        ..Default::default()
     };
     let Ok(client) = crate::http_pool::shared_http_client(&spec) else {
         return;

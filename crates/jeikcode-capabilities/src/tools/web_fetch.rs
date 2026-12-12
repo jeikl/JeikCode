@@ -10,7 +10,6 @@ use super::{err, ok};
 use async_trait::async_trait;
 use futures::StreamExt;
 use jeikcode_kernel::tool::{Tool, ToolContext, ToolResult};
-use reqwest::redirect::Policy;
 use serde::Deserialize;
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
@@ -111,19 +110,16 @@ impl Tool for WebFetchTool {
             Err(e) => return err(format!("web_fetch: invalid URL: {e}")),
         };
 
+        let policy = crate::security::network::effective_web_fetch_policy();
         let mut hops = 0u8;
         let response = loop {
-            if let Err(e) = validate_scheme(&url) {
-                return err(format!("web_fetch blocked: {e}"));
-            }
             // Validate the host AND capture its safe IPs, then dial a client PINNED to
             // exactly those IPs so reqwest does no second (rebindable) DNS lookup.
-            let pinned = match validate_host(&url).await {
+            let pinned = match crate::security::network::validate_and_pin_host(&url, policy).await {
                 Ok(p) => p,
                 Err(e) => return err(format!("web_fetch blocked: {e}")),
             };
-            let host = url.host_str().unwrap_or_default().to_string();
-            let client = match build_client(&host, &pinned) {
+            let client = match build_client(pinned.clone()) {
                 Ok(c) => c,
                 Err(e) => return err(e),
             };
@@ -135,7 +131,12 @@ impl Tool for WebFetchTool {
                     // Retry the SAME url with a curl subprocess, PINNED to the already-validated
                     // IP(s) (single hop, no redirect follow) so SSRF protection still holds;
                     // curl's mainstream TLS fingerprint often passes where rustls is reset.
-                    if let Some((code, ct, body, hit_cap)) = curl_fallback(&url, &pinned).await {
+                    let pinned_addrs = pinned
+                        .as_ref()
+                        .map(|(_, addrs)| addrs.as_slice())
+                        .unwrap_or(&[]);
+                    if let Some((code, ct, body, hit_cap)) = curl_fallback(&url, pinned_addrs).await
+                    {
                         return render_body(&url.to_string(), code, ct, body, hit_cap, fmt, max);
                     }
                     // Surface the REAL cause (TLS handshake / connection reset / DNS) — reqwest's
@@ -429,143 +430,25 @@ fn apply_char_cap(text: String, max: Option<usize>) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// SSRF guards (pure, testable)
+// Outbound HTTP client (delegates SSRF/DNS checks to crate::security::network)
 // ---------------------------------------------------------------------------
 
-fn validate_scheme(url: &Url) -> Result<(), String> {
-    match url.scheme() {
-        "http" | "https" => Ok(()),
-        other => Err(format!(
-            "scheme `{other}` not allowed — only http(s) URLs can be fetched"
-        )),
-    }
-}
-
-/// Reject IPs pointing at the host / local network / cloud metadata (loopback, RFC1918,
-/// link-local 169.254/CGNAT/reserved, IPv6 ULA/link-local, IPv4-mapped v6).
-fn is_safe_ip(ip: IpAddr) -> Result<(), String> {
-    let reject = |cat: &str| {
-        Err(format!(
-            "refusing to connect to {ip} ({cat}) — SSRF protection"
-        ))
-    };
-    match ip {
-        IpAddr::V4(v4) => {
-            if v4.is_loopback() {
-                return reject("loopback 127.0.0.0/8");
-            }
-            if v4.is_private() {
-                return reject("private network");
-            }
-            if v4.is_link_local() {
-                return reject("link-local / cloud metadata");
-            }
-            if v4.is_broadcast() {
-                return reject("broadcast");
-            }
-            if v4.is_multicast() {
-                return reject("multicast");
-            }
-            if v4.is_unspecified() {
-                return reject("unspecified 0.0.0.0");
-            }
-            let o = v4.octets();
-            if o[0] == 0 {
-                return reject("reserved 0.0.0.0/8");
-            }
-            if o[0] >= 240 {
-                return reject("reserved 240.0.0.0/4");
-            }
-            if o[0] == 100 && (o[1] & 0xc0) == 64 {
-                return reject("CGNAT 100.64/10");
-            }
-            Ok(())
-        }
-        IpAddr::V6(v6) => {
-            if v6.is_loopback() {
-                return reject("loopback ::1");
-            }
-            if v6.is_unspecified() {
-                return reject("unspecified ::");
-            }
-            if v6.is_multicast() {
-                return reject("multicast");
-            }
-            let first = v6.segments()[0];
-            if (first & 0xfe00) == 0xfc00 {
-                return reject("unique-local fc00::/7");
-            }
-            if (first & 0xffc0) == 0xfe80 {
-                return reject("link-local fe80::/10");
-            }
-            // Embedded IPv4 — the OS may dial the v4 directly, so a v6 wrapper around an
-            // unsafe v4 must be unwrapped and re-checked. `to_ipv4()` covers BOTH the
-            // IPv4-mapped form (`::ffff:a.b.c.d`) AND the deprecated-but-still-resolvable
-            // IPv4-compatible form (`::a.b.c.d`) — the latter is what `to_ipv4_mapped()`
-            // missed, letting `::127.0.0.1` / `::169.254.169.254` slip through as "safe".
-            // `::1` and `::` are already rejected above; a genuine public v6 yields None
-            // (its high bits are non-zero) so it stays Ok. (NAT64 64:ff9b::/96 not covered.)
-            if let Some(embedded) = v6.to_ipv4() {
-                return is_safe_ip(IpAddr::V4(embedded));
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Resolve the URL's host and require EVERY returned IP to be safe (partial acceptance
-/// would let `[1.2.3.4, 127.0.0.1]` gamble on which reqwest picks). Returns the validated
-/// [`SocketAddr`]s so the caller can PIN them into reqwest (`resolve_to_addrs`) — that
-/// closes the DNS-rebinding TOCTOU window: without pinning, DNS is looked up here and then
-/// a SECOND time by reqwest at connect, and a TTL=0 attacker could rebind the host to a
-/// private IP between the two lookups. Returns an EMPTY vec for a literal-IP host — there
-/// is no DNS to rebind, so reqwest dials the URL's address directly and nothing is pinned.
-async fn validate_host(url: &Url) -> Result<Vec<SocketAddr>, String> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| format!("URL has no host: {url}"))?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        is_safe_ip(ip)?; // literal IP — bypass DNS, nothing to pin
-        return Ok(Vec::new());
-    }
-    let port = url.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("DNS returned no addresses for `{host}`"));
-    }
-    for addr in &addrs {
-        is_safe_ip(addr.ip())?;
-    }
-    Ok(addrs)
-}
-
-/// Build the per-request HTTP client. When `pinned` is non-empty the host resolves ONLY to
-/// those already-validated addresses (`resolve_to_addrs`), so reqwest performs no DNS
-/// lookup of its own — this is what closes the DNS-rebinding TOCTOU window. An empty
-/// `pinned` (literal-IP host) leaves resolution untouched. Per-hop because a redirect can
-/// change the host and the resolve override is fixed at builder time; `resolve_to_addrs`
-/// keeps the URL's port / SNI / TLS cert hostname intact — only the dialed address is pinned.
-fn build_client(host: &str, pinned: &[SocketAddr]) -> Result<reqwest::Client, String> {
-    let mut builder = crate::proxy::apply_async_proxy_policy(reqwest::Client::builder())
-        // Follow redirects MANUALLY so every hop re-runs scheme + IP checks; the built-in
-        // follower would let a 302 rebind to 127.0.0.1 after the start URL passed.
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(web_connect_secs()))
-        // Whole-request hard cap (slow-but-progressing bodies are gated by the
-        // stream idle loop, not this). Matches bash max_timeout_secs.
-        .timeout(Duration::from_secs(
+/// Build the per-request HTTP client via `http_pool::build_http_client_uncached` so
+/// proxy/TLS/trust-root policies apply alongside `Policy::none()` and DNS pinning.
+fn build_client(dns_pin: Option<(String, Vec<SocketAddr>)>) -> Result<reqwest::Client, String> {
+    let spec = crate::http_pool::HttpClientSpec {
+        connect_timeout: Duration::from_secs(web_connect_secs()),
+        request_timeout: Some(Duration::from_secs(
             crate::tools::bash::command_max_timeout_secs(),
-        ))
-        // A real browser UA — many sites (docs hosts, forges) 403 a generic/bot UA.
-        .user_agent(BROWSER_UA);
-    if !pinned.is_empty() {
-        builder = builder.resolve_to_addrs(host, pinned);
-    }
-    builder
-        .build()
+        )),
+        pool_idle_timeout: None,
+        skip_tls_verify: false,
+        force_tls12: false,
+        user_agent: Some(BROWSER_UA.to_string()),
+        follow_redirects: false,
+        dns_pin,
+    };
+    crate::http_pool::build_http_client_uncached(&spec)
         .map_err(|e| format!("web_fetch: failed to build HTTP client: {e}"))
 }
 
@@ -1206,6 +1089,8 @@ mod tests {
 
     #[test]
     fn ssrf_blocks_loopback_private_and_metadata() {
+        let strict = jeikcode_config::security::NetworkPolicyConfig::strict_default().effective();
+        let is_safe_ip = |ip| crate::security::network::check_ip_allowed(ip, strict);
         assert!(is_safe_ip("127.0.0.1".parse().unwrap()).is_err());
         assert!(is_safe_ip("10.0.0.5".parse().unwrap()).is_err());
         assert!(is_safe_ip("192.168.1.1".parse().unwrap()).is_err());
@@ -1235,12 +1120,16 @@ mod tests {
 
     #[tokio::test]
     async fn validate_host_literal_ip_pins_nothing() {
-        // A literal-IP host has no DNS to rebind → returns an empty pin set so the caller
+        // A literal-IP host has no DNS to rebind → returns None so the caller
         // dials the URL's address directly. A safe literal IP must pass.
-        let pinned = validate_host(&Url::parse("http://1.1.1.1/x").unwrap())
-            .await
-            .unwrap();
-        assert!(pinned.is_empty(), "literal IP must yield an empty pin set");
+        let strict = jeikcode_config::security::NetworkPolicyConfig::strict_default().effective();
+        let pinned = crate::security::network::validate_and_pin_host(
+            &Url::parse("http://1.1.1.1/x").unwrap(),
+            strict,
+        )
+        .await
+        .unwrap();
+        assert!(pinned.is_none(), "literal IP must yield no DNS pin");
     }
 
     #[test]
@@ -1384,15 +1273,21 @@ mod tests {
 
     #[test]
     fn scheme_only_http_https() {
-        assert!(validate_scheme(&Url::parse("https://example.com").unwrap()).is_ok());
-        assert!(validate_scheme(&Url::parse("http://example.com").unwrap()).is_ok());
-        assert!(validate_scheme(&Url::parse("file:///etc/passwd").unwrap()).is_err());
-        assert!(validate_scheme(&Url::parse("ftp://x/y").unwrap()).is_err());
+        let strict = jeikcode_config::security::NetworkPolicyConfig::strict_default().effective();
+        assert!(crate::security::network::validate_url("https://example.com", strict).is_ok());
+        assert!(crate::security::network::validate_url("http://example.com", strict).is_ok());
+        assert!(crate::security::network::validate_url("file:///etc/passwd", strict).is_err());
+        assert!(crate::security::network::validate_url("ftp://x/y", strict).is_err());
     }
 
     #[tokio::test]
     async fn validate_host_blocks_literal_loopback() {
-        let e = validate_host(&Url::parse("http://127.0.0.1/x").unwrap()).await;
+        let strict = jeikcode_config::security::NetworkPolicyConfig::strict_default().effective();
+        let e = crate::security::network::validate_and_pin_host(
+            &Url::parse("http://127.0.0.1/x").unwrap(),
+            strict,
+        )
+        .await;
         assert!(e.is_err(), "literal loopback host must be blocked");
     }
 

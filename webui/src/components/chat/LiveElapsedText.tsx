@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { useT } from '../../settings';
 import { formatTurnElapsed } from '../../lib/turnTimer';
+import { computeLiveTurnElapsedMs } from '../../lib/turnTimerPause';
+import { serverNowMs } from '../../lib/serverClock';
 import { ElapsedBadge } from './ElapsedBadge';
 
 /**
@@ -9,23 +11,44 @@ import { ElapsedBadge } from './ElapsedBadge';
  */
 export function LiveElapsedText({
   anchorMs,
+  pausedAtMs,
+  pausedOffsetMs = 0,
   className,
 }: {
   anchorMs: number | undefined;
+  pausedAtMs?: number | null;
+  pausedOffsetMs?: number;
   className?: string;
 }) {
   const t = useT();
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => serverNowMs());
 
   useEffect(() => {
     if (anchorMs == null || !Number.isFinite(anchorMs)) return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [anchorMs]);
+    if (pausedAtMs != null) return;
+    setNowMs(serverNowMs());
+    const id = window.setInterval(() => setNowMs(serverNowMs()), 1000);
+    const snap = () => {
+      if (document.visibilityState !== 'hidden') {
+        setNowMs(serverNowMs());
+      }
+    };
+    document.addEventListener('visibilitychange', snap);
+    window.addEventListener('focus', snap);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', snap);
+      window.removeEventListener('focus', snap);
+    };
+  }, [anchorMs, pausedAtMs]);
 
   if (anchorMs == null || !Number.isFinite(anchorMs)) return null;
-  const elapsed = Math.max(0, nowMs - anchorMs);
+  const elapsed = computeLiveTurnElapsedMs({
+    anchorMs,
+    nowMs,
+    pausedAtMs,
+    pausedOffsetMs,
+  });
 
   return (
     <span class={className ? `msg-time is-live ${className}` : 'msg-time is-live'}>

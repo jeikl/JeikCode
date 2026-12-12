@@ -450,6 +450,9 @@ pub enum AgentEvent {
         /// before reporting success; absent for no-op/auto/overflow attempts.
         #[serde(default)]
         snapshot: Option<SessionSnapshot>,
+        /// 全链路压缩观测指标（缓存命中、摘要/换入耗时、退化/夺权/切分标志等）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metrics: Option<crate::message::CompactionMetrics>,
     },
     /// A prepared manual compaction could not be durably checkpointed. The live
     /// conversation and cache epoch are unchanged.

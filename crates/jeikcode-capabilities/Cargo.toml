@@ -144,7 +144,7 @@ strsim = "0.11"
 default = ["provider", "tools"]
 # Real LlmProvider adapters (OpenAI-compatible: GLM / DeepSeek / …). `dirs` resolves the
 # wire-dump output dir (config_dir()/wire-dump) for the byte-level JEIKCODE_WIRE_DUMP.
-provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:bytes", "dep:async-stream", "dep:httpdate", "dep:jeikcode-auth", "dep:jeikcode-config", "dep:getrandom", "dep:fs2", "dep:hyper"]
+provider = ["dep:reqwest", "dep:rustls-native-certs", "dep:rustls", "dep:bytes", "dep:async-stream", "dep:httpdate", "dep:jeikcode-auth", "dep:jeikcode-config", "dep:getrandom", "dep:fs2", "dep:hyper", "dep:url", "tokio/net"]
 # Real neutral coding Tools (fs read/write/edit/list + bash + grep/glob) + a generic
 # approval middleware. Pulls fs/process/io tokio features + the search stack.
 tools = ["dep:ignore", "dep:regex", "dep:grep", "dep:globset", "dep:encoding_rs", "dep:chardetng", "dep:similar", "dep:tree-sitter", "dep:tree-sitter-bash", "dep:sha2", "dep:jeikcode-config", "dep:fs2", "tokio/fs", "tokio/process", "tokio/io-util"]
@@ -200,7 +200,7 @@ e2e = ["provider"]
 mcp = [
     "dep:anyhow", "dep:sha2", "dep:uuid", "dep:toml",
     "dep:reqwest", "reqwest/blocking", "dep:url", "dep:jeikcode-config",
-    "tokio/process", "tokio/io-util", "tokio-util/rt",
+    "tokio/process", "tokio/io-util", "tokio/net", "tokio-util/rt",
 ]
 # Session persistence + cross-session recall: two-tier on-disk store
 # ($JEIKCODE_HOME/sessions/<project_hash>/ — same scheme as production so old/new

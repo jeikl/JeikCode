@@ -4,6 +4,7 @@ import {
   appendToolOutput,
   finalizeToolsAfterTurn,
   MAX_LIVE_TOOL_OUTPUT,
+  mergeMessageToolState,
   settleToolRow,
   toolResultStatus,
   updateToolProgress,
@@ -113,18 +114,43 @@ test('partial review result is incomplete rather than a clean success or generic
   assert.equal(toolResultStatus(false, 'Code review incomplete (MaxRounds)'), 'incomplete');
 });
 
+const awaitDecisionOutput = [
+  '[bash-await-decision]',
+  'This command already printed output, then went silent through first idle (15s) and second-level grace (30s). It is STILL RUNNING in this pane.',
+  'If you were running a network-IO or disk-IO command, this likely means the task has timed out — stop the process if unneeded.',
+  'Only if after careful consideration you still believe it is making progress, upgrade it to a temporary long bash with `long_bash_keyword_actions` {"action":"add","keyword":"sleep"} (global defaults to false: this session only, survives JeikCode restart on resume).',
+  'Do not start a replacement bash. Output of add stays on this pane.',
+].join('\n');
+
 test('bash await-decision keeps the original row pending', () => {
-  assert.equal(
-    toolResultStatus(true, '[bash-await-decision]\nPID: 1001\n', 'bash'),
-    'pending',
-  );
+  assert.equal(toolResultStatus(true, awaitDecisionOutput, 'bash'), 'pending');
   // Canonical tool name is run_command; `bash` is only an alias. A long
   // foreground command (for example sleep) yields this marker while the
   // process is still alive, so the canonical name must stay pending too.
+  assert.equal(toolResultStatus(true, awaitDecisionOutput, 'run_command'), 'pending');
   assert.equal(
-    toolResultStatus(true, '[bash-await-decision]\nPID: 1001\n', 'run_command'),
+    toolResultStatus(true, `build output\n${awaitDecisionOutput}\n`, 'run_command'),
     'pending',
   );
+});
+
+test('quoting [bash-await-decision] in ordinary output does not keep bash running', () => {
+  const output = [
+    '✔ quoting [bash-await-decision] in a non-bash tool does not keep it running',
+    '[bash-await-decision]',
+    'PID: 1001',
+    'tests 224 passed',
+  ].join('\n');
+  assert.equal(toolResultStatus(true, output, 'run_command'), 'done');
+  assert.equal(toolResultStatus(true, output, 'bash'), 'done');
+  assert.deepEqual(
+    settleToolRow(tool('bash-test', { name: 'run_command', output }), true),
+    { status: 'done', progress: undefined },
+  );
+  const finalized = finalizeToolsAfterTurn([
+    { kind: 'tool', tool: tool('bash-test', { name: 'run_command', output }) },
+  ]);
+  assert.equal(finalized[0]!.kind === 'tool' ? finalized[0]!.tool.status : '', 'incomplete');
 });
 
 test('quoting [bash-await-decision] in a non-bash tool does not keep it running', () => {
@@ -134,6 +160,75 @@ test('quoting [bash-await-decision] in a non-bash tool does not keep it running'
   ].join('\n');
   assert.equal(toolResultStatus(true, guide, 'jeikcode_config_guide'), 'done');
   assert.equal(toolResultStatus(true, guide), 'done');
+});
+
+test('replaying task tool_start preserves running subtasks, activity and tokens', () => {
+  const running = (['explore#1', 'explore#2', 'explore#3'] as const).map((label, index) => ({
+    label,
+    description: label,
+    model: 'model',
+    activity: index === 1 ? 'reading files' : 'running',
+    outputTokens: index === 1 ? 60398 : 0,
+    status: 'running' as const,
+  }));
+  const parts: MsgPart[] = [{
+    kind: 'tool',
+    tool: tool('task-1', { name: 'task', status: 'pending', subtasks: running }),
+  }];
+  const reseeded = running.map((item) => ({
+    ...item,
+    model: '',
+    activity: '',
+    outputTokens: 0,
+    status: 'pending' as const,
+  }));
+
+  const next = upsertToolPart(parts, tool('task-1', {
+    name: 'task',
+    status: 'pending',
+    subtasks: reseeded,
+  }));
+  const task = next[0]!.kind === 'tool' ? next[0]!.tool : undefined;
+  assert.deepEqual(task?.subtasks, running);
+  assert.equal(task?.status, 'pending');
+});
+
+test('authoritative task projection preserves live subtasks while a child is running', () => {
+  const live = tool('task-1', {
+    name: 'task',
+    status: 'pending',
+    progress: 'dispatching 3 subtask(s)…',
+    subtasks: [{
+      label: 'explore#1',
+      description: 'audit',
+      model: 'model',
+      activity: 'reading files',
+      outputTokens: 60398,
+      status: 'running',
+    }],
+  });
+  const disk = tool('task-1', {
+    name: 'task',
+    status: 'pending',
+    subtasks: [{
+      label: 'explore#1',
+      description: 'audit',
+      model: '',
+      activity: '',
+      outputTokens: 0,
+      status: 'pending',
+    }],
+  });
+
+  const merged = mergeMessageToolState(
+    { id: 'disk-row', parts: [{ kind: 'tool', tool: disk }] },
+    { id: 'live-row', parts: [{ kind: 'tool', tool: live }] },
+  );
+  const task = merged.parts![0]!.kind === 'tool' ? merged.parts[0]!.tool : undefined;
+  assert.equal(task?.progress, 'dispatching 3 subtask(s)…');
+  assert.equal(task?.subtasks![0]!.status, 'running');
+  assert.equal(task?.subtasks![0]!.activity, 'reading files');
+  assert.equal(task?.subtasks![0]!.outputTokens, 60398);
 });
 
 test('replaying tool_start after tool_result does not regress status or drop output', () => {
@@ -216,7 +311,7 @@ test('finalizeToolsAfterTurn settles leftover pending rows except live bash awai
       kind: 'tool',
       tool: tool('bash', {
         name: 'bash',
-        output: '[bash-await-decision]\nPID: 1001\n',
+        output: awaitDecisionOutput,
       }),
     },
     { kind: 'tool', tool: tool('empty', { name: 'grep' }) },
@@ -233,7 +328,7 @@ test('finalizeToolsAfterTurn keeps canonical run_command await-decision pending'
       kind: 'tool',
       tool: tool('run-command', {
         name: 'run_command',
-        output: '[bash-await-decision]\nPID: 1002\n',
+        output: awaitDecisionOutput,
       }),
     },
   ]);
@@ -258,7 +353,7 @@ test('settleToolRow 不把还在等用户决定的 bash 行落成完成', () => 
   // 进程还活着、在执行里等决定：执行返回 ≠ 完成，交给权威结果帧判定。
   for (const name of ['bash', 'run_command']) {
     assert.equal(
-      settleToolRow(tool('await', { name, output: '[bash-await-decision]\nPID: 1001\n' }), true),
+      settleToolRow(tool('await', { name, output: awaitDecisionOutput }), true),
       undefined,
     );
   }

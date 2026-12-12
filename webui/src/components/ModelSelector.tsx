@@ -9,6 +9,8 @@ import {
   postLiveReasoningEffort,
   probeUpstreamModel,
   type DesktopSettings,
+  type SessionRequestParams,
+  type SessionRequestParamsPatch,
 } from '../api';
 import { useT } from '../settings';
 import { MsgKey } from '../i18n';
@@ -17,6 +19,8 @@ import { resolveModelSelection } from '../lib/modelSelection';
 import { sortModelsForDisplay, sortProviderGroups } from '../lib/modelSort';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { showToast } from './Toast';
+import { ContextWindowControl } from './ContextWindowControl';
+import { ReasoningHistoryControl } from './ReasoningHistoryControl';
 
 function areModelsEqual(a: ModelInfo[], b: ModelInfo[]): boolean {
   if (a.length !== b.length) return false;
@@ -32,6 +36,8 @@ function areModelsEqual(a: ModelInfo[], b: ModelInfo[]): boolean {
       ma.effort_applicable !== mb.effort_applicable ||
       ma.reasoning_effort !== mb.reasoning_effort ||
       ma.thinking_budget !== mb.thinking_budget ||
+      ma.reasoning_model !== mb.reasoning_model ||
+      ma.reasoning_history !== mb.reasoning_history ||
       ma.last_used_at !== mb.last_used_at ||
       ma.created_at !== mb.created_at ||
       JSON.stringify(ma.reasoning_levels) !== JSON.stringify(mb.reasoning_levels)
@@ -104,6 +110,8 @@ export function ModelSelector({
   sessionEffort,
   sessionBudget,
   onEffortChange,
+  sessionRequestParams,
+  onSessionRequestParamsChange,
   direction = 'down',
   variant = 'dialog',
   openSignal,
@@ -120,6 +128,13 @@ export function ModelSelector({
   sessionBudget?: number | null;
   /** Mirror a local effort choice into the per-session cache (survives view switches). */
   onEffortChange?: (effort: string | null, budget: number | null) => void;
+  /** Complete effective request params for this session, keyed by provider selection. */
+  sessionRequestParams?: Record<string, SessionRequestParams>;
+  /** Persist one session-local request parameter without changing model config. */
+  onSessionRequestParamsChange?: (
+    provider: string,
+    patch: SessionRequestParamsPatch,
+  ) => Promise<boolean>;
   direction?: 'up' | 'down';
   /** `composer` 在桌面端贴近输入框向上展开轻量浮层、关闭后交还焦点；`dialog` 维持旧弹窗行为。 */
   variant?: 'dialog' | 'composer';
@@ -154,6 +169,8 @@ export function ModelSelector({
   // 防止切换勾选触发 number 输入框失焦提交竞态，并按序号忽略过期请求回滚
   const suppressBudgetBlurRef = useRef(false);
   const effortRequestSeqRef = useRef(0);
+  const [pendingRequestParams, setPendingRequestParams] = useState<Set<string>>(new Set());
+  const [contextEditorProvider, setContextEditorProvider] = useState<string | null>(null);
 
   // 单模型与批量并发探活状态及结果缓存
   const [probingProviders, setProbingProviders] = useState<Set<string>>(new Set());
@@ -536,6 +553,34 @@ export function ModelSelector({
         ? sessionBudget
         : (current?.thinking_budget ?? null));
 
+  const currentRequest = current ? sessionRequestParams?.[current.provider] : undefined;
+  const currentHistory = currentRequest?.reasoning_history
+    ?? current?.reasoning_history
+    ?? 'exclude';
+  const requestParamsBusy = Boolean(current && pendingRequestParams.has(current.provider));
+
+  const saveSessionRequestParams = async (
+    provider: string,
+    patch: SessionRequestParamsPatch,
+  ) => {
+    if (!sessionId || !onSessionRequestParamsChange) return false;
+    setPendingRequestParams((prev) => new Set(prev).add(provider));
+    try {
+      return await onSessionRequestParamsChange(provider, patch);
+    } finally {
+      setPendingRequestParams((prev) => {
+        const next = new Set(prev);
+        next.delete(provider);
+        return next;
+      });
+    }
+  };
+
+  const handleHistoryChange = (history: 'include' | 'exclude') => {
+    if (!current || requestParamsBusy) return;
+    void saveSessionRequestParams(current.provider, { reasoning_history: history });
+  };
+
   const activeSelectionKey =
     selection.status === 'matched'
       ? selection.model.provider
@@ -737,7 +782,9 @@ export function ModelSelector({
         sessionId,
       ).then((res) => {
         if (reqSeq !== effortRequestSeqRef.current) return;
-        if (res?.deferred) {
+        if (res?.queued) {
+          showToast(t('cmd.model.queued'), 'info');
+        } else if (res?.deferred) {
           showToast(t('cmd.model.deferred'), 'warning');
         }
       }).catch((err) => {
@@ -897,6 +944,32 @@ export function ModelSelector({
           </div>
         );
       })}
+      {current && sessionId && onSessionRequestParamsChange && (current.reasoning_model || current.effort_applicable) && (
+        <div class="effort-history-section" onClick={(event) => event.stopPropagation()}>
+          <div class="effort-history-heading">
+            <span>{t('settings.reasoningHistory')}</span>
+            <span class="effort-history-scope">{t('settings.sessionScope')}</span>
+          </div>
+          <ReasoningHistoryControl
+            value={currentHistory === 'include' ? 'include' : 'exclude'}
+            onChange={handleHistoryChange}
+            disabled={requestParamsBusy}
+          />
+          {currentRequest?.reasoning_history_source === 'session' && (
+            <button
+              type="button"
+              class="effort-history-reset"
+              disabled={requestParamsBusy}
+              onClick={() => {
+                if (!current || requestParamsBusy) return;
+                void saveSessionRequestParams(current.provider, { clear_reasoning_history: true });
+              }}
+            >
+              {t('settings.resetDefault')}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 
@@ -1400,6 +1473,18 @@ export function ModelSelector({
                               <span>{t('settings.probe')}</span>
                             )}
                           </button>
+
+                          {sessionId && onSessionRequestParamsChange && m.context_window && (
+                            <ContextWindowControl
+                              compact
+                              value={sessionRequestParams?.[m.provider]?.context_window ?? m.context_window}
+                              disabled={pendingRequestParams.has(m.provider)}
+                              onChange={() => {}}
+                              onCommit={(value) =>
+                                saveSessionRequestParams(m.provider, { context_window: value })
+                              }
+                            />
+                          )}
                         </div>
                       );
                     };

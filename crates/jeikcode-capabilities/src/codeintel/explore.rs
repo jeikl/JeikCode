@@ -298,8 +298,8 @@ fn seed_fork_defaults() {
     // standalone default line from existing user configs. Custom rules stay.
     migrate_legacy_log_ignore(&ignore_dest);
     // .codegraphignore.graph — sensitive rules (`.env*`, keys, SSH). Seeded alongside
-    // the noise list; grep/glob exclude these paths by default. include_sensitive=true
-    // is the approval-gated switch that can include them.
+    // the noise list; grep/glob unconditionally exclude these paths (explicit `read`
+    // with SensitivePathGate approval is the only access path).
     let graph_only_dest = dir.join(".codegraphignore.graph");
     if !graph_only_dest.exists() {
         let _ = std::fs::write(&graph_only_dest, CODEGRAPH_GRAPH_ONLY_ASSET);
@@ -378,7 +378,7 @@ static MCP_JSON_ASSET: &str = include_str!("../../assets/mcp.json");
 /// vendored deps), seeded as `~/.jeikcode/.codegraphignore` on first run.
 static CODEGRAPH_IGNORE_ASSET: &str = include_str!("../../assets/.codegraphignore");
 /// Sensitive-credential rules (`assets/.codegraphignore.graph`): applied by code graph
-/// indexing and as the default glob/grep exclusion; `include_sensitive` is approval-gated.
+/// indexing and unconditionally excluded by glob/grep (explicit `read` goes through `SensitivePathGate`).
 static CODEGRAPH_GRAPH_ONLY_ASSET: &str = include_str!("../../assets/.codegraphignore.graph");
 
 #[derive(Deserialize)]

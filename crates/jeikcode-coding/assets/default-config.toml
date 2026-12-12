@@ -13,9 +13,9 @@ keep_interrupted_context = true
 offline_mode = "off"
 
 [subagent]
-# Live knobs: max_concurrent / max_rounds. enabled / initial_turns / max_turns /
-# timeout_secs are kept only so old config files still parse.
-# max_concurrent: 0 = unbounded (no queueing) — the shipped default.
+# The `task` tool is unmounted by default while subagents are experimental.
+# Set JEIKCODE_SUBAGENT=1 to opt in; max_rounds can also be overridden by
+# JEIKCODE_SUBAGENT_MAX_ROUNDS.
 max_concurrent = 0
 max_rounds = 300
 
@@ -73,8 +73,8 @@ fs_gate_secs = 36         # hung NFS canonicalize; Grok 30s +20%
 idle_ttl_secs = 600       # unused session MCP process reaped after 10 minutes
 
 [tools.tool_output]
-# 旧版静态字节阈值配置已由新版按模型上下文窗口 4 档自适应动态压缩机制取代，不再从 config.toml 读取：
-# Legacy static thresholds below have been superseded by window-adaptive dynamic compaction and are no longer read:
+# 旧版静态字节阈值配置已由按模型上下文窗口连续缩放的动态预算取代，不再从 config.toml 读取：
+# Legacy static thresholds below have been superseded by continuous window-adaptive dynamic budgets and are no longer read:
 # max_bytes = 65536
 # terminal_max_bytes = 24576
 no_fold_tools = [

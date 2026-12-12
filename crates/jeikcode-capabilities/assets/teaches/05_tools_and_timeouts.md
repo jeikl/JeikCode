@@ -43,18 +43,18 @@ long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test
 ### 1.3 grep / glob 搜索可见性、防盲扫与精简参数
 
 - **三层搜索可见性**：
-  1. **隐私层不变**：`.codegraphignore.graph` 与硬敏感基线（`.env*`、私钥、`.ssh`、`.jeikcode/auth.toml` 等）永远拦截，显式路径读取或目录检索走 `SensitivePathGate` 审批；单次遍历零额外 I/O 顺路收集最多 5 个跳过的敏感路径，无论是否命中非敏感文件均在末尾附 1 行 `[Skipped sensitive paths (not searched): ...]` 角标。
+  1. **隐私层无条件拦截**：`.codegraphignore.graph` 与硬敏感基线（`.env*`、私钥、`.ssh`、`.jeikcode/auth.toml` 等）在所有 `grep` / `glob` 遍历中无条件排除（不提供任何参数绕过）；仅输出零路径泄露的下限计数与规则来源（`[Excluded by policy: at least N sensitive path(s). Rule: ...]`），查看敏感文件只能用 `read` 指定显式路径并走 `SensitivePathGate` 审批。
   2. **噪音层恢复 `.gitignore` + `.codegraphignore`**：默认遵循仓库 `.gitignore` 与 `.codegraphignore`，彻底滤掉 `.jeik/` 等忽略目录；显式指向忽略目录（如 `path=".jeik"`、`path="logs"`）或 `glob="*.log"` 时自动穿透；`.jeikcode_store` 仅在显式指向或零命中兜底时触达。
-  3. **零命中提示**：零命中时自动扫描被 `.gitignore` / `.codegraphignore` 过滤的候选文件，提示使用 `include_ignored=true`。
+  3. **零命中三档披露与完整性状态**：完整扫描 0 命中时单次 `< 1ms` 列出顶层非敏感硬跳过/忽略目录名（或紧凑条目/`read` 翻页提示），并用 400ms 有界扫描给出 `.gitignore` / `.codegraphignore` 候选提示；超时、遍历上限或取消等不完整扫描明确标注 `partial scan` 且禁止断言不存在。
 - **精简 Schema 与智能默认**：
   - `glob`（4 参数）：`pattern`、`path`、`limit`（默认 `100`，硬字节上限 `16 KiB`）、`include_ignored`。
   - `grep`（8 参数）：`pattern`（默认 smart-case：纯小写不区分大小写，含大写精确匹配）、`path`、`glob`、`output_mode`、`context`、`max_results`、`is_regex`、`include_ignored`（已合并日志开关，显式日志路径或 `glob="*.log"` 自动放行）。
-  - `grep` 自适应双模输出：命中正文 `<= 20 KiB`（小窗 `<= 64K` 为 `16 KiB`）直接返回完整正文；超限时完整结果落盘 `artifact://`，上下文返回「按文件计数分布表 + 头部样本 + `artifact://` 句柄」（单文件 `path` 或显式 `context` 直接走正文窗口）。
+  - `grep` 自适应双模输出：目录 `content` 搜索命中正文 `<= 20 KiB`（小窗 `<= 64K` 为 `16 KiB`）直接返回完整正文；超限时（含带 `context > 0` 的宽搜）完整结果落盘 `artifact://`，上下文返回「带完整性标记的状态行 + 按文件计数分布表（最多 30 文件 / 3 KiB）+ 样本（最多 8 行 / 2 KiB）+ `artifact://` 句柄」（单文件 `path`、`files_with_matches` 与 `count` 不走分布表降级，仍受 `max_results` 与 `40 KiB` 硬上限保护）。
 - **跨平台防盲扫三道防线**：
   - 提示词注入真实解析的 `{user_home}` 与 `{jeikcode_data_dir}`；
   - `HARD_SKIP_DIRS`（`.git`、`.jeikcode`、`.jeik`、`.claude`）冲突 0ms 纠偏至 `path`；工作区外禁止 `load_deep`，工作区内嵌套忽略扫描限 `500ms / 5,000 目录`；遍历接入 `cancel` 中断与 `MAX_WALK_ENTRIES`（工作区内 `100,000` / 外 `50,000`）硬顶；
   - 对 Windows / macOS / Linux 精确匹配的 OS 级巨型根（如 `C:\Users`、`/`、`$HOME`，跳过 `working_dir`）的无界深递归 `**` / 递归 `grep`，1ms 软降级返回第一层子目录清单（最多 30 个），兄弟项目目录与 `$TMPDIR` / `~/Downloads` 等子目录 100% 放行。
-- `read` 单页默认窗口：本地源码 **`900 行 / 50 KiB`**，`artifact://` 回读 **`250 行 / 24 KiB`**（优先使用 `keyword` 查询）。
+- `read` 单页默认窗口：本地源码在 `>= 256K` 窗口封顶 **`900 行 / 50 KiB`**，`< 256K` 小窗随有效输入预算连续缩放在 **`500～850 行 / 28～46 KiB`**；`artifact://` 回读固定 **`250 行 / 24 KiB`**（优先使用 `keyword` 查询）。
 
 ---
 
@@ -84,11 +84,10 @@ idle_ttl_secs = 600         # scope="session" 的 MCP 进程闲置回收超时�
 
 ```toml
 [tools.tool_output]
-# 旧版 max_bytes / terminal_max_bytes 配置已由新版按模型上下文窗口 4 档动态压缩机制取代，不再从 config.toml 读取：
-#   <= 64K:       通用 16 KiB / 终端 16 KiB / 单批并发软预算 48 KiB
-#   (64K, 256K]:  通用 24 KiB / 终端 20 KiB / 单批并发软预算 72 KiB
-#   (256K, 500K]: 通用 32 KiB / 终端 20 KiB / 单批并发软预算 96 KiB
-#   > 500K:       通用 40 KiB / 终端 20 KiB / 单批并发软预算 128 KiB
+# 旧版 max_bytes / terminal_max_bytes 配置已由按模型有效输入预算自适应的动态预算取代，不再从 config.toml 读取：
+#   通用 L0 折叠线：以 256K（W = 236K）为 26 KiB 基准，按 (W / 236K)^0.35 连续缩放在 16～42 KiB
+#   read 本地源码单页：>= 256K 封顶 900 行 / 50 KiB；< 256K 小窗按 (W / 236K)^0.28 连续缩放在 500～850 行 / 28～46 KiB
+#   bash 终端与 grep 目录直通线：保持保守双档（<= 64K 为 16 KiB，其余 20 KiB），已移除单批并发软预算
 # max_bytes = 65536             # 已废弃：不再从 config.toml 读取
 # terminal_max_bytes = 24576    # 已废弃：不再从 config.toml 读取
 no_fold_tools = [               # 白名单工具列表：输出直接原样返回，绝不折叠
@@ -97,7 +96,7 @@ no_fold_tools = [               # 白名单工具列表：输出直接原样返�
 ]
 ```
 
-- 采用懒落盘：仅当语义去噪确实缩减输出、单条超限折叠、单批并发超软预算折叠或 Tier-1/1.5 历史存根淘汰时才写入 `ArtifactStore`。
+- 采用懒落盘：仅当语义去噪确实缩减输出、单条超限折叠或 Tier-1/1.5 历史存根淘汰时才写入 `ArtifactStore`。
 - 预览保留：成功态保留头 `2 KiB` + 尾 `4 KiB`；失败态保留头 `2 KiB` + 尾 `6 KiB` 以完整保留报错堆栈。
 - 豁免工具（`no_fold_tools` 名单 + 工具自带 `never_truncate_result()`）完全跳过压缩。
 - 如需临时调试覆盖，可使用环境变量：`JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`。

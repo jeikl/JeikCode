@@ -293,6 +293,19 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RemoteTlsErrNoDomainConfigured => "独自ドメインがまだ設定されていません。".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("ドメイン {domain} の Let's Encrypt 証明書がまだ発行されていません。「適用」を押して発行してください。").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("ドメイン {domain} の秘密鍵ファイルが見つかりません。").into(),
+        Msg::OnboardingStepHeaderInstallCli => "ステップ 3/4 · CLI インストール".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "お使いの PC のシステム PATH に JeikCode CLI がまだ登録されていません。jeikcode をシステムコマンドとしてインストールしますか？".into(),
+        Msg::OnboardingInstallCliYes => "はい".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "どのターミナルからでも実行できるよう jeikcode を PATH に追加します".into(),
+        Msg::OnboardingInstallCliNo => "いいえ".into(),
+        Msg::OnboardingInstallCliNoHint => "今回はスキップして設定を続行します".into(),
+        Msg::OnboardingInstallCliInstalling => "JeikCode CLI を PATH にインストールしています...".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ JeikCode CLI を PATH にインストールしました: {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("JeikCode CLI を PATH にインストールできませんでした: {error}").into(),
         _ => super::en::en(msg),
     }
 }

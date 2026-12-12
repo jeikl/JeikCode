@@ -28,6 +28,8 @@ import { useSettings, Theme } from '../settings';
 import { languageOptions, Lang } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Select } from './Select';
+import { ContextWindowControl, fmtContextWindow } from './ContextWindowControl';
+import { ReasoningHistoryControl } from './ReasoningHistoryControl';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { providerDisplayName } from '../lib/modelLabel';
 import { loadSettingsUiState, patchSettingsUiState } from '../lib/settingsUiState';
@@ -39,9 +41,6 @@ import {
   toPresetProviderId,
   protocolTag,
 } from '../lib/providerProtocol';
-
-// 上下文窗口预设（计算机标准二进制 1024 进制：256K / 512K / 1M / 2M）。
-const CONTEXT_WINDOW_PRESETS = [262144, 524288, 1048576, 2097152];
 
 /** 最大输出预算预设档位（计算机标准二进制 1024 进制）：32K / 64K / 128K / 256K / 384K / 512K + 自定义。
  * 该值作为各协议的 max_tokens / max budget 原样下发。 */
@@ -136,28 +135,6 @@ function HistoryGlyph() {
       <path d="M8 5.4V8l1.8 1.1" />
     </svg>
   );
-}
-
-/** 把 context_window 数值格式化为标准计算机 M/K 标签（杜绝 1.048576M 异常）：1048576 → "1M"，262144 → "256K"。 */
-function fmtContextWindow(v: number): string {
-  if (v <= 0) return String(v);
-  if (v >= 1048576 && v % 1048576 === 0) {
-    return `${v / 1048576}M`;
-  }
-  if (v >= 1000000 && v % 1000000 === 0) {
-    return `${v / 1000000}M`;
-  }
-  if (v >= 950000 && v <= 1100000) {
-    return '1M';
-  }
-  if (v >= 1900000 && v <= 2200000) {
-    return '2M';
-  }
-  if (v >= 1024) {
-    const k = v % 1024 === 0 ? v / 1024 : v % 1000 === 0 ? v / 1000 : Math.round(v / 1024);
-    return `${k}K`;
-  }
-  return String(v);
 }
 
 /** Shared modal chrome for the settings dialogs. */
@@ -1555,45 +1532,11 @@ function ProviderFormDialog({
               {t('settings.contextWindowInput')}
             </label>
             <div class="max-tokens-control-row">
-              <div style={{ flex: 1 }}>
-                <Select
-                  value={
-                    contextWindow === ''
-                      ? 'custom'
-                      : CONTEXT_WINDOW_PRESETS.includes(Number(contextWindow))
-                        ? String(contextWindow)
-                        : 'custom'
-                  }
-                  options={[
-                    ...CONTEXT_WINDOW_PRESETS.map((v) => ({
-                      value: String(v),
-                      label: `${fmtContextWindow(v)} tokens`,
-                    })),
-                    { value: 'custom', label: t('settings.customTokens') },
-                  ]}
-                  onChange={(v) => {
-                    touchedRef.current.contextWindow = true;
-                    if (v === 'custom') {
-                      if (contextWindow === '' || CONTEXT_WINDOW_PRESETS.includes(Number(contextWindow))) {
-                        setContextWindow(262144);
-                      }
-                    } else {
-                      setContextWindow(Number(v));
-                    }
-                  }}
-                />
-              </div>
-              <input
-                type="number"
-                class="menu-input max-tokens-input"
-                min="1"
-                step="1"
-                placeholder="Tokens"
+              <ContextWindowControl
                 value={contextWindow}
-                onInput={(e) => {
+                onChange={(value) => {
                   touchedRef.current.contextWindow = true;
-                  const val = parseInt((e.target as HTMLInputElement).value, 10);
-                  setContextWindow(isNaN(val) || val <= 0 ? '' : val);
+                  setContextWindow(value);
                 }}
               />
             </div>
@@ -1780,28 +1723,13 @@ function ProviderFormDialog({
 
               <div class="add-model-field">
                 <label class="add-model-label">{t('settings.reasoningHistory')}</label>
-                <div class="reasoning-history-pills">
-                  <button
-                    type="button"
-                    class={'history-pill' + (reasoningHistory === 'include' ? ' active' : '')}
-                    onClick={() => {
-                      setReasoningHistory('include');
-                      touchedRef.current.reasoningHistory = true;
-                    }}
-                  >
-                    {t('settings.historyInclude')}
-                  </button>
-                  <button
-                    type="button"
-                    class={'history-pill' + (reasoningHistory === 'exclude' ? ' active' : '')}
-                    onClick={() => {
-                      setReasoningHistory('exclude');
-                      touchedRef.current.reasoningHistory = true;
-                    }}
-                  >
-                    {t('settings.historyExclude')}
-                  </button>
-                </div>
+                <ReasoningHistoryControl
+                  value={reasoningHistory === 'include' ? 'include' : 'exclude'}
+                  onChange={(value) => {
+                    setReasoningHistory(value);
+                    touchedRef.current.reasoningHistory = true;
+                  }}
+                />
               </div>
             </div>
           </div>

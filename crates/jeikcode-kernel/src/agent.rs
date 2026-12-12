@@ -12,7 +12,7 @@ use crate::message::{
     Conversation, ImageContent, Message, MessageMeta, MessageNoticeMeta, NoCompaction,
     SessionSnapshot, SNAPSHOT_VERSION, TURN_DIAGNOSTIC_ORIGIN,
 };
-use crate::middleware::{AfterOutcome, BatchToolOutput, BeforeOutcome, ToolMiddleware};
+use crate::middleware::{AfterOutcome, BeforeOutcome, ToolMiddleware};
 use crate::provider::{ChatOptions, LlmProvider};
 use crate::request::RequestCtx;
 use crate::retry::{self, RetryClass, RetryEngine, RetryStep};
@@ -21,24 +21,50 @@ use crate::tool::{MountedTools, ProgressSink, ToolCall, ToolContext, ToolResult}
 use futures::StreamExt;
 use jeikcode_config::i18n;
 use serde_json::{Map, Value};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-const MODEL_PERF_WINDOW: std::time::Duration = std::time::Duration::from_millis(3_000);
 const MODEL_PERF_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-const MODEL_PERF_PAUSE_RESET_GAP: std::time::Duration = std::time::Duration::from_millis(600);
-const MODEL_PERF_PHASE_SWITCH_GAP: std::time::Duration = std::time::Duration::from_millis(400);
-// 去掉 200ms 延迟与 100ms 终态门槛：仅过滤极短粘包分片（<20ms 实时 / <15ms 终态），极快模型也能即时出数。
-const MODEL_PERF_MIN_LIVE_SPAN: std::time::Duration = std::time::Duration::from_millis(20);
-const MODEL_PERF_MIN_DECODE_MS: u64 = 15;
-const MODEL_PERF_BURST_TAIL_MS: u64 = 200;
+const MODEL_PERF_FAST_WINDOW: std::time::Duration = std::time::Duration::from_millis(3_000);
+const MODEL_PERF_SLOW_WINDOW: std::time::Duration = std::time::Duration::from_millis(8_000);
+const MODEL_PERF_MERGE_EPSILON: std::time::Duration = std::time::Duration::from_millis(1);
+const MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS: u64 = 150;
+const MODEL_PERF_FAST_STALL_MIN_MS: u64 = 600;
+const MODEL_PERF_SLOW_STALL_MIN_MS: u64 = 3_000;
+const MODEL_PERF_COLD_STALL_MS: u64 = 2_500;
+const MODEL_PERF_STALL_MEDIAN_MULTIPLIER: u64 = 4;
+const MODEL_PERF_MIN_FLOW_RATIO: f64 = 0.35;
+const MODEL_PERF_MAX_GAP_SHARE: f64 = 0.80;
+const MODEL_PERF_MULTI_FAST_MIN_MS: u64 = 150;
+const MODEL_PERF_MULTI_FAST_MIN_TOKENS_COARSE: f64 = 25.0;
+const MODEL_PERF_MULTI_FAST_MIN_TOKENS_FINE: f64 = 20.0;
+const MODEL_PERF_MULTI_SLOW_MIN_MS: u64 = 1_000;
+const MODEL_PERF_MULTI_SLOW_MIN_TOKENS_COARSE: f64 = 4.0;
+const MODEL_PERF_MULTI_SLOW_MIN_TOKENS_FINE: f64 = 2.0;
+const MODEL_PERF_PAIR_FAST_MIN_MS: u64 = 250;
+const MODEL_PERF_PAIR_FAST_MIN_TOKENS: f64 = 40.0;
+const MODEL_PERF_PAIR_SLOW_MIN_MS: u64 = 1_000;
+const MODEL_PERF_PAIR_SLOW_MIN_TOKENS: f64 = 20.0;
+const MODEL_PERF_PAIR_MIN_FIRST_TOKENS: f64 = 15.0;
+const MODEL_PERF_PAIR_MAX_RATIO: f64 = 8.0;
+const MODEL_PERF_STUTTER_MIN_MS: u64 = 1_500;
+const MODEL_PERF_STUTTER_MIN_WAVES: usize = 4;
+const MODEL_PERF_STUTTER_WAVE_GAP_MS: u64 = 100;
+const MODEL_PERF_STUTTER_MIN_TOKENS: f64 = 2.0;
+const MODEL_PERF_EMA_PREV_WEIGHT: f64 = 0.6;
+const MODEL_PERF_EMA_CURR_WEIGHT: f64 = 0.4;
 const MODEL_PERF_MAX_TPS: f64 = 10_000.0;
-const MODEL_PERF_HELD_SHARE: u64 = 4;
-const MODEL_PERF_THINK_PACE: u128 = 20;
-const MODEL_PERF_HELD_WINDOW_MS: u64 = 1_000;
+const MODEL_PERF_MAX_POINTS_PER_SERIES: usize = 65_536;
+const MODEL_PERF_MEDIAN_SAMPLE_CAP: usize = 256;
+const MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT: f64 = 0.50;
+const MODEL_PERF_UPSTREAM_RATIO_CORE_LOW: f64 = 0.75;
+const MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH: f64 = 1.35;
+const MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT: f64 = 1.80;
+const MODEL_PERF_UPSTREAM_MAX_WEIGHT: f64 = 0.70;
+const MODEL_PERF_UPSTREAM_HIGH_QUALITY_FLOW: f64 = 0.60;
+const MODEL_PERF_UPSTREAM_HIGH_QUALITY_MS: u64 = 500;
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -47,28 +73,22 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn estimate_output_tokens_from_counts(cjk_chars: u64, other_chars: u64) -> u64 {
-    let tokens = cjk_chars as f64 + (other_chars as f64 / 4.0);
-    if tokens <= 0.0 {
-        0
-    } else {
-        tokens.ceil() as u64
-    }
-}
-
-fn count_output_chars(text: &str) -> (u64, u64) {
-    let mut cjk = 0u64;
-    let mut other = 0u64;
+/// 模型无关的三权重英文等效 Token 估算（纯客户端体感标尺）：
+/// - 非 ASCII（含 CJK 汉字）：UTF-8 字节数 * 0.25（1 汉字 = 3B * 0.25 = 0.75，与同语义英文 1:1 对齐）；
+/// - ASCII 字母或空白：0.25（约 4 字符 1 Token）；
+/// - 其余 ASCII（数字与代码/JSON/路径符号）：0.40（约 2.5 字符 1 Token，避免工具参数系统性低估）。
+fn estimate_perceived_tokens(text: &str) -> f64 {
+    let mut total = 0.0f64;
     for ch in text.chars() {
-        // CJK / 假名 / 韩文 / 全角符号接近一字一 Token；
-        // 其余字符（含英文、代码、空白与标点）按约 4 字符一 Token 估算，避免纯代码/JSON 缩水。
-        if ch as u32 >= 0x2E80 {
-            cjk += 1;
+        if !ch.is_ascii() {
+            total += ch.len_utf8() as f64 * 0.25;
+        } else if ch.is_ascii_alphabetic() || ch.is_ascii_whitespace() {
+            total += 0.25;
         } else {
-            other += 1;
+            total += 0.40;
         }
     }
-    (cjk, other)
+    total
 }
 
 fn stream_has_answer_content(ev: &StreamEvent) -> bool {
@@ -105,155 +125,392 @@ enum PerfChannel {
     Tool,
 }
 
-/// 后端统一的模型性能窗口（对齐 magpie `firstToken` + `DecodeOf` 口径）：
-/// - `chunks` 仅服务于流式实时 TPS，采用严格同口径的滑动时间跨度，并在长停顿/阶段切换时重置；
-/// - `flow_marks` 仅用于终态突发检测（`flow * 4 < tail`），不再拿去放大或替代真实解码耗时；
-/// - 终态 TPS 以首有效输出到末输出之间的真实墙钟解码窗口为分母、上游真实 `completion` 为分子。
+#[derive(Clone, Copy, Debug)]
+struct PerfPoint {
+    at: tokio::time::Instant,
+    tokens: f64,
+}
+
+#[derive(Clone, Debug)]
+struct PerfSeries {
+    channel: PerfChannel,
+    points: Vec<PerfPoint>,
+}
+
+/// 纯客户端体感 TPS 累加器 + 终态上游一致性门控软融合：
+/// - 覆盖 `Reasoning`、`TextDelta` 与 `ToolCallDelta` 三个流式通道，按三权重英文等效 Token 计量；
+/// - 跨通道硬切段，同通道内基于中位间隔 `g_med` 自适应识别偶发卡顿与慢流；
+/// - 统一用「均匀度 + 最大空档占比 + 多片快/慢流 + 双大段半流 + 间歇卡顿兜底」区分真低速与短包噪声；
+/// - 终态耗时分母恒定以本地活跃窗口为准；仅在无密封/原子回填且上游 `usage.completion` 与本地估算满足
+///   一致性比值 `[0.50, 1.80]` 时，按本地流式质量联合软融合校准分子，否则 100% 退回纯本地结果。
 #[derive(Default)]
 struct ModelPerfAccumulator {
-    chunks: VecDeque<(tokio::time::Instant, u64, u64)>,
-    last_chunk_channel: Option<PerfChannel>,
-    flow_marks: VecDeque<(tokio::time::Instant, u64)>,
-    flow_bytes: u64,
-    ttft_ms: Option<u64>,
     first_token_at: Option<tokio::time::Instant>,
-    first_text_at: Option<tokio::time::Instant>,
-    first_reasoning_at: Option<tokio::time::Instant>,
-    last_reasoning_at: Option<tokio::time::Instant>,
-    last_output_at: Option<tokio::time::Instant>,
+    closed_segments: Vec<PerfSeries>,
+    active_segment: Option<PerfSeries>,
+    closed_runs: Vec<PerfSeries>,
+    active_run: Option<PerfSeries>,
     last_emit: Option<tokio::time::Instant>,
-    reasoning_again: bool,
-    saw_sealed_reasoning: bool,
-    saw_tool_output: bool,
-    reasoning_cjk_chars: u64,
-    reasoning_other_chars: u64,
-    answer_cjk_chars: u64,
-    answer_other_chars: u64,
+    ema_tps: Option<f64>,
+    total_local_tokens: f64,
+    saw_streamed_reasoning: bool,
+    saw_streamed_tool: bool,
+    saw_unstreamed_block: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SegmentEval {
+    tokens: f64,
+    span_ms: u64,
+    high_quality: bool,
+}
+
+fn push_merged_point(points: &mut Vec<PerfPoint>, at: tokio::time::Instant, tokens: f64) {
+    if let Some(last) = points.last_mut() {
+        if at.saturating_duration_since(last.at) < MODEL_PERF_MERGE_EPSILON {
+            last.tokens += tokens;
+            return;
+        }
+    }
+    if points.len() < MODEL_PERF_MAX_POINTS_PER_SERIES {
+        points.push(PerfPoint { at, tokens });
+    } else if let Some(last) = points.last_mut() {
+        last.at = at;
+        last.tokens += tokens;
+    }
+}
+
+fn median_gap_ms(points: &[PerfPoint]) -> Option<u64> {
+    if points.len() < 4 {
+        return None;
+    }
+    let mut gaps: Vec<u64> = points
+        .windows(2)
+        .map(|w| w[1].at.saturating_duration_since(w[0].at).as_millis() as u64)
+        .collect();
+    gaps.sort_unstable();
+    let mid = gaps.len() / 2;
+    if gaps.len() % 2 == 0 {
+        Some((gaps[mid - 1] + gaps[mid]) / 2)
+    } else {
+        Some(gaps[mid])
+    }
+}
+
+fn compute_flow_ratio(eff_points: &[PerfPoint], span_ms: u64) -> f64 {
+    if eff_points.is_empty() || span_ms == 0 {
+        return 0.0;
+    }
+    let total: f64 = eff_points.iter().map(|p| p.tokens).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let p10_target = 0.10 * total;
+    let p90_target = 0.90 * total;
+    let mut acc = 0.0f64;
+    let mut t_p10 = None;
+    let mut t_p90 = None;
+    for p in eff_points {
+        acc += p.tokens;
+        if t_p10.is_none() && acc >= p10_target {
+            t_p10 = Some(p.at);
+        }
+        if t_p90.is_none() && acc >= p90_target {
+            t_p90 = Some(p.at);
+            break;
+        }
+    }
+    let last_at = eff_points.last().map(|p| p.at).unwrap();
+    let p10 = t_p10.unwrap_or(last_at);
+    let p90 = t_p90.unwrap_or(last_at);
+    let flow_ms = ((p90.saturating_duration_since(p10).as_millis() as f64) * 1.25).max(1.0);
+    flow_ms / span_ms as f64
+}
+
+fn eval_segment_slice(points: &[PerfPoint]) -> Option<SegmentEval> {
+    // 冷启动开局离群首间隔剥离：若前 2 点间夹了偶发长停顿，但后续进入稳定快流，从第 1 点起算。
+    // 先检查首间隔门槛再取样算中位数，避免正常快流在长切片上做全量排序。
+    let pts = if points.len() >= 5 {
+        let g0 = points[1]
+            .at
+            .saturating_duration_since(points[0].at)
+            .as_millis() as u64;
+        if g0 >= MODEL_PERF_FAST_STALL_MIN_MS {
+            let sample_end = points.len().min(1 + MODEL_PERF_MEDIAN_SAMPLE_CAP);
+            if let Some(tail_med) = median_gap_ms(&points[1..sample_end]) {
+                if tail_med < MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS
+                    && g0 > MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(tail_med)
+                {
+                    &points[1..]
+                } else {
+                    points
+                }
+            } else {
+                points
+            }
+        } else {
+            points
+        }
+    } else {
+        points
+    };
+
+    let k = pts.len().saturating_sub(1);
+    if k == 0 {
+        return None;
+    }
+    let span_ms = pts[k].at.saturating_duration_since(pts[0].at).as_millis() as u64;
+    if span_ms == 0 {
+        return None;
+    }
+    let eff_tokens: f64 = pts[1..].iter().map(|p| p.tokens).sum();
+    if eff_tokens <= 0.0 {
+        return None;
+    }
+    let tps = eff_tokens * 1000.0 / span_ms as f64;
+    if !tps.is_finite() || tps <= 0.0 || tps > MODEL_PERF_MAX_TPS {
+        return None;
+    }
+
+    if k == 1 {
+        // 类别 3：双大段半流（共 2 个大语义块，排除 1 字占位后憋大包与微粘包）。
+        let c0 = pts[0].tokens;
+        if c0 < MODEL_PERF_PAIR_MIN_FIRST_TOKENS || eff_tokens / c0 > MODEL_PERF_PAIR_MAX_RATIO {
+            return None;
+        }
+        let fast_ok =
+            span_ms >= MODEL_PERF_PAIR_FAST_MIN_MS && eff_tokens >= MODEL_PERF_PAIR_FAST_MIN_TOKENS;
+        let slow_ok =
+            span_ms >= MODEL_PERF_PAIR_SLOW_MIN_MS && eff_tokens >= MODEL_PERF_PAIR_SLOW_MIN_TOKENS;
+        if fast_ok || slow_ok {
+            return Some(SegmentEval {
+                tokens: eff_tokens,
+                span_ms,
+                high_quality: false,
+            });
+        }
+        return None;
+    }
+
+    // 类别 1 & 2：多片连续流（K >= 2，即 3+ 个时间点），校验最大空档占比与到达均匀度。
+    let max_gap_ms = pts
+        .windows(2)
+        .map(|w| w[1].at.saturating_duration_since(w[0].at).as_millis() as u64)
+        .max()
+        .unwrap_or(0);
+    if (max_gap_ms as f64) > MODEL_PERF_MAX_GAP_SHARE * (span_ms as f64) {
+        return None;
+    }
+    let flow_ratio = compute_flow_ratio(&pts[1..], span_ms);
+    if flow_ratio < MODEL_PERF_MIN_FLOW_RATIO {
+        return None;
+    }
+    let fast_min_tokens = if k >= 4 {
+        MODEL_PERF_MULTI_FAST_MIN_TOKENS_FINE
+    } else {
+        MODEL_PERF_MULTI_FAST_MIN_TOKENS_COARSE
+    };
+    let slow_min_tokens = if k >= 4 {
+        MODEL_PERF_MULTI_SLOW_MIN_TOKENS_FINE
+    } else {
+        MODEL_PERF_MULTI_SLOW_MIN_TOKENS_COARSE
+    };
+    let fast_ok = span_ms >= MODEL_PERF_MULTI_FAST_MIN_MS && eff_tokens >= fast_min_tokens;
+    let slow_ok = span_ms >= MODEL_PERF_MULTI_SLOW_MIN_MS && eff_tokens >= slow_min_tokens;
+    if fast_ok || slow_ok {
+        Some(SegmentEval {
+            tokens: eff_tokens,
+            span_ms,
+            high_quality: span_ms >= MODEL_PERF_UPSTREAM_HIGH_QUALITY_MS
+                && flow_ratio >= MODEL_PERF_UPSTREAM_HIGH_QUALITY_FLOW,
+        })
+    } else {
+        None
+    }
+}
+
+fn upstream_blend_factor(
+    completion_tokens: u32,
+    total_local_tokens: f64,
+    saw_unstreamed_block: bool,
+    quality: f64,
+) -> f64 {
+    if completion_tokens == 0 || saw_unstreamed_block || total_local_tokens <= 0.0 || quality <= 0.0
+    {
+        return 1.0;
+    }
+    let ratio = f64::from(completion_tokens) / total_local_tokens;
+    let w_ratio = if ratio < MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT
+        || ratio > MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT
+    {
+        0.0
+    } else if ratio <= MODEL_PERF_UPSTREAM_RATIO_CORE_LOW {
+        MODEL_PERF_UPSTREAM_MAX_WEIGHT
+            * ((ratio - MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT)
+                / (MODEL_PERF_UPSTREAM_RATIO_CORE_LOW - MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT))
+    } else if ratio <= MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH {
+        MODEL_PERF_UPSTREAM_MAX_WEIGHT
+    } else {
+        MODEL_PERF_UPSTREAM_MAX_WEIGHT
+            * ((MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT - ratio)
+                / (MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT - MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH))
+    };
+    let weight = (w_ratio * quality).clamp(0.0, 1.0);
+    1.0 + weight * (ratio - 1.0)
+}
+
+fn eval_stutter_run(points: &[PerfPoint]) -> Option<(f64, u64)> {
+    let k = points.len().saturating_sub(1);
+    if k < 3 {
+        return None;
+    }
+    let span_ms = points[k]
+        .at
+        .saturating_duration_since(points[0].at)
+        .as_millis() as u64;
+    if span_ms < MODEL_PERF_STUTTER_MIN_MS {
+        return None;
+    }
+    let mut waves = 1usize;
+    let mut last_wave_at = points[0].at;
+    for p in &points[1..] {
+        if p.at.saturating_duration_since(last_wave_at).as_millis() as u64
+            >= MODEL_PERF_STUTTER_WAVE_GAP_MS
+        {
+            waves += 1;
+            last_wave_at = p.at;
+        }
+    }
+    if waves < MODEL_PERF_STUTTER_MIN_WAVES {
+        return None;
+    }
+    let eff_tokens: f64 = points[1..].iter().map(|p| p.tokens).sum();
+    if eff_tokens < MODEL_PERF_STUTTER_MIN_TOKENS {
+        return None;
+    }
+    if compute_flow_ratio(&points[1..], span_ms) < MODEL_PERF_MIN_FLOW_RATIO {
+        return None;
+    }
+    let tps = eff_tokens * 1000.0 / span_ms as f64;
+    if !tps.is_finite() || tps <= 0.0 || tps > MODEL_PERF_MAX_TPS {
+        return None;
+    }
+    Some((eff_tokens, span_ms))
 }
 
 impl ModelPerfAccumulator {
     fn start_first_token(&mut self, now: tokio::time::Instant) {
-        if self.first_token_at.is_none() {
-            self.first_token_at = Some(now);
-            self.last_output_at = Some(now);
-            // 不预先锁定 last_emit：极快或短响应在首个有效样本达到时即可立即广播，后续再按 250ms 节流。
-        }
-    }
-
-    fn set_ttft_ms(&mut self, ttft_ms: u64) {
-        self.ttft_ms.get_or_insert(ttft_ms);
-    }
-
-    fn note_tool_output(&mut self, now: tokio::time::Instant) {
-        self.start_first_token(now);
-        if self.reasoning_again {
-            self.first_text_at = Some(now);
-            self.reasoning_again = false;
-        }
-        // 工具参数受 JSON 校验与网关攒包影响，与纯自然语言解码速率口径不同：
-        // 标记本轮含工具输出并冻结工具前实时速率，不再继续把工具 chunk 混入 TPS。
-        self.saw_tool_output = true;
-        self.last_chunk_channel = Some(PerfChannel::Tool);
-    }
-
-    fn has_streamed_reasoning(&self) -> bool {
-        self.reasoning_cjk_chars > 0 || self.reasoning_other_chars > 0
-    }
-
-    fn has_timed_reasoning(&self) -> bool {
-        matches!(
-            (self.first_reasoning_at, self.last_reasoning_at),
-            (Some(first), Some(last))
-                if last.saturating_duration_since(first).as_millis() as u64
-                    >= MODEL_PERF_MIN_DECODE_MS
-        )
-    }
-
-    fn note_reasoning_item(&mut self, has_text: bool, has_opaque: bool) {
-        // 仅当推理块本身未伴随增量流（纯加密块或整块回填摘要）时才视作密封/未流式思考；
-        // 流末由适配器统一 flush 的常规 `ReasoningItem` 不应重复污染起点。
-        let unstreamed_sealed = (has_opaque && !has_text) || !self.has_streamed_reasoning();
-        if unstreamed_sealed {
-            self.saw_sealed_reasoning = true;
-            if self.first_text_at.is_some() {
-                self.reasoning_again = true;
-            }
-        }
+        self.first_token_at.get_or_insert(now);
     }
 
     fn push_text(&mut self, text: &str, now: tokio::time::Instant) {
         if text.is_empty() {
             return;
         }
-        if (self.first_text_at.is_none() || self.reasoning_again) && !text.trim().is_empty() {
-            self.first_text_at = Some(now);
-            self.reasoning_again = false;
-        }
-        self.push_channel(text, PerfChannel::Text, now);
+        let tokens = estimate_perceived_tokens(text);
+        self.push_sample(PerfChannel::Text, tokens, now);
     }
 
     fn push_reasoning(&mut self, text: &str, now: tokio::time::Instant) {
         if text.is_empty() {
             return;
         }
-        self.first_reasoning_at.get_or_insert(now);
-        self.last_reasoning_at = Some(now);
-        if self.first_text_at.is_some() {
-            self.reasoning_again = true;
-        }
-        self.push_channel(text, PerfChannel::Reasoning, now);
+        let tokens = estimate_perceived_tokens(text);
+        self.push_sample(PerfChannel::Reasoning, tokens, now);
     }
 
-    fn push_channel(&mut self, text: &str, channel: PerfChannel, now: tokio::time::Instant) {
-        if text.is_empty() || channel == PerfChannel::Tool {
+    fn push_tool_delta(&mut self, name: Option<&str>, arguments: &str, now: tokio::time::Instant) {
+        let mut tokens = 0.0f64;
+        if let Some(n) = name {
+            if !n.is_empty() {
+                tokens += estimate_perceived_tokens(n);
+            }
+        }
+        if !arguments.is_empty() {
+            tokens += estimate_perceived_tokens(arguments);
+        }
+        if tokens > 0.0 {
+            self.push_sample(PerfChannel::Tool, tokens, now);
+        }
+    }
+
+    fn note_reasoning_item(&mut self, has_text: bool, has_opaque: bool) {
+        if (has_opaque && !has_text) || !self.saw_streamed_reasoning {
+            self.saw_unstreamed_block = true;
+        }
+    }
+
+    fn note_complete_tool_call(&mut self) {
+        if !self.saw_streamed_tool {
+            self.saw_unstreamed_block = true;
+        }
+    }
+
+    fn push_sample(&mut self, channel: PerfChannel, tokens: f64, now: tokio::time::Instant) {
+        if tokens <= 0.0 {
             return;
         }
-        let (cjk, other) = count_output_chars(text);
+        self.total_local_tokens += tokens;
         match channel {
-            PerfChannel::Reasoning => {
-                self.reasoning_cjk_chars = self.reasoning_cjk_chars.saturating_add(cjk);
-                self.reasoning_other_chars = self.reasoning_other_chars.saturating_add(other);
-            }
-            PerfChannel::Text => {
-                self.answer_cjk_chars = self.answer_cjk_chars.saturating_add(cjk);
-                self.answer_other_chars = self.answer_other_chars.saturating_add(other);
-            }
-            PerfChannel::Tool => return,
+            PerfChannel::Reasoning => self.saw_streamed_reasoning = true,
+            PerfChannel::Tool => self.saw_streamed_tool = true,
+            PerfChannel::Text => {}
         }
-        self.flow_bytes = self.flow_bytes.saturating_add(text.len() as u64);
-        if let Some((last_at, last_sum)) = self.flow_marks.back_mut() {
-            if now.saturating_duration_since(*last_at) < std::time::Duration::from_millis(1) {
-                *last_sum = self.flow_bytes;
-            } else {
-                self.flow_marks.push_back((now, self.flow_bytes));
+        // 规则 1：跨通道硬切段（Reasoning <-> Text <-> Tool），阶段切换空档绝不计入吐字分母。
+        if self
+            .active_run
+            .as_ref()
+            .is_some_and(|r| r.channel != channel)
+        {
+            if let Some(seg) = self.active_segment.take() {
+                self.closed_segments.push(seg);
             }
-        } else {
-            self.flow_marks.push_back((now, self.flow_bytes));
+            if let Some(run) = self.active_run.take() {
+                self.closed_runs.push(run);
+            }
+        }
+        // 规则 2：同通道自适应离群停顿切段（仅切 PerfSegment，不切断 ChannelRun 以供卡顿慢流兜底）。
+        // 所有切段分支都要求 gap >= 600ms，因此未达门槛的正常增量直接跳过中位数排序。
+        if let Some(seg) = self.active_segment.as_ref() {
+            if let Some(last) = seg.points.last() {
+                let gap_ms = now.saturating_duration_since(last.at).as_millis() as u64;
+                if gap_ms >= MODEL_PERF_FAST_STALL_MIN_MS {
+                    let med_start = seg
+                        .points
+                        .len()
+                        .saturating_sub(MODEL_PERF_MEDIAN_SAMPLE_CAP);
+                    let should_cut = match median_gap_ms(&seg.points[med_start..]) {
+                        Some(med) if med < MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS => {
+                            gap_ms >= MODEL_PERF_FAST_STALL_MIN_MS
+                                && gap_ms > MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(med)
+                        }
+                        Some(med) => {
+                            gap_ms
+                                > MODEL_PERF_SLOW_STALL_MIN_MS
+                                    .max(MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(med))
+                        }
+                        None => gap_ms >= MODEL_PERF_COLD_STALL_MS,
+                    };
+                    if should_cut {
+                        if let Some(closed) = self.active_segment.take() {
+                            self.closed_segments.push(closed);
+                        }
+                    }
+                }
+            }
         }
 
-        // 停顿超过 600ms、离开工具阶段或从思考切换到正文且存在 >= 400ms 过渡停顿，
-        // 重置实时滑窗避免旧块在 trim 后只剩少量新 token 却除以长窗口分母。
-        if let Some((last_at, _, _)) = self.chunks.back() {
-            let gap = now.saturating_duration_since(*last_at);
-            let phase_switch_gap = self.last_chunk_channel == Some(PerfChannel::Tool)
-                || (self.last_chunk_channel == Some(PerfChannel::Reasoning)
-                    && channel != PerfChannel::Reasoning
-                    && gap >= MODEL_PERF_PHASE_SWITCH_GAP);
-            if gap >= MODEL_PERF_PAUSE_RESET_GAP || phase_switch_gap {
-                self.chunks.clear();
-            }
-        }
-        self.last_chunk_channel = Some(channel);
-        self.chunks.push_back((now, cjk, other));
-        self.last_output_at = Some(now);
-        self.trim(now);
-    }
+        let seg = self.active_segment.get_or_insert_with(|| PerfSeries {
+            channel,
+            points: Vec::new(),
+        });
+        push_merged_point(&mut seg.points, now, tokens);
 
-    fn trim(&mut self, now: tokio::time::Instant) {
-        let cutoff = now.checked_sub(MODEL_PERF_WINDOW).unwrap_or(now);
-        while self.chunks.front().is_some_and(|(at, _, _)| *at < cutoff) {
-            self.chunks.pop_front();
-        }
+        let run = self.active_run.get_or_insert_with(|| PerfSeries {
+            channel,
+            points: Vec::new(),
+        });
+        push_merged_point(&mut run.points, now, tokens);
     }
 
     fn emit_interval_elapsed(&self, now: tokio::time::Instant) -> bool {
@@ -266,166 +523,122 @@ impl ModelPerfAccumulator {
         if !self.emit_interval_elapsed(now) {
             return None;
         }
-        let tps = self.current_tps(now)?;
-        self.last_emit = Some(now);
-        Some(tps)
-    }
-
-    /// 与 magpie `flowMs` 同口径：仅测量从 `from` 起内容到达中间 80% 字节的时间跨度并还原，
-    /// 专门用于终态突发检测（`flow * 4 < tail`），不作为 TPS 分母。
-    fn flow_ms_from(&self, from: tokio::time::Instant) -> Option<u64> {
-        if self.flow_marks.is_empty() || self.flow_bytes == 0 {
-            return None;
-        }
-        let mut base = 0u64;
-        for (at, sum) in &self.flow_marks {
-            if *at >= from {
-                break;
-            }
-            base = *sum;
-        }
-        let total = self.flow_bytes.saturating_sub(base);
-        if total == 0 {
-            return None;
-        }
-        let at_share = |share: u64| {
-            self.flow_marks
-                .iter()
-                .find(|(at, sum)| {
-                    *at >= from && sum.saturating_sub(base).saturating_mul(100) >= total * share
-                })
-                .map(|(at, _)| *at)
-                .unwrap_or_else(|| self.flow_marks.back().map(|(at, _)| *at).unwrap())
+        let raw = self.current_tps(now)? as f64;
+        let smoothed = match self.ema_tps {
+            Some(prev) => MODEL_PERF_EMA_PREV_WEIGHT * prev + MODEL_PERF_EMA_CURR_WEIGHT * raw,
+            None => raw,
         };
-        let p10 = at_share(10);
-        let p90 = at_share(90);
-        let span_ms = p90.saturating_duration_since(p10).as_millis() as u64;
-        Some((span_ms.saturating_mul(10) / 8).max(1))
+        self.ema_tps = Some(smoothed);
+        self.last_emit = Some(now);
+        Some(smoothed as f32)
     }
 
     fn current_tps(&self, now: tokio::time::Instant) -> Option<f32> {
-        if self.last_chunk_channel == Some(PerfChannel::Tool) {
-            return None;
+        if let Some(seg) = self.active_segment.as_ref() {
+            if let (Some(first), Some(last)) = (seg.points.first(), seg.points.last()) {
+                let slow_cutoff = now.checked_sub(MODEL_PERF_SLOW_WINDOW).unwrap_or(now);
+                let recent_start = seg.points.partition_point(|p| p.at < slow_cutoff);
+                let recent = &seg.points[recent_start..];
+                let med_slice =
+                    &recent[recent.len().saturating_sub(MODEL_PERF_MEDIAN_SAMPLE_CAP)..];
+                let med = median_gap_ms(med_slice);
+                let silence_limit_ms = match med {
+                    Some(m) if m >= MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS => {
+                        MODEL_PERF_SLOW_STALL_MIN_MS
+                            .max(MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(m))
+                    }
+                    Some(_) => MODEL_PERF_FAST_STALL_MIN_MS,
+                    None => MODEL_PERF_COLD_STALL_MS,
+                };
+                if (now.saturating_duration_since(last.at).as_millis() as u64) < silence_limit_ms {
+                    let is_slow_window = med
+                        .is_some_and(|m| m >= MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS)
+                        || (med.is_none()
+                            && last.at.saturating_duration_since(first.at).as_millis() as u64
+                                >= MODEL_PERF_MULTI_SLOW_MIN_MS);
+                    let window = if is_slow_window {
+                        MODEL_PERF_SLOW_WINDOW
+                    } else {
+                        MODEL_PERF_FAST_WINDOW
+                    };
+                    let cutoff = now.checked_sub(window).unwrap_or(now);
+                    let start_idx = seg.points.partition_point(|p| p.at < cutoff);
+                    if let Some(eval) = eval_segment_slice(&seg.points[start_idx..]) {
+                        return Some((eval.tokens * 1000.0 / eval.span_ms as f64) as f32);
+                    }
+                }
+            }
         }
-        let cutoff = now.checked_sub(MODEL_PERF_WINDOW).unwrap_or(now);
-        let mut iter = self.chunks.iter().filter(|(at, _, _)| *at >= cutoff);
-        let (first_at, _, _) = *iter.next()?;
-        let mut last_at = first_at;
-        let mut cjk = 0u64;
-        let mut other = 0u64;
-        let mut count_after_first = 0usize;
-        for (at, chunk_cjk, chunk_other) in iter {
-            last_at = *at;
-            cjk = cjk.saturating_add(*chunk_cjk);
-            other = other.saturating_add(*chunk_other);
-            count_after_first += 1;
+        if let Some(run) = self.active_run.as_ref() {
+            if let Some(last) = run.points.last() {
+                if (now.saturating_duration_since(last.at).as_millis() as u64)
+                    < MODEL_PERF_SLOW_STALL_MIN_MS
+                {
+                    let cutoff = now.checked_sub(MODEL_PERF_SLOW_WINDOW).unwrap_or(now);
+                    let start_idx = run.points.partition_point(|p| p.at < cutoff);
+                    if let Some((tokens, span_ms)) = eval_stutter_run(&run.points[start_idx..]) {
+                        return Some((tokens * 1000.0 / span_ms as f64) as f32);
+                    }
+                }
+            }
         }
-        if count_after_first == 0
-            || now.saturating_duration_since(last_at) >= MODEL_PERF_PAUSE_RESET_GAP
-        {
-            return None;
-        }
-        // 只用窗口内首末 chunk 的真实跨度计算，严禁拿全局 flow_window_ms 当分母。
-        // 首 chunk 仅作区间左边界，不计入其到来前未知耗时产出的 token，避免开局飙到 400+。
-        let span = last_at.saturating_duration_since(first_at);
-        if span < MODEL_PERF_MIN_LIVE_SPAN {
-            return None;
-        }
-        let tokens = estimate_output_tokens_from_counts(cjk, other);
-        if tokens == 0 {
-            return None;
-        }
-        let tps = tokens as f64 * 1000.0 / span.as_millis() as f64;
-        if tps > MODEL_PERF_MAX_TPS {
-            return None;
-        }
-        Some(tps as f32)
+        None
     }
 
     fn final_tps(&self, completion_tokens: u32) -> Option<f32> {
-        // 含工具调用的轮次不结算终态 TPS：工具 JSON 与网关校验停顿会把速率拖成 70/30，
-        // 返回 None 让前端保留已测得的正常解码速率，最终由纯文本终答结算精确值。
-        if self.saw_tool_output {
-            return None;
-        }
-        // 密封/未流式思考且未拆分思考 token 时，避免把隐藏思考计入短正文耗时（同 magpie hidesReasoning）。
-        if self.saw_sealed_reasoning && !self.has_timed_reasoning() {
-            return None;
-        }
-        let decode_start = self.first_token_at?;
-        let end_at = self.last_output_at?;
-        let generation_ms = end_at.saturating_duration_since(decode_start).as_millis() as u64;
-        if generation_ms < MODEL_PERF_MIN_DECODE_MS {
-            return None;
-        }
-        let tokens = if completion_tokens > 0 {
-            u64::from(completion_tokens)
-        } else {
-            estimate_output_tokens_from_counts(
-                self.reasoning_cjk_chars
-                    .saturating_add(self.answer_cjk_chars),
-                self.reasoning_other_chars
-                    .saturating_add(self.answer_other_chars),
-            )
-        };
-        if tokens == 0 {
-            return None;
-        }
-        let tps = tokens as f64 * 1000.0 / generation_ms as f64;
-        if tps > MODEL_PERF_MAX_TPS {
-            return None;
-        }
-        // 1) 长尾正文流式有效跨度不足尾窗 1/4（`flow * HeldShare < tail`）：
-        //    只对 >= 200ms 的尾窗做攒包突发检测，避免 20~199ms 的极快短答因首包字节较小被误判成攒包。
-        let from_at = if self.has_streamed_reasoning() {
-            self.first_text_at.unwrap_or(decode_start)
-        } else {
-            decode_start
-        };
-        let tail_ms = end_at.saturating_duration_since(from_at).as_millis() as u64;
-        if tail_ms >= MODEL_PERF_BURST_TAIL_MS {
-            if let Some(flow_ms) = self.flow_ms_from(from_at) {
-                if flow_ms.saturating_mul(MODEL_PERF_HELD_SHARE) < tail_ms {
-                    return None;
+        let mut total_tokens = 0.0f64;
+        let mut total_ms = 0u64;
+        let mut high_quality_ms = 0u64;
+        for seg in self
+            .closed_segments
+            .iter()
+            .chain(self.active_segment.iter())
+        {
+            if let Some(eval) = eval_segment_slice(&seg.points) {
+                total_tokens += eval.tokens;
+                total_ms = total_ms.saturating_add(eval.span_ms);
+                if eval.high_quality {
+                    high_quality_ms = high_quality_ms.saturating_add(eval.span_ms);
                 }
             }
         }
-        // 2) 短窗口高等待且存在未流式隐藏思考膨胀时才拦截（`w < HeldWindowMs && start > HeldShare * w` 且
-        //    completion 远超可见流式估算 token）；长上下文 prefill 造成的高 TTFT + 极快真实短答不得误杀成 “—”。
-        let visible_est = estimate_output_tokens_from_counts(
-            self.reasoning_cjk_chars
-                .saturating_add(self.answer_cjk_chars),
-            self.reasoning_other_chars
-                .saturating_add(self.answer_other_chars),
-        );
-        if let Some(ttft_ms) = self.ttft_ms {
-            if generation_ms < MODEL_PERF_HELD_WINDOW_MS
-                && ttft_ms > MODEL_PERF_HELD_SHARE.saturating_mul(generation_ms)
-                && tokens > visible_est.saturating_mul(2).max(10)
+        if total_ms > 0 && total_tokens > 0.0 {
+            let quality = if total_ms >= MODEL_PERF_UPSTREAM_HIGH_QUALITY_MS
+                && high_quality_ms.saturating_mul(2) >= total_ms
             {
-                return None;
-            }
-        }
-        // 3) 答案速率超过思考速率 20 倍（`answer * (firstText - ttft) > ThinkPace * reasoning * tail`）
-        if let Some(ft) = self.first_text_at {
-            let reasoning_est = estimate_output_tokens_from_counts(
-                self.reasoning_cjk_chars,
-                self.reasoning_other_chars,
+                1.0
+            } else {
+                0.5
+            };
+            let blend = upstream_blend_factor(
+                completion_tokens,
+                self.total_local_tokens,
+                self.saw_unstreamed_block,
+                quality,
             );
-            let answer_est =
-                estimate_output_tokens_from_counts(self.answer_cjk_chars, self.answer_other_chars);
-            if reasoning_est > 0 && answer_est > 0 {
-                let think_ms = ft.saturating_duration_since(decode_start).as_millis();
-                let tail = end_at.saturating_duration_since(ft).as_millis();
-                if (tail > 0 || answer_est >= 20)
-                    && u128::from(answer_est) * think_ms
-                        > MODEL_PERF_THINK_PACE * u128::from(reasoning_est) * tail
-                {
-                    return None;
-                }
+            let calibrated_tokens = total_tokens * blend;
+            let tps = calibrated_tokens * 1000.0 / total_ms as f64;
+            if tps.is_finite() && tps > 0.0 && tps <= MODEL_PERF_MAX_TPS {
+                return Some(tps as f32);
             }
         }
-        Some(tps as f32)
+
+        // 规则 4 卡顿兜底：仅信纯本地体感，不融合上游。
+        let mut stutter_tokens = 0.0f64;
+        let mut stutter_ms = 0u64;
+        for run in self.closed_runs.iter().chain(self.active_run.iter()) {
+            if let Some((tokens, span_ms)) = eval_stutter_run(&run.points) {
+                stutter_tokens += tokens;
+                stutter_ms = stutter_ms.saturating_add(span_ms);
+            }
+        }
+        if stutter_ms > 0 && stutter_tokens > 0.0 {
+            let tps = stutter_tokens * 1000.0 / stutter_ms as f64;
+            if tps.is_finite() && tps > 0.0 && tps <= MODEL_PERF_MAX_TPS {
+                return Some(tps as f32);
+            }
+        }
+        None
     }
 }
 
@@ -1638,6 +1851,8 @@ pub struct Agent {
     /// thresholds (5K/13K, coding-mode, etc.) are policy, NOT a kernel default —
     /// the neutral default is OFF.
     compact_threshold: Option<f32>,
+    /// 前端「上下文与压缩」6 项配置热更新共享句柄；注入后实时覆盖静态 `compact_threshold`。
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     /// Optional durable writer for committed manual compactions. `None` is an
     /// explicitly ephemeral agent; session-bound production assembly injects one.
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
@@ -1691,7 +1906,8 @@ pub struct Agent {
     session_id: Option<Arc<str>>,
     /// Injectable monotonic clock for the turn `elapsed_ms` sidecar — the kernel's one
     /// TIME-determinism seam (default [`SystemClock`]; a `FixedClock` makes a run's
-    /// snapshots byte-reproducible for eval/replay). See [`crate::clock`].
+    /// snapshots byte-reproducible for eval/replay). TTFT/TPS use Tokio's monotonic
+    /// clock directly and are intentionally unaffected. See [`crate::clock`].
     clock: Arc<dyn Clock>,
     /// When `true`, a cancelled turn PRESERVES its partial assistant/tool work in
     /// history (backfilled to stay API-valid) instead of rolling back. Default
@@ -1750,6 +1966,7 @@ impl Agent {
             max_parallel_tools: self.max_parallel_tools,
             compaction: self.compaction,
             compact_threshold: self.compact_threshold,
+            compaction_config: self.compaction_config,
             compaction_checkpoint: self.compaction_checkpoint,
             timeouts: self.timeouts,
             first_token_retries: self.first_token_retries,
@@ -1859,6 +2076,7 @@ struct RunningAgent {
     max_parallel_tools: Option<usize>,
     compaction: Arc<dyn CompactionStrategy>,
     compact_threshold: Option<f32>,
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
     /// LIVENESS: three-phase content clocks + transport defaults.
     timeouts: crate::timeouts::TimeoutPolicy,
@@ -1993,43 +2211,112 @@ impl RunningAgent {
         est.min(u32::MAX as u64) as u32
     }
 
+    /// 读取当前生效的 6 项「上下文与压缩」运行期配置（有热更新句柄时实时读取）。
+    fn effective_compaction_config(
+        &self,
+    ) -> Option<crate::message::ContextCompactionRuntimeConfig> {
+        self.compaction_config
+            .as_ref()
+            .map(|cfg| cfg.read().unwrap_or_else(|e| e.into_inner()).normalized())
+    }
+
+    /// 读取当前生效的标准压缩水位（优先使用热更新共享配置，未注入时回退静态 `compact_threshold`）。
+    fn effective_compact_threshold(&self) -> Option<f32> {
+        if let Some(cfg) = self.effective_compaction_config() {
+            return Some(cfg.compact_threshold);
+        }
+        self.compact_threshold
+    }
+
+    /// 当前是否处于前端「预压缩（`precompute`）」模式（`legacy` 或未启用时均为 `false`）。
+    fn is_precompute_mode(&self) -> bool {
+        self.effective_compaction_config()
+            .is_some_and(|cfg| cfg.is_precompute())
+    }
+
     fn should_compact(&self, convo: &Conversation) -> Option<CompactTrigger> {
-        self.should_compact_with_mode(convo, false)
+        self.should_compact_with_mode(convo, false, 0)
     }
 
     /// 任务边界自动压缩评估：既覆盖高水位（Tier-1.5 / Tier-2），也允许在完整 Turn 边界
-    /// 由策略只读预检唤醒 Tier-1 轻量无损脱脂（冷缓存 5 分钟免费清 / 热脉冲三锁）。
-    fn should_compact_at_boundary(&self, convo: &Conversation) -> Option<CompactTrigger> {
-        self.should_compact_with_mode(convo, true)
+    /// 由策略只读预检唤醒 Tier-1 轻量无损脱脂或预压缩 0ms 换入。
+    fn should_compact_at_boundary_with_incoming(
+        &self,
+        convo: &Conversation,
+        incoming_user_tokens: u32,
+    ) -> Option<CompactTrigger> {
+        self.should_compact_with_mode(convo, true, incoming_user_tokens)
+    }
+
+    /// 电平触发异步预压缩起飞检查（严格受 `compaction_strategy == Precompute` 门控）。
+    /// 仅在热前缀未变更（`appended_only`）且当前槽空无在飞时起飞，单轮正常结束绝不取消后台任务。
+    fn maybe_start_precompute_now(
+        &self,
+        convo: &Conversation,
+        wire_msgs: &[Message],
+        defs: &[crate::tool::ToolDef],
+        est_used: u32,
+        appended_only: bool,
+    ) {
+        if !self.compaction.is_enabled() || !self.is_precompute_mode() || !appended_only {
+            return;
+        }
+        let Some(rt_cfg) = self.effective_compaction_config() else {
+            return;
+        };
+        let pinned = self.provider.pinned_snapshot();
+        let raw_window = pinned.context_window;
+        if raw_window == 0 {
+            return;
+        }
+        let budget = input_watermark_budget(raw_window);
+        let used = est_used.max(convo.last_pressure().1);
+        let util = if budget > 0 {
+            used as f32 / budget as f32
+        } else {
+            0.0
+        };
+        let view = CompactionView {
+            messages: &convo.messages,
+            trigger: CompactTrigger::Auto { utilization: util },
+            ctx_window: budget,
+            used_tokens: used,
+            utilization: util,
+            sacred_floor: convo.sacred_floor(),
+            at_turn_boundary: true,
+            now_ms: now_epoch_ms(),
+            compact_threshold: self.effective_compact_threshold(),
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: convo.compaction_baseline_tokens,
+            wire_messages: Some(wire_msgs),
+            tools: defs,
+            chat_options: pinned.chat_options.as_ref(),
+            model_id: &pinned.model_name,
+            provider_scope: &pinned.provider_scope,
+            raw_ctx_window: raw_window,
+            anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+            runtime_config: Some(rt_cfg),
+        };
+        let _ = self.compaction.maybe_start_precompute(&view);
     }
 
     fn should_compact_with_mode(
         &self,
         convo: &Conversation,
         at_turn_boundary: bool,
+        incoming_user_tokens: u32,
     ) -> Option<CompactTrigger> {
-        let thresh = self.compact_threshold?;
+        let thresh = self.effective_compact_threshold()?;
+        let runtime_cfg = self.effective_compaction_config();
         let include_reasoning = !self.provider.excludes_reasoning_history();
-        // Measure the context the NEXT request will carry: the provider's prompt
-        // PLUS that response's completion (the assistant output is now part of the
-        // history). `meta.used_tokens` alone is the prompt side, so a 20K response
-        // used to arrive "20K under" the real pressure. Fall back to the
-        // conservative estimator when the provider reported no usage.
-        // 跳过没有统计元数据的诊断行（如 503/限流/截断通知），防止上一轮异常收尾屏蔽自动压缩。
-        let (recorded_window, used) = convo.last_measured_meta().map(|meta| {
-            let used = if meta.used_tokens > 0 {
-                meta.used_tokens
-            } else if meta.tokens.prompt > 0 {
-                meta.tokens.prompt.saturating_add(meta.tokens.completion)
-            } else {
-                convo
-                    .messages
-                    .iter()
-                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
-                    .sum()
-            };
-            (meta.ctx_window, used)
-        })?;
+        // 以最近一次实测用量为锚点并叠加后续新增消息（如刚返回的超长工具结果），
+        // 避免长工具输出阶段仅看旧 `used_tokens` 而低估真实压力；无实测时回退保守估算。
+        let (recorded_window, mut used) = convo.anchored_context_tokens(include_reasoning)?;
+        // 仅在前端配置为 `precompute`（预压缩）模式下，任务边界计入即将入队的新用户消息估算值，
+        // 使刚好跨过标准水位时在新消息入队前 0ms 换入，紫线干净平铺在两轮之间；`legacy` 保持原生节奏。
+        if at_turn_boundary && self.is_precompute_mode() {
+            used = used.saturating_add(incoming_user_tokens);
+        }
         // Prefer the live window; fall back to the recorded one only when the live
         // window is unknown (0) — mirrors `run_compaction`, and reproduces the old
         // stored-ratio behavior for the unknown-window case (no regression there).
@@ -2039,7 +2326,7 @@ impl RunningAgent {
         if let Some(trigger) = auto_compact_trigger(used, budget, thresh) {
             return Some(trigger);
         }
-        // 未达大压缩线时，仅在完整 Turn 边界由策略决定是否执行一次 Tier-1 零 LLM 脱脂。
+        // 未达大压缩线时，仅在完整 Turn 边界由策略决定是否执行一次 Tier-1 零 LLM 脱脂或预压缩换入。
         if at_turn_boundary && self.compaction.is_enabled() && budget > 0 {
             let utilization = used as f32 / budget as f32;
             let trigger = CompactTrigger::Auto { utilization };
@@ -2052,10 +2339,17 @@ impl RunningAgent {
                 sacred_floor: convo.sacred_floor(),
                 at_turn_boundary: true,
                 now_ms: now_epoch_ms(),
-                compact_threshold: self.compact_threshold,
+                compact_threshold: Some(thresh),
                 allow_tier15_fallback: true,
                 compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                raw_ctx_window: window,
+                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                runtime_config: runtime_cfg,
+                ..CompactionView::default()
             };
+            if self.is_precompute_mode() && self.compaction.has_ready_precompute(&view) {
+                return Some(trigger);
+            }
             if self.compaction.classify_stage(&view) == CompactionStage::Lightweight {
                 return Some(trigger);
             }
@@ -2079,10 +2373,17 @@ impl RunningAgent {
         convo: &Conversation,
         trigger: &CompactTrigger,
     ) -> (u32, u32, f32) {
+        let include_reasoning = !self.provider.excludes_reasoning_history();
         let (recorded_window, mut used_tokens) = convo
-            .last_measured_meta()
-            .map(|meta| (meta.ctx_window, meta.used_tokens))
-            .unwrap_or((0, 0));
+            .anchored_context_tokens(include_reasoning)
+            .unwrap_or_else(|| {
+                let est = convo
+                    .messages
+                    .iter()
+                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                    .fold(0u32, u32::saturating_add);
+                (0, est)
+            });
         let live_window = self.provider.context_window();
         let window = if live_window > 0 {
             live_window
@@ -2122,6 +2423,15 @@ impl RunningAgent {
         let floor = convo.sacred_floor();
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, trigger);
+        let live_window = self.provider.context_window();
+        let raw_window = if live_window > 0 {
+            live_window
+        } else {
+            convo
+                .last_measured_meta()
+                .map(|m| m.ctx_window)
+                .unwrap_or(ctx_window)
+        };
         self.compaction.classify_stage(&CompactionView {
             messages: &convo.messages,
             trigger: trigger.clone(),
@@ -2131,9 +2441,13 @@ impl RunningAgent {
             sacred_floor: floor,
             at_turn_boundary,
             now_ms: now_epoch_ms(),
-            compact_threshold: self.compact_threshold,
+            compact_threshold: self.effective_compact_threshold(),
             allow_tier15_fallback,
             compaction_baseline_tokens: convo.compaction_baseline_tokens,
+            raw_ctx_window: raw_window,
+            anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+            runtime_config: self.effective_compaction_config(),
+            ..CompactionView::default()
         })
     }
 
@@ -2196,9 +2510,26 @@ impl RunningAgent {
         let floor = convo.sacred_floor();
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, &trigger);
+        let pinned = self.provider.pinned_snapshot();
+        let raw_window = if pinned.context_window > 0 {
+            pinned.context_window
+        } else {
+            convo
+                .last_measured_meta()
+                .map(|m| m.ctx_window)
+                .unwrap_or(ctx_window)
+        };
+        let wire_messages = convo.model_history();
+        let tool_defs = self.tools.defs();
+        let effective_options = pinned
+            .chat_options
+            .clone()
+            .unwrap_or_else(|| self.chat_options.clone());
+        let runtime_cfg = self.effective_compaction_config();
+        let eff_threshold = self.effective_compact_threshold();
         // The view borrows `&convo.messages`; confine that borrow to this block so
         // it is released before the &mut apply below.
-        let plan = {
+        let mut plan = {
             let view = CompactionView {
                 messages: &convo.messages,
                 trigger,
@@ -2208,20 +2539,32 @@ impl RunningAgent {
                 sacred_floor: floor,
                 at_turn_boundary,
                 now_ms: now_epoch_ms(),
-                compact_threshold: self.compact_threshold,
+                compact_threshold: eff_threshold,
                 allow_tier15_fallback,
                 compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                wire_messages: Some(&wire_messages),
+                tools: &tool_defs,
+                chat_options: Some(&effective_options),
+                model_id: &pinned.model_name,
+                provider_scope: &pinned.provider_scope,
+                raw_ctx_window: raw_window,
+                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                runtime_config: runtime_cfg,
             };
-            // Announce BEFORE the plan/summary so drivers render a live
-            // "Compacting..." status for EVERY compaction pass — stub-only passes
-            // included. (For a no-op pass the matching `Compacted`/terminal event
-            // clears the status immediately; a brief flash is preferable to the UI
-            // showing "Working..." while a stub/summary is actually running.)
-            self.rt.emit(AgentEvent::CompactionStarted {
-                trigger: trigger_for_event.clone(),
-            });
+            // 仅在前端配置为 `precompute`（预压缩）模式且命中已就绪暂存（0ms 瞬换）时
+            // 跳过 `CompactionStarted` 避免前端闪烁；`legacy` 模式完全保持原生广播。
+            let skip_started =
+                self.is_precompute_mode() && self.compaction.has_ready_precompute(&view);
+            if !skip_started {
+                self.rt.emit(AgentEvent::CompactionStarted {
+                    trigger: trigger_for_event.clone(),
+                });
+            }
             self.compaction.plan(&view).await
         };
+        let mut plan_metrics = plan.metrics.take();
+        let consumed_precompute = plan.consumed_precompute;
+        let commit_started_at = std::time::Instant::now();
         // Prepare the complete next conversation without changing the live state.
         // A committed MANUAL compaction is checkpointed while this session loop
         // still has exclusive ownership; only a successful save unlocks the final,
@@ -2260,9 +2603,14 @@ impl RunningAgent {
         }
 
         let report = convo.commit_prepared(prepared);
+        if let Some(metrics) = plan_metrics.as_mut() {
+            metrics.commit_ms = commit_started_at.elapsed().as_millis() as u64;
+        }
         let mut post_compact_notice = None;
         if report.committed {
             self.anchor_stale.store(true, Ordering::Relaxed);
+            // 断电幂等：仅在主快照落盘与 `commit_prepared` 均成功后通知策略删侧文件并重置熔断。
+            self.compaction.on_compaction_committed(consumed_precompute);
             let est_before = if used_tokens > 0 {
                 used_tokens as usize
             } else {
@@ -2299,6 +2647,7 @@ impl RunningAgent {
             bytes_after: report.bytes_after,
             committed: report.committed,
             snapshot,
+            metrics: plan_metrics,
         });
         if let Some(notice) = post_compact_notice {
             self.rt.emit(AgentEvent::SystemNotice(notice));
@@ -2409,7 +2758,10 @@ impl RunningAgent {
                 // here (turn just returned) must still flush any orphaned parked request
                 // → Null (fail-closed), so a stranded approval oneshot can't linger. A
                 // no-op map (the common case) is harmless.
-                AgentCommand::Cancel => self.rt.cancel_pending(),
+                AgentCommand::Cancel => {
+                    self.compaction.cancel_inflight_precompute();
+                    self.rt.cancel_pending();
+                }
                 AgentCommand::CancelSteer { text, message_id } => {
                     cancel_pending_steers(&mut pending, text.as_deref(), message_id.as_deref());
                 }
@@ -2580,6 +2932,7 @@ impl RunningAgent {
                 }
             }
         }
+        self.compaction.cancel_inflight_precompute();
         self.hooks.session_end(&convo).await;
     }
 
@@ -2630,7 +2983,17 @@ impl RunningAgent {
         // compaction opens a NEW epoch, then the fresh user message + turn run
         // append-only on the compacted history. NEVER fired inside run_turn's round
         // loop (that would reopen the within-turn cache break).
-        let boundary_summary_latched = if let Some(trigger) = self.should_compact_at_boundary(convo)
+        let incoming_est = if self.is_precompute_mode() {
+            let mut probe = Message::user_with_images(text.clone(), images.clone());
+            if let Some(ctx_text) = synthetic_context.as_deref() {
+                probe.text.push_str(ctx_text);
+            }
+            probe.estimate_tokens_conservative_for_wire(false)
+        } else {
+            0
+        };
+        let boundary_summary_latched = if let Some(trigger) =
+            self.should_compact_at_boundary_with_incoming(convo, incoming_est)
         {
             let stage = self.compaction_trigger_stage(convo, &trigger, true, true);
             let report = self.run_compaction(convo, trigger, None, true, true).await;
@@ -3509,6 +3872,11 @@ impl RunningAgent {
         let mut round_cap = self.max_rounds;
         // 轮次上限触顶后进入“仅总结、禁用工具”的软着陆状态锁，防重试重入叠加卡片与提示词。
         let mut soft_landing_active = false;
+        let init_pinned = self.provider.pinned_snapshot();
+        let mut observed_model_window =
+            (init_pinned.model_name.clone(), init_pinned.context_window);
+        let mut last_wire_est: u32;
+        let mut last_appended_only: bool;
         loop {
             round += 1;
             // 同一逻辑轮的稳定身份：重试时 `round -= 1; continue` 会回到同一个值，
@@ -3684,6 +4052,88 @@ impl RunningAgent {
             // provider can spuriously compact persistent conversation state, while
             // synthesized results can make the final wire larger than estimated.
             Conversation::repair_pairing(&mut messages);
+            let round_pinned = self.provider.pinned_snapshot();
+            if round_pinned.model_name != observed_model_window.0
+                || round_pinned.context_window != observed_model_window.1
+            {
+                self.compaction.on_model_switched(
+                    input_watermark_budget(round_pinned.context_window),
+                    &convo.messages,
+                );
+                observed_model_window =
+                    (round_pinned.model_name.clone(), round_pinned.context_window);
+            }
+            {
+                let win = round_pinned.context_window;
+                last_appended_only = appended_only;
+                last_wire_est =
+                    self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, win);
+            }
+            if self.compaction.is_enabled() && self.is_precompute_mode() {
+                let win = round_pinned.context_window;
+                let budget = input_watermark_budget(win);
+                let util = if budget > 0 {
+                    last_wire_est as f32 / budget as f32
+                } else {
+                    0.0
+                };
+                let rt_cfg_opt = self.effective_compaction_config();
+                let pre_view = CompactionView {
+                    messages: &convo.messages,
+                    trigger: CompactTrigger::Auto { utilization: util },
+                    ctx_window: budget,
+                    used_tokens: last_wire_est,
+                    utilization: util,
+                    sacred_floor: convo.sacred_floor(),
+                    at_turn_boundary: false,
+                    now_ms: now_epoch_ms(),
+                    compact_threshold: self.effective_compact_threshold(),
+                    allow_tier15_fallback: true,
+                    compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                    wire_messages: Some(&messages),
+                    tools: &defs,
+                    chat_options: round_pinned.chat_options.as_ref(),
+                    model_id: &round_pinned.model_name,
+                    provider_scope: &round_pinned.provider_scope,
+                    raw_ctx_window: win,
+                    anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                    runtime_config: rt_cfg_opt.clone(),
+                };
+                let hit_max_takeover = self.compaction.has_inflight_precompute()
+                    && rt_cfg_opt
+                        .as_ref()
+                        .is_some_and(|c| budget > 0 && last_wire_est >= c.max_mark(budget));
+                if self.compaction.has_ready_precompute(&pre_view) || hit_max_takeover {
+                    let report = self
+                        .run_compaction(
+                            convo,
+                            CompactTrigger::Auto { utilization: util },
+                            Some(&turn_ctx),
+                            false,
+                            false,
+                        )
+                        .await;
+                    if report.is_some_and(|r| r.committed) {
+                        messages = convo.model_history();
+                        self.hooks.pre_request(&mut messages, &turn_ctx).await;
+                        let stored_wire = convo.model_history();
+                        appended_only &= messages.len() >= stored_wire.len()
+                            && messages[..stored_wire.len()] == stored_wire[..];
+                        Conversation::repair_pairing(&mut messages);
+                        last_appended_only = appended_only;
+                        last_wire_est =
+                            self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, win);
+                    }
+                } else if !self.compaction.has_inflight_precompute() && appended_only {
+                    self.maybe_start_precompute_now(
+                        convo,
+                        &messages,
+                        &defs,
+                        last_wire_est,
+                        appended_only,
+                    );
+                }
+            }
             // 中回合自动压缩检查（严格禁跑 Tier-1 破热缓存，仅在大压缩线 >= threshold 时介入）：
             // 先按需尝试 Tier-1.5 工程降级（收窄至仅保护当前完整 Turn）；若仍超线或同 Turn 后续再涨到线，
             // 凭借独立双闩锁平滑升级 Tier-2 锚定摘要，彻底根除单闩锁卡死升级的缺陷。
@@ -3693,8 +4143,10 @@ impl RunningAgent {
                 let window = self.provider.context_window();
                 let mut estimated_prompt =
                     self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, window);
+                let eff_thresh = self.effective_compact_threshold();
+                let runtime_cfg = self.effective_compaction_config();
                 if let Some(utilization) =
-                    midturn_auto_utilization(window, self.compact_threshold, estimated_prompt)
+                    midturn_auto_utilization(window, eff_thresh, estimated_prompt)
                 {
                     let view = CompactionView {
                         messages: &convo.messages,
@@ -3705,9 +4157,13 @@ impl RunningAgent {
                         sacred_floor: convo.sacred_floor(),
                         at_turn_boundary: false,
                         now_ms: now_epoch_ms(),
-                        compact_threshold: self.compact_threshold,
+                        compact_threshold: eff_thresh,
                         allow_tier15_fallback: !midturn_tier15_attempted,
                         compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                        raw_ctx_window: window,
+                        anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                        runtime_config: runtime_cfg,
+                        ..CompactionView::default()
                     };
                     let stage = self.compaction.classify_stage(&view);
                     if stage == CompactionStage::EngineeringFallback && !midturn_tier15_attempted {
@@ -3736,11 +4192,9 @@ impl RunningAgent {
                     }
                     // 若 Tier-1.5 未介入，或 Tier-1.5 抢救后仍未降回阈值以下，继续评估 Tier-2 锚定摘要。
                     if !midturn_tier2_attempted {
-                        if let Some(tier2_util) = midturn_auto_utilization(
-                            window,
-                            self.compact_threshold,
-                            estimated_prompt,
-                        ) {
+                        if let Some(tier2_util) =
+                            midturn_auto_utilization(window, eff_thresh, estimated_prompt)
+                        {
                             let tier2_view = CompactionView {
                                 messages: &convo.messages,
                                 trigger: CompactTrigger::Auto {
@@ -3752,9 +4206,13 @@ impl RunningAgent {
                                 sacred_floor: convo.sacred_floor(),
                                 at_turn_boundary: false,
                                 now_ms: now_epoch_ms(),
-                                compact_threshold: self.compact_threshold,
+                                compact_threshold: eff_thresh,
                                 allow_tier15_fallback: false,
                                 compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                                raw_ctx_window: window,
+                                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                                runtime_config: runtime_cfg,
+                                ..CompactionView::default()
                             };
                             if self.compaction.classify_stage(&tier2_view)
                                 == CompactionStage::Summarize
@@ -3972,7 +4430,8 @@ impl RunningAgent {
             self.hooks
                 .on_request(&messages, &defs, &request_options, &turn_ctx)
                 .await;
-            let open_started_at = self.clock.now_millis();
+            // TTFT 使用独立单调时钟，避免可注入的毫秒时钟截断或回拨影响首 Token 延迟。
+            let open_started_at = tokio::time::Instant::now();
             self.rt.emit(AgentEvent::ModelRequestStarted { request_id });
             // A failed OPEN cleanly fails the turn — no bogus assistant message,
             // no empty-success illusion. The session-level `chat_options` (the
@@ -4753,11 +5212,12 @@ impl RunningAgent {
                         None => break,
                     },
                 };
+                let now = tokio::time::Instant::now();
                 if stream_has_answer_content(&ev) && ttft_ms.is_none() {
-                    let measured = self.clock.now_millis().saturating_sub(open_started_at);
+                    let measured =
+                        now.saturating_duration_since(open_started_at).as_millis() as u64;
                     ttft_ms = Some(measured);
-                    model_perf.start_first_token(tokio::time::Instant::now());
-                    model_perf.set_ttft_ms(measured);
+                    model_perf.start_first_token(now);
                     self.rt.emit(AgentEvent::ModelFirstToken {
                         request_id,
                         message_id: assistant_message_id.clone(),
@@ -4765,10 +5225,14 @@ impl RunningAgent {
                     });
                 }
                 if ttft_ms.is_some() {
-                    let now = tokio::time::Instant::now();
                     match &ev {
                         StreamEvent::TextDelta(text) => model_perf.push_text(text, now),
                         StreamEvent::Reasoning(text) => model_perf.push_reasoning(text, now),
+                        StreamEvent::ToolCallDelta {
+                            name, arguments, ..
+                        } => {
+                            model_perf.push_tool_delta(name.as_deref(), arguments, now);
+                        }
                         StreamEvent::ReasoningItem { text, opaque, .. } => {
                             let has_text = text.as_deref().is_some_and(|t| !t.trim().is_empty());
                             let has_opaque = opaque.as_deref().is_some_and(|s| !s.is_empty());
@@ -4776,25 +5240,12 @@ impl RunningAgent {
                                 model_perf.note_reasoning_item(has_text, has_opaque);
                             }
                         }
-                        StreamEvent::ToolCallDelta {
-                            id,
-                            name,
-                            arguments,
-                            ..
-                        } => {
-                            if id.as_deref().is_some_and(|s| !s.trim().is_empty())
-                                || name.as_deref().is_some_and(|s| !s.trim().is_empty())
-                                || !arguments.trim().is_empty()
-                            {
-                                model_perf.note_tool_output(now);
-                            }
-                        }
                         StreamEvent::ToolCall(call) => {
                             if !call.id.trim().is_empty()
                                 || !call.name.trim().is_empty()
                                 || !call.arguments.trim().is_empty()
                             {
-                                model_perf.note_tool_output(now);
+                                model_perf.note_complete_tool_call();
                             }
                         }
                         _ => {}
@@ -5803,6 +6254,7 @@ impl RunningAgent {
             // From the next boundary on, parked steers fold normally.
             initial_prompt_round = false;
             self.hooks.on_turn_progress(convo).await;
+            self.compaction.on_main_turn_succeeded();
             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
             if pending_calls.is_empty() {
                 if soft_landing_active {
@@ -5930,6 +6382,23 @@ impl RunningAgent {
                     )
                     .await;
                 }
+                let post_reply_wire = convo.model_history();
+                let post_reply_win = self.provider.context_window();
+                let post_reply_est = self
+                    .estimate_wire_prompt_tokens(
+                        convo,
+                        &post_reply_wire,
+                        tool_defs_est,
+                        post_reply_win,
+                    )
+                    .max(last_wire_est);
+                self.maybe_start_precompute_now(
+                    convo,
+                    &post_reply_wire,
+                    &defs,
+                    post_reply_est,
+                    last_appended_only,
+                );
                 self.finish_turn(convo, StopReason::Stopped, &turn_ctx)
                     .await;
                 return;
@@ -6439,15 +6908,7 @@ impl RunningAgent {
                 ToolCallOutcome,
             > = std::collections::HashMap::new();
             // Phase ③-A：先逐个执行单工具 `mw.after` 链与单条硬顶，保留批量元信息。
-            struct PendingBatchMeta {
-                plan_idx: usize,
-                effective_cwd: Option<std::path::PathBuf>,
-                post_block: Option<String>,
-            }
-            let mut batch_metas: Vec<PendingBatchMeta> = Vec::with_capacity(plans.len());
-            let mut batch_outputs: Vec<BatchToolOutput> = Vec::with_capacity(plans.len());
-            for (plan_idx, (plan, result_slot)) in plans.iter().zip(results.iter_mut()).enumerate()
-            {
+            for (plan, result_slot) in plans.iter().zip(results.iter_mut()) {
                 let Some(ExecutedCallResult {
                     mut result,
                     effective_cwd,
@@ -6473,29 +6934,6 @@ impl RunningAgent {
                 if !tool_opted_out {
                     cap_tool_result(&mut result, self.max_tool_result_bytes);
                 }
-                batch_metas.push(PendingBatchMeta {
-                    plan_idx,
-                    effective_cwd,
-                    post_block,
-                });
-                batch_outputs.push(BatchToolOutput {
-                    result,
-                    tool: executed_tool,
-                });
-            }
-            // Phase ③-B：单批次跨工具聚合预算治理（例如并发工具总输出超限时按降序折叠大结果）。
-            if !batch_outputs.is_empty() {
-                for mw in &self.middlewares {
-                    mw.after_batch(&mut batch_outputs).await;
-                }
-            }
-            // Phase ③-C：将最终结果一致落入指纹、事件流与持久对话历史。
-            for (meta, BatchToolOutput { mut result, .. }) in
-                batch_metas.into_iter().zip(batch_outputs.into_iter())
-            {
-                let plan = &plans[meta.plan_idx];
-                let effective_cwd = meta.effective_cwd;
-                let post_block = meta.post_block;
 
                 // Build the fingerprint from what ACTUALLY executed and what the
                 // model will ACTUALLY see: middleware-final args, execution-time
@@ -6607,6 +7045,7 @@ impl RunningAgent {
                 ));
             }
             self.hooks.on_turn_progress(convo).await;
+            self.compaction.on_main_turn_succeeded();
             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
             // ── Cancel during the batch: close batch + roll back the turn ──
             // Reached only when Phase ② observed a cancel. The results that DID
@@ -6888,6 +7327,7 @@ pub struct AgentBuilder {
     max_parallel_tools: Option<usize>,
     compaction: Arc<dyn CompactionStrategy>,
     compact_threshold: Option<f32>,
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
     timeouts: crate::timeouts::TimeoutPolicy,
     /// Max re-issues after a first-token timeout before failing the turn.
@@ -6945,6 +7385,7 @@ impl Default for AgentBuilder {
             // no threshold → the kernel NEVER auto-compacts unless an embedder opts in.
             compaction: Arc::new(NoCompaction),
             compact_threshold: None,
+            compaction_config: None,
             compaction_checkpoint: None,
             // NEUTRAL default: content clocks off. Production fills TimeoutPolicy
             // so a stalled provider cannot park a turn forever.
@@ -7111,6 +7552,11 @@ impl AgentBuilder {
         self.compact_threshold = Some(frac);
         self
     }
+    /// 注入前端「上下文与压缩」6 项配置热更新共享句柄，使存活会话实时响应前端保存。
+    pub fn compaction_config(mut self, config: crate::message::SharedCompactionConfig) -> Self {
+        self.compaction_config = Some(config);
+        self
+    }
     /// Install the full transport + three-phase content policy. Production
     /// assembly uses [`crate::timeouts::TimeoutPolicy::production`] (or the
     /// config-resolved equivalent). Tests that only need a single idle bound
@@ -7228,7 +7674,8 @@ impl AgentBuilder {
     }
     /// Inject a custom [`Clock`] — e.g. a [`FixedClock`](crate::clock::FixedClock) so the
     /// turn `elapsed_ms` sidecar (and thus snapshots) is reproducible for eval/replay.
-    /// The default is [`SystemClock`]. Nothing else in the kernel reads time.
+    /// The default is [`SystemClock`]. Only turn `elapsed_ms` reads this clock;
+    /// TTFT/TPS use Tokio's monotonic clock directly.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -7256,6 +7703,7 @@ impl AgentBuilder {
             max_parallel_tools: self.max_parallel_tools,
             compaction: self.compaction,
             compact_threshold: self.compact_threshold,
+            compaction_config: self.compaction_config,
             compaction_checkpoint: self.compaction_checkpoint,
             timeouts: self.timeouts,
             first_token_retries: self.first_token_retries,
@@ -8194,84 +8642,29 @@ mod partial_stream_persistence_tests {
     use crate::message::Role;
 
     #[test]
-    fn model_perf_accumulator_excludes_stalls_and_counts_parallel_tools() {
-        let start = tokio::time::Instant::now();
-        let mut perf = ModelPerfAccumulator::default();
-        perf.start_first_token(start);
-        perf.push_text("12345678", start);
-        let later = start + std::time::Duration::from_millis(250);
-        perf.push_text("abcdefgh", later);
-
-        assert!(perf.poll_live_tps(later).is_some());
-        assert!(perf.current_tps(later).is_some());
-        assert!(perf.final_tps(20).is_some());
+    fn model_perf_three_weight_estimator_parity_and_tool_weighting() {
+        let en =
+            "Commit 3/4 done. Finally commit your context settings jump button across 3 files.";
+        let zh = "提交 3/4 完成。最后提交你的上下文设置跳转按钮，含三个文件。";
+        let en_tok = estimate_perceived_tokens(en);
+        let zh_tok = estimate_perceived_tokens(zh);
+        let parity_diff = (en_tok - zh_tok).abs() / en_tok.max(zh_tok);
         assert!(
-            perf.final_tps(20).unwrap() < 100.0,
-            "terminal stalls must not lower TPS"
+            parity_diff < 0.10,
+            "equivalent EN/ZH should align within 10%, got en={en_tok}, zh={zh_tok}"
         );
 
-        let mut parallel = ModelPerfAccumulator::default();
-        let start = tokio::time::Instant::now();
-        parallel.note_tool_output(start);
-        assert!(parallel.first_token_at.is_some());
-        assert_eq!(
-            parallel.current_tps(start + std::time::Duration::from_millis(200)),
-            None
-        );
-        assert_eq!(parallel.final_tps(20), None);
-    }
-
-    #[test]
-    fn model_perf_live_tps_ignores_early_bursts_and_post_pause_dips() {
-        // 场景 1：开局或突发分包在极短时间（10ms）集中到达时，不得像旧 flow_window_ms 那样飙到 400+。
-        let start = tokio::time::Instant::now();
-        let mut burst = ModelPerfAccumulator::default();
-        burst.start_first_token(start);
-        burst.push_text("ab", start);
-        burst.push_text("12345678", start + std::time::Duration::from_millis(240));
-        burst.push_text("abcdefgh", start + std::time::Duration::from_millis(245));
-        burst.push_text("ijklmnop", start + std::time::Duration::from_millis(250));
-        let live = burst
-            .current_tps(start + std::time::Duration::from_millis(250))
-            .expect("live tps should be available after 250ms");
+        let letters_only = "abcdefghij"; // 10 * 0.25 = 2.5
+        let json_symbols = r#"{"a":123}"#; // 1*0.25 + 8*0.40 = 3.45
+        assert!((estimate_perceived_tokens(letters_only) - 2.5).abs() < 1e-6);
         assert!(
-            live < 60.0,
-            "clustered chunks over 250ms must not inflate into 400+ tok/s spike, got {live}"
-        );
-
-        // 场景 2：思考流式持续超过 3s，接着停顿过渡后只吐出一块正文：不得把少量正文除以 3s 窗口掉到 7~35。
-        let mut paused = ModelPerfAccumulator::default();
-        paused.start_first_token(start);
-        for step in 0..=32u64 {
-            paused.push_reasoning(
-                &"思".repeat(12),
-                start + std::time::Duration::from_millis(step * 100),
-            );
-        }
-        let after_pause = start + std::time::Duration::from_millis(5_900);
-        paused.push_text("当前分支有一批待提交修复", after_pause);
-        assert!(
-            paused.current_tps(after_pause).is_none(),
-            "first text chunk right after thinking pause must not emit a one-shot 7~35 tok/s dip"
-        );
-        // 恢复连续输出 250ms（约 120 tok/s）后，实时速率立即恢复正常。
-        for step in 1..=5u64 {
-            paused.push_text(
-                &"字".repeat(6),
-                after_pause + std::time::Duration::from_millis(step * 50),
-            );
-        }
-        let resumed = paused
-            .current_tps(after_pause + std::time::Duration::from_millis(250))
-            .expect("resumed steady stream should report TPS");
-        assert!(
-            (resumed - 120.0).abs() < 5.0,
-            "resumed steady stream should read ~120 tok/s, got {resumed}"
+            estimate_perceived_tokens(json_symbols) > estimate_perceived_tokens(letters_only),
+            "digits and JSON punctuation must weigh more than plain letters"
         );
     }
 
     #[test]
-    fn model_perf_counts_tool_deltas_once_and_aligns_magpie_decode_guards() {
+    fn model_perf_text_only_and_streamed_tool_calls_emit_tps() {
         assert!(stream_has_answer_content(&StreamEvent::ToolCallDelta {
             index: 0,
             id: Some("call_1".into()),
@@ -8293,106 +8686,429 @@ mod partial_stream_persistence_tests {
             raw_item: None,
         }));
 
-        // 1) 工具调用只计入 TTFT 起点，不混入实时或终态 TPS；前置文本速率不受慢工具拖累，
-        //    工具后若恢复正文，滑窗也会自动清零重测。
+        // 无思考流：先吐极短正文前置语（跳过不污染），跨通道切到流式长工具调用，实时与终态均准确出数。
         let start = tokio::time::Instant::now();
         let mut perf = ModelPerfAccumulator::default();
         perf.start_first_token(start);
-        perf.set_ttft_ms(200);
+        perf.push_text("好的", start);
+        perf.push_text("我来查", start + std::time::Duration::from_millis(20));
+        assert_eq!(
+            perf.poll_live_tps(start + std::time::Duration::from_millis(20)),
+            None
+        );
+
+        let tool_start = start + std::time::Duration::from_millis(500);
+        perf.push_tool_delta(Some("bash"), r#"{"cmd":"git status "#, tool_start);
+        for step in 1..=5u64 {
+            perf.push_tool_delta(
+                None,
+                r#"&& git diff --stat src/agent.rs"#,
+                tool_start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        let tool_end = tool_start + std::time::Duration::from_millis(500);
+        let live = perf
+            .poll_live_tps(tool_end)
+            .expect("steady streamed ToolCallDelta must emit live TPS");
+        let settled = perf
+            .final_tps(0)
+            .expect("steady streamed ToolCallDelta must emit final TPS");
+        assert!(
+            (live - settled).abs() < 1.0,
+            "first live emit should match final TPS: live={live}, settled={settled}"
+        );
+        assert!(
+            settled > 70.0 && settled < 150.0,
+            "expected ~100 tok/s for tool delta stream, got {settled}"
+        );
+    }
+
+    #[test]
+    fn model_perf_rejects_short_noise_micro_coalescing_and_single_dumps() {
+        let start = tokio::time::Instant::now();
+
+        // 1) 短正文 + 跨通道停顿 + 短工具参数：全部被拦截，不出假 15~30 tok/s。
+        let mut short_turn = ModelPerfAccumulator::default();
+        short_turn.start_first_token(start);
+        short_turn.push_text("好的，", start);
+        short_turn.push_text("我查一下", start + std::time::Duration::from_millis(15));
+        short_turn.push_tool_delta(
+            Some("read"),
+            r#"{"path":"#,
+            start + std::time::Duration::from_millis(450),
+        );
+        short_turn.push_tool_delta(
+            None,
+            r#""a.rs"}"#,
+            start + std::time::Duration::from_millis(465),
+        );
+        assert_eq!(short_turn.final_tps(0), None);
+
+        // 2) < 1ms 微粘包合并后只剩 1~2 个短点：拦截假峰值。
+        let mut coalesced = ModelPerfAccumulator::default();
+        coalesced.start_first_token(start);
+        for sub in 0..5u64 {
+            coalesced.push_text(
+                "abcdefghij",
+                start + std::time::Duration::from_micros(sub * 100),
+            );
+        }
+        assert_eq!(coalesced.poll_live_tps(start), None);
+        assert_eq!(coalesced.final_tps(0), None);
+
+        // 3) 单包整吐（K == 0）：返回 None。
+        let mut single_dump = ModelPerfAccumulator::default();
+        single_dump.start_first_token(start);
+        single_dump.push_text(&"字".repeat(200), start);
+        assert_eq!(
+            single_dump.poll_live_tps(start + std::time::Duration::from_millis(20)),
+            None
+        );
+        assert_eq!(single_dump.final_tps(0), None);
+    }
+
+    #[test]
+    fn model_perf_measures_genuine_slow_providers_and_stutter_relays() {
+        let start = tokio::time::Instant::now();
+
+        // 1) 真 1.5 tok/s 慢流：每 1000ms 吐 2 个汉字（1.5 equiv tok），持续 4s（K=4, N=6.0）。
+        let mut slow_1 = ModelPerfAccumulator::default();
+        slow_1.start_first_token(start);
         for step in 0..=4u64 {
-            perf.push_text(
-                "1234567890123456",
+            slow_1.push_text(
+                "你好",
+                start + std::time::Duration::from_millis(step * 1_000),
+            );
+        }
+        let slow_live = slow_1
+            .poll_live_tps(start + std::time::Duration::from_millis(4_000))
+            .expect("8s slow window should report genuine ~1.5 tok/s live");
+        let slow_final = slow_1
+            .final_tps(0)
+            .expect("Category 2 slow stream should report genuine ~1.5 tok/s final");
+        assert!((slow_live - 1.5).abs() < 0.1, "got live={slow_live}");
+        assert!((slow_final - 1.5).abs() < 0.1, "got final={slow_final}");
+
+        // 2) 真 15 tok/s 慢流：每 100ms 吐 2 个汉字（1.5 equiv tok），共 1.2s（K=12, N=18.0）。
+        let mut slow_15 = ModelPerfAccumulator::default();
+        slow_15.start_first_token(start);
+        for step in 0..=12u64 {
+            slow_15.push_text("你好", start + std::time::Duration::from_millis(step * 100));
+        }
+        let tps_15 = slow_15
+            .final_tps(0)
+            .expect("genuine 15 tok/s stream must be reported");
+        assert!((tps_15 - 15.0).abs() < 0.2, "got {tps_15}");
+
+        // 3) 拥堵中转站反复卡顿慢流（规则 4 兜底）：每波 4 个 5ms 微片后卡 1200ms，共 4 波（3.6s）。
+        //    单波太短（15ms）切段后均不达标，由 ChannelRun 整体触发规则 4 卡顿慢流兜底。
+        let mut stutter = ModelPerfAccumulator::default();
+        stutter.start_first_token(start);
+        for wave in 0..4u64 {
+            let wave_at = start + std::time::Duration::from_millis(wave * 1_200);
+            for sub in 0..4u64 {
+                stutter.push_text("你好", wave_at + std::time::Duration::from_millis(sub * 5));
+            }
+        }
+        let end = start + std::time::Duration::from_millis(3 * 1_200 + 15);
+        let stutter_live = stutter
+            .poll_live_tps(end)
+            .expect("repeated stutter relay should emit live low TPS");
+        let stutter_final = stutter
+            .final_tps(0)
+            .expect("repeated stutter relay should settle low TPS via Rule 4");
+        assert!(
+            stutter_final > 4.0 && stutter_final < 10.0,
+            "expected ~6.2 tok/s for stutter relay, got live={stutter_live}, final={stutter_final}"
+        );
+    }
+
+    #[test]
+    fn model_perf_handles_coarse_paragraph_buffered_streaming() {
+        let start = tokio::time::Instant::now();
+        let make_block = |toks: usize| "aaaa".repeat(toks);
+
+        // 1) 隐藏思考 + 3 段极快弹回（0ms: 30 tok -> 90ms: 35 tok -> 190ms: 40 tok）=> ~395 tok/s
+        let mut fast_3 = ModelPerfAccumulator::default();
+        fast_3.start_first_token(start);
+        fast_3.push_text(&make_block(30), start);
+        fast_3.push_text(
+            &make_block(35),
+            start + std::time::Duration::from_millis(90),
+        );
+        fast_3.push_text(
+            &make_block(40),
+            start + std::time::Duration::from_millis(190),
+        );
+        let tps_fast_3 = fast_3
+            .final_tps(0)
+            .expect("fast 3-chunk paragraph bounce-back should pass Category 1");
+        assert!((tps_fast_3 - 75.0 / 0.19).abs() < 1.0, "got {tps_fast_3}");
+
+        // 2) 隐藏思考 + 2 大段极快弹回（0ms: 30 tok -> 260ms: 60 tok）=> ~231 tok/s
+        let mut fast_2 = ModelPerfAccumulator::default();
+        fast_2.start_first_token(start);
+        fast_2.push_text(&make_block(30), start);
+        fast_2.push_text(
+            &make_block(60),
+            start + std::time::Duration::from_millis(260),
+        );
+        let tps_fast_2 = fast_2
+            .final_tps(0)
+            .expect("fast 2-chunk paragraph bounce-back should pass Category 3");
+        assert!((tps_fast_2 - 60.0 / 0.26).abs() < 1.0, "got {tps_fast_2}");
+
+        // 3) 隐藏思考 + 篇幅不大但真慢（0ms: 15 tok -> 900ms: 18 tok -> 1900ms: 17 tok）=> ~18.4 tok/s
+        let mut slow_3 = ModelPerfAccumulator::default();
+        slow_3.start_first_token(start);
+        slow_3.push_text(&make_block(15), start);
+        slow_3.push_text(
+            &make_block(18),
+            start + std::time::Duration::from_millis(900),
+        );
+        slow_3.push_text(
+            &make_block(17),
+            start + std::time::Duration::from_millis(1_900),
+        );
+        let tps_slow_3 = slow_3
+            .final_tps(0)
+            .expect("slow 3-chunk modest reply should pass Category 2");
+        assert!((tps_slow_3 - 35.0 / 1.9).abs() < 0.2, "got {tps_slow_3}");
+
+        // 4) 反例：快模型极短正文 + 1 次孤立卡顿（0ms: 3 tok -> 20ms: 3 tok -> 1220ms: 4 tok）=> 被 80% 最大空档占比拦截
+        let mut isolated_gap = ModelPerfAccumulator::default();
+        isolated_gap.start_first_token(start);
+        isolated_gap.push_text(&make_block(3), start);
+        isolated_gap.push_text(&make_block(3), start + std::time::Duration::from_millis(20));
+        isolated_gap.push_text(
+            &make_block(4),
+            start + std::time::Duration::from_millis(1_220),
+        );
+        assert_eq!(isolated_gap.final_tps(0), None);
+
+        // 5) 反例：1 字占位 + 憋大包（0ms: 1 tok -> 1000ms: 100 tok）=> 被 c0 < 15.0 拦截
+        let mut placeholder_dump = ModelPerfAccumulator::default();
+        placeholder_dump.start_first_token(start);
+        placeholder_dump.push_text(&make_block(1), start);
+        placeholder_dump.push_text(
+            &make_block(100),
+            start + std::time::Duration::from_millis(1_000),
+        );
+        assert_eq!(placeholder_dump.final_tps(0), None);
+    }
+
+    #[test]
+    fn model_perf_isolates_mid_stream_and_opening_stalls_and_applies_ema() {
+        let start = tokio::time::Instant::now();
+        let make_block = |toks: usize| "aaaa".repeat(toks);
+
+        // 1) 快流中途偶发 900ms 停顿：被自适应切为两段，合并后保持 ~200 tok/s，不被停顿拖低。
+        let mut mid_stall = ModelPerfAccumulator::default();
+        mid_stall.start_first_token(start);
+        for step in 0..=4u64 {
+            mid_stall.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let resume = start + std::time::Duration::from_millis(1_100);
+        for step in 0..=4u64 {
+            mid_stall.push_text(
+                &make_block(10),
+                resume + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let settled = mid_stall
+            .final_tps(0)
+            .expect("two fast segments separated by 900ms stall should both count");
+        assert!((settled - 200.0).abs() < 1.0, "got {settled}");
+
+        // 2) 开局首间隔 900ms 抖动，后续稳定 50ms 快流：自动剥离首点，还原 200 tok/s。
+        let mut open_stall = ModelPerfAccumulator::default();
+        open_stall.start_first_token(start);
+        open_stall.push_text(&make_block(10), start);
+        let steady = start + std::time::Duration::from_millis(900);
+        for step in 0..=4u64 {
+            open_stall.push_text(
+                &make_block(10),
+                steady + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let open_settled = open_stall
+            .final_tps(0)
+            .expect("opening first-gap stall should be trimmed");
+        assert!((open_settled - 200.0).abs() < 1.0, "got {open_settled}");
+
+        // 3) 实时 250ms 节流与 EMA 平滑（0.6 * prev + 0.4 * curr）。
+        let mut ema = ModelPerfAccumulator::default();
+        ema.start_first_token(start);
+        for step in 0..=4u64 {
+            ema.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let first_emit = ema
+            .poll_live_tps(start + std::time::Duration::from_millis(200))
+            .expect("first qualified sample should emit immediately");
+        assert!((first_emit - 200.0).abs() < 1.0, "got {first_emit}");
+        ema.push_text(
+            &make_block(5),
+            start + std::time::Duration::from_millis(300),
+        );
+        assert_eq!(
+            ema.poll_live_tps(start + std::time::Duration::from_millis(300)),
+            None,
+            "must throttle live updates within 250ms"
+        );
+        // 第 450ms 时滑窗覆盖 [0..450ms]（在 250, 350, 450 各喂 5 tok，使窗口后半速率变为 100 tok/s，整体降速）。
+        ema.push_text(
+            &make_block(5),
+            start + std::time::Duration::from_millis(400),
+        );
+        ema.push_text(
+            &make_block(5),
+            start + std::time::Duration::from_millis(450),
+        );
+        let raw_now = ema
+            .current_tps(start + std::time::Duration::from_millis(450))
+            .unwrap() as f64;
+        let expected_ema = 0.6 * (first_emit as f64) + 0.4 * raw_now;
+        let second_emit = ema
+            .poll_live_tps(start + std::time::Duration::from_millis(450))
+            .expect("emit after 250ms should succeed");
+        assert!(
+            ((second_emit as f64) - expected_ema).abs() < 0.5,
+            "expected EMA={expected_ema}, got {second_emit}"
+        );
+    }
+
+    #[test]
+    fn model_perf_upstream_consistency_gate_and_soft_fusion() {
+        let start = tokio::time::Instant::now();
+        let make_block = |toks: usize| "aaaa".repeat(toks);
+
+        // 1) 高质量长流（span=1000ms >= 500ms, flow_ratio >= 0.60, q=1.0）：
+        //    总本地估算 = 11 * 10 = 110 tok，有效(去首点) = 100 tok / 1.0s = 100 tok/s。
+        let mut hq = ModelPerfAccumulator::default();
+        hq.start_first_token(start);
+        for step in 0..=10u64 {
+            hq.push_text(
+                &make_block(10),
                 start + std::time::Duration::from_millis(step * 100),
             );
         }
-        let before_tool = perf
-            .current_tps(start + std::time::Duration::from_millis(400))
-            .expect("text stream should produce live TPS before tool call");
-        assert!(before_tool > 0.0);
-        for step in 5..=10u64 {
-            perf.note_tool_output(start + std::time::Duration::from_millis(step * 150));
+        let local_hq = hq.final_tps(0).unwrap();
+        assert!((local_hq - 100.0).abs() < 0.2, "got {local_hq}");
+
+        // 核心一致区间 r = 1.20（132 / 110）=> blend = 1 + 0.70 * 0.20 = 1.14 => 114.0 tok/s。
+        let blended_core = hq.final_tps(132).unwrap();
+        assert!((blended_core - 114.0).abs() < 0.3, "got {blended_core}");
+
+        // 边界平滑衰减区间 r = 1.575（173 / 110 ≈ 1.5727，位于 [1.35, 1.80] 中点 => w ≈ 0.354）：
+        // 明显低于线性硬切，平滑校准。
+        let blended_edge = hq.final_tps(173).unwrap();
+        assert!(
+            blended_edge > 118.0 && blended_edge < 123.0,
+            "expected smooth edge blend around ~120, got {blended_edge}"
+        );
+
+        // 隐藏思考膨胀（r = 4.0 > 1.80）与严重少报（r = 0.3 < 0.50）=> w = 0，100% 退回纯本地 100.0。
+        assert!((hq.final_tps(440).unwrap() - local_hq).abs() < 1e-4);
+        assert!((hq.final_tps(33).unwrap() - local_hq).abs() < 1e-4);
+
+        // 2) 短/中质量流（span=250ms < 500ms, q=0.5）：
+        //    总本地 = 6 * 10 = 60 tok，有效 = 50 / 0.25 = 200 tok/s；r = 1.20（72 / 60）=> 权重减半 1 + 0.35 * 0.20 = 1.07 => 214.0。
+        let mut short_q = ModelPerfAccumulator::default();
+        short_q.start_first_token(start);
+        for step in 0..=5u64 {
+            short_q.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 50),
+            );
         }
-        let end = start + std::time::Duration::from_millis(1_500);
-        assert_eq!(
-            perf.current_tps(end),
-            None,
-            "tool streaming must not emit degraded live TPS"
-        );
-        assert_eq!(
-            perf.final_tps(120),
-            None,
-            "tool round must not settle degraded blended final TPS"
-        );
-        // 工具后恢复流式正文时，清空前置滑窗，从新的正文起点重新测量。
-        let resume = end + std::time::Duration::from_millis(100);
-        perf.push_text("1234567890123456", resume);
-        assert_eq!(perf.current_tps(resume), None);
-        perf.push_text(
-            "1234567890123456",
-            resume + std::time::Duration::from_millis(250),
-        );
-        assert!(perf
-            .current_tps(resume + std::time::Duration::from_millis(250))
-            .is_some());
+        let short_blended = short_q.final_tps(72).unwrap();
+        assert!((short_blended - 214.0).abs() < 0.5, "got {short_blended}");
 
-        // 2) 不均匀分布的流：不再被 flow_window_ms 放大 1.25 倍压低，直接按真实解码窗口得 120 tok/s。
-        let mut skewed = ModelPerfAccumulator::default();
-        skewed.start_first_token(start);
-        skewed.set_ttft_ms(500);
-        skewed.push_text(&"文".repeat(40), start);
-        skewed.push_text(
-            &"文".repeat(75),
-            start + std::time::Duration::from_millis(950),
-        );
-        skewed.push_text("。", start + std::time::Duration::from_millis(1_000));
-        assert_eq!(skewed.final_tps(120), Some(120.0));
-
-        // 3) 对齐 magpie HeldShare / HeldWindowMs / hidesReasoning 突发与隐藏思考拦截。
-        let mut short_held = ModelPerfAccumulator::default();
-        short_held.start_first_token(start);
-        short_held.set_ttft_ms(8_200);
-        short_held.push_text("hello ", start);
-        short_held.push_text("world", start + std::time::Duration::from_millis(250));
-        assert_eq!(short_held.final_tps(392), None);
-
-        let mut end_burst = ModelPerfAccumulator::default();
-        end_burst.start_first_token(start);
-        end_burst.set_ttft_ms(500);
-        end_burst.push_text("a", start);
-        let burst_at = start + std::time::Duration::from_millis(5_000);
-        end_burst.push_text(&"字".repeat(500), burst_at);
-        end_burst.push_text(
-            &"字".repeat(500),
-            burst_at + std::time::Duration::from_millis(100),
-        );
-        assert_eq!(end_burst.final_tps(1000), None);
-
+        // 3) 密封思考块与未流式原子 ToolCall：彻底关闭上游权重（w = 0）。
         let mut sealed = ModelPerfAccumulator::default();
         sealed.start_first_token(start);
-        sealed.set_ttft_ms(1_000);
+        for step in 0..=10u64 {
+            sealed.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
         sealed.note_reasoning_item(false, true);
-        sealed.push_text("ok ", start + std::time::Duration::from_millis(100));
-        sealed.push_text("done", start + std::time::Duration::from_millis(400));
-        assert_eq!(sealed.final_tps(1500), None);
+        assert!((sealed.final_tps(132).unwrap() - 100.0).abs() < 1e-4);
 
-        // 4) 高 TTFT 长上下文 + 极快短答（<200ms）：不因 200ms/100ms/4xTTFT 门槛显示 “—”。
-        let mut fast_short = ModelPerfAccumulator::default();
-        fast_short.start_first_token(start);
-        fast_short.set_ttft_ms(2_740);
-        fast_short.push_text("嗯", start);
-        fast_short.push_text("嗯，有", start + std::time::Duration::from_millis(30));
-        fast_short.push_text(
-            "问题随时来找我。",
-            start + std::time::Duration::from_millis(80),
+        let mut atomic_tool = ModelPerfAccumulator::default();
+        atomic_tool.start_first_token(start);
+        for step in 0..=10u64 {
+            atomic_tool.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        atomic_tool.note_complete_tool_call();
+        assert!((atomic_tool.final_tps(132).unwrap() - 100.0).abs() < 1e-4);
+
+        // 4) 流式 ToolCallDelta 后紧跟流末汇总 ToolCall：不触发未流式禁用，诚实上游校准正常生效。
+        let mut streamed_tool = ModelPerfAccumulator::default();
+        streamed_tool.start_first_token(start);
+        for step in 0..=10u64 {
+            streamed_tool.push_tool_delta(
+                if step == 0 { Some("bash") } else { None },
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        streamed_tool.note_complete_tool_call();
+        let tool_local = streamed_tool.final_tps(0).unwrap();
+        let expected_tool_blended =
+            tool_local * (1.0 + 0.70 * ((132.0 / streamed_tool.total_local_tokens) - 1.0)) as f32;
+        assert!(
+            (streamed_tool.final_tps(132).unwrap() - expected_tool_blended).abs() < 0.2,
+            "streamed tool round with flushed ToolCall summary must still apply honest fusion"
         );
-        let fast_live = fast_short
-            .poll_live_tps(start + std::time::Duration::from_millis(80))
-            .expect("fast <200ms reply should emit live TPS without waiting 200ms");
-        assert!(fast_live > 50.0);
-        let fast_final = fast_short.final_tps(11).expect(
-            "fast short reply with matching completion must report final TPS even at 2.74s TTFT",
-        );
-        assert!((fast_final - 137.5).abs() < 1.0, "got {fast_final}");
+
+        // 5) 规则 4 卡顿慢流兜底：忽略上游 completion_tokens（q = 0），保持纯本地卡顿速度。
+        let mut stutter = ModelPerfAccumulator::default();
+        stutter.start_first_token(start);
+        for wave in 0..4u64 {
+            let wave_at = start + std::time::Duration::from_millis(wave * 1_200);
+            for sub in 0..4u64 {
+                stutter.push_text("你好", wave_at + std::time::Duration::from_millis(sub * 5));
+            }
+        }
+        let stutter_local = stutter.final_tps(0).unwrap();
+        assert!((stutter.final_tps(30).unwrap() - stutter_local).abs() < 1e-4);
+    }
+
+    #[test]
+    fn model_perf_long_5000_chunk_stream_with_mid_stall_settles_accurately() {
+        let start = tokio::time::Instant::now();
+        let mut perf = ModelPerfAccumulator::default();
+        perf.start_first_token(start);
+        // 前半段 2500 个 5ms 分片（每片 1 equiv tok => 200 tok/s）
+        for step in 0..2_500u64 {
+            perf.push_text("aaaa", start + std::time::Duration::from_millis(step * 5));
+        }
+        // 中途停顿 900ms（触发离群停顿切段）
+        let resume = start + std::time::Duration::from_millis(2_499 * 5 + 900);
+        // 后半段 2500 个 5ms 分片（每片 1 equiv tok => 200 tok/s）
+        for step in 0..2_500u64 {
+            perf.push_text("aaaa", resume + std::time::Duration::from_millis(step * 5));
+        }
+        let end = resume + std::time::Duration::from_millis(2_499 * 5);
+        let live = perf
+            .current_tps(end)
+            .expect("long stream should emit live TPS");
+        let settled = perf
+            .final_tps(0)
+            .expect("long 5000-chunk stream with mid stall must settle accurately");
+        assert!((live - 200.0).abs() < 2.0, "got live={live}");
+        assert!((settled - 200.0).abs() < 2.0, "got settled={settled}");
     }
 
     #[test]
@@ -9524,9 +10240,7 @@ mod output_budget_tests {
                 drain_from: 2,
                 drain_to: 4,
                 summary: Some("compacted summary".into()),
-                rewrites: Vec::new(),
-                clear_images: Vec::new(),
-                resume_note: None,
+                ..CompactionPlan::default()
             },
             floor,
         );
@@ -10011,9 +10725,7 @@ mod synthetic_send_tests {
                             drain_from: view.sacred_floor,
                             drain_to: view.messages.len() - 1,
                             summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
-                            rewrites: vec![],
-                            clear_images: vec![],
-                            resume_note: None,
+                            ..CompactionPlan::default()
                         };
                     }
                 }
@@ -10128,9 +10840,7 @@ mod synthetic_send_tests {
                         drain_from: view.sacred_floor,
                         drain_to: view.messages.len() - 1,
                         summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
-                        rewrites: vec![],
-                        clear_images: vec![],
-                        resume_note: None,
+                        ..CompactionPlan::default()
                     };
                 }
                 CompactionPlan::noop()

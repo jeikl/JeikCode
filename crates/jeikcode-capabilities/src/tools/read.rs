@@ -11,7 +11,7 @@ use jeikcode_kernel::message::ImageContent;
 use jeikcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// Hard safety ceiling for the current in-memory decoder. Default pagination
@@ -65,6 +65,7 @@ const MAX_LINE_LEN: usize = 2000;
 #[derive(Default, Clone)]
 pub struct ReadFileTool {
     vision: Arc<AtomicBool>,
+    context_window: Arc<AtomicU32>,
     artifact_store: Option<Arc<ArtifactStore>>,
 }
 
@@ -72,6 +73,7 @@ impl ReadFileTool {
     pub fn new(vision: bool) -> Self {
         Self {
             vision: Arc::new(AtomicBool::new(vision)),
+            context_window: Arc::new(AtomicU32::new(0)),
             artifact_store: None,
         }
     }
@@ -80,6 +82,26 @@ impl ReadFileTool {
     pub fn with_shared_vision(mut self, vision: Arc<AtomicBool>) -> Self {
         self.vision = vision;
         self
+    }
+
+    /// 绑定固定模型上下文窗口（`< 256K` 时自动按窗口缩放本地源码与目录单页上限，`>= 256K` 封顶 `900 行 / 50 KiB`）。
+    pub fn with_context_window(self, context_window: u32) -> Self {
+        self.context_window.store(context_window, Ordering::Release);
+        self
+    }
+
+    /// 绑定由 runtime 共享的动态模型上下文窗口，使运行期热切换模型时单页读取预算即时刷新。
+    pub fn with_shared_context_window(mut self, context_window: Arc<AtomicU32>) -> Self {
+        self.context_window = context_window;
+        self
+    }
+
+    /// 解析当前模型窗口下的本地源码 / 目录读取默认行数与字节上限。
+    fn effective_read_limits(&self) -> (usize, usize) {
+        let budgets = crate::tools::output_artifact::adaptive_tool_output_budgets(
+            self.context_window.load(Ordering::Acquire),
+        );
+        (budgets.read_line_limit, budgets.read_byte_budget)
     }
 
     pub fn with_artifact_store(mut self, store: Arc<ArtifactStore>) -> Self {
@@ -622,7 +644,8 @@ impl Tool for ReadFileTool {
                 Some(pos) => (pos.max(1) as usize).saturating_sub(1),
                 None => 0,
             };
-            let count = a.limit.unwrap_or(READ_LIMIT_DEFAULT);
+            let (default_limit, dir_byte_budget) = self.effective_read_limits();
+            let count = a.limit.unwrap_or(default_limit);
             let end_idx = start_idx.saturating_add(count).min(total);
             let mut shown = 0usize;
             let mut body = String::new();
@@ -633,8 +656,7 @@ impl Tool for ReadFileTool {
                     .len()
                     .saturating_add(item.rendered.len())
                     .saturating_add(1);
-                if !body.is_empty()
-                    && next_len.saturating_add(DIR_CHROME_RESERVE) > MAX_READ_OUTPUT_BYTES
+                if !body.is_empty() && next_len.saturating_add(DIR_CHROME_RESERVE) > dir_byte_budget
                 {
                     break;
                 }
@@ -767,15 +789,10 @@ impl ReadFileTool {
         skill_md: bool,
         is_artifact: bool,
     ) -> ToolResult {
-        let default_limit = if is_artifact {
-            ARTIFACT_READ_LIMIT_DEFAULT
+        let (default_limit, byte_budget) = if is_artifact {
+            (ARTIFACT_READ_LIMIT_DEFAULT, ARTIFACT_READ_BYTE_BUDGET)
         } else {
-            READ_LIMIT_DEFAULT
-        };
-        let byte_budget = if is_artifact {
-            ARTIFACT_READ_BYTE_BUDGET
-        } else {
-            READ_BYTE_BUDGET
+            self.effective_read_limits()
         };
         // Count and page with iterators instead of collecting `Vec<&str>`: a file
         // containing millions of tiny lines would otherwise spend far more memory
@@ -2731,5 +2748,39 @@ mod tests {
                 res.content
             );
         }
+    }
+
+    #[tokio::test]
+    async fn read_page_scales_for_small_windows_and_caps_at_256k_plus() {
+        let d = tempfile::tempdir().unwrap();
+        let long_file = (1..=950)
+            .map(|i| format!("line_{i:04}_padding_text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(d.path().join("big.txt"), &long_file).unwrap();
+
+        let shared_win = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(64_000));
+        let tool = ReadFileTool::default().with_shared_context_window(shared_win.clone());
+
+        // 64K window -> default 600 lines
+        let r64 = tool.execute(r#"{"path":"big.txt"}"#, &ctx(d.path())).await;
+        assert!(!r64.is_error);
+        assert!(
+            r64.content.contains("Showing lines 1-600"),
+            "{}",
+            r64.content
+        );
+        assert!(r64.content.contains("offset=601"));
+
+        // Hot-switch to 1M -> capped at 900 lines (sweet spot ceiling)
+        shared_win.store(1_000_000, std::sync::atomic::Ordering::Release);
+        let r1m = tool.execute(r#"{"path":"big.txt"}"#, &ctx(d.path())).await;
+        assert!(!r1m.is_error);
+        assert!(
+            r1m.content.contains("Showing lines 1-900"),
+            "{}",
+            r1m.content
+        );
+        assert!(r1m.content.contains("offset=901"));
     }
 }

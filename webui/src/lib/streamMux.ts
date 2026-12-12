@@ -30,6 +30,7 @@ type ChatWatcher = {
   onResolve: () => void;
   onReject: (err: Error) => void;
   terminalSeen: boolean;
+  resyncRequested: boolean;
   subscribedOnWire: boolean;
   pausedByHidden: boolean;
   settled: boolean;
@@ -38,11 +39,15 @@ type ChatWatcher = {
 let ws: WebSocket | null = null;
 let wsOpenedOnce = false;
 let wsConnecting = false;
+let wsConnectStartedAt = 0;
 let wsLastActivity = 0;
-let wsPingTimer: number | null = null;
-let wsWatchdogTimer: number | null = null;
+let wsPingTimer: ReturnType<typeof setInterval> | null = null;
+let wsWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+let wsConnectTimer: ReturnType<typeof setTimeout> | null = null;
+let wsPingAckTimer: ReturnType<typeof setTimeout> | null = null;
 let wsListenersInstalled = false;
 let wsConsecutiveHandshakeFailures = 0;
+let wsConsecutiveEmptyCloses = 0;
 let wsFallbackUntil = 0;
 let currentGetToken: () => string = () => '';
 
@@ -52,6 +57,10 @@ const chatWatchers = new Map<string, ChatWatcher>();
 const WS_HEARTBEAT_MS = 20_000;
 const WS_IDLE_TIMEOUT_MS = 30_000;
 const WS_FALLBACK_COOLDOWN_MS = 60_000;
+const WS_CONNECT_TIMEOUT_MS = 10_000;
+const WS_WAKEUP_PROBE_IDLE_MS = 4_000;
+const WS_PING_ACK_TIMEOUT_MS = 3_500;
+const WS_EMPTY_CLOSE_FALLBACK_THRESHOLD = 3;
 
 export function canUseStreamMux(): boolean {
   return (
@@ -118,6 +127,11 @@ function syncAllWatchersVisibility() {
   }
 }
 
+export function isMuxChatWatcherSubscribed(sessionId: string): boolean {
+  const watcher = chatWatchers.get(sessionId);
+  return Boolean(ws && ws.readyState === WebSocket.OPEN && watcher && !watcher.settled);
+}
+
 function stopWsTimers() {
   if (wsPingTimer !== null) {
     clearInterval(wsPingTimer);
@@ -127,6 +141,43 @@ function stopWsTimers() {
     clearInterval(wsWatchdogTimer);
     wsWatchdogTimer = null;
   }
+  if (wsConnectTimer !== null) {
+    clearTimeout(wsConnectTimer);
+    wsConnectTimer = null;
+  }
+  if (wsPingAckTimer !== null) {
+    clearTimeout(wsPingAckTimer);
+    wsPingAckTimer = null;
+  }
+}
+
+function detachAndCloseSocket(socket: WebSocket | null, code?: number, reason?: string) {
+  if (!socket) return;
+  socket.onopen = null;
+  socket.onmessage = null;
+  socket.onerror = null;
+  socket.onclose = null;
+  try {
+    if (code !== undefined) socket.close(code, reason);
+    else socket.close();
+  } catch {}
+}
+
+/**
+ * 同步撕掉当前复用 WebSocket 并立刻向所有订阅方派发断流回调：
+ * 绝不等待半开 TCP 的 CLOSING 握手超时，避免覆盖重连或孤儿订阅永久静默。
+ */
+function forceResetMuxSocket(reason: string, errName?: string) {
+  stopWsTimers();
+  const stale = ws;
+  ws = null;
+  wsConnecting = false;
+  wsConnectStartedAt = 0;
+  detachAndCloseSocket(stale, 4000, reason);
+  settleAllWatchersWithDrop(reason);
+  const err = new Error(reason);
+  if (errName) err.name = errName;
+  notifyGlobalDrop(err);
 }
 
 function closeWsIfIdle() {
@@ -135,20 +186,49 @@ function closeWsIfIdle() {
     const closing = ws;
     ws = null;
     wsConnecting = false;
-    try {
-      closing.close();
-    } catch {}
+    wsConnectStartedAt = 0;
+    detachAndCloseSocket(closing);
+  }
+}
+
+/** 页面恢复可见或网络切换后主动探测复用通道活性；疑似半开立即 Ping 验证或重置。 */
+export function probeMuxOnWakeup(): void {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  syncAllWatchersVisibility();
+  if (!ws) return;
+  if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) {
+    forceResetMuxSocket('ws_wakeup_closed');
+    return;
+  }
+  if (ws.readyState === WebSocket.CONNECTING) {
+    if (Date.now() - wsConnectStartedAt > WS_CONNECT_TIMEOUT_MS) {
+      forceResetMuxSocket('ws_wakeup_connect_stalled');
+    }
+    return;
+  }
+  if (ws.readyState !== WebSocket.OPEN) return;
+  const idleMs = Date.now() - wsLastActivity;
+  if (idleMs > WS_IDLE_TIMEOUT_MS) {
+    forceResetMuxSocket('ws_wakeup_idle_expired');
+    return;
+  }
+  if (idleMs > WS_WAKEUP_PROBE_IDLE_MS && wsPingAckTimer === null) {
+    if (!sendWsCmd({ op: 'ping' })) {
+      forceResetMuxSocket('ws_wakeup_send_failed');
+      return;
+    }
+    const probed = ws;
+    wsPingAckTimer = setTimeout(() => {
+      wsPingAckTimer = null;
+      if (ws === probed) {
+        forceResetMuxSocket('ws_wakeup_ping_timeout');
+      }
+    }, WS_PING_ACK_TIMEOUT_MS);
   }
 }
 
 function checkWsWakeup() {
-  if (typeof document !== 'undefined' && document.hidden) return;
-  syncAllWatchersVisibility();
-  if (ws && ws.readyState === WebSocket.OPEN && Date.now() - wsLastActivity > WS_IDLE_TIMEOUT_MS) {
-    try {
-      ws.close();
-    } catch {}
-  }
+  probeMuxOnWakeup();
 }
 
 function installWsListeners() {
@@ -185,22 +265,40 @@ function notifyGlobalDrop(err?: Error) {
 function ensureMuxSocket(getToken: () => string): boolean {
   currentGetToken = getToken;
   if (!canUseStreamMux() || isMuxFallbackActive()) return false;
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-    return true;
+  if (ws) {
+    if (ws.readyState === WebSocket.OPEN) {
+      return true;
+    }
+    if (ws.readyState === WebSocket.CONNECTING) {
+      if (Date.now() - wsConnectStartedAt <= WS_CONNECT_TIMEOUT_MS) {
+        return true;
+      }
+      wsConsecutiveHandshakeFailures += 1;
+      if (wsConsecutiveHandshakeFailures >= 2) {
+        wsFallbackUntil = Date.now() + WS_FALLBACK_COOLDOWN_MS;
+      }
+      forceResetMuxSocket('ws_connect_timeout', 'MuxUnavailableError');
+      if (isMuxFallbackActive()) return false;
+    } else {
+      forceResetMuxSocket('ws_stale_socket');
+    }
   }
 
   installWsListeners();
   stopWsTimers();
   let openedInThisAttempt = false;
+  let gotAnyMessage = false;
   wsConnecting = true;
   wsOpenedOnce = false;
-  wsLastActivity = Date.now();
+  wsConnectStartedAt = Date.now();
+  wsLastActivity = wsConnectStartedAt;
 
   let socket: WebSocket;
   try {
     socket = new WebSocket(buildWsUrl());
   } catch {
     wsConnecting = false;
+    wsConnectStartedAt = 0;
     wsConsecutiveHandshakeFailures += 1;
     if (wsConsecutiveHandshakeFailures >= 2) {
       wsFallbackUntil = Date.now() + WS_FALLBACK_COOLDOWN_MS;
@@ -209,8 +307,23 @@ function ensureMuxSocket(getToken: () => string): boolean {
   }
   ws = socket;
 
+  wsConnectTimer = setTimeout(() => {
+    wsConnectTimer = null;
+    if (ws === socket && socket.readyState === WebSocket.CONNECTING) {
+      wsConsecutiveHandshakeFailures += 1;
+      if (wsConsecutiveHandshakeFailures >= 2) {
+        wsFallbackUntil = Date.now() + WS_FALLBACK_COOLDOWN_MS;
+      }
+      forceResetMuxSocket('ws_connect_timeout', 'MuxUnavailableError');
+    }
+  }, WS_CONNECT_TIMEOUT_MS);
+
   socket.onopen = () => {
     if (ws !== socket) return;
+    if (wsConnectTimer !== null) {
+      clearTimeout(wsConnectTimer);
+      wsConnectTimer = null;
+    }
     openedInThisAttempt = true;
     wsOpenedOnce = true;
     wsConnecting = false;
@@ -223,30 +336,36 @@ function ensureMuxSocket(getToken: () => string): boolean {
       syncWatcherOnWire(watcher);
     }
 
-    stopWsTimers();
-    wsPingTimer = window.setInterval(() => {
+    if (wsPingTimer !== null) clearInterval(wsPingTimer);
+    if (wsWatchdogTimer !== null) clearInterval(wsWatchdogTimer);
+    wsPingTimer = setInterval(() => {
       if (ws === socket && socket.readyState === WebSocket.OPEN) {
         sendWsCmd({ op: 'ping' });
       }
     }, WS_HEARTBEAT_MS);
-    wsWatchdogTimer = window.setInterval(() => {
+    wsWatchdogTimer = setInterval(() => {
       if (ws === socket && Date.now() - wsLastActivity > WS_IDLE_TIMEOUT_MS) {
-        try {
-          socket.close();
-        } catch {}
+        forceResetMuxSocket('ws_idle_timeout');
       }
     }, 4000);
   };
 
   socket.onmessage = (msgEvent) => {
     if (ws !== socket) return;
+    gotAnyMessage = true;
+    wsConsecutiveEmptyCloses = 0;
     wsLastActivity = Date.now();
+    if (wsPingAckTimer !== null) {
+      clearTimeout(wsPingAckTimer);
+      wsPingAckTimer = null;
+    }
     if (typeof msgEvent.data !== 'string') return;
     let parsed: {
       channel?: string;
       event?: unknown;
       session_id?: string;
       ended?: boolean;
+      reason?: string;
       error?: string;
     };
     try {
@@ -276,6 +395,10 @@ function ensureMuxSocket(getToken: () => string): boolean {
         if (typeof chatEvent.seq === 'number' && Number.isInteger(chatEvent.seq)) {
           watcher.afterSeq = chatEvent.seq;
         }
+        if (chatEvent.type === 'resync') {
+          watcher.resyncRequested = true;
+          return;
+        }
         if (
           chatEvent.type === 'done' ||
           chatEvent.type === 'stopped' ||
@@ -290,6 +413,11 @@ function ensureMuxSocket(getToken: () => string): boolean {
       if (parsed.ended) {
         chatWatchers.delete(parsed.session_id);
         watcher.settled = true;
+        if (watcher.resyncRequested || parsed.reason === 'lagged') {
+          watcher.onReject(new Error('watch_resync'));
+          closeWsIfIdle();
+          return;
+        }
         if (!watcher.terminalSeen) {
           try {
             watcher.onEvent({
@@ -316,6 +444,7 @@ function ensureMuxSocket(getToken: () => string): boolean {
     stopWsTimers();
     ws = null;
     wsConnecting = false;
+    wsConnectStartedAt = 0;
     if (!openedInThisAttempt && !wsOpenedOnce) {
       wsConsecutiveHandshakeFailures += 1;
       if (wsConsecutiveHandshakeFailures >= 2) {
@@ -327,11 +456,28 @@ function ensureMuxSocket(getToken: () => string): boolean {
       notifyGlobalDrop(fallbackErr);
       return;
     }
+    if (openedInThisAttempt && !gotAnyMessage) {
+      wsConsecutiveEmptyCloses += 1;
+      if (wsConsecutiveEmptyCloses >= WS_EMPTY_CLOSE_FALLBACK_THRESHOLD) {
+        wsFallbackUntil = Date.now() + WS_FALLBACK_COOLDOWN_MS;
+      }
+    }
     settleAllWatchersWithDrop('ws_mux_closed');
     notifyGlobalDrop(new Error('ws_mux_closed'));
   };
 
   return true;
+}
+
+/** 仅供单元测试重置模块级连接状态。 */
+export function resetStreamMuxForTest(): void {
+  forceResetMuxSocket('test_reset');
+  wsOpenedOnce = false;
+  wsLastActivity = 0;
+  wsConsecutiveHandshakeFailures = 0;
+  wsConsecutiveEmptyCloses = 0;
+  wsFallbackUntil = 0;
+  currentGetToken = () => '';
 }
 
 /** 通过复用 WebSocket 订阅全局增量事件。若 WS 不可用会抛出 `MuxUnavailableError` 供降级。 */
@@ -442,6 +588,7 @@ export function muxWatchChatSession(
         reject(err);
       },
       terminalSeen: false,
+      resyncRequested: false,
       subscribedOnWire: false,
       pausedByHidden: false,
       settled: false,

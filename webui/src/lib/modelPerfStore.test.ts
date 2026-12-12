@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   consumePreActivationModelPerfEvent,
   isModelPerfReplayFrame,
+  ModelPerfStore,
   modelPerfStore,
 } from './modelPerfStore.ts';
 
@@ -91,7 +92,7 @@ test('model perf preserves TPS within tool rounds and clears TPS on a new user t
   modelPerfStore.dispose();
 });
 
-test('model perf initializes TTFT at 0 while waiting, supports replay, and restores round TTFT if aborted early', () => {
+test('model perf initializes TTFT at 0 while waiting, supports replay, and restores the last completed turn', () => {
   const sessionId = 'model-perf-waiting-fallback-test';
   modelPerfStore.handleEvent(sessionId, { type: 'model_request_started', request_id: 1 });
   assert.deepEqual(modelPerfStore.getSnapshot(sessionId), {
@@ -100,7 +101,7 @@ test('model perf initializes TTFT at 0 while waiting, supports replay, and resto
     phase: 'waiting',
   });
 
-  // 首轮完成，确认 TTFT 与 TPS
+  // 首轮正常完成，建立 completed 基线。
   modelPerfStore.handleEvent(sessionId, {
     type: 'model_first_token',
     request_id: 1,
@@ -114,6 +115,13 @@ test('model perf initializes TTFT at 0 while waiting, supports replay, and resto
     total: 40,
     ttft_ms: 480,
     output_tps: 118,
+  });
+  modelPerfStore.handleEvent(sessionId, {
+    type: 'done',
+    tokens: 40,
+    tool_calls: 0,
+    session_id: sessionId,
+    stop_reason: 'stopped',
   });
 
   // 晚到的磁盘水合不得打断活跃等待；同回合第 2 轮在出字前中止时回退首轮 TTFT（不变成 --）
@@ -138,7 +146,7 @@ test('model perf initializes TTFT at 0 while waiting, supports replay, and resto
     phase: 'done',
   });
 
-  // 下一全新提问若未产出任何首字即中止，则应落回 null（--），不借用上一轮
+  // 下一全新提问未出字就取消：恢复上一次正常完成值，而不是显示 —。
   modelPerfStore.handleEvent(sessionId, {
     type: 'user',
     content: 'new turn aborted early',
@@ -146,11 +154,217 @@ test('model perf initializes TTFT at 0 while waiting, supports replay, and resto
   assert.equal(modelPerfStore.getSnapshot(sessionId).ttftMs, 0);
   modelPerfStore.handleEvent(sessionId, { type: 'stopped' });
   assert.deepEqual(modelPerfStore.getSnapshot(sessionId), {
-    ttftMs: null,
-    tps: null,
+    ttftMs: 480,
+    tps: 118,
+    phase: 'done',
+  });
+
+  // 本地取消发生在 abort 前，后续迟到的半成品帧不能重新启动计时或覆盖基线。
+  modelPerfStore.beginTurn(sessionId);
+  modelPerfStore.handleEvent(sessionId, { type: 'model_request_started', request_id: 3 });
+  modelPerfStore.cancel(sessionId);
+  modelPerfStore.handleEvent(sessionId, {
+    type: 'model_first_token',
+    request_id: 3,
+    message_id: 'm-3',
+    ttft_ms: 9_999,
+  });
+  modelPerfStore.handleEvent(sessionId, {
+    type: 'tokens',
+    prompt: 10,
+    completion: 30,
+    total: 40,
+    ttft_ms: 9_999,
+    output_tps: 1,
+  });
+  modelPerfStore.handleEvent(sessionId, { type: 'done', tokens: 0, tool_calls: 0, session_id: sessionId, stop_reason: 'cancelled' });
+  assert.deepEqual(modelPerfStore.getSnapshot(sessionId), {
+    ttftMs: 480,
+    tps: 118,
     phase: 'done',
   });
   modelPerfStore.dispose();
+});
+
+test('first-turn cancellation clears both metrics and stops the waiting ticker', async () => {
+  let now = 0;
+  const store = new ModelPerfStore(() => now);
+  const sessionId = 'model-perf-first-cancel-test';
+  store.beginTurn(sessionId);
+  store.handleEvent(sessionId, { type: 'model_request_started', request_id: 1 });
+  now = 1_000;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(store.getSnapshot(sessionId).ttftMs, 1_000);
+
+  store.cancel(sessionId);
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: null, tps: null, phase: 'done' });
+  now = 5_000;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: null, tps: null, phase: 'done' });
+  store.dispose();
+});
+
+test('cancellation after partial streaming restores completed metrics instead of freezing partial output', () => {
+  const store = new ModelPerfStore();
+  const sessionId = 'model-perf-partial-cancel-test';
+  store.handleEvent(sessionId, {
+    type: 'model_first_token',
+    request_id: 1,
+    message_id: 'm-1',
+    ttft_ms: 300,
+  });
+  store.handleEvent(sessionId, {
+    type: 'model_perf_update',
+    request_id: 1,
+    message_id: 'm-1',
+    ttft_ms: 300,
+    tps: 80,
+  });
+  store.handleEvent(sessionId, {
+    type: 'done',
+    tokens: 10,
+    tool_calls: 0,
+    session_id: sessionId,
+    stop_reason: 'stopped',
+  });
+
+  store.beginTurn(sessionId);
+  store.handleEvent(sessionId, {
+    type: 'model_first_token',
+    request_id: 2,
+    message_id: 'm-2',
+    ttft_ms: 900,
+  });
+  store.handleEvent(sessionId, {
+    type: 'model_perf_update',
+    request_id: 2,
+    message_id: 'm-2',
+    ttft_ms: 900,
+    tps: 3,
+  });
+  store.cancel(sessionId);
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: 300, tps: 80, phase: 'done' });
+  store.dispose();
+});
+
+test('a cancelled round cannot promote partial TTFT/TPS into the completed baseline', () => {
+  const store = new ModelPerfStore();
+  const sessionId = 'model-perf-cancel-baseline-test';
+  store.beginTurn(sessionId);
+  store.handleEvent(sessionId, {
+    type: 'model_perf_update',
+    request_id: 1,
+    message_id: 'm-1',
+    ttft_ms: 700,
+    tps: 20,
+  });
+  store.handleEvent(sessionId, {
+    type: 'tokens',
+    prompt: 10,
+    completion: 20,
+    total: 30,
+    ttft_ms: 700,
+    output_tps: 18,
+  });
+  store.handleEvent(sessionId, {
+    type: 'done',
+    tokens: 30,
+    tool_calls: 0,
+    session_id: sessionId,
+    stop_reason: 'cancelled',
+  });
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: null, tps: null, phase: 'done' });
+
+  store.beginTurn(sessionId);
+  store.handleEvent(sessionId, {
+    type: 'model_first_token',
+    request_id: 2,
+    message_id: 'm-2',
+    ttft_ms: 250,
+  });
+  store.cancel(sessionId);
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: null, tps: null, phase: 'done' });
+  store.dispose();
+});
+
+test('beginTurn rollback stops the waiting ticker without touching an advanced turn', async () => {
+  let now = 0;
+  const store = new ModelPerfStore(() => now);
+  const sessionId = 'model-perf-delivery-rollback-test';
+  store.hydrate(sessionId, { ttftMs: 640, tps: 77 });
+  const rollback = store.beginTurn(sessionId);
+  now = 1_500;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(store.getSnapshot(sessionId).ttftMs, 1_500);
+
+  rollback();
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: 640, tps: 77, phase: 'done' });
+  now = 4_000;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: 640, tps: 77, phase: 'done' });
+
+  const advancedRollback = store.beginTurn(sessionId);
+  store.handleEvent(sessionId, {
+    type: 'model_first_token',
+    request_id: 9,
+    message_id: 'm-9',
+    ttft_ms: 220,
+  });
+  advancedRollback();
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: 220, tps: null, phase: 'streaming' });
+  store.dispose();
+});
+
+test('all user cancellation terminal reasons restore the completed baseline', () => {
+  const store = new ModelPerfStore();
+  const sessionId = 'model-perf-cancel-reasons-test';
+  store.handleEvent(sessionId, {
+    type: 'model_perf_update',
+    request_id: 1,
+    message_id: 'm-1',
+    ttft_ms: 450,
+    tps: 66,
+  });
+  store.handleEvent(sessionId, {
+    type: 'done',
+    tokens: 10,
+    tool_calls: 0,
+    session_id: sessionId,
+    stop_reason: 'stopped',
+  });
+  for (const stopReason of ['cancelled', 'manual_stop', 'interrupted_by_user']) {
+    store.beginTurn(sessionId);
+    store.handleEvent(sessionId, {
+      type: 'model_perf_update',
+      request_id: 2,
+      message_id: 'm-2',
+      ttft_ms: 900,
+      tps: 3,
+    });
+    store.handleEvent(sessionId, {
+      type: 'done',
+      tokens: 20,
+      tool_calls: 0,
+      session_id: sessionId,
+      stop_reason: stopReason,
+    });
+    assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: 450, tps: 66, phase: 'done' });
+  }
+  store.dispose();
+});
+
+test('empty authoritative hydration clears stale performance after a destructive rewind', () => {
+  const store = new ModelPerfStore();
+  const sessionId = 'model-perf-clear-test';
+  store.hydrate(sessionId, { ttftMs: 500, tps: 90 });
+  store.hydrate(sessionId, { ttftMs: null, tps: null });
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: null, tps: null, phase: 'done' });
+  store.beginTurn(sessionId);
+  store.cancel(sessionId);
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: null, tps: null, phase: 'done' });
+  store.clear(sessionId);
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: null, tps: null, phase: 'idle' });
+  store.dispose();
 });
 
 test('watch perf helpers preserve live frames without part_rev and consume pre-activation events', () => {

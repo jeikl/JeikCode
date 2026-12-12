@@ -292,6 +292,19 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RemoteTlsErrNoDomainConfigured => "Noch keine Domain konfiguriert.".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("Noch kein Let's-Encrypt-Zertifikat für {domain} ausgestellt; auf Anwenden klicken.").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("Privatschlüssel für Domain {domain} fehlt.").into(),
+        Msg::OnboardingStepHeaderInstallCli => "Schritt 3/4 · CLI installieren".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "Die JeikCode CLI ist noch nicht im System-PATH installiert. Soll jeikcode als Systembefehl installiert werden?".into(),
+        Msg::OnboardingInstallCliYes => "Ja".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "jeikcode im PATH installieren, um es aus jedem Terminal zu starten".into(),
+        Msg::OnboardingInstallCliNo => "Nein".into(),
+        Msg::OnboardingInstallCliNoHint => "Vorerst überspringen und Einrichtung fortsetzen".into(),
+        Msg::OnboardingInstallCliInstalling => "JeikCode CLI wird im PATH installiert...".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ JeikCode CLI im PATH installiert: {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("JeikCode CLI konnte nicht im PATH installiert werden: {error}").into(),
         _ => super::en::en(msg),
     }
 }

@@ -541,6 +541,8 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   timeLabel,
   timeFull,
   liveAnchorMs,
+  livePausedAtMs,
+  livePausedOffsetMs,
   turnTotalMs,
   turnLastText,
   turnAllText,
@@ -558,6 +560,8 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   timeLabel?: string;
   timeFull?: string;
   liveAnchorMs?: number;
+  livePausedAtMs?: number | null;
+  livePausedOffsetMs?: number;
   turnTotalMs?: number;
   turnLastText: string;
   turnAllText: string;
@@ -701,6 +705,8 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
         timeFull={timeFull}
         turnTotalMs={turnTotalMs}
         liveAnchorMs={liveAnchorMs}
+        livePausedAtMs={livePausedAtMs}
+        livePausedOffsetMs={livePausedOffsetMs}
         readOnly={footerEntry.msg.readOnly === true}
         copyBtn={copyBtn}
       />
