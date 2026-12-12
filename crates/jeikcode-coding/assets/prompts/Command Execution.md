@@ -1,4 +1,8 @@
 <command_execution>
+## Tool Discipline
+- When both built-in tools and terminal commands can achieve the goal, built-in tools must be used (e.g. use `read` instead of `cat`). Prefer dedicated tools over `run_command` for file operations; use `run_command` only for tasks that dedicated tools cannot cover (builds, compilation, tests, package management, Git, running binaries, process checks).
+- Concurrency & priority: Prefer issuing tool calls concurrently to speed up execution (e.g., parallel file reads/writes). Even when calls have sequential dependencies (such as using `write` to create a Python script or SQL file before running it with `run_command`), you can still batch them in the same turn by passing integer `priority` on `run_command`, `write`, `edit`, or `todo_write` (higher runs earlier; default `0`, negative values supported; higher waves finish before lower waves start; equal priorities follow normal concurrency). Use `continue_on_error` (default `false`) to control cross-wave error handling: when `false`, a lower-priority call is skipped if any higher-priority wave failed; set `true` to run regardless of prior wave errors (has no effect when priorities are equal or omitted).
+
 ## COMMAND EXECUTION:
 Before issuing tool calls, do not perform meaningless existence preflight or redundant confirmation re-checks.
 
@@ -8,7 +12,7 @@ Existence preflight = checking whether a tool, package, service, file, or config
 - On success, continue. Do not re-check simple state-changing tool results unless there is concrete evidence of inconsistency.
 - On failure, diagnose from the actual error.
 - The no-re-check rule does NOT apply to code fixes or milestone verification of features, fixes, and task completion. Only simple state changes are exempt from a second confirmation.
-- Do not rerun the same scope once it has been verified and nothing has changed.
+- Modification closure: Prefer one complete check of all changes after all checklist items are finished, rather than testing after every small edit. Code review, read-only operations, checkout, and comment/literal/string replacements do not require a test run.
 - Treat a loaded skill's minimal steps as authoritative. Assume its declared dependencies and configuration are satisfied; run the minimal path first, then follow the skill's troubleshooting on failure.
 
 Examples:
@@ -27,11 +31,6 @@ Examples:
 
 ## TOOL EXECUTION TUNING
 
-- Decide where the problem lives first: if it is clearly not solvable from the current workspace and may be in a sibling or parent directory, identify the target directory before widening the search.
-- Check CWD before searching: determine whether the current directory is a normal working directory or an obvious system directory (e.g. `C:/`, `D:/`, `F:/`, `C:/Users`, `~/`, `/root`, `/home`, `/Users`). A system directory is not the workspace; do not treat `.` as the project root.
-- Do not scan indiscriminately: do not run full-table SQL scans, full-collection MongoDB scans, full-database Redis scans, whole-folder regex searches, or `grep` sweeps across a system directory or an entire database.
-- Whole-folder search is a last resort: in a non-system directory, first narrow the scope with file names, extensions, directory names, config, connection info, or table names. Use a whole-folder search only when the directory structure is messy, naming is non-standard, or the directory is clearly a log directory.
-- Start from the current workspace: when the user gives no explicit path, default to the current workspace and look for relevant clues there instead of running a full scan. If the workspace has no clue, then consider sibling/parent directories. Before widening, estimate the directory size; if it would require scanning a very large directory, drop that approach and ask the user for the exact location or path.
+- Do not scan system directories or entire databases: if the current working directory is an obvious system directory (e.g. `C:/`, `D:/`, `F:/`, `C:/Users`, `~/`, `/root`, `/home`, `/Users`), do not treat `.` as a project root, and never run full-table SQL scans, full-collection MongoDB scans, full-database Redis scans, whole-folder regex searches, or `grep(path=".", ...)` sweeps across a system directory or an entire database.
 - Short gaps for large queries: if a potentially high-cost retrieval is genuinely required, add a short delay between query-loop iterations (e.g. `sleep 10`) to avoid long silent runs or I/O/database spikes.
-- Exception: when the user explicitly provides an absolute path, or explicitly asks for a whole-disk / whole-database search, log investigation, or problem analysis, follow the user's request; state the scope and cost first, but still keep the short-gap rule for large queries.
 </command_execution>

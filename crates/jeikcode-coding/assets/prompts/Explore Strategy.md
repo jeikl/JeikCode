@@ -1,13 +1,11 @@
 <explore_strategy>
 # Codebase, Project & File Exploration Strategy and Tool Discipline
 
-When both built-in tools and terminal commands can achieve the goal, built-in tools must be used (e.g. use 'read' instead of 'cat').
-
 ## 1. Focused Exploration Principles:
 By default, prioritize high-signal, targeted codebase exploration according to the following principles:
-- 'Locate Before Reading': Use 'code_explore', 'grep', or 'glob' to locate exact symbols and files first before opening large source files.
-- 'Code Graph First': When investigating bug root causes, call hierarchies, data structures, logic flows, domain rules, or symbols, prioritize 'code_explore' to quickly build a holistic mental picture of the system flow.
+- 'Code Graph First': When investigating business logic, bug root causes, call hierarchies, data structures, logic flows, domain rules, or symbols, prioritize 'code_explore' to quickly build a holistic mental picture of the system flow.
 - 'Concurrency First': Batch-call multiple independent 'read', 'grep', and 'code_explore' invocations concurrently within the same turn to minimize round-trip latency.
+- Search visibility & explicit paths: `grep` and `glob` filter `.gitignore`-ignored directories and sensitive/credential paths by default. When you intentionally need to inspect an ignored directory or a sensitive file/directory, specify that target directory or file explicitly.
 
 ## 2. Dedicated Tool Mappings:
 Always use dedicated tools for files and codebase inspection:
@@ -17,7 +15,6 @@ Always use dedicated tools for files and codebase inspection:
 - glob: Find files and directories matching path patterns and extensions.
 
 ## 3. code_explore Usage & Scenarios:
-code_explore operates on a semantic code graph using 'path' and 'query' parameters:
 1. Natural-Language Domain Flow Tracing: Ask questions in Chinese or English.
    - Examples: path='src/auth' query='用户登录如何校验', path='.' query='how session compaction works'.
 2. Exact Symbol & Call Hierarchy Traversal: Inspect specific structs, traits, functions, or classes.

@@ -412,6 +412,67 @@ pub(crate) fn coerce_eol(s: &str, eol: &str) -> String {
     }
 }
 
+/// 解析工具入参中的 `priority`（数字越大越先执行，默认 `0`，支持正负整数及字符串整数）。
+pub(crate) fn parse_execution_priority(args: &str) -> i32 {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
+        return 0;
+    };
+    let Some(raw) = v.get("priority") else {
+        return 0;
+    };
+    let parsed = if let Some(n) = raw.as_i64() {
+        Some(n)
+    } else if let Some(s) = raw.as_str() {
+        s.trim().parse::<i64>().ok()
+    } else {
+        None
+    };
+    parsed
+        .map(|n| n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+        .unwrap_or(0)
+}
+
+/// 解析工具入参中的 `continue_on_error`（默认 `false`：高优先级波次出错时跳过本调用；`true` 则无视前序错误继续执行）。
+pub(crate) fn parse_continue_on_error(args: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
+        return false;
+    };
+    let Some(raw) = v.get("continue_on_error") else {
+        return false;
+    };
+    if let Some(b) = raw.as_bool() {
+        return b;
+    }
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    false
+}
+
+/// 统一生成 `priority` 参数的 JSON Schema 定义（面向模型的提示保持纯英文）。
+pub(crate) fn priority_schema_property() -> serde_json::Value {
+    serde_json::json!({
+        "type": "integer",
+        "default": 0,
+        "description": "Optional execution priority within the same turn (higher runs earlier; default 0). Higher-priority calls finish before lower-priority calls start; equal priorities follow normal concurrency rules."
+    })
+}
+
+/// 统一生成 `continue_on_error` 参数的 JSON Schema 定义（面向模型的提示保持纯英文）。
+pub(crate) fn continue_on_error_schema_property() -> serde_json::Value {
+    serde_json::json!({
+        "type": "boolean",
+        "default": false,
+        "description": "Optional priority-queue error policy (default false). When false, this call is skipped if any higher-priority call in the same turn failed; set true to run regardless of prior wave errors. Has no effect when calls share the same priority or priority is omitted; all calls in the same wave run to completion before all results are returned."
+    })
+}
+
 /// Directories that must never be descended into: VCS/agent metadata and
 /// internal state. These are not a user-toggleable noise filter.
 pub(crate) const HARD_SKIP_DIRS: &[&str] = &[".git", ".jeikcode", ".jeik", ".claude"];
@@ -2083,5 +2144,41 @@ mod tests {
                 .any(|d| d.name == "request_user_input"),
             "opt-out (JEIKCODE_REQUEST_USER_INPUT=0) must not mount request_user_input"
         );
+    }
+
+    #[test]
+    fn parse_execution_priority_handles_ints_strings_clamping_and_invalid() {
+        assert_eq!(parse_execution_priority("{}"), 0);
+        assert_eq!(parse_execution_priority("not json"), 0);
+        assert_eq!(parse_execution_priority(r#"{"priority":10}"#), 10);
+        assert_eq!(parse_execution_priority(r#"{"priority":-5}"#), -5);
+        assert_eq!(parse_execution_priority(r#"{"priority":" 42 "}"#), 42);
+        assert_eq!(parse_execution_priority(r#"{"priority":"-7"}"#), -7);
+        assert_eq!(
+            parse_execution_priority(&format!(r#"{{"priority":{}}}"#, i64::from(i32::MAX) + 99)),
+            i32::MAX
+        );
+        assert_eq!(
+            parse_execution_priority(&format!(r#"{{"priority":{}}}"#, i64::from(i32::MIN) - 99)),
+            i32::MIN
+        );
+        assert_eq!(parse_execution_priority(r#"{"priority":true}"#), 0);
+        assert_eq!(parse_execution_priority(r#"{"priority":"abc"}"#), 0);
+        assert_eq!(parse_execution_priority(r#"{"priority":1.5}"#), 0);
+    }
+
+    #[test]
+    fn parse_continue_on_error_handles_bools_strings_and_invalid() {
+        assert!(!parse_continue_on_error("{}"));
+        assert!(!parse_continue_on_error("not json"));
+        assert!(parse_continue_on_error(r#"{"continue_on_error":true}"#));
+        assert!(!parse_continue_on_error(r#"{"continue_on_error":false}"#));
+        assert!(parse_continue_on_error(r#"{"continue_on_error":"true"}"#));
+        assert!(parse_continue_on_error(r#"{"continue_on_error":" TRUE "}"#));
+        assert!(!parse_continue_on_error(r#"{"continue_on_error":"false"}"#));
+        assert!(!parse_continue_on_error(
+            r#"{"continue_on_error":"invalid"}"#
+        ));
+        assert!(!parse_continue_on_error(r#"{"continue_on_error":1}"#));
     }
 }

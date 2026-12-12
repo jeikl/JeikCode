@@ -51,6 +51,11 @@ Short commands undergo health checks at every `silent_kill_secs`: pager/REPL/ful
   - Exact-match (`==`, skipping `working_dir`) OS mega-roots on Windows / macOS / Linux (`C:\Users`, `/`, `$HOME`, etc.) reject unbounded `**` / recursive `grep` in 1ms with a depth-1 directory listing (up to 30 entries), while sibling project directories and concrete subdirectories (`$TMPDIR`, `~/Downloads`) pass through untouched.
 - `read` Default Page Windows: Local source files default to **`900 lines / 50 KiB`**; `artifact://` read-backs default to **`250 lines / 24 KiB`** (prefer `keyword` anchoring).
 
+### 1.4 Concurrent Wave Ordering & Error Policy (`priority` / `continue_on_error`)
+
+- `run_command`, `write`, `edit`, and `todo_write` accept an optional integer `priority` (default `0`, negative values supported): calls in the same turn execute in waves from highest to lowest `priority`, waiting for each higher-priority wave to finish before starting the next; equal priorities follow normal concurrency and write-lock rules.
+- They also accept an independent boolean `continue_on_error` (default `false`): if a higher-priority wave fails (`is_error = true`), lower-priority calls with `false` are skipped, whereas calls with `continue_on_error: true` still run. This parameter has no effect when calls share the same priority or `priority` is omitted; all concurrent calls in the same wave run to completion before all results are returned.
+
 ---
 
 ## 2. In-Process Short Timeout Budgets (`[tools.timeouts]`)

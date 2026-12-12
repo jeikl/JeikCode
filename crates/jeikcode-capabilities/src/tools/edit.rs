@@ -109,10 +109,18 @@ impl Tool for EditFileTool {
                         },
                         "required": ["old_string", "new_string"]
                     }
-                }
+                },
+                "priority": super::priority_schema_property(),
+                "continue_on_error": super::continue_on_error_schema_property()
             },
             "required": ["path", "edits"]
         })
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
+    }
+    fn continue_on_error(&self, args: &str) -> bool {
+        super::parse_continue_on_error(args)
     }
     fn risk(&self, _args: &str) -> RiskLevel {
         RiskLevel::Risky // mutates an existing file
@@ -6005,5 +6013,31 @@ fn b() { 2 }
             meta.file_type().is_symlink(),
             "the workspace symlink must be preserved"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_schema_and_execute_accept_priority_and_continue_on_error() {
+        let schema = EditFileTool.parameters_schema();
+        let props = &schema["properties"];
+        assert_eq!(props["priority"]["type"], "integer");
+        assert_eq!(props["continue_on_error"]["type"], "boolean");
+
+        let ws = tempfile::tempdir().unwrap();
+        let target = ws.path().join("a.txt");
+        std::fs::write(&target, "hello\n").unwrap();
+
+        let args = serde_json::json!({
+            "path": "a.txt",
+            "edits": [{"old_string": "hello", "new_string": "world"}],
+            "priority": -3,
+            "continue_on_error": true
+        })
+        .to_string();
+        assert_eq!(EditFileTool.execution_priority(&args), -3);
+        assert!(EditFileTool.continue_on_error(&args));
+
+        let r = EditFileTool.execute(&args, &ctx(ws.path())).await;
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "world\n");
     }
 }

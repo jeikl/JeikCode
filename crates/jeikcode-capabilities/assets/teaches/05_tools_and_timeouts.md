@@ -56,6 +56,11 @@ long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test
   - 对 Windows / macOS / Linux 精确匹配的 OS 级巨型根（如 `C:\Users`、`/`、`$HOME`，跳过 `working_dir`）的无界深递归 `**` / 递归 `grep`，1ms 软降级返回第一层子目录清单（最多 30 个），兄弟项目目录与 `$TMPDIR` / `~/Downloads` 等子目录 100% 放行。
 - `read` 单页默认窗口：本地源码在 `>= 256K` 窗口封顶 **`900 行 / 50 KiB`**，`< 256K` 小窗随有效输入预算连续缩放在 **`500～850 行 / 28～46 KiB`**；`artifact://` 回读固定 **`250 行 / 24 KiB`**（优先使用 `keyword` 查询）。
 
+### 1.4 并发波次优先级与容错 (`priority` / `continue_on_error`)
+
+- `run_command`、`write`、`edit`、`todo_write` 支持可选参数 `priority`（整数，默认 `0`，支持负数）：同一回合内按 `priority` 从大到小分波次执行，高优先级波次全部完成后才启动下一低优先级波次；同优先级内部沿用原有并发与写锁规则。
+- 上述工具同时支持独立的 `continue_on_error` 参数（布尔值，默认 `false`）：当更高优先级波次出现失败（`is_error = true`）时，默认跳过未开启该标志的低优先级调用；设为 `true` 则无视前序波次错误继续执行。该参数在相同优先级或缺省 `priority` 时不生效，同一波次内的并发工具会全部执行完毕后再统一返回所有结果。
+
 ---
 
 ## 2. 进程内短超时预算 (`[tools.timeouts]`)

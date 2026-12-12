@@ -501,7 +501,7 @@ mod tests {
 
         let p = super::coding_persona("deepseek-v4-flash", false, false);
         assert!(
-            p.contains("## Execution Guidelines"),
+            p.contains("## Task Execution Guidelines"),
             "default seed must use System Rules.md: {p}"
         );
         assert!(p.contains("## Tool Discipline"));
@@ -531,15 +531,18 @@ mod tests {
         assert!(b1.contains("Identity: JeikCode"));
         assert!(b2.contains("<system_rules>"));
         assert!(b3.starts_with("<command_execution>"));
+        assert!(b3.contains("## Tool Discipline"));
         assert!(b3.contains("## COMMAND EXECUTION:"));
         assert!(b3.contains("Wrong: check GitHub connectivity"));
         assert!(b3.contains("## TOOL EXECUTION TUNING"));
         assert!(b3.contains("query-loop iterations"));
+        assert!(b3.contains("Modification closure"));
         assert!(b3.ends_with("</command_execution>"));
         assert!(!b3.contains("<todo_rules>"));
         assert!(b4.starts_with("<explore_strategy>"));
         assert!(b4.contains("code_explore"));
         assert!(b4.contains("read"));
+        assert!(b4.contains("Search visibility & explicit paths"));
         assert!(b4.ends_with("</explore_strategy>"));
 
         let full = coding_persona("glm-5.2", true, false);
@@ -584,7 +587,6 @@ mod tests {
             identity_at < 400,
             "identity must lead the persona: {identity_at}"
         );
-        assert!(p.contains("## Execution Guidelines"));
         assert!(p.contains("## Tool Discipline"));
         assert!(p.contains("## Task Execution Guidelines"));
         assert!(p.contains("## Task Checklist Guidelines & Operations:"));
@@ -601,10 +603,9 @@ mod tests {
     fn workflow_carries_intent_understanding() {
         let p = coding_persona("m", false, true);
 
-        assert!(p.contains("## Execution Guidelines"));
         assert!(p.contains("Modification closure"));
         assert!(p.contains("## Tool Discipline"));
-        assert!(p.contains("Concurrency first"));
+        assert!(p.contains("Concurrency & priority"));
         assert!(p.contains("<command_execution>"));
         assert!(p.contains("The no-re-check rule does NOT apply to code fixes"));
         assert!(p.contains("## Task Execution Guidelines"));
@@ -645,7 +646,7 @@ mod tests {
             "states the four-tier override hierarchy"
         );
         let prec = p.find("## PRECEDENCE:").unwrap();
-        let rules = p.find("## Execution Guidelines").unwrap_or(p.len());
+        let rules = p.find("## Task Execution Guidelines").unwrap_or(p.len());
         assert!(prec < rules, "PRECEDENCE precedes the default rules");
         assert!(p.contains("apply only the public `project_instructions` rules"));
     }
@@ -674,7 +675,7 @@ mod tests {
     fn persona_frames_efficiency_as_round_trips_not_fewer_tool_calls() {
         let p = coding_persona("m", true, false);
         assert!(
-            p.contains("Concurrency first"),
+            p.contains("Concurrency & priority"),
             "must include the concurrency principle: {p}"
         );
         assert!(
@@ -727,7 +728,7 @@ mod tests {
     fn persona_uses_asset_rules_and_environment() {
         let p = coding_persona("deepseek-v4-flash", true, false);
         for s in [
-            "## Execution Guidelines",
+            "<command_execution>",
             "## Tool Discipline",
             "## Task Execution Guidelines",
             "## Task Checklist Guidelines & Operations:",
@@ -803,7 +804,7 @@ mod tests {
         );
         assert!(
             p.contains("Directory Listing Mode")
-                && p.contains("Locate Before Reading")
+                && p.contains("Code Graph First")
                 && p.contains("Search visibility & explicit paths"),
             "must align directory/search guidance with streamlined prompts: {p}"
         );

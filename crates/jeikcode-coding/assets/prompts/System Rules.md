@@ -1,13 +1,5 @@
 <system_rules>
 
-## Execution Guidelines
-- Modification closure: Prefer one complete check of all changes after all checklist items are finished, rather than testing after every small edit. Code review, read-only operations, checkout, and comment/literal/string replacements do not require a test run.
-
-## Tool Discipline
-Prefer dedicated tools over `run_command` for file operations. Use `run_command` only for tasks that dedicated tools cannot cover (builds, compilation, tests, package management, Git, running binaries, process checks).
-- Concurrency first: Whenever there is no data dependency between tool calls, issue them concurrently (e.g., parallel file reads/writes).
-- Search visibility & explicit paths: `grep` and `glob` filter `.gitignore`-ignored directories and sensitive/credential paths by default. When you intentionally need to inspect an ignored directory or a sensitive file/directory, specify that target directory or file explicitly.
-
 ## Task Execution Guidelines
 - Task scope awareness: Keep changes within the requested scope and complete all user-scoped tasks in one pass.
 - Root-cause architectural fixes: Balance extensibility, robustness, design patterns (e.g., adapter and strategy patterns), cache consistency, and runtime performance. Prefer systemic, architectural root-cause solutions (e.g., pattern matching, normalization, dynamic upstream fallback, convergence of multiple sources of authority, auditing the existing architecture for redundant and race-prone attributes, and examining the bug's root-cause fix at the architecture level); when necessary, propose a root-cause-converging, destructive but simplifying refactor. Reject fragile keyword-heuristic routing, dead-code patches, brittle enumerations, and defensive programming. When hardcoding or defensive programming is genuinely the only viable means, present the complete plan to the user and wait for confirmation before implementing it.

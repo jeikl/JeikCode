@@ -1366,15 +1366,22 @@ enum CallPlan {
     Result {
         result: ToolResult,
         terminate_turn: bool,
+        priority: i32,
     },
-    /// Run this tool in Phase ②. `parallel_safe` is captured at classification
-    /// time (Task 3 uses it to decide concurrency).
+    /// Run this tool in Phase ②. `parallel_safe`, `priority`, and `continue_on_error`
+    /// are captured at classification time.
     Execute {
         tool: std::sync::Arc<dyn crate::tool::Tool>,
         call: crate::tool::ToolCall,
         /// Captured from `Tool::parallel_safe()` at classification time; Phase ②
         /// uses it to pick a read-lock (concurrent) vs write-lock (barrier).
         parallel_safe: bool,
+        /// Captured from `Tool::execution_priority()` at classification time; Phase ②
+        /// groups equal priorities into waves and runs higher numbers first.
+        priority: i32,
+        /// Captured from `Tool::continue_on_error()` at classification time; Phase ②
+        /// skips lower-priority waves on earlier wave failure unless `true`.
+        continue_on_error: bool,
     },
     /// Same-key sibling of an earlier `Execute` in this batch. Phase ② skips it;
     /// Phase ③ clones the leader's result onto this call_id so every model-emitted
@@ -1416,13 +1423,20 @@ struct ToolLoopFingerprint {
 /// returns `None`, the calls stay independent.
 fn coalesce_same_key_executes(plans: &mut [CallPlan]) {
     use std::collections::HashMap;
-    let mut groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut groups: HashMap<(String, i32, bool, String), Vec<usize>> = HashMap::new();
     for (i, plan) in plans.iter().enumerate() {
-        if let CallPlan::Execute { tool, call, .. } = plan {
+        if let CallPlan::Execute {
+            tool,
+            call,
+            priority,
+            continue_on_error,
+            ..
+        } = plan
+        {
             if let Some(key) = tool.coalesce_group_key(&call.arguments) {
                 if !key.is_empty() {
                     groups
-                        .entry((tool.name().to_string(), key))
+                        .entry((tool.name().to_string(), *priority, *continue_on_error, key))
                         .or_default()
                         .push(i);
                 }
@@ -1476,10 +1490,12 @@ fn fan_out_coalesced_results(
         let CallPlan::CoalesceInto { leader_idx, call } = plan else {
             continue;
         };
+        let mut leader_executed = false;
         results[i] = results
             .get(*leader_idx)
             .and_then(|slot| slot.as_ref())
             .map(|leader| {
+                leader_executed = leader.effective_cwd.is_some();
                 let mut cloned = leader.clone();
                 cloned.result.call_id = call.id.clone();
                 if !cloned.result.is_error {
@@ -1496,7 +1512,7 @@ fn fan_out_coalesced_results(
                 }
                 cloned
             });
-        if results[i].is_some() {
+        if results[i].is_some() && leader_executed {
             rt.emit(AgentEvent::ToolStarted { call: call.clone() });
         }
     }
@@ -6583,6 +6599,7 @@ impl RunningAgent {
                             images: vec![],
                         },
                         terminate_turn: false,
+                        priority: 0,
                     });
                     continue;
                 }
@@ -6605,6 +6622,7 @@ impl RunningAgent {
                     plans.push(CallPlan::Result {
                         result,
                         terminate_turn: false,
+                        priority: 0,
                     });
                     continue;
                 }
@@ -6623,6 +6641,7 @@ impl RunningAgent {
                                 images: vec![],
                             },
                             terminate_turn: false,
+                            priority: 0,
                         });
                     }
                     Some(tool) => {
@@ -6664,6 +6683,11 @@ impl RunningAgent {
                             // Middleware-blocked: a ready error result. Record the id
                             // (mode A) but NOT the (name,args) key — a later distinct
                             // id may legitimately RETRY a previously blocked call.
+                            let blocked_priority = if terminate_turn {
+                                0
+                            } else {
+                                tool.execution_priority(&call.arguments)
+                            };
                             result_ids.insert(call.id.clone());
                             plans.push(CallPlan::Result {
                                 result: ToolResult {
@@ -6673,12 +6697,14 @@ impl RunningAgent {
                                     images: vec![],
                                 },
                                 terminate_turn,
+                                priority: blocked_priority,
                             });
                             if terminate_turn {
                                 terminal_policy_denial_seen = true;
                                 for prior in &mut plans {
-                                    if let CallPlan::Execute { call, .. } = prior {
+                                    if let CallPlan::Execute { call, priority, .. } = prior {
                                         let call_id = call.id.clone();
+                                        let priority = *priority;
                                         *prior = CallPlan::Result {
                                             result: ToolResult {
                                                 call_id,
@@ -6688,6 +6714,7 @@ impl RunningAgent {
                                                 images: vec![],
                                             },
                                             terminate_turn: false,
+                                            priority,
                                         };
                                     }
                                 }
@@ -6699,12 +6726,16 @@ impl RunningAgent {
                             // id classifies as the mode-B stub — mirroring the old loop's
                             // incremental update, which happened as calls ran in order.
                             let parallel_safe = tool.parallel_safe(&call.arguments);
+                            let priority = tool.execution_priority(&call.arguments);
+                            let continue_on_error = tool.continue_on_error(&call.arguments);
                             result_ids.insert(call.id.clone());
                             seen_calls.insert(dedup_key);
                             plans.push(CallPlan::Execute {
                                 tool: tool.clone(),
                                 call,
                                 parallel_safe,
+                                priority,
+                                continue_on_error,
                             });
                         }
                     }
@@ -6750,122 +6781,169 @@ impl RunningAgent {
                 }
             }
 
-            let mut ordered: FuturesOrdered<_> = FuturesOrdered::new();
+            let mut waves: std::collections::BTreeMap<std::cmp::Reverse<i32>, Vec<usize>> =
+                std::collections::BTreeMap::new();
             for (idx, plan) in plans.iter().enumerate() {
-                let CallPlan::Execute {
-                    tool,
-                    call,
-                    parallel_safe,
-                } = plan
-                else {
-                    continue;
-                };
-                // Capture OWNED clones BEFORE the `async move` so the future is
-                // self-contained — no `&self` borrow is held across an await while
-                // it is polled inside `FuturesOrdered`.
-                let gate = gate.clone();
-                let sem = sem.clone();
-                let cancel = cancel.clone();
-                // SEAM 1/1b: a per-agent working dir (when set) PINS the tool
-                // context's dir instead of the process-global `current_dir()`.
-                let cwd = self.cwd.clone();
-                // Same mpsc sender `ProgressSink`/`self.rt.emit` uses today. Emitting
-                // via `events.send` directly (rather than `self.rt.emit`) keeps the
-                // future free of any `&self` borrow.
-                let events = self.rt.events.clone();
-                let parallel_safe = *parallel_safe;
-                let tool = tool.clone();
-                let call = call.clone();
-                ordered.push_back(async move {
-                    let _permit = sem.acquire().await.expect("semaphore not closed");
-                    // Read-lock ⇒ concurrent; write-lock ⇒ exclusive barrier.
-                    let _guard = if parallel_safe {
-                        futures::future::Either::Left(gate.read().await)
-                    } else {
-                        futures::future::Either::Right(gate.write().await)
-                    };
-                    // CANCEL CHECKPOINT (concurrent analogue of the serial
-                    // between-tools checkpoint): if the turn was already cancelled by
-                    // the time this future acquired its lock (e.g. an EARLIER future
-                    // self-cancelled from inside its own execute, or an out-of-band
-                    // Cancel landed), this tool is NOT reached — it does not start,
-                    // emits no ToolStarted, and yields `None` so Phase ③ leaves its
-                    // tool_call dangling (rolled back under cancel=undo, backfilled
-                    // with `(cancelled)` under keep_interrupted_context) — exactly the
-                    // serial loop's skip-the-rest behavior.
-                    if cancel.is_cancelled() {
-                        return (idx, None);
-                    }
-                    // SNAPSHOT cwd AFTER acquiring the lock so a prior write-locked
-                    // `change_dir` (which held the exclusive barrier) is visible here.
-                    let effective_cwd = match &cwd {
-                        Some(c) => c
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default()),
-                        None => std::env::current_dir().unwrap_or_default(),
-                    };
-                    let ctx = ToolContext {
-                        working_dir: effective_cwd.clone(),
-                        cancel: cancel.clone(),
-                        // Live progress seam: a tool MAY report mid-execution status,
-                        // tagged with THIS call's id, straight to the driver.
-                        progress: {
-                            let events = events.clone();
-                            let call_id = call.id.clone();
-                            ProgressSink::new(std::sync::Arc::new(move |message| {
-                                let _ = events.send(AgentEvent::ToolProgress {
-                                    call_id: call_id.clone(),
-                                    message,
-                                });
-                            }))
-                            .with_call_id(call.id.clone())
-                        },
-                        requester: Some(self.rt.requester()),
-                    };
-                    // Emit ToolStarted as THIS tool actually starts (inside the
-                    // future, once it holds its lock) via `events.send` — NOT
-                    // `self.rt.emit`, to avoid borrowing self across the await.
-                    let _ = events.send(AgentEvent::ToolStarted { call: call.clone() });
-                    // INSIDE-EXECUTE backstop: poll cancel while the tool future
-                    // runs so a long tool is interrupted mid-flight. `biased`
-                    // execute-first: a tool that already completed deterministically
-                    // keeps its real result rather than losing a coin-flip to cancel.
-                    // A tool still PENDING when cancel fires is dropped as a backstop
-                    // (side effects unknown → the synthetic result says so).
-                    let mut r = tokio::select! {
-                        biased;
-                        r = tool.execute(&call.arguments, &ctx) => r,
-                        _ = cancel.cancelled() => ToolResult {
-                            call_id: call.id.clone(),
-                            content: "(cancelled — side effects unknown)".into(),
-                            is_error: true,
-                            images: vec![],
-                        },
-                    };
-                    r.call_id = call.id.clone();
-                    // SETTLE FIRST, RESULT LATER: Phase ③ still applies every result
-                    // in emission order (provider pairing / prefix-cache determinism),
-                    // so a fast call in a batch with a slow sibling would keep its row
-                    // spinning until the slow one returns. Announce the completion here
-                    // — the row can settle while the batch is still running.
-                    let _ = events.send(AgentEvent::ToolFinished {
-                        call_id: call.id.clone(),
-                        is_error: r.is_error,
-                    });
-                    (
-                        idx,
-                        Some(ExecutedCallResult {
-                            result: r,
-                            effective_cwd: Some(effective_cwd),
-                        }),
-                    )
-                });
+                if let CallPlan::Execute { priority, .. } = plan {
+                    waves
+                        .entry(std::cmp::Reverse(*priority))
+                        .or_default()
+                        .push(idx);
+                }
             }
-            // Drain in emission order. A future may yield `None` (cancel-skipped);
-            // that slot stays `None`, so Phase ③ applies nothing for it.
-            while let Some((idx, r)) = ordered.next().await {
-                results[idx] = r;
+
+            let mut failed_in_earlier_wave = false;
+            for (std::cmp::Reverse(wave_priority), wave_indices) in waves {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let prior_wave_failed = failed_in_earlier_wave
+                    || plans.iter().any(|p| {
+                        matches!(
+                            p,
+                            CallPlan::Result { result, priority, .. }
+                                if result.is_error && *priority > wave_priority
+                        )
+                    });
+
+                let mut ordered: FuturesOrdered<_> = FuturesOrdered::new();
+                let mut wave_had_error = false;
+                for idx in wave_indices {
+                    let CallPlan::Execute {
+                        tool,
+                        call,
+                        parallel_safe,
+                        continue_on_error,
+                        ..
+                    } = &plans[idx]
+                    else {
+                        continue;
+                    };
+                    if prior_wave_failed && !*continue_on_error {
+                        results[idx] = Some(ExecutedCallResult {
+                            result: ToolResult {
+                                call_id: call.id.clone(),
+                                content: "skipped: a higher-priority tool call in this batch failed (set continue_on_error=true to run regardless)".into(),
+                                is_error: true,
+                                images: vec![],
+                            },
+                            effective_cwd: None,
+                        });
+                        wave_had_error = true;
+                        continue;
+                    }
+                    // Capture OWNED clones BEFORE the `async move` so the future is
+                    // self-contained — no `&self` borrow is held across an await while
+                    // it is polled inside `FuturesOrdered`.
+                    let gate = gate.clone();
+                    let sem = sem.clone();
+                    let cancel = cancel.clone();
+                    // SEAM 1/1b: a per-agent working dir (when set) PINS the tool
+                    // context's dir instead of the process-global `current_dir()`.
+                    let cwd = self.cwd.clone();
+                    // Same mpsc sender `ProgressSink`/`self.rt.emit` uses today. Emitting
+                    // via `events.send` directly (rather than `self.rt.emit`) keeps the
+                    // future free of any `&self` borrow.
+                    let events = self.rt.events.clone();
+                    let parallel_safe = *parallel_safe;
+                    let tool = tool.clone();
+                    let call = call.clone();
+                    ordered.push_back(async move {
+                        let _permit = sem.acquire().await.expect("semaphore not closed");
+                        // Read-lock ⇒ concurrent; write-lock ⇒ exclusive barrier.
+                        let _guard = if parallel_safe {
+                            futures::future::Either::Left(gate.read().await)
+                        } else {
+                            futures::future::Either::Right(gate.write().await)
+                        };
+                        // CANCEL CHECKPOINT (concurrent analogue of the serial
+                        // between-tools checkpoint): if the turn was already cancelled by
+                        // the time this future acquired its lock (e.g. an EARLIER future
+                        // self-cancelled from inside its own execute, or an out-of-band
+                        // Cancel landed), this tool is NOT reached — it does not start,
+                        // emits no ToolStarted, and yields `None` so Phase ③ leaves its
+                        // tool_call dangling (rolled back under cancel=undo, backfilled
+                        // with `(cancelled)` under keep_interrupted_context) — exactly the
+                        // serial loop's skip-the-rest behavior.
+                        if cancel.is_cancelled() {
+                            return (idx, None);
+                        }
+                        // SNAPSHOT cwd AFTER acquiring the lock so a prior write-locked
+                        // `change_dir` (which held the exclusive barrier) is visible here.
+                        let effective_cwd = match &cwd {
+                            Some(c) => c
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default()),
+                            None => std::env::current_dir().unwrap_or_default(),
+                        };
+                        let ctx = ToolContext {
+                            working_dir: effective_cwd.clone(),
+                            cancel: cancel.clone(),
+                            // Live progress seam: a tool MAY report mid-execution status,
+                            // tagged with THIS call's id, straight to the driver.
+                            progress: {
+                                let events = events.clone();
+                                let call_id = call.id.clone();
+                                ProgressSink::new(std::sync::Arc::new(move |message| {
+                                    let _ = events.send(AgentEvent::ToolProgress {
+                                        call_id: call_id.clone(),
+                                        message,
+                                    });
+                                }))
+                                .with_call_id(call.id.clone())
+                            },
+                            requester: Some(self.rt.requester()),
+                        };
+                        // Emit ToolStarted as THIS tool actually starts (inside the
+                        // future, once it holds its lock) via `events.send` — NOT
+                        // `self.rt.emit`, to avoid borrowing self across the await.
+                        let _ = events.send(AgentEvent::ToolStarted { call: call.clone() });
+                        // INSIDE-EXECUTE backstop: poll cancel while the tool future
+                        // runs so a long tool is interrupted mid-flight. `biased`
+                        // execute-first: a tool that already completed deterministically
+                        // keeps its real result rather than losing a coin-flip to cancel.
+                        // A tool still PENDING when cancel fires is dropped as a backstop
+                        // (side effects unknown → the synthetic result says so).
+                        let mut r = tokio::select! {
+                            biased;
+                            r = tool.execute(&call.arguments, &ctx) => r,
+                            _ = cancel.cancelled() => ToolResult {
+                                call_id: call.id.clone(),
+                                content: "(cancelled — side effects unknown)".into(),
+                                is_error: true,
+                                images: vec![],
+                            },
+                        };
+                        r.call_id = call.id.clone();
+                        // SETTLE FIRST, RESULT LATER: Phase ③ still applies every result
+                        // in emission order (provider pairing / prefix-cache determinism),
+                        // so a fast call in a batch with a slow sibling would keep its row
+                        // spinning until the slow one returns. Announce the completion here
+                        // — the row can settle while the batch is still running.
+                        let _ = events.send(AgentEvent::ToolFinished {
+                            call_id: call.id.clone(),
+                            is_error: r.is_error,
+                        });
+                        (
+                            idx,
+                            Some(ExecutedCallResult {
+                                result: r,
+                                effective_cwd: Some(effective_cwd),
+                            }),
+                        )
+                    });
+                }
+                // Drain this priority wave completely before starting lower-priority waves.
+                while let Some((idx, r)) = ordered.next().await {
+                    if r.as_ref().is_some_and(|res| res.result.is_error) {
+                        wave_had_error = true;
+                    }
+                    results[idx] = r;
+                }
+                if wave_had_error {
+                    failed_in_earlier_wave = true;
+                }
             }
             fan_out_coalesced_results(&plans, &mut results, &self.rt);
             // If a cancel was observed during the concurrent batch, Phase ③ still
@@ -6918,7 +6996,9 @@ impl RunningAgent {
                 };
                 let mut post_block: Option<String> = None;
                 let executed_tool: Option<Arc<dyn crate::tool::Tool>> = match plan {
-                    CallPlan::Execute { tool, .. } => Some(Arc::clone(tool)),
+                    CallPlan::Execute { tool, .. } if effective_cwd.is_some() => {
+                        Some(Arc::clone(tool))
+                    }
                     _ => None,
                 };
                 for mw in &self.middlewares {

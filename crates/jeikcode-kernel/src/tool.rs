@@ -231,6 +231,19 @@ pub trait Tool: Send + Sync {
     fn parallel_safe(&self, _args: &str) -> bool {
         self.read_only_hint()
     }
+    /// Execution priority within an assistant batch (`higher runs earlier`, default `0`).
+    /// Calls sharing the same priority form a wave and follow normal `parallel_safe`
+    /// and write-lock scheduling; lower-priority waves start only after all higher
+    /// waves complete. Supports positive and negative integers.
+    fn execution_priority(&self, _args: &str) -> i32 {
+        0
+    }
+    /// Cross-wave error policy when a higher-priority wave in the same batch fails
+    /// (`is_error == true`). Default `false` skips this call when an earlier wave
+    /// failed; `true` runs it regardless. Has no effect within the same wave.
+    fn continue_on_error(&self, _args: &str) -> bool {
+        false
+    }
     /// The scope under which an "always" approval grant ("总是 / Always") is
     /// remembered for THIS call. Two calls that yield the SAME scope string share a
     /// single grant — approving "always" on one auto-approves the other for the
@@ -517,6 +530,8 @@ mod tests {
             "default (no read_only_hint) is NOT parallel-safe"
         );
         assert!(RO.parallel_safe("{}"), "a read-only tool IS parallel-safe");
+        assert_eq!(Plain.execution_priority("{}"), 0);
+        assert!(!Plain.continue_on_error("{}"));
     }
 
     struct Dummy(&'static str, RiskLevel);

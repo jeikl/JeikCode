@@ -2162,6 +2162,12 @@ impl Tool for TodoTool {
         // Writes the live list; same-batch todowrite calls must see each other.
         false
     }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
+    }
+    fn continue_on_error(&self, args: &str) -> bool {
+        super::parse_continue_on_error(args)
+    }
     fn coalesce_group_key(&self, args: &str) -> Option<String> {
         let v = serde_json::from_str::<serde_json::Value>(args).ok()?;
         if v.get("todos").is_some() && v.get("actions").and_then(|a| a.as_array()).is_none() {
@@ -2234,7 +2240,9 @@ impl Tool for TodoTool {
                 "clear": {
                     "type": "boolean",
                     "description": "Clear the entire checklist. Use only when the user explicitly asks to clear all tasks."
-                }
+                },
+                "priority": super::priority_schema_property(),
+                "continue_on_error": super::continue_on_error_schema_property()
             }
         })
     }
@@ -2293,10 +2301,12 @@ impl Tool for TodoTool {
             ));
         }
 
-        // 1. Read-only query: an empty object (no arguments) echoes the current list.
+        // 1. Read-only query: an empty object (or only scheduling keys) echoes the current list.
         // `list=true` and `action=list` stay accepted for legacy transcripts.
-        let is_query_list = v.as_object().is_some_and(|o| o.is_empty())
-            || v.get("list").is_some()
+        let is_query_list = v.as_object().is_some_and(|o| {
+            o.keys()
+                .all(|k| matches!(k.as_str(), "priority" | "continue_on_error"))
+        }) || v.get("list").is_some()
             || v.get("action").and_then(|a| a.as_str()) == Some("list")
             || matches!(
                 v.get("actions").and_then(|a| a.as_array()).map(Vec::as_slice),
@@ -4044,7 +4054,10 @@ mod tests {
         let props = s["properties"].as_object().expect("properties object");
         let mut roots: Vec<&str> = props.keys().map(String::as_str).collect();
         roots.sort_unstable();
-        assert_eq!(roots, vec!["clear", "plan", "update"]);
+        assert_eq!(
+            roots,
+            vec!["clear", "continue_on_error", "plan", "priority", "update"]
+        );
 
         let plan_items = s["properties"]["plan"]["items"]["properties"]
             .as_object()
@@ -5066,5 +5079,17 @@ mod tests {
         assert!(r5.content.contains("3. Task A2"));
         assert!(r5.content.contains("4. Task A-mid"));
         assert!(r5.content.contains("5. Task D"));
+    }
+
+    #[tokio::test]
+    async fn todo_query_accepts_priority_and_continue_on_error_only() {
+        let t = TodoTool::new();
+        let args = r#"{"priority":-1,"continue_on_error":true}"#;
+        assert_eq!(t.execution_priority(args), -1);
+        assert!(t.continue_on_error(args));
+
+        let r = t.execute(args, &ctx()).await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("Current task list:"), "{}", r.content);
     }
 }
