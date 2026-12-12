@@ -2304,7 +2304,12 @@ mod tests {
             tool_choice: ToolChoice::Specific("todowrite".into()),
             ..Default::default()
         };
-        let body = build_request_body("claude-opus-4-8", &[Message::user("hi")], &[], &opts, &c);
+        let tools = vec![ToolDef {
+            name: "todowrite".into(),
+            description: "t".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_request_body("claude-opus-4-8", &[Message::user("hi")], &tools, &opts, &c);
         assert_eq!(body["tool_choice"]["type"], "tool");
         assert_eq!(body["tool_choice"]["name"], "todowrite");
         assert!(body.get("thinking").is_none());

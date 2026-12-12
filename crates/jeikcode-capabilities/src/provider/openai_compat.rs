@@ -3115,10 +3115,15 @@ mod tests {
             tool_choice: ToolChoice::Specific("todowrite".into()),
             ..Default::default()
         };
+        let tools = vec![ToolDef {
+            name: "todowrite".into(),
+            description: "t".into(),
+            parameters: json!({"type": "object"}),
+        }];
         let body = build_request_body(
             "glm-5.1",
             &[Message::user("hi")],
-            &[],
+            &tools,
             &opts,
             &cfg,
             ReasoningPolicy::Exclude,
