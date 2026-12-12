@@ -292,6 +292,19 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RemoteTlsErrNoDomainConfigured => "Aún no hay ningún dominio configurado.".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("Aún no se ha emitido certificado de Let's Encrypt para {domain}; haz clic en Aplicar.").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("No se encontró el archivo de clave privada para {domain}.").into(),
+        Msg::OnboardingStepHeaderInstallCli => "Paso 3/4 · Instalar CLI".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "JeikCode CLI aún no está instalado en el PATH del sistema. ¿Instalar jeikcode como comando del sistema?".into(),
+        Msg::OnboardingInstallCliYes => "Sí".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "Instalar jeikcode en el PATH para ejecutarlo desde cualquier terminal".into(),
+        Msg::OnboardingInstallCliNo => "No".into(),
+        Msg::OnboardingInstallCliNoHint => "Omitir por ahora y continuar la configuración".into(),
+        Msg::OnboardingInstallCliInstalling => "Instalando JeikCode CLI en el PATH...".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ JeikCode CLI instalado en el PATH: {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("No se pudo instalar JeikCode CLI en el PATH: {error}").into(),
         _ => super::en::en(msg),
     }
 }

@@ -77,6 +77,7 @@ export function resolveRuntimeBusyAction(input: {
 /** 服务端 `/chat/runtime` 快照（字段缺失时按空闲处理）。 */
 export interface ServerChatRuntime {
   running?: boolean;
+  server_ts?: number;
   source?: string | null;
   status?: string | null;
   /** 权威执行阶段；`compacting` 时与 `compaction_started_at` 一起恢复标记与计时。 */
@@ -89,6 +90,10 @@ export interface ServerChatRuntime {
   started_at?: number | null;
   /** 当前压缩 pass 的墙钟起点（epoch ms）；压缩结束后为 null。 */
   compaction_started_at?: number | null;
+  /** 人工等待（审批/提问）期间暂停开始的服务端墙钟时刻（epoch ms）。 */
+  paused_since_ms?: number | null;
+  /** 当前活跃回合内已累计的人工等待暂停时长（ms）。 */
+  accumulated_paused_ms?: number;
   turn_id?: string | null;
   loop?: { active?: boolean; round?: number; label?: string } | null;
   goal?: { active?: boolean } | null;

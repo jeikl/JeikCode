@@ -5,7 +5,8 @@
 # 在 TUI 中用 /provider 或 /model 切换。
 # =============================================================================
 
-# ---- 默认 provider（必须匹配下方某个 [providers.*] 的键名）----
+# ---- 全局界面语言与默认 provider（顶层键，必须在任何 [表] 之前）----
+language = "en"
 default_provider = "deepseek"
 
 # ---- 自动更新 / 自动提交（顶层键，必须在任何 [表] 之前）----
@@ -48,17 +49,9 @@ reasoning_model = true
 reasoning_history = "include"
 reasoning_effort = "max"
 reasoning_levels = ["low", "high", "max"]
-# 是否接受图片输入（OpenAI image_url / Anthropic base64）。
-# 新 schema 写在 [models.*] 上，键名是 image_input（旧名 supports_vision 仍可读）。
-# 省略时：openai/claude/anthropic 默认为 false（需显式开启）；也可在 /provider 切换。
-# 多模态模型请设为 true。开启后贴图直发本模型（不走 VL）；要用 VL 请关掉此项。
-#
-# 迁移说明（相对旧版「按模型名猜 vision」）：
-# - 旧逻辑靠名称启发式（gpt-4o / *-vl* 等），自定义网关模型名不含这些关键字时
-#   只会发出字面量 [Image #N]，不会发 base64 —— 这是 bug。
-# - 现改为配置驱动 opt-in：openai/claude/anthropic 未设置时默认 false，避免纯文本
-#   兼容网关误收多模态载荷。升级后请在需要贴图的模型上显式 image_input = true
-#   （或 /provider 打开「支持图片输入」）。CodingPlan 登录会按模型写入该字段。
+# 是否接受图片输入（OpenAI image_url / Anthropic base64），配置在 [models.*] 上。
+# 未设置时默认为 false；多模态模型请设为 true（或通过 /provider 打开「支持图片输入」）。
+# 开启后贴图直发本模型；需要通过视觉模型代为识别时请关闭此项。
 # image_input = true
 
 # DeepSeek V4 专属：推理历史回显策略
@@ -143,8 +136,10 @@ max_tokens = 384000
 # 日志包含未经脱敏的提示词、响应、工具输入和输出，请按敏感数据保护。
 # =============================================================================
 [datalog]
-enabled = true
+enabled = false
 dir = "~/.jeikcode/datalog"
+max_total_mb = 512
+max_days = 7
 
 # =============================================================================
 # 通知
@@ -169,31 +164,33 @@ mode = "follow_system"
 # all = "socks5://127.0.0.1:7890"
 # no_proxy = "localhost,127.0.0.1"
 
-# Lifecycle hooks — run custom scripts on key events.
-# Hooks are NOT configured in this file. Use separate config files instead:
-#   TOML: ~/.jeikcode/hooks/hooks.toml (recommended, supports ScriptHook + Webhook)
-#   JSON: ~/.jeikcode/hooks.json (CC-compatible, lightweight)
-# See docs/hooks.md for full reference.
+# =============================================================================
+# 生命周期钩子（Hooks）
+# =============================================================================
+# Hooks 不在 config.toml 中配置，而是在独立 JSON 文件中定义：
+#   全局：~/.jeikcode/hooks.json
+#   项目：<project>/.hooks.json
 #
-# Available events (JSON CC format; TOML ScriptHook uses different trigger names — see docs/hooks.md):
-#   pre_tool_use    — before each tool call (can block via stdout {"action":"block","reason":"..."})
-#   post_tool_use   — after each tool call
-#   user_prompt_submit — when the user submits a prompt (can block via stdout {"decision":"block","reason":"..."} or inject context via {"hookSpecificOutput":{"additionalContext":"..."}})
-#   session_start   — when a new session begins
-#   session_end     — when a session ends
+# 支持事件（同时接受 PascalCase 与 snake_case）：
+#   PreToolUse  / pre_tool_use            — 工具执行前（可放行、拦截或修改参数）
+#   PostToolUse / post_tool_use           — 工具执行后
+#   UserPromptSubmit / user_prompt_submit — 提交用户消息时（可拦截或注入上下文）
+#   SessionStart / session_start          — 会话开始时
+#   SessionEnd   / session_end            — 会话结束时
 #
-# JSON CC scripts receive context via env vars: JEIKCODE_HOOK_EVENT, JEIKCODE_TOOL_NAME,
-# JEIKCODE_HOOK_CONTEXT (JSON string). TOML ScriptHook uses stdin instead — see docs/hooks.md.
-# JSON CC PreToolUse stdout supports (TOML ScriptHook uses text protocol ok/deny:/modify: — see docs/hooks.md):
-#   {"action":"allow"} or {"action":"block","reason":"..."} or {"action":"modify","args":{...}}
+# 脚本通过 stdin 接收 JSON 上下文（含 session_id、hook_event_name、cwd 等字段）；
+# stdout 最后一行 JSON 支持：
+#   {"action":"allow"} / {"action":"block","reason":"..."} / {"action":"modify","args":{...}}
+#   或 Claude Code 兼容结构（decision / hookSpecificOutput）。
 #
-# Example ~/.jeikcode/hooks.json (JSON CC format; TOML uses [[hooks]] with trigger/script/timeout_secs — see docs/hooks.md):
+# 示例 ~/.jeikcode/hooks.json：
 # {
 #   "hooks": {
 #     "verify-gate": {
-#       "event": "post_tool_use",
-#       "command": "python ~/.jeikcode/scripts/verify-gate.py",  # ~ 不会自动展开，需用绝对路径（如 C:\Users\you\.jeikcode\scripts\verify-gate.py 或 /home/you/.jeikcode/scripts/verify-gate.py）
-#       "timeout_ms": 30000  # default is 10000 (10s); set 30s here because verify may be slow
+#       "event": "PostToolUse",
+#       "matcher": "edit*|write*",
+#       "command": "python C:/Users/you/.jeikcode/scripts/verify-gate.py",
+#       "timeout_ms": 10000
 #     }
 #   }
 # }
@@ -221,15 +218,22 @@ mode = "follow_system"
 #   JEIKCODE_REVIEW_MAX_ROUNDS=200
 #   JEIKCODE_REVIEW_MAX_DURATION_SECS=900
 [loop_config]
-max_rounds = 100
+max_rounds = 0
 
 # =============================================================================
-# Coding 运行时与自动压缩阈值
+# Coding 运行时、请求超时与自动压缩阈值
 # =============================================================================
 [coding]
-# 当输入达到模型可用上下文预算的该比例时触发自动压缩（默认 0.9；>= 1.0 表示关闭比例自动压缩）。
+max_rounds = 0
+connect_timeout_secs = 10
+open_timeout_secs = 180
+ttft_secs = 180
+transition_secs = 360
+streaming_sliding_secs = 360
+first_token_timeout_retries = 6
+# 当输入达到模型上下文预算的该比例时触发自动压缩（默认 0.88；>= 1.0 表示关闭比例自动压缩）。
 # 可在 TUI 中通过 `/compact threshold <值>` 热更新并持久化。
-compact_threshold = 0.9
+compact_threshold = 0.88
 # 可选：固定 token 上限（如 350000，相当于 350k）。设置后与 compact_threshold 取更严格（更早触发）的一方。
 # compact_max_tokens = 350000
 
@@ -239,12 +243,13 @@ compact_threshold = 0.9
 enabled = true
 eager = "auto"
 
-# 工具输出折叠阈值（字节）。超过该大小的工具输出会被折叠并存成 artifact，
+# 工具输出由模型上下文窗口自适应动态预算控制，超出阈值时自动折叠并存成 artifact，
 # 模型可用 read(path="artifact://<id>") 工具按行/关键词取回全文（全量不丢失）。
-# 默认 65536（64 KiB）。bash/grep 等大输出在此折叠；read_file 自带 256 KiB 页并跳过折叠。
-# 内核工具结果上限默认 256 KiB。
-# 设为 0 完全禁用折叠（所有工具输出原样进入上下文，超大输出会占用上下文窗口）。
-# 环境变量 JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES 可覆盖本项（env 优先）。
+# 动态预算规律（以 256K 扣 20K 安全预留后的有效输入预算 W = 236K 为锚点，已移除单批并发软预算）：
+#   通用 L0 折叠线：按 (W / 236K)^0.35 连续缩放在 16～42 KiB（64K 约 16 KiB / 256K 26 KiB / 500K 34 KiB / 1M 42 KiB）
+#   read_file 本地单页：< 256K 按 (W / 236K)^0.28 连续缩放在 500～850 行 / 28～46 KiB，>= 256K 封顶 900 行 / 50 KiB（artifact:// 回读固定 250 行 / 24 KiB）并跳过折叠
+#   终端 bash 与 grep 目录直通线：保持保守双档（<= 64K 为 16 KiB，其余 20 KiB）
+# 环境变量 JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES 可在需要时显式覆盖折叠字节阈值。
 # 命令类工具共用硬寿命：bash / git clone / web_fetch curl 回退 / parallel_edit 构建探测。
 # 模型 bash 不传 timeout。max_timeout_secs = 从启动算子进程最长活多久，到点才杀（bash 保留已有输出）。
 # default_timeout 只给用户 !cmd。silent_kill_secs 是短命令复查间隔（默认 60）：
@@ -260,13 +265,13 @@ long_bash_command_keyword = []  # 额外长任务关键字；覆盖内置短分�
 # 短超时：进程内搜索 / HTTP / skill !cmd / hooks / 权限门文件系统。
 # 不是上面的命令硬寿命。缺省即下列推荐值。
 [tools.timeouts]
-search_secs = 72              # Grok WSL 60s +20%
-web_connect_secs = 12     # Grok 10s +20%
-web_request_secs = 72     # web_fetch 空闲；web_search 整请求。Grok 60s +20%。慢但在传的下载不杀
+search_secs = 20          # grep / glob 遍历（工作区内默认 20s，工作区外 10s）
+web_connect_secs = 12     # HTTP 建连（web_fetch）
+web_request_secs = 72     # web_fetch 空闲 / web_search 整请求；慢但在传的下载不杀
 mcp_secs = 180            # MCP 缺省；mcp.json timeout_ms 优先，封顶仍是 max_timeout_secs
 skill_cmd_secs = 40
 hook_secs = 30
-fs_gate_secs = 36         # Grok 30s +20%
+fs_gate_secs = 36
 
 # scope=session 的 MCP 进程闲置回收。切走后距上次 call_tool 的滑动窗口；
 # 探测 / tools/list / 连接不刷新。仍挂着的 runtime 与正在跑的调用不杀。0 关闭。
@@ -274,11 +279,8 @@ fs_gate_secs = 36         # Grok 30s +20%
 idle_ttl_secs = 600       # 默认 10 分钟
 
 [tools.tool_output]
-max_bytes = 65536
 no_fold_tools = [
-    "repo_map",
     "code_explore",
-    "web_fetch",
     "web_search",
 ]
 
@@ -290,18 +292,11 @@ no_fold_tools = [
 # =============================================================================
 # Subagent 设置（`task` 工具：主 agent 把子任务派发给隔离上下文的子 agent）
 # =============================================================================
-# 总开关是环境变量 JEIKCODE_SUBAGENT（默认开启）——用 `JEIKCODE_SUBAGENT=0` 关闭。
-# 下面的 `enabled` 字段是历史遗留、当前不生效；真正开关看上面的环境变量。
-# 生效旋钮：max_concurrent（并发数）和 max_rounds（单任务模型轮次高水位）。
-# timeout_secs 仅为兼容旧配置保留，不再限制 subagent 的总运行时间。
+# 总开关是环境变量 JEIKCODE_SUBAGENT（默认关闭，子代理仍处于实验阶段）——设置 `JEIKCODE_SUBAGENT=1` 显式开启。
 # max_rounds 可由 JEIKCODE_SUBAGENT_MAX_ROUNDS 覆盖。
 [subagent]
-enabled = true          # 遗留字段，不生效（改这个不会关掉 subagent；用 JEIKCODE_SUBAGENT=0）
-initial_turns = 4       # 遗留字段，不生效
-max_turns = 12          # 遗留字段，不生效
-max_concurrent = 0      # 生效：并发子 agent 上限（0 = 不限制，默认；>0 表示上限）
-timeout_secs = 900      # 遗留字段：仍可解析，但不生效
-max_rounds = 200        # 生效：单个子任务模型轮次高水位（0=不设上限；继承上面的精确防护策略）
+max_concurrent = 0      # 并发子 agent 上限（0 = 不限制，默认；>0 表示上限）
+max_rounds = 300        # 单个子任务模型轮次高水位（0 = 不设上限；继承上面的精确防护策略）
 
 # =============================================================================
 # 插件
@@ -326,4 +321,4 @@ terminal_status_glyph = true
 # 省略时按终端自动选择；0 表示完整回放（长会话恢复会更慢）。
 # history_replay_max_rows = 5000
 # 关闭后保留上面的行上限数值，但本次恢复完整回放。
-# truncate_resumed_history = true
+truncate_resumed_history = true

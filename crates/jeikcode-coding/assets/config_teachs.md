@@ -259,7 +259,7 @@ fs_gate_secs = 36               # 权限门 canonicalize（Grok 30s +20%）
 idle_ttl_secs = 600             # 默认 10 分钟
 
 [tools.tool_output]
-# 旧版静态字节阈值配置已由新版按模型上下文窗口 4 档自适应动态压缩机制取代，不再从 config.toml 读取：
+# 旧版静态字节阈值配置已由按模型上下文窗口连续缩放的动态预算取代（通用 L0 16～42 KiB、read <256K 500～850 行/28～46 KiB 与 >=256K 900 行/50 KiB、bash/grep 保守双档 16/20 KiB），不再从 config.toml 读取：
 # max_bytes = 65536
 # terminal_max_bytes = 24576
 no_fold_tools = ["code_explore", "web_search"]

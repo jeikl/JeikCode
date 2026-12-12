@@ -190,6 +190,56 @@ fn pad_to_width(s: &str, target: usize) -> String {
     format!("{s}{}", " ".repeat(target - w))
 }
 
+/// Wrap `text` into lines whose visible display width never exceeds
+/// `max_width`, so long localized prompts stay inside `draw_panel`'s
+/// border on narrow terminals.
+fn wrap_to_width(text: &str, max_width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    if max_width == 0 || text.is_empty() {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0usize;
+    let mut last_space_byte: Option<usize> = None;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut current));
+            cur_w = 0;
+            last_space_byte = None;
+            continue;
+        }
+        let cw = ch.width().unwrap_or(0);
+        if cur_w + cw > max_width && !current.is_empty() {
+            if let Some(sp) = last_space_byte {
+                let tail = current[sp..].trim_start().to_string();
+                current.truncate(sp);
+                lines.push(current.trim_end().to_string());
+                current = tail;
+                cur_w = UnicodeWidthStr::width(current.as_str());
+                last_space_byte = None;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                cur_w = 0;
+                last_space_byte = None;
+            }
+            if ch == ' ' && current.is_empty() {
+                continue;
+            }
+        }
+        if ch == ' ' {
+            last_space_byte = Some(current.len());
+        }
+        current.push(ch);
+        cur_w += cw;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 /// Footer rows the renderer reserves at the bottom (spinner +
 /// top_rule + input + bot_rule + status). Used to compute how much
 /// vertical body space is available for centering — the wizard
@@ -301,6 +351,8 @@ pub enum Step {
     Confirm,
     Intro,
     Language,
+    /// Shown only when `jeikcode` is not yet resolvable on PATH.
+    InstallCli,
     Setup,
 }
 
@@ -308,8 +360,22 @@ pub struct OnboardingWizard {
     pub(super) step: Step,
     /// 0=English, 1=Tiếng Việt, 2=简体中文
     pub(super) language_idx: usize,
+    /// 0=Yes (default), 1=No
+    pub(super) install_cli_idx: usize,
     /// 0=Manual, 1=Skip
     pub(super) setup_idx: usize,
+    /// Whether `jeikcode` is already available on the system PATH.
+    /// Checked when advancing from Intro; defaults to `true` so
+    /// standalone unit tests keep the 3-step flow unless overridden.
+    pub(super) cli_on_path: bool,
+    /// Optional status notice produced by the InstallCli step,
+    /// rendered on the Setup step so `clear_screen()` does not wipe it.
+    pub(super) install_cli_notice: Option<String>,
+    /// 后台线程异步检测 PATH 状态，避免在事件循环内阻塞首屏切换。
+    pub(super) pending_path_check: Option<std::sync::mpsc::Receiver<bool>>,
+    /// 后台线程异步执行 CLI 安装与 PATH 注册，避免卡死 TUI 主循环。
+    pub(super) pending_install:
+        Option<std::sync::mpsc::Receiver<std::result::Result<String, String>>>,
     /// Set when constructed via `/welcome` mid-session with non-empty
     /// body. Read by Task 8's slash command path to decide cleanup
     /// behaviour after Close (whether to skip the post-modal idle
@@ -331,7 +397,12 @@ impl OnboardingWizard {
         Self {
             step: Step::Intro,
             language_idx: 0,
+            install_cli_idx: 0,
             setup_idx: 0,
+            cli_on_path: true,
+            install_cli_notice: None,
+            pending_path_check: None,
+            pending_install: None,
             needs_confirm: false,
         }
     }
@@ -343,7 +414,12 @@ impl OnboardingWizard {
         Self {
             step: Step::Confirm,
             language_idx: 0,
+            install_cli_idx: 0,
             setup_idx: 0,
+            cli_on_path: true,
+            install_cli_notice: None,
+            pending_path_check: None,
+            pending_install: None,
             needs_confirm: true,
         }
     }
@@ -353,10 +429,22 @@ impl OnboardingWizard {
         Self {
             step: Step::Intro,
             language_idx: 0,
+            install_cli_idx: 0,
             // 0=Manual, 1=Skip — first-run is always manual config.
             setup_idx: 0,
+            cli_on_path: true,
+            install_cli_notice: None,
+            pending_path_check: None,
+            pending_install: None,
             needs_confirm: false,
         }
+    }
+
+    /// Override whether `jeikcode` is already on PATH (primarily for tests).
+    #[cfg(test)]
+    pub(super) fn with_cli_on_path(mut self, on_path: bool) -> Self {
+        self.cli_on_path = on_path;
+        self
     }
 
     /// Pre-select the language idx based on existing config. Used by
@@ -399,7 +487,7 @@ impl OnboardingWizard {
             // Intro
             (Intro, KeyCode::Enter) => {
                 self.step = Language;
-                PureOutcome::ClearAndRedraw
+                PureOutcome::IntroAdvance
             }
             (Intro, KeyCode::Esc) => PureOutcome::Close,
             // Left arrow at intro is no-op (no previous step).
@@ -433,6 +521,34 @@ impl OnboardingWizard {
             }
             (Language, KeyCode::Esc) => PureOutcome::Close,
 
+            // InstallCli（安装进行中仅允许 Esc 跳过，屏蔽连按 Enter 误确认下一步 Setup）
+            (InstallCli, KeyCode::Esc) => PureOutcome::Close,
+            (InstallCli, _) if self.pending_install.is_some() => PureOutcome::Noop,
+            (InstallCli, KeyCode::Up) => {
+                self.install_cli_idx = self.install_cli_idx.saturating_sub(1);
+                PureOutcome::Redraw
+            }
+            (InstallCli, KeyCode::Down) => {
+                if self.install_cli_idx < 1 {
+                    self.install_cli_idx += 1;
+                }
+                PureOutcome::Redraw
+            }
+            (InstallCli, KeyCode::Char('1')) => {
+                self.install_cli_idx = 0;
+                PureOutcome::ApplyInstallCliThenAdvance
+            }
+            (InstallCli, KeyCode::Char('2')) => {
+                self.install_cli_idx = 1;
+                PureOutcome::ApplyInstallCliThenAdvance
+            }
+            (InstallCli, KeyCode::Enter) => PureOutcome::ApplyInstallCliThenAdvance,
+            (InstallCli, KeyCode::Left) => {
+                self.step = Language;
+                PureOutcome::ClearAndRedraw
+            }
+            (InstallCli, KeyCode::Esc) => PureOutcome::Close,
+
             // Setup
             (Setup, KeyCode::Up) => {
                 self.setup_idx = self.setup_idx.saturating_sub(1);
@@ -454,7 +570,11 @@ impl OnboardingWizard {
             }
             (Setup, KeyCode::Enter) => PureOutcome::ApplySetupThenClose,
             (Setup, KeyCode::Left) => {
-                self.step = Language;
+                self.step = if self.cli_on_path {
+                    Language
+                } else {
+                    InstallCli
+                };
                 PureOutcome::ClearAndRedraw
             }
             (Setup, KeyCode::Esc) => PureOutcome::Close,
@@ -559,7 +679,12 @@ impl OnboardingWizard {
         use crate::i18n::{t, Msg};
 
         let mut out = Vec::new();
-        out.push(t(Msg::OnboardingStepHeaderLanguage).into_owned());
+        let header = t(Msg::OnboardingStepHeaderLanguage).into_owned();
+        out.push(if self.cli_on_path {
+            header
+        } else {
+            header.replace("2/3", "2/4")
+        });
         out.push(String::new());
 
         // Rows lead with the ASCII English name and append the native
@@ -582,10 +707,15 @@ impl OnboardingWizard {
         content.push(t(Msg::OnboardingNavHint).into_owned());
         content.push(String::new());
 
+        let step_label = if self.cli_on_path {
+            "Step 2/3"
+        } else {
+            "Step 2/4"
+        };
         out.extend(draw_panel(
             &t(Msg::OnboardingPanelTitle),
             &content,
-            "Step 2/3",
+            step_label,
             calc_panel_width(term_cols),
             unicode_symbols,
         ));
@@ -617,13 +747,83 @@ impl OnboardingWizard {
         Ok(new_locale)
     }
 
-    /// Build all output lines for step 3 (Setup): Manual + Skip.
+    /// Build all output lines for step 3 (InstallCli) when `jeikcode` is not
+    /// yet on the system PATH: Yes (default) / No.
+    pub(super) fn draw_install_cli_lines(
+        &self,
+        term_cols: u16,
+        unicode_symbols: bool,
+    ) -> Vec<String> {
+        use crate::i18n::{t, Msg};
+
+        let mut out = Vec::new();
+        out.push(t(Msg::OnboardingStepHeaderInstallCli).into_owned());
+        out.push(String::new());
+
+        let panel_width = calc_panel_width(term_cols);
+        let inner_text_width = panel_width.saturating_sub(6);
+
+        let options = [
+            (
+                t(Msg::OnboardingInstallCliYes).into_owned(),
+                t(Msg::OnboardingInstallCliYesHint).into_owned(),
+            ),
+            (
+                t(Msg::OnboardingInstallCliNo).into_owned(),
+                t(Msg::OnboardingInstallCliNoHint).into_owned(),
+            ),
+        ];
+
+        let mut content: Vec<String> = Vec::new();
+        content.push(String::new());
+        content.extend(wrap_to_width(
+            &t(Msg::OnboardingInstallCliPrompt),
+            inner_text_width,
+        ));
+        content.push(String::new());
+        if self.pending_install.is_some() {
+            content.extend(wrap_to_width(
+                &t(Msg::OnboardingInstallCliInstalling),
+                inner_text_width,
+            ));
+        } else {
+            for (i, (label, hint)) in options.iter().enumerate() {
+                let bullet = if i == self.install_cli_idx {
+                    '●'
+                } else {
+                    '○'
+                };
+                let label_padded = pad_to_width(label, 12);
+                let row = format!("{bullet}  [{}] {} {}", i + 1, label_padded, hint);
+                content.extend(wrap_to_width(&row, inner_text_width));
+            }
+        }
+        content.push(String::new());
+        content.push(t(Msg::OnboardingNavHint).into_owned());
+        content.push(String::new());
+
+        out.extend(draw_panel(
+            &t(Msg::OnboardingPanelTitle),
+            &content,
+            "Step 3/4",
+            panel_width,
+            unicode_symbols,
+        ));
+        ascii_fallback_step(out, unicode_symbols)
+    }
+
+    /// Build all output lines for step 3/4 (Setup): Manual + Skip.
     /// Labels are right-padded to 22 visible cols so the hint column lines up.
     pub(super) fn draw_setup_lines(&self, term_cols: u16, unicode_symbols: bool) -> Vec<String> {
         use crate::i18n::{t, Msg};
 
         let mut out = Vec::new();
-        out.push(t(Msg::OnboardingStepHeaderSetup).into_owned());
+        let header = t(Msg::OnboardingStepHeaderSetup).into_owned();
+        out.push(if self.cli_on_path {
+            header
+        } else {
+            header.replace("3/3", "4/4")
+        });
         out.push(String::new());
 
         let options = [
@@ -637,8 +837,15 @@ impl OnboardingWizard {
             ),
         ];
 
+        let panel_width = calc_panel_width(term_cols);
+        let inner_text_width = panel_width.saturating_sub(6);
+
         let mut content: Vec<String> = Vec::new();
         content.push(String::new());
+        if let Some(ref notice) = self.install_cli_notice {
+            content.extend(wrap_to_width(notice, inner_text_width));
+            content.push(String::new());
+        }
         content.push(t(Msg::OnboardingSetupTitle).into_owned());
         content.push(String::new());
         for (i, (label, hint)) in options.iter().enumerate() {
@@ -650,11 +857,16 @@ impl OnboardingWizard {
         content.push(t(Msg::OnboardingNavHint).into_owned());
         content.push(String::new());
 
+        let step_label = if self.cli_on_path {
+            "Step 3/3"
+        } else {
+            "Step 4/4"
+        };
         out.extend(draw_panel(
             &t(Msg::OnboardingPanelTitle),
             &content,
-            "Step 3/3",
-            calc_panel_width(term_cols),
+            step_label,
+            panel_width,
             unicode_symbols,
         ));
         ascii_fallback_step(out, unicode_symbols)
@@ -696,6 +908,20 @@ impl crate::modals::Modal for OnboardingWizard {
         let outcome = self.handle_key_pure(code, mods);
         match outcome {
             PureOutcome::Noop => Ok(ModalAction::Continue),
+            PureOutcome::IntroAdvance => {
+                // 放到后台线程检测系统 PATH，防止首屏按 Enter 瞬间卡顿
+                let (tx, rx) = std::sync::mpsc::channel();
+                let wake = ctx.wake_tx.clone();
+                std::thread::spawn(move || {
+                    let on_path = crate::cli_is_on_path();
+                    let _ = tx.send(on_path);
+                    let _ = wake.try_send(());
+                });
+                self.pending_path_check = Some(rx);
+                renderer.clear_screen();
+                self.draw(buf, state, ctx, renderer);
+                Ok(ModalAction::Continue)
+            }
             PureOutcome::Redraw | PureOutcome::ClearAndRedraw => {
                 // Both within-step navigation (1/2/3, ↑/↓) and step
                 // transitions need to wipe the previous panel before
@@ -717,10 +943,43 @@ impl crate::modals::Modal for OnboardingWizard {
                     });
                     renderer.render(crate::render::UiLine::CommandOutput(format!("{}\n", msg)));
                 }
-                self.step = Step::Setup;
+                if let Some(rx) = self.pending_path_check.take() {
+                    if let Ok(on_path) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                        self.cli_on_path = on_path;
+                    }
+                }
+                self.step = if self.cli_on_path {
+                    Step::Setup
+                } else {
+                    Step::InstallCli
+                };
                 renderer.clear_screen();
                 self.draw(buf, state, ctx, renderer);
                 Ok(ModalAction::Continue)
+            }
+            PureOutcome::ApplyInstallCliThenAdvance => {
+                if self.install_cli_idx == 0 {
+                    // 安装流程含子进程版本校验与 Windows 注册表广播，必须在后台线程执行，
+                    // 完成时通过 wake_tx 唤醒事件循环切入 Setup。
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let wake = ctx.wake_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = crate::install_cli_to_path();
+                        let _ = tx.send(res);
+                        let _ = wake.try_send(());
+                    });
+                    self.pending_install = Some(rx);
+                    self.step = Step::InstallCli;
+                    renderer.clear_screen();
+                    self.draw(buf, state, ctx, renderer);
+                    Ok(ModalAction::Continue)
+                } else {
+                    self.install_cli_notice = None;
+                    self.step = Step::Setup;
+                    renderer.clear_screen();
+                    self.draw(buf, state, ctx, renderer);
+                    Ok(ModalAction::Continue)
+                }
             }
             PureOutcome::ApplySetupThenClose => {
                 match self.setup_idx {
@@ -797,6 +1056,12 @@ impl crate::modals::Modal for OnboardingWizard {
                 cols,
                 rows,
             ),
+            Step::InstallCli => center_lines(
+                self.draw_install_cli_lines(cols, unicode),
+                panel_width,
+                cols,
+                rows,
+            ),
             Step::Setup => center_lines(
                 self.draw_setup_lines(cols, unicode),
                 panel_width,
@@ -835,6 +1100,62 @@ impl crate::modals::Modal for OnboardingWizard {
         });
         renderer.flush();
     }
+
+    fn clears_screen_on_background_redraw(&self) -> bool {
+        true
+    }
+
+    fn poll_background(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let mut changed = false;
+
+        if let Some(ref rx) = self.pending_path_check {
+            match rx.try_recv() {
+                Ok(on_path) => {
+                    self.cli_on_path = on_path;
+                    self.pending_path_check = None;
+                    if self.step == Step::Language {
+                        changed = true;
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_path_check = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(ref rx) = self.pending_install {
+            match rx.try_recv() {
+                Ok(res) => {
+                    let notice = match res {
+                        Ok(path) => crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliSuccess {
+                            path: &path,
+                        })
+                        .into_owned(),
+                        Err(error) => {
+                            crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliFailed {
+                                error: &error,
+                            })
+                            .into_owned()
+                        }
+                    };
+                    self.install_cli_notice = Some(notice);
+                    self.pending_install = None;
+                    self.step = Step::Setup;
+                    changed = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_install = None;
+                    self.step = Step::Setup;
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
+        changed
+    }
 }
 
 /// Outcome of `handle_key_pure` — what the Modal-trait wrapper should
@@ -842,14 +1163,18 @@ impl crate::modals::Modal for OnboardingWizard {
 /// keeps state-machine tests free of LoopCtx / renderer mocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PureOutcome {
+    /// Modal stays open; check CLI PATH availability and advance Intro → Language.
+    IntroAdvance,
     /// Modal stays open; redraw on next tick (selection moved within
     /// step, no step transition).
     Redraw,
     /// Modal stays open; clear screen + redraw (step transitioned).
     ClearAndRedraw,
     /// Apply language pick (i18n::set_locale + persist), then
-    /// transition to Setup + ClearAndRedraw.
+    /// transition to InstallCli (if not on PATH) or Setup + ClearAndRedraw.
     ApplyLanguageThenAdvance,
+    /// Install CLI into PATH if user chose Yes, then transition to Setup + ClearAndRedraw.
+    ApplyInstallCliThenAdvance,
     /// Set the appropriate `pending_*` flag based on `setup_idx`, then
     /// close.
     ApplySetupThenClose,
@@ -1082,11 +1407,11 @@ mod tests {
     }
 
     #[test]
-    fn intro_enter_outcome_is_clear_and_redraw() {
+    fn intro_enter_outcome_is_intro_advance() {
         let mut w = make_wizard();
         let outcome = w.handle_key_pure(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(w.step, Step::Language);
-        assert_eq!(outcome, PureOutcome::ClearAndRedraw);
+        assert_eq!(outcome, PureOutcome::IntroAdvance);
     }
 
     #[test]
@@ -1187,22 +1512,18 @@ mod tests {
             .join("\n");
         // Bilingual title (locale-independent).
         assert!(joined.contains("Choose your language / 选择语言"));
-        // Numbered options: English name first, native spelling as a hint.
+        // Numbered options: native language name without parentheses.
         assert!(joined.contains("[1] English"));
-        assert!(joined.contains("[2] Vietnamese (Tiếng Việt)"));
-        assert!(joined.contains("[3] Simplified Chinese (简体中文)"));
+        assert!(joined.contains("[2] Tiếng Việt"));
+        assert!(joined.contains("[3] 简体中文"));
         // Step header + indicator.
         assert!(joined.contains("Step 2/3 · Language"));
         // Nav hint.
         assert!(joined.contains("select"));
     }
 
-    /// Regression for the reported Linux bug: on a terminal whose font has
-    /// no CJK coverage (xterm with the classic `fixed` bitmap font, the
-    /// kernel VT console, …) the native half of every row renders as tofu.
-    /// Each row must still be identifiable from its ASCII prefix alone.
     #[test]
-    fn every_language_row_is_identifiable_without_native_glyphs() {
+    fn every_language_row_shows_native_name_without_parentheses() {
         let _g = crate::i18n::test_lock();
         crate::i18n::set_locale(crate::i18n::Locale::En);
         let lines = OnboardingWizard::new().draw_language_lines(80, true);
@@ -1212,18 +1533,19 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for (i, loc) in ONBOARDING_LANGUAGES.iter().enumerate() {
-            // Simulate a font that can only paint ASCII: drop every
-            // non-ASCII cell and the row must STILL name its language.
-            let ascii_row: String = joined
+            let row = joined
                 .lines()
                 .find(|l| l.contains(&format!("[{}] ", i + 1)))
-                .unwrap_or_else(|| panic!("row {} missing", i + 1))
-                .chars()
-                .filter(|c| c.is_ascii())
-                .collect();
+                .unwrap_or_else(|| panic!("row {} missing", i + 1));
             assert!(
-                ascii_row.contains(loc.english_name()),
-                "row {} is unidentifiable without native glyphs: {ascii_row:?}",
+                row.contains(loc.native_name()),
+                "row {} missing native name {:?}: {row:?}",
+                i + 1,
+                loc.native_name()
+            );
+            assert!(
+                !row.contains('(') && !row.contains(')'),
+                "row {} must not contain parentheses: {row:?}",
                 i + 1
             );
         }
@@ -1642,5 +1964,143 @@ mod tests {
             "panel rows have different visible widths — right border would zig-zag: {:?}",
             bordered
         );
+    }
+
+    #[test]
+    fn install_cli_step_defaults_to_yes_and_respects_navigation() {
+        let mut wizard = OnboardingWizard::new().with_cli_on_path(false);
+        assert_eq!(wizard.install_cli_idx, 0, "Yes must be selected by default");
+
+        // Intro -> Language
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Enter, KeyModifiers::NONE),
+            PureOutcome::IntroAdvance
+        );
+        assert_eq!(wizard.step, Step::Language);
+
+        // Language -> InstallCli (simulated via ApplyLanguageThenAdvance path)
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Enter, KeyModifiers::NONE),
+            PureOutcome::ApplyLanguageThenAdvance
+        );
+        wizard.step = Step::InstallCli;
+
+        // Down selects No (1), Up selects Yes (0)
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Down, KeyModifiers::NONE),
+            PureOutcome::Redraw
+        );
+        assert_eq!(wizard.install_cli_idx, 1);
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Up, KeyModifiers::NONE),
+            PureOutcome::Redraw
+        );
+        assert_eq!(wizard.install_cli_idx, 0);
+
+        // Enter on InstallCli returns ApplyInstallCliThenAdvance
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Enter, KeyModifiers::NONE),
+            PureOutcome::ApplyInstallCliThenAdvance
+        );
+        wizard.step = Step::Setup;
+
+        // Left from Setup returns to InstallCli when cli_on_path is false
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Left, KeyModifiers::NONE),
+            PureOutcome::ClearAndRedraw
+        );
+        assert_eq!(wizard.step, Step::InstallCli);
+
+        // Left from InstallCli returns to Language
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Left, KeyModifiers::NONE),
+            PureOutcome::ClearAndRedraw
+        );
+        assert_eq!(wizard.step, Step::Language);
+    }
+
+    #[test]
+    fn draw_install_cli_lines_ascii_fallback_right_border_aligned() {
+        let _g = jeikcode_config::i18n::test_lock();
+        jeikcode_config::i18n::set_locale(jeikcode_config::i18n::Locale::ZhCn);
+        let lines = OnboardingWizard::new()
+            .with_cli_on_path(false)
+            .draw_install_cli_lines(80, false);
+        let bordered: Vec<String> = lines
+            .iter()
+            .map(|l| strip_sgr(l))
+            .filter(|l| l.contains('|') || l.contains('+'))
+            .collect();
+        let widths: std::collections::HashSet<usize> = bordered
+            .iter()
+            .map(|l| UnicodeWidthStr::width(l.as_str()))
+            .collect();
+        assert_eq!(
+            widths.len(),
+            1,
+            "InstallCli panel rows have different visible widths: {:?}",
+            bordered
+        );
+    }
+
+    #[test]
+    fn install_cli_blocks_extra_keys_except_esc_and_advances_on_poll_background() {
+        use crate::modals::Modal;
+        let _g = jeikcode_config::i18n::test_lock();
+        jeikcode_config::i18n::set_locale(jeikcode_config::i18n::Locale::En);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut wizard = OnboardingWizard::new().with_cli_on_path(false);
+        wizard.step = Step::InstallCli;
+        wizard.pending_install = Some(rx);
+
+        // 安装期间重复按 Enter / Down / 数字键全部忽略，避免提前误触下一步 Setup
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Enter, KeyModifiers::NONE),
+            PureOutcome::Noop
+        );
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Down, KeyModifiers::NONE),
+            PureOutcome::Noop
+        );
+        assert_eq!(wizard.step, Step::InstallCli);
+        assert_eq!(wizard.install_cli_idx, 0);
+
+        // Esc 仍允许取消退出
+        assert_eq!(
+            wizard.handle_key_pure(KeyCode::Esc, KeyModifiers::NONE),
+            PureOutcome::Close
+        );
+
+        // 安装中渲染态右边框严格对齐
+        let installing_lines = wizard.draw_install_cli_lines(80, false);
+        let bordered: Vec<String> = installing_lines
+            .iter()
+            .map(|l| strip_sgr(l))
+            .filter(|l| l.contains('|') || l.contains('+'))
+            .collect();
+        let widths: std::collections::HashSet<usize> = bordered
+            .iter()
+            .map(|l| UnicodeWidthStr::width(l.as_str()))
+            .collect();
+        assert_eq!(widths.len(), 1);
+        assert!(installing_lines
+            .iter()
+            .any(|l| l.contains("Installing JeikCode CLI")));
+
+        // 后台未完成时 poll_background 返回 false
+        assert!(!wizard.poll_background());
+        assert_eq!(wizard.step, Step::InstallCli);
+
+        // 后台完成后 poll_background 自动切换至 Setup 并写入结果提示
+        tx.send(Ok("/home/user/.local/bin/jeikcode".to_string()))
+            .unwrap();
+        assert!(wizard.poll_background());
+        assert!(wizard.pending_install.is_none());
+        assert_eq!(wizard.step, Step::Setup);
+        assert!(wizard
+            .install_cli_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("/home/user/.local/bin/jeikcode")));
     }
 }

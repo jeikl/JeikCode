@@ -38,7 +38,7 @@
 | **专属 MCP** | `<workspace>/.jeikcode/mcp.json`（推荐）或兼容旧根 `<workspace>/.mcp.json` |
 | **专属词林** | `<workspace>/.jeikcode/thesaurus/*.txt` |
 | **索引/搜索忽略** | `<workspace>/.codegraphignore`（构建符号图谱与 glob/grep 默认过滤的噪声规则；`include_ignored=true` 可打开） |
-| **敏感凭据规则（图谱 + 搜索默认排除）** | `<workspace>/.codegraphignore.graph`（`.env`、密钥、SSH 等敏感凭据图谱与 glob/grep 默认都不返回；`include_sensitive=true` 经审批后可搜索） |
+| **敏感凭据规则（图谱 + 搜索无条件排除）** | `<workspace>/.codegraphignore.graph`（`.env`、密钥、SSH 等敏感凭据图谱与 glob/grep 无条件排除；需用 `read` 指定显式路径并经审批查看） |
 
 ---
 

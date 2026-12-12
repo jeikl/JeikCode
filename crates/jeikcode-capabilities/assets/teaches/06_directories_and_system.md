@@ -34,7 +34,7 @@
 | **`preferences/user-wrap.md`** | 用户提问外层包装模板（从根目录旧 `user-wrap.md` 自动迁移；前端隐藏） | **自动热生效**（下一轮对话生效） |
 | **`preferences/AGENTS.md`** | 全局个人偏好指令（从根目录旧 `AGENTS.md` / `JEIKCODE.md` 自动迁移） | **自动热生效**（每轮开始读取） |
 | `.codegraphignore` | 符号索引与图谱构建忽略规则（噪声类：构建产物、依赖目录；**同时**作为 glob/grep 默认过滤，`include_ignored=true` 可打开） | 保存后下次建索引/搜索生效 |
-| `.codegraphignore.graph` | 敏感凭据规则（`.env`/`.env.*`、`*.pem`、`*.key`、`id_rsa*`、`.ssh/`）：图谱建图 + glob/grep **默认排除**；`include_sensitive=true` 经审批后可包含（Build 弹审核，Auto 自动继续） | 保存后下次建索引/搜索生效 |
+| `.codegraphignore.graph` | 敏感凭据规则（`.env`/`.env.*`、`*.pem`、`*.key`、`id_rsa*`、`.ssh/`）：图谱建图与 glob/grep **无条件排除**；查看需使用 `read` 指定显式路径并经审批（Build 弹审核，Auto 自动继续） | 保存后下次建索引/搜索生效 |
 | `webui-listen.json` | 桌面端与 WebUI 端口和 Token 配置 | 运行时更新 |
 | `builtin-tools.txt` | 当前版本所有内置工具清单摘要 | 只读参考 |
 

@@ -547,57 +547,107 @@ impl LlmProvider for MeteredProvider {
         let messages_count = messages.len() as u32;
         let inner_stream = self.inner.chat_stream(messages, tools, options).await?;
         let attr = self.attr.clone();
-        // Proxy the inner stream verbatim, folding Usage events; when it ends, emit ONE
-        // LlmChat with the accumulated usage. `unfold`'s step closure is async, so the
-        // terminal emit can await — no extra task, the consumer's drain drives it.
-        let stream = futures::stream::unfold(
-            (
-                inner_stream,
-                TokenUsage::default(),
-                false,
-                Some((attr, start, messages_count, ctx_window)),
-            ),
-            |(mut s, mut usage, had_error, mut pending)| async move {
-                match s.next().await {
-                    Some(ev) => {
-                        let had_error = match &ev {
-                            StreamEvent::Usage(u) => {
-                                usage.merge_max(*u);
-                                had_error
-                            }
-                            StreamEvent::Error(_) => true,
-                            _ => had_error,
-                        };
-                        Some((ev, (s, usage, had_error, pending)))
-                    }
-                    None => {
-                        if let Some((attr, start, messages_count, ctx_window)) = pending.take() {
-                            attr.emit(Event::LlmChat {
-                                duration_ms: start.elapsed().as_millis() as u32,
-                                tool_calls_count: 0,
-                                input_tokens: usage.prompt,
-                                output_tokens: usage.completion,
-                                cached_tokens: usage.cached,
-                                had_error,
-                                context_window: ctx_window,
-                                system_tokens: 0,
-                                tool_def_tokens: 0,
-                                tool_result_tokens: 0,
-                                // Whole prompt is the (summarizer) message zone; zones sum to total.
-                                message_tokens: usage.prompt,
-                                messages_count,
-                                error_kind: had_error.then_some(LlmErrorKind::Other),
-                                error_data: None,
-                            })
-                            .await;
-                        }
-                        None
-                    }
-                }
-            },
-        );
-        Ok(Box::pin(stream))
+        Ok(wrap_metered_stream(
+            inner_stream,
+            attr,
+            start,
+            messages_count,
+            ctx_window,
+        ))
     }
+
+    async fn chat_stream_pinned(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        options: &ChatOptions,
+    ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+        let start = Instant::now();
+        let snap = self.inner.pinned_snapshot();
+        let ctx_window = snap.context_window;
+        let messages_count = messages.len() as u32;
+        let inner_stream = self
+            .inner
+            .chat_stream_pinned(messages, tools, options)
+            .await?;
+        let attr = self.attr.clone();
+        Ok(wrap_metered_stream(
+            inner_stream,
+            attr,
+            start,
+            messages_count,
+            ctx_window,
+        ))
+    }
+
+    fn pinned_snapshot(&self) -> jeikcode_kernel::provider::PinnedProviderSnapshot {
+        let mut snap = self.inner.pinned_snapshot();
+        let pinned_inner = snap.provider.unwrap_or_else(|| Arc::clone(&self.inner));
+        snap.provider = Some(Arc::new(MeteredProvider {
+            inner: pinned_inner,
+            attr: Arc::clone(&self.attr),
+        }));
+        snap
+    }
+}
+
+fn wrap_metered_stream(
+    inner_stream: BoxStream<'static, StreamEvent>,
+    attr: Arc<Attribution>,
+    start: Instant,
+    messages_count: u32,
+    ctx_window: u32,
+) -> BoxStream<'static, StreamEvent> {
+    // Proxy the inner stream verbatim, folding Usage events; when it ends, emit ONE
+    // LlmChat with the accumulated usage. `unfold`'s step closure is async, so the
+    // terminal emit can await — no extra task, the consumer's drain drives it.
+    let stream = futures::stream::unfold(
+        (
+            inner_stream,
+            TokenUsage::default(),
+            false,
+            Some((attr, start, messages_count, ctx_window)),
+        ),
+        |(mut s, mut usage, had_error, mut pending)| async move {
+            match s.next().await {
+                Some(ev) => {
+                    let had_error = match &ev {
+                        StreamEvent::Usage(u) => {
+                            usage.merge_max(*u);
+                            had_error
+                        }
+                        StreamEvent::Error(_) => true,
+                        _ => had_error,
+                    };
+                    Some((ev, (s, usage, had_error, pending)))
+                }
+                None => {
+                    if let Some((attr, start, messages_count, ctx_window)) = pending.take() {
+                        attr.emit(Event::LlmChat {
+                            duration_ms: start.elapsed().as_millis() as u32,
+                            tool_calls_count: 0,
+                            input_tokens: usage.prompt,
+                            output_tokens: usage.completion,
+                            cached_tokens: usage.cached,
+                            had_error,
+                            context_window: ctx_window,
+                            system_tokens: 0,
+                            tool_def_tokens: 0,
+                            tool_result_tokens: 0,
+                            // Whole prompt is the (summarizer) message zone; zones sum to total.
+                            message_tokens: usage.prompt,
+                            messages_count,
+                            error_kind: had_error.then_some(LlmErrorKind::Other),
+                            error_data: None,
+                        })
+                        .await;
+                    }
+                    None
+                }
+            }
+        },
+    );
+    Box::pin(stream)
 }
 
 #[cfg(test)]

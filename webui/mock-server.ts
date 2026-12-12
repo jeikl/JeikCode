@@ -2150,6 +2150,57 @@ export function mockApiPlugin(): Plugin {
           return sendJson(mockSettingsStore.desktopSettings);
         }
 
+        if (pathname === '/system/context-settings') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              const next = { ...mockSettingsStore.contextSettings };
+              if (body?.compaction_strategy === 'precompute' || body?.compaction_strategy === 'legacy') {
+                next.compaction_strategy = body.compaction_strategy;
+              }
+              if (typeof body?.compact_threshold === 'number' && Number.isFinite(body.compact_threshold)) {
+                next.compact_threshold = Math.min(0.95, Math.max(0.5, Number(body.compact_threshold.toFixed(2))));
+              }
+              if (typeof body?.precompact_lead_tokens === 'number' && Number.isFinite(body.precompact_lead_tokens)) {
+                const roundedLead = Math.round(body.precompact_lead_tokens);
+                next.precompact_lead_tokens =
+                  roundedLead <= 0 ? 0 : Math.min(200_000, Math.max(5_000, roundedLead));
+              }
+              if (
+                typeof body?.precompact_max_threshold === 'number' &&
+                Number.isFinite(body.precompact_max_threshold)
+              ) {
+                next.precompact_max_threshold = Math.min(
+                  0.99,
+                  Math.max(next.compact_threshold, Number(body.precompact_max_threshold.toFixed(2))),
+                );
+              } else if (next.precompact_max_threshold < next.compact_threshold) {
+                next.precompact_max_threshold = next.compact_threshold;
+              }
+              if (
+                typeof body?.precompact_max_wait_secs === 'number' &&
+                Number.isFinite(body.precompact_max_wait_secs)
+              ) {
+                next.precompact_max_wait_secs = Math.min(
+                  180,
+                  Math.max(0, Math.round(body.precompact_max_wait_secs)),
+                );
+              }
+              if (typeof body?.fresh_keep_ratio === 'number' && Number.isFinite(body.fresh_keep_ratio)) {
+                const maxFresh = Math.min(0.5, Number(Math.max(0.1, next.compact_threshold - 0.1).toFixed(2)));
+                next.fresh_keep_ratio = Math.min(maxFresh, Math.max(0, Number(body.fresh_keep_ratio.toFixed(2))));
+              }
+              mockSettingsStore.contextSettings = next;
+              broadcastMockGlobalEvent({
+                type: 'context_settings',
+                settings: mockSettingsStore.contextSettings,
+              });
+              sendJson({ ok: true, settings: mockSettingsStore.contextSettings });
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.contextSettings);
+        }
+
         if (pathname === '/terminal-cli/status') {
           return sendJson(mockSettingsStore.getTerminalCliStatus());
         }

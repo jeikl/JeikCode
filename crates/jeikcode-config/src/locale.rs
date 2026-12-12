@@ -125,17 +125,10 @@ impl Locale {
         }
     }
 
-    /// Terminal-safe label: `<English name> (<native name>)`, or just the
-    /// English name when both are the same (English itself). The native
-    /// half is a recognition hint only — never the identifier.
+    /// Native display label for the language (no parenthetical English/native
+    /// suffix; each language name identifies itself).
     pub fn display_label(self) -> String {
-        let english = self.english_name();
-        let native = self.native_name();
-        if english == native {
-            english.to_string()
-        } else {
-            format!("{english} ({native})")
-        }
+        self.native_name().to_string()
     }
 
     /// Canonical key shared by the daemon and language selectors.
@@ -348,24 +341,17 @@ mod tests {
     }
 
     #[test]
-    fn display_label_leads_with_the_english_name() {
+    fn display_label_uses_native_name_without_parentheses() {
         for &locale in Locale::ALL {
             let label = locale.display_label();
+            assert_eq!(label, locale.native_name());
             assert!(
-                label.starts_with(locale.english_name()),
-                "{locale:?} label must lead with its English name: {label:?}"
-            );
-            assert!(
-                label.contains(locale.native_name()),
-                "{locale:?} label must keep the native name as a hint: {label:?}"
+                !label.contains('(') && !label.contains(')'),
+                "{locale:?} label must not contain parentheses: {label:?}"
             );
         }
-        // English has no distinct native spelling to repeat.
         assert_eq!(Locale::En.display_label(), "English");
-        assert_eq!(
-            Locale::ZhCn.display_label(),
-            "Simplified Chinese (简体中文)"
-        );
+        assert_eq!(Locale::ZhCn.display_label(), "简体中文");
     }
 
     #[test]

@@ -136,6 +136,10 @@ pub struct SessionRuntimeEntry {
     pub terminal_seq: u64,
     /// Latest terminal label. `None` until the first turn ends.
     pub last_terminal: Option<String>,
+    /// Server-clock epoch (ms) when interactive wait pause began, or `None` if active/idle.
+    pub paused_since_ms: Option<u64>,
+    /// Accumulated interactive wait pause duration (ms) in the active turn.
+    pub accumulated_paused_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,6 +190,8 @@ impl LiveInner {
                 runtime_id: None,
                 terminal_seq: 0,
                 last_terminal: None,
+                paused_since_ms: None,
+                accumulated_paused_ms: 0,
             },
             handle: None,
             journal: VecDeque::new(),
@@ -275,6 +281,30 @@ impl LiveInner {
         )
     }
 
+    fn update_pause_clock(&mut self, next_activity: RuntimeActivity, now_ms: u64) {
+        let is_waiting = matches!(
+            next_activity,
+            RuntimeActivity::WaitingApproval | RuntimeActivity::WaitingUserInput
+        );
+        let is_terminal_or_idle = matches!(
+            next_activity,
+            RuntimeActivity::Ready | RuntimeActivity::Stopped | RuntimeActivity::Failed
+        );
+        if is_terminal_or_idle {
+            self.meta.paused_since_ms = None;
+            self.meta.accumulated_paused_ms = 0;
+        } else if is_waiting {
+            if self.meta.paused_since_ms.is_none() {
+                self.meta.paused_since_ms = Some(now_ms);
+            }
+        } else if let Some(since) = self.meta.paused_since_ms.take() {
+            self.meta.accumulated_paused_ms = self
+                .meta
+                .accumulated_paused_ms
+                .saturating_add(now_ms.saturating_sub(since));
+        }
+    }
+
     fn push(
         &mut self,
         activity: RuntimeActivity,
@@ -290,6 +320,8 @@ impl LiveInner {
             }
         }
         self.meta.activity = activity;
+        let now_ms_u64 = u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0);
+        self.update_pause_clock(activity, now_ms_u64);
         let seq = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
         let event = SequencedSessionEvent {
@@ -725,6 +757,8 @@ impl SessionRuntimeRegistry {
         inner.last_touched_seq = touch;
         inner.meta.terminal_seq = inner.meta.terminal_seq.wrapping_add(1);
         inner.meta.last_terminal = Some(terminal.to_string());
+        inner.meta.paused_since_ms = None;
+        inner.meta.accumulated_paused_ms = 0;
         inner.push_activity(RuntimeActivity::Ready);
         true
     }
@@ -1822,5 +1856,37 @@ mod tests {
             "oldest idle session should be evicted under LRU"
         );
         assert!(reg.lookup(&"sess-128".to_string()).is_some());
+    }
+
+    #[test]
+    fn pause_clock_tracks_waiting_transitions_and_resets_on_terminal() {
+        let reg = SessionRuntimeRegistry::new();
+        reg.open_or_attach("s-pause".into(), PathBuf::from("/p"))
+            .unwrap();
+        reg.set_activity(&"s-pause".into(), RuntimeActivity::Running);
+        {
+            let mut guard = reg.entry_shard("s-pause").write().unwrap();
+            let inner = guard.get_mut("s-pause").unwrap();
+            inner.update_pause_clock(RuntimeActivity::WaitingUserInput, 10_000);
+            assert_eq!(inner.meta.paused_since_ms, Some(10_000));
+            assert_eq!(inner.meta.accumulated_paused_ms, 0);
+
+            inner.update_pause_clock(RuntimeActivity::WaitingApproval, 12_000);
+            assert_eq!(inner.meta.paused_since_ms, Some(10_000));
+            assert_eq!(inner.meta.accumulated_paused_ms, 0);
+
+            inner.update_pause_clock(RuntimeActivity::Running, 15_000);
+            assert_eq!(inner.meta.paused_since_ms, None);
+            assert_eq!(inner.meta.accumulated_paused_ms, 5_000);
+
+            inner.update_pause_clock(RuntimeActivity::WaitingApproval, 20_000);
+            inner.update_pause_clock(RuntimeActivity::Running, 23_000);
+            assert_eq!(inner.meta.paused_since_ms, None);
+            assert_eq!(inner.meta.accumulated_paused_ms, 8_000);
+
+            inner.update_pause_clock(RuntimeActivity::Ready, 25_000);
+            assert_eq!(inner.meta.paused_since_ms, None);
+            assert_eq!(inner.meta.accumulated_paused_ms, 0);
+        }
     }
 }

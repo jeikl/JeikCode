@@ -76,6 +76,7 @@ impl HttpClient {
             skip_tls_verify: false,
             force_tls12: false,
             user_agent: None,
+            ..Default::default()
         };
         let client =
             crate::http_pool::shared_http_client(&spec).unwrap_or_else(|_| reqwest::Client::new());

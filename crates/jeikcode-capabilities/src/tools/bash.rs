@@ -1896,6 +1896,87 @@ fn native_dir_env_value(dir: &std::path::Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+/// 导出与配置存储一致的原生路径，供 Git Bash 调用 Windows 程序使用
+/// 避免把 /c/... 当作 Win32 路径
+#[cfg(windows)]
+fn apply_jeikcode_home_win(cmd: &mut tokio::process::Command) {
+    // 不沿用外部同名变量，避免解析失败时误用过期路径
+    cmd.env_remove("JEIKCODE_HOME_WIN");
+    if let Some(value) = crate::special_dirs::jeikcode_home_win()
+        .as_deref()
+        .and_then(native_dir_env_value)
+    {
+        cmd.env("JEIKCODE_HOME_WIN", value);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_uses_resolved_config_root() {
+    let home = std::env::temp_dir().join("JeikCode 测试 home");
+    let _guard = jeikcode_config::test_util::IsolatedHome::at(&home);
+    assert_eq!(
+        crate::pathutil::resolve_path(
+            "$JEIKCODE_HOME_WIN/tools/android-mcp",
+            &std::env::temp_dir()
+        ),
+        home.join("tools/android-mcp")
+    );
+    let mut cmd = tokio::process::Command::new("bash");
+    apply_jeikcode_home_win(&mut cmd);
+    let value = cmd
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| (key == "JEIKCODE_HOME_WIN").then_some(value).flatten());
+    assert_eq!(
+        value,
+        native_dir_env_value(&home)
+            .as_deref()
+            .map(std::ffi::OsStr::new)
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_rejects_rooted_non_native_override() {
+    let _guard = jeikcode_config::test_util::IsolatedHome::at("/home/user/.jeikcode");
+    let mut cmd = tokio::process::Command::new("bash");
+    apply_jeikcode_home_win(&mut cmd);
+    assert!(cmd
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == "JEIKCODE_HOME_WIN" && value.is_none()));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_reaches_native_node_without_path_rewriting() {
+    let home = std::env::temp_dir().join("JeikCode 测试 home");
+    let _guard = jeikcode_config::test_util::IsolatedHome::at(&home);
+    let mut cmd = build_command(
+        "node -e 'console.log(JSON.stringify([process.argv[1], process.argv[2]]))' \"$JEIKCODE_HOME_WIN/tools/android-mcp\" /DEBUG",
+        ShellMode::Default,
+    ).expect("构造 shell 命令失败");
+    let output = cmd
+        .as_std_mut()
+        .output()
+        .expect("启动 shell 和 Node.js 失败");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: Vec<String> =
+        serde_json::from_slice(&output.stdout).expect("读取 Node.js 输出失败");
+    assert_eq!(
+        actual,
+        vec![
+            format!("{}/tools/android-mcp", native_dir_env_value(&home).unwrap()),
+            "/DEBUG".to_owned()
+        ]
+    );
+}
+
 fn build_powershell_command(command: &str) -> tokio::process::Command {
     #[cfg(windows)]
     let executable = "powershell.exe";
@@ -2880,6 +2961,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
         // Shell env normalization (cross-platform helper): export native-form
         // `$TMPDIR`/`TMP`/`TEMP` and the OS-resolved `$DESKTOP`.
         apply_shell_env(&mut cmd);
+        apply_jeikcode_home_win(&mut cmd);
         cmd.env("PYTHONUTF8", "1");
         cmd.env("PYTHONIOENCODING", "utf-8:surrogateescape");
 

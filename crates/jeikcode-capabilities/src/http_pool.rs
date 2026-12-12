@@ -10,11 +10,12 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::provider::retry::POOL_IDLE_TIMEOUT;
-use crate::provider::DEFAULT_USER_AGENT;
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_USER_AGENT: &str = "jeikcode";
 
 const SHARED_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
 const MAX_CACHED_CLIENTS: usize = 64;
@@ -28,6 +29,26 @@ pub struct HttpClientSpec {
     pub skip_tls_verify: bool,
     pub force_tls12: bool,
     pub user_agent: Option<String>,
+    /// When `false`, disables automatic HTTP redirects (`Policy::none()`).
+    pub follow_redirects: bool,
+    /// Optional validated DNS pin `(host, addrs)` applied via `resolve_to_addrs`.
+    /// Callers using `dns_pin` or `follow_redirects: false` bypass `GLOBAL_POOL`.
+    pub dns_pin: Option<(String, Vec<SocketAddr>)>,
+}
+
+impl Default for HttpClientSpec {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: None,
+            pool_idle_timeout: Some(POOL_IDLE_TIMEOUT),
+            skip_tls_verify: false,
+            force_tls12: false,
+            user_agent: None,
+            follow_redirects: true,
+            dns_pin: None,
+        }
+    }
 }
 
 impl HttpClientSpec {
@@ -45,6 +66,8 @@ impl HttpClientSpec {
             skip_tls_verify,
             force_tls12,
             user_agent,
+            follow_redirects: true,
+            dns_pin: None,
         }
     }
 }
@@ -177,6 +200,9 @@ fn shared_http_client_inner(
     cooldown: Duration,
     force_rebuild: bool,
 ) -> Result<reqwest::Client, String> {
+    if spec.dns_pin.is_some() || !spec.follow_redirects {
+        return build_http_client_uncached(spec);
+    }
     let pool = global_pool();
     let key = HttpClientKey::from_spec(spec);
 
@@ -232,8 +258,8 @@ fn err_chain(err: &dyn std::error::Error) -> String {
 }
 
 /// Build an uncached `reqwest::Client` applying proxy policy, trusted OS/custom roots (#514),
-/// ALPN HTTP/2 negotiation, and optional webpki-only backstop fallback.
-pub(crate) fn build_http_client_uncached(spec: &HttpClientSpec) -> Result<reqwest::Client, String> {
+/// ALPN HTTP/2 negotiation, optional DNS pinning, redirect policy, and optional webpki-only backstop fallback.
+pub fn build_http_client_uncached(spec: &HttpClientSpec) -> Result<reqwest::Client, String> {
     match build_http_client_attempt(spec, true) {
         Ok(client) => Ok(client),
         Err(first) => {
@@ -274,6 +300,14 @@ fn build_http_client_attempt(
     }
     if spec.force_tls12 {
         builder = builder.max_tls_version(reqwest::tls::Version::TLS_1_2);
+    }
+    if !spec.follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if let Some((host, addrs)) = &spec.dns_pin {
+        if !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
     }
     #[cfg(feature = "provider")]
     if trust_os_roots && !cfg!(target_os = "windows") {

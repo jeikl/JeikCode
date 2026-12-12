@@ -9,6 +9,7 @@ import {
   permissionRetiredInfo,
 } from '../lib/pendingPermission';
 import type { PermissionRetiredInfo } from '../lib/pendingPermission';
+import type { CardHeaderDragProps, DragOffset } from '../lib/cardDrag';
 
 interface PermissionRequest {
   session_id: string;
@@ -35,6 +36,10 @@ interface PermissionCardProps {
   dock?: boolean;
   /** Non-blocking centered stage (foreground active session) instead of a blocking overlay. */
   center?: boolean;
+  /** Optional header pointer-drag handlers (desktop/non-mobile floating stage). */
+  headerDrag?: CardHeaderDragProps;
+  /** Center-stage drag offset applied to `.modal-card`. */
+  dragOffset?: DragOffset;
 }
 
 function formatArgs(args: unknown): string {
@@ -48,7 +53,16 @@ function formatArgs(args: unknown): string {
   }
 }
 
-export function PermissionCard({ req, onDone, onDecide, onRetired, dock, center }: PermissionCardProps) {
+export function PermissionCard({
+  req,
+  onDone,
+  onDecide,
+  onRetired,
+  dock,
+  center,
+  headerDrag,
+  dragOffset,
+}: PermissionCardProps) {
   const t = useT();
   const [loading, setLoading] = useState(false);
   /** Delivery failure that is still worth retrying (transport / timeout / wedged turn). */
@@ -93,9 +107,39 @@ export function PermissionCard({ req, onDone, onDecide, onRetired, dock, center 
 
   const argsDisplay = formatArgs(req.arguments);
 
+  const centerTransform =
+    center && dragOffset && (dragOffset.x !== 0 || dragOffset.y !== 0)
+      ? { transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` }
+      : undefined;
+
+  const headerClass =
+    'modal-header permission-header' +
+    (headerDrag ? ' is-draggable' : '') +
+    (headerDrag?.dragging ? ' is-dragging' : '');
+
   const card = (
-      <div class="modal-card permission-card">
-        <div class="modal-header permission-header">
+      <div class="modal-card permission-card" style={centerTransform}>
+        <div
+          class={headerClass}
+          title={headerDrag?.title}
+          onPointerDown={headerDrag?.onPointerDown}
+          onPointerMove={headerDrag?.onPointerMove}
+          onPointerUp={headerDrag?.onPointerUp}
+          onPointerCancel={headerDrag?.onPointerCancel}
+          onDblClick={headerDrag?.onDblClick}
+        >
+          {headerDrag && (
+            <span class="card-drag-grip" aria-hidden="true">
+              <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                <circle cx="2.5" cy="2.5" r="1.25" />
+                <circle cx="7.5" cy="2.5" r="1.25" />
+                <circle cx="2.5" cy="7" r="1.25" />
+                <circle cx="7.5" cy="7" r="1.25" />
+                <circle cx="2.5" cy="11.5" r="1.25" />
+                <circle cx="7.5" cy="11.5" r="1.25" />
+              </svg>
+            </span>
+          )}
           <span class="permission-logo" aria-hidden="true">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
               <rect

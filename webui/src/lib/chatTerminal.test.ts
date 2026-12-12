@@ -11,6 +11,7 @@ import {
   resolveUserInputRequest,
   resolveTokenCache,
   formatCacheHitRate,
+  contextRingModel,
   estimatePrefixCached,
   estimateLocalCached,
   estimateCacheFromHistoryPrompt,
@@ -804,6 +805,33 @@ test('cache hit rate follows provider cached over total prompt tokens', () => {
   assert.equal(formatCacheHitRate(10_000, 10_000), '100%');
   assert.equal(formatCacheHitRate(10_000, 10_000, true), '99%');
   assert.equal(formatCacheHitRate(199_000, 200_000), '99%');
+});
+
+test('context ring model maps used/cached ratios and center label', () => {
+  assert.deepEqual(
+    contextRingModel({ total: 500_000, limit: 1_000_000, cached: 240_000, prompt: 400_000 }),
+    { usedRatio: 0.5, cachedRatio: 0.6, centerLabel: '60' },
+  );
+  // 超窗钳在 1；全缓存命中中心为 100。
+  assert.deepEqual(
+    contextRingModel({ total: 1_200_000, limit: 1_000_000, cached: 400_000, prompt: 400_000 }),
+    { usedRatio: 1, cachedRatio: 1, centerLabel: '100' },
+  );
+  // 估算缓存封顶 99。
+  assert.equal(
+    contextRingModel({ total: 400_000, limit: 1_000_000, cached: 400_000, prompt: 400_000, estimated: true }).centerLabel,
+    '99',
+  );
+  // 无缓存：绿弧为 0，中心回退占位。
+  assert.deepEqual(
+    contextRingModel({ total: 400_000, limit: 1_000_000, cached: 0, prompt: 400_000 }),
+    { usedRatio: 0.4, cachedRatio: 0, centerLabel: '—' },
+  );
+  // limit 未知：不画白弧（usedRatio 为 null），但缓存比例仍可算。
+  assert.deepEqual(
+    contextRingModel({ total: 400_000, limit: null, cached: 200_000, prompt: 400_000 }),
+    { usedRatio: null, cachedRatio: 0.5, centerLabel: '50' },
+  );
 });
 
 test('clampCachedToPrompt never exceeds occupancy', () => {

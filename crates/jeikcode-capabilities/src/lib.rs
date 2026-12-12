@@ -114,6 +114,10 @@ pub(crate) mod proxy;
 #[cfg(any(feature = "provider", feature = "web", feature = "mcp"))]
 pub mod http_pool;
 
+/// Shared security enforcement helpers (outbound URL/IP/DNS SSRF policy).
+#[cfg(any(feature = "provider", feature = "web", feature = "mcp"))]
+pub mod security;
+
 /// Ungated path helpers (leading-`~` expansion, home dir, Windows POSIX `/tmp`
 /// and `/c/Users` mapping) shared by the `tools` and `codeintel` families so
 /// model-supplied paths resolve identically across both — see [`pathutil`].

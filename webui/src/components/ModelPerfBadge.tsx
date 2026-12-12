@@ -16,7 +16,13 @@ export function ModelPerfBadge({ sessionId }: { sessionId: string | null | undef
   const rate =
     metrics.tps == null || !Number.isFinite(metrics.tps)
       ? '—'
-      : `${Math.max(0, Math.round(metrics.tps))} tok/s`;
+      : (() => {
+          const value = Math.max(0, metrics.tps);
+          if (value > 0 && value < 9.95) {
+            return `${value.toFixed(1)} tok/s`;
+          }
+          return `${Math.round(value)} tok/s`;
+        })();
 
   if (!sessionId) return null;
 

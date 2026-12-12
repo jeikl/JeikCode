@@ -453,6 +453,7 @@ const CONFIG_MUTATION_PREFIXES = [
   '/providers',
   '/provider-accounts',
   '/config',
+  '/api/config',
   '/live/provider',
   '/live/reasoning_effort',
 ];
@@ -789,7 +790,8 @@ export type SSEEvent =
   | { type: 'stopped'; session_id?: string; operation_id?: string }
   | { type: 'error'; message: string; message_id?: string; operation_id?: string; event_id?: string }
   /** 连上来的第一帧权威运行状态：不靠 replay/轮询收尾。 */
-  | { type: 'state'; running: boolean; stop_reason?: string; message?: string }
+  | { type: 'state'; running: boolean; stop_reason?: string; message?: string; server_ts?: number }
+  | { type: 'resync'; session_id?: string; skipped?: number }
   | { type: 'warning'; message: string; message_id?: string; /** Live path: committed compaction's post-context tokens. */ tokens_after?: number }
   /** Committed compaction: update the context meter immediately (no usage follows). */
   | { type: 'context_compacted'; session_id?: string; tokens: number }
@@ -852,6 +854,10 @@ export interface ModelInfo {
   reasoning_effort: string | null;
   /** Available reasoning effort levels for this model. */
   reasoning_levels?: string[];
+  /** Whether this is a reasoning model. */
+  reasoning_model?: boolean | null;
+  /** Model-level thinking history policy. */
+  reasoning_history?: 'include' | 'exclude' | null;
   context_window?: number;
   /** Configured thinking budget in tokens, if any. */
   thinking_budget?: number | null;
@@ -861,6 +867,63 @@ export interface ModelInfo {
   last_used_at?: number | null;
   /** Added/created timestamp (ms epoch), if recorded. */
   created_at?: number | null;
+}
+
+export interface SessionRequestParams {
+  model: string;
+  context_window: number;
+  reasoning_history: 'include' | 'exclude';
+  context_window_source: 'session' | 'model';
+  reasoning_history_source: 'session' | 'model';
+}
+
+export async function getSessionRequestParams(
+  sessionId: string,
+  provider?: string,
+): Promise<SessionRequestParams | Record<string, SessionRequestParams>> {
+  const query = new URLSearchParams({ session_id: sessionId });
+  if (provider) query.set('provider', provider);
+  const response = await apiFetch(`/live/session_request_params?${query.toString()}`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error(`get session request params failed: ${response.status}`);
+  const body = await response.json() as {
+    ok?: boolean;
+    request_params: SessionRequestParams | Record<string, SessionRequestParams>;
+    error?: string;
+  };
+  if (body.ok === false) throw new Error(body.error ?? 'get session request params failed');
+  return body.request_params;
+}
+
+export interface SessionRequestParamsPatch {
+  context_window?: number;
+  reasoning_history?: 'include' | 'exclude';
+  clear_context_window?: boolean;
+  clear_reasoning_history?: boolean;
+}
+
+export async function patchSessionRequestParams(
+  sessionId: string,
+  provider: string,
+  patch: SessionRequestParamsPatch,
+): Promise<{ request_params: SessionRequestParams; queued?: boolean; deferred?: boolean }> {
+  const response = await apiFetch('/live/session_request_params', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ session_id: sessionId, provider, ...patch }),
+  });
+  const body = await response.json() as {
+    ok?: boolean;
+    request_params: SessionRequestParams;
+    queued?: boolean;
+    deferred?: boolean;
+    error?: string;
+  };
+  if (!response.ok || body.ok === false) {
+    throw new Error(body.error ?? `patch session request params failed: ${response.status}`);
+  }
+  return body;
 }
 
 export async function getModels(): Promise<ModelInfo[]> {
@@ -1364,7 +1427,9 @@ export async function getChatRuntime(sessionId: string): Promise<ServerChatRunti
     { headers: authHeaders() },
   );
   if (!resp.ok) throw new Error(`chat runtime failed: ${resp.status}`);
-  return (await resp.json()) as ServerChatRuntime;
+  const data = (await resp.json()) as ServerChatRuntime;
+  observeServerTime(data.server_ts);
+  return data;
 }
 
 /** Unanswered interactive prompts for an active turn (Build / AcceptEdits / Plan).
@@ -1513,9 +1578,14 @@ export async function watchChatSession(
       const decoder = new TextDecoder();
       let buffer = '';
       let terminalSeen = false;
+      let resyncRequested = false;
 
       const emit = (event: SSEEvent & SeqTaggedFrame) => {
         observeServerTime(event.server_ts);
+        if (event.type === 'resync') {
+          resyncRequested = true;
+          return;
+        }
         if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
           terminalSeen = true;
         }
@@ -1563,6 +1633,9 @@ export async function watchChatSession(
       }
       if (hiddenPaused) {
         continue;
+      }
+      if (resyncRequested && !terminalSeen) {
+        throw new Error('watch_resync');
       }
       if (!terminalSeen) {
         onEvent({
@@ -1845,6 +1918,7 @@ export interface SessionMessage {
   synthetic?: boolean;
   internal_origin?: string;
   internalOrigin?: string;
+  is_steer?: boolean;
   tool_calls?: ToolCallInfo[];
   tool_result?: ToolResultInfo;
   artifacts?: unknown;
@@ -1856,6 +1930,8 @@ export interface SessionMessage {
   /** Whole user-turn wall-clock duration in ms (user send → final answer).
    *  Survives refresh / session switch. Not a single LLM round. */
   elapsed_ms?: number;
+  /** True when `elapsed_ms` came from persisted server TurnStat (already pause-adjusted). */
+  elapsed_authoritative?: boolean;
   /** Display-only `Switch to <model>` marker for this assistant round. */
   switch_to?: string;
   /** v5 结构化显示通知元数据（事件 id / 因果锚点 / 状态与修订号）。 */
@@ -2504,6 +2580,95 @@ export async function postDesktopSettings(settings: DesktopSettingsUpdate): Prom
   }
 }
 
+import { normalizePrecompactLeadTokens } from './lib/contextCompaction.ts';
+
+export type CompactionStrategyMode = 'precompute' | 'legacy';
+
+export interface ContextCompactionSettings {
+  /** 压缩策略：预压缩（内置智能折叠协同、热缓存保护、持久化、巨型单轮切分与静默后台）或传统（自然对话同步压缩）。 */
+  compaction_strategy: CompactionStrategyMode;
+  /** 标准压缩水位（0.50 ~ 0.95，支持 80% / 88% / 92% 与自定义百分比）。 */
+  compact_threshold: number;
+  /** 预压缩提前量（单位 Token；`0` 表示自动按模型窗口动态调整且封顶 48K，非 0 可自定义 5K ~ 200K）。 */
+  precompact_lead_tokens: number;
+  /** 预压缩期间的最大压缩水位（不小于标准压缩水位，上限 0.99，默认 0.95）。 */
+  precompact_max_threshold: number;
+  /** 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，0 ~ 180，默认 10）。 */
+  precompact_max_wait_secs: number;
+  /** 新鲜会话保底比例（0.00 ~ 0.50，默认 0.25；最新完整轮次无条件保留，不足则往前取至首个累计比例 >= 设定值的轮次）。 */
+  fresh_keep_ratio: number;
+}
+
+export type ContextCompactionSettingsUpdate = Partial<ContextCompactionSettings>;
+
+export const DEFAULT_CONTEXT_COMPACTION_SETTINGS: ContextCompactionSettings = {
+  compaction_strategy: 'precompute',
+  compact_threshold: 0.88,
+  precompact_lead_tokens: 0,
+  precompact_max_threshold: 0.95,
+  precompact_max_wait_secs: 10,
+  fresh_keep_ratio: 0.25,
+};
+
+function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSettings {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const compactThreshold =
+    typeof obj.compact_threshold === 'number' && Number.isFinite(obj.compact_threshold)
+      ? Math.min(0.95, Math.max(0.5, Number(obj.compact_threshold.toFixed(2))))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.compact_threshold;
+  const precompactLeadTokens = normalizePrecompactLeadTokens(
+    obj.precompact_lead_tokens,
+    DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_lead_tokens,
+  );
+  const rawMaxThreshold =
+    typeof obj.precompact_max_threshold === 'number' && Number.isFinite(obj.precompact_max_threshold)
+      ? Number(obj.precompact_max_threshold.toFixed(2))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_threshold;
+  const precompactMaxThreshold = Math.min(0.99, Math.max(compactThreshold, rawMaxThreshold));
+  const precompactMaxWaitSecs =
+    typeof obj.precompact_max_wait_secs === 'number' && Number.isFinite(obj.precompact_max_wait_secs)
+      ? Math.min(180, Math.max(0, Math.round(obj.precompact_max_wait_secs)))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_wait_secs;
+  const maxFreshRatio = Math.min(0.5, Number(Math.max(0.1, compactThreshold - 0.1).toFixed(2)));
+  const freshKeepRatio =
+    typeof obj.fresh_keep_ratio === 'number' && Number.isFinite(obj.fresh_keep_ratio)
+      ? Math.min(maxFreshRatio, Math.max(0, Number(obj.fresh_keep_ratio.toFixed(2))))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.fresh_keep_ratio;
+  return {
+    compaction_strategy:
+      obj.compaction_strategy === 'legacy' || obj.compaction_strategy === 'precompute'
+        ? obj.compaction_strategy
+        : DEFAULT_CONTEXT_COMPACTION_SETTINGS.compaction_strategy,
+    compact_threshold: compactThreshold,
+    precompact_lead_tokens: precompactLeadTokens,
+    precompact_max_threshold: precompactMaxThreshold,
+    precompact_max_wait_secs: precompactMaxWaitSecs,
+    fresh_keep_ratio: freshKeepRatio,
+  };
+}
+
+export async function getContextCompactionSettings(): Promise<ContextCompactionSettings> {
+  const resp = await apiFetch('/api/system/context-settings', { headers: authHeaders() });
+  if (!resp.ok) {
+    return { ...DEFAULT_CONTEXT_COMPACTION_SETTINGS };
+  }
+  return normalizeContextCompactionSettings(await resp.json());
+}
+
+export async function postContextCompactionSettings(
+  settings: ContextCompactionSettingsUpdate,
+): Promise<ContextCompactionSettings> {
+  const resp = await apiFetch('/api/system/context-settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(settings),
+  });
+  if (!resp.ok) throw new Error('failed to save context compaction settings');
+  invalidateBootstrapCache();
+  const body = (await resp.json()) as { settings?: ContextCompactionSettings };
+  return normalizeContextCompactionSettings(body?.settings ?? settings);
+}
+
 /** Trigger a hot-reload of config from disk (POST /config/reload). */
 export async function postConfigReload(): Promise<void> {
   const resp = await apiFetch('/config/reload', {
@@ -2511,6 +2676,45 @@ export async function postConfigReload(): Promise<void> {
     headers: authHeaders(),
   });
   if (!resp.ok) throw new Error(`config reload failed: ${resp.status}`);
+}
+
+export type NetworkSecurityMode = 'strict' | 'local' | 'custom';
+
+export interface NetworkPolicyConfig {
+  mode: NetworkSecurityMode;
+  allow_loopback: boolean;
+  allow_private: boolean;
+  allow_link_local: boolean;
+  allow_cgnat: boolean;
+}
+
+export interface NetworkSecurityConfig {
+  web_fetch: NetworkPolicyConfig;
+  upstream_models: NetworkPolicyConfig;
+}
+
+export async function getNetworkSecurity(): Promise<NetworkSecurityConfig> {
+  const resp = await apiFetch('/api/config/security/network', { headers: authHeaders() });
+  if (!resp.ok) {
+    throw new Error(`failed to load network security policy: ${resp.status}`);
+  }
+  return resp.json();
+}
+
+export async function postNetworkSecurity(
+  payload: NetworkSecurityConfig,
+): Promise<NetworkSecurityConfig> {
+  const resp = await apiFetch('/api/config/security/network', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    throw new Error(text || `failed to save network security policy: ${resp.status}`);
+  }
+  invalidateConfigCache();
+  return resp.json();
 }
 
 // --- Projects types ---
@@ -3808,6 +4012,9 @@ export type GlobalWireEvent =
       session_id?: string | null;
       provider?: string;
       effort?: { reasoning_effort: string | null; thinking_budget: number | null };
+      request_params?: SessionRequestParams;
+      /** Only request parameters changed; do not switch the active model. */
+      request_params_only?: boolean;
       deferred?: boolean;
     }
   /** 全局配置热重载信号（如 CLI 执行 jeikcode ghimg 或后台配置更新）。 */
@@ -3834,6 +4041,8 @@ export type GlobalWireEvent =
   | { type: 'prompts_changed'; scope: string; working_dir?: string | null }
   /** Desktop/runtime settings changed in another instance. */
   | { type: 'desktop_settings'; settings: DesktopSettings }
+  /** 上下文与压缩设置在其他端保存后广播同步。 */
+  | { type: 'context_settings'; settings: ContextCompactionSettings }
   /** Scheduled task configs/status changed, notify all clients to refresh schedules. */
   | { type: 'schedules_updated' }
   /** Remote access configuration or TLS provisioning state changed across instances. */
@@ -4104,7 +4313,7 @@ export async function postLiveReasoningEffort(
   thinkingBudget?: number | null,
   clearThinkingBudget?: boolean,
   sessionId?: string | null,
-): Promise<{ deferred?: boolean }> {
+): Promise<{ deferred?: boolean; queued?: boolean }> {
   const resp = await apiFetch('/live/reasoning_effort', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -4117,9 +4326,14 @@ export async function postLiveReasoningEffort(
     }),
   });
   if (!resp.ok) throw new Error(`set live reasoning effort failed: ${resp.status}`);
-  const body = await resp.json() as { ok?: boolean; error?: string; deferred?: boolean };
+  const body = await resp.json() as {
+    ok?: boolean;
+    error?: string;
+    deferred?: boolean;
+    queued?: boolean;
+  };
   if (!body.ok) throw new Error(body.error ?? 'live runtime rejected reasoning effort');
-  return { deferred: body.deferred };
+  return { deferred: body.deferred, queued: body.queued };
 }
 
 export interface UserInputQuestion {

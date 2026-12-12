@@ -1629,6 +1629,7 @@ fn catalog_diagnostic_session_id(path: &std::path::Path) -> Option<&str> {
         ".images.json",
         ".bashkw.json",
         ".pending_permission.json",
+        ".precompact.json",
         ".rewind.txn.json",
         ".rewind.json",
         ".snapshot",

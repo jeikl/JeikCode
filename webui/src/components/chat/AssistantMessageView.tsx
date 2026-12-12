@@ -54,6 +54,8 @@ function assistantMessagePropsEqual(prev: any, next: any): boolean {
     && prev.timeLabel === next.timeLabel
     && prev.timeFull === next.timeFull
     && prev.liveAnchorMs === next.liveAnchorMs
+    && prev.livePausedAtMs === next.livePausedAtMs
+    && prev.livePausedOffsetMs === next.livePausedOffsetMs
     && prev.liveElapsedMs === next.liveElapsedMs
     && prev.turnTotalMs === next.turnTotalMs
     && prev.search === next.search
@@ -78,6 +80,8 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   timeLabel,
   timeFull,
   liveAnchorMs,
+  livePausedAtMs,
+  livePausedOffsetMs,
   liveElapsedMs,
   turnTotalMs,
   isCompacting,
@@ -99,6 +103,8 @@ export const AssistantMessageView = memo(function AssistantMessageView({
   timeLabel?: string;
   timeFull?: string;
   liveAnchorMs?: number;
+  livePausedAtMs?: number | null;
+  livePausedOffsetMs?: number;
   liveElapsedMs?: number;
   /** User-bubble → this final answer. Only set on the last assistant of the turn. */
   turnTotalMs?: number;
@@ -203,6 +209,8 @@ export const AssistantMessageView = memo(function AssistantMessageView({
           timeFull={timeFull}
           turnTotalMs={turnTotalMs}
           liveAnchorMs={liveAnchorMs}
+          livePausedAtMs={livePausedAtMs}
+          livePausedOffsetMs={livePausedOffsetMs}
           liveElapsedMs={liveElapsedMs}
           readOnly={msg.readOnly === true}
           copyBtn={copyBtn}
@@ -220,6 +228,8 @@ export function AssistantTurnFooter({
   timeFull,
   turnTotalMs,
   liveAnchorMs,
+  livePausedAtMs,
+  livePausedOffsetMs,
   liveElapsedMs,
   readOnly,
   copyBtn,
@@ -231,6 +241,8 @@ export function AssistantTurnFooter({
   timeFull?: string;
   turnTotalMs?: number;
   liveAnchorMs?: number;
+  livePausedAtMs?: number | null;
+  livePausedOffsetMs?: number;
   liveElapsedMs?: number;
   readOnly?: boolean;
   copyBtn?: VNode | null;
@@ -262,7 +274,11 @@ export function AssistantTurnFooter({
       )}
       {showLiveTime && (
         liveAnchorMs != null ? (
-          <LiveElapsedText anchorMs={liveAnchorMs} />
+          <LiveElapsedText
+            anchorMs={liveAnchorMs}
+            pausedAtMs={livePausedAtMs}
+            pausedOffsetMs={livePausedOffsetMs}
+          />
         ) : (
           <span class="msg-time is-live">
             <ElapsedBadge

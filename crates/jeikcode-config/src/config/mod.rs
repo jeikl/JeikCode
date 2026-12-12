@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::proxy::ProxyConfig;
+use crate::security::SecurityConfig;
 use jeikcode_telemetry::TelemetryConfig;
 use provider::{ModelProfileConfig, ProviderAccountConfig, ProviderConfig, ResolvedModelConfig};
 
@@ -79,13 +80,150 @@ pub struct CodingConfig {
     pub first_token_timeout_retries: u32,
     /// Auto-compaction trigger as a fraction of the model's watermark input budget.
     /// Stored as `f64` so decimals serialize cleanly in TOML (`0.9` vs `f32` drift).
-    /// Default `0.9`; values `>= 1.0` disable percentage-triggered auto-compaction.
+    /// Default `0.88`; values `>= 1.0` disable percentage-triggered auto-compaction.
     #[serde(default = "default_compact_threshold")]
     pub compact_threshold: f64,
-    /// Optional fixed token ceiling for auto-compaction (e.g. `350000`).
-    /// When set, the effective trigger is the stricter of this ceiling and `compact_threshold`.
+    /// Optional fixed token ceiling for auto-compaction (legacy TOML compatibility only;
+    /// runtime watermarks follow the 6 frontend Context & Compact fields as single source of truth).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_max_tokens: Option<u32>,
+    /// 上下文压缩策略：`precompute`（预压缩，默认）或 `legacy`（传统同步压缩）。
+    #[serde(default)]
+    pub compaction_strategy: CompactionStrategyMode,
+    /// 预压缩提前量（单位 Token；`0` 表示自动按模型窗口动态推算且封顶 48K，非 `0` 可自定义 `5K～200K`，仅 `precompute` 生效）。
+    #[serde(default = "default_precompact_lead_tokens")]
+    pub precompact_lead_tokens: u32,
+    /// 预压缩期间的最大压缩水位（默认 0.95，范围 `[compact_threshold, 0.99]`，仅 `precompute` 生效）。
+    #[serde(default = "default_precompact_max_threshold")]
+    pub precompact_max_threshold: f64,
+    /// 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，默认 10，范围 `0~180`，仅 `precompute` 生效）。
+    #[serde(default = "default_precompact_max_wait_secs")]
+    pub precompact_max_wait_secs: u32,
+    /// 新鲜会话保底比例（默认 0.25，范围 `0.00～0.50` 且不高于 `max(0.10, compact_threshold - 0.10)`）。
+    #[serde(default = "default_fresh_keep_ratio")]
+    pub fresh_keep_ratio: f64,
+}
+
+/// 上下文压缩运行模式（以前端「上下文与压缩」设置为唯一基准）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionStrategyMode {
+    /// 预压缩模式：启用后台异步预压缩、智能折叠协同、热缓存禁折、侧文件持久化、巨型单轮切分与 0ms 静默换入。
+    #[default]
+    Precompute,
+    /// 传统模式：保持原生同步压缩节奏、原生折叠与原生事件广播，仅底层摘要升级为自然对话上下文。
+    Legacy,
+}
+
+impl CompactionStrategyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Precompute => "precompute",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+/// 前端「上下文与压缩」模块的 6 项规范化设置契约（与 `webui/src/api.ts` 一一对应）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextCompactionSettings {
+    pub compaction_strategy: CompactionStrategyMode,
+    pub compact_threshold: f64,
+    pub precompact_lead_tokens: u32,
+    pub precompact_max_threshold: f64,
+    pub precompact_max_wait_secs: u32,
+    pub fresh_keep_ratio: f64,
+}
+
+impl Default for ContextCompactionSettings {
+    fn default() -> Self {
+        Self {
+            compaction_strategy: CompactionStrategyMode::Precompute,
+            compact_threshold: DEFAULT_COMPACT_THRESHOLD,
+            precompact_lead_tokens: DEFAULT_PRECOMPACT_LEAD_TOKENS,
+            precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
+            precompact_max_wait_secs: DEFAULT_PRECOMPACT_MAX_WAIT_SECS,
+            fresh_keep_ratio: DEFAULT_FRESH_KEEP_RATIO,
+        }
+    }
+}
+
+impl ContextCompactionSettings {
+    /// 按前端与白皮书约束规范化全部 6 项字段，确保水位、提前量、超时与保底比例永不冲突。
+    pub fn normalized(self) -> Self {
+        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+        let compact_threshold = if self.compact_threshold.is_finite() {
+            round2(
+                self.compact_threshold
+                    .clamp(MIN_UI_COMPACT_THRESHOLD, MAX_UI_COMPACT_THRESHOLD),
+            )
+        } else {
+            DEFAULT_COMPACT_THRESHOLD
+        };
+        let precompact_lead_tokens = if self.precompact_lead_tokens == 0 {
+            0
+        } else {
+            self.precompact_lead_tokens
+                .clamp(MIN_PRECOMPACT_LEAD_TOKENS, MAX_PRECOMPACT_LEAD_TOKENS)
+        };
+        let raw_max = if self.precompact_max_threshold.is_finite() {
+            round2(self.precompact_max_threshold)
+        } else {
+            DEFAULT_PRECOMPACT_MAX_THRESHOLD
+        };
+        let precompact_max_threshold = raw_max
+            .max(compact_threshold)
+            .min(MAX_PRECOMPACT_MAX_THRESHOLD);
+        let precompact_max_wait_secs = self
+            .precompact_max_wait_secs
+            .min(MAX_PRECOMPACT_MAX_WAIT_SECS);
+        let max_fresh = round2((compact_threshold - 0.10).max(0.10)).min(MAX_FRESH_KEEP_RATIO);
+        let fresh_keep_ratio = if self.fresh_keep_ratio.is_finite() {
+            round2(self.fresh_keep_ratio).clamp(0.0, max_fresh)
+        } else {
+            DEFAULT_FRESH_KEEP_RATIO.min(max_fresh)
+        };
+        Self {
+            compaction_strategy: self.compaction_strategy,
+            compact_threshold,
+            precompact_lead_tokens,
+            precompact_max_threshold,
+            precompact_max_wait_secs,
+            fresh_keep_ratio,
+        }
+    }
+}
+
+impl CodingConfig {
+    /// 导出规范化后的 6 项「上下文与压缩」前端配置快照。
+    pub fn context_compaction_settings(&self) -> ContextCompactionSettings {
+        ContextCompactionSettings {
+            compaction_strategy: self.compaction_strategy,
+            compact_threshold: self.compact_threshold,
+            precompact_lead_tokens: self.precompact_lead_tokens,
+            precompact_max_threshold: self.precompact_max_threshold,
+            precompact_max_wait_secs: self.precompact_max_wait_secs,
+            fresh_keep_ratio: self.fresh_keep_ratio,
+        }
+        .normalized()
+    }
+
+    /// 将前端保存的 6 项设置写回 `[coding]`，并清理历史遗留的 `compact_max_tokens`。
+    pub fn apply_context_compaction_settings(
+        &mut self,
+        settings: ContextCompactionSettings,
+    ) -> ContextCompactionSettings {
+        let norm = settings.normalized();
+        self.compaction_strategy = norm.compaction_strategy;
+        self.compact_threshold = norm.compact_threshold;
+        self.precompact_lead_tokens = norm.precompact_lead_tokens;
+        self.precompact_max_threshold = norm.precompact_max_threshold;
+        self.precompact_max_wait_secs = norm.precompact_max_wait_secs;
+        self.fresh_keep_ratio = norm.fresh_keep_ratio;
+        self.compact_max_tokens = None;
+        norm
+    }
 }
 
 /// How aggressively the coding agent should start a structured todo list.
@@ -455,10 +593,37 @@ fn default_auto_update_interval_mins() -> u64 {
 
 pub const DEFAULT_COMPACT_THRESHOLD: f64 = 0.88;
 pub const MIN_COMPACT_THRESHOLD: f64 = 0.1;
+pub const MIN_UI_COMPACT_THRESHOLD: f64 = 0.50;
+pub const MAX_UI_COMPACT_THRESHOLD: f64 = 0.95;
 pub const MIN_COMPACT_MAX_TOKENS: u32 = 8_000;
+pub const DEFAULT_PRECOMPACT_LEAD_TOKENS: u32 = 0;
+pub const MIN_PRECOMPACT_LEAD_TOKENS: u32 = 5_000;
+pub const MAX_PRECOMPACT_LEAD_TOKENS: u32 = 200_000;
+pub const DEFAULT_PRECOMPACT_MAX_THRESHOLD: f64 = 0.95;
+pub const MAX_PRECOMPACT_MAX_THRESHOLD: f64 = 0.99;
+pub const DEFAULT_PRECOMPACT_MAX_WAIT_SECS: u32 = 10;
+pub const MAX_PRECOMPACT_MAX_WAIT_SECS: u32 = 180;
+pub const DEFAULT_FRESH_KEEP_RATIO: f64 = 0.25;
+pub const MAX_FRESH_KEEP_RATIO: f64 = 0.50;
 
 fn default_compact_threshold() -> f64 {
     DEFAULT_COMPACT_THRESHOLD
+}
+
+fn default_precompact_lead_tokens() -> u32 {
+    DEFAULT_PRECOMPACT_LEAD_TOKENS
+}
+
+fn default_precompact_max_threshold() -> f64 {
+    DEFAULT_PRECOMPACT_MAX_THRESHOLD
+}
+
+fn default_precompact_max_wait_secs() -> u32 {
+    DEFAULT_PRECOMPACT_MAX_WAIT_SECS
+}
+
+fn default_fresh_keep_ratio() -> f64 {
+    DEFAULT_FRESH_KEEP_RATIO
 }
 
 /// Validate a percentage/fraction threshold for auto-compaction.
@@ -501,6 +666,11 @@ impl Default for CodingConfig {
             first_token_timeout_retries: 6,
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
             compact_max_tokens: None,
+            compaction_strategy: CompactionStrategyMode::Precompute,
+            precompact_lead_tokens: DEFAULT_PRECOMPACT_LEAD_TOKENS,
+            precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
+            precompact_max_wait_secs: DEFAULT_PRECOMPACT_MAX_WAIT_SECS,
+            fresh_keep_ratio: DEFAULT_FRESH_KEEP_RATIO,
         }
     }
 }
@@ -525,13 +695,13 @@ impl Default for LoopConfig {
 /// `max_concurrent` and `max_rounds` are the LIVE knobs: `coding::parts` reads them via
 /// `subagent_runtime_knobs` and wires them into `TaskTool`.
 /// The tool's master ON/OFF is the env gate `JEIKCODE_SUBAGENT`
-/// (default ON, opt out with `JEIKCODE_SUBAGENT=0`) — NOT `enabled` here; `enabled`,
-/// `initial_turns`, and `max_turns` are vestigial from the retired `parallel_edit` dispatch
-/// path and are not currently consulted.
+/// (default OFF while experimental; opt in with `JEIKCODE_SUBAGENT=1`) — NOT `enabled`
+/// here; `enabled`, `initial_turns`, and `max_turns` are vestigial from the retired
+/// `parallel_edit` dispatch path and are not currently consulted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubAgentConfig {
-    /// Vestigial: the live master switch is the env gate `JEIKCODE_SUBAGENT` (default ON),
+    /// Vestigial: the live master switch is the env gate `JEIKCODE_SUBAGENT` (default OFF),
     /// not this field. Kept for config back-compat.
     pub enabled: bool,
     /// Vestigial (retired resilience path); not currently read.
@@ -610,6 +780,9 @@ pub struct Config {
     /// Network behavior shared by every outbound HTTP client.
     #[serde(default, skip_serializing)]
     pub network: NetworkConfig,
+    /// Outbound network & SSRF security policies (`[security.network]`).
+    #[serde(default, skip_serializing)]
+    pub security: SecurityConfig,
     /// When true, jeikcode polls for new releases every hour while running
     /// and stages any newer version it finds. The stage is applied on the
     /// next startup (see `self_update::apply_pending_upgrade`).
@@ -991,6 +1164,7 @@ impl Default for Config {
             datalog: Default::default(),
             notifications: Default::default(),
             network: Default::default(),
+            security: Default::default(),
             auto_update: false,
             auto_update_interval_mins: 30,
             update_manifest_url: None,
@@ -1855,6 +2029,50 @@ fn render_network_section(cfg: &NetworkConfig) -> String {
     out
 }
 
+fn render_security_section(cfg: &SecurityConfig) -> String {
+    let net = cfg.network.normalized();
+    let mut out = String::new();
+    out.push_str("\n# Outbound network & SSRF security policies (cloud metadata endpoints are always blocked).\n");
+    out.push_str("# Modes: strict | local | custom\n");
+    out.push_str("[security.network.web_fetch]\n");
+    out.push_str(&format!("mode = \"{}\"\n", net.web_fetch.mode.label()));
+    out.push_str(&format!(
+        "allow_loopback = {}\n",
+        net.web_fetch.allow_loopback
+    ));
+    out.push_str(&format!(
+        "allow_private = {}\n",
+        net.web_fetch.allow_private
+    ));
+    out.push_str(&format!(
+        "allow_link_local = {}\n",
+        net.web_fetch.allow_link_local
+    ));
+    out.push_str(&format!("allow_cgnat = {}\n", net.web_fetch.allow_cgnat));
+    out.push_str("\n[security.network.upstream_models]\n");
+    out.push_str(&format!(
+        "mode = \"{}\"\n",
+        net.upstream_models.mode.label()
+    ));
+    out.push_str(&format!(
+        "allow_loopback = {}\n",
+        net.upstream_models.allow_loopback
+    ));
+    out.push_str(&format!(
+        "allow_private = {}\n",
+        net.upstream_models.allow_private
+    ));
+    out.push_str(&format!(
+        "allow_link_local = {}\n",
+        net.upstream_models.allow_link_local
+    ));
+    out.push_str(&format!(
+        "allow_cgnat = {}\n",
+        net.upstream_models.allow_cgnat
+    ));
+    out
+}
+
 fn render_telemetry_section(cfg: &TelemetryConfig) -> String {
     if cfg.enabled.is_none() && cfg.endpoint.is_none() {
         return String::new();
@@ -2081,6 +2299,7 @@ impl Config {
         content.push_str(&render_datalog_section(&self.datalog));
         content.push_str(&render_notifications_section(&self.notifications));
         content.push_str(&render_network_section(&self.network));
+        content.push_str(&render_security_section(&self.security));
         content.push_str(&render_telemetry_section(&self.telemetry));
         content.push_str(&render_instructions_section());
         content.push_str(&render_hooks_json_section());
@@ -2750,6 +2969,7 @@ model = "missing-type"
             },
             notifications: NotificationConfig::default(),
             network: NetworkConfig::default(),
+            security: SecurityConfig::default(),
             auto_update: true,
             auto_update_interval_mins: 30,
             update_manifest_url: None,
@@ -2840,6 +3060,32 @@ model = "missing-type"
         let rendered = render_network_section(&NetworkConfig::default());
         assert!(rendered.contains("[network.proxy]"));
         assert!(rendered.contains("mode = \"follow_system\""));
+    }
+
+    #[test]
+    fn render_security_section_emits_and_round_trips_defaults() {
+        let rendered = render_security_section(&SecurityConfig::default());
+        assert!(rendered.contains("[security.network.web_fetch]"));
+        assert!(rendered.contains("mode = \"strict\""));
+        assert!(rendered.contains("[security.network.upstream_models]"));
+        assert!(rendered.contains("mode = \"local\""));
+
+        let mut cfg = Config::default();
+        cfg.security.network.web_fetch = crate::security::NetworkPolicyConfig {
+            mode: crate::security::NetworkSecurityMode::Custom,
+            allow_loopback: true,
+            allow_private: false,
+            allow_link_local: false,
+            allow_cgnat: true,
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "jeikcode_security_roundtrip_{}.toml",
+            std::process::id()
+        ));
+        cfg.save(&tmp).unwrap();
+        let reloaded = Config::load(&tmp).unwrap();
+        assert_eq!(reloaded.security, cfg.security);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
@@ -4075,6 +4321,63 @@ context_window = 131072
         assert_eq!(
             (k_edit.as_str(), d_edit.as_str()),
             ("newapi/GPT-4O", "GPT-4O")
+        );
+    }
+
+    #[test]
+    fn context_compaction_settings_clamp_and_toml_round_trip() {
+        let clamped = ContextCompactionSettings {
+            compaction_strategy: CompactionStrategyMode::Legacy,
+            compact_threshold: 0.50,
+            precompact_lead_tokens: 1_000_000,
+            precompact_max_threshold: 0.40,
+            precompact_max_wait_secs: 999,
+            fresh_keep_ratio: 0.48,
+        }
+        .normalized();
+        assert_eq!(clamped.compaction_strategy, CompactionStrategyMode::Legacy);
+        assert!((clamped.compact_threshold - 0.50).abs() < 1e-6);
+        assert_eq!(clamped.precompact_lead_tokens, MAX_PRECOMPACT_LEAD_TOKENS);
+        assert_eq!(
+            ContextCompactionSettings {
+                precompact_lead_tokens: 0,
+                ..Default::default()
+            }
+            .normalized()
+            .precompact_lead_tokens,
+            0
+        );
+        assert_eq!(
+            ContextCompactionSettings {
+                precompact_lead_tokens: 1,
+                ..Default::default()
+            }
+            .normalized()
+            .precompact_lead_tokens,
+            MIN_PRECOMPACT_LEAD_TOKENS
+        );
+        // max_threshold 不得低于 compact_threshold
+        assert!((clamped.precompact_max_threshold - 0.50).abs() < 1e-6);
+        assert_eq!(
+            clamped.precompact_max_wait_secs,
+            MAX_PRECOMPACT_MAX_WAIT_SECS
+        );
+        // fresh_keep_ratio 上限受 min(0.50, max(0.10, compact_threshold - 0.10)) 约束 = 0.40
+        assert!((clamped.fresh_keep_ratio - 0.40).abs() < 1e-6);
+
+        let mut cfg = Config::default();
+        cfg.coding.apply_context_compaction_settings(clamped);
+        let serialized = toml::to_string(&cfg).expect("serialize");
+        let parsed: Config = toml::from_str(&serialized).expect("deserialize");
+        assert_eq!(parsed.coding.context_compaction_settings(), clamped);
+
+        // 历史遗留 compact_max_tokens 兼容解析但不覆盖新 6 项契约。
+        let legacy: Config =
+            toml::from_str("[coding]\ncompact_max_tokens = 12345\n").expect("parse legacy");
+        assert_eq!(legacy.coding.compact_max_tokens, Some(12345));
+        assert_eq!(
+            legacy.coding.context_compaction_settings(),
+            ContextCompactionSettings::default()
         );
     }
 }

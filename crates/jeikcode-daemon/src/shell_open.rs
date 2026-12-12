@@ -245,6 +245,13 @@ mod imp {
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             let before_windows = list_explorer_windows();
+            if path.is_dir() {
+                // SHOpenFolderAndSelectItems 的零子项模式会选中目录本身，而非进入目录
+                open_path(path);
+                activate_explorer_for_dir(&before_windows, path);
+                return;
+            }
+
             let desktop = match SHGetDesktopFolder() {
                 Ok(desktop) => desktop,
                 Err(err) => {
@@ -257,11 +264,7 @@ mod imp {
                 }
             };
 
-            let dir = if path.is_dir() {
-                path
-            } else {
-                path.parent().unwrap_or(path)
-            };
+            let dir = path.parent().unwrap_or(path);
             let Some(dir_pidl) = parse_display_name(&desktop, dir) else {
                 tracing::warn!(
                     path = %dir.display(),
@@ -269,22 +272,6 @@ mod imp {
                 );
                 return;
             };
-
-            if path.is_dir() {
-                // cidl = 0 时直接打开 pidlFolder 指向的目录。
-                let result = SHOpenFolderAndSelectItems(dir_pidl, None, 0);
-                free_pidl(dir_pidl);
-                if let Err(err) = result {
-                    tracing::warn!(
-                        path = %path.display(),
-                        error = %err,
-                        "shell_open: SHOpenFolderAndSelectItems failed for directory"
-                    );
-                } else {
-                    activate_explorer_for_dir(&before_windows, dir);
-                }
-                return;
-            }
 
             let Some(file_pidl) = parse_display_name(&desktop, path) else {
                 free_pidl(dir_pidl);

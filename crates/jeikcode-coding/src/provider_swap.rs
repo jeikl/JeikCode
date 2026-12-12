@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use jeikcode_kernel::message::Message;
-use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ToolSignatureBypassMode};
+use jeikcode_kernel::provider::{
+    ChatOptions, LlmProvider, PinnedProviderSnapshot, ToolSignatureBypassMode,
+};
 use jeikcode_kernel::stream::{ProviderError, StreamEvent};
 use jeikcode_kernel::tool::ToolDef;
 
@@ -309,6 +311,36 @@ impl LlmProvider for SwappableProvider {
         self.apply_pending();
         let provider = self.current();
         provider.chat_stream(messages, tools, options).await
+    }
+
+    async fn chat_stream_pinned(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDef],
+        options: &ChatOptions,
+    ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+        // 严格只克隆当前已生效连接，绝不读取或消费 `self.pending` 切模型队列。
+        let provider = self.current();
+        provider.chat_stream_pinned(messages, tools, options).await
+    }
+
+    fn pinned_snapshot(&self) -> PinnedProviderSnapshot {
+        // 一次性读取当前生效模型、窗口、请求选项与作用域，绝不触碰 `self.pending`。
+        let current = self.current();
+        let model_name = self.model_name().to_string();
+        let chat_options = self
+            .chat_options
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        PinnedProviderSnapshot {
+            context_window: current.context_window(),
+            provider_scope: current.provider_scope(),
+            excludes_reasoning_history: current.excludes_reasoning_history(),
+            provider: Some(current),
+            model_name,
+            chat_options,
+        }
     }
 }
 

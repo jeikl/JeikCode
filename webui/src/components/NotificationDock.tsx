@@ -42,6 +42,13 @@ import { PermissionCard } from './PermissionCard';
 import { UserInputCard } from './UserInputCard';
 import { showToast } from './Toast';
 import {
+  clampCardDragOffset,
+  isDragIgnoredTarget,
+  type CardHeaderDragProps,
+  type DragOffset,
+  type DragRect,
+} from '../lib/cardDrag';
+import {
   PermissionRetiredError,
   permissionRetiredInfo,
   stillPendingApproval,
@@ -178,19 +185,44 @@ export function NotificationDock({
     }));
   }, [activeSession?.id, activeSession?.name, activeSession?.working_dir]);
 
-  // Draggable dock: the whole corner stack can be repositioned by dragging its grip.
-  const [dockOffset, setDockOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const dragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null);
+  // Draggable dock & center stage: both floating interactive cards can be moved
+  // cleanly within viewport bounds (double-click header resets position).
+  const [dockOffset, setDockOffset] = useState<DragOffset>({ x: 0, y: 0 });
+  const [dockDragging, setDockDragging] = useState(false);
+  const dragRef = useRef<{
+    startX: number;
+    startY: number;
+    base: DragOffset;
+    rect: DragRect | null;
+  } | null>(null);
+
+  function captureDragRect(el: HTMLElement | null): DragRect | null {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const r = el.getBoundingClientRect();
+    return {
+      left: r.left,
+      top: r.top,
+      right: r.right,
+      bottom: r.bottom,
+      width: r.width,
+      height: r.height,
+    };
+  }
+
   function onDragStart(e: PointerEvent) {
+    if (e.button !== 0 || isDragIgnoredTarget(e.target)) return;
     e.preventDefault();
+    const handleEl = e.currentTarget as HTMLElement;
+    const dockEl = handleEl.closest('.notify-dock') as HTMLElement | null;
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      baseX: dockOffset.x,
-      baseY: dockOffset.y,
+      base: dockOffset,
+      rect: captureDragRect(dockEl),
     };
+    setDockDragging(true);
     try {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      handleEl.setPointerCapture(e.pointerId);
     } catch {
       /* capture is best-effort */
     }
@@ -198,10 +230,85 @@ export function NotificationDock({
   function onDragMove(e: PointerEvent) {
     const d = dragRef.current;
     if (!d) return;
-    setDockOffset({ x: d.baseX + (e.clientX - d.startX), y: d.baseY + (e.clientY - d.startY) });
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (d.rect && typeof window !== 'undefined') {
+      setDockOffset(
+        clampCardDragOffset({
+          baseOffset: d.base,
+          deltaX: dx,
+          deltaY: dy,
+          cardRect: d.rect,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        }),
+      );
+      return;
+    }
+    setDockOffset({ x: d.base.x + dx, y: d.base.y + dy });
   }
   function onDragEnd(e: PointerEvent) {
+    if (!dragRef.current) return;
     dragRef.current = null;
+    setDockDragging(false);
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const [centerOffset, setCenterOffset] = useState<DragOffset>({ x: 0, y: 0 });
+  const [centerDragging, setCenterDragging] = useState(false);
+  const centerDragRef = useRef<{
+    startX: number;
+    startY: number;
+    base: DragOffset;
+    rect: DragRect | null;
+  } | null>(null);
+
+  function onCenterDragStart(e: PointerEvent) {
+    if (e.button !== 0 || isDragIgnoredTarget(e.target)) return;
+    e.preventDefault();
+    const headerEl = e.currentTarget as HTMLElement;
+    const cardEl = headerEl.closest('.modal-card') as HTMLElement | null;
+    centerDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      base: centerOffset,
+      rect: captureDragRect(cardEl),
+    };
+    setCenterDragging(true);
+    try {
+      headerEl.setPointerCapture(e.pointerId);
+    } catch {
+      /* capture is best-effort */
+    }
+  }
+  function onCenterDragMove(e: PointerEvent) {
+    const d = centerDragRef.current;
+    if (!d) return;
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (d.rect && typeof window !== 'undefined') {
+      setCenterOffset(
+        clampCardDragOffset({
+          baseOffset: d.base,
+          deltaX: dx,
+          deltaY: dy,
+          cardRect: d.rect,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        }),
+      );
+      return;
+    }
+    setCenterOffset({ x: d.base.x + dx, y: d.base.y + dy });
+  }
+  function onCenterDragEnd(e: PointerEvent) {
+    if (!centerDragRef.current) return;
+    centerDragRef.current = null;
+    setCenterDragging(false);
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {
@@ -734,6 +841,14 @@ export function NotificationDock({
   const currentCard = totalDockCards > 0 ? dockEntries[safeDockIndex] : null;
   const showDock = totalDockCards > 0 || toasts.length > 0;
 
+  useEffect(() => {
+    if (!activeCenterEntry) {
+      centerDragRef.current = null;
+      setCenterDragging(false);
+      setCenterOffset({ x: 0, y: 0 });
+    }
+  }, [activeCenterEntry == null]);
+
   // 追踪移动端审批卡片的清空与切换，确保新卡片默认处于折叠状态（Notification Capsule）
   const prevTotalCardsRef = useRef(totalCards);
   useEffect(() => {
@@ -817,6 +932,30 @@ export function NotificationDock({
     );
   }
 
+  const buildHeaderDrag = (isCenter: boolean): CardHeaderDragProps | undefined => {
+    if (isMobile) return undefined;
+    if (isCenter) {
+      return {
+        onPointerDown: onCenterDragStart,
+        onPointerMove: onCenterDragMove,
+        onPointerUp: onCenterDragEnd,
+        onPointerCancel: onCenterDragEnd,
+        onDblClick: () => setCenterOffset({ x: 0, y: 0 }),
+        dragging: centerDragging,
+        title: t('notify.drag'),
+      };
+    }
+    return {
+      onPointerDown: onDragStart,
+      onPointerMove: onDragMove,
+      onPointerUp: onDragEnd,
+      onPointerCancel: onDragEnd,
+      onDblClick: () => setDockOffset({ x: 0, y: 0 }),
+      dragging: dockDragging,
+      title: t('notify.drag'),
+    };
+  };
+
   // The one interactive card (permission / question), rendered in the dock OR the
   // centered stage. `isCenter` drops the session label (the centered card already sits
   // in front of the active session) and switches the card to its non-blocking stage.
@@ -826,6 +965,8 @@ export function NotificationDock({
   ) => {
     if (!entry) return null;
     const isCenter = mode === 'center';
+    const headerDrag = buildHeaderDrag(isCenter);
+    const dragOffset = isCenter && !isMobile ? centerOffset : undefined;
     if (entry.kind === 'permission') {
       return (
         <section class="notify-item" key={entry.card.key}>
@@ -833,14 +974,19 @@ export function NotificationDock({
             <button
               type="button"
               class="notify-session"
+              title={labelFor(entry.card.sessionId)}
               onClick={() => onFocusSession(entry.card.sessionId)}
             >
-              {labelFor(entry.card.sessionId)}
+              <span class="notify-session-dot" aria-hidden="true" />
+              <span class="notify-session-name">{labelFor(entry.card.sessionId)}</span>
+              <span class="notify-session-arrow" aria-hidden="true">↗</span>
             </button>
           )}
           <PermissionCard
             dock={!isCenter}
             center={isCenter}
+            headerDrag={headerDrag}
+            dragOffset={dragOffset}
             req={{
               session_id: entry.card.sessionId,
               approval_id: entry.card.approval_id,
@@ -920,9 +1066,12 @@ export function NotificationDock({
           <button
             type="button"
             class="notify-session"
+            title={labelFor(entry.card.sessionId)}
             onClick={() => onFocusSession(entry.card.sessionId)}
           >
-            {labelFor(entry.card.sessionId)}
+            <span class="notify-session-dot" aria-hidden="true" />
+            <span class="notify-session-name">{labelFor(entry.card.sessionId)}</span>
+            <span class="notify-session-arrow" aria-hidden="true">↗</span>
           </button>
         )}
         <UserInputCard
@@ -930,6 +1079,8 @@ export function NotificationDock({
           sessionId={entry.card.sessionId}
           dock={!isCenter}
           center={isCenter}
+          headerDrag={headerDrag}
+          dragOffset={dragOffset}
           req={entry.card.req}
           onDone={() => {
             dismissCardLocally(
@@ -971,7 +1122,7 @@ export function NotificationDock({
     <div
       class={`notify-dock ${isMobile && mobileExpanded ? 'mobile-dock-expanded' : ''}`}
       aria-live="polite"
-      style={{ transform: `translate(${dockOffset.x}px, ${dockOffset.y}px)` }}
+      style={isMobile ? undefined : { transform: `translate(${dockOffset.x}px, ${dockOffset.y}px)` }}
     >
       <div
         class="notify-drag-handle"

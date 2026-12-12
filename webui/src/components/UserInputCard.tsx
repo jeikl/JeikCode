@@ -47,6 +47,7 @@ import { AttachmentTray } from './chat/AttachmentTray';
 import { convertPastedImages, pasteText } from './userInputImages';
 import { showToast } from './Toast';
 import { isUserInputBatch, UserInputAnswer, UserInputQuestion, UserInputRequestEvent, UserInputResponseBody } from '../api';
+import type { CardHeaderDragProps, DragOffset } from '../lib/cardDrag';
 import { useT } from '../settings';
 
 interface UserInputCardProps {
@@ -58,6 +59,10 @@ interface UserInputCardProps {
   dock?: boolean;
   /** Non-blocking centered stage (foreground active session). */
   center?: boolean;
+  /** Optional header pointer-drag handlers (desktop/non-mobile floating stage). */
+  headerDrag?: CardHeaderDragProps;
+  /** Center-stage drag offset applied to `.modal-card`. */
+  dragOffset?: DragOffset;
 }
 
 type AnswerState = UserInputAnswerState;
@@ -560,6 +565,8 @@ function CardShell({
   onClose,
   dock,
   center,
+  headerDrag,
+  dragOffset,
 }: {
   cardRef?: RefObject<HTMLDivElement>;
   title: string;
@@ -569,11 +576,41 @@ function CardShell({
   onClose: () => void;
   dock?: boolean;
   center?: boolean;
+  headerDrag?: CardHeaderDragProps;
+  dragOffset?: DragOffset;
 }) {
   const t = useT();
+  const centerTransform =
+    center && dragOffset && (dragOffset.x !== 0 || dragOffset.y !== 0)
+      ? { transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` }
+      : undefined;
+  const headerClass =
+    'modal-header permission-header' +
+    (headerDrag ? ' is-draggable' : '') +
+    (headerDrag?.dragging ? ' is-dragging' : '');
   const card = (
-      <div class="modal-card permission-card" ref={cardRef} data-user-input-card="true">
-        <div class="modal-header permission-header">
+      <div class="modal-card permission-card" ref={cardRef} data-user-input-card="true" style={centerTransform}>
+        <div
+          class={headerClass}
+          title={headerDrag?.title}
+          onPointerDown={headerDrag?.onPointerDown}
+          onPointerMove={headerDrag?.onPointerMove}
+          onPointerUp={headerDrag?.onPointerUp}
+          onPointerCancel={headerDrag?.onPointerCancel}
+          onDblClick={headerDrag?.onDblClick}
+        >
+          {headerDrag && (
+            <span class="card-drag-grip" aria-hidden="true">
+              <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                <circle cx="2.5" cy="2.5" r="1.25" />
+                <circle cx="7.5" cy="2.5" r="1.25" />
+                <circle cx="2.5" cy="7" r="1.25" />
+                <circle cx="7.5" cy="7" r="1.25" />
+                <circle cx="2.5" cy="11.5" r="1.25" />
+                <circle cx="7.5" cy="11.5" r="1.25" />
+              </svg>
+            </span>
+          )}
           <span class="permission-logo" aria-hidden="true">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
               <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" />
@@ -613,7 +650,16 @@ function CardShell({
   );
 }
 
-function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+function SingleCard({
+  req,
+  sessionId,
+  onDone,
+  submitAnswer,
+  dock,
+  center,
+  headerDrag,
+  dragOffset,
+}: UserInputCardProps) {
   const t = useT();
   const cardRef = useRef<HTMLDivElement>(null);
   const doneRef = useRef(false);
@@ -700,6 +746,8 @@ function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: User
       title={q.header}
       dock={dock}
       center={center}
+      headerDrag={headerDrag}
+      dragOffset={dragOffset}
       closing={loading}
       onClose={() => void skip()}
       footer={
@@ -737,7 +785,16 @@ function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: User
   );
 }
 
-function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+function BatchCard({
+  req,
+  sessionId,
+  onDone,
+  submitAnswer,
+  dock,
+  center,
+  headerDrag,
+  dragOffset,
+}: UserInputCardProps) {
   const t = useT();
   const qs = req.questions as UserInputQuestion[];
   const cardRef = useRef<HTMLDivElement>(null);
@@ -898,6 +955,8 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
       title={`${q.header} (${step + 1}/${qs.length})`}
       dock={dock}
       center={center}
+      headerDrag={headerDrag}
+      dragOffset={dragOffset}
       closing={loading}
       onClose={() => void skipAll()}
       footer={
@@ -961,9 +1020,40 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
   );
 }
 
-export function UserInputCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+export function UserInputCard({
+  req,
+  sessionId,
+  onDone,
+  submitAnswer,
+  dock,
+  center,
+  headerDrag,
+  dragOffset,
+}: UserInputCardProps) {
   const isBatch = isUserInputBatch(req);
   return isBatch
-    ? <BatchCard req={req} sessionId={sessionId} onDone={onDone} submitAnswer={submitAnswer} dock={dock} center={center} />
-    : <SingleCard req={req} sessionId={sessionId} onDone={onDone} submitAnswer={submitAnswer} dock={dock} center={center} />;
+    ? (
+      <BatchCard
+        req={req}
+        sessionId={sessionId}
+        onDone={onDone}
+        submitAnswer={submitAnswer}
+        dock={dock}
+        center={center}
+        headerDrag={headerDrag}
+        dragOffset={dragOffset}
+      />
+    )
+    : (
+      <SingleCard
+        req={req}
+        sessionId={sessionId}
+        onDone={onDone}
+        submitAnswer={submitAnswer}
+        dock={dock}
+        center={center}
+        headerDrag={headerDrag}
+        dragOffset={dragOffset}
+      />
+    );
 }
