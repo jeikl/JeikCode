@@ -293,6 +293,8 @@ pub struct CodingAgentConfig {
     /// no_fold_tools`). Their results reach the model verbatim regardless of
     /// size, like the intrinsic `never_truncate_result()` contract.
     pub tool_output_no_fold_tools: Vec<String>,
+    /// Outbound HTTP policy override for provider adapters (used by probe DNS pinning & redirect control).
+    pub http_policy: jeikcode_capabilities::http_pool::ProviderHttpPolicy,
 }
 
 /// Host-resolved inputs shared by CLI and daemon runtime construction.
@@ -370,6 +372,8 @@ pub struct CodingRuntimeConfig {
     /// When provided and `mcp == true`, the runtime reuses this pre-connected
     /// registry directly rather than spawning fresh MCP client child processes.
     pub shared_mcp_registry: Option<Arc<jeikcode_capabilities::mcp::McpRegistry>>,
+    /// Outbound HTTP policy override for provider adapters (used by probe DNS pinning & redirect control).
+    pub http_policy: jeikcode_capabilities::http_pool::ProviderHttpPolicy,
 }
 
 impl CodingRuntimeConfig {
@@ -481,6 +485,7 @@ impl CodingRuntimeConfig {
             .and_then(|v| v.trim().parse::<usize>().ok()),
             tool_output_no_fold_tools: config.tools.tool_output.no_fold_tools.clone(),
             shared_mcp_registry: None,
+            http_policy: Default::default(),
         }
     }
 
@@ -538,6 +543,7 @@ impl CodingRuntimeConfig {
         config.tool_output_max_bytes = self.tool_output_max_bytes;
         config.tool_output_terminal_max_bytes = self.tool_output_terminal_max_bytes;
         config.tool_output_no_fold_tools = self.tool_output_no_fold_tools.clone();
+        config.http_policy = self.http_policy.clone();
         config
     }
 }
@@ -948,6 +954,7 @@ impl CodingAgentConfig {
             tool_output_max_bytes: None,
             tool_output_terminal_max_bytes: None,
             tool_output_no_fold_tools: Vec::new(),
+            http_policy: Default::default(),
         }
     }
 }

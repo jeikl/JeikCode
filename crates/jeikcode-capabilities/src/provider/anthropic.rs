@@ -110,6 +110,8 @@ pub struct AnthropicConfig {
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
+    pub http_policy: crate::http_pool::ProviderHttpPolicy,
 }
 
 impl AnthropicConfig {
@@ -143,6 +145,7 @@ impl AnthropicConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            http_policy: Default::default(),
         }
     }
 }
@@ -189,11 +192,12 @@ impl AnthropicProvider {
         let policy = Self::resolve_policy(&cfg);
         let url = messages_endpoint_url(&cfg.base_url);
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             cfg.connect_timeout,
             cfg.skip_tls_verify,
             cfg.user_agent.clone(),
             initial_tls12,
+            cfg.http_policy.clone(),
         )?);
         Ok(Self {
             cfg,
