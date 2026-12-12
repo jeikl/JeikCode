@@ -2314,13 +2314,14 @@ mod tests {
 
         // Verify cross-crate prompt files consistency when available
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let rules_path = manifest_dir.join("../jeikcode-coding/assets/prompts/System Rules.md");
-        if rules_path.exists() {
-            let rules_content = std::fs::read_to_string(&rules_path).unwrap();
+        let explore_path =
+            manifest_dir.join("../jeikcode-coding/assets/prompts/Explore Strategy.md");
+        if explore_path.exists() {
+            let explore_content = std::fs::read_to_string(&explore_path).unwrap();
             assert!(
-                rules_content.contains(".gitignore")
-                    && rules_content.contains("specify that target directory or file explicitly"),
-                "System Rules.md must declare default search filtering & explicit path policy"
+                explore_content.contains(".gitignore")
+                    && explore_content.contains("specify that target directory or file explicitly"),
+                "Explore Strategy.md must declare default search filtering & explicit path policy"
             );
         }
 
