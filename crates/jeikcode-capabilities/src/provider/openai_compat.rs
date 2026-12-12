@@ -111,10 +111,12 @@ pub struct OpenAiCompatConfig {
     pub max_tokens_field: Option<String>,
     /// 工具参数 Schema 投影方言覆盖。
     pub tool_schema_sanitizer: Option<String>,
-    /// 通用自定义 HTTP Header。
+    /// 通用自定义 Header。
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
+    pub http_policy: crate::http_pool::ProviderHttpPolicy,
 }
 
 /// Canonical native-stack heuristic for whether a model name looks vision-capable.
@@ -181,6 +183,7 @@ impl OpenAiCompatConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            http_policy: Default::default(),
         }
     }
 }
@@ -230,11 +233,12 @@ impl OpenAiCompatProvider {
         let user_agent = cfg.user_agent.clone();
         let url = super::append_endpoint_path_idempotent(&cfg.base_url, "/chat/completions");
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             connect_timeout,
             skip_tls_verify,
             user_agent,
             initial_tls12,
+            cfg.http_policy.clone(),
         )?);
         Ok(Self {
             cfg,
@@ -283,11 +287,30 @@ pub(crate) fn shared_provider_http_client(
     force_tls12: bool,
     force_rebuild: bool,
 ) -> Result<reqwest::Client, ProviderError> {
-    let spec = crate::http_pool::HttpClientSpec::provider(
+    shared_provider_http_client_with_policy(
         connect_timeout,
         skip_tls_verify,
         user_agent,
         force_tls12,
+        force_rebuild,
+        &crate::http_pool::ProviderHttpPolicy::default(),
+    )
+}
+
+pub(crate) fn shared_provider_http_client_with_policy(
+    connect_timeout: std::time::Duration,
+    skip_tls_verify: bool,
+    user_agent: Option<String>,
+    force_tls12: bool,
+    force_rebuild: bool,
+    policy: &crate::http_pool::ProviderHttpPolicy,
+) -> Result<reqwest::Client, ProviderError> {
+    let spec = crate::http_pool::HttpClientSpec::provider_with_policy(
+        connect_timeout,
+        skip_tls_verify,
+        user_agent,
+        force_tls12,
+        policy,
     );
     let res = if force_rebuild {
         crate::http_pool::rebuild_shared_http_client(&spec)
@@ -327,28 +350,47 @@ impl SwappableClient {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_shared(
         connect_timeout: std::time::Duration,
         skip_tls_verify: bool,
         user_agent: Option<String>,
         initial_tls12: bool,
     ) -> Result<Self, ProviderError> {
-        let initial = shared_provider_http_client(
+        Self::new_shared_with_policy(
+            connect_timeout,
+            skip_tls_verify,
+            user_agent,
+            initial_tls12,
+            crate::http_pool::ProviderHttpPolicy::default(),
+        )
+    }
+
+    pub(crate) fn new_shared_with_policy(
+        connect_timeout: std::time::Duration,
+        skip_tls_verify: bool,
+        user_agent: Option<String>,
+        initial_tls12: bool,
+        policy: crate::http_pool::ProviderHttpPolicy,
+    ) -> Result<Self, ProviderError> {
+        let initial = shared_provider_http_client_with_policy(
             connect_timeout,
             skip_tls_verify,
             user_agent.clone(),
             initial_tls12,
             false,
+            &policy,
         )?;
         Ok(Self {
             current: std::sync::RwLock::new(initial),
             build: Box::new(move |tls12: bool, force_rebuild: bool| {
-                shared_provider_http_client(
+                shared_provider_http_client_with_policy(
                     connect_timeout,
                     skip_tls_verify,
                     user_agent.clone(),
                     tls12,
                     force_rebuild,
+                    &policy,
                 )
             }),
         })

@@ -67,6 +67,8 @@ pub struct GeminiConfig {
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
+    pub http_policy: crate::http_pool::ProviderHttpPolicy,
 }
 
 impl GeminiConfig {
@@ -98,6 +100,7 @@ impl GeminiConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            http_policy: Default::default(),
         }
     }
 }
@@ -129,11 +132,12 @@ impl GeminiProvider {
         let user_agent = cfg.user_agent.clone();
         let url = stream_endpoint_url(&cfg.base_url, &cfg.model);
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             connect_timeout,
             skip_tls_verify,
             user_agent,
             initial_tls12,
+            cfg.http_policy.clone(),
         )?);
         let initial_bypass = default_tool_signature_bypass_mode(&cfg.model);
         Ok(Self {

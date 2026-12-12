@@ -1025,6 +1025,7 @@ pub(crate) fn chat_runtime_config(
         .and_then(|v| v.trim().parse::<usize>().ok()),
         tool_output_no_fold_tools: config.tools.tool_output.no_fold_tools.clone(),
         shared_mcp_registry: None,
+        http_policy: Default::default(),
     }
 }
 

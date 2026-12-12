@@ -20,6 +20,22 @@ const DEFAULT_USER_AGENT: &str = "jeikcode";
 const SHARED_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
 const MAX_CACHED_CLIENTS: usize = 64;
 
+/// Outbound HTTP transport policy override for provider adapters (e.g. probe DNS pinning & no redirects).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderHttpPolicy {
+    pub follow_redirects: bool,
+    pub dns_pin: Option<(String, Vec<SocketAddr>)>,
+}
+
+impl Default for ProviderHttpPolicy {
+    fn default() -> Self {
+        Self {
+            follow_redirects: true,
+            dns_pin: None,
+        }
+    }
+}
+
 /// Configuration key determining when two outbound callers may share one `reqwest::Client` pool.
 #[derive(Debug, Clone)]
 pub struct HttpClientSpec {
@@ -59,6 +75,23 @@ impl HttpClientSpec {
         user_agent: Option<String>,
         force_tls12: bool,
     ) -> Self {
+        Self::provider_with_policy(
+            connect_timeout,
+            skip_tls_verify,
+            user_agent,
+            force_tls12,
+            &ProviderHttpPolicy::default(),
+        )
+    }
+
+    /// Streaming LLM provider client specification with explicit redirect and DNS pinning policy.
+    pub fn provider_with_policy(
+        connect_timeout: Duration,
+        skip_tls_verify: bool,
+        user_agent: Option<String>,
+        force_tls12: bool,
+        policy: &ProviderHttpPolicy,
+    ) -> Self {
         Self {
             connect_timeout,
             request_timeout: None,
@@ -66,8 +99,8 @@ impl HttpClientSpec {
             skip_tls_verify,
             force_tls12,
             user_agent,
-            follow_redirects: true,
-            dns_pin: None,
+            follow_redirects: policy.follow_redirects,
+            dns_pin: policy.dns_pin.clone(),
         }
     }
 }

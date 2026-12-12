@@ -122,6 +122,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 rc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
                 rc.extra_headers = cfg.compat.extra_headers.clone();
                 rc.extra_body = cfg.compat.extra_body.clone();
+                rc.http_policy = cfg.http_policy.clone();
                 if let Some(authenticator) = &self.authenticator {
                     rc.request_signer = authenticator.request_signer(&cfg.base_url)?;
                 }
@@ -164,6 +165,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 ac.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
                 ac.extra_headers = cfg.compat.extra_headers.clone();
                 ac.extra_body = cfg.compat.extra_body.clone();
+                ac.http_policy = cfg.http_policy.clone();
                 Arc::new(
                     AnthropicProvider::new(ac)
                         .map_err(|e| ProviderBuildError::Adapter(e.message))?,
@@ -195,6 +197,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 gc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
                 gc.extra_headers = cfg.compat.extra_headers.clone();
                 gc.extra_body = cfg.compat.extra_body.clone();
+                gc.http_policy = cfg.http_policy.clone();
                 Arc::new(
                     GeminiProvider::new(gc).map_err(|e| ProviderBuildError::Adapter(e.message))?,
                 )
@@ -230,6 +233,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 pc.tool_schema_sanitizer = cfg.compat.tool_schema_sanitizer.clone();
                 pc.extra_headers = cfg.compat.extra_headers.clone();
                 pc.extra_body = cfg.compat.extra_body.clone();
+                pc.http_policy = cfg.http_policy.clone();
                 if let Some(authenticator) = &self.authenticator {
                     pc.request_signer = authenticator.request_signer(&cfg.base_url)?;
                 }
