@@ -785,6 +785,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': '每次詢問',
   'settings.startupTitle': '啟動與視窗',
   'settings.autostartLabel': '開機自啟',
+  'settings.autostartErrorPrefix': '開機自啟套用失敗：',
   'settings.hideTaskbarIconLabel': '隱藏工作列圖示',
   'settings.shortcutTitle': '全域快捷鍵',
   'settings.shortcutRecord': '點擊錄製快捷鍵',

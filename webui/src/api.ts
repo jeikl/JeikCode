@@ -2535,6 +2535,7 @@ export interface DesktopSettings {
   github_coauthor?: boolean;
   runtime_model_switch?: boolean;
   autostart?: boolean;
+  autostart_error?: string;
   hide_taskbar_icon?: boolean;
   /** Host platform exposes a taskbar that can be hidden (Windows/Linux). */
   hide_taskbar_icon_supported?: boolean;

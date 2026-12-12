@@ -785,6 +785,7 @@ export const ar: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': 'السؤال في كل مرة',
   'settings.startupTitle': 'بدء التشغيل والنافذة',
   'settings.autostartLabel': 'التشغيل عند تسجيل الدخول',
+  'settings.autostartErrorPrefix': 'فشل تطبيق التشغيل التلقائي: ',
   'settings.hideTaskbarIconLabel': 'إخفاء أيقونة شريط المهام',
   'settings.shortcutTitle': 'الاختصار العام',
   'settings.shortcutRecord': 'انقر لتسجيل اختصار',

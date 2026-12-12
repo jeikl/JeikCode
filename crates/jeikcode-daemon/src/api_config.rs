@@ -1903,6 +1903,9 @@ pub struct DesktopSettingsPayload {
     /// 开机自启（静默到托盘，不闪窗口）。
     #[serde(default)]
     pub autostart: bool,
+    /// 最近一次桌面端应用开机自启失败的错误信息（由桌面宿主写入、API 透传给系统设置界面）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart_error: Option<String>,
     /// 隐藏任务栏图标。
     #[serde(default)]
     pub hide_taskbar_icon: bool,
@@ -1925,6 +1928,7 @@ impl Default for DesktopSettingsPayload {
             github_coauthor: default_github_coauthor(),
             runtime_model_switch: false,
             autostart: false,
+            autostart_error: None,
             hide_taskbar_icon: false,
             hide_taskbar_icon_supported: hide_taskbar_icon_supported(),
             toggle_shortcut: default_toggle_shortcut(),
@@ -1994,6 +1998,10 @@ pub(crate) fn normalize_desktop_settings(
         default_process_display_mode()
     };
     payload.toggle_shortcut = payload.toggle_shortcut.trim().to_string();
+    payload.autostart_error = payload
+        .autostart_error
+        .map(|err| err.trim().to_string())
+        .filter(|err| !err.is_empty());
     payload
 }
 
@@ -2070,6 +2078,12 @@ fn desktop_settings_from_object(
             .get("autostart")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        autostart_error: root
+            .get("autostart_error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         hide_taskbar_icon: root
             .get("hide_taskbar_icon")
             .and_then(serde_json::Value::as_bool)
@@ -2131,6 +2145,7 @@ pub(crate) fn merge_desktop_settings_at(
     }
     if let Some(enabled) = update.autostart {
         current.autostart = enabled;
+        current.autostart_error = None;
     }
     if let Some(enabled) = update.hide_taskbar_icon {
         current.hide_taskbar_icon = enabled;
@@ -2139,6 +2154,9 @@ pub(crate) fn merge_desktop_settings_at(
         current.toggle_shortcut = shortcut.clone();
     }
     let normalized = normalize_desktop_settings(current);
+    if update.autostart.is_some() {
+        root.remove("autostart_error");
+    }
     root.insert(
         "close_action".to_string(),
         serde_json::Value::String(normalized.close_action.clone()),
@@ -2986,6 +3004,45 @@ mod tests {
         assert_eq!(cleared.toggle_shortcut, "");
         let reloaded = super::load_desktop_settings_payload_at(&path);
         assert_eq!(reloaded.toggle_shortcut, "");
+    }
+
+    #[test]
+    fn desktop_settings_autostart_error_round_trip_and_clears_on_toggle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"autostart":true,"autostart_error":"Elevated autostart task requires running JeikCode as Administrator to disable"}"#,
+        )
+        .unwrap();
+        let loaded = super::load_desktop_settings_payload_at(&path);
+        assert_eq!(
+            loaded.autostart_error.as_deref(),
+            Some("Elevated autostart task requires running JeikCode as Administrator to disable")
+        );
+
+        // Saving an unrelated setting preserves autostart_error written by the desktop host.
+        let preserved = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                close_action: Some("tray".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(preserved.autostart_error, loaded.autostart_error);
+
+        // Toggling autostart clears any stale error so the host can report the new attempt cleanly.
+        let cleared = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                autostart: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(cleared.autostart_error.is_none());
+        assert!(super::load_desktop_settings_payload_at(&path)
+            .autostart_error
+            .is_none());
     }
 
     #[test]

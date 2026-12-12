@@ -670,6 +670,7 @@ export const vi: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': 'Luôn hỏi',
   'settings.startupTitle': 'Khởi động & Cửa sổ',
   'settings.autostartLabel': 'Tự khởi động khi đăng nhập',
+  'settings.autostartErrorPrefix': 'Áp dụng tự khởi động thất bại: ',
   'settings.hideTaskbarIconLabel': 'Ẩn biểu tượng thanh tác vụ',
   'settings.shortcutTitle': 'Phím tắt toàn cục',
   'settings.shortcutRecord': 'Nhấp để ghi phím tắt',

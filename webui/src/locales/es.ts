@@ -785,6 +785,7 @@ export const es: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': 'Preguntar siempre',
   'settings.startupTitle': 'Inicio y ventana',
   'settings.autostartLabel': 'Iniciar al iniciar sesión',
+  'settings.autostartErrorPrefix': 'Error al aplicar el inicio automático: ',
   'settings.hideTaskbarIconLabel': 'Ocultar icono de la barra de tareas',
   'settings.shortcutTitle': 'Atajo global',
   'settings.shortcutRecord': 'Haz clic para grabar un atajo',

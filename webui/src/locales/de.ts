@@ -785,6 +785,7 @@ export const de: Record<keyof typeof en, string> = {
   'settings.closeActionAsk': 'Immer fragen',
   'settings.startupTitle': 'Start & Fenster',
   'settings.autostartLabel': 'Bei Anmeldung starten',
+  'settings.autostartErrorPrefix': 'Autostart konnte nicht übernommen werden: ',
   'settings.hideTaskbarIconLabel': 'Taskleistensymbol ausblenden',
   'settings.shortcutTitle': 'Globales Tastenkürzel',
   'settings.shortcutRecord': 'Zum Aufzeichnen klicken',

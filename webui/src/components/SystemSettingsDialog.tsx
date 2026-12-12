@@ -88,6 +88,8 @@ export function SystemSettingsDialog({
   const [githubCoauthor, setGithubCoauthor] = useState(true);
   const [runtimeModelSwitch, setRuntimeModelSwitch] = useState(false);
   const [autostart, setAutostart] = useState(false);
+  const savedAutostartRef = useRef(false);
+  const [autostartError, setAutostartError] = useState<string | null>(null);
   const [hideTaskbarIcon, setHideTaskbarIcon] = useState(false);
   const [hideTaskbarIconSupported, setHideTaskbarIconSupported] = useState(true);
   const [toggleShortcut, setToggleShortcut] = useState('Ctrl+Alt+J');
@@ -233,7 +235,11 @@ export function SystemSettingsDialog({
           if (nextProcessMode) setProcessDisplayMode(nextProcessMode);
           if (typeof res.github_coauthor === 'boolean') setGithubCoauthor(res.github_coauthor);
           if (typeof res.runtime_model_switch === 'boolean') setRuntimeModelSwitch(res.runtime_model_switch);
-          if (typeof res.autostart === 'boolean') setAutostart(res.autostart);
+          if (typeof res.autostart === 'boolean') {
+            savedAutostartRef.current = res.autostart;
+            setAutostart(res.autostart);
+          }
+          setAutostartError(typeof res.autostart_error === 'string' && res.autostart_error.trim() ? res.autostart_error.trim() : null);
           if (typeof res.hide_taskbar_icon === 'boolean') setHideTaskbarIcon(res.hide_taskbar_icon);
           if (typeof res.hide_taskbar_icon_supported === 'boolean') {
             setHideTaskbarIconSupported(res.hide_taskbar_icon_supported);
@@ -334,6 +340,7 @@ export function SystemSettingsDialog({
     setSaving(true);
     setSavedSuccess(false);
     setSaveError(null);
+    const autostartChanged = savedAutostartRef.current !== autostart;
     try {
       const saved = await postDesktopSettings({
         close_action: closeAction,
@@ -346,6 +353,38 @@ export function SystemSettingsDialog({
         hide_taskbar_icon: hideTaskbarIcon,
         toggle_shortcut: toggleShortcut,
       });
+      if (saved) {
+        if (typeof saved.autostart === 'boolean') {
+          savedAutostartRef.current = saved.autostart;
+          setAutostart(saved.autostart);
+        }
+        setAutostartError(
+          typeof saved.autostart_error === 'string' && saved.autostart_error.trim()
+            ? saved.autostart_error.trim()
+            : null,
+        );
+      } else {
+        savedAutostartRef.current = autostart;
+        setAutostartError(null);
+      }
+      if (autostartChanged) {
+        // 桌面宿主约每 1 秒轮询一次配置文件并执行 schtasks；延后复核一次以捕获后台执行失败与自动回滚。
+        window.setTimeout(() => {
+          getDesktopSettings()
+            .then((latest) => {
+              if (typeof latest.autostart === 'boolean') {
+                savedAutostartRef.current = latest.autostart;
+                setAutostart(latest.autostart);
+              }
+              setAutostartError(
+                typeof latest.autostart_error === 'string' && latest.autostart_error.trim()
+                  ? latest.autostart_error.trim()
+                  : null,
+              );
+            })
+            .catch(() => {});
+        }, 1400);
+      }
       if (networkSecurityDirty) {
         const savedNet = await postNetworkSecurity(networkSecurity);
         setNetworkSecurity(savedNet);
@@ -410,7 +449,17 @@ export function SystemSettingsDialog({
       if (typeof settings.runtime_model_switch === 'boolean') {
         setRuntimeModelSwitch(settings.runtime_model_switch);
       }
-      if (typeof settings.autostart === 'boolean') setAutostart(settings.autostart);
+      if (typeof settings.autostart === 'boolean') {
+        savedAutostartRef.current = settings.autostart;
+        setAutostart(settings.autostart);
+      }
+      if ('autostart_error' in settings) {
+        setAutostartError(
+          typeof settings.autostart_error === 'string' && settings.autostart_error.trim()
+            ? settings.autostart_error.trim()
+            : null,
+        );
+      }
       if (typeof settings.hide_taskbar_icon === 'boolean') setHideTaskbarIcon(settings.hide_taskbar_icon);
       if (typeof settings.hide_taskbar_icon_supported === 'boolean') {
         setHideTaskbarIconSupported(settings.hide_taskbar_icon_supported);
@@ -595,6 +644,11 @@ export function SystemSettingsDialog({
                   <div class="ds-setting-row">
                     <div class="ds-setting-info">
                       <span class="ds-setting-title">{t('settings.autostartLabel')}</span>
+                      {autostartError && (
+                        <span class="ds-setting-desc ds-save-error">
+                          {t('settings.autostartErrorPrefix')}{autostartError}
+                        </span>
+                      )}
                     </div>
                     <div class="ds-setting-control">
                       <label class="ds-switch">
