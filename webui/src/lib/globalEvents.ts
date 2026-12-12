@@ -8,7 +8,12 @@
  * 刷新后仍以同一份缓存恢复，与后端保持最终一致（对齐编辑/删除/回溯那套
  * “增量 + 回写缓存 + 刷新不丢”的既有语义）。
  */
-import { invalidateCapabilitiesCache, invalidateConfigCache, type GlobalWireEvent } from '../api.ts';
+import {
+  invalidateBootstrapCache,
+  invalidateCapabilitiesCache,
+  invalidateConfigCache,
+  type GlobalWireEvent,
+} from '../api.ts';
 
 export type GlobalEventListener = (event: GlobalWireEvent) => void;
 
@@ -25,6 +30,7 @@ export function onGlobalEvent(listener: GlobalEventListener): () => void {
 /** 分发一条事件。单个订阅者抛错不得影响其他订阅者与连接存活。 */
 export function emitGlobalEvent(event: GlobalWireEvent): void {
   if (event.type === 'config_reloaded') {
+    invalidateBootstrapCache();
     invalidateConfigCache();
     invalidateCapabilitiesCache();
     try {
@@ -57,6 +63,7 @@ export function emitGlobalEvent(event: GlobalWireEvent): void {
     } catch {}
   }
   if (event.type === 'mode_global') {
+    invalidateBootstrapCache();
     try {
       window.dispatchEvent(
         new CustomEvent('jeikcode:mode_global_changed', {
@@ -66,6 +73,7 @@ export function emitGlobalEvent(event: GlobalWireEvent): void {
     } catch {}
   }
   if (event.type === 'desktop_settings') {
+    invalidateBootstrapCache();
     try {
       window.dispatchEvent(
         new CustomEvent('jeikcode:desktop_settings_changed', {
@@ -75,6 +83,7 @@ export function emitGlobalEvent(event: GlobalWireEvent): void {
     } catch {}
   }
   if (event.type === 'context_settings') {
+    invalidateBootstrapCache();
     try {
       window.dispatchEvent(
         new CustomEvent('jeikcode:context_settings_changed', {

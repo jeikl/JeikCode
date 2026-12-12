@@ -316,6 +316,7 @@ export function SystemSettingsDialog({
     key: 'allow_loopback' | 'allow_private' | 'allow_link_local' | 'allow_cgnat',
     checked: boolean,
   ) {
+    networkSecurityDirtyRef.current = true;
     setNetworkSecurityDirty(true);
     setNetworkSecurity((prev) => ({
       ...prev,

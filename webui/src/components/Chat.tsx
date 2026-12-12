@@ -2271,17 +2271,12 @@ export function Chat({
     Record<string, SessionRequestParams>
   >({});
   const requestParamsLoadSeqRef = useRef(0);
-  const rememberSessionRequestParams = useCallback(
-    (sid: string | null, params: Record<string, SessionRequestParams>) => {
-      if (!sid) return;
-      sessionRequestParamsBySessionRef.current.set(sid, params);
-      if (activeIdRef.current === sid) setSessionRequestParams(params);
-    },
-    [],
-  );
   const updateSessionRequestParams = useCallback(
     (sid: string | null, provider: string, params: SessionRequestParams) => {
       if (!sid) return;
+      if (activeIdRef.current === sid) {
+        requestParamsLoadSeqRef.current += 1;
+      }
       const current = sessionRequestParamsBySessionRef.current.get(sid) ?? {};
       const next = { ...current, [provider]: params };
       sessionRequestParamsBySessionRef.current.set(sid, next);
@@ -2290,32 +2285,35 @@ export function Chat({
     [],
   );
 
-  const refreshSessionRequestParams = useCallback(() => {
-    const sid = activeIdRef.current;
-    if (!sid) return;
-    const seq = ++requestParamsLoadSeqRef.current;
-    const loadGeneration = sessionGenerationRef.current;
-    void getSessionRequestParams(sid)
-      .then((result) => {
-        if (
-          seq !== requestParamsLoadSeqRef.current ||
-          activeIdRef.current !== sid ||
-          sessionGenerationRef.current !== loadGeneration
-        ) return;
-        rememberSessionRequestParams(sid, result as Record<string, SessionRequestParams>);
-      })
-      .catch(() => {});
-  }, [rememberSessionRequestParams]);
+  const refreshSessionRequestParams = useCallback(
+    (targetSessionId?: string | null) => {
+      const sid = targetSessionId !== undefined ? targetSessionId : activeIdRef.current;
+      if (!sid) return;
+      const seq = ++requestParamsLoadSeqRef.current;
+      void getSessionRequestParams(sid)
+        .then((result) => {
+          if (seq !== requestParamsLoadSeqRef.current) return;
+          const map = result as Record<string, SessionRequestParams>;
+          sessionRequestParamsBySessionRef.current.set(sid, map);
+          if (activeIdRef.current === sid) {
+            setSessionRequestParams(map);
+          }
+        })
+        .catch(() => {});
+    },
+    [],
+  );
 
   useEffect(() => {
     const sid = sessionId ?? null;
     if (!sid) {
+      requestParamsLoadSeqRef.current += 1;
       setSessionRequestParams({});
       return;
     }
     const cached = sessionRequestParamsBySessionRef.current.get(sid);
     setSessionRequestParams(cached ?? {});
-    refreshSessionRequestParams();
+    refreshSessionRequestParams(sid);
   }, [sessionId, refreshSessionRequestParams]);
   const rememberSessionEffort = useCallback(
     (sid: string | null, effort: string | null, budget: number | null) => {

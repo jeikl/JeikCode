@@ -53,3 +53,34 @@ test('onGlobalEvent subscribers receive pushed deltas and can unsubscribe', () =
   offBad();
   offGood();
 });
+
+test('emitGlobalEvent handles config/settings/mode broadcasts and notifies subscribers', () => {
+  const seen: string[] = [];
+  const off = onGlobalEvent((event) => {
+    seen.push(event.type);
+  });
+  emitGlobalEvent({ type: 'config_reloaded' });
+  emitGlobalEvent({
+    type: 'desktop_settings',
+    settings: { close_action: 'tray' },
+  });
+  emitGlobalEvent({
+    type: 'context_settings',
+    settings: {
+      compaction_strategy: 'precompute',
+      precompact_lead_tokens: 16000,
+    },
+  });
+  emitGlobalEvent({
+    type: 'mode_global',
+    enabled: true,
+    mode: 'build',
+  });
+  off();
+  assert.deepEqual(seen, [
+    'config_reloaded',
+    'desktop_settings',
+    'context_settings',
+    'mode_global',
+  ]);
+});

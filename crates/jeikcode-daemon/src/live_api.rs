@@ -5055,11 +5055,12 @@ pub(crate) async fn get_session_request_params(
                 let resolved = match config.resolve_model(Some(&provider)) {
                     Ok(resolved) => resolved,
                     Err(error) => {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({"ok": false, "error": error.to_string()})),
-                        )
-                            .into_response();
+                        tracing::warn!(
+                            %provider,
+                            %error,
+                            "skipping unresolvable model in session request params listing"
+                        );
+                        continue;
                     }
                 };
                 match jeikcode_capabilities::session::request_params::resolve_request_params(
@@ -5076,11 +5077,12 @@ pub(crate) async fn get_session_request_params(
                         requests.insert(provider, crate::SessionRequestParamsWire::from(request));
                     }
                     Err(error) => {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(serde_json::json!({"ok": false, "error": error})),
-                        )
-                            .into_response();
+                        tracing::warn!(
+                            %provider,
+                            %error,
+                            "skipping invalid model in session request params listing"
+                        );
+                        continue;
                     }
                 }
             }
@@ -8175,5 +8177,82 @@ reasoning_history = "exclude"
         let resolved = config.resolve_model(Some("sel")).unwrap();
         assert_eq!(resolved.context_window, 128_000);
         assert_eq!(resolved.reasoning_history.as_deref(), Some("exclude"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn get_session_request_params_skips_invalid_models_and_returns_valid_overrides() {
+        use jeikcode_capabilities::session::SessionManager;
+
+        let home = crate::tests::ScopedChatHome::new();
+        std::fs::write(
+            home.path().join("config.toml"),
+            r#"
+default_model = "sel"
+
+[provider_accounts.acct]
+provider = "openai"
+base_url = "https://example.test/v1"
+
+[models.sel]
+account = "acct"
+model = "gpt-5"
+context_window = 128000
+reasoning_history = "exclude"
+
+[models.zero_ctx]
+account = "acct"
+model = "broken-zero"
+context_window = 0
+
+[models.dangling]
+account = "missing_acct"
+model = "broken-acct"
+context_window = 128000
+"#,
+        )
+        .unwrap();
+
+        let working_dir = home.path().to_path_buf();
+        let manager = SessionManager::for_project(&working_dir);
+        let sid = "sid-skip-invalid";
+
+        manager
+            .update_session_request_params(sid, &working_dir, |params| {
+                params.insert(
+                    "sel".into(),
+                    jeikcode_capabilities::session::SessionRequestOverride {
+                        model: "gpt-5".into(),
+                        context_window: Some(1_048_576),
+                        reasoning_history: Some("include".into()),
+                    },
+                );
+            })
+            .unwrap();
+
+        let resp = get_session_request_params(axum::extract::Query(SessionRequestParamsQuery {
+            session_id: sid.to_string(),
+            provider: None,
+        }))
+        .await
+        .into_response();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["request_params"]["sel"]["context_window"], 1_048_576);
+        assert_eq!(
+            body["request_params"]["sel"]["context_window_source"],
+            "session"
+        );
+        assert_eq!(
+            body["request_params"]["sel"]["reasoning_history"],
+            "include"
+        );
+        assert!(body["request_params"].get("zero_ctx").is_none());
+        assert!(body["request_params"].get("dangling").is_none());
     }
 }
