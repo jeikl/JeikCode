@@ -2,6 +2,7 @@ import type { ImageData } from '../api';
 
 export interface ComposerDraft {
   text: string;
+  references?: { label: string; project_hash: string; session_id?: string }[];
   images?: ImageData[];
 }
 
@@ -43,7 +44,7 @@ export function loadComposerDraft(sessionId: string | null | undefined): Compose
     const text = typeof parsed.text === 'string' ? parsed.text : '';
     const images = Array.isArray(parsed.images) ? (parsed.images as ImageData[]) : [];
     if (!text && images.length === 0) return null;
-    return { text, images: images.length > 0 ? images : undefined };
+    return { text, references: Array.isArray(parsed.references) ? parsed.references : undefined, images: images.length > 0 ? images : undefined };
   } catch {
     return null;
   }
@@ -71,6 +72,7 @@ export function saveComposerDraft(
   }
   const payload: ComposerDraft = {
     text,
+    references: draft?.references,
     images: images.length > 0 ? images : undefined,
   };
   try {
@@ -80,7 +82,7 @@ export function saveComposerDraft(
   } catch {
     // 若因图片过多触发 LocalStorage QuotaExceededError，尝试仅保留文本草稿
     try {
-      const textOnly = JSON.stringify({ text, images: undefined });
+      const textOnly = JSON.stringify({ text, references: draft?.references, images: undefined });
       window.localStorage?.setItem(key, textOnly);
       window.sessionStorage?.setItem(key, textOnly);
     } catch {}

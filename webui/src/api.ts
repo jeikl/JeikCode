@@ -956,7 +956,10 @@ export interface SessionMutationEvent {
   ts?: number;
 }
 
+export interface ContextReference { project_hash: string; session_id?: string }
+
 export interface StreamChatBody {
+  context_references?: ContextReference[];
   message: string;
   session_id?: string;
   request_id?: string;
@@ -1062,6 +1065,8 @@ export async function admitChatSteer(
   clientInputId?: string,
   createdAt?: number,
   approvalMode?: ApprovalMode,
+  contextReferences?: ContextReference[],
+  referenceLabels?: (ContextReference & { label: string })[],
 ): Promise<void> {
   await postChatSteerEndpoint(
     '/chat/steer/admit',
@@ -1071,6 +1076,8 @@ export async function admitChatSteer(
     clientInputId,
     createdAt,
     approvalMode,
+    contextReferences,
+    referenceLabels,
   );
 }
 
@@ -1082,6 +1089,8 @@ export async function postChatSteer(
   clientInputId?: string,
   createdAt?: number,
   approvalMode?: ApprovalMode,
+  contextReferences?: ContextReference[],
+  referenceLabels?: (ContextReference & { label: string })[],
 ): Promise<void> {
   await postChatSteerEndpoint(
     '/chat/steer',
@@ -1091,6 +1100,8 @@ export async function postChatSteer(
     clientInputId,
     createdAt,
     approvalMode,
+    contextReferences,
+    referenceLabels,
   );
 }
 
@@ -1102,6 +1113,8 @@ async function postChatSteerEndpoint(
   clientInputId?: string,
   createdAt?: number,
   approvalMode?: ApprovalMode,
+  contextReferences?: ContextReference[],
+  referenceLabels?: (ContextReference & { label: string })[],
 ): Promise<void> {
   const resp = await apiFetch(path, {
     method: 'POST',
@@ -1110,6 +1123,12 @@ async function postChatSteerEndpoint(
       session_id: sessionId,
       message,
       ...(images && images.length ? { images } : {}),
+      ...(contextReferences && contextReferences.length
+        ? { context_references: contextReferences }
+        : {}),
+      ...(referenceLabels && referenceLabels.length
+        ? { reference_labels: referenceLabels }
+        : {}),
       ...(clientInputId ? { client_input_id: clientInputId } : {}),
       ...(createdAt ? { created_at: createdAt } : {}),
       ...(approvalMode ? { approval_mode: approvalMode } : {}),
@@ -1222,6 +1241,8 @@ export interface QueuedMessageApiItem {
    *  prompt id. Minted when the card is created; absent on legacy cards. */
   client_input_id?: string;
   text: string;
+  context_references?: ContextReference[];
+  reference_labels?: (ContextReference & { label: string })[];
   images?: ImageData[];
   kind: 'queue' | 'steering' | 'steer';
   approval_mode?: ApprovalMode;

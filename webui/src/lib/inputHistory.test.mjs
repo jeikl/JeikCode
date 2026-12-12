@@ -213,7 +213,7 @@ test('successful submit wiring excludes validation and failed transports', async
   const submit = chat.slice(chat.indexOf('  async function sendMessage('), chat.indexOf('  // 当前回合结束'));
   assert.match(submit, /const originalInput = (?:input|rawText);/);
   assert.match(submit, /await dispatchSlashCommand[\s\S]*?if \(result.handled\) recordAcceptedInput\(\);[\s\S]*?catch/);
-  assert.match(submit, /await deliver\(messageText, images, modeState.confirmedMode, recordAcceptedInput\)/);
+  assert.match(submit, /await deliver\(messageText, images, modeState.confirmedMode, recordAcceptedInput, undefined, \{ contextReferences: references \}\)/);
   assert.ok(submit.indexOf('if (uploading) return') < submit.indexOf('recordAcceptedInput();'));
   const stream = api.slice(api.indexOf('export async function streamChat('));
   assert.ok(stream.indexOf('if (!resp.ok)') < stream.indexOf('onAccepted?.();'));

@@ -1,4 +1,4 @@
-import type { ApprovalMode, ImageData } from '../api';
+import type { ApprovalMode, ContextReference, ImageData } from '../api';
 
 export interface QueuedDraftItem {
   text: string;
@@ -9,31 +9,41 @@ function isApprovalMode(value: unknown): value is ApprovalMode {
   return value === 'build' || value === 'plan' || value === 'bypass' || value === 'accept_edits';
 }
 
+type ReferenceLabel = ContextReference & { label: string };
+
 /** Map the UI approval mode to the daemon queue's existing wire property. */
-export function serializeQueuedCard<T extends { approvalMode?: ApprovalMode; clientInputId?: string }>(
+export function serializeQueuedCard<T extends { approvalMode?: ApprovalMode; clientInputId?: string; contextReferences?: ContextReference[]; referenceLabels?: ReferenceLabel[] }>(
   item: T,
-): Omit<T, 'approvalMode' | 'clientInputId'> & {
+): Omit<T, 'approvalMode' | 'clientInputId' | 'contextReferences' | 'referenceLabels'> & {
   approval_mode?: ApprovalMode;
   client_input_id?: string;
+  context_references?: ContextReference[];
+  reference_labels?: ReferenceLabel[];
 } {
-  const { approvalMode, clientInputId, ...rest } = item;
+  const { approvalMode, clientInputId, contextReferences, referenceLabels, ...rest } = item;
   return {
     ...rest,
+    ...(contextReferences?.length ? { context_references: contextReferences } : {}),
+    ...(referenceLabels?.length ? { reference_labels: referenceLabels } : {}),
     ...(clientInputId ? { client_input_id: clientInputId } : {}),
     ...(isApprovalMode(approvalMode) ? { approval_mode: approvalMode } : {}),
   };
 }
 
 /** Restore a daemon queue card without trusting malformed persisted modes. */
-export function deserializeQueuedCard<T extends { approval_mode?: ApprovalMode; client_input_id?: string }>(
+export function deserializeQueuedCard<T extends { approval_mode?: ApprovalMode; client_input_id?: string; context_references?: ContextReference[]; reference_labels?: ReferenceLabel[] }>(
   item: T,
-): Omit<T, 'approval_mode' | 'client_input_id'> & {
+): Omit<T, 'approval_mode' | 'client_input_id' | 'context_references' | 'reference_labels'> & {
   approvalMode?: ApprovalMode;
   clientInputId?: string;
+  contextReferences?: ContextReference[];
+  referenceLabels?: ReferenceLabel[];
 } {
-  const { approval_mode, client_input_id, ...rest } = item;
+  const { approval_mode, client_input_id, context_references, reference_labels, ...rest } = item;
   return {
     ...rest,
+    ...(context_references?.length ? { contextReferences: context_references } : {}),
+    ...(reference_labels?.length ? { referenceLabels: reference_labels } : {}),
     ...(client_input_id ? { clientInputId: client_input_id } : {}),
     ...(isApprovalMode(approval_mode) ? { approvalMode: approval_mode } : {}),
   };

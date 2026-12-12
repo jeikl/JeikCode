@@ -232,6 +232,13 @@ import {
   splitAtToken,
 } from '../lib/atMention';
 import {
+  detectHashReferenceRange,
+  hasReferenceLabel,
+  mergeHashReferences,
+  replaceHashReferenceRange,
+  upsertHashReference,
+} from '../lib/hashReference';
+import {
   finalizeToolsAfterTurn,
   mergeToolStateIntoDiskRows,
   settleToolRow,
@@ -1359,7 +1366,7 @@ export function Chat({
         serverCard.images && serverCard.images.length > 0
           ? serverCard.images
           : match.images;
-      return images && images.length > 0 ? { ...ranked, images } : ranked;
+      return { ...ranked, ...(images && images.length > 0 ? { images } : {}), ...(!serverCard.contextReferences?.length && match.contextReferences?.length ? { contextReferences: match.contextReferences, referenceLabels: match.referenceLabels } : {}) };
     });
     // Once the server confirms steering/steer, its queue record is authoritative.
     // Drop the local unsynced marker so no whole-list echo is written back.
@@ -2562,6 +2569,15 @@ export function Chat({
   // The /skills command opens a pure skills browser (no commands). Set while that
   // browser is showing; cleared as soon as the user types (normal mixed filtering).
   const [slashSkillsOnly, setSlashSkillsOnly] = useState(false);
+  const [hashReferences, setHashReferences] = useState<{ label: string; project_hash: string; session_id?: string }[]>(() => loadComposerDraft(sessionId)?.references ?? []);
+  const hashReferencesRef = useRef(hashReferences);
+  hashReferencesRef.current = hashReferences;
+  const [hashOpen, setHashOpen] = useState(false);
+  const [hashProject, setHashProject] = useState<ProjectInfo | null>(null);
+  const [hashSessions, setHashSessions] = useState<SessionMetaWithProject[]>([]);
+  const [hashIndex, setHashIndex] = useState(0);
+  const [hashLoading, setHashLoading] = useState(false);
+  const hashRequestRef = useRef(0);
   const [atOpen, setAtOpen] = useState(false);
   const [atQuery, setAtQuery] = useState('');
   const [atIndex, setAtIndex] = useState(0);
@@ -2669,10 +2685,11 @@ export function Chat({
     if (activeIdRef.current === sessionId) {
       saveComposerDraft(sessionId, {
         text: input,
+        references: hashReferences,
         images: pendingImageData(pendingAttach),
       });
     }
-  }, [input, pendingAttach, sessionId]);
+  }, [input, pendingAttach, sessionId, hashReferences]);
   const slashRef = useRef<HTMLDivElement>(null);
   const atRef = useRef<HTMLDivElement>(null);
   // 当前 Chat 正在显示的会话 id。用于区分「外部切换会话(需重置+加载历史)」
@@ -5053,6 +5070,7 @@ export function Chat({
       if (!isFirstMountRef.current) {
         saveComposerDraft(prevId, {
           text: inputRef.current,
+          references: hashReferencesRef.current,
           images: pendingImageData(pendingAttachRef.current),
         });
       } else {
@@ -5215,6 +5233,11 @@ export function Chat({
 
       // 恢复新会话的输入框草稿
       const nextDraft = loadComposerDraft(sessionId);
+      hashRequestRef.current++;
+      setHashOpen(false);
+      setHashProject(null);
+      setHashLoading(false);
+      setHashReferences(nextDraft?.references ?? []);
       setInput(nextDraft?.text ?? '');
       setPendingAttach(nextDraft?.images ? imagesToPending(nextDraft.images) : []);
       if (textareaRef.current) {
@@ -12063,6 +12086,7 @@ export function Chat({
       jumpToBottom?: boolean;
       /** Reuse the identity already painted on the optimistic user row. */
       requestId?: string;
+      contextReferences?: import('../api').ContextReference[];
     },
   ): Promise<'ok' | 'busy' | 'error'> {
     // A new send must see the painted streaming tail before it changes the canvas.
@@ -12239,6 +12263,7 @@ export function Chat({
       const restored: QueuedMessage = {
         id: randomUUID(),
         text,
+        contextReferences: opts?.contextReferences,
         images,
         approvalMode,
         kind: 'queue',
@@ -12264,6 +12289,7 @@ export function Chat({
       const targetProvider = overrideProvider || provider || undefined;
       const body = {
         message: text,
+        ...(opts?.contextReferences?.length ? { context_references: opts.contextReferences } : {}),
         ...(turnOwnerSid ? { session_id: turnOwnerSid } : {}),
         request_id: requestId,
         ...(effectiveWorkingDir ? { working_dir: effectiveWorkingDir } : {}),
@@ -12533,6 +12559,8 @@ export function Chat({
     if (currentTargetSid) {
       clearManualStopGuard(currentTargetSid);
     }
+    const referenceLabels = typeof explicitText === 'string' ? [] : hashReferences.filter((ref) => hasReferenceLabel(rawText, ref.label));
+    const references = referenceLabels.map(({ project_hash, session_id }) => ({ project_hash, ...(session_id ? { session_id } : {}) }));
     const originalInput = rawText;
     const submittedContext = historyContext;
     const recordAcceptedInput = (acceptedSessionId?: string) => inputHistoryRef.current.record(
@@ -12541,6 +12569,7 @@ export function Chat({
     );
     const text = rawText.trim();
     const attach = pendingAttach;
+    const sendSession = activeIdRef.current ?? sessionId;
     const images = pendingImageData(attach);
     const files = attach.filter((item): item is PendingFile => item.kind === 'file');
     if (modeState.pendingMode) return;
@@ -12589,6 +12618,7 @@ export function Chat({
       }
       setAttachError(null);
       setInput('');
+      setHashReferences([]);
       setPendingAttach([]);
       clearComposerDraft(activeIdRef.current || sessionId);
       clearComposerDraft(null);
@@ -12604,6 +12634,13 @@ export function Chat({
         );
         messageText = formatUserMessageWithAttachments(text, paths);
       } catch (error) {
+        if ((activeIdRef.current ?? sessionId) !== sendSession) {
+          saveComposerDraft(sendSession, { text, references: referenceLabels, images });
+          setUploading(false);
+          setUploadProgress(null);
+          return;
+        }
+        setHashReferences((current) => mergeHashReferences(referenceLabels, current));
         setPendingAttach((current) => {
           if (current.length === 0) return attach;
           const seen = new Set(current.map((item) => item.id));
@@ -12617,6 +12654,10 @@ export function Chat({
       }
       setUploading(false);
       setUploadProgress(null);
+      if ((activeIdRef.current ?? sessionId) !== sendSession) {
+        saveComposerDraft(sendSession, { text: messageText, references: referenceLabels, images });
+        return;
+      }
     } else {
       // 清空输入框（无论立即发送还是排队）。有文件时已在上传开始时清过，避免覆盖用户新输入。
       setInput('');
@@ -12627,12 +12668,15 @@ export function Chat({
       // 立即发送（非排队）时把焦点还给输入框；排队/转向路径保持既有卡片焦点设计。
       if (!busy && !isCompacting) focusComposerSoon();
     }
+    if (files.length === 0) setHashReferences([]);
     setHistoryHint(null);
 
     if (busy || isCompacting) {
       const card: QueuedMessage = {
         id: randomUUID(),
         text: messageText,
+        contextReferences: references,
+        referenceLabels,
         images: images.length ? images : undefined,
         approvalMode: modeState.confirmedMode,
         kind: 'queue',
@@ -12658,7 +12702,7 @@ export function Chat({
     focusComposerSoon();
     const userDelta = estimateTextTokens(messageText);
     lastUserTokensRef.current = userDelta;
-    await deliver(messageText, images, modeState.confirmedMode, recordAcceptedInput);
+    await deliver(messageText, images, modeState.confirmedMode, recordAcceptedInput, undefined, { contextReferences: references });
   }
 
   // 当前回合结束(done)后，依次发送仍在排队的消息。已转向的消息由内核在下一步并入本轮，不再另开一回合。
@@ -12743,6 +12787,12 @@ export function Chat({
     }
     setQueued([]);
     setInput((current) => mergeQueuedIntoDraft(items, current, []).text);
+    setHashReferences((current) =>
+      mergeHashReferences(
+        items.flatMap((item) => item.referenceLabels ?? []),
+        current,
+      ),
+    );
     const queuedImages = items.flatMap((item) => item.images ?? []);
     if (queuedImages.length > 0) {
       setPendingAttach((current) => [
@@ -12803,6 +12853,9 @@ export function Chat({
         .catch(() => {});
     }
 
+    if (q.referenceLabels?.length) {
+      setHashReferences((current) => mergeHashReferences(q.referenceLabels!, current));
+    }
     if (q.text) {
       setInput((current) => (current.trim() ? `${q.text}\n${current}` : q.text));
     }
@@ -12907,6 +12960,8 @@ export function Chat({
           clientInputId,
           q.createdAt ?? Date.now(),
           q.approvalMode,
+          q.contextReferences,
+          q.referenceLabels,
         );
         // Admission made the server queue authoritative; never echo this card
         // back through /chat/queue from the generic unsynced reconciler.
@@ -12919,6 +12974,8 @@ export function Chat({
           clientInputId,
           q.createdAt ?? Date.now(),
           q.approvalMode,
+          q.contextReferences,
+          q.referenceLabels,
         );
       });
       // 成功投递后，卡片保留并更新为 'steer' 状态（展示「转向已排队 · 等待当前步骤完成」与取消按钮）！
@@ -13017,12 +13074,18 @@ export function Chat({
       }
     }
 
+    if (sid && activeIdRef.current !== sid) {
+      await releaseChatQueue(sid, claimId, serializeQueuedCard(item) as QueuedMessageApiItem);
+      updateQueuedForSession(sid, (items) => items.some((entry) => queueCardSyncKey(entry) === itemKey) ? items : [item, ...items]);
+      return;
+    }
     const opts = {
       ...(item.forceSend
         ? { alreadyOnCanvas: true, preserveCanvasOnBusy: true as const }
         : {}),
       jumpToBottom: false as const,
       requestId: claimId,
+      contextReferences: item.contextReferences,
     };
     const outcome = await deliver(
       item.text,
@@ -13308,6 +13371,11 @@ export function Chat({
       }
     }
 
+    if (currentSid && activeIdRef.current !== currentSid) {
+      await releaseChatQueue(currentSid, claimId, serializeQueuedCard(q) as QueuedMessageApiItem).catch(() => {});
+      updateQueuedForSession(currentSid, (items) => items.some((item) => queueCardSyncKey(item) === queueCardSyncKey(q)) ? items : [q, ...items]);
+      return;
+    }
     const targetIds = [currentSid, sessionId, activeIdRef.current, requestIdRef.current].filter(Boolean) as string[];
     for (const sid of targetIds) {
       clearManualStopGuard(sid);
@@ -13403,6 +13471,7 @@ export function Chat({
           alreadyOnCanvas: true,
           preserveCanvasOnBusy: true,
           requestId,
+          contextReferences: q.contextReferences,
         });
         if (outcome === 'ok') {
           deliveredNewTurn = true;
@@ -14118,6 +14187,31 @@ export function Chat({
   function handleKeyDown(e: KeyboardEvent) {
     if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
 
+    if (hashOpen) {
+      const rows = hashRows();
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setHashIndex((i) => Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))));
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (rows[hashIndex]) chooseHashRow(rows[hashIndex]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (hashProject) {
+          chooseHashRow({ kind: 'project', project: hashProject });
+        } else {
+          hashRequestRef.current++;
+          setHashOpen(false);
+          setHashLoading(false);
+        }
+        return;
+      }
+    }
+
     // 回车语义统一由 composerShortcuts 判定：Ctrl/Cmd+Enter 落成待发卡片并立即
     // 转向；Shift+Enter 换行；触屏软键盘的回车是真实换行；其余为发送。
     const enterAction = resolveComposerEnterAction({
@@ -14629,6 +14723,71 @@ export function Chat({
     }
   }
 
+  // & 引用的提交格式使用稳定 ID，而不是可变的项目或会话名称。
+  type HashRow = { kind: 'browse' | 'project' | 'session'; project: ProjectInfo; session?: SessionMetaWithProject };
+  function activeHashRange(text = input, cursor = textareaRef.current?.selectionStart ?? text.length) {
+    return detectHashReferenceRange(text, cursor, hashProject?.name ?? null, hashReferences);
+  }
+  function hashRows(): HashRow[] {
+    const query = (activeHashRange()?.query ?? '').toLocaleLowerCase();
+    if (!hashProject) {
+      return projects
+        .filter((p) => p.name.toLocaleLowerCase().includes(query) || p.hash.toLocaleLowerCase().includes(query))
+        .map((project) => ({ kind: 'browse', project }));
+    }
+    return [
+      { kind: 'project' as const, project: hashProject },
+      ...hashSessions
+        .filter((s) => s.name.toLocaleLowerCase().includes(query) || s.id.toLocaleLowerCase().includes(query))
+        .map((session) => ({ kind: 'session' as const, project: hashProject, session })),
+    ];
+  }
+  function chooseHashRow(row: HashRow) {
+    const ta = textareaRef.current;
+    const cursor = ta?.selectionStart ?? input.length;
+    const range = activeHashRange(input, cursor) ?? { start: cursor, end: cursor, query: '' };
+    if (row.kind === 'browse') {
+      const next = replaceHashReferenceRange(input, range, `&${row.project.name}/`);
+      setHashProject(row.project);
+      setHashSessions([]);
+      setHashLoading(true);
+      setHashIndex(0);
+      setInput(next.text);
+      const request = ++hashRequestRef.current;
+      listProjectSessions(row.project.hash).then((sessions) => {
+        if (hashRequestRef.current === request) setHashSessions(sessions);
+      }).catch((error) => {
+        if (hashRequestRef.current === request) { setHashSessions([]); showToast(String(error), 'warning'); }
+      }).finally(() => {
+        if (hashRequestRef.current === request) setHashLoading(false);
+      });
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus();
+          textareaRef.current.setSelectionRange(next.cursor, next.cursor);
+          resizeComposer(textareaRef.current);
+        }
+      });
+      return;
+    }
+    const label = row.kind === 'session' ? `&${row.project.name}/${row.session!.name}` : `&${row.project.name}`;
+    const refItem = { label, project_hash: row.project.hash, ...(row.session ? { session_id: row.session.id } : {}) };
+    setHashReferences((prev) => upsertHashReference(prev, refItem));
+    hashRequestRef.current++;
+    setHashLoading(false);
+    const next = replaceHashReferenceRange(input, range, label + ' ');
+    setInput(next.text);
+    setHashOpen(false);
+    setHashProject(null);
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(next.cursor, next.cursor);
+        resizeComposer(textareaRef.current);
+      }
+    });
+  }
+
   // Auto-resize textarea + slash-command + @-mention detection
   function handleInput(e: Event) {
     const ta = e.target as HTMLTextAreaElement;
@@ -14636,10 +14795,25 @@ export function Chat({
     inputHistoryRef.current.edit(val);
     pendingHistoryCaretRef.current = null;
     setInput(val);
+    const remainingRefs = hashReferences.filter((ref) => hasReferenceLabel(val, ref.label));
+    setHashReferences(remainingRefs);
     resizeComposer(ta);
 
     const pos = ta.selectionStart ?? val.length;
     const before = val.slice(0, pos);
+
+    const hashRange = detectHashReferenceRange(val, pos, hashProject?.name ?? null, remainingRefs);
+    if (hashRange) {
+      setHashOpen(true);
+      setHashIndex(0);
+      setSlashOpen(false);
+      setAtOpen(false);
+      return;
+    }
+    hashRequestRef.current++;
+    setHashLoading(false);
+    setHashOpen(false);
+    setHashProject(null);
 
     // 检测光标前是否有 /（行首 或 空格后）
     const slashIdx = before.lastIndexOf('/');
@@ -15081,6 +15255,21 @@ export function Chat({
         </div>
       )}
       <AttachmentTray attach={pendingAttach} onRemove={removePendingAttach} />
+      {hashOpen && (
+        <div class="at-popover">
+          {hashLoading && <div class="at-loading">{t('atMention.loading')}</div>}
+          {hashRows().map((row, i) => (
+            <button type="button" key={row.kind + ':' + row.project.hash + ':' + (row.session?.id || '')}
+              class={'at-row' + (i === hashIndex ? ' active' : '')}
+              title={row.session?.name || row.project.name}
+              onMouseEnter={() => setHashIndex(i)}
+              onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); chooseHashRow(row); }}>
+              <span class="at-icon">{row.kind === 'session' ? '·' : '&'}</span>
+              <span class="at-name">{row.session?.name || row.project.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {atOpen && (
         <AtMentionMenu
           rows={atRows}

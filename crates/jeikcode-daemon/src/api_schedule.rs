@@ -750,6 +750,7 @@ async fn dispatch_schedule_task_inner(
         images: vec![],
         approval_mode: Some(approval_mode),
         extra_system_append: None,
+        context_references: Vec::new(),
         session_title: Some(session_title),
         is_scheduled: true,
     };
