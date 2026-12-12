@@ -95,14 +95,21 @@ export function ContextWindowControl({
 
   useLayoutEffect(() => {
     if (!compact || !open) return;
+    // 用可见视口高度定位：移动端软键盘打开后 innerHeight 会缩短，
+    // 菜单据此向上收起或改到触发器上方，避免被键盘挡住。
     const place = () => {
       const rect = triggerRef.current?.getBoundingClientRect();
       if (!rect) return;
       const width = Math.max(rect.width, 156);
-      const menuHeight = customOpen ? 132 : 186;
-      const spaceBelow = window.innerHeight - rect.bottom;
+      const visualViewport = window.visualViewport;
+      const viewportHeight = visualViewport ? visualViewport.height : window.innerHeight;
+      const viewportTop = visualViewport ? visualViewport.offsetTop : 0;
+      const menuHeight = 186;
+      const spaceBelow = viewportTop + viewportHeight - rect.bottom;
       setPosition({
-        top: spaceBelow >= menuHeight || spaceBelow >= rect.top ? rect.bottom + 4 : rect.top - menuHeight - 4,
+        top: spaceBelow >= menuHeight || spaceBelow >= rect.top - viewportTop
+          ? rect.bottom + 4
+          : Math.max(viewportTop + 8, rect.top - menuHeight - 4),
         left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
         width,
       });
@@ -110,11 +117,15 @@ export function ContextWindowControl({
     place();
     window.addEventListener('resize', place);
     window.addEventListener('scroll', place, true);
+    window.visualViewport?.addEventListener('resize', place);
+    window.visualViewport?.addEventListener('scroll', place);
     return () => {
       window.removeEventListener('resize', place);
       window.removeEventListener('scroll', place, true);
+      window.visualViewport?.removeEventListener('resize', place);
+      window.visualViewport?.removeEventListener('scroll', place);
     };
-  }, [compact, open, customOpen]);
+  }, [compact, open]);
 
   useLayoutEffect(() => {
     if (compact && customOpen) customInputRef.current?.focus();
@@ -161,55 +172,83 @@ export function ContextWindowControl({
               onClick={(event) => event.stopPropagation()}
               onMouseDown={(event) => event.stopPropagation()}
             >
-              {contextOptions(t).map((option) => (
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={selected === option.value}
-                  class={'context-window-compact-option' + (selected === option.value ? ' selected' : '')}
-                  key={option.value}
-                  disabled={disabled || saving}
-                  onClick={() => {
-                    if (option.value === 'custom') {
-                      setCustomOpen(true);
-                    } else {
-                      void commitValue(Number(option.value));
-                    }
-                  }}
-                >
-                  <span>{option.label}</span>
-                  {selected === option.value && <span class="context-window-compact-check">✓</span>}
-                </button>
-              ))}
-              {customOpen && (
-                <input
-                  ref={customInputRef}
-                  type="number"
-                  class="menu-input context-window-compact-input"
-                  min="1"
-                  step="1"
-                  placeholder="Tokens"
-                  disabled={disabled || saving}
-                  value={draft}
-                  onInput={(event) => {
-                    const raw = Number((event.target as HTMLInputElement).value);
-                    const next = Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : '';
-                    setDraft(next);
-                    onChange(next);
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault();
-                      commitCustom((event.target as HTMLInputElement).value);
-                    } else if (event.key === 'Escape') {
-                      setOpen(false);
-                      setCustomOpen(false);
-                      setDraft(value);
-                    }
-                  }}
-                  onBlur={(event) => commitCustom((event.target as HTMLInputElement).value)}
-                />
-              )}
+              {contextOptions(t).map((option) => {
+                // 自定义项就地编辑：与设置/压缩里的自定义行为一致，
+                // 点“自定义 Tokens”后这一行本身变成琥珀色下划线输入，
+                // 不再在菜单底部另起一个输入框（移动端会被键盘/菜单挡住）。
+                if (option.value === 'custom') {
+                  return customOpen ? (
+                    <span
+                      key={option.value}
+                      class="context-window-compact-option context-window-compact-editing"
+                    >
+                      <span class="context-window-compact-edit-label">
+                        {t('settings.customTokens')}
+                      </span>
+                      <input
+                        ref={customInputRef}
+                        type="text"
+                        inputMode="numeric"
+                        class="context-window-compact-input"
+                        aria-label={t('settings.customTokens')}
+                        placeholder="1048576"
+                        disabled={disabled || saving}
+                        value={draft === '' ? '' : String(draft)}
+                        onInput={(event) => {
+                          const digits = (event.target as HTMLInputElement).value.replace(/[^\d]/g, '').slice(0, 10);
+                          const next = digits ? Number(digits) : '';
+                          setDraft(next);
+                          onChange(next);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault();
+                            commitCustom((event.target as HTMLInputElement).value);
+                          } else if (event.key === 'Escape') {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setDraft(value);
+                            setCustomOpen(false);
+                          }
+                        }}
+                        onBlur={(event) => commitCustom((event.target as HTMLInputElement).value)}
+                        onClick={(event) => event.stopPropagation()}
+                        onMouseDown={(event) => event.stopPropagation()}
+                      />
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={selected === option.value}
+                      class="context-window-compact-option"
+                      key={option.value}
+                      disabled={disabled || saving}
+                      onClick={() => {
+                        setDraft(value);
+                        setCustomOpen(true);
+                      }}
+                    >
+                      <span>{option.label}</span>
+                      {selected === option.value && <span class="context-window-compact-check">✓</span>}
+                    </button>
+                  );
+                }
+                return (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={selected === option.value}
+                    class={'context-window-compact-option' + (selected === option.value ? ' selected' : '')}
+                    key={option.value}
+                    disabled={disabled || saving}
+                    onClick={() => void commitValue(Number(option.value))}
+                  >
+                    <span>{option.label}</span>
+                    {selected === option.value && <span class="context-window-compact-check">✓</span>}
+                  </button>
+                );
+              })}
             </div>
           </>,
           document.body,
