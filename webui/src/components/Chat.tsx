@@ -232,6 +232,13 @@ import {
   splitAtToken,
 } from '../lib/atMention';
 import {
+  detectHashReferenceRange,
+  hasReferenceLabel,
+  mergeHashReferences,
+  replaceHashReferenceRange,
+  upsertHashReference,
+} from '../lib/hashReference';
+import {
   finalizeToolsAfterTurn,
   mergeToolStateIntoDiskRows,
   settleToolRow,
@@ -12633,7 +12640,7 @@ export function Chat({
           setUploadProgress(null);
           return;
         }
-        setHashReferences((current) => [...referenceLabels, ...current]);
+        setHashReferences((current) => mergeHashReferences(referenceLabels, current));
         setPendingAttach((current) => {
           if (current.length === 0) return attach;
           const seen = new Set(current.map((item) => item.id));
@@ -12780,7 +12787,12 @@ export function Chat({
     }
     setQueued([]);
     setInput((current) => mergeQueuedIntoDraft(items, current, []).text);
-    setHashReferences((current) => [...items.flatMap((item) => item.referenceLabels ?? []), ...current]);
+    setHashReferences((current) =>
+      mergeHashReferences(
+        items.flatMap((item) => item.referenceLabels ?? []),
+        current,
+      ),
+    );
     const queuedImages = items.flatMap((item) => item.images ?? []);
     if (queuedImages.length > 0) {
       setPendingAttach((current) => [
@@ -12841,7 +12853,9 @@ export function Chat({
         .catch(() => {});
     }
 
-    if (q.referenceLabels?.length) setHashReferences((current) => [...q.referenceLabels!, ...current]);
+    if (q.referenceLabels?.length) {
+      setHashReferences((current) => mergeHashReferences(q.referenceLabels!, current));
+    }
     if (q.text) {
       setInput((current) => (current.trim() ? `${q.text}\n${current}` : q.text));
     }
@@ -12879,7 +12893,7 @@ export function Chat({
     q: QueuedMessage,
     opts?: { silentFailure?: boolean },
   ): Promise<boolean> {
-    if (q.kind !== 'queue' || q.contextReferences?.length) return false;
+    if (q.kind !== 'queue') return false;
     // 与 `setQueued` 保持一致优先读 `activeIdRef.current`，避免切换会话瞬态把转向发往旧 sessionId。
     const sid = activeIdRef.current ?? sessionId ?? requestIdRef.current;
     if (sid) {
@@ -12946,6 +12960,8 @@ export function Chat({
           clientInputId,
           q.createdAt ?? Date.now(),
           q.approvalMode,
+          q.contextReferences,
+          q.referenceLabels,
         );
         // Admission made the server queue authoritative; never echo this card
         // back through /chat/queue from the generic unsynced reconciler.
@@ -12958,6 +12974,8 @@ export function Chat({
           clientInputId,
           q.createdAt ?? Date.now(),
           q.approvalMode,
+          q.contextReferences,
+          q.referenceLabels,
         );
       });
       // 成功投递后，卡片保留并更新为 'steer' 状态（展示「转向已排队 · 等待当前步骤完成」与取消按钮）！
@@ -14705,30 +14723,36 @@ export function Chat({
     }
   }
 
-  function hasReferenceLabel(text: string, label: string): boolean {
-    return text.split('\n').some((line) => line.startsWith(label) && (line.length === label.length || /\s/.test(line[label.length])));
-  }
-
   // & 引用的提交格式使用稳定 ID，而不是可变的项目或会话名称。
   type HashRow = { kind: 'browse' | 'project' | 'session'; project: ProjectInfo; session?: SessionMetaWithProject };
+  function activeHashRange(text = input, cursor = textareaRef.current?.selectionStart ?? text.length) {
+    return detectHashReferenceRange(text, cursor, hashProject?.name ?? null, hashReferences);
+  }
   function hashRows(): HashRow[] {
-    const prefix = hashProject ? `&${hashProject.name}/` : '&';
-    const query = input.slice(prefix.length).toLocaleLowerCase();
-    if (!hashProject) return projects.filter((p) => p.name.toLocaleLowerCase().includes(query) || p.hash.toLocaleLowerCase().includes(query))
-      .map((project) => ({ kind: 'browse', project }));
+    const query = (activeHashRange()?.query ?? '').toLocaleLowerCase();
+    if (!hashProject) {
+      return projects
+        .filter((p) => p.name.toLocaleLowerCase().includes(query) || p.hash.toLocaleLowerCase().includes(query))
+        .map((project) => ({ kind: 'browse', project }));
+    }
     return [
       { kind: 'project' as const, project: hashProject },
-      ...hashSessions.filter((s) => s.name.toLocaleLowerCase().includes(query) || s.id.toLocaleLowerCase().includes(query))
+      ...hashSessions
+        .filter((s) => s.name.toLocaleLowerCase().includes(query) || s.id.toLocaleLowerCase().includes(query))
         .map((session) => ({ kind: 'session' as const, project: hashProject, session })),
     ];
   }
   function chooseHashRow(row: HashRow) {
+    const ta = textareaRef.current;
+    const cursor = ta?.selectionStart ?? input.length;
+    const range = activeHashRange(input, cursor) ?? { start: cursor, end: cursor, query: '' };
     if (row.kind === 'browse') {
+      const next = replaceHashReferenceRange(input, range, `&${row.project.name}/`);
       setHashProject(row.project);
       setHashSessions([]);
       setHashLoading(true);
       setHashIndex(0);
-      setInput(`&${row.project.name}/`);
+      setInput(next.text);
       const request = ++hashRequestRef.current;
       listProjectSessions(row.project.hash).then((sessions) => {
         if (hashRequestRef.current === request) setHashSessions(sessions);
@@ -14737,17 +14761,31 @@ export function Chat({
       }).finally(() => {
         if (hashRequestRef.current === request) setHashLoading(false);
       });
-      focusComposerSoon();
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus();
+          textareaRef.current.setSelectionRange(next.cursor, next.cursor);
+          resizeComposer(textareaRef.current);
+        }
+      });
       return;
     }
     const label = row.kind === 'session' ? `&${row.project.name}/${row.session!.name}` : `&${row.project.name}`;
-    setHashReferences([{ label, project_hash: row.project.hash, ...(row.session ? { session_id: row.session.id } : {}) }]);
+    const refItem = { label, project_hash: row.project.hash, ...(row.session ? { session_id: row.session.id } : {}) };
+    setHashReferences((prev) => upsertHashReference(prev, refItem));
     hashRequestRef.current++;
     setHashLoading(false);
-    setInput(label + ' ');
+    const next = replaceHashReferenceRange(input, range, label + ' ');
+    setInput(next.text);
     setHashOpen(false);
     setHashProject(null);
-    focusComposerSoon();
+    requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.focus();
+        textareaRef.current.setSelectionRange(next.cursor, next.cursor);
+        resizeComposer(textareaRef.current);
+      }
+    });
   }
 
   // Auto-resize textarea + slash-command + @-mention detection
@@ -14757,13 +14795,15 @@ export function Chat({
     inputHistoryRef.current.edit(val);
     pendingHistoryCaretRef.current = null;
     setInput(val);
-    setHashReferences((refs) => refs.filter((ref) => hasReferenceLabel(val, ref.label)));
+    const remainingRefs = hashReferences.filter((ref) => hasReferenceLabel(val, ref.label));
+    setHashReferences(remainingRefs);
     resizeComposer(ta);
 
     const pos = ta.selectionStart ?? val.length;
     const before = val.slice(0, pos);
 
-    if (val.startsWith(hashProject ? `&${hashProject.name}/` : '&') && pos === val.length && !val.includes('\n') && !hashReferences.some((ref) => val.startsWith(ref.label) && /\s/.test(val[ref.label.length] ?? ''))) {
+    const hashRange = detectHashReferenceRange(val, pos, hashProject?.name ?? null, remainingRefs);
+    if (hashRange) {
       setHashOpen(true);
       setHashIndex(0);
       setSlashOpen(false);

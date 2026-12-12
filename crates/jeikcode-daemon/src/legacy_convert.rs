@@ -1232,7 +1232,7 @@ pub(crate) fn prepare_catalog_session_resume_in_project_root(
     }))
 }
 
-fn load_catalog_session_view_in_project_root(
+pub(crate) fn load_catalog_session_view_in_project_root(
     sessions_root: &std::path::Path,
     project_bucket: &str,
     id: &str,
@@ -1541,7 +1541,7 @@ fn delete_catalog_session_in_root(
     Ok(())
 }
 
-fn validate_project_bucket(project_bucket: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_project_bucket(project_bucket: &str) -> anyhow::Result<()> {
     if project_bucket.len() != 16 || !project_bucket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         anyhow::bail!("invalid project bucket {project_bucket:?}")
     }
