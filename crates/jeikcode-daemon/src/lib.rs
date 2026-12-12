@@ -10016,15 +10016,24 @@ fn build_session_detail_response(
                             let boundary = messages[anchor + 1..].iter().find(|message| {
                                 message.role.eq_ignore_ascii_case("user") && !message.synthetic
                             });
+                            let boundary_turn_id = boundary
+                                .and_then(|message| message.turn_id)
+                                .filter(|&tid| tid > 0)
+                                .or_else(|| {
+                                    messages[anchor + 1..]
+                                        .iter()
+                                        .find_map(|m| m.turn_id.filter(|&tid| tid > 0))
+                                });
                             let inputs = jeikcode_capabilities::session::inputs::list_global(
                                 &session.meta.id,
                             );
-                            let prefix = display_prefix_from_transcript_with_inputs(
+                            let prefix = display_prefix_from_transcript_with_inputs_and_turn(
                                 &turns,
                                 &inputs,
                                 std::path::Path::new(&session.meta.working_dir),
                                 boundary.and_then(|message| message.created_at),
                                 boundary.map(|message| message.content.as_str()),
+                                boundary_turn_id,
                             );
                             messages = splice_compacted_display(messages, prefix);
                             propagate_contiguous_turn_ids(&mut messages);
@@ -10988,21 +10997,43 @@ fn display_prefix_from_transcript_with_inputs(
     boundary_ts: Option<u64>,
     boundary_user: Option<&str>,
 ) -> Vec<MessageInfo> {
+    display_prefix_from_transcript_with_inputs_and_turn(
+        turns,
+        inputs,
+        working_dir,
+        boundary_ts,
+        boundary_user,
+        None,
+    )
+}
+
+fn display_prefix_from_transcript_with_inputs_and_turn(
+    turns: &[jeikcode_capabilities::session::TurnRecord],
+    inputs: &[jeikcode_capabilities::session::SessionInput],
+    working_dir: &std::path::Path,
+    boundary_ts: Option<u64>,
+    boundary_user: Option<&str>,
+    boundary_turn_id: Option<u64>,
+) -> Vec<MessageInfo> {
     let boundary_text = boundary_user.map(normalized_display_text);
     let boundary_unwrapped = boundary_user
         .map(|raw| normalized_user_input_text(working_dir, raw))
         .unwrap_or_default();
-    let split = turns
-        .iter()
-        .position(|turn| match boundary_ts {
-            Some(ts) if ts > 0 => u64::try_from(turn.ts).map(|t| t >= ts).unwrap_or(false),
-            _ => boundary_text
-                .as_deref()
-                .filter(|text| !text.is_empty())
-                .is_some_and(|text| {
-                    let user = normalized_display_text(&turn.user);
-                    !user.is_empty() && (text.starts_with(&user) || user.starts_with(text))
-                }),
+    // 优先按真实 `turn_id` 切分压缩前缀，免疫时间戳缺失或回填时钟偏移导致的 split=0 清空历史缺陷。
+    let split = boundary_turn_id
+        .filter(|&bt| bt > 0)
+        .and_then(|bt| turns.iter().position(|turn| turn.turn_id >= bt))
+        .or_else(|| {
+            turns.iter().position(|turn| match boundary_ts {
+                Some(ts) if ts > 0 => u64::try_from(turn.ts).map(|t| t >= ts).unwrap_or(false),
+                _ => boundary_text
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .is_some_and(|text| {
+                        let user = normalized_display_text(&turn.user);
+                        !user.is_empty() && (text.starts_with(&user) || user.starts_with(text))
+                    }),
+            })
         })
         .unwrap_or(turns.len());
 
@@ -11397,7 +11428,9 @@ fn splice_compacted_display(
 
     // 记录 prefix 用户行下标，便于把快照 `head` 中幸存用户行的真实 `id` / `created_at`
     // 继承回对应的 `prefix` 用户行，防止覆盖丢 ID 导致尾视图无法与快照对齐。
-    let mut moved_head = Vec::new();
+    // 未匹配到的非系统/非合成首轮提问必须保留在最前（`leading_user_head`），绝不能被移到 `prefix` 与 `tail` 中间。
+    let mut leading_user_head = Vec::new();
+    let mut scaffolding_head = Vec::new();
     for message in head {
         if message.role.eq_ignore_ascii_case("system") || message.synthetic {
             let mut preserved = message.clone();
@@ -11407,7 +11440,7 @@ fn splice_compacted_display(
                 // 的时间都拉回会话创建时刻。
                 preserved.created_at = None;
             }
-            moved_head.push(preserved);
+            scaffolding_head.push(preserved);
             continue;
         }
         let text = message.content.trim();
@@ -11458,12 +11491,15 @@ fn splice_compacted_display(
         if message.role.eq_ignore_ascii_case("tool") {
             continue;
         }
-        moved_head.push(message.clone());
+        leading_user_head.push(message.clone());
     }
 
-    let mut out = Vec::with_capacity(prefix.len() + moved_head.len() + tail.len());
+    let mut out = Vec::with_capacity(
+        leading_user_head.len() + prefix.len() + scaffolding_head.len() + tail.len(),
+    );
+    out.extend(leading_user_head);
     out.extend(prefix);
-    out.extend(moved_head);
+    out.extend(scaffolding_head);
     out.extend(tail.iter().cloned());
     out
 }
@@ -11725,6 +11761,7 @@ fn mark_display_only_archive_rows(
         };
         if !snapshot_ids.contains(id) {
             message.internal_origin = Some("transcript_archive".to_string());
+            message.editable = Some(false);
         }
     }
 }
@@ -14016,6 +14053,80 @@ async fn truncate_session(
     .await
 }
 
+/// 从只追加展示日志 `kept_display` 确定性重建内核消息列表，用于对已被压缩出工作集快照的早期只读历史执行原生分叉。
+fn reconstruct_messages_from_display(
+    source_snapshot_messages: &[jeikcode_kernel::message::Message],
+    kept_display: &[jeikcode_capabilities::session::DisplayRecord],
+) -> Vec<jeikcode_kernel::message::Message> {
+    use jeikcode_kernel::message::{ImageContent, Message, MessageMeta, Role};
+    use jeikcode_kernel::tool::ToolCall;
+
+    let mut out: Vec<Message> = source_snapshot_messages
+        .iter()
+        .take_while(|m| m.role == Role::System || m.synthetic)
+        .cloned()
+        .collect();
+
+    for record in kept_display {
+        if record.synthetic || record.role.eq_ignore_ascii_case("system") {
+            continue;
+        }
+        if matches!(
+            record.internal_origin.as_deref(),
+            Some("turn_diagnostic") | Some("presentation") | Some("verify_cadence")
+        ) {
+            continue;
+        }
+        if record.role.eq_ignore_ascii_case("user") {
+            let mut msg = Message::user(record.content.clone());
+            msg.id = record.id.clone();
+            msg.created_at_ms = record.created_at.unwrap_or(0);
+            msg.is_steer = record.is_steer;
+            msg.images = record
+                .images
+                .iter()
+                .filter(|img| !img.missing && !img.data.is_empty())
+                .map(|img| ImageContent {
+                    media_type: img.media_type.clone(),
+                    data: img.data.clone(),
+                })
+                .collect();
+            out.push(msg);
+        } else if record.role.eq_ignore_ascii_case("assistant") {
+            let tool_calls = record
+                .tool_calls
+                .iter()
+                .map(|tc| ToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: tc.arguments.clone(),
+                })
+                .collect();
+            let mut msg = Message::assistant(record.content.clone(), tool_calls);
+            msg.id = record.id.clone();
+            msg.created_at_ms = record.created_at.unwrap_or(0);
+            msg.reasoning = record.reasoning.clone();
+            if record.turn_id > 0 {
+                msg.meta = Some(MessageMeta {
+                    turn_id: record.turn_id,
+                    elapsed_ms: record.elapsed_ms.unwrap_or(0),
+                    ..MessageMeta::default()
+                });
+            }
+            out.push(msg);
+        } else if record.role.eq_ignore_ascii_case("tool") {
+            let call_id = record.tool_call_id.clone().unwrap_or_default();
+            let mut msg = Message::tool_result(call_id, record.content.clone(), record.is_error);
+            msg.id = record.id.clone();
+            msg.created_at_ms = record.created_at.unwrap_or(0);
+            out.push(msg);
+        }
+    }
+
+    jeikcode_kernel::message::Conversation::repair_pairing(&mut out);
+    out
+}
+
 /// POST /projects/:hash/sessions/:id/fork - Fork (branch) a session
 async fn fork_session(
     State(state): State<AppState>,
@@ -14075,43 +14186,84 @@ async fn fork_session(
                 .target_message_id
                 .as_deref()
                 .is_some_and(|id| !id.trim().is_empty());
-        let target_message_count = if has_explicit_target {
+        let mut reconstructed_pre_compaction: Option<(
+            Vec<jeikcode_kernel::message::Message>,
+            String,
+            bool,
+        )> = None;
+        let mut resolved_snapshot_cut: Option<(usize, Option<String>, bool)> = None;
+        if has_explicit_target {
             let target_index = req.target_index.unwrap_or(0);
             let inclusive = req.inclusive.unwrap_or(true);
-            let Some(real_index) = resolve_target_message_index(
+            if let Some(real_index) = resolve_target_message_index(
                 &source.snapshot.messages,
                 target_index,
                 req.expected_text.as_deref(),
                 req.expected_role.as_deref(),
                 req.target_message_id.as_deref(),
-            ) else {
-                // 与 patch/truncate 共用严格 fail-closed 契约：显式目标在工作集 snapshot 中找不到时，
-                // 绝不做模糊重写或按 display 坐标硬截断（避免压缩/陈旧视图截到错误回合）。
-                if target_compacted_in_display(&manager, &source_id, req.target_message_id.as_deref()) {
+            ) {
+                let keep_count = if inclusive {
+                    (real_index + 1).min(source.snapshot.messages.len())
+                } else {
+                    real_index.min(source.snapshot.messages.len())
+                };
+                let cut_id = source
+                    .snapshot
+                    .messages
+                    .get(real_index)
+                    .and_then(|m| m.id.clone())
+                    .or_else(|| {
+                        req.target_message_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                resolved_snapshot_cut = Some((keep_count, cut_id, inclusive));
+            } else {
+                // 目标已被压缩出工作集 snapshot 时，改从只追加 `.display.jsonl` 按精确 ID 确定性重建历史并分叉。
+                let target_id_opt = req
+                    .target_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(target_id) = target_id_opt {
+                    if let Ok(Some((_, records))) = manager.read_display(&source_id) {
+                        if let Some(cut_idx) =
+                            records.iter().rposition(|r| r.id.as_deref() == Some(target_id))
+                        {
+                            let keep_len = if inclusive { cut_idx + 1 } else { cut_idx };
+                            let messages = reconstruct_messages_from_display(
+                                &source.snapshot.messages,
+                                &records[..keep_len],
+                            );
+                            if messages.iter().all(|m| {
+                                m.role == jeikcode_kernel::message::Role::System || m.synthetic
+                            }) {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(serde_json::json!({
+                                        "success": false,
+                                        "error": "no messages remain before target"
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            reconstructed_pre_compaction =
+                                Some((messages, target_id.to_string(), inclusive));
+                        }
+                    }
+                }
+                if reconstructed_pre_compaction.is_none() {
                     return (
-                        StatusCode::CONFLICT,
-                        Json(serde_json::json!({
-                            "success": false,
-                            "compacted": true,
-                            "error": "target message was compacted out of context"
-                        })),
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "success": false, "error": "target message not found" })),
                     )
                         .into_response();
                 }
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({ "success": false, "error": "target message not found" })),
-                )
-                    .into_response();
-            };
-            Some(if inclusive {
-                (real_index + 1).min(source.snapshot.messages.len())
-            } else {
-                real_index.min(source.snapshot.messages.len())
-            })
-        } else {
-            None
-        };
+            }
+        }
+        let target_message_count = resolved_snapshot_cut.as_ref().map(|(c, _, _)| *c);
 
         let resolved_target_dir = req
             .working_dir
@@ -14198,14 +14350,30 @@ async fn fork_session(
             None
         };
 
+        let (effective_custom_messages, display_cut_owned): (
+            Option<Vec<jeikcode_kernel::message::Message>>,
+            Option<(String, bool)>,
+        ) = if let Some((messages, target_id, inclusive)) = reconstructed_pre_compaction {
+            (Some(messages), Some((target_id, inclusive)))
+        } else {
+            let cut = resolved_snapshot_cut
+                .as_ref()
+                .and_then(|(_, cut_id, inc)| cut_id.clone().map(|id| (id, *inc)));
+            (custom_messages, cut)
+        };
+        let display_cut_ref = display_cut_owned
+            .as_ref()
+            .map(|(id, inc)| (id.as_str(), *inc));
+
         let new_id = uuid::Uuid::new_v4().to_string();
         let now = jeikcode_capabilities::session::now_ms();
-        let (mut forked, lease) = match manager.fork_native_session_with_messages_into(
+        let (mut forked, lease) = match manager.fork_native_session_with_cut_into(
             &dest_manager,
             &source_id,
             &new_id,
-            custom_messages,
+            effective_custom_messages,
             target_message_count,
+            display_cut_ref,
             target_wd_str.as_deref(),
             now,
         ) {
@@ -14261,6 +14429,34 @@ async fn fork_session(
         )
         .await;
 
+        // `reconcile_forked_snapshot_for_workspace` 可能增删前置系统/工作区脚手架块导致下标偏移，
+        // 必须在最终提交前按真实存活消息重新对齐 `turn_stats[*].after_message` 坐标。
+        if !forked.meta.turn_stats.is_empty()
+            || forked
+                .snapshot
+                .messages
+                .iter()
+                .any(|m| m.meta.as_ref().is_some_and(|mm| mm.turn_id > 0))
+        {
+            let has_native_stats = forked
+                .meta
+                .turn_stats
+                .iter()
+                .any(|s| s.position_valid && s.turn_id > 0)
+                || forked
+                    .snapshot
+                    .messages
+                    .iter()
+                    .any(|m| m.meta.as_ref().is_some_and(|mm| mm.turn_id > 0));
+            if has_native_stats {
+                forked.meta.turn_stats =
+                    jeikcode_capabilities::session::manager::rebuild_forked_turn_stats(
+                        &forked.snapshot.messages,
+                        &forked.meta.turn_stats,
+                    );
+            }
+        }
+
         forked.meta.updated_at = now.saturating_add(1);
         forked.meta.message_count = u32::try_from(forked.snapshot.messages.len()).unwrap_or(0);
         // 用户通过 /fork 创建的是独立对话分支，不得被自动恢复分叉的侧栏折叠或 GC 清理隐藏。
@@ -14282,11 +14478,13 @@ async fn fork_session(
             forked.meta.user_renamed = true;
         }
         let next_meta = forked.meta.clone();
+        let next_presentation = forked.presentation.clone();
         let write_res = dest_manager.commit_native_runtime_mutation(
             &lease,
             &forked.snapshot,
-            |_, meta, _| {
+            |_, meta, presentation| {
                 *meta = next_meta;
+                *presentation = next_presentation;
                 Ok(())
             },
         );
@@ -17412,13 +17610,22 @@ pub(crate) fn ensure_v4_display_for_session(
             let boundary = messages[anchor + 1..]
                 .iter()
                 .find(|message| message.role.eq_ignore_ascii_case("user") && !message.synthetic);
+            let boundary_turn_id = boundary
+                .and_then(|message| message.turn_id)
+                .filter(|&tid| tid > 0)
+                .or_else(|| {
+                    messages[anchor + 1..]
+                        .iter()
+                        .find_map(|m| m.turn_id.filter(|&tid| tid > 0))
+                });
             let inputs = jeikcode_capabilities::session::inputs::list_global(&loaded.meta.id);
-            let prefix = display_prefix_from_transcript_with_inputs(
+            let prefix = display_prefix_from_transcript_with_inputs_and_turn(
                 &turns,
                 &inputs,
                 std::path::Path::new(&loaded.meta.working_dir),
                 boundary.and_then(|message| message.created_at),
                 boundary.map(|message| message.content.as_str()),
+                boundary_turn_id,
             );
             messages = splice_compacted_display(messages, prefix);
             propagate_contiguous_turn_ids(&mut messages);
@@ -35814,5 +36021,363 @@ mod session_b95e_regression_tests {
         let restored_legacy = display_record_to_message_info(&legacy_record);
         assert!(restored_legacy.is_steer);
         assert!(is_steer_user_message(&restored_legacy));
+    }
+
+    #[test]
+    fn mark_display_only_archive_rows_sets_editable_false_for_archived_user_and_assistant() {
+        use jeikcode_capabilities::session::{DisplayRecord, DISPLAY_VERSION};
+
+        let records = vec![
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 1,
+                role: "user".into(),
+                id: Some("u1".into()),
+                content: "sacred".into(),
+                ..DisplayRecord::default()
+            },
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 2,
+                role: "user".into(),
+                id: Some("u2".into()),
+                content: "archived user".into(),
+                ..DisplayRecord::default()
+            },
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 2,
+                role: "assistant".into(),
+                id: Some("a2".into()),
+                content: "archived assistant".into(),
+                ..DisplayRecord::default()
+            },
+        ];
+        let mut infos: Vec<MessageInfo> =
+            records.iter().map(display_record_to_message_info).collect();
+        let mut snapshot_ids = std::collections::HashSet::new();
+        snapshot_ids.insert("u1");
+
+        mark_display_only_archive_rows(&records, &mut infos, &snapshot_ids, 2, true);
+
+        assert_eq!(infos[0].internal_origin, None);
+        assert_eq!(infos[0].editable, Some(true));
+        assert_eq!(
+            infos[1].internal_origin.as_deref(),
+            Some("transcript_archive")
+        );
+        assert_eq!(infos[1].editable, Some(false));
+        assert_eq!(
+            infos[2].internal_origin.as_deref(),
+            Some("transcript_archive")
+        );
+        assert_eq!(infos[2].editable, Some(false));
+    }
+
+    #[test]
+    fn splice_compacted_display_keeps_unmatched_leading_user_before_prefix() {
+        let head_u1 = test_msg_info(
+            "user",
+            Some("u1"),
+            "unmatched sacred",
+            Some(100),
+            None,
+            false,
+        );
+        let anchor = test_msg_info(
+            "user",
+            None,
+            "<!-- jeikcode:anchor v1 -->\nsummary",
+            Some(500),
+            None,
+            true,
+        );
+        let tail_u3 = test_msg_info("user", Some("u3"), "turn 3", Some(600), Some(3), false);
+        let prefix = vec![test_msg_info(
+            "user",
+            Some("u2"),
+            "turn 2",
+            Some(300),
+            Some(2),
+            false,
+        )];
+
+        let spliced = splice_compacted_display(vec![head_u1, anchor, tail_u3], prefix);
+        let ids: Vec<Option<&str>> = spliced.iter().map(|m| m.id.as_deref()).collect();
+        assert_eq!(ids, vec![Some("u1"), Some("u2"), Some("u3")]);
+    }
+
+    #[tokio::test]
+    async fn fork_session_handles_compacted_mid_turn_first_user_and_pre_compaction_readonly() {
+        use crate::tests::{chat_test_state, ScopedChatHome};
+        use jeikcode_capabilities::session::{
+            DisplayRecord, PresentationEntry, PresentationFile, PresentationRole, SessionMeta,
+            StorageOwner, TurnStat, DISPLAY_VERSION,
+        };
+        use jeikcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws = ws_tmp.path().join("compacted_fork_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let hash = NativeSessionManager::project_hash(&ws);
+        let manager = NativeSessionManager::for_project(&ws);
+
+        let source_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let lease = manager.acquire_lease(source_id).unwrap();
+
+        let mut u1 = Message::user(format!(
+            "turn 1\n\n<system-reminder>\nCurrent session ID: {source_id}\n</system-reminder>"
+        ));
+        u1.id = Some("u1-id".into());
+        let mut anchor = Message::synthetic_user("<!-- jeikcode:anchor v1 -->\nsummary");
+        anchor.id = Some("anchor-id".into());
+        let mut u3 = Message::user("turn 3");
+        u3.id = Some("u3-id".into());
+        let mut a3 = Message::assistant("answer 3", Vec::new());
+        a3.id = Some("a3-id".into());
+        a3.meta = Some(MessageMeta {
+            turn_id: 3,
+            elapsed_ms: 120,
+            ..Default::default()
+        });
+        let mut u4 = Message::user("turn 4");
+        u4.id = Some("u4-id".into());
+        let mut a4 = Message::assistant("answer 4", Vec::new());
+        a4.id = Some("a4-id".into());
+        a4.meta = Some(MessageMeta {
+            turn_id: 4,
+            elapsed_ms: 210,
+            ..Default::default()
+        });
+
+        let mut snap =
+            SessionSnapshot::new(vec![Message::system("sys"), u1, anchor, u3, a3, u4, a4]);
+        snap.turn_counter = 4;
+        snap.cache_epoch = 1;
+
+        let mut meta = SessionMeta::new(source_id, ws.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.name = "Compacted Fork".into();
+        meta.user_renamed = true;
+        meta.message_count = snap.messages.len() as u32;
+        meta.turn_count = 4;
+        meta.compacted_context_tokens = Some(150_000);
+        meta.turn_stats = vec![
+            TurnStat {
+                after_message: 5,
+                position_valid: true,
+                turn_id: 3,
+                round_count: 1,
+                tool_call_count: 0,
+                duration_ms: 120,
+                total_tokens: 100,
+                errored: false,
+                used_tokens: 100,
+                ctx_window: 262_144,
+                model_usage: Vec::new(),
+                stop_reason: None,
+            },
+            TurnStat {
+                after_message: 7,
+                position_valid: true,
+                turn_id: 4,
+                round_count: 1,
+                tool_call_count: 0,
+                duration_ms: 210,
+                total_tokens: 120,
+                errored: false,
+                used_tokens: 120,
+                ctx_window: 262_144,
+                model_usage: Vec::new(),
+                stop_reason: None,
+            },
+        ];
+
+        let presentation = PresentationFile {
+            v: 1,
+            entries: vec![PresentationEntry {
+                anchor: jeikcode_capabilities::session::DisplayAnchor::AfterTurn { turn_id: 4 },
+                role: PresentationRole::Assistant,
+                text: "turn 4 banner".into(),
+            }],
+        };
+
+        manager
+            .commit_native_import(&lease, Some(&snap), Some(&presentation), &meta)
+            .unwrap();
+        drop(lease);
+
+        let drec =
+            |turn_id: u64, role: &str, id: &str, text: &str, origin: Option<&str>| DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: source_id.into(),
+                turn_id,
+                role: role.into(),
+                id: Some(id.into()),
+                content: text.into(),
+                internal_origin: origin.map(str::to_string),
+                ..DisplayRecord::default()
+            };
+        let mut a2_call = drec(2, "assistant", "a2-call-id", "", Some("transcript_archive"));
+        a2_call
+            .tool_calls
+            .push(jeikcode_capabilities::session::DisplayToolCall {
+                id: "tc_1".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            });
+        let mut t2_res = drec(2, "tool", "t2-id", "file body", Some("transcript_archive"));
+        t2_res.tool_call_id = Some("tc_1".into());
+        let display_rows = vec![
+            drec(1, "user", "u1-id", "turn 1", Some("transcript_archive")),
+            drec(
+                1,
+                "assistant",
+                "a1-id",
+                "answer 1",
+                Some("transcript_archive"),
+            ),
+            drec(2, "user", "u2-id", "turn 2", Some("transcript_archive")),
+            a2_call,
+            t2_res,
+            drec(
+                2,
+                "assistant",
+                "a2-id",
+                "answer 2",
+                Some("transcript_archive"),
+            ),
+            drec(3, "user", "u3-id", "turn 3", None),
+            drec(3, "assistant", "a3-id", "answer 3", None),
+            drec(4, "user", "u4-id", "turn 4", None),
+            drec(4, "assistant", "a4-id", "answer 4", None),
+        ];
+        manager
+            .rewrite_display_rows(source_id, &display_rows, 4, &[1, 2, 3, 4], false)
+            .unwrap();
+
+        let art_dir = manager.artifacts_dir(source_id).unwrap();
+        std::fs::create_dir_all(&art_dir).unwrap();
+        std::fs::write(art_dir.join("63156edb9ea63008.txt"), "archive content").unwrap();
+
+        // 1) 从压缩后中间轮 a3 分叉：必须裁剪 turn_stats（剔除 turn 4）与 presentation，保留 artifact。
+        let resp_mid = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((hash.clone(), source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_message_id: Some("a3-id".into()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_mid.status(), StatusCode::OK);
+        let body_mid = axum::body::to_bytes(resp_mid.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let forked_mid: ForkSessionResponse = serde_json::from_slice(&body_mid).unwrap();
+        let loaded_mid = manager.load_native_session(&forked_mid.id).unwrap();
+        assert!(loaded_mid.meta.compacted_context_tokens.is_none());
+        assert_eq!(
+            loaded_mid
+                .meta
+                .turn_stats
+                .iter()
+                .map(|s| s.turn_id)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert!(loaded_mid.presentation.entries.is_empty());
+        assert!(manager
+            .artifacts_dir(&forked_mid.id)
+            .unwrap()
+            .join("63156edb9ea63008.txt")
+            .is_file());
+        let (mid_dmeta, mid_drows) = manager.read_display(&forked_mid.id).unwrap().unwrap();
+        let mid_ids: std::collections::HashSet<String> =
+            mid_drows.iter().filter_map(|r| r.id.clone()).collect();
+        let mid_last_stat = loaded_mid
+            .meta
+            .turn_stats
+            .iter()
+            .map(|s| s.turn_id)
+            .max()
+            .unwrap_or(0);
+        assert!(v4_display_covers_completed_user_turns(
+            &mid_dmeta,
+            &mid_ids,
+            &loaded_mid.snapshot.messages,
+            &loaded_mid.meta.turn_stats,
+            mid_last_stat,
+        ));
+
+        // 2) 从压缩后第一条用户消息 u3 分叉（快照内无任何 Assistant turn_id）：turn_counter 不得归零！
+        let resp_u3 = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((hash.clone(), source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_message_id: Some("u3-id".into()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_u3.status(), StatusCode::OK);
+        let body_u3 = axum::body::to_bytes(resp_u3.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let forked_u3: ForkSessionResponse = serde_json::from_slice(&body_u3).unwrap();
+        let loaded_u3 = manager.load_native_session(&forked_u3.id).unwrap();
+        assert!(loaded_u3.snapshot.turn_counter >= 3);
+
+        // 3) 从压缩前只读消息 a2-id 分叉：不再报 409，而是由 display.jsonl 确定性重建并剥离 transcript_archive。
+        let resp_pre = fork_session(
+            State(state),
+            axum::Extension(SessionMode::Ide),
+            Path((hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_message_id: Some("a2-id".into()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_pre.status(), StatusCode::OK);
+        let body_pre = axum::body::to_bytes(resp_pre.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let forked_pre: ForkSessionResponse = serde_json::from_slice(&body_pre).unwrap();
+        let loaded_pre = manager.load_native_session(&forked_pre.id).unwrap();
+        assert_eq!(loaded_pre.snapshot.turn_counter, 2);
+        assert!(!loaded_pre
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains("<!-- jeikcode:anchor")));
+        assert!(loaded_pre
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.id.as_deref() == Some("a2-id")));
+        assert!(!loaded_pre
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.id.as_deref() == Some("u3-id")));
+        let (_, pre_drows) = manager.read_display(&forked_pre.id).unwrap().unwrap();
+        assert_eq!(pre_drows.last().unwrap().id.as_deref(), Some("a2-id"));
+        assert!(pre_drows
+            .iter()
+            .all(|r| r.internal_origin.as_deref() != Some("transcript_archive")));
     }
 }

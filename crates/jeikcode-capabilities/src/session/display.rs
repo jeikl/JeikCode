@@ -592,9 +592,17 @@ impl DisplayHook {
         let start = if let Some(pos) = anchored {
             pos
         } else if prompt_flushed_to_ledger {
-            // 如果前置切片已落盘且压缩裁掉了原始 u-1 锚点，从剩余消息起续写新增回复；
-            // 已落盘的旧消息会由 append_display_slice / append_display_turn 按 id 去重跳过。
-            0
+            // 如果前置切片已落盘且巨型单轮切分/压缩裁掉了原始 u-1 锚点，
+            // 从最后一个压缩锚点之后续写新增回复；避免从下标 0 扫到前置 System 脚手架。
+            convo
+                .messages
+                .iter()
+                .rposition(|message| {
+                    message.synthetic
+                        && (message.text.contains("<!-- jeikcode:anchor")
+                            || message.text.contains("Previous Conversation Summary"))
+                })
+                .map_or(0, |idx| idx + 1)
         } else {
             anchor
                 .map(|anchor| anchor.start_index.min(convo.messages.len()))
@@ -615,7 +623,8 @@ impl DisplayHook {
             .iter()
             .filter(|message| {
                 !(skip_turn_diagnostics && message.is_display_only())
-                    && !(prompt_flushed_to_ledger && message.synthetic)
+                    && !(prompt_flushed_to_ledger
+                        && (message.synthetic || message.role == Role::System))
                     // Kernel-injected `synthetic_user_with_images` messages carry tool images
                     // solely for the model & inflight recovery; UI filters synthetic rows, and
                     // writing base64 here would duplicate storage and hit MAX_JSONL_LINE_BYTES.
@@ -1138,6 +1147,16 @@ impl LifecycleHooks for DisplayHook {
     }
 }
 
+/// 分叉复制 `.display.jsonl` 时的截断方式。
+pub enum DisplayForkCut<'a> {
+    /// 按显式消息 ID 与是否包含目标本身确定性裁切（支持压缩前与压缩后任意消息分叉）。
+    ByMessageId { target_id: &'a str, inclusive: bool },
+    /// 按目标快照与源快照对比裁切（用于侧栏分叉等无显式 `target_message_id` 的路径）。
+    BySnapshot {
+        source_snapshot: &'a jeikcode_kernel::message::SessionSnapshot,
+    },
+}
+
 impl SessionManager {
     /// Append-only UI transcript (never compacted). Sibling of the snapshot.
     pub fn display_path(&self, id: &str) -> SessionResult<std::path::PathBuf> {
@@ -1302,6 +1321,11 @@ impl SessionManager {
             &completed_turns,
             meta.backfilled,
             &meta.flushed_slice_keys,
+            if meta.v >= 4 && !meta.completed_prompt_ids.is_empty() {
+                Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids))
+            } else {
+                None
+            },
         )
     }
 
@@ -1559,6 +1583,25 @@ impl SessionManager {
         self.rewrite_display_rows(id, records, last_turn_id, &[], true)
     }
 
+    /// 检查会话是否已在主元数据或原生转录中落盘过历史轮次，避免丢失 `.display.meta.json` 时误新建半截 `complete: true` 账本吃掉早期轮次。
+    fn has_prior_persisted_turns(&self, id: &str) -> bool {
+        if let Ok(meta_path) = self.meta_path(id) {
+            if let Ok(bytes) = std::fs::read(&meta_path) {
+                if let Ok(meta) = serde_json::from_slice::<super::SessionMeta>(&bytes) {
+                    if meta.turn_count > 0 || !meta.turn_stats.is_empty() {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Ok(jsonl_path) = self.jsonl_path(id) {
+            if std::fs::metadata(&jsonl_path).is_ok_and(|m| m.len() > 0) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Append an admitted user prompt directly to `display.jsonl` upon acceptance.
     /// This establishes the physical user record on disk BEFORE any model generation,
     /// ensuring that the prompt is already in the display transcript with an authoritative
@@ -1576,10 +1619,15 @@ impl SessionManager {
             let meta_path = self.display_meta_path(id)?;
             let mut meta = match read_display_meta_file(&meta_path)? {
                 Some(meta) => meta,
-                None => DisplayMeta {
-                    complete: true,
-                    ..DisplayMeta::default()
-                },
+                None => {
+                    if self.has_prior_persisted_turns(id) {
+                        return Ok(None);
+                    }
+                    DisplayMeta {
+                        complete: true,
+                        ..DisplayMeta::default()
+                    }
+                }
             };
             if meta.v != DISPLAY_VERSION || !meta.complete {
                 return Ok(None);
@@ -1641,32 +1689,46 @@ impl SessionManager {
         let path = self.display_path(id).ok()?;
         let mut file = std::fs::File::open(&path).ok()?;
         let len = file.metadata().ok()?.len();
-        let start = len.saturating_sub(64 * 1024);
-        file.seek(SeekFrom::Start(start)).ok()?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf).ok()?;
-        let decoded = String::from_utf8_lossy(&buf);
-        let mut lines: Vec<&str> = decoded.lines().collect();
-        if start > 0 && !lines.is_empty() {
-            lines.remove(0);
+        if len == 0 {
+            return None;
         }
-        for line in lines.iter().rev() {
-            let Ok(record) = serde_json::from_str::<DisplayRecord>(line) else {
-                continue;
-            };
-            if record.synthetic
-                || record.internal_origin.as_deref() == Some("turn_diagnostic")
-                || record.internal_origin.as_deref() == Some("verify_cadence")
-            {
-                continue;
+        // 逐步扩大尾部扫描窗口（64 KiB → 512 KiB → 4 MiB → 全量），避免单条大工具输出超过 64 KiB 时误退化为全表重写。
+        let mut window: u64 = 64 * 1024;
+        loop {
+            let start = len.saturating_sub(window);
+            file.seek(SeekFrom::Start(start)).ok()?;
+            let to_read = usize::try_from(len.saturating_sub(start)).ok()?;
+            let mut buf = Vec::with_capacity(to_read);
+            file.by_ref()
+                .take(to_read as u64)
+                .read_to_end(&mut buf)
+                .ok()?;
+            let decoded = String::from_utf8_lossy(&buf);
+            let mut lines: Vec<&str> = decoded.lines().collect();
+            if start > 0 && !lines.is_empty() {
+                lines.remove(0);
             }
-            if record.role.eq_ignore_ascii_case("user")
-                || record.role.eq_ignore_ascii_case("assistant")
-            {
-                return record.id;
+            for line in lines.iter().rev() {
+                let Ok(record) = serde_json::from_str::<DisplayRecord>(line) else {
+                    continue;
+                };
+                if record.synthetic
+                    || record.internal_origin.as_deref() == Some("turn_diagnostic")
+                    || record.internal_origin.as_deref() == Some("verify_cadence")
+                {
+                    continue;
+                }
+                if record.role.eq_ignore_ascii_case("user")
+                    || record.role.eq_ignore_ascii_case("assistant")
+                {
+                    return record.id;
+                }
             }
+            if start == 0 {
+                return None;
+            }
+            window = (window.saturating_mul(8)).min(len);
         }
-        None
     }
 
     fn notice_insertion_index(records: &[DisplayRecord], notice: &DisplayRecord) -> usize {
@@ -1717,12 +1779,17 @@ impl SessionManager {
             let meta_path = self.display_meta_path(id)?;
             let mut meta = match read_display_meta_file(&meta_path)? {
                 Some(meta) => meta,
-                // 若 `.display.meta.json` 尚未建立（即便 turn_id > 1），按完备初始元数据落盘，
-                // 避免首张通知被静默丢弃并退化为仅靠快照兜底。
-                None => DisplayMeta {
-                    complete: true,
-                    ..DisplayMeta::default()
-                },
+                // 若 `.display.meta.json` 尚未建立且磁盘上无既有轮次（例如全新会话首张通知），
+                // 按完备初始元数据落盘；若已有历史轮次却丢失了展示元数据，必须拒绝新建半截账本以免吃掉早期历史。
+                None => {
+                    if self.has_prior_persisted_turns(id) {
+                        return Ok(None);
+                    }
+                    DisplayMeta {
+                        complete: true,
+                        ..DisplayMeta::default()
+                    }
+                }
             };
             if meta.v != DISPLAY_VERSION || !meta.complete {
                 tracing::warn!(
@@ -1798,6 +1865,7 @@ impl SessionManager {
                             &meta.completed_turns,
                             meta.backfilled,
                             &meta.flushed_slice_keys,
+                            Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
                         )?;
                         let result = self
                             .read_display(id)?
@@ -1829,6 +1897,7 @@ impl SessionManager {
                         &meta.completed_turns,
                         meta.backfilled,
                         &meta.flushed_slice_keys,
+                        Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
                     )?;
                     let inserted = self
                         .read_display(id)?
@@ -2012,6 +2081,7 @@ impl SessionManager {
                 &meta.completed_turns,
                 meta.backfilled,
                 &meta.flushed_slice_keys,
+                Some((&meta.completed_prompt_ids, &meta.admitted_prompt_ids)),
             )?;
             Ok(true)
         })
@@ -2051,9 +2121,11 @@ impl SessionManager {
             completed_turns,
             backfilled,
             &[],
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rewrite_display_rows_with_slices_unlocked(
         &self,
         id: &str,
@@ -2062,6 +2134,7 @@ impl SessionManager {
         completed_turns: &[u64],
         backfilled: bool,
         flushed_slice_keys: &[String],
+        preserved_prompt_ids: Option<(&[String], &[String])>,
     ) -> SessionResult<()> {
         // Drop the old index first: a crash between the log rewrite and the new
         // index must never leave a same-length stale index that still passes the
@@ -2069,15 +2142,41 @@ impl SessionManager {
         if let Ok(path) = self.display_index_path(id) {
             let _ = std::fs::remove_file(path);
         }
-        let prompt_ids = display_completed_prompt_ids(records);
+        let surviving_user_ids = display_completed_prompt_ids(records);
+        let (completed_prompt_ids, admitted_prompt_ids) =
+            if let Some((prev_completed, prev_admitted)) = preserved_prompt_ids {
+                // 通知插槽/展示行原地重写时，只能按仍存活的用户消息 ID 对原有完成集合做交集裁剪，
+                // 绝不能把刚刚入队仍在执行的 `admitted` 用户提问提前晋升成 `completed`，
+                // 否则本轮 `append_display_slice` 与 `append_display_turn` 会将其助手回复静默丢弃。
+                let surviving_set: std::collections::HashSet<&str> =
+                    surviving_user_ids.iter().map(String::as_str).collect();
+                let mut completed: Vec<String> = Vec::new();
+                for pid in prev_completed {
+                    if surviving_set.contains(pid.as_str()) {
+                        Self::push_bounded_ids(&mut completed, pid, MAX_COMPLETED_TURNS);
+                    }
+                }
+                let mut admitted: Vec<String> = Vec::new();
+                for pid in prev_admitted {
+                    if surviving_set.contains(pid.as_str()) {
+                        Self::push_bounded_ids(&mut admitted, pid, MAX_COMPLETED_TURNS);
+                    }
+                }
+                for pid in &surviving_user_ids {
+                    Self::push_bounded_ids(&mut admitted, pid, MAX_COMPLETED_TURNS);
+                }
+                (completed, admitted)
+            } else {
+                (surviving_user_ids.clone(), surviving_user_ids)
+            };
         let flushed_record_ids = display_record_ids_for_meta(records);
         let mut incomplete = DisplayMeta {
             complete: false,
             last_turn_id: 0,
             last_seq: 0,
             completed_turns: completed_turns.to_vec(),
-            completed_prompt_ids: prompt_ids.clone(),
-            admitted_prompt_ids: prompt_ids,
+            completed_prompt_ids,
+            admitted_prompt_ids,
             flushed_record_ids,
             flushed_slice_keys: flushed_slice_keys.to_vec(),
             backfilled,
@@ -2233,30 +2332,230 @@ impl SessionManager {
         source_snapshot: &jeikcode_kernel::message::SessionSnapshot,
         target_snapshot: &jeikcode_kernel::message::SessionSnapshot,
     ) -> SessionResult<()> {
+        let _ = self.copy_display_cut_into(
+            dest_manager,
+            source_id,
+            dest_id,
+            DisplayForkCut::BySnapshot { source_snapshot },
+            target_snapshot,
+        )?;
+        Ok(())
+    }
+
+    /// 跨项目桶按确定性截断点克隆并同步裁剪 `.display.jsonl`，返回裁剪后的 `last_turn_id`
+    /// （若源会话无展示日志则返 `None`）。
+    pub fn copy_display_cut_into(
+        &self,
+        dest_manager: &Self,
+        source_id: &str,
+        dest_id: &str,
+        cut: DisplayForkCut<'_>,
+        target_snapshot: &jeikcode_kernel::message::SessionSnapshot,
+    ) -> SessionResult<Option<u64>> {
         let Some((meta, records)) = self.read_display(source_id)? else {
-            return Ok(());
+            return Ok(None);
         };
         let same_bucket = std::ptr::eq(self, dest_manager) || self.root() == dest_manager.root();
-        if same_bucket
-            && source_id == dest_id
-            && target_snapshot.messages.len() == source_snapshot.messages.len()
-        {
-            return Ok(());
+        if same_bucket && source_id == dest_id {
+            if let DisplayForkCut::BySnapshot { source_snapshot } = cut {
+                if target_snapshot.messages.len() == source_snapshot.messages.len() {
+                    return Ok(Some(meta.last_turn_id));
+                }
+            }
         }
         if target_snapshot.messages.is_empty() {
-            return dest_manager.rewrite_display_rows(dest_id, &[], 0, &[], false);
+            dest_manager.rewrite_display_rows(dest_id, &[], 0, &[], false)?;
+            return Ok(Some(0));
         }
 
-        let keep_ids: std::collections::HashSet<&str> = target_snapshot
+        let live_snapshot_ids: std::collections::HashSet<&str> = target_snapshot
             .messages
             .iter()
             .filter_map(|message| message.id.as_deref())
             .collect();
-        let keep_len = target_snapshot
+
+        let finalize_kept = |mut kept: Vec<DisplayRecord>,
+                             records: &[DisplayRecord],
+                             tail_start: usize|
+         -> SessionResult<Option<u64>> {
+            for record in &mut kept {
+                record.session_id = dest_id.to_string();
+                // 压缩前消息若已被重建为新分支快照的活消息，必须剥离原分支的 `transcript_archive` 标记。
+                if record.internal_origin.as_deref() == Some("transcript_archive")
+                    && record
+                        .id
+                        .as_deref()
+                        .is_some_and(|rid| live_snapshot_ids.contains(rid))
+                {
+                    record.internal_origin = None;
+                }
+            }
+            let last_turn_id = kept.iter().map(|r| r.turn_id).max().unwrap_or(0);
+            let incomplete_dropped_turns: std::collections::HashSet<u64> = records
+                .get(tail_start..)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|r| {
+                    r.turn_id > 0
+                        && r.internal_origin.as_deref() != Some("presentation")
+                        && r.internal_origin.as_deref() != Some("turn_diagnostic")
+                        && r.internal_origin.as_deref() != Some("verify_cadence")
+                })
+                .map(|r| r.turn_id)
+                .collect();
+            let completed_turns: Vec<u64> = meta
+                .completed_turns
+                .iter()
+                .copied()
+                .filter(|turn_id| {
+                    !incomplete_dropped_turns.contains(turn_id)
+                        && kept.iter().any(|r| r.turn_id == *turn_id)
+                })
+                .collect();
+            dest_manager.rewrite_display_rows(
+                dest_id,
+                &kept,
+                last_turn_id,
+                &completed_turns,
+                meta.backfilled,
+            )?;
+            Ok(Some(last_turn_id))
+        };
+
+        // 1) 显式按 `target_id` 确定性裁切。
+        if let DisplayForkCut::ByMessageId {
+            target_id,
+            inclusive,
+        } = cut
+        {
+            if let Some(idx) = records
+                .iter()
+                .rposition(|r| r.id.as_deref() == Some(target_id))
+            {
+                let mut keep = if inclusive { idx + 1 } else { idx };
+                if inclusive {
+                    let target_turn = records[idx].turn_id;
+                    while let Some(next) = records.get(keep) {
+                        let same_turn_presentation = next.turn_id == target_turn
+                            && next.internal_origin.as_deref() == Some("presentation");
+                        let anchored_notice = (next.internal_origin.as_deref()
+                            == Some("turn_diagnostic")
+                            || next.internal_origin.as_deref() == Some("verify_cadence"))
+                            && next.anchor_message_id.as_deref() == Some(target_id);
+                        if same_turn_presentation || anchored_notice {
+                            keep += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let kept = records[..keep].to_vec();
+                return finalize_kept(kept, &records, keep);
+            }
+        }
+
+        // 2) `BySnapshot` 或目标 ID 不在展示日志中时：优先按 `target_snapshot` 末尾真实消息 ID 精切。
+        let non_sys_msgs: Vec<&jeikcode_kernel::message::Message> = target_snapshot
             .messages
-            .len()
-            .min(source_snapshot.messages.len());
-        let dropped = &source_snapshot.messages[keep_len..];
+            .iter()
+            .filter(|m| !m.synthetic && m.role != Role::System)
+            .collect();
+        if let Some(&last_msg) = non_sys_msgs.last() {
+            // 若最后一条是尚未写入源展示日志的用户提问（侧栏运行中分叉常见），退一步看前一条非系统消息。
+            let anchor_pos = last_msg
+                .id
+                .as_deref()
+                .and_then(|id| records.iter().rposition(|r| r.id.as_deref() == Some(id)))
+                .map(|pos| (pos, last_msg))
+                .or_else(|| {
+                    if last_msg.role == Role::User && non_sys_msgs.len() >= 2 {
+                        let prev = non_sys_msgs[non_sys_msgs.len() - 2];
+                        prev.id.as_deref().and_then(|id| {
+                            records
+                                .iter()
+                                .rposition(|r| r.id.as_deref() == Some(id))
+                                .map(|pos| (pos, prev))
+                        })
+                    } else {
+                        None
+                    }
+                });
+            if let Some((pos, anchor_msg)) = anchor_pos {
+                let mut keep = pos + 1;
+                let anchor_turn = records[pos].turn_id;
+                let anchor_id = anchor_msg.id.as_deref();
+                while let Some(next) = records.get(keep) {
+                    let is_notice = next.internal_origin.as_deref() == Some("turn_diagnostic")
+                        || next.internal_origin.as_deref() == Some("verify_cadence");
+                    let same_turn_presentation = anchor_msg.role != Role::User
+                        && next.turn_id == anchor_turn
+                        && next.internal_origin.as_deref() == Some("presentation");
+                    let attached_notice = is_notice
+                        && (next.anchor_message_id.as_deref() == anchor_id
+                            || (anchor_msg.role != Role::User
+                                && next.anchor_message_id.is_none()
+                                && next.turn_id == anchor_turn));
+                    if same_turn_presentation || attached_notice {
+                        keep += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut kept = records[..keep].to_vec();
+                // 补写尚未落盘的末尾用户提问（如回复进行中侧栏分叉）
+                if last_msg.role == Role::User
+                    && !crate::reminder::is_system_reminder(&last_msg.text)
+                {
+                    let already_in_kept = last_msg
+                        .id
+                        .as_deref()
+                        .is_some_and(|tid| kept.iter().any(|r| r.id.as_deref() == Some(tid)));
+                    if !already_in_kept {
+                        let next_turn = kept.iter().map(|r| r.turn_id).max().unwrap_or(0) + 1;
+                        let next_seq = kept.iter().map(|r| r.seq).max().unwrap_or(0) + 1;
+                        kept.push(DisplayRecord {
+                            session_id: dest_id.to_string(),
+                            turn_id: next_turn,
+                            index: 0,
+                            seq: next_seq,
+                            role: "user".to_string(),
+                            id: last_msg.id.clone(),
+                            content: super::user_text_for_display(
+                                std::path::Path::new(""),
+                                &last_msg.text,
+                            ),
+                            images: last_msg
+                                .images
+                                .iter()
+                                .map(|img| DisplayImage {
+                                    media_type: img.media_type.clone(),
+                                    data: img.data.clone(),
+                                    missing: false,
+                                })
+                                .collect(),
+                            created_at: (last_msg.created_at_ms > 0)
+                                .then_some(last_msg.created_at_ms),
+                            ..DisplayRecord::default()
+                        });
+                    }
+                }
+                return finalize_kept(kept, &records, keep);
+            }
+        }
+
+        // 3) 兼容无 ID 旧快照回退扫描（保留既有语义并修复 `surviving_max_turn == 0` 提前 break 缺陷）。
+        let source_snapshot = match cut {
+            DisplayForkCut::BySnapshot { source_snapshot } => Some(source_snapshot),
+            DisplayForkCut::ByMessageId { .. } => None,
+        };
+        let keep_ids = &live_snapshot_ids;
+        let dropped: &[jeikcode_kernel::message::Message] = match source_snapshot {
+            Some(src) => {
+                let keep_len = target_snapshot.messages.len().min(src.messages.len());
+                &src.messages[keep_len..]
+            }
+            None => &[],
+        };
         let dropped_ids: std::collections::HashSet<&str> = dropped
             .iter()
             .filter_map(|message| message.id.as_deref())
@@ -2316,25 +2615,32 @@ impl SessionManager {
         let mut seen_last_turn_matches = 0usize;
 
         let mut kept = Vec::with_capacity(records.len());
-        for record in records {
+        let mut stopped_at = records.len();
+        for (rec_idx, record) in records.iter().enumerate() {
             let record_is_kept = record
                 .id
                 .as_deref()
                 .is_some_and(|rid| keep_ids.contains(rid));
+            let is_notice = record.internal_origin.as_deref() == Some("turn_diagnostic")
+                || record.internal_origin.as_deref() == Some("verify_cadence");
             if record
                 .id
                 .as_deref()
                 .is_some_and(|rid| dropped_ids.contains(rid))
             {
+                stopped_at = rec_idx;
                 break;
             }
             if !record_is_kept && surviving_max_turn > 0 && record.turn_id > surviving_max_turn {
+                stopped_at = rec_idx;
                 break;
             }
             if !record_is_kept
+                && !is_notice
                 && surviving_max_turn == 0
                 && min_dropped_turn.is_some_and(|dt| record.turn_id >= dt)
             {
+                stopped_at = rec_idx;
                 break;
             }
             if record
@@ -2347,8 +2653,6 @@ impl SessionManager {
             let cuts_at_this_record = if dropped.is_empty() {
                 false
             } else if let Some(last_msg) = last_kept {
-                // 若截断点落在一个回合的用户提问处或同一回合中间步骤，必须在保留该记录后立即截断，
-                // 避免同 turn_id 的后续推理、工具调用与最终回答残留到分叉会话的 display.jsonl 中。
                 let stop_immediately =
                     last_msg.role == Role::User || dropped_turns.contains(&record.turn_id);
                 if stop_immediately {
@@ -2371,15 +2675,13 @@ impl SessionManager {
             } else {
                 false
             };
-            let mut next = record;
-            next.session_id = dest_id.to_string();
-            kept.push(next);
+            kept.push(record.clone());
             if cuts_at_this_record {
+                stopped_at = rec_idx + 1;
                 break;
             }
         }
 
-        // 若目标快照末尾包含尚未写入源展示日志的真实用户消息（例如模型回复进行中从侧栏分叉），补写一条展示记录避免丢失最后提问。
         if let Some(tail) = target_snapshot.messages.last() {
             if tail.role == Role::User
                 && !tail.synthetic
@@ -2419,21 +2721,7 @@ impl SessionManager {
             }
         }
 
-        let last_turn_id = kept.iter().map(|r| r.turn_id).max().unwrap_or(0);
-        let completed_turns: Vec<u64> = meta
-            .completed_turns
-            .into_iter()
-            .filter(|turn_id| {
-                !dropped_turns.contains(turn_id) && kept.iter().any(|r| r.turn_id == *turn_id)
-            })
-            .collect();
-        dest_manager.rewrite_display_rows(
-            dest_id,
-            &kept,
-            last_turn_id,
-            &completed_turns,
-            meta.backfilled,
-        )
+        finalize_kept(kept, &records, stopped_at)
     }
 
     fn invalidate_display_unlocked(&self, id: &str) -> SessionResult<()> {
@@ -3566,5 +3854,232 @@ mod tests {
         assert!(json.contains("\"is_steer\":true"));
         let parsed: DisplayRecord = serde_json::from_str(&json).unwrap();
         assert!(parsed.is_steer);
+    }
+
+    #[test]
+    fn notice_rewrite_after_admitted_user_preserves_incomplete_turn_and_lands_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let id = "s-b1-notice-preserve";
+
+        let mut u1 = DisplayRecord::default();
+        u1.session_id = id.into();
+        u1.turn_id = 1;
+        u1.role = "user".into();
+        u1.id = Some("u1".into());
+        u1.content = "first".into();
+        let mut a1 = DisplayRecord::default();
+        a1.session_id = id.into();
+        a1.turn_id = 1;
+        a1.index = 1;
+        a1.role = "assistant".into();
+        a1.id = Some("a1".into());
+        a1.content = "first reply".into();
+        mgr.append_display_turn(id, 1, &[u1, a1]).unwrap();
+
+        // 回合 2 提问刚入队写盘（仅进入 admitted_prompt_ids，尚未进入 completed_prompt_ids）。
+        mgr.append_display_user(id, "u2", "second", &[], Some(200))
+            .unwrap()
+            .unwrap();
+
+        // 回合边界压缩通知以上一轮 a1 为锚点插入，触发 can_fast_append == false 与全表重写；
+        // 重写绝不能把仍在执行的 u2 提前晋升为 completed_prompt_ids。
+        mgr.upsert_display_notice_record(
+            id,
+            DisplayRecord {
+                turn_id: 1,
+                id: Some("compact-1".into()),
+                event_id: Some("compact-1".into()),
+                anchor_message_id: Some("a1".into()),
+                content: "compacted".into(),
+                ..DisplayRecord::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let (meta_mid, _) = mgr.read_display(id).unwrap().unwrap();
+        assert!(meta_mid.admitted_prompt_ids.iter().any(|k| k == "u2"));
+        assert!(!meta_mid.completed_prompt_ids.iter().any(|k| k == "u2"));
+
+        // 本轮结束落盘 u2 + a2：a2 必须成功写入，绝不能被误判重复而静默丢弃。
+        let mut u2 = DisplayRecord::default();
+        u2.session_id = id.into();
+        u2.turn_id = 2;
+        u2.role = "user".into();
+        u2.id = Some("u2".into());
+        u2.content = "second".into();
+        let mut a2 = DisplayRecord::default();
+        a2.session_id = id.into();
+        a2.turn_id = 2;
+        a2.index = 1;
+        a2.role = "assistant".into();
+        a2.id = Some("a2".into());
+        a2.content = "second reply".into();
+        mgr.append_display_turn(id, 2, &[u2, a2]).unwrap();
+
+        let (meta_done, rows_done) = mgr.read_display(id).unwrap().unwrap();
+        assert!(meta_done.completed_prompt_ids.iter().any(|k| k == "u2"));
+        assert!(rows_done.iter().any(|r| r.id.as_deref() == Some("a2")));
+    }
+
+    #[test]
+    fn read_last_non_diagnostic_anchor_id_scans_past_64kb_tool_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let id = "s-b1-64kb";
+
+        let mut u1 = DisplayRecord::default();
+        u1.session_id = id.into();
+        u1.turn_id = 1;
+        u1.role = "user".into();
+        u1.id = Some("u1".into());
+        u1.content = "run big".into();
+        let mut a1 = DisplayRecord::default();
+        a1.session_id = id.into();
+        a1.turn_id = 1;
+        a1.index = 1;
+        a1.role = "assistant".into();
+        a1.id = Some("a1".into());
+        a1.content = "calling tool".into();
+        let mut tool = DisplayRecord::default();
+        tool.session_id = id.into();
+        tool.turn_id = 1;
+        tool.index = 2;
+        tool.role = "tool".into();
+        tool.id = Some("t1".into());
+        tool.tool_call_id = Some("call_1".into());
+        tool.content = "x".repeat(80 * 1024);
+
+        mgr.rewrite_display_rows(id, &[u1, a1, tool], 1, &[1], false)
+            .unwrap();
+
+        assert_eq!(
+            mgr.read_last_non_diagnostic_anchor_id(id).as_deref(),
+            Some("a1")
+        );
+    }
+
+    #[test]
+    fn missing_display_meta_rejects_partial_log_when_prior_turns_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let id = "s-b1-prior-turns";
+
+        let mut meta = super::super::SessionMeta::new(id, dir.path().to_string_lossy(), 100);
+        meta.turn_count = 3;
+        mgr.write_meta(&meta).unwrap();
+
+        let user_res = mgr
+            .append_display_user(id, "u4", "turn 4", &[], Some(400))
+            .unwrap();
+        assert!(user_res.is_none());
+
+        let notice_res = mgr
+            .upsert_display_notice_record(
+                id,
+                DisplayRecord {
+                    turn_id: 4,
+                    id: Some("n4".into()),
+                    event_id: Some("n4".into()),
+                    content: "notice".into(),
+                    ..DisplayRecord::default()
+                },
+            )
+            .unwrap();
+        assert!(notice_res.is_none());
+        assert!(mgr.read_display(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn copy_display_cut_into_handles_by_message_id_and_unpersisted_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SessionManager::with_root(dir.path());
+        let src = "s-c1-src";
+
+        let rec = |turn_id: u64, role: &str, id: &str, origin: Option<&str>| DisplayRecord {
+            v: DISPLAY_VERSION,
+            session_id: src.into(),
+            turn_id,
+            role: role.into(),
+            id: Some(id.into()),
+            content: format!("{role}-{id}"),
+            internal_origin: origin.map(str::to_string),
+            ..DisplayRecord::default()
+        };
+        let mut notice = rec(1, "assistant", "n1", Some("turn_diagnostic"));
+        notice.anchor_message_id = Some("a1".into());
+        let rows = vec![
+            rec(1, "user", "u1", Some("transcript_archive")),
+            rec(1, "assistant", "a1", Some("transcript_archive")),
+            notice,
+            rec(2, "user", "u2", None),
+            rec(2, "assistant", "a2_partial", None),
+        ];
+        mgr.rewrite_display_rows(src, &rows, 2, &[1], false)
+            .unwrap();
+
+        let mut mu1 = Message::user("user-u1");
+        mu1.id = Some("u1".into());
+        let mut ma1 = Message::assistant("assistant-a1", vec![]);
+        ma1.id = Some("a1".into());
+        let reconstructed = jeikcode_kernel::message::SessionSnapshot::new(vec![mu1, ma1]);
+
+        let dst_id_cut = "s-c1-dst-id";
+        let last_turn = mgr
+            .copy_display_cut_into(
+                &mgr,
+                src,
+                dst_id_cut,
+                DisplayForkCut::ByMessageId {
+                    target_id: "a1",
+                    inclusive: true,
+                },
+                &reconstructed,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(last_turn, 1);
+        let (dst_meta, dst_rows) = mgr.read_display(dst_id_cut).unwrap().unwrap();
+        assert_eq!(dst_rows.len(), 3);
+        assert!(dst_rows[0].internal_origin.is_none());
+        assert!(dst_rows[1].internal_origin.is_none());
+        assert_eq!(dst_rows[2].id.as_deref(), Some("n1"));
+        assert_eq!(dst_meta.completed_turns, vec![1]);
+
+        // 目标快照比源快照更长且末尾有尚未写入源展示日志的 u3，且包含部分流式 a2_partial：
+        // BySnapshot 必须截掉 a2_partial 并补上 u3。
+        let source_snap = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            Message::user("user-u1"),
+            Message::assistant("assistant-a1", vec![]),
+        ]);
+        let mut mu2 = Message::user("user-u2");
+        mu2.id = Some("u2".into());
+        let mut mu3 = Message::user("user-u3");
+        mu3.id = Some("u3".into());
+        let sidebar_target = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            reconstructed.messages[0].clone(),
+            reconstructed.messages[1].clone(),
+            mu2,
+            mu3,
+        ]);
+        let dst_snap_cut = "s-c1-dst-snap";
+        let _ = mgr
+            .copy_display_cut_into(
+                &mgr,
+                src,
+                dst_snap_cut,
+                DisplayForkCut::BySnapshot {
+                    source_snapshot: &source_snap,
+                },
+                &sidebar_target,
+            )
+            .unwrap()
+            .unwrap();
+        let (_, snap_rows) = mgr.read_display(dst_snap_cut).unwrap().unwrap();
+        assert!(snap_rows
+            .iter()
+            .all(|r| r.id.as_deref() != Some("a2_partial")));
+        assert_eq!(snap_rows.last().unwrap().id.as_deref(), Some("u3"));
     }
 }

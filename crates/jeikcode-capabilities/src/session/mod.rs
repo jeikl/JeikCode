@@ -47,8 +47,8 @@ pub mod user_wrap;
 pub use crate::tools::write_state::WriteStateHook;
 pub use context::SessionContextHook;
 pub use display::{
-    DisplayHook, DisplayImage, DisplayIndexRow, DisplayMeta, DisplayRecord, DisplayToolCall,
-    DISPLAY_VERSION,
+    DisplayForkCut, DisplayHook, DisplayImage, DisplayIndexRow, DisplayMeta, DisplayRecord,
+    DisplayToolCall, DISPLAY_VERSION,
 };
 pub use eval_trace::{
     default_bundles_dir_for, evaluate_session_metrics, prune_eval_storage, read_trace_records,

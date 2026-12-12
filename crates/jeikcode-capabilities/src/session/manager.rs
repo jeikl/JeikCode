@@ -1194,7 +1194,7 @@ impl SessionManager {
     }
 
     /// 会话唯一待办。完成并 stop 之后文件删掉，下次读取为空。
-    fn persist_todo_board(&self, id: &str) -> SessionResult<()> {
+    pub fn persist_todo_board(&self, id: &str) -> SessionResult<()> {
         let path = self.todo_board_path(id)?;
         if crate::tools::todo_session_is_closed(id) {
             if path.exists() {
@@ -2493,10 +2493,37 @@ impl SessionManager {
         target_working_dir: Option<&str>,
         now_ms: i64,
     ) -> SessionResult<(LoadedSession, SessionLease)> {
+        self.fork_native_session_with_cut_into(
+            destination_manager,
+            source_id,
+            destination_id,
+            custom_messages,
+            target_message_count,
+            None,
+            target_working_dir,
+            now_ms,
+        )
+    }
+
+    /// 跨项目桶克隆原生会话，并支持传入显式展示截断点 `(target_id, inclusive)` 与自定义重构快照消息。
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_native_session_with_cut_into(
+        &self,
+        destination_manager: &SessionManager,
+        source_id: &str,
+        destination_id: &str,
+        custom_messages: Option<Vec<jeikcode_kernel::message::Message>>,
+        target_message_count: Option<usize>,
+        display_cut_target: Option<(&str, bool)>,
+        target_working_dir: Option<&str>,
+        now_ms: i64,
+    ) -> SessionResult<(LoadedSession, SessionLease)> {
         let mut source = self.load_native_session(source_id)?;
         let source_snapshot_full = source.snapshot.clone();
         self.reap_abandoned_forks(&source);
         let destination_lease = destination_manager.acquire_lease(destination_id)?;
+        let is_partial_or_custom = custom_messages.is_some() || target_message_count.is_some();
+        let has_custom_messages = custom_messages.is_some();
         if let Some(messages) = custom_messages {
             source.snapshot.messages = messages;
             if let Some(count) = target_message_count {
@@ -2575,24 +2602,114 @@ impl SessionManager {
             base_turn_count: source.meta.turn_count,
             independent: false,
         });
-        let forked = LoadedSession {
+        let mut presentation = source.presentation;
+        if is_partial_or_custom {
+            // 分叉被裁剪过上下文时，必须作废旧估算占用，并按存活快照裁剪/重建 turn_stats，
+            // 避免新分叉打开时被源会话后续轮次的 `turn_stats` 误判残缺并走回填抹历史。
+            meta.compacted_context_tokens = None;
+            if has_custom_messages {
+                meta.turn_stats =
+                    rebuild_forked_turn_stats(&source.snapshot.messages, &meta.turn_stats);
+            } else {
+                let keep_len = source.snapshot.messages.len();
+                meta.turn_stats
+                    .retain(|stat| stat.after_message <= keep_len);
+            }
+            meta.turn_count = u32::try_from(
+                meta.turn_stats
+                    .iter()
+                    .filter(|s| s.turn_id != 0)
+                    .map(|s| s.turn_id)
+                    .max()
+                    .unwrap_or(meta.turn_stats.len() as u64),
+            )
+            .unwrap_or(0);
+        }
+        let mut forked = LoadedSession {
             meta,
             snapshot: source.snapshot,
-            presentation: source.presentation,
+            presentation: presentation.clone(),
         };
+        let _ = fs::create_dir_all(destination_manager.root());
+        let display_cut = match display_cut_target {
+            Some((target_id, inclusive)) => super::display::DisplayForkCut::ByMessageId {
+                target_id,
+                inclusive,
+            },
+            None => super::display::DisplayForkCut::BySnapshot {
+                source_snapshot: &source_snapshot_full,
+            },
+        };
+        let display_last_turn = self
+            .copy_display_cut_into(
+                destination_manager,
+                source_id,
+                destination_id,
+                display_cut,
+                &forked.snapshot,
+            )
+            .ok()
+            .flatten();
+        if let Some(d_last) = display_last_turn {
+            // 从压缩后首条用户消息或 U1 分叉时 `derive_counters` 可能返 0；
+            // 必须以展示日志已有最大 turn_id 保底 `turn_counter`，防止续聊回绕回 turn_id=1 撞车。
+            if forked.snapshot.turn_counter < d_last {
+                forked.snapshot.turn_counter = d_last;
+            }
+        }
+        let effective_max_turn = display_last_turn
+            .unwrap_or(0)
+            .max(forked.snapshot.turn_counter);
+        if is_partial_or_custom {
+            let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
+            let _ = presentation.retain_turns(&surviving_turns);
+            forked.presentation = presentation;
+            let stat_max = forked
+                .meta
+                .turn_stats
+                .iter()
+                .filter(|s| s.turn_id != 0)
+                .map(|s| s.turn_id)
+                .max()
+                .unwrap_or(0);
+            forked.meta.turn_count =
+                u32::try_from(effective_max_turn.max(stat_max)).unwrap_or(forked.meta.turn_count);
+        }
         destination_manager.commit_native_import(
             &destination_lease,
             Some(&forked.snapshot),
             Some(&forked.presentation),
             &forked.meta,
         )?;
-        let _ = self.sync_display_to_snapshot_into(
-            destination_manager,
-            source_id,
-            destination_id,
-            &source_snapshot_full,
-            &forked.snapshot,
-        );
+        if let (Ok(src_art), Ok(dst_art)) = (
+            self.artifacts_dir(source_id),
+            destination_manager.artifacts_dir(destination_id),
+        ) {
+            if src_art.is_dir() {
+                copy_dir_files_best_effort(&src_art, &dst_art);
+            }
+        }
+        if let (Ok(src_img), Ok(dst_img)) = (
+            self.path_for(source_id, "images.json"),
+            destination_manager.path_for(destination_id, "images.json"),
+        ) {
+            if src_img.is_file() {
+                let _ = fs::copy(&src_img, &dst_img);
+            }
+        }
+        if let (Ok(src_jsonl), Ok(dst_jsonl)) = (
+            self.jsonl_path(source_id),
+            destination_manager.jsonl_path(destination_id),
+        ) {
+            if src_jsonl.is_file() {
+                let _ = fs::copy(&src_jsonl, &dst_jsonl);
+                if is_partial_or_custom {
+                    let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
+                    let _ = destination_manager
+                        .retain_transcript_turns(destination_id, &surviving_turns);
+                }
+            }
+        }
         if let (Ok(src), Ok(dst)) = (
             self.bashkw_path(source_id),
             destination_manager.bashkw_path(destination_id),
@@ -2601,18 +2718,28 @@ impl SessionManager {
                 let _ = fs::copy(&src, &dst);
             }
         }
-        if let (Ok(src), Ok(dst)) = (
-            self.todo_board_path(source_id),
-            destination_manager.todo_board_path(destination_id),
-        ) {
-            if src.is_file() {
-                let _ = fs::copy(&src, &dst);
+        if is_partial_or_custom {
+            let derived = crate::tools::derive_current_todos(&forked.snapshot.messages);
+            if derived.is_empty() {
+                crate::tools::clear_todo_board(destination_id);
+            } else {
+                crate::tools::commit_todo_board(destination_id, &derived);
             }
-        }
-        if let Some(board) = crate::tools::read_todo_board(source_id) {
-            crate::tools::restore_todo_board(destination_id, board);
+            let _ = destination_manager.persist_todo_board(destination_id);
         } else {
-            destination_manager.restore_todo_board(destination_id);
+            if let (Ok(src), Ok(dst)) = (
+                self.todo_board_path(source_id),
+                destination_manager.todo_board_path(destination_id),
+            ) {
+                if src.is_file() {
+                    let _ = fs::copy(&src, &dst);
+                }
+            }
+            if let Some(board) = crate::tools::read_todo_board(source_id) {
+                crate::tools::restore_todo_board(destination_id, board);
+            } else {
+                destination_manager.restore_todo_board(destination_id);
+            }
         }
         Ok((forked, destination_lease))
     }
@@ -3796,7 +3923,7 @@ impl SessionManager {
     ) -> SessionResult<Vec<super::transcript::TurnRecord>> {
         let path = self.jsonl_path(id)?;
         let mut out = Vec::new();
-        match for_each_jsonl_line(&path, |line| {
+        match for_each_jsonl_line_tolerant(&path, |line| {
             if out.len() >= MAX_JSONL_LINES {
                 return Err(SessionStoreError::TooLarge {
                     kind: "transcript lines",
@@ -3804,12 +3931,17 @@ impl SessionManager {
                     actual: out.len() + 1,
                 });
             }
-            let record: super::transcript::TurnRecord =
-                serde_json::from_slice(line).map_err(|error| SessionStoreError::Corrupt {
-                    kind: "transcript record",
-                    message: error.to_string(),
-                })?;
-            out.push(record);
+            match serde_json::from_slice::<super::transcript::TurnRecord>(line) {
+                Ok(record) => out.push(record),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "jeikcode_capabilities::session::manager",
+                        session_id = id,
+                        error = %error,
+                        "skipping corrupt transcript line during recovery read"
+                    );
+                }
+            }
             Ok(())
         }) {
             Ok(_) => Ok(out),
@@ -5468,6 +5600,141 @@ pub(crate) fn for_each_jsonl_line(
         visit(&line)?;
     }
     Ok((total, lines))
+}
+
+/// 容错按行读取转录 JSONL：允许最高 64 MiB 单行，遇到超限或损坏单行记录警告并跳过，
+/// 防止编码长会话因单行超 `MAX_JSONL_LINE_BYTES` 导致 `read_transcript_turns` 整体返回失败并抹掉压缩前历史。
+fn for_each_jsonl_line_tolerant(
+    path: &Path,
+    mut visit: impl FnMut(&[u8]) -> SessionResult<()>,
+) -> SessionResult<()> {
+    const MAX_TOLERANT_LINE_BYTES: usize = 64 * 1024 * 1024;
+    let size = regular_file_len(path)?;
+    ensure_size("transcript", size, MAX_JSONL_BYTES)?;
+    let file = open_read_file(path)?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut lines = 0usize;
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take((MAX_TOLERANT_LINE_BYTES as u64).saturating_add(1))
+            .read_until(b'\n', &mut line)
+            .map_err(|e| io_at(path, e))?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_TOLERANT_LINE_BYTES {
+            tracing::warn!(
+                target: "jeikcode_capabilities::session::manager",
+                path = %path.display(),
+                line_index = lines + 1,
+                "skipping oversized transcript line exceeding 64 MiB"
+            );
+            while !line.ends_with(b"\n") {
+                line.clear();
+                let skipped = reader
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| io_at(path, e))?;
+                if skipped == 0 {
+                    break;
+                }
+            }
+            lines += 1;
+            continue;
+        }
+        lines += 1;
+        if lines > MAX_JSONL_LINES {
+            return Err(SessionStoreError::TooLarge {
+                kind: "transcript lines",
+                limit: MAX_JSONL_LINES,
+                actual: lines,
+            });
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        if !line.is_empty() {
+            visit(&line)?;
+        }
+    }
+    Ok(())
+}
+
+/// 按存活消息重建分叉后的 `turn_stats`，保留源会话中对应 `turn_id` 的完整统计与耗时，
+/// 并重算精确的 `after_message` 与 `position_valid` 坐标，防止分叉或压缩前重建后触发假覆盖判废。
+pub fn rebuild_forked_turn_stats(
+    messages: &[jeikcode_kernel::message::Message],
+    source_stats: &[TurnStat],
+) -> Vec<TurnStat> {
+    let by_turn: std::collections::HashMap<u64, &TurnStat> = source_stats
+        .iter()
+        .filter(|stat| stat.turn_id != 0)
+        .map(|stat| (stat.turn_id, stat))
+        .collect();
+    let mut grouped: BTreeMap<u64, (usize, u32, u64)> = BTreeMap::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let Some(turn_id) = msg.meta.as_ref().map(|m| m.turn_id).filter(|&t| t > 0) else {
+            continue;
+        };
+        let entry = grouped.entry(turn_id).or_insert((idx + 1, 0, 0));
+        entry.0 = idx + 1;
+        entry.1 = entry
+            .1
+            .saturating_add(u32::try_from(msg.tool_calls.len()).unwrap_or(0));
+        if let Some(elapsed) = msg.meta.as_ref().map(|m| m.elapsed_ms).filter(|&e| e > 0) {
+            entry.2 = elapsed;
+        }
+    }
+    grouped
+        .into_iter()
+        .map(
+            |(turn_id, (after_message, tool_call_count, fallback_elapsed))| {
+                if let Some(existing) = by_turn.get(&turn_id) {
+                    let mut cloned = (*existing).clone();
+                    cloned.after_message = after_message;
+                    cloned.position_valid = true;
+                    cloned
+                } else {
+                    TurnStat {
+                        after_message,
+                        position_valid: true,
+                        turn_id,
+                        round_count: 1,
+                        tool_call_count,
+                        duration_ms: fallback_elapsed,
+                        total_tokens: 0,
+                        errored: false,
+                        used_tokens: 0,
+                        ctx_window: 0,
+                        model_usage: Vec::new(),
+                        stop_reason: None,
+                    }
+                }
+            },
+        )
+        .collect()
+}
+
+fn copy_dir_files_best_effort(src_dir: &Path, dst_dir: &Path) {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return;
+    };
+    if fs::create_dir_all(dst_dir).is_err() {
+        return;
+    }
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        if src_path.is_file() {
+            if let Some(name) = src_path.file_name() {
+                let _ = fs::copy(&src_path, dst_dir.join(name));
+            }
+        }
+    }
 }
 
 fn io_at(path: &Path, source: io::Error) -> SessionStoreError {
