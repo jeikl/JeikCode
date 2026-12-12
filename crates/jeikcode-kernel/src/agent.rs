@@ -2309,26 +2309,9 @@ impl RunningAgent {
         let thresh = self.effective_compact_threshold()?;
         let runtime_cfg = self.effective_compaction_config();
         let include_reasoning = !self.provider.excludes_reasoning_history();
-        // Measure the context the NEXT request will carry: the provider's prompt
-        // PLUS that response's completion (the assistant output is now part of the
-        // history). `meta.used_tokens` alone is the prompt side, so a 20K response
-        // used to arrive "20K under" the real pressure. Fall back to the
-        // conservative estimator when the provider reported no usage.
-        // 跳过没有统计元数据的诊断行（如 503/限流/截断通知），防止上一轮异常收尾屏蔽自动压缩。
-        let (recorded_window, mut used) = convo.last_measured_meta().map(|meta| {
-            let used = if meta.used_tokens > 0 {
-                meta.used_tokens
-            } else if meta.tokens.prompt > 0 {
-                meta.tokens.prompt.saturating_add(meta.tokens.completion)
-            } else {
-                convo
-                    .messages
-                    .iter()
-                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
-                    .sum()
-            };
-            (meta.ctx_window, used)
-        })?;
+        // 以最近一次实测用量为锚点并叠加后续新增消息（如刚返回的超长工具结果），
+        // 避免长工具输出阶段仅看旧 `used_tokens` 而低估真实压力；无实测时回退保守估算。
+        let (recorded_window, mut used) = convo.anchored_context_tokens(include_reasoning)?;
         // 仅在前端配置为 `precompute`（预压缩）模式下，任务边界计入即将入队的新用户消息估算值，
         // 使刚好跨过标准水位时在新消息入队前 0ms 换入，紫线干净平铺在两轮之间；`legacy` 保持原生节奏。
         if at_turn_boundary && self.is_precompute_mode() {
@@ -2390,10 +2373,17 @@ impl RunningAgent {
         convo: &Conversation,
         trigger: &CompactTrigger,
     ) -> (u32, u32, f32) {
+        let include_reasoning = !self.provider.excludes_reasoning_history();
         let (recorded_window, mut used_tokens) = convo
-            .last_measured_meta()
-            .map(|meta| (meta.ctx_window, meta.used_tokens))
-            .unwrap_or((0, 0));
+            .anchored_context_tokens(include_reasoning)
+            .unwrap_or_else(|| {
+                let est = convo
+                    .messages
+                    .iter()
+                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                    .fold(0u32, u32::saturating_add);
+                (0, est)
+            });
         let live_window = self.provider.context_window();
         let window = if live_window > 0 {
             live_window

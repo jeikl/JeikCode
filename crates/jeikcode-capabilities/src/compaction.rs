@@ -989,47 +989,109 @@ impl OverflowCompaction {
             }
             _ => {
                 // Emergency recovery (the provider ALREADY rejected the request as too long)
-                // must be maximally aggressive to fit NOW — keep only the active turn. The
-                // proactive auto/manual drain (manual_plan) keeps ~25% recent for working
-                // context, but the emergency ladder can't afford that headroom.
-                let drain_to = active_turn_start(msgs, 1).max(floor);
-                if drain_to <= floor {
-                    return CompactionPlan::noop(); // nothing older than the active turn
+                // must be maximally aggressive to fit NOW — keep at most the active turn, and if
+                // there is no older turn or the active turn itself exceeds tail_ceiling, split it
+                // at safe tool-paired step boundaries while stubbing oversized tool outputs.
+                let rt_cfg = self.effective_runtime_config(Some(view));
+                let strategy_label = if rt_cfg.is_precompute() {
+                    "precompute"
+                } else {
+                    "legacy"
+                };
+                let (drain_to, giant_plan) = self.resolve_sync_drain_target(
+                    view,
+                    &rt_cfg,
+                    false,
+                    true,
+                    self.archive.as_deref(),
+                );
+                let stub_from = if drain_to > floor && span_has_non_anchor(&msgs[floor..drain_to]) {
+                    drain_to
+                } else {
+                    msgs.len()
+                };
+                let res =
+                    self.aggressive_stub_rewrites(msgs, stub_from.min(floor), msgs.len(), true);
+                let tail_res = if drain_to > floor && span_has_non_anchor(&msgs[floor..drain_to]) {
+                    self.aggressive_stub_rewrites(msgs, drain_to, msgs.len(), true)
+                } else {
+                    res
+                };
+                let mut rewrites_map: HashMap<usize, String> = HashMap::new();
+                if let Some(ref gp) = giant_plan {
+                    for (idx, txt) in &gp.intra_turn_rewrites {
+                        rewrites_map.insert(*idx, txt.clone());
+                    }
                 }
-                let res = self.aggressive_stub_rewrites(msgs, drain_to, msgs.len(), true);
-                if !span_has_non_anchor(&msgs[floor..drain_to]) {
-                    // Only a prior anchor is drainable — don't re-drain/summarize it; still
-                    // apply the aggressive stub rewrites to the kept span.
-                    if res.rewrites.is_empty() && res.clear_images.is_empty() {
+                for (idx, txt) in tail_res.rewrites {
+                    rewrites_map.insert(idx, txt);
+                }
+                let mut merged_rewrites: Vec<(usize, String)> = rewrites_map.into_iter().collect();
+                merged_rewrites.sort_by_key(|(idx, _)| *idx);
+
+                if drain_to <= floor || !span_has_non_anchor(&msgs[floor..drain_to]) {
+                    if merged_rewrites.is_empty() && tail_res.clear_images.is_empty() {
                         return CompactionPlan::noop();
                     }
                     return CompactionPlan {
                         drain_from: 0,
                         drain_to: 0,
                         summary: None,
-                        rewrites: res.rewrites,
-                        clear_images: res.clear_images,
+                        rewrites: merged_rewrites,
+                        clear_images: tail_res.clear_images,
                         resume_note: None,
                         ..CompactionPlan::default()
                     };
                 }
-                // Same wall-clock cap as `/compact` (a thinking model can hang the summary
-                // for many minutes). On timeout, degrade to plain drain (summary=None) — which
-                // this tier already handles — rather than freezing emergency overflow recovery.
-                let summary = tokio::time::timeout(
+                let giant_prefix = giant_plan
+                    .as_ref()
+                    .map(compaction_summary::format_giant_turn_preserved_prefix);
+                // Same wall-clock cap as `/compact`; on timeout or error degrade to pointer/plain drain
+                // rather than freezing emergency overflow recovery.
+                match tokio::time::timeout(
                     SUMMARY_TIMEOUT,
-                    self.summarize(&msgs[floor..drain_to], None),
+                    self.summarize_for_view(
+                        view,
+                        &msgs[floor..drain_to],
+                        None,
+                        giant_prefix.as_deref(),
+                        strategy_label,
+                        "overflow_emergency",
+                    ),
                 )
                 .await
-                .unwrap_or(None);
-                CompactionPlan {
-                    drain_from: floor,
-                    drain_to,
-                    summary,
-                    rewrites: res.rewrites,
-                    clear_images: res.clear_images,
-                    resume_note: None,
-                    ..CompactionPlan::default()
+                {
+                    Ok(Ok((summary_text, mut metrics))) => {
+                        metrics.intra_turn_step_split = giant_plan.is_some();
+                        CompactionPlan {
+                            drain_from: floor,
+                            drain_to,
+                            summary: Some(summary_text),
+                            rewrites: merged_rewrites,
+                            clear_images: tail_res.clear_images,
+                            resume_note: None,
+                            metrics: Some(metrics),
+                            consumed_precompute: false,
+                        }
+                    }
+                    _ => {
+                        let fallback_summary =
+                            self.archive_span(&msgs[floor..drain_to]).map(|ptr| {
+                                compaction_summary::append_runtime_work_sections(
+                                    &pointer_only_summary(&ptr),
+                                    self.session_id.as_deref(),
+                                )
+                            });
+                        CompactionPlan {
+                            drain_from: floor,
+                            drain_to,
+                            summary: fallback_summary,
+                            rewrites: merged_rewrites,
+                            clear_images: tail_res.clear_images,
+                            resume_note: None,
+                            ..CompactionPlan::default()
+                        }
+                    }
                 }
             }
         }
@@ -1044,25 +1106,35 @@ impl OverflowCompaction {
     /// by the summary, the kept span is left untouched (less aggressive than overflow, which
     /// also stubs the kept span). Falls back to the gentle inner stub policy only when there
     /// is nothing older than the kept-recent window to drain.
-    /// 根据当前视图选定完整轮次或传统排水边界。
-    fn effective_drain_boundary(
+    /// 根据当前视图选定有界保留边界与（必要时的）巨型轮步骤切分。
+    fn resolve_sync_drain_target(
         &self,
         view: &CompactionView<'_>,
         rt: &ContextCompactionRuntimeConfig,
         is_manual: bool,
-    ) -> usize {
-        if self.compaction_config.is_none() {
+        emergency: bool,
+        archive: Option<&ArtifactStore>,
+    ) -> (usize, Option<compaction_summary::GiantTurnSplitPlan>) {
+        if !emergency && self.compaction_config.is_none() {
             let keep = if is_manual {
                 recent_keep_budget(view.ctx_window)
             } else {
                 self.keep_budget(view.ctx_window)
             };
-            return recent_keep_boundary(view.messages, keep, view.sacred_floor);
+            let boundary = recent_keep_boundary(view.messages, keep, view.sacred_floor);
+            if boundary > view.sacred_floor
+                && span_has_non_anchor(&view.messages[view.sacred_floor..boundary])
+            {
+                return (boundary, None);
+            }
         }
-        compaction_summary::fresh_keep_boundary(
+        compaction_summary::resolve_drain_target(
             view.messages,
-            rt.fresh_min(view.ctx_window) as usize,
             view.sacred_floor,
+            rt,
+            view.ctx_window,
+            emergency,
+            archive,
         )
     }
 
@@ -1239,6 +1311,12 @@ impl OverflowCompaction {
 
         match res {
             Ok(succ) => {
+                // 任意一次手动或自动大模型摘要成功，立即解锁失败抑制状态。
+                rt.slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .suppression
+                    .on_llm_summary_succeeded();
                 let with_live_work = compaction_summary::append_runtime_work_sections(
                     &succ.anchor_summary,
                     self.session_id.as_deref(),
@@ -1265,11 +1343,14 @@ impl OverflowCompaction {
                         let _ = store.unpin(aid);
                     }
                 }
-                rt.slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .suppression
-                    .record_failure(&fail);
+                // 失败抑制锁仅针对自动触发；手动 `/compact` 永远豁免，绝不因手动尝试失败锁死后续压缩。
+                if !matches!(view.trigger, CompactTrigger::Manual { .. }) {
+                    rt.slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .suppression
+                        .record_failure(&fail);
+                }
                 Err(fail)
             }
         }
@@ -1298,32 +1379,9 @@ impl OverflowCompaction {
             "auto_tier2"
         };
 
-        // 计算本次排水切刀与（仅 Precompute 模式启用的）巨型单轮步骤切分。
-        let active_start = complete_turn_starts(msgs).last().copied().unwrap_or(floor);
-        let mut drain_to = self.effective_drain_boundary(view, rt_cfg, is_manual);
-        let mut giant_plan = None;
-
-        if rt_cfg.is_precompute()
-            && compaction_summary::should_activate_giant_turn_track(
-                msgs,
-                floor,
-                active_start,
-                rt_cfg,
-                view.ctx_window,
-            )
-        {
-            if let Some(gp) = compaction_summary::plan_giant_turn_step_split(
-                msgs,
-                floor,
-                active_start,
-                rt_cfg,
-                view.ctx_window,
-                self.archive.as_deref(),
-            ) {
-                drain_to = gp.drain_to;
-                giant_plan = Some(gp);
-            }
-        }
+        // 统一解析本次有界排水切刀与（当前/上一巨轮时的）步骤级切分计划。
+        let (drain_to, giant_plan) =
+            self.resolve_sync_drain_target(view, rt_cfg, is_manual, false, self.archive.as_deref());
 
         if drain_to <= floor || !span_has_non_anchor(&msgs[floor..drain_to]) {
             return self.inner.plan(view).await;
@@ -1517,6 +1575,7 @@ impl OverflowCompaction {
             .await
     }
 
+    #[cfg(test)]
     async fn summarize(&self, span: &[Message], focus: Option<&str>) -> Option<String> {
         let pointer = self.archive_span(span);
         let Some(provider) = self.summary_provider.as_ref() else {
@@ -2088,27 +2147,24 @@ impl CompactionStrategy for OverflowCompaction {
                 }
             }
 
-            // 若存在经候选步局部脱脂的巨型单轮切分，在正式后台任务内写入真实 ArtifactStore 句柄（绝不在前瞻阶段落盘）。
+            // 若存在经候选步局部脱脂的巨型轮切分，在正式后台任务内写入真实 ArtifactStore 句柄（绝不在前瞻阶段落盘）。
             if target_bg
                 .giant_split
                 .as_ref()
                 .is_some_and(|gp| !gp.intra_turn_rewrites.is_empty())
                 && archive_bg.is_some()
             {
-                let active_start_bg = complete_turn_starts(&owned_msgs)
-                    .last()
-                    .copied()
-                    .unwrap_or(floor);
-                if let Some(real_gp) = compaction_summary::plan_giant_turn_step_split(
+                let (real_drain_to, real_gp) = compaction_summary::resolve_drain_target(
                     &owned_msgs,
                     floor,
-                    active_start_bg,
                     &rt_cfg_bg,
                     ctx_window,
+                    false,
                     archive_bg.as_deref(),
-                ) {
-                    target_bg.drain_to = real_gp.drain_to;
-                    target_bg.giant_split = Some(real_gp);
+                );
+                if real_gp.is_some() {
+                    target_bg.drain_to = real_drain_to;
+                    target_bg.giant_split = real_gp;
                 }
             }
 
@@ -2428,27 +2484,15 @@ impl CompactionStrategy for OverflowCompaction {
                         if let Some(fallback_plan) = self.tier15_engineering_fallback(view, true) {
                             return fallback_plan;
                         }
-                        let legacy_keep = recent_keep_boundary(
-                            view.messages,
-                            self.keep_budget(view.ctx_window),
-                            view.sacred_floor,
-                        );
-                        if self.compaction_config.is_some() || legacy_keep > view.sacred_floor {
-                            let drain_to = self.effective_drain_boundary(view, &rt_cfg, false);
-                            if drain_to > view.sacred_floor
-                                && span_has_non_anchor(&view.messages[view.sacred_floor..drain_to])
-                                && auto_drain_would_help(
-                                    view,
-                                    tier2_util,
-                                    self.keep_budget(view.ctx_window),
-                                )
-                            {
-                                return self
-                                    .unified_sync_drain_plan(
-                                        view, None, &rt_cfg, false, false, false,
-                                    )
-                                    .await;
-                            }
+                        let (drain_to, _) =
+                            self.resolve_sync_drain_target(view, &rt_cfg, false, false, None);
+                        if drain_to > view.sacred_floor
+                            && span_has_non_anchor(&view.messages[view.sacred_floor..drain_to])
+                            && drain_would_help_for_boundary(view, drain_to, tier2_util)
+                        {
+                            return self
+                                .unified_sync_drain_plan(view, None, &rt_cfg, false, false, false)
+                                .await;
                         }
                     }
                     if self.should_trigger_tier1(view) {
@@ -2571,28 +2615,16 @@ impl CompactionStrategy for OverflowCompaction {
 
                 // 步骤 3：无暂存且无在飞 -> 按冷 / 热双轨执行前瞻折叠与同步/异步分流。
                 if !cache_warm {
-                    // 冷态优先免费冷折叠，折后仍 >= 标准水位才走冷瘦身同步压缩；否则放行养热缓存。
+                    // 冷态优先免费冷折叠，折后仍 >= 标准水位才走全量+禁止调工具同步压缩；否则放行养热缓存。
                     if est_tokens >= watermark {
                         if let Some(fold) = self.tier15_engineering_fallback(view, true) {
                             return fold;
                         }
-                        let drain_to = self.effective_drain_boundary(view, &rt_cfg, false);
-                        let giant_ok = compaction_precompute::select_precompute_target(
-                            view.messages,
-                            view.sacred_floor,
-                            &rt_cfg,
-                            view.ctx_window,
-                        )
-                        .is_some_and(|t| {
-                            t.giant_split.is_some()
-                                && drain_would_help_for_boundary(
-                                    view,
-                                    t.drain_to,
-                                    rt_cfg.compact_threshold,
-                                )
-                        });
-                        if !giant_ok
-                            && !drain_would_help_for_boundary(
+                        let (drain_to, _) =
+                            self.resolve_sync_drain_target(view, &rt_cfg, false, false, None);
+                        if drain_to <= view.sacred_floor
+                            || !span_has_non_anchor(&view.messages[view.sacred_floor..drain_to])
+                            || !drain_would_help_for_boundary(
                                 view,
                                 drain_to,
                                 rt_cfg.compact_threshold,
@@ -2615,23 +2647,11 @@ impl CompactionStrategy for OverflowCompaction {
                     if let Some(fallback_plan) = self.tier15_engineering_fallback(view, true) {
                         return fallback_plan;
                     }
-                    let drain_to = self.effective_drain_boundary(view, &rt_cfg, false);
-                    let giant_ok = compaction_precompute::select_precompute_target(
-                        view.messages,
-                        view.sacred_floor,
-                        &rt_cfg,
-                        view.ctx_window,
-                    )
-                    .is_some_and(|t| {
-                        t.giant_split.is_some()
-                            && drain_would_help_for_boundary(
-                                view,
-                                t.drain_to,
-                                rt_cfg.compact_threshold,
-                            )
-                    });
-                    if !giant_ok
-                        && !drain_would_help_for_boundary(view, drain_to, rt_cfg.compact_threshold)
+                    let (drain_to, _) =
+                        self.resolve_sync_drain_target(view, &rt_cfg, false, false, None);
+                    if drain_to <= view.sacred_floor
+                        || !span_has_non_anchor(&view.messages[view.sacred_floor..drain_to])
+                        || !drain_would_help_for_boundary(view, drain_to, rt_cfg.compact_threshold)
                     {
                         return CompactionPlan::noop();
                     }
@@ -2677,7 +2697,12 @@ impl CompactionStrategy for OverflowCompaction {
         let drains = |drain_to: usize| {
             drain_to > floor && span_has_non_anchor(&view.messages[floor..drain_to])
         };
-        let overflow_drains = || drains(active_turn_start(view.messages, 1).max(floor));
+        let overflow_drains = || {
+            drains(
+                self.resolve_sync_drain_target(view, &rt_cfg, false, true, None)
+                    .0,
+            )
+        };
         match &view.trigger {
             CompactTrigger::Manual { focus } => {
                 if rt_cfg.is_precompute()
@@ -2692,16 +2717,10 @@ impl CompactionStrategy for OverflowCompaction {
                 {
                     return CompactionStage::Summarize;
                 }
-                if drains(self.effective_drain_boundary(view, &rt_cfg, true))
-                    || (rt_cfg.is_precompute()
-                        && compaction_precompute::select_precompute_target(
-                            view.messages,
-                            floor,
-                            &rt_cfg,
-                            view.ctx_window,
-                        )
-                        .is_some())
-                {
+                if drains(
+                    self.resolve_sync_drain_target(view, &rt_cfg, true, false, None)
+                        .0,
+                ) {
                     CompactionStage::Summarize
                 } else {
                     CompactionStage::None
@@ -2721,13 +2740,10 @@ impl CompactionStrategy for OverflowCompaction {
                         if self.tier15_engineering_fallback(view, false).is_some() {
                             return CompactionStage::EngineeringFallback;
                         }
-                        let drain_to = self.effective_drain_boundary(view, &rt_cfg, false);
+                        let (drain_to, _) =
+                            self.resolve_sync_drain_target(view, &rt_cfg, false, false, None);
                         if drains(drain_to)
-                            && auto_drain_would_help(
-                                view,
-                                tier2_util,
-                                self.keep_budget(view.ctx_window),
-                            )
+                            && drain_would_help_for_boundary(view, drain_to, tier2_util)
                         {
                             return CompactionStage::Summarize;
                         }
@@ -2783,24 +2799,10 @@ impl CompactionStrategy for OverflowCompaction {
                     if self.tier15_engineering_fallback(view, false).is_some() {
                         return CompactionStage::EngineeringFallback;
                     }
-                    let drain_to = self.effective_drain_boundary(view, &rt_cfg, false);
-                    let giant_ok = compaction_precompute::select_precompute_target(
-                        view.messages,
-                        floor,
-                        &rt_cfg,
-                        view.ctx_window,
-                    )
-                    .is_some_and(|t| {
-                        t.giant_split.is_some()
-                            && drain_would_help_for_boundary(
-                                view,
-                                t.drain_to,
-                                rt_cfg.compact_threshold,
-                            )
-                    });
-                    if (drains(drain_to)
-                        && drain_would_help_for_boundary(view, drain_to, rt_cfg.compact_threshold))
-                        || giant_ok
+                    let (drain_to, _) =
+                        self.resolve_sync_drain_target(view, &rt_cfg, false, false, None);
+                    if drains(drain_to)
+                        && drain_would_help_for_boundary(view, drain_to, rt_cfg.compact_threshold)
                     {
                         return CompactionStage::Summarize;
                     }
@@ -2872,15 +2874,6 @@ fn drain_would_help_for_boundary(
         (remaining_bytes as u64).saturating_mul(view.used_tokens as u64) / total_bytes as u64;
     let mark = (view.ctx_window as f32 * auto_drain_utilization) as u64;
     remaining_tokens < mark
-}
-
-fn auto_drain_would_help(
-    view: &CompactionView<'_>,
-    auto_drain_utilization: f32,
-    keep_budget_tokens: usize,
-) -> bool {
-    let drain_to = recent_keep_boundary(view.messages, keep_budget_tokens, view.sacred_floor);
-    drain_would_help_for_boundary(view, drain_to, auto_drain_utilization)
 }
 
 /// Index at which the kept window (the `keep_recent_turns` most-recent turns) begins;
@@ -5916,12 +5909,12 @@ Dependencies verified.
         // fresh_min = 0 -> 无条件仅保底最新 1 轮。
         let latest_idx = complete_turn_starts(&msgs).last().copied().unwrap();
         assert_eq!(
-            compaction_summary::fresh_keep_boundary(&msgs, 0, 2),
+            compaction_summary::fresh_keep_boundary(&msgs, 0, 0, 2),
             latest_idx
         );
 
         // 最新 1 轮只有 ~1_000 tok < fresh_min(2_500)：往前回溯到首个累计 >= 2_500 的轮次边界。
-        let b = compaction_summary::fresh_keep_boundary(&msgs, 2_500, 2);
+        let b = compaction_summary::fresh_keep_boundary(&msgs, 2_500, 10_000, 2);
         assert!(b < latest_idx && b > 2);
         assert!(compaction_summary::span_tokens(&msgs[b..]) >= 2_500);
     }
@@ -6072,10 +6065,15 @@ Dependencies verified.
             let calls = seen_warm.lock().unwrap();
             assert_eq!(calls[0].2.reasoning_effort, warm_opts.reasoning_effort);
             assert!(!calls[0].2.disable_cache_write);
+            assert_eq!(
+                calls[0].2.tool_choice,
+                jeikcode_kernel::provider::ToolChoice::None,
+                "压缩期间显式禁止调用工具"
+            );
             assert!(!calls[0].1.is_empty(), "温热全前缀模式保留工具定义");
         }
 
-        // 冷态走瘦身：关闭 cache_write 并清空 tools。
+        // 冷态与热态同构全量 + 禁止调工具，仅关闭 cache_write 防冷写费。
         let seen_cold = Arc::new(std::sync::Mutex::new(Vec::new()));
         let provider_cold = Arc::new(ScriptedStructuredProvider {
             responses: Arc::new(std::sync::Mutex::new(vec![])),
@@ -6091,12 +6089,20 @@ Dependencies verified.
         let p_cold = strat_cold.plan(&cold_view).await;
         assert_eq!(
             p_cold.metrics.as_ref().map(|m| m.summary_mode.as_str()),
-            Some("cold_slim")
+            Some("cold_full_prefix")
         );
         {
             let calls = seen_cold.lock().unwrap();
             assert!(calls[0].2.disable_cache_write);
-            assert!(calls[0].1.is_empty());
+            assert_eq!(
+                calls[0].2.tool_choice,
+                jeikcode_kernel::provider::ToolChoice::None,
+                "冷全量压缩期间同样显式禁止调用工具"
+            );
+            assert!(
+                !calls[0].1.is_empty(),
+                "冷全量压缩完整保留工具定义不破坏精准度"
+            );
         }
     }
 
@@ -6530,6 +6536,256 @@ Dependencies verified.
         assert!(injected.ends_with("</active-and-process-todos>"));
 
         crate::tools::purge_todo_board(sid);
+    }
+
+    #[test]
+    fn previous_giant_turn_and_oversized_last_step_never_deadlock() {
+        let rt_cfg = ContextCompactionRuntimeConfig::default();
+
+        // 场景 A：256K 窗口（budget=236K, tail_ceiling≈106K），上一轮是 180K 巨轮，当前轮仅一句 1K“继续”。
+        let mut msgs_prev_giant = vec![Message::system("sys"), Message::user("initial goal")];
+        msgs_prev_giant.push(Message::user("giant previous turn start"));
+        for i in 1..=8 {
+            msgs_prev_giant.push(asst_call(&format!("p{i}"), "bash"));
+            msgs_prev_giant.push(Message::tool_result(
+                &format!("p{i}"),
+                &"P".repeat(90_000), // ~22.5K per step -> 8 steps = ~180K
+                false,
+            ));
+        }
+        msgs_prev_giant.push(Message::assistant("previous turn done", vec![]));
+        let latest_turn_start = msgs_prev_giant.len();
+        msgs_prev_giant.push(Message::user("继续"));
+        msgs_prev_giant.push(Message::assistant("continuing", vec![]));
+
+        // fresh_keep_boundary 不再整轮吞下 180K 上一轮，必须在 latest_turn_start 处停下。
+        let boundary = compaction_summary::fresh_keep_boundary(
+            &msgs_prev_giant,
+            rt_cfg.fresh_min(236_000) as usize,
+            rt_cfg.giant_turn_tail_ceiling(236_000) as usize,
+            2,
+        );
+        assert_eq!(boundary, latest_turn_start);
+
+        // resolve_drain_target 允许切进上一轮步骤内部，或整轮送压，总保有量严格受尾窗硬顶约束。
+        let (drain_to, split) = compaction_summary::resolve_drain_target(
+            &msgs_prev_giant,
+            2,
+            &rt_cfg,
+            236_000,
+            false,
+            None,
+        );
+        assert!(drain_to > 2 && drain_to <= latest_turn_start);
+        assert_ne!(msgs_prev_giant[drain_to].role, Role::Tool);
+        if let Some(gp) = split {
+            assert!(gp.preserved_tail_tokens <= rt_cfg.giant_turn_tail_ceiling(236_000) as usize);
+        }
+
+        // 场景 B：当前巨型单轮且最后一步本身就超出 tail_ceiling -> 必须通过局部脱脂后正常切分而非返回 None。
+        let mut msgs_huge_last = vec![Message::system("sys"), Message::user("analyze repo")];
+        msgs_huge_last.push(asst_call("s1", "bash"));
+        msgs_huge_last.push(Message::tool_result("s1", &"S".repeat(20_000), false));
+        msgs_huge_last.push(asst_call("s2", "bash"));
+        // 末步 200K chars ≈ 50K tokens > budget=100K 的 tail_ceiling=45K。
+        msgs_huge_last.push(Message::tool_result("s2", &"L".repeat(200_000), false));
+
+        let split_last = compaction_summary::plan_giant_turn_step_split(
+            &msgs_huge_last,
+            2,
+            1,
+            &rt_cfg,
+            100_000,
+            None,
+        )
+        .expect("oversized final step should slim via FitRung instead of deadlocking");
+        assert!(!split_last.intra_turn_rewrites.is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_giant_turn_emergency_overflow_recovers() {
+        let provider = Arc::new(ScriptedStructuredProvider::new(vec![], 262_000));
+        let strat = OverflowCompaction::new(StubCompaction::default(), Some(provider.clone()));
+        let mut msgs = vec![
+            Message::system("sys"),
+            Message::user("one giant single turn"),
+        ];
+        for i in 1..=6 {
+            msgs.push(asst_call(&format!("o{i}"), "bash"));
+            msgs.push(Message::tool_result(
+                &format!("o{i}"),
+                &"O".repeat(20_000),
+                false,
+            ));
+        }
+        let mut ov = overflow_view(&msgs, 2, 2, 236_000);
+        ov.raw_ctx_window = 262_000;
+        assert_eq!(strat.classify_stage(&ov), CompactionStage::Summarize);
+        let plan = strat.plan(&ov).await;
+        assert!(plan.drain_from == 2 && plan.drain_to > 2 && plan.drain_to < msgs.len());
+        assert!(plan.summary.is_some());
+        assert!(plan
+            .metrics
+            .as_ref()
+            .is_some_and(|m| m.intra_turn_step_split));
+    }
+
+    #[tokio::test]
+    async fn over_window_skips_full_payload_and_retries_thinking_off() {
+        // 1. 超过物理窗口 (used=272K > raw=262K)：跳过全量直接走 shrink_ladder（且保留完整文本不发裸工具块）。
+        let msgs = build_large_multi_turn_history(12, 8_000);
+        let provider_over = Arc::new(ScriptedStructuredProvider::new(vec![], 262_000));
+        let seen_over = Arc::clone(&provider_over.seen_calls);
+        let strat_over = OverflowCompaction::new(StubCompaction::default(), Some(provider_over));
+        let over_view = CompactionView {
+            messages: &msgs,
+            trigger: CompactTrigger::Overflow { attempt: 2 },
+            ctx_window: 236_000,
+            used_tokens: 272_000,
+            utilization: 1.15,
+            sacred_floor: 2,
+            at_turn_boundary: false,
+            now_ms: 1_001_000,
+            wire_messages: Some(&msgs),
+            raw_ctx_window: 262_000,
+            ..CompactionView::default()
+        };
+        let p_over = strat_over.plan(&over_view).await;
+        assert_eq!(
+            p_over.metrics.as_ref().map(|m| m.summary_mode.as_str()),
+            Some("shrink_ladder")
+        );
+        {
+            let calls = seen_over.lock().unwrap();
+            assert!(calls[0].1.is_empty());
+            assert!(
+                calls[0]
+                    .0
+                    .iter()
+                    .all(|m| m.tool_calls.is_empty() && m.role != Role::Tool),
+                "no bare tool blocks when tools list is empty"
+            );
+        }
+
+        // 2. 思考耗尽额度（正文为空+思考信号，或 length 截断）：自动切换 ReasoningEffort::Off 重跑一次成功。
+        let think_provider = Arc::new(ScriptedStructuredProvider::new(
+            vec![
+                vec![
+                    StreamEvent::Reasoning("very long hidden thinking...".into()),
+                    StreamEvent::Done { truncated: true },
+                ],
+                vec![
+                    StreamEvent::TextDelta(valid_13_section_summary("recovered-no-thinking")),
+                    StreamEvent::Done { truncated: false },
+                ],
+            ],
+            262_000,
+        ));
+        let seen_think = Arc::clone(&think_provider.seen_calls);
+        let strat_think = OverflowCompaction::new(StubCompaction::default(), Some(think_provider));
+        let high_opts = ChatOptions {
+            reasoning_effort: Some(jeikcode_kernel::provider::ReasoningEffort::High),
+            ..Default::default()
+        };
+        let p_think = strat_think
+            .plan(&CompactionView {
+                messages: &msgs,
+                trigger: CompactTrigger::Manual { focus: None },
+                ctx_window: 236_000,
+                used_tokens: 150_000,
+                utilization: 0.65,
+                sacred_floor: 2,
+                at_turn_boundary: true,
+                now_ms: 1_002_000,
+                wire_messages: Some(&msgs),
+                chat_options: Some(&high_opts),
+                raw_ctx_window: 262_000,
+                ..CompactionView::default()
+            })
+            .await;
+        assert!(p_think.summary.is_some());
+        let calls = seen_think.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].2.reasoning_effort,
+            Some(jeikcode_kernel::provider::ReasoningEffort::High)
+        );
+        assert_eq!(
+            calls[1].2.reasoning_effort,
+            Some(jeikcode_kernel::provider::ReasoningEffort::Off)
+        );
+        assert_eq!(
+            calls[0].0.len(),
+            calls[1].0.len(),
+            "关闭思考兜底应沿用完全相同的输入消息重试"
+        );
+    }
+
+    #[tokio::test]
+    async fn suppression_blocks_only_auto_and_manual_compact_stays_exempt_and_unlocks() {
+        let msgs = build_large_multi_turn_history(12, 20_000);
+        // 第 1 次自动触发遇到 400 schema 错误，打上抑制；第 2 次手动 /compact 绕过抑制并成功后立刻清零抑制。
+        let provider = Arc::new(ScriptedStructuredProvider::new(
+            vec![
+                vec![StreamEvent::Error(jeikcode_kernel::stream::ProviderError {
+                    message: "400 unsupported custom param".into(),
+                    http_status: Some(400),
+                    code: Some("invalid_request_error".into()),
+                    ..Default::default()
+                })],
+                // shrink_ladder fallback 还会走一遍；如果也返回 schema 400 -> 记录 Schema 抑制
+                vec![StreamEvent::Error(jeikcode_kernel::stream::ProviderError {
+                    message: "400 unsupported custom param".into(),
+                    http_status: Some(400),
+                    code: Some("invalid_request_error".into()),
+                    ..Default::default()
+                })],
+            ],
+            262_000,
+        ));
+        let strat = OverflowCompaction::new(StubCompaction::default(), Some(provider));
+        let auto_v = CompactionView {
+            messages: &msgs,
+            trigger: CompactTrigger::Auto { utilization: 0.90 },
+            ctx_window: 236_000,
+            used_tokens: 215_000,
+            utilization: 0.91,
+            sacred_floor: 2,
+            at_turn_boundary: true,
+            now_ms: 1_001_000,
+            allow_tier15_fallback: false,
+            raw_ctx_window: 262_000,
+            ..CompactionView::default()
+        };
+        let _ = strat.plan(&auto_v).await;
+        assert!(
+            !strat
+                .rt()
+                .slot
+                .lock()
+                .unwrap()
+                .suppression
+                .allows_sync_llm_summary(),
+            "auto 400 error must activate suppression"
+        );
+
+        // 手动 /compact 绝不被抑制锁拦住，必须真实调模型总结并在成功后清零抑制锁。
+        let manual_v = CompactionView {
+            trigger: CompactTrigger::Manual { focus: None },
+            ..auto_v
+        };
+        let p_manual = strat.plan(&manual_v).await;
+        assert!(p_manual.summary.is_some());
+        assert!(
+            strat
+                .rt()
+                .slot
+                .lock()
+                .unwrap()
+                .suppression
+                .allows_sync_llm_summary(),
+            "successful manual /compact must unlock auto suppression"
+        );
     }
 }
 

@@ -14,9 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use jeikcode_kernel::message::{
-    complete_turn_starts, CompactionView, ContextCompactionRuntimeConfig, Message, Role,
-};
+use jeikcode_kernel::message::{CompactionView, ContextCompactionRuntimeConfig, Message, Role};
 use jeikcode_kernel::provider::{LlmProvider, PinnedProviderSnapshot};
 use jeikcode_kernel::stream::{CompactionSuppressionTier, TokenUsage};
 use serde::{Deserialize, Serialize};
@@ -29,8 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::tools::output_artifact::ArtifactStore;
 
 use super::compaction_summary::{
-    fresh_keep_boundary, plan_giant_turn_step_split, should_activate_giant_turn_track, span_tokens,
-    GiantTurnSplitPlan, SummarizeFailure,
+    resolve_drain_target, span_tokens, GiantTurnSplitPlan, SummarizeFailure,
 };
 use super::{span_has_non_anchor, StubCompaction, MIN_COLLAPSE_SIZE};
 
@@ -455,6 +452,12 @@ impl CompactionSuppressionState {
         }
     }
 
+    pub(super) fn on_llm_summary_succeeded(&mut self) {
+        self.tier = None;
+        self.last_reason = None;
+        self.consecutive_transient_failures = 0;
+    }
+
     pub(super) fn on_main_turn_succeeded(&mut self) {
         if matches!(
             self.tier,
@@ -698,27 +701,12 @@ pub(super) fn select_precompute_target(
     if !rt.is_precompute() || msgs.len() <= floor {
         return None;
     }
-    let fresh_min = rt.fresh_min(budget) as usize;
-    let drain_to = fresh_keep_boundary(msgs, fresh_min, floor);
-    let active_start = complete_turn_starts(msgs).last().copied().unwrap_or(floor);
-
-    if should_activate_giant_turn_track(msgs, floor, active_start, rt, budget) {
-        if let Some(giant) = plan_giant_turn_step_split(msgs, floor, active_start, rt, budget, None)
-        {
-            return Some(PlannedPrecomputeTarget {
-                drain_to: giant.drain_to,
-                summarized_end: msgs.len(),
-                giant_split: Some(giant),
-            });
-        }
-        // 无法切分出安全前置步骤时，若存在前面旧轮可兜底则回退常规；否则返回 None（立刻放行折叠防死锁！）。
-    }
-
+    let (drain_to, giant_split) = resolve_drain_target(msgs, floor, rt, budget, false, None);
     if drain_to > floor && span_has_non_anchor(&msgs[floor..drain_to]) {
         return Some(PlannedPrecomputeTarget {
             drain_to,
             summarized_end: msgs.len(),
-            giant_split: None,
+            giant_split,
         });
     }
     None

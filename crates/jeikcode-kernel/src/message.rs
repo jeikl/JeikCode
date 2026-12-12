@@ -1369,6 +1369,41 @@ impl Conversation {
             .unwrap_or(0)
     }
 
+    /// 以上一次模型实测用量为锚点，叠加锚点之后新增消息的保守估算，避免长工具返回导致严重低估。
+    /// 若最近一次压缩锚点晚于该实测助手消息（说明实测值来自压缩前）或实测值为 0，则回退到当前全量消息保守估算。
+    pub fn anchored_context_tokens(&self, include_reasoning: bool) -> Option<(u32, u32)> {
+        let (asst_idx, meta) = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, m)| m.role == Role::Assistant)
+            .find_map(|(idx, m)| m.meta.as_ref().map(|meta| (idx, meta)))?;
+        let base_used = if meta.used_tokens > 0 {
+            meta.used_tokens
+        } else if meta.tokens.prompt > 0 {
+            meta.tokens.prompt.saturating_add(meta.tokens.completion)
+        } else {
+            0
+        };
+        let has_newer_anchor = self.messages[asst_idx + 1..].iter().any(|m| {
+            m.role == Role::User && m.synthetic && m.text.starts_with("<!-- jeikcode:anchor v1 -->")
+        });
+        let total = if base_used == 0 || has_newer_anchor {
+            self.messages
+                .iter()
+                .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                .fold(0u32, u32::saturating_add)
+        } else {
+            let trailing: u32 = self.messages[asst_idx + 1..]
+                .iter()
+                .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                .fold(0u32, u32::saturating_add);
+            base_used.saturating_add(trailing)
+        };
+        Some((meta.ctx_window, total))
+    }
+
     /// Prepare a compaction [`CompactionPlan`] without changing this conversation.
     /// (besides `backfill_cancelled_tool_results`). The kernel — not the strategy —
     /// owns and enforces every invariant here, so a buggy strategy cannot corrupt
@@ -3683,5 +3718,42 @@ mod tests {
         let plan = NoCompaction.plan(&view).await;
         assert!(plan.is_noop(), "NoCompaction must return a noop plan");
         assert_eq!(plan, CompactionPlan::noop());
+    }
+
+    #[test]
+    fn anchored_context_tokens_adds_trailing_and_falls_back_after_newer_anchor() {
+        let mut c = Conversation::new();
+        assert!(c.anchored_context_tokens(true).is_none());
+
+        c.push(Message::system("sys"));
+        c.push(Message::user("run checks"));
+        let mut a1 = Message::assistant("calling read", vec![call("c1", "read")]);
+        a1.meta = Some(MessageMeta {
+            ctx_window: 262_000,
+            used_tokens: 180_000,
+            ..Default::default()
+        });
+        c.push(a1);
+        let tool_msg = Message::tool_result("c1", &"X".repeat(40_000), false);
+        let expected_trailing = tool_msg.estimate_tokens_conservative_for_wire(true);
+        c.push(tool_msg);
+
+        let (win, total) = c.anchored_context_tokens(true).expect("has assistant meta");
+        assert_eq!(win, 262_000);
+        assert_eq!(total, 180_000 + expected_trailing);
+
+        // 若之后出现了更新的压缩锚点（实测 meta 在锚点之前），回退到当前全量消息保守估算，不再累加压缩前基线。
+        c.push(Message::synthetic_user(
+            "<!-- jeikcode:anchor v1 -->\n## 1. Original User Messages\n- run checks".to_string(),
+        ));
+        let expected_full: u32 = c
+            .messages
+            .iter()
+            .map(|m| m.estimate_tokens_conservative_for_wire(true))
+            .fold(0u32, u32::saturating_add);
+        let (win2, total2) = c.anchored_context_tokens(true).expect("still finds meta");
+        assert_eq!(win2, 262_000);
+        assert_eq!(total2, expected_full);
+        assert!(total2 < 180_000);
     }
 }

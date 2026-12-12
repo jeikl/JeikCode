@@ -609,19 +609,21 @@ fn build_request_body_full(
             body.insert("temperature".into(), json!(t));
         }
     }
-    match &options.tool_choice {
-        ToolChoice::Auto => {}
-        ToolChoice::Required => {
-            body.insert("tool_choice".into(), json!("required"));
-        }
-        ToolChoice::None => {
-            body.insert("tool_choice".into(), json!("none"));
-        }
-        ToolChoice::Specific(name) => {
-            body.insert(
-                "tool_choice".into(),
-                json!({ "type": "function", "name": name }),
-            );
+    if !tools.is_empty() {
+        match &options.tool_choice {
+            ToolChoice::Auto => {}
+            ToolChoice::Required => {
+                body.insert("tool_choice".into(), json!("required"));
+            }
+            ToolChoice::None => {
+                body.insert("tool_choice".into(), json!("none"));
+            }
+            ToolChoice::Specific(name) => {
+                body.insert(
+                    "tool_choice".into(),
+                    json!({ "type": "function", "name": name }),
+                );
+            }
         }
     }
     if !tools.is_empty() {
@@ -3298,5 +3300,40 @@ mod tests {
         assert_eq!(downgraded_msgs.len(), 1);
         assert!(downgraded_msgs[0].get("id").is_none());
         assert!(downgraded_msgs[0].get("phase").is_none());
+    }
+
+    #[test]
+    fn tool_choice_none_requires_non_empty_tools() {
+        let cfg = ResponsesConfig::new("k", "https://api.openai.com/v1", "gpt-5");
+        let opts = ChatOptions {
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
+        let empty_body = build_request_body(
+            "gpt-5",
+            &[Message::user("hi")],
+            &[],
+            &opts,
+            &cfg,
+            ReasoningPolicy::Include,
+            "sess-1",
+        );
+        assert!(empty_body.get("tool_choice").is_none());
+
+        let tools = vec![ToolDef {
+            name: "read".into(),
+            description: "r".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_request_body(
+            "gpt-5",
+            &[Message::user("hi")],
+            &tools,
+            &opts,
+            &cfg,
+            ReasoningPolicy::Include,
+            "sess-1",
+        );
+        assert_eq!(body["tool_choice"], json!("none"));
     }
 }

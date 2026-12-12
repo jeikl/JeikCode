@@ -14,17 +14,21 @@ use futures::stream::{self, StreamExt};
 use jeikcode_kernel::message::{
     complete_turn_starts, CompactionView, ContextCompactionRuntimeConfig, Message, Role,
 };
-use jeikcode_kernel::provider::{ChatOptions, LlmProvider, PinnedProviderSnapshot, ToolChoice};
+use jeikcode_kernel::provider::{
+    ChatOptions, LlmProvider, PinnedProviderSnapshot, ReasoningEffort, ToolChoice,
+};
 use jeikcode_kernel::stream::{CompactionSuppressionTier, ProviderError, StreamEvent, TokenUsage};
 use jeikcode_kernel::tool::ToolDef;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+use super::pointer_only_summary;
 use super::{
     active_edited_latest_read_indices, build_compact_stub, build_summary_prompt,
     build_tier_rewrites, collect_tool_call_meta, find_prior_anchor, is_anchor_message,
-    pointer_only_summary, render_transcript, span_has_non_anchor, strip_archive_pointer,
-    ANCHOR_SENTINEL, COLD_CACHE_IDLE_MS, MAX_SUMMARY_BYTES, MAX_SUMMARY_TOKENS, MIN_COLLAPSE_SIZE,
-    SUMMARY_FRAMING, SUMMARY_SYSTEM_PROMPT, SUMMARY_TEMPLATE,
+    render_transcript, span_has_non_anchor, strip_archive_pointer, ANCHOR_SENTINEL,
+    COLD_CACHE_IDLE_MS, MAX_SUMMARY_BYTES, MAX_SUMMARY_TOKENS, MIN_COLLAPSE_SIZE, SUMMARY_FRAMING,
+    SUMMARY_SYSTEM_PROMPT, SUMMARY_TEMPLATE,
 };
 
 /// 摘要生成输出 Token 底线（避免极大窗口剩得太少截断必填章节）。
@@ -125,16 +129,17 @@ pub(super) fn is_cache_warm(msgs: &[Message], used_tokens: u32, now_ms: u64) -> 
     }
 }
 
-/// 按前端设定的「新鲜会话保底比例」在完整轮次边界选定压缩换入点 `drain_to`。
+/// 按前端设定的「新鲜会话保底比例」在完整轮次边界选定压缩换入点 `drain_to`，并受硬上限约束：
 ///
 /// 规则：
-/// 1. 无条件保底最新完整轮次（含全部中途插话 `is_steer`）；
-/// 2. 若最新轮次自身 `>= fresh_min`，立即停止往前取，前面全部旧轮作为压缩区间；
-/// 3. 若 `< fresh_min`，往前逐轮累加，直到**第一个累计保留量 `>= fresh_min`** 的完整轮次边界；
+/// 1. 至少保底最新完整轮次（含全部中途插话 `is_steer`）；
+/// 2. 目标保留量为 `fresh_min_tokens`（不超过 `keep_cap_tokens`）；
+/// 3. 往前逐轮累加前先判断 `kept + turn_tokens <= keep_cap_tokens`，绝不把巨型上一轮整轮硬吞进保留区；
 /// 4. 永远不越过 `floor`（`sacred_floor`）。
 pub(super) fn fresh_keep_boundary(
     msgs: &[Message],
     fresh_min_tokens: usize,
+    keep_cap_tokens: usize,
     floor: usize,
 ) -> usize {
     let starts = complete_turn_starts(msgs);
@@ -142,11 +147,16 @@ pub(super) fn fresh_keep_boundary(
         return floor;
     };
     let mut boundary = active;
-    if fresh_min_tokens == 0 {
+    let effective_min = if keep_cap_tokens > 0 {
+        fresh_min_tokens.min(keep_cap_tokens)
+    } else {
+        fresh_min_tokens
+    };
+    if effective_min == 0 {
         return boundary.max(floor);
     }
     let mut kept = span_tokens(&msgs[boundary..]);
-    if kept >= fresh_min_tokens {
+    if kept >= effective_min {
         return boundary.max(floor);
     }
     for &s in starts.iter().rev().skip(1) {
@@ -154,9 +164,12 @@ pub(super) fn fresh_keep_boundary(
             break;
         }
         let turn_tokens = span_tokens(&msgs[s..boundary]);
-        kept += turn_tokens;
+        if keep_cap_tokens > 0 && kept.saturating_add(turn_tokens) > keep_cap_tokens {
+            break;
+        }
+        kept = kept.saturating_add(turn_tokens);
         boundary = s;
-        if kept >= fresh_min_tokens {
+        if kept >= effective_min {
             break;
         }
     }
@@ -200,6 +213,7 @@ pub(super) fn safe_step_split_points(
 
 /// 铁律 7 唯一激活判据（仅 `Precompute` 策略调用）：
 /// 若前面无旧轮可压，或压完旧轮后预估残留仍超过 `half_mark`（`min(budget*0.50, watermark*0.65)`），启用巨型单轮步骤切分。
+#[allow(dead_code)]
 pub(super) fn should_activate_giant_turn_track(
     msgs: &[Message],
     floor: usize,
@@ -219,10 +233,11 @@ pub(super) fn should_activate_giant_turn_track(
 }
 
 /// 对巨型单轮尝试按「新鲜会话保底比例（封顶 40%）」+「安全尾窗上限」规划步骤级切分：
-/// 仅硬保底最后 `1` 个完整配对步，其余纯按 Token 预算倒装；遇中途单步肥大工具输出拦截时，
-/// 吸收 Grok `FitRung` 先仅对该候选步做轮内工程脱脂，能压回预算则保留并继续往前装入近期步骤。
+/// 仅硬保底最后 `1` 个完整配对步，其余纯按 Token 预算倒装；遇中途或末步肥大工具输出拦截时，
+/// 吸收 Grok `FitRung` 先对该步做轮内工程脱脂，能压回预算则保留并继续往前装入近期步骤。
 ///
-/// 当没有任何可安全切分的前置非空步骤或尾步自身即超尾窗上限时返回 `None`（由上层立刻放行工程折叠，绝不死锁）。
+/// 当没有任何可安全切分的前置非空步骤或脱脂后尾步仍超尾窗上限时返回 `None`。
+#[cfg(test)]
 pub(super) fn plan_giant_turn_step_split(
     msgs: &[Message],
     floor: usize,
@@ -234,38 +249,191 @@ pub(super) fn plan_giant_turn_step_split(
     if !rt.is_precompute() || active_start >= msgs.len() {
         return None;
     }
-    // 首轮即是巨型单轮时 `active_start(1) < floor(2)`，扫描起点须对齐 `floor.max(active_start + 1)`。
-    let scan_start = floor.max(active_start + 1);
-    let raw_points = safe_step_split_points(msgs, scan_start, msgs.len());
-    // 只保留 `[floor..sp]` 内含非保护步骤实体且至少 >= 64 tokens 的安全切分点。
+    let tail_cap = ((budget as f64) * (rt.fresh_keep_ratio.min(GIANT_TURN_TAIL_CAP_RATIO) as f64))
+        .floor() as usize;
+    let tail_ceiling = rt.giant_turn_tail_ceiling(budget) as usize;
+    plan_step_split_in_span(
+        msgs,
+        floor,
+        active_start,
+        msgs.len(),
+        tail_cap,
+        tail_ceiling,
+        false,
+        archive,
+    )
+}
+
+/// 统一规划当前会话的有界排水切点 `drain_to` 与（必要时的）巨型轮步骤切分：
+/// 1. 优先尝试常规完整轮次边界（受 `tail_ceiling` 硬顶约束，不再整轮吞入巨型上一轮）；
+/// 2. 若当前轮需要或无旧轮可压且满足单轮切分条件（含急诊模式当前轮自身超尾窗顶），切分当前轮内部步骤；
+/// 3. 若因上一轮超大而在 `boundary` 截断、导致后续保留不足 `fresh_min`，尝试切分上一轮内部末尾步骤填补预算（切不开则保底在 `boundary` 整轮送压，绝不卡死）。
+pub(super) fn resolve_drain_target(
+    msgs: &[Message],
+    floor: usize,
+    rt: &ContextCompactionRuntimeConfig,
+    budget: u32,
+    emergency: bool,
+    archive: Option<&crate::tools::ArtifactStore>,
+) -> (usize, Option<GiantTurnSplitPlan>) {
+    let starts = complete_turn_starts(msgs);
+    let Some(&active_start) = starts.last() else {
+        return (floor, None);
+    };
+    let tail_ceiling = rt.giant_turn_tail_ceiling(budget) as usize;
+    let fresh_min = if emergency {
+        0
+    } else {
+        rt.fresh_min(budget) as usize
+    };
+    let boundary = fresh_keep_boundary(msgs, fresh_min, tail_ceiling, floor);
+    let tail_cap = ((budget as f64) * (rt.fresh_keep_ratio.min(GIANT_TURN_TAIL_CAP_RATIO) as f64))
+        .floor() as usize;
+
+    // 轨道 A：当前轮无前置旧轮可压、当前轮单独超半窗红线、或急诊模式下当前轮本身已撑爆尾窗硬顶。
+    let active_tokens = span_tokens(&msgs[active_start..]);
+    let activate_current = if emergency {
+        boundary <= floor
+            || !span_has_non_anchor(&msgs[floor..boundary])
+            || (tail_ceiling > 0 && active_tokens > tail_ceiling)
+    } else {
+        active_start <= floor
+            || !span_has_non_anchor(&msgs[floor..active_start])
+            || active_tokens + 2_500 > rt.half_mark(budget) as usize
+    };
+    if activate_current {
+        let split_budget = if emergency { 0 } else { tail_cap };
+        if let Some(gp) = plan_step_split_in_span(
+            msgs,
+            floor,
+            active_start,
+            msgs.len(),
+            split_budget,
+            tail_ceiling,
+            emergency,
+            archive,
+        ) {
+            return (gp.drain_to, Some(gp));
+        }
+    }
+
+    // 轨道 B：上一轮是巨无霸导致 `fresh_keep_boundary` 提前停在 `boundary`，且后续新鲜部分仍小于目标下限。
+    if !emergency && boundary > floor {
+        let kept_after = span_tokens(&msgs[boundary..]);
+        if kept_after < fresh_min {
+            if let Some(&prev_start) = starts.iter().rev().find(|&&s| s < boundary && s >= floor) {
+                let rem_ceiling = tail_ceiling.saturating_sub(kept_after);
+                let rem_budget = fresh_min.min(tail_ceiling).saturating_sub(kept_after);
+                if rem_ceiling >= 1_024
+                    && rem_budget >= 512
+                    && span_tokens(&msgs[prev_start..boundary]) > rem_ceiling
+                {
+                    if let Some(gp) = plan_step_split_in_span(
+                        msgs,
+                        floor,
+                        prev_start,
+                        boundary,
+                        rem_budget,
+                        rem_ceiling,
+                        false,
+                        archive,
+                    ) {
+                        return (gp.drain_to, Some(gp));
+                    }
+                }
+            }
+        }
+    }
+
+    (boundary, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_step_split_in_span(
+    msgs: &[Message],
+    floor: usize,
+    turn_start: usize,
+    turn_end: usize,
+    tail_budget: usize,
+    tail_ceiling: usize,
+    force_keep_last_step_on_oversize: bool,
+    archive: Option<&crate::tools::ArtifactStore>,
+) -> Option<GiantTurnSplitPlan> {
+    let end = turn_end.min(msgs.len());
+    if turn_start >= end {
+        return None;
+    }
+    // 首轮即是巨型单轮时 `turn_start(1) < floor(2)`，扫描起点须对齐 `floor.max(turn_start + 1)`。
+    let scan_start = floor.max(turn_start + 1);
+    let raw_points = safe_step_split_points(msgs, scan_start, end);
     let candidates: Vec<usize> = raw_points
         .into_iter()
-        .filter(|&sp| sp > floor && sp < msgs.len() && span_tokens(&msgs[floor..sp]) >= 64)
+        .filter(|&sp| {
+            sp > floor
+                && sp < end
+                && (span_tokens(&msgs[floor..sp]) >= 64
+                    || (force_keep_last_step_on_oversize && span_has_non_anchor(&msgs[floor..sp])))
+        })
         .collect();
     if candidates.is_empty() {
         return None;
     }
 
-    let tail_cap = ((budget as f64) * (rt.fresh_keep_ratio.min(GIANT_TURN_TAIL_CAP_RATIO) as f64))
-        .floor() as usize;
-    let tail_ceiling = rt.giant_turn_tail_ceiling(budget) as usize;
-    let effective_keep = tail_cap.min(tail_ceiling);
+    let effective_keep = if tail_ceiling > 0 {
+        tail_budget.min(tail_ceiling)
+    } else {
+        tail_budget
+    };
 
-    // 硬底线仅保底最后 GIANT_TURN_MIN_STEPS(1) 个完整配对步原文不断裂；若末步自身即超尾窗硬顶则返回 None。
+    // 硬底线仅保底最后 1 个完整配对步不断裂；若末步自身超 tail_ceiling，先尝试工程脱脂再决策。
     let total_steps = candidates.len();
     let base_pos = total_steps.saturating_sub(GIANT_TURN_MIN_STEPS.min(total_steps));
     let base_split = candidates[base_pos];
-    let base_tokens = span_tokens(&msgs[base_split..]);
-    if base_tokens > tail_ceiling {
-        return None;
-    }
+    let base_tokens = span_tokens(&msgs[base_split..end]);
 
     let mut best_pos = base_pos;
     let mut acc_tokens = base_tokens;
     let mut slimmed_steps = 0usize;
     let mut intra_turn_rewrites: Vec<(usize, String)> = Vec::new();
     let slim_fill_gate = effective_keep.saturating_mul(2) / 3;
-    if base_tokens <= effective_keep {
+
+    if tail_ceiling > 0 && base_tokens > tail_ceiling {
+        let sim = build_tier_rewrites(
+            msgs,
+            base_split,
+            end,
+            MIN_COLLAPSE_SIZE,
+            false,
+            false,
+            None,
+            true,
+        );
+        let slimmed = base_tokens.saturating_sub(sim.estimated_saved_tokens);
+        if !sim.rewrites.is_empty() && (slimmed <= tail_ceiling || force_keep_last_step_on_oversize)
+        {
+            if archive.is_some() {
+                let committed = build_tier_rewrites(
+                    msgs,
+                    base_split,
+                    end,
+                    MIN_COLLAPSE_SIZE,
+                    false,
+                    false,
+                    archive,
+                    true,
+                );
+                intra_turn_rewrites.extend(committed.rewrites);
+            } else {
+                intra_turn_rewrites.extend(sim.rewrites);
+            }
+            acc_tokens = slimmed;
+            slimmed_steps = 1;
+        } else if !force_keep_last_step_on_oversize {
+            return None;
+        }
+    }
+
+    if acc_tokens <= effective_keep {
         let mut pos = base_pos;
         while pos > 0 {
             let prev_split = candidates[pos - 1];
@@ -328,12 +496,12 @@ pub(super) fn plan_giant_turn_step_split(
     // 锁定四锚点前三项文字原文（第 4 项为归档 .pin，在 apply_plan/archive_span 落盘），
     // 剥离运行时注入的 `<system-reminder>` 与 `[jeikcode-steer]` 调度八股文，避免锚点冗余膨胀。
     let preserved_turn_prompt = msgs
-        .get(active_start)
+        .get(turn_start)
         .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "(empty turn prompt)".to_string());
 
-    let steer_start = (active_start + 1).min(drain_to);
+    let steer_start = (turn_start + 1).min(drain_to);
     let preserved_steers: Vec<String> = msgs[steer_start..drain_to]
         .iter()
         .filter(|m| m.role == Role::User && m.is_steer)
@@ -341,10 +509,10 @@ pub(super) fn plan_giant_turn_step_split(
         .filter(|t| !t.is_empty())
         .collect();
 
-    // 采集从 `active_start` 起被编辑过的活跃文件，在 `[floor..drain_to)` 区间内对应的最新 read 摘录（P0.1 修复）。
+    // 采集从 `turn_start` 起被编辑过的活跃文件，在 `[floor..drain_to)` 区间内对应的最新 read 摘录（P0.1 修复）。
     let meta_map = collect_tool_call_meta(msgs);
     let mut active_reads: Vec<usize> =
-        active_edited_latest_read_indices(msgs, active_start, &meta_map)
+        active_edited_latest_read_indices(msgs, turn_start, &meta_map)
             .into_iter()
             .filter(|&idx| idx >= floor && idx < drain_to)
             .collect();
@@ -370,7 +538,7 @@ pub(super) fn plan_giant_turn_step_split(
 
     Some(GiantTurnSplitPlan {
         drain_to,
-        preserved_tail_tokens: acc_tokens,
+        preserved_tail_tokens: acc_tokens.saturating_add(span_tokens(&msgs[end..])),
         intra_turn_rewrites,
         preserved_turn_prompt,
         preserved_steers,
@@ -702,6 +870,26 @@ fn normalize_generated_body(raw: &str, max_body_bytes: usize) -> String {
     clean[..end].to_string()
 }
 
+/// 单次流式摘要采集结果（含截断与思考信号，供思考跑空兜底重跑判定）。
+struct StreamCollectOutcome {
+    text: String,
+    called_tool: bool,
+    truncated: bool,
+    saw_reasoning: bool,
+    usage: TokenUsage,
+}
+
+/// 估算工具定义数组占用的 token 数。
+fn estimate_tool_defs_tokens(tools: &[ToolDef]) -> usize {
+    tools
+        .iter()
+        .map(|td| {
+            let params_len = td.parameters.to_string().len();
+            ((td.name.len() + td.description.len() + params_len) / 4).max(16) + 12
+        })
+        .sum()
+}
+
 /// 带流取消门、最大字节保护与 `TokenUsage::merge_max` 的单次模型流收集器。
 async fn collect_stream_once(
     provider: &dyn LlmProvider,
@@ -710,7 +898,7 @@ async fn collect_stream_once(
     tools: &[ToolDef],
     options: &ChatOptions,
     cancel: Option<&CancellationToken>,
-) -> Result<(String, bool, TokenUsage), SummarizeFailure> {
+) -> Result<StreamCollectOutcome, SummarizeFailure> {
     let open_fut = async {
         match pinned {
             Some(_) => provider.chat_stream_pinned(messages, tools, options).await,
@@ -729,6 +917,8 @@ async fn collect_stream_once(
 
     let mut out = String::new();
     let mut called_tool = false;
+    let mut truncated = false;
+    let mut saw_reasoning = false;
     let mut usage = TokenUsage::default();
     let body_cap =
         MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2);
@@ -748,10 +938,19 @@ async fn collect_stream_once(
             StreamEvent::TextDelta(chunk) => {
                 for ch in chunk.chars() {
                     if out.len() + ch.len_utf8() > body_cap {
-                        return Ok((out, called_tool, usage));
+                        return Ok(StreamCollectOutcome {
+                            text: out,
+                            called_tool,
+                            truncated: false,
+                            saw_reasoning,
+                            usage,
+                        });
                     }
                     out.push(ch);
                 }
+            }
+            ev if ev.is_thinking() => {
+                saw_reasoning = true;
             }
             StreamEvent::ToolCall(_) => {
                 called_tool = true;
@@ -762,11 +961,48 @@ async fn collect_stream_once(
             StreamEvent::Error(err) => {
                 return Err(classify_provider_failure(err));
             }
-            StreamEvent::Done { .. } => break,
+            StreamEvent::Done { truncated: t } => {
+                truncated = t;
+                break;
+            }
             _ => {}
         }
     }
-    Ok((out, called_tool, usage))
+    Ok(StreamCollectOutcome {
+        text: out,
+        called_tool,
+        truncated,
+        saw_reasoning,
+        usage,
+    })
+}
+
+/// 采集单次摘要流；若模型因过度思考导致正文为空或被长度截断，自动以关闭思考重跑一次兜底。
+async fn collect_with_thinking_fallback(
+    provider: &dyn LlmProvider,
+    pinned: Option<&PinnedProviderSnapshot>,
+    msgs: &[Message],
+    tools: &[ToolDef],
+    opts: &mut ChatOptions,
+    cancel: Option<&CancellationToken>,
+) -> Result<(String, bool, TokenUsage), SummarizeFailure> {
+    let max_body =
+        MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2);
+    let first = collect_stream_once(provider, pinned, msgs, tools, opts, cancel).await?;
+    let mut total_usage = first.usage;
+    let first_body = normalize_generated_body(&first.text, max_body);
+    let thinking_exhausted = !matches!(opts.reasoning_effort, Some(ReasoningEffort::Off))
+        && (first.truncated || (first_body.is_empty() && first.saw_reasoning));
+    if thinking_exhausted {
+        let mut off_opts = opts.clone();
+        off_opts.reasoning_effort = Some(ReasoningEffort::Off);
+        let second = collect_stream_once(provider, pinned, msgs, tools, &off_opts, cancel).await?;
+        total_usage.merge_max(second.usage);
+        *opts = off_opts;
+        let second_body = normalize_generated_body(&second.text, max_body);
+        return Ok((second_body, second.called_tool, total_usage));
+    }
+    Ok((first_body, first.called_tool, total_usage))
 }
 
 /// 将 `ProviderError` 归类为抑制分级或瞬态失败。
@@ -876,7 +1112,7 @@ pub(super) fn assemble_anchored_summary(
     out[..max_end].to_string()
 }
 
-/// 统一执行四档摘要发包、质量校验、一次 Nudge 补催与退化拦截。
+/// 统一执行主全量摘要（热/冷同构 + 禁止调用工具）、思考跑空重跑、与超窗草稿瘦身/分块递归兜底。
 pub(super) async fn execute_unified_summary(
     provider: &dyn LlmProvider,
     pinned: Option<&PinnedProviderSnapshot>,
@@ -899,150 +1135,159 @@ pub(super) async fn execute_unified_summary(
         .or_else(|| view.chat_options.cloned())
         .unwrap_or_default();
 
-    // 执行单次摘要尝试，携带至多一次 Nudge 补催与 P1-1/P1-2 校验。
+    // 执行单次摘要尝试，携带至多一次 Nudge 补催、思考跑空关思考兜底、与 P1-1/P1-2 校验。
     let run_once_with_nudge = |msgs: Vec<Message>, tools: Vec<ToolDef>, opts: ChatOptions| {
         run_summary_with_optional_nudge(provider, pinned, msgs, tools, opts, cancel, drained_tokens)
     };
 
-    // 第 1 档：热缓存全前缀对齐（当 cache_warm、提供完整 wire_messages 且装入 raw_ctx_window）。
-    if cache_warm {
-        if let Some(wire) = view.wire_messages {
-            let aligned_prompt = build_natural_aligned_instruction(None, focus, false);
-            let est_in =
-                span_tokens(wire) + Message::user(&aligned_prompt).estimate_tokens() as usize;
-            let fits_raw =
-                raw_ctx == 0 || est_in + (MIN_SUMMARY_OUTPUT_TOKENS as usize) <= raw_ctx as usize;
-            if fits_raw {
-                let mut warm_msgs = truncate_trailing_incomplete_tool_call(wire);
-                warm_msgs.push(Message::user(aligned_prompt));
-                let warm_opts = ChatOptions {
-                    reasoning_effort: base_chat_opts.reasoning_effort.clone(),
-                    max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
-                    temperature: base_chat_opts.temperature,
-                    tool_choice: ToolChoice::Auto,
-                    rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
-                    disable_cache_write: false,
-                };
-                match run_once_with_nudge(warm_msgs, view.tools.to_vec(), warm_opts).await {
-                    Ok((body, usage, nudged)) => {
-                        let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
-                        return Ok(SummarizeSuccess {
-                            anchor_summary: summary,
-                            raw_body: body,
-                            summary_mode: "warm_full_prefix",
-                            cache_warm: true,
-                            usage,
-                            summary_ms: started.elapsed().as_millis() as u64,
-                            nudged,
-                        });
-                    }
-                    Err(SummarizeFailure::ProviderSuppressed {
-                        tier: CompactionSuppressionTier::Size,
-                        ..
-                    }) => {
-                        // 热前缀自身超出上限时自动降级到第 2/3/4 档瘦身重算，不直接失败。
-                    }
-                    Err(e) => return Err(e),
+    // 第 1 档（热/冷统一全量路径）：完整保留历史、图片与工具定义并禁止调用工具（空工具列表由底层发包器省略 tool_choice）。
+    // 估算上叠加实测基线（防低估），一旦已经超过物理窗口上限（如 272k/262k），直接跳过本档进草稿瘦身/分块急救。
+    let full_base_raw = view.wire_messages.unwrap_or(view.messages);
+    if !full_base_raw.is_empty() {
+        let aligned_prompt = build_natural_aligned_instruction(None, focus, false);
+        let prompt_tokens = Message::user(&aligned_prompt).estimate_tokens() as usize;
+        let tool_tokens = estimate_tool_defs_tokens(view.tools);
+        let local_est = span_tokens(full_base_raw).saturating_add(tool_tokens);
+        let est_in = local_est
+            .max(view.used_tokens as usize)
+            .saturating_add(prompt_tokens);
+        let fits_raw =
+            raw_ctx == 0 || est_in + (MIN_SUMMARY_OUTPUT_TOKENS as usize) <= raw_ctx as usize;
+        if fits_raw {
+            let mut full_msgs = truncate_trailing_incomplete_tool_call(full_base_raw);
+            full_msgs.push(Message::user(aligned_prompt));
+            let full_opts = ChatOptions {
+                reasoning_effort: base_chat_opts.reasoning_effort.clone(),
+                max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
+                temperature: base_chat_opts.temperature,
+                tool_choice: ToolChoice::None,
+                rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
+                disable_cache_write: !cache_warm,
+            };
+            match run_once_with_nudge(full_msgs, view.tools.to_vec(), full_opts).await {
+                Ok((body, usage, nudged)) => {
+                    let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
+                    return Ok(SummarizeSuccess {
+                        anchor_summary: summary,
+                        raw_body: body,
+                        summary_mode: if cache_warm {
+                            "warm_full_prefix"
+                        } else {
+                            "cold_full_prefix"
+                        },
+                        cache_warm,
+                        usage,
+                        summary_ms: started.elapsed().as_millis() as u64,
+                        nudged,
+                    });
                 }
+                Err(SummarizeFailure::ProviderSuppressed {
+                    tier: CompactionSuppressionTier::Size | CompactionSuppressionTier::Schema,
+                    ..
+                }) => {
+                    // 全量自身超出上限或网关协议拒收时，自动降级到草稿瘦身阶梯与分块递归重算。
+                }
+                Err(e) => return Err(e),
             }
         }
     }
 
-    // 第 2 档（冷态瘦身 / 切尾自然多轮）：清空 tools、剥图与思考、关闭缓存写入标记防 1.25x 冷写费。
+    // 第 2/3 档（仅在全量装不下窗口或被上游超窗/格式拒收时出场）：草稿清洗与四阶收缩阶梯 [0.85, 0.70, 0.50, 0.35]。
     let (prev_anchor, natural_span) = sanitize_cold_natural_messages(span);
     let cold_prompt =
         build_natural_aligned_instruction(prev_anchor.as_deref(), focus, prev_anchor.is_some());
+    let tool_tokens = estimate_tool_defs_tokens(view.tools);
     let est_cold_in = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize
         + span_tokens(&natural_span)
         + Message::user(&cold_prompt).estimate_tokens() as usize;
 
-    // 检查是否直接超 60% 触发第 4 档分块递归。
+    // 若清洗后的局部 span 已经大于 60% 物理窗口，优先直接走第 4 档分块递归；
+    // 否则按 [0.85, 0.70, 0.50, 0.35] 逐步收缩摘要草稿。
     let skip_to_chunk =
         raw_ctx > 0 && est_cold_in > ((raw_ctx as f64) * (CHUNK_TRIGGER_RATIO as f64)) as usize;
-
-    if !skip_to_chunk
-        && (raw_ctx == 0 || est_cold_in + (MIN_SUMMARY_OUTPUT_TOKENS as usize) <= raw_ctx as usize)
-    {
-        let mut cold_msgs = Vec::with_capacity(natural_span.len() + 2);
-        cold_msgs.push(Message::system(SUMMARY_SYSTEM_PROMPT));
-        cold_msgs.extend(natural_span.clone());
-        cold_msgs.push(Message::user(&cold_prompt));
-        let cold_opts = ChatOptions {
-            reasoning_effort: None,
-            max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_cold_in)),
-            temperature: None,
-            tool_choice: ToolChoice::None,
-            rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
-            disable_cache_write: true,
-        };
-        match run_once_with_nudge(cold_msgs, Vec::new(), cold_opts).await {
-            Ok((body, usage, nudged)) => {
-                let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
-                return Ok(SummarizeSuccess {
-                    anchor_summary: summary,
-                    raw_body: body,
-                    summary_mode: "cold_slim",
-                    cache_warm,
-                    usage,
-                    summary_ms: started.elapsed().as_millis() as u64,
-                    nudged,
-                });
-            }
-            Err(SummarizeFailure::ProviderSuppressed {
-                tier: CompactionSuppressionTier::Size | CompactionSuppressionTier::Schema,
-                ..
-            }) => {
-                // 体积超限或网关拒收无 tools 的旧 tool_call 时自动走第 3 档收缩阶梯。
-            }
-            Err(e) => return Err(e),
-        }
-    }
-
-    // 第 3 档：四阶收缩阶梯 [0.85, 0.70, 0.50, 0.35]。
     let base_ctx = if raw_ctx > 0 {
         raw_ctx as usize
     } else {
         128_000
     };
-    for (pass_idx, &ratio) in SHRINK_PASS_RATIOS.iter().enumerate() {
-        let target = ((base_ctx as f32) * ratio) as usize;
-        let shrunk = shrink_natural_messages_for_pass(&natural_span, pass_idx, target);
-        let est_in = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize
-            + span_tokens(&shrunk)
-            + Message::user(&cold_prompt).estimate_tokens() as usize;
-        if raw_ctx > 0 && est_in + (MIN_SUMMARY_OUTPUT_TOKENS as usize) > raw_ctx as usize {
-            continue;
-        }
-        let mut msgs = Vec::with_capacity(shrunk.len() + 2);
-        msgs.push(Message::system(SUMMARY_SYSTEM_PROMPT));
-        msgs.extend(shrunk);
-        msgs.push(Message::user(&cold_prompt));
-        let opts = ChatOptions {
-            reasoning_effort: None,
-            max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
-            temperature: None,
-            tool_choice: ToolChoice::None,
-            rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
-            disable_cache_write: true,
-        };
-        match run_once_with_nudge(msgs, Vec::new(), opts).await {
-            Ok((body, usage, nudged)) => {
-                let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
-                return Ok(SummarizeSuccess {
-                    anchor_summary: summary,
-                    raw_body: body,
-                    summary_mode: "shrink_ladder",
-                    cache_warm,
-                    usage,
-                    summary_ms: started.elapsed().as_millis() as u64,
-                    nudged,
-                });
+    if !skip_to_chunk {
+        for (pass_idx, &ratio) in SHRINK_PASS_RATIOS.iter().enumerate() {
+            let target = ((base_ctx as f32) * ratio) as usize;
+            let shrunk = shrink_natural_messages_for_pass(&natural_span, pass_idx, target);
+            let has_tool_blocks = shrunk
+                .iter()
+                .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
+            let pass_tools = if has_tool_blocks && !view.tools.is_empty() {
+                view.tools.to_vec()
+            } else {
+                Vec::new()
+            };
+            let pass_tool_tokens = if pass_tools.is_empty() {
+                0
+            } else {
+                tool_tokens
+            };
+
+            let (msgs, est_in) = if has_tool_blocks && pass_tools.is_empty() {
+                // 没有工具定义（或未传工具）时，把带工具块的草稿转为纯文本转录视图，绝不发送裸 tool_use/tool_result。
+                let transcript = render_transcript(&shrunk);
+                let user_msg = Message::user(build_summary_prompt(
+                    prev_anchor.as_deref(),
+                    &transcript,
+                    focus,
+                ));
+                let est = Message::system(SUMMARY_SYSTEM_PROMPT).estimate_tokens() as usize
+                    + user_msg.estimate_tokens() as usize;
+                (vec![Message::system(SUMMARY_SYSTEM_PROMPT), user_msg], est)
+            } else {
+                let mut m = Vec::with_capacity(shrunk.len() + 2);
+                m.push(Message::system(SUMMARY_SYSTEM_PROMPT));
+                m.extend(shrunk);
+                m.push(Message::user(&cold_prompt));
+                let est = m
+                    .iter()
+                    .map(|x| x.estimate_tokens() as usize)
+                    .sum::<usize>()
+                    + pass_tool_tokens;
+                (m, est)
+            };
+
+            if raw_ctx > 0 && est_in + (MIN_SUMMARY_OUTPUT_TOKENS as usize) > raw_ctx as usize {
+                continue;
             }
-            Err(SummarizeFailure::ProviderSuppressed {
-                tier: CompactionSuppressionTier::Size | CompactionSuppressionTier::Schema,
-                ..
-            }) => continue,
-            Err(e) => return Err(e),
+            let opts = ChatOptions {
+                reasoning_effort: None,
+                max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
+                temperature: None,
+                tool_choice: ToolChoice::None,
+                rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
+                disable_cache_write: true,
+            };
+            let sent_tools = !pass_tools.is_empty();
+            match run_once_with_nudge(msgs, pass_tools, opts).await {
+                Ok((body, usage, nudged)) => {
+                    let summary = assemble_anchored_summary(&body, pointer, giant_prefix);
+                    return Ok(SummarizeSuccess {
+                        anchor_summary: summary,
+                        raw_body: body,
+                        summary_mode: "shrink_ladder",
+                        cache_warm,
+                        usage,
+                        summary_ms: started.elapsed().as_millis() as u64,
+                        nudged,
+                    });
+                }
+                Err(SummarizeFailure::ProviderSuppressed {
+                    tier: CompactionSuppressionTier::Size,
+                    ..
+                }) => continue,
+                Err(SummarizeFailure::ProviderSuppressed {
+                    tier: CompactionSuppressionTier::Schema,
+                    ..
+                }) if sent_tools => continue,
+                // 若 `pass_tools` 已为空且图片/思考均已剥离，继续缩小草稿无法消除 400 Schema 拒收，立即返回避免无效重试。
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -1068,22 +1313,19 @@ pub(super) async fn execute_unified_summary(
     .await
 }
 
-/// 执行单次摘要并在 P1-1 / P1-2 / 误调工具时沿相同前缀至多补催（Nudge）一次。
+/// 执行单次摘要并在思考跑空（`collect_with_thinking_fallback`）及 P1-1 / P1-2 / 误调工具时至多补催（Nudge）一次。
 #[allow(clippy::too_many_arguments)]
 async fn run_summary_with_optional_nudge(
     provider: &dyn LlmProvider,
     pinned: Option<&PinnedProviderSnapshot>,
     msgs: Vec<Message>,
     tools: Vec<ToolDef>,
-    opts: ChatOptions,
+    mut opts: ChatOptions,
     cancel: Option<&CancellationToken>,
     drained_tokens: usize,
 ) -> Result<(String, TokenUsage, bool), SummarizeFailure> {
-    let (first_raw, called_tool, mut total_usage) =
-        collect_stream_once(provider, pinned, &msgs, &tools, &opts, cancel).await?;
-    let max_body =
-        MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2);
-    let first_body = normalize_generated_body(&first_raw, max_body);
+    let (first_body, called_tool, mut total_usage) =
+        collect_with_thinking_fallback(provider, pinned, &msgs, &tools, &mut opts, cancel).await?;
     let need_nudge = (called_tool && first_body.is_empty())
         || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
             && (!passes_p1_quality_check(&first_body, called_tool)
@@ -1098,10 +1340,16 @@ async fn run_summary_with_optional_nudge(
         };
         retry_msgs.push(Message::assistant(assist_text, Vec::new()));
         retry_msgs.push(Message::user(SUMMARY_NUDGE_PROMPT));
-        let (second_raw, second_called_tool, second_usage) =
-            collect_stream_once(provider, pinned, &retry_msgs, &tools, &opts, cancel).await?;
+        let (second_body, second_called_tool, second_usage) = collect_with_thinking_fallback(
+            provider,
+            pinned,
+            &retry_msgs,
+            &tools,
+            &mut opts,
+            cancel,
+        )
+        .await?;
         total_usage.merge_max(second_usage);
-        let second_body = normalize_generated_body(&second_raw, max_body);
         if (second_called_tool && second_body.is_empty())
             || is_summary_degenerate(&second_body, drained_tokens)
             || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
@@ -1159,7 +1407,7 @@ fn chunk_recursive_summarize<'a>(
             msgs.push(Message::system(SUMMARY_SYSTEM_PROMPT));
             msgs.extend(compact);
             msgs.push(Message::user(prompt_txt));
-            let opts = ChatOptions {
+            let mut opts = ChatOptions {
                 reasoning_effort: None,
                 max_tokens: Some(fit_summary_output_tokens(raw_ctx, est_in)),
                 temperature: None,
@@ -1167,12 +1415,9 @@ fn chunk_recursive_summarize<'a>(
                 rate_limit_retry_owner: base_chat_opts.rate_limit_retry_owner,
                 disable_cache_write: true,
             };
-            let (raw, called_tool, usage) =
-                collect_stream_once(provider, pinned, &msgs, &[], &opts, cancel).await?;
-            let body = normalize_generated_body(
-                &raw,
-                MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2),
-            );
+            let (body, called_tool, usage) =
+                collect_with_thinking_fallback(provider, pinned, &msgs, &[], &mut opts, cancel)
+                    .await?;
             if is_summary_degenerate(&body, drained_tokens)
                 || (drained_tokens >= DEGENERATE_DRAINED_TOKENS_GATE
                     && !passes_p1_quality_check(&body, called_tool))
@@ -1205,7 +1450,7 @@ fn chunk_recursive_summarize<'a>(
                     .iter()
                     .map(|m| m.estimate_tokens() as usize)
                     .sum::<usize>();
-                let call_opts = ChatOptions {
+                let mut call_opts = ChatOptions {
                     reasoning_effort: None,
                     max_tokens: Some(fit_summary_output_tokens(raw_ctx, est)),
                     temperature: None,
@@ -1213,8 +1458,15 @@ fn chunk_recursive_summarize<'a>(
                     rate_limit_retry_owner: opts.rate_limit_retry_owner,
                     disable_cache_write: true,
                 };
-                let (raw, _ct, usage) =
-                    collect_stream_once(provider, pinned, &prompt, &[], &call_opts, cancel).await?;
+                let (raw, _ct, usage) = collect_with_thinking_fallback(
+                    provider,
+                    pinned,
+                    &prompt,
+                    &[],
+                    &mut call_opts,
+                    cancel,
+                )
+                .await?;
                 Ok::<_, SummarizeFailure>((chunk_idx, raw, usage))
             }
         });
@@ -1313,6 +1565,7 @@ fn partition_into_chunks(msgs: &[Message], chunk_target: usize) -> Vec<Vec<Messa
 }
 
 /// 旧直接调用 `OverflowCompaction::summarize(span, focus)` 兼容性保留（也接入 MergeMax + 180s 外层超时保护）。
+#[cfg(test)]
 pub(super) async fn execute_legacy_direct_summary(
     provider: &dyn LlmProvider,
     span: &[Message],
@@ -1334,13 +1587,11 @@ pub(super) async fn execute_legacy_direct_summary(
         max_tokens: Some(MAX_SUMMARY_TOKENS),
         ..ChatOptions::default()
     };
-    let Ok((raw, _called_tool, _usage)) =
-        collect_stream_once(provider, None, &prompt, &[], &opts, None).await
-    else {
+    let Ok(outcome) = collect_stream_once(provider, None, &prompt, &[], &opts, None).await else {
         return pointer.as_deref().map(pointer_only_summary);
     };
     let body = normalize_generated_body(
-        &raw,
+        &outcome.text,
         MAX_SUMMARY_BYTES.saturating_sub(ANCHOR_SENTINEL.len() + SUMMARY_FRAMING.len() + 2),
     );
     let clean_body = crate::compaction::strip_embedded_archive_guidance(&body);

@@ -676,23 +676,26 @@ fn build_request_body_full(
             body.insert("temperature".into(), json!(t));
         }
     }
-    let forces_tool_use = matches!(
-        &options.tool_choice,
-        ToolChoice::Required | ToolChoice::Specific(_)
-    );
-    match &options.tool_choice {
-        ToolChoice::Auto => {}
-        ToolChoice::Required => {
-            body.insert("tool_choice".into(), json!({ "type": "any" }));
-        }
-        ToolChoice::Specific(name) => {
-            body.insert(
-                "tool_choice".into(),
-                json!({ "type": "tool", "name": name }),
-            );
-        }
-        ToolChoice::None => {
-            body.insert("tool_choice".into(), json!({ "type": "none" }));
+    let forces_tool_use = !tools.is_empty()
+        && matches!(
+            &options.tool_choice,
+            ToolChoice::Required | ToolChoice::Specific(_)
+        );
+    if !tools.is_empty() {
+        match &options.tool_choice {
+            ToolChoice::Auto => {}
+            ToolChoice::Required => {
+                body.insert("tool_choice".into(), json!({ "type": "any" }));
+            }
+            ToolChoice::Specific(name) => {
+                body.insert(
+                    "tool_choice".into(),
+                    json!({ "type": "tool", "name": name }),
+                );
+            }
+            ToolChoice::None => {
+                body.insert("tool_choice".into(), json!({ "type": "none" }));
+            }
         }
     }
     let is_thinking_disabled = super::thinking::is_effort_off(options.reasoning_effort.as_ref())
@@ -2361,6 +2364,27 @@ mod tests {
             tool_choice: ToolChoice::None,
             ..Default::default()
         };
+        let tools = vec![ToolDef {
+            name: "read".into(),
+            description: "r".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_request_body(
+            "claude-opus-4-8",
+            &[Message::user("hi")],
+            &tools,
+            &opts,
+            &cfg(),
+        );
+        assert_eq!(body["tool_choice"], json!({"type":"none"}));
+    }
+
+    #[test]
+    fn tool_choice_none_omitted_when_tools_empty() {
+        let opts = ChatOptions {
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
         let body = build_request_body(
             "claude-opus-4-8",
             &[Message::user("hi")],
@@ -2368,7 +2392,7 @@ mod tests {
             &opts,
             &cfg(),
         );
-        assert_eq!(body["tool_choice"], json!({"type":"none"}));
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]
