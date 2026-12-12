@@ -41,7 +41,7 @@ codegen-units = 16
 [workspace.package]
 version = "7.5.6"
 edition = "2021"
-license = "CC-BY-NC-4.0"
+license = "LicenseRef-JeikCode-Commercial-Authorization"
 repository = "https://github.com/jeikl/JeikCode"
 description = "Open-source terminal AI coding agent"
 

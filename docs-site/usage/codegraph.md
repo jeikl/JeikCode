@@ -35,8 +35,18 @@ If JeikCode is launched from a parent directory containing multiple independent 
 - This prevents cross-project symbol collision and unnecessary indexing noise;
 - *Exception*: Monorepos sharing a unified full-stack architecture (e.g. `web/` and `server/` within the same repository).
 
-### 3. Manual CLI Commands
-Run the following commands in the project root to analyze the repository and cache graph data:
+### 3. Manual Construction
+
+Type `/init` directly in the WebUI composer to build the code graph for the current workspace without switching to a terminal.
+
+<ProductFigure
+  src="/images/product/webui-init-code-graph.png"
+  alt="Typing /init in WebUI to build the code graph"
+  title="Build from WebUI"
+  description="Choose /init in the composer to generate the code graph for the current project."
+/>
+
+You can also run the CLI command from the project root:
 
 ```bash
 # Initial or incremental index build

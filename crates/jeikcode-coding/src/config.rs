@@ -227,9 +227,13 @@ pub struct CodingAgentConfig {
     ///
     /// [`StubCompaction`]: jeikcode_capabilities::compaction::StubCompaction
     pub compact_threshold: f32,
-    /// Optional fixed token ceiling for auto-compaction (e.g. `350_000`). When set,
-    /// the effective threshold is the stricter of this ceiling and `compact_threshold`.
+    /// Optional fixed token ceiling for auto-compaction (legacy compatibility only;
+    /// runtime watermarks follow `compaction_config` / `shared_compaction_config`).
     pub compact_max_tokens: Option<u32>,
+    /// 前端「上下文与压缩」6 项配置值快照（唯一基准）。
+    pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
+    /// 可选进程级热更新共享配置句柄（Daemon 注入后，前端点保存实时生效于全部存活会话）。
+    pub shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     /// `web_search` backend: `"exa"` (default, globally reachable, keyless) or
     /// `"duckduckgo"`/`"ddg"` (legacy HTML scraping, blocked in some regions). `None`/empty
     /// /unknown ⇒ Exa. Mirrors v1's `[web_search] provider` config knob — without this the
@@ -275,16 +279,15 @@ pub struct CodingAgentConfig {
     pub subagent_fast_provider: Option<Arc<TierProvider>>,
     /// Swap-aware, lazily-built CAPABLE-tier provider (same contract as above).
     pub subagent_capable_provider: Option<Arc<TierProvider>>,
-    /// Tool-result compression threshold in bytes. `None` → built-in default
-    /// (64 KiB); `Some(0)` disables compression entirely. Sourced from
-    /// `[tools.tool_output] max_bytes` (config) / `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` (env,
-    /// wins).
+    /// Tool-result compression threshold in bytes. `None` → window-adaptive
+    /// default; `Some(0)` disables compression entirely. Sourced from env
+    /// `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` only (`[tools.tool_output].max_bytes`
+    /// in `config.toml` has been superseded by dynamic compaction and is no longer read).
     pub tool_output_max_bytes: Option<usize>,
     /// Terminal (shell) compression threshold in bytes — the earlier line for
-    /// console streams. `None` → built-in default (24 KiB); `Some(0)` drops the
-    /// terminal early line (terminal tools then follow `tool_output_max_bytes`).
-    /// Sourced from `[tools.tool_output] terminal_max_bytes` (config) /
-    /// `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` (env, wins).
+    /// console streams. `None` → window-adaptive default; `Some(0)` drops the
+    /// terminal early line. Sourced from env `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`
+    /// only (`[tools.tool_output].terminal_max_bytes` in `config.toml` is no longer read).
     pub tool_output_terminal_max_bytes: Option<usize>,
     /// Tool names exempt from output compression (config `[tools.tool_output]
     /// no_fold_tools`). Their results reach the model verbatim regardless of
@@ -326,6 +329,10 @@ pub struct CodingRuntimeConfig {
     pub turn_max_rounds: u32,
     pub compact_threshold: f32,
     pub compact_max_tokens: Option<u32>,
+    /// 前端「上下文与压缩」6 项配置快照（唯一基准）。
+    pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
+    /// 可选热更新共享配置句柄（Daemon 全局共享，确保保存后热生效）。
+    pub shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
     /// Unified transport + three-phase content clocks.
     pub timeouts: jeikcode_kernel::timeouts::TimeoutPolicy,
     /// How many times the round is re-issued after a first-token timeout.
@@ -351,12 +358,11 @@ pub struct CodingRuntimeConfig {
     /// user_title). Applied only when the native runtime creates the session meta;
     /// existing sessions keep their stored name.
     pub session_display_name: Option<String>,
-    /// Tool-result compression threshold in bytes (`[tools.tool_output] max_bytes`).
-    /// `None` → built-in default (64 KiB); `Some(0)` disables compression.
+    /// Tool-result compression threshold in bytes (env override only; `None` →
+    /// window-adaptive default; `Some(0)` disables compression).
     pub tool_output_max_bytes: Option<usize>,
-    /// Terminal (shell) compression threshold in bytes (`[tools.tool_output]
-    /// terminal_max_bytes`). `None` → built-in default (24 KiB); `Some(0)` drops
-    /// the terminal early line (terminal tools then follow `tool_output_max_bytes`).
+    /// Terminal (shell) compression threshold in bytes (env override only; `None` →
+    /// window-adaptive default; `Some(0)` drops the terminal early line).
     pub tool_output_terminal_max_bytes: Option<usize>,
     /// Tool names exempt from output compression (`[tools.tool_output] no_fold_tools`).
     pub tool_output_no_fold_tools: Vec<String>,
@@ -435,15 +441,18 @@ impl CodingRuntimeConfig {
                 config.coding.max_rounds,
                 std::env::var("JEIKCODE_TURN_MAX_ROUNDS").ok().as_deref(),
             ),
-            compact_threshold: jeikcode_config::config::sanitize_compact_threshold(
-                config.coding.compact_threshold,
-            )
-            .unwrap_or(jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD)
-                as f32,
-            compact_max_tokens: config
-                .coding
-                .compact_max_tokens
-                .and_then(jeikcode_config::config::sanitize_compact_max_tokens),
+            compact_threshold: {
+                let cc = runtime_compaction_config_from_settings(
+                    config.coding.context_compaction_settings(),
+                );
+                cc.compact_threshold
+            },
+            // 运行期统一以前端 6 项配置为唯一基准，旧 TOML 里的 `compact_max_tokens` 不再偷偷覆盖前端水位。
+            compact_max_tokens: None,
+            compaction_config: runtime_compaction_config_from_settings(
+                config.coding.context_compaction_settings(),
+            ),
+            shared_compaction_config: None,
             timeouts: resolve_timeout_policy(&config.coding),
             first_token_timeout_retries: {
                 std::env::var("JEIKCODE_FIRST_TOKEN_RETRIES")
@@ -460,18 +469,16 @@ impl CodingRuntimeConfig {
             supports_vision: r.map(|r| r.accepts_images()).unwrap_or(false),
             extra_system_append: None,
             session_display_name: None,
-            // env wins over `[tools.tool_output] max_bytes`; missing → None (default).
+            // 旧版 `[tools.tool_output].max_bytes` 与 `terminal_max_bytes` 已由新版按模型窗口自适应
+            // 动态压缩机制取代，运行时不再从 `config.toml` 读取；仅保留环境变量供测试/调试显式覆盖。
             tool_output_max_bytes: std::env::var("JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES")
                 .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .or(config.tools.tool_output.max_bytes),
-            // Same env-wins rule for the terminal early line.
+                .and_then(|v| v.trim().parse::<usize>().ok()),
             tool_output_terminal_max_bytes: std::env::var(
                 "JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES",
             )
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .or(config.tools.tool_output.terminal_max_bytes),
+            .and_then(|v| v.trim().parse::<usize>().ok()),
             tool_output_no_fold_tools: config.tools.tool_output.no_fold_tools.clone(),
             shared_mcp_registry: None,
         }
@@ -516,6 +523,8 @@ impl CodingRuntimeConfig {
         config.max_rounds = self.turn_max_rounds;
         config.compact_threshold = self.compact_threshold;
         config.compact_max_tokens = self.compact_max_tokens;
+        config.compaction_config = self.compaction_config;
+        config.shared_compaction_config = self.shared_compaction_config.clone();
         config.timeouts = self.timeouts;
         config.first_token_timeout_retries = self.first_token_timeout_retries;
         config.subagent_config = self.subagent_config.clone();
@@ -773,6 +782,52 @@ pub fn watermark_input_budget(window: u32) -> u32 {
     jeikcode_kernel::agent::input_watermark_budget(window)
 }
 
+/// 将持久化配置层（`jeikcode-config`）的 6 项设置转换为内核运行期配置。
+pub fn runtime_compaction_config_from_settings(
+    settings: jeikcode_config::config::ContextCompactionSettings,
+) -> jeikcode_kernel::message::ContextCompactionRuntimeConfig {
+    let norm = settings.normalized();
+    jeikcode_kernel::message::ContextCompactionRuntimeConfig {
+        compaction_strategy: match norm.compaction_strategy {
+            jeikcode_config::config::CompactionStrategyMode::Precompute => {
+                jeikcode_kernel::message::CompactionStrategyKind::Precompute
+            }
+            jeikcode_config::config::CompactionStrategyMode::Legacy => {
+                jeikcode_kernel::message::CompactionStrategyKind::Legacy
+            }
+        },
+        compact_threshold: norm.compact_threshold as f32,
+        precompact_lead_tokens: norm.precompact_lead_tokens,
+        precompact_max_threshold: norm.precompact_max_threshold as f32,
+        precompact_max_wait_secs: norm.precompact_max_wait_secs,
+        fresh_keep_ratio: norm.fresh_keep_ratio as f32,
+    }
+    .normalized()
+}
+
+/// 将内核运行期配置转换回前端 6 项设置契约。
+pub fn settings_from_runtime_compaction_config(
+    cfg: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
+) -> jeikcode_config::config::ContextCompactionSettings {
+    let norm = cfg.normalized();
+    jeikcode_config::config::ContextCompactionSettings {
+        compaction_strategy: match norm.compaction_strategy {
+            jeikcode_kernel::message::CompactionStrategyKind::Precompute => {
+                jeikcode_config::config::CompactionStrategyMode::Precompute
+            }
+            jeikcode_kernel::message::CompactionStrategyKind::Legacy => {
+                jeikcode_config::config::CompactionStrategyMode::Legacy
+            }
+        },
+        compact_threshold: norm.compact_threshold as f64,
+        precompact_lead_tokens: norm.precompact_lead_tokens,
+        precompact_max_threshold: norm.precompact_max_threshold as f64,
+        precompact_max_wait_secs: norm.precompact_max_wait_secs,
+        fresh_keep_ratio: norm.fresh_keep_ratio as f64,
+    }
+    .normalized()
+}
+
 /// Resolve the effective auto-compaction watermark fraction (`>= 1.0` disables),
 /// taking the stricter (lower) of `compact_threshold` and `compact_max_tokens`.
 pub fn effective_compact_threshold_for(
@@ -828,7 +883,7 @@ impl CodingAgentConfig {
             jeikcode_capabilities::compaction::StubCompaction::default(),
             Some(summary_provider),
         );
-        if eff < 1.0 && eff < jeikcode_capabilities::compaction::AUTO_DRAIN_UTILIZATION {
+        if eff > 0.0 && eff <= 1.0 {
             strategy = strategy.with_auto_drain_utilization(eff);
         }
         strategy
@@ -874,6 +929,8 @@ impl CodingAgentConfig {
             thinking_keep: None,
             compact_threshold: jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD as f32,
             compact_max_tokens: None,
+            compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig::default(),
+            shared_compaction_config: None,
             web_search_provider: None,
             keep_interrupted_context: false,
             user_agent: None,
@@ -915,16 +972,16 @@ mod tests {
     fn effective_compact_threshold_honors_stricter_token_cap_or_percentage() {
         let mut cfg = CodingAgentConfig::new("k", "https://x/v1", "m", "/tmp");
         cfg.context_window = 1_000_000;
-        assert!((cfg.effective_compact_threshold() - 0.9).abs() < 1e-6);
+        assert!((cfg.effective_compact_threshold() - 0.88).abs() < 1e-6);
 
         // 350K on 1M model (watermark 980K) → 350_000 / 980_000 ≈ 0.3571
         cfg.compact_max_tokens = Some(350_000);
         let eff_1m = cfg.effective_compact_threshold();
         assert!((eff_1m - (350_000.0 / 980_000.0)).abs() < 1e-5);
 
-        // Switching to a 128K model (watermark 108K): 90% (~97.2K) is stricter than 350K
+        // Switching to a 128K model (watermark 108K): 88% (~95.0K) is stricter than 350K
         cfg.context_window = 128_000;
-        assert!((cfg.effective_compact_threshold() - 0.9).abs() < 1e-6);
+        assert!((cfg.effective_compact_threshold() - 0.88).abs() < 1e-6);
 
         // Explicit 50% beats 700K cap on 1M model
         cfg.context_window = 1_000_000;
@@ -1349,6 +1406,12 @@ mod tests {
             used_tokens: 350_000,
             utilization: eff,
             sacred_floor: 2,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(eff),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
+            ..CompactionView::default()
         };
         assert!(
             strategy.will_summarize(&view),

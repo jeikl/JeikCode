@@ -91,8 +91,8 @@ pub use openai_compat::{
     resolve_wire_effort, OpenAiCompatConfig, OpenAiCompatProvider,
 };
 pub use pricing_catalog::{
-    ensure_models_dev_catalog, resolve_models_dev_pricing, spawn_models_dev_catalog_refresh,
-    CatalogPricing,
+    ensure_models_dev_catalog, resolve_model_capabilities, resolve_models_dev_pricing,
+    spawn_models_dev_catalog_refresh, CapabilitySource, CatalogPricing, ModelCapabilities,
 };
 pub use reasoning::{ReasoningPolicy, REASONING_PLACEHOLDER};
 pub use responses::{ResponsesConfig, ResponsesProvider};

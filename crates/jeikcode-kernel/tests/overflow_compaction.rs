@@ -61,9 +61,7 @@ impl CompactionStrategy for DrainOldOnOverflow {
                 return CompactionPlan {
                     drain_from: floor,
                     drain_to: last,
-                    summary: None,
-                    rewrites: vec![],
-                    resume_note: None,
+                    ..CompactionPlan::default()
                 };
             }
         }

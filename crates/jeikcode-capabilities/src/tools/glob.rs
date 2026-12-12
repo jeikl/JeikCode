@@ -1,20 +1,23 @@
-//! `glob` — find files by glob pattern under a base directory, codegraphignore-aware.
-//! `.gitignore` / `.ignore` are intentionally NOT applied: VCS ignore rules describe
-//! what should be committed, not what the user may ask us to find. The curated
-//! `.codegraphignore` / `.codegraignore` rules are the search-visibility authority;
-//! `include_ignored=true` bypasses the build/cache/dependency layers. Log paths are
-//! included by default. Sensitive paths from `.codegraphignore.graph` are excluded by
-//! default; `include_sensitive=true`
-//! is approval-gated (Build prompts, Auto continues). Read-only ⇒ always `Safe`.
+//! `glob` — find files by glob pattern under a base directory, gitignore + codegraphignore-aware.
+//! Respects `.gitignore` and `.codegraphignore` / `.codegraignore` noise rules by default;
+//! `include_ignored=true` bypasses build/cache/dependency layers. Log paths are included
+//! by default for discovery. Sensitive paths from `.codegraphignore.graph` and hard
+//! credential baselines are unconditionally excluded (reported only as a path-free
+//! lower-bound count + rule source); explicit `read` goes through `SensitivePathGate`.
+//! Read-only ⇒ always `Safe`.
 //! Standard ripgrep / grok-build glob semantics:
 //! - Patterns without `/` (e.g. `*.sh`, `*release*`) match against filename and recursively penetrate subdirectories.
 //! - Patterns with `/` (e.g. `scripts/*.sh`, `**/*.rs`) match against the relative path.
 //! - A leading `./` is stripped, so `./*.rs` is the same pattern as `*.rs`.
-//! Build/VCS/cache dirs are skipped by default; log paths are included by default
-//! for discovery. Results are sorted by modification time, capped at 300 by default
-//! (raise `limit`).
+//! Results are sorted by modification time, capped at 100 by default (raise `limit`).
 
-use super::{err, for_each_project_entry, is_absolute_path, not_found_hint, ok, resolve_path};
+use super::{
+    check_hard_skip_pattern_conflict, effective_search_timeout_secs, err,
+    for_each_project_entry_with_options, for_each_upload_store_entry, format_search_timeout_hint,
+    format_skipped_sensitive_badge, format_zero_match_dir_disclosure, is_absolute_path,
+    is_os_mega_root, list_first_level_subdirs_suffix, mega_root_downgrade_listing, not_found_hint,
+    ok, path_in_upload_store, resolve_path, ScanCompleteness, WalkReport,
+};
 use crate::tool_feedback::{format_path_not_found, parse_tool_args};
 use async_trait::async_trait;
 use globset::GlobBuilder;
@@ -24,8 +27,10 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const DEFAULT_MAX_RESULTS: usize = 300;
+const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_RESULTS_CAP: usize = 2000;
+/// `glob` 单次返回字节软上限（16 KiB，防止超长路径列表灌爆上下文）。
+const MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub struct GlobTool;
 
@@ -42,8 +47,7 @@ struct Args {
     /// Default false = files only. Set true to also return matching directories.
     #[serde(default)]
     include_dirs: bool,
-    /// Bypass `.codegraphignore` / `.codegraignore` build/cache/dependency noise.
-    /// Log paths are already included by glob; `.gitignore` is never applied to search.
+    /// Bypass `.gitignore` / `.codegraphignore` / `.codegraignore` build/cache/dependency noise.
     #[serde(
         default,
         alias = "no_ignore",
@@ -51,13 +55,6 @@ struct Args {
         alias = "include_filtered"
     )]
     include_ignored: bool,
-    /// Include sensitive credential paths. Approval-gated outside Auto mode.
-    #[serde(
-        default,
-        alias = "show_sensitive",
-        alias = "include_filtered_sensitive"
-    )]
-    include_sensitive: bool,
 }
 
 #[async_trait]
@@ -66,34 +63,19 @@ impl Tool for GlobTool {
         "glob"
     }
     fn description(&self) -> &str {
-        "Find files matching a glob pattern under a base directory. Defaults exclude build/cache/dependency paths; logs are included. Sensitive paths require include_sensitive=true (approval)."
+        "Find files matching a glob pattern under a base directory (default limit: 100, 16 KiB cap). Respects .gitignore and .codegraphignore by default; set include_ignored=true or pass an explicit directory path to include ignored dirs. Sensitive paths are skipped by default and reported in a trailing badge."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
             "type": "object",
             "properties": {
-                "pattern": { "type": "string", "description": "Glob pattern (e.g. '*.rs', '**/*.toml')." },
+                "pattern": { "type": "string", "description": "Glob pattern (e.g. '*.rs', 'src/**/*.toml')." },
                 "path": { "type": "string", "default": ".", "description": "Base directory to search in (default '.'). Must be a directory." },
-                "limit": { "type": "integer", "default": 300, "description": "Maximum number of paths to return (default 300)." },
-                "case_sensitive": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Whether to match case-sensitively (default false)."
-                },
-                "include_dirs": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Whether to include matching directory paths (default false)."
-                },
+                "limit": { "type": "integer", "default": 100, "description": "Maximum number of paths to return (default 100)." },
                 "include_ignored": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include non-sensitive paths filtered from search: build artifacts, caches, and dependencies. Log paths are already included by glob."
-                },
-                "include_sensitive": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Include sensitive credential paths (default false). Requires approval outside Auto mode."
+                    "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies)."
                 }
             },
             "required": ["pattern"]
@@ -145,6 +127,19 @@ impl Tool for GlobTool {
         // Models often prefix a pattern with `./`; the walked relative path never has that prefix.
         let normalized_pattern = normalize_match_pattern(&match_pattern);
         let has_separator = normalized_pattern.contains('/');
+
+        // 防线 2（N5②）：HARD_SKIP_DIRS 冲突 0ms 快纠偏（如 pattern 含 `.jeikcode/` 而 path 非该目录）。
+        if let Some(redirect) = check_hard_skip_pattern_conflict(&normalized_pattern, &base, "glob")
+        {
+            return ok(redirect);
+        }
+
+        // 防线 3（N5①④）：OS 巨型根无界深递归 1ms 软降级，返回第 1 层子目录清单（最多 30 条）。
+        let unbounded_recursive = !has_separator || normalized_pattern.contains("**");
+        if unbounded_recursive && is_os_mega_root(&base, &ctx.working_dir) {
+            return ok(mega_root_downgrade_listing(&base, "glob", &a.pattern));
+        }
+
         let matcher = match GlobBuilder::new(&normalized_pattern)
             .literal_separator(true)
             .case_insensitive(!a.case_sensitive)
@@ -156,6 +151,7 @@ impl Tool for GlobTool {
 
         let wd = ctx.working_dir.clone();
         let hint_wd = wd.clone();
+        let badge_wd = wd.clone();
         let base2 = base.clone();
         let hint_base = base.clone();
         let hint_matcher = matcher.clone();
@@ -163,27 +159,28 @@ impl Tool for GlobTool {
         let pattern = a.pattern.clone();
         let include_dirs = a.include_dirs;
         let include_ignored = a.include_ignored;
-        let include_sensitive = a.include_sensitive;
         let case_sensitive = a.case_sensitive;
         let match_pattern_clone = match_pattern.clone();
-        let search_secs = super::tool_timeouts().search_secs;
+        let search_secs = effective_search_timeout_secs(&base, &ctx.working_dir);
+        let cancel = ctx.cancel.clone();
         let res = tokio::task::spawn_blocking(move || {
             let deadline = Instant::now() + Duration::from_secs(search_secs);
-            let (mut hits, mut timed_out) = run_glob_walk(
+            let (mut hits, mut timed_out, mut walk_report) = run_glob_walk(
                 &base2,
                 &wd,
                 &matcher,
                 has_separator,
                 include_dirs,
                 include_ignored,
-                include_sensitive,
                 deadline,
+                Some(&cancel),
             );
 
             // 零额外交互静默自愈：若首轮搜索 0 匹配且检测到反斜杠转义通配符/标点（例如 `\*.rs`、`foo\.rs` 等），
             // 剥离防卫性转义后重新构建 matcher 重试一次，救活大模型常见模式
             if hits.is_empty()
                 && !timed_out
+                && !walk_report.cancelled
                 && has_escaped_glob_metachars(&match_pattern_clone)
                 && Instant::now() < deadline
             {
@@ -197,86 +194,232 @@ impl Tool for GlobTool {
                         .build()
                     {
                         let retry_matcher = g.compile_matcher();
-                        let (retry_hits, retry_timed_out) = run_glob_walk(
+                        let (retry_hits, retry_timed_out, retry_report) = run_glob_walk(
                             &base2,
                             &wd,
                             &retry_matcher,
                             has_sep,
                             include_dirs,
                             include_ignored,
-                            include_sensitive,
                             deadline,
+                            Some(&cancel),
                         );
                         if !retry_hits.is_empty() {
                             hits = retry_hits;
                             timed_out = retry_timed_out;
+                            walk_report = retry_report;
                         }
                     }
                 }
             }
 
+            // N4②：主遍历 0 命中时兜底扫描 `<base>/.jeikcode_store`（显式指向或零命中才触达）。
+            if hits.is_empty()
+                && !timed_out
+                && !walk_report.cancelled
+                && !path_in_upload_store(&base2)
+                && Instant::now() < deadline
+            {
+                for_each_upload_store_entry(&base2, Some(&cancel), |entry| {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        return false;
+                    }
+                    let path = entry.path();
+                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+                    if !is_file && !(include_dirs && is_dir) {
+                        return true;
+                    }
+                    let matched = if has_separator {
+                        let rel = path.strip_prefix(&base2).unwrap_or(path);
+                        matcher.is_match(rel)
+                    } else {
+                        matcher.is_match(entry.file_name())
+                    };
+                    if matched {
+                        let mut shown =
+                            crate::pathnorm::to_display(path.strip_prefix(&wd).unwrap_or(path));
+                        if is_dir && !shown.ends_with('/') {
+                            shown.push('/');
+                        }
+                        let mtime = entry
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        hits.push((shown, mtime));
+                    }
+                    true
+                });
+            }
+
             // Sort by modification time descending (most recently modified first)
             hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let file_paths: Vec<String> = hits.into_iter().map(|(shown, _)| shown).collect();
-            (file_paths, timed_out)
-        })
-        .await;
-
-        match res {
-            Ok((hits, timed_out)) if hits.is_empty() => {
-                let noun = if include_dirs { "paths" } else { "files" };
-                let mut msg = format!("No {noun} matching \"{pattern}\"");
-                if timed_out {
-                    msg.push_str(&format!(
-                        "\n[Search timed out after {search_secs}s; narrow the pattern/path]"
-                    ));
-                }
-                let hint = super::search_visibility_hint(
-                    &hint_base,
-                    &hint_wd,
-                    a.include_sensitive,
-                    true,
-                    |path| {
+            // 仅完整零命中运行 400ms 有界提示（不完整扫描禁止明细枚举）。
+            let hint = (file_paths.is_empty()
+                && !timed_out
+                && !walk_report.cancelled
+                && !walk_report.hit_entry_cap)
+                .then(|| {
+                    super::search_visibility_hint(&base2, &wd, true, |path| {
                         if hint_has_separator {
-                            let rel = path.strip_prefix(&hint_base).unwrap_or(path);
+                            let rel = path.strip_prefix(&base2).unwrap_or(path);
                             hint_matcher.is_match(rel)
                         } else {
                             hint_matcher.is_match(path.file_name().unwrap_or_default())
                         }
-                    },
-                );
-                let examples = |paths: &[std::path::PathBuf]| {
-                    paths
-                        .iter()
-                        .take(3)
-                        .map(|p| crate::pathnorm::to_display(p))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    })
+                });
+            (file_paths, timed_out, walk_report, hint)
+        })
+        .await;
+
+        match res {
+            Ok((hits, timed_out, walk_report, hint)) if hits.is_empty() => {
+                let noun = if include_dirs { "paths" } else { "files" };
+                let completeness =
+                    ScanCompleteness::from_walk(timed_out, search_secs, &walk_report, None);
+                let msg = match completeness {
+                    ScanCompleteness::Cancelled => format!(
+                        "Search cancelled (0 {noun} matched for \"{pattern}\" in {display_base}; partial scan, remainder unscanned).\n\
+                         Next: re-run with a narrower `path`/`pattern`."
+                    ),
+                    ScanCompleteness::TimedOut { secs } => {
+                        let mut s = format!(
+                            "No {noun} matched in a partial scan for \"{pattern}\" in {display_base} \u{2014} timed out after {secs}s (remainder unscanned). Absence is NOT established."
+                        );
+                        if let Some(dir_note) = format_zero_match_dir_disclosure(
+                            &hint_base,
+                            &display_base,
+                            &hint_wd,
+                            a.include_ignored,
+                            true,
+                            false,
+                        ) {
+                            s.push('\n');
+                            s.push_str(&dir_note);
+                        }
+                        if let Some(badge) = format_skipped_sensitive_badge(
+                            walk_report.skipped_sensitive_total,
+                            None,
+                            &badge_wd,
+                            false,
+                        ) {
+                            s.push('\n');
+                            s.push_str(&badge);
+                        }
+                        let disable = if a.include_ignored {
+                            ", set include_ignored=false"
+                        } else {
+                            ""
+                        };
+                        s.push('\n');
+                        s.push_str(&format_search_timeout_hint(
+                            &hint_base,
+                            &hint_wd,
+                            secs,
+                            "`path`/`pattern`",
+                            disable,
+                            a.include_ignored,
+                        ));
+                        s
+                    }
+                    ScanCompleteness::WalkCap { max_entries } => {
+                        let mut s = format!(
+                            "No {noun} matched in a partial scan for \"{pattern}\" in {display_base} \u{2014} walk entry cap reached ({max_entries} entries, remainder unscanned). Absence is NOT established."
+                        );
+                        if let Some(dir_note) = format_zero_match_dir_disclosure(
+                            &hint_base,
+                            &display_base,
+                            &hint_wd,
+                            a.include_ignored,
+                            true,
+                            false,
+                        ) {
+                            s.push('\n');
+                            s.push_str(&dir_note);
+                        }
+                        if let Some(badge) = format_skipped_sensitive_badge(
+                            walk_report.skipped_sensitive_total,
+                            None,
+                            &badge_wd,
+                            false,
+                        ) {
+                            s.push('\n');
+                            s.push_str(&badge);
+                        }
+                        let subdirs = list_first_level_subdirs_suffix(&hint_base, 15);
+                        s.push_str(&format!(
+                            "\n[Walk cap reached ({max_entries} entries); narrow `path` or `pattern`.{subdirs}]"
+                        ));
+                        s
+                    }
+                    ScanCompleteness::Complete | ScanCompleteness::MaxResultsCap { .. } => {
+                        let mut s = format!(
+                            "No {noun} matching \"{pattern}\" in {display_base} (scan complete)."
+                        );
+                        // ③ S1 三档克制目录/忽略披露（< 1ms，绝不泄露敏感目录/文件名）
+                        if let Some(dir_note) = format_zero_match_dir_disclosure(
+                            &hint_base,
+                            &display_base,
+                            &hint_wd,
+                            a.include_ignored,
+                            true,
+                            true,
+                        ) {
+                            s.push('\n');
+                            s.push_str(&dir_note);
+                        }
+                        // ④ 排除披露：敏感仅下限计数 + 规则来源（零路径）；忽略最多 3 示例。
+                        let hint = hint.unwrap_or_default();
+                        let examples = |paths: &[std::path::PathBuf]| {
+                            let shown: Vec<String> = paths
+                                .iter()
+                                .take(3)
+                                .map(|p| crate::pathnorm::to_display(p))
+                                .collect();
+                            if paths.len() > 3 {
+                                format!("{} (+{} more)", shown.join(", "), paths.len() - 3)
+                            } else {
+                                shown.join(", ")
+                            }
+                        };
+                        let rule = |p: &Option<std::path::PathBuf>| {
+                            p.as_ref()
+                                .map(|p| format!(" Rule: {}.", crate::pathnorm::to_display(p)))
+                                .unwrap_or_default()
+                        };
+                        let sens_total =
+                            walk_report.skipped_sensitive_total.max(hint.sensitive_count);
+                        let sens_source = hint
+                            .sensitive_source
+                            .as_deref()
+                            .or(walk_report.skipped_sensitive_source.as_deref());
+                        if let Some(badge) = format_skipped_sensitive_badge(
+                            sens_total,
+                            sens_source,
+                            &badge_wd,
+                            true,
+                        ) {
+                            s.push('\n');
+                            s.push_str(&badge);
+                        }
+                        if !a.include_ignored && !hint.noise.is_empty() {
+                            s.push_str(&format!(
+                                "\n[Search ignore hint: {} file(s) under this path are excluded by `.gitignore` / `.codegraphignore` (e.g. {}).{} If the target is one of them, retry with include_ignored=true.]",
+                                hint.noise.len(),
+                                examples(&hint.noise),
+                                rule(&hint.noise_source)
+                            ));
+                        }
+                        s
+                    }
                 };
-                let rule = |p: &Option<std::path::PathBuf>| {
-                    p.as_ref()
-                        .map(|p| format!(" Rule: {}.", crate::pathnorm::to_display(p)))
-                        .unwrap_or_default()
-                };
-                if !hint.sensitive.is_empty() {
-                    msg.push_str(&format!(
-                        "\n[Sensitive path hint: {} credential file(s) under this path are excluded from search (e.g. {}).{} Use `read` with explicit approval, or retry with include_sensitive=true (approval required outside Auto mode).]",
-                        hint.sensitive.len(),
-                        examples(&hint.sensitive),
-                        rule(&hint.sensitive_source)
-                    ));
-                }
-                if !a.include_ignored && !hint.noise.is_empty() {
-                    msg.push_str(&format!(
-                        "\n[Search ignore hint: {} file(s) under this path are excluded by `.codegraphignore` (e.g. {}).{} If the target is one of them, retry with include_ignored=true.]",
-                        hint.noise.len(),
-                        examples(&hint.noise),
-                        rule(&hint.noise_source)
-                    ));
-                }
                 ok(msg)
             }
-            Ok((mut hits, timed_out)) => {
+            Ok((mut hits, timed_out, walk_report, _)) => {
                 let cap = a
                     .limit
                     .unwrap_or(DEFAULT_MAX_RESULTS)
@@ -285,22 +428,82 @@ impl Tool for GlobTool {
                 if total > cap {
                     hits.truncate(cap);
                 }
-                let noun = if include_dirs { "paths" } else { "files" };
-                let mut out = format!(
-                    "{total} {noun} found (sorted by modification time, most recent first):\n{}",
-                    hits.join("\n")
+                // C4: 16 KiB 字节上限保护
+                let mut shown_lines: Vec<String> = Vec::with_capacity(hits.len());
+                let mut byte_len = 0usize;
+                let mut byte_capped = false;
+                for line in hits {
+                    if !shown_lines.is_empty()
+                        && byte_len + line.len() + 1 > MAX_OUTPUT_BYTES.saturating_sub(512)
+                    {
+                        byte_capped = true;
+                        break;
+                    }
+                    byte_len += line.len() + 1;
+                    shown_lines.push(line);
+                }
+                let effective_cap = if byte_capped { shown_lines.len() } else { cap };
+                let truncated_by_limit = (total > effective_cap).then_some(effective_cap);
+                let completeness = ScanCompleteness::from_walk(
+                    timed_out,
+                    search_secs,
+                    &walk_report,
+                    truncated_by_limit,
                 );
+                let noun = if include_dirs { "paths" } else { "files" };
+                // ① 状态行 + ② 结果主体
+                let mut out = match completeness {
+                    ScanCompleteness::Cancelled => format!(
+                        "Search cancelled ({total} {noun} matched before cancel; partial results, remainder unscanned):\n{}",
+                        shown_lines.join("\n")
+                    ),
+                    ScanCompleteness::TimedOut { secs } => format!(
+                        "{total} {noun} found in a partial scan before {secs}s timeout (remainder unscanned; sorted by modification time, most recent first):\n{}",
+                        shown_lines.join("\n")
+                    ),
+                    ScanCompleteness::WalkCap { max_entries } => format!(
+                        "{total} {noun} found in a partial scan (walk entry cap reached at {max_entries} entries, remainder unscanned; sorted by modification time, most recent first):\n{}",
+                        shown_lines.join("\n")
+                    ),
+                    ScanCompleteness::Complete | ScanCompleteness::MaxResultsCap { .. } => format!(
+                        "{total} {noun} found (sorted by modification time, most recent first):\n{}",
+                        shown_lines.join("\n")
+                    ),
+                };
+                // ④ 排除披露（先于 ⑤ 下一步，且零路径泄露）
+                if let Some(badge) = format_skipped_sensitive_badge(
+                    walk_report.skipped_sensitive_total,
+                    walk_report.skipped_sensitive_source.as_deref(),
+                    &badge_wd,
+                    completeness.is_complete(),
+                ) {
+                    out.push('\n');
+                    out.push_str(&badge);
+                }
+                // ⑤ 下一步 / 溢出 / 截断提示（永远在末尾）
                 let hint = glob_overflow_hint(
                     total,
-                    cap,
+                    effective_cap,
                     timed_out,
                     a.include_ignored,
                     &a.pattern,
                     search_secs,
+                    &hint_base,
+                    &hint_wd,
                 );
                 if !hint.is_empty() {
-                    out.push_str("\n\n");
+                    out.push('\n');
                     out.push_str(&hint);
+                }
+                if walk_report.hit_entry_cap {
+                    let subdirs = list_first_level_subdirs_suffix(&hint_base, 15);
+                    out.push_str(&format!(
+                        "\n[Walk cap reached ({} entries); narrow `path` or `pattern` for complete results.{subdirs}]",
+                        walk_report.max_entries
+                    ));
+                }
+                if walk_report.cancelled {
+                    out.push_str("\nNext: re-run with a narrower `path`/`pattern`.");
                 }
                 ok(out)
             }
@@ -317,15 +520,22 @@ fn glob_overflow_hint(
     include_ignored: bool,
     pattern: &str,
     search_secs: u64,
+    root: &Path,
+    working_dir: &Path,
 ) -> String {
     if timed_out {
-        return format!(
-            "[Search timed out after {search_secs}s. Next: narrow pattern/path{}; avoid `**/*` at the repo root; search a subdirectory first.]",
-            if include_ignored {
-                ", set include_ignored=false"
-            } else {
-                ""
-            }
+        let disable = if include_ignored {
+            ", set include_ignored=false"
+        } else {
+            ""
+        };
+        return format_search_timeout_hint(
+            root,
+            working_dir,
+            search_secs,
+            "`path`/`pattern`",
+            disable,
+            include_ignored,
         );
     }
     if total <= cap {
@@ -345,7 +555,8 @@ fn glob_overflow_hint(
     hint
 }
 
-/// 执行单次文件系统遍历并搜集命中项
+/// 执行单次文件系统遍历并搜集命中项（贯通 `cancel` 与无路径敏感下限计数）
+#[allow(clippy::too_many_arguments)]
 fn run_glob_walk(
     base: &Path,
     wd: &Path,
@@ -353,20 +564,18 @@ fn run_glob_walk(
     has_separator: bool,
     include_dirs: bool,
     include_ignored: bool,
-    include_sensitive: bool,
     deadline: Instant,
-) -> (Vec<(String, std::time::SystemTime)>, bool) {
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> (Vec<(String, std::time::SystemTime)>, bool, WalkReport) {
     let mut timed_out = false;
     let mut hits: Vec<(String, std::time::SystemTime)> = Vec::new();
-    // hidden=false: glob searches hidden files by default. `.gitignore` is not
-    // applied to search; `.jeikcode_store` is always visited.
-    for_each_project_entry(
+    let report = for_each_project_entry_with_options(
         base,
         wd,
         false,
         include_ignored,
         true,
-        include_sensitive,
+        cancel,
         |entry| {
             if Instant::now() >= deadline {
                 timed_out = true;
@@ -412,7 +621,7 @@ fn run_glob_walk(
             true
         },
     );
-    (hits, timed_out)
+    (hits, timed_out, report)
 }
 
 /// 检查模式串是否包含反斜杠转义的 glob/regex 元字符或点号（例如 `\*`、`\.`、`\?` 等）
@@ -887,8 +1096,9 @@ mod tests {
             )
             .await;
         assert!(
-            !r_cs.content.contains("Chat.tsx"),
-            "case-sensitive must not match Chat.tsx: {}",
+            r_cs.content.starts_with("No files matching \"chat.tsx\"")
+                && r_cs.content.contains("[Entries (1): Chat.tsx]"),
+            "case-sensitive must report zero match while S1 Tier 2a reveals the top-level entry: {}",
             r_cs.content
         );
     }
@@ -989,25 +1199,158 @@ mod tests {
         std::fs::create_dir(d.path().join(".git")).unwrap();
         std::fs::write(
             d.path().join(".gitignore"),
-            ".jeikcode_store/\nsecret.txt\n",
+            ".jeikcode_store/\n.jeik/\nsecret.txt\n",
         )
         .unwrap();
         std::fs::write(d.path().join("secret.txt"), "").unwrap();
+        std::fs::create_dir_all(d.path().join(".jeik")).unwrap();
+        std::fs::write(d.path().join(".jeik/noise.md"), "noise").unwrap();
         std::fs::create_dir_all(d.path().join(".jeikcode_store")).unwrap();
         std::fs::write(d.path().join(".jeikcode_store/notes.md"), "hello").unwrap();
         std::fs::write(d.path().join("keep.rs"), "").unwrap();
+
+        // N4: 默认遵循 `.gitignore`（滤掉 secret.txt 与 .jeik/），普通有命中搜索不扫描 .jeikcode_store
         let r = GlobTool.execute(r#"{"pattern":"*"}"#, &ctx(d.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("keep.rs"), "{}", r.content);
+        assert!(!r.content.contains("secret.txt"), "{}", r.content);
+        assert!(!r.content.contains("noise.md"), "{}", r.content);
+
+        // N4②: 显式指向 `.jeikcode_store` 或主遍历 0 命中时自动触达上传附件目录
+        let store_direct = GlobTool
+            .execute(
+                r#"{"pattern":"*","path":".jeikcode_store"}"#,
+                &ctx(d.path()),
+            )
+            .await;
         assert!(
-            r.content.contains("notes.md"),
-            "upload store must remain visible: {}",
-            r.content
+            store_direct.content.contains("notes.md"),
+            "{}",
+            store_direct.content
+        );
+
+        let zero_hit_fallback = GlobTool
+            .execute(r#"{"pattern":"notes.md"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            zero_hit_fallback.content.contains("notes.md"),
+            "zero-match fallback must discover upload store files: {}",
+            zero_hit_fallback.content
+        );
+
+        // 显式指向忽略目录 `.jeik` 或传 `include_ignored=true` 自动穿透
+        let explicit_jeik = GlobTool
+            .execute(r#"{"pattern":"*.md","path":".jeik"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            explicit_jeik.content.contains("noise.md"),
+            "{}",
+            explicit_jeik.content
+        );
+
+        let with_ignored = GlobTool
+            .execute(r#"{"pattern":"*","include_ignored":true}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            with_ignored.content.contains("secret.txt"),
+            "{}",
+            with_ignored.content
+        );
+    }
+
+    #[tokio::test]
+    async fn anti_blind_scan_defenses_schema_cancel_and_sensitive_badge() {
+        // C4: Schema 精简为 4 个参数
+        let schema = GlobTool.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(
+            props.len(),
+            4,
+            "glob schema must expose exactly 4 params: {props:?}"
+        );
+        for k in ["pattern", "path", "limit", "include_ignored"] {
+            assert!(props.contains_key(k), "missing {k}");
+        }
+
+        // N5②: HARD_SKIP_DIRS 冲突 0ms 快纠偏
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("keep.rs"), "").unwrap();
+        std::fs::write(d.path().join(".env"), "SECRET=1").unwrap();
+        std::fs::write(d.path().join(".env.example"), "SECRET=demo").unwrap();
+        let conflict = GlobTool
+            .execute(r#"{"pattern":"**/.jeikcode/sessions/*"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            conflict.content.contains("HARD_SKIP_DIRS"),
+            "must redirect HARD_SKIP_DIRS pattern conflict: {}",
+            conflict.content
+        );
+
+        // N4④: 命中 `.env.example` 时末尾仍附无路径泄露的敏感下限计数角标
+        let env_hits = GlobTool
+            .execute(r#"{"pattern":".env*"}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            env_hits.content.contains(".env.example"),
+            "{}",
+            env_hits.content
         );
         assert!(
-            r.content.contains("secret.txt"),
-            ".gitignore must not hide a searchable file: {}",
-            r.content
+            env_hits
+                .content
+                .contains("Excluded by policy: at least 1 sensitive path(s)"),
+            "must attach trailing path-free sensitive badge even on non-zero hit: {}",
+            env_hits.content
+        );
+        assert!(
+            !env_hits
+                .content
+                .lines()
+                .any(|l| l.trim() == ".env" || l.contains("Skipped sensitive paths")),
+            "must not list raw .env path: {}",
+            env_hits.content
+        );
+
+        // N5①④: OS 巨型根精确拦截，而临时目录/兄弟项目目录 100% 放行
+        let home = crate::pathutil::home_dir().expect("home dir");
+        assert!(
+            crate::tools::is_os_mega_root(&home, d.path()),
+            "home dir must be classified as mega-root when not working_dir"
+        );
+        assert!(
+            !crate::tools::is_os_mega_root(d.path(), d.path()),
+            "working_dir itself must never be blocked as mega-root"
+        );
+        let sibling = d.path().join("sibling_project");
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert!(
+            !crate::tools::is_os_mega_root(&sibling, d.path()),
+            "concrete subdirectory / sibling project must pass through"
+        );
+        let mega_res = GlobTool
+            .execute(
+                &serde_json::json!({"pattern":"**/*.rs","path":home.to_string_lossy()}).to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(
+            mega_res
+                .content
+                .contains("blocked unbounded recursive scan on OS mega-root"),
+            "mega-root unbounded ** must downgrade in 1ms: {}",
+            mega_res.content
+        );
+
+        // F5: 取消令牌立即中断
+        let cancelled_ctx = ctx(d.path());
+        cancelled_ctx.cancel.cancel();
+        let cancelled = GlobTool
+            .execute(r#"{"pattern":"*.rs"}"#, &cancelled_ctx)
+            .await;
+        assert!(
+            cancelled.content.contains("cancelled") || cancelled.content.contains("No files"),
+            "{}",
+            cancelled.content
         );
     }
 
@@ -1052,7 +1395,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn glob_hides_sensitive_by_default_and_include_sensitive_opens() {
+    async fn glob_unconditionally_hides_sensitive_even_with_removed_flags() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join(".codegraphignore.graph"), ".env\n.env.*\n").unwrap();
         std::fs::write(d.path().join(".env.local"), "").unwrap();
@@ -1061,46 +1404,102 @@ mod tests {
             .execute(r#"{"pattern":".env*"}"#, &ctx(d.path()))
             .await;
         assert!(
-            default.content.contains("No files matching"),
-            "glob must hide sensitive paths by default: {}",
+            default.content.contains("No files matching")
+                && default.content.contains("(scan complete)"),
+            "glob must hide sensitive paths with complete status: {}",
             default.content
         );
         assert!(
-            default.content.contains("Sensitive path hint"),
-            "glob must explain the sensitive exclusion: {}",
+            default
+                .content
+                .contains("Excluded by policy: at least 1 sensitive path(s)")
+                && default.content.contains(".codegraphignore.graph"),
+            "glob must report path-free sensitive exclusion count + rule: {}",
+            default.content
+        );
+        assert!(
+            !default.content.contains(".env.local"),
+            "glob must never leak sensitive filename: {}",
             default.content
         );
 
-        let opened = GlobTool
-            .execute(
-                r#"{"pattern":".env*","include_sensitive":true}"#,
-                &ctx(d.path()),
-            )
+        for raw_args in [
+            r#"{"pattern":".env*","include_sensitive":true}"#,
+            r#"{"pattern":".env*","show_sensitive":true}"#,
+            r#"{"pattern":".env*","include_filtered_sensitive":true}"#,
+        ] {
+            let attempt = GlobTool.execute(raw_args, &ctx(d.path())).await;
+            assert!(
+                attempt.content.contains("No files matching")
+                    && !attempt.content.contains(".env.local"),
+                "removed flag {raw_args} must fail closed in glob: {}",
+                attempt.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn glob_zero_match_s1_discloses_non_sensitive_skipped_dirs_only() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".git")).unwrap();
+        std::fs::create_dir_all(d.path().join("target")).unwrap();
+        std::fs::create_dir_all(d.path().join("dist")).unwrap();
+        std::fs::create_dir_all(d.path().join(".ssh")).unwrap();
+        std::fs::write(d.path().join(".ssh/id_ed25519"), "KEY").unwrap();
+        std::fs::write(d.path().join(".codegraphignore.graph"), ".ssh/\n").unwrap();
+        std::fs::write(d.path().join("main.rs"), "").unwrap();
+
+        let r = GlobTool
+            .execute(r#"{"pattern":"*.zig"}"#, &ctx(d.path()))
             .await;
         assert!(
-            opened.content.contains(".env.local"),
-            "include_sensitive must open sensitive paths: {}",
-            opened.content
+            r.content
+                .contains("No files matching \"*.zig\" in . (scan complete).")
+                && r.content.contains("hard-skipped (.git)")
+                && r.content.contains("ignored (dist, target)"),
+            "glob S1 must list non-sensitive hard-skipped and ignored dirs: {}",
+            r.content
         );
         assert!(
-            !opened.content.contains("Sensitive path hint"),
-            "include_sensitive result must not report the path as excluded: {}",
-            opened.content
+            !r.content.contains(".ssh") && !r.content.contains("id_ed25519"),
+            "glob S1 must never leak sensitive dir/file names: {}",
+            r.content
+        );
+        assert!(
+            r.content.contains("Excluded by policy: at least"),
+            "glob S1 must disclose sensitive count: {}",
+            r.content
         );
     }
 
     #[test]
     fn glob_overflow_hint_shapes() {
-        let full = glob_overflow_hint(400, 300, false, false, "**/*", 20);
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        let full = glob_overflow_hint(400, 300, false, false, "**/*", 20, ws.path(), ws.path());
         assert!(full.contains("Output window full"), "{full}");
         assert!(full.contains("narrow"), "{full}");
         assert!(full.contains("Avoid broad patterns"), "{full}");
 
-        let ignored = glob_overflow_hint(400, 300, false, true, "src/**/*.rs", 20);
+        let ignored = glob_overflow_hint(
+            400,
+            300,
+            false,
+            true,
+            "src/**/*.rs",
+            20,
+            ws.path(),
+            ws.path(),
+        );
         assert!(ignored.contains("include_ignored=true"), "{ignored}");
 
-        let timeout = glob_overflow_hint(0, 300, true, false, "*", 20);
-        assert!(timeout.contains("timed out"), "{timeout}");
+        let timeout = glob_overflow_hint(0, 300, true, false, "*", 20, ws.path(), ws.path());
+        assert!(timeout.contains("timed out (20s)"), "{timeout}");
+        assert!(
+            timeout.contains("Subdirs: src") && timeout.contains("offset=1"),
+            "{timeout}"
+        );
+        assert!(!timeout.contains("code_explore"), "{timeout}");
     }
 
     #[test]

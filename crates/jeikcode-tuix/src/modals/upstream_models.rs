@@ -28,19 +28,30 @@ pub fn parse_model_ids(body: &str) -> Vec<String> {
 }
 
 /// GET the catalog using shared multi-endpoint discovery.
-pub async fn fetch_upstream_model_ids(spec: UpstreamListSpec) -> Result<Vec<String>, String> {
+pub async fn fetch_upstream_models(
+    spec: UpstreamListSpec,
+) -> Result<Vec<jeikcode_config::config::provider_preset::UpstreamModel>, String> {
     if spec.base_url.trim().is_empty() {
         jeikcode_config::config::provider_preset::validate_supported_protocol(&spec.protocol)
             .map_err(str::to_string)?;
         return Err("no base_url".into());
     }
-    jeikcode_daemon::fetch_upstream_model_ids(
+    jeikcode_daemon::fetch_upstream_models(
         &spec.protocol,
         &spec.base_url,
         &spec.api_key,
         spec.skip_tls_verify,
     )
     .await
+}
+
+/// GET the catalog using shared multi-endpoint discovery.
+pub async fn fetch_upstream_model_ids(spec: UpstreamListSpec) -> Result<Vec<String>, String> {
+    Ok(fetch_upstream_models(spec)
+        .await?
+        .into_iter()
+        .map(|model| model.id)
+        .collect())
 }
 
 #[cfg(test)]

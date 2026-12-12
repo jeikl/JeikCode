@@ -3,7 +3,7 @@
 JeikCode 是一款集成在 VS Code 中的开发辅助工具，用于帮助开发者更高效地理解、编辑与管理代码。
 
 <p align="center">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="license">
+  <img src="https://img.shields.io/badge/license-Commercial%20Use%20Requires%20Authorization-blue.svg" alt="license">
   <img src="https://img.shields.io/badge/vscode-1.85%2B-blue" alt="vscode">
 </p>
 
@@ -144,4 +144,4 @@ JeikCode 通过本地运行的辅助服务与 VS Code 进行通信，用于处�
 
 - [官网](https://jeikcode.github.com/)
 - [源码仓库](https://github.com/jeikl/JeikCode)
-- [MIT License](https://github.com/jeikl/JeikCode/blob/main/LICENSE)
+- [JeikCode Commercial Authorization License](https://github.com/jeikl/JeikCode/blob/main/LICENSE)

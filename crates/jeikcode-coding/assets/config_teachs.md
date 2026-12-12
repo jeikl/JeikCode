@@ -193,7 +193,7 @@ context_window = 128000
 - `reasoning_model` (布尔值):
   是否为思考/推理大模型。
 - `reasoning_history` (`"include"` | `"exclude"`):
-  推理过程历史回显策略（DeepSeek V4 的 `deepseek-v4-pro` / `deepseek-flash` 通常使用 `"include"`；DeepSeek R1/V3 旧模型使用 `"exclude"`，Kimi K2 常用 `"include"`）。
+  推理过程历史回显策略（WebUI / TUI 新增模型默认 `"exclude"`，用户可手动改为 `"include"`；DeepSeek V4 的 `deepseek-v4-pro` / `deepseek-flash` 通常使用 `"include"`；DeepSeek R1/V3 旧模型使用 `"exclude"`，Kimi K2 常用 `"include"`）。
 - `reasoning_effort` (`"low"` | `"medium"` | `"high"` | `"max"`):
   设定推理深度/思考强度档位。
 - `reasoning_levels` (字符串数组，例如 `["low", "medium", "high", "max"]`):
@@ -204,6 +204,12 @@ context_window = 128000
   思考 Token 预算上限。Claude ≤4.6 映射为 `thinking: {type:"enabled", budget_tokens:...}`；Gemini 2.5 映射为 `thinkingBudget`。预算只会向下夹取并保留 1024 答案空间，**绝不会抬升 `max_tokens`**。Claude 4.7+、Gemini 3+、OpenAI、Responses 不使用该字段。
 - `skip_tls_verify` (布尔值，默认 false):
   内网或自签证书环境下跳过 TLS 证书检查。
+
+### 4.1 刷新模型时的能力推荐
+
+在 TUI `/provider` 或 WebUI 的模型配置表单中点击“刷新”后，JeikCode 只会为**当前选中的 Model ID**查询一次能力推荐；从候选列表选中模型、手动输入后确认（WebUI 失焦 / TUI Enter）也会触发。查询是纯本地的，不会为能力元数据额外请求网络。
+
+推荐按以下优先级合并：**厂商本次列表声明 → models.dev 跨厂商投票 → ID 归一化命中 → 家族/名称推断 → 未知**。每项都会标注来源；未知字段保持原默认值，不会被伪装成推荐。推荐只用于预填新增表单或展示提示，**不会自动写回配置**；编辑已有模型时只显示推荐值，用户确认保存后才生效。用户手动改过的字段不会被后续查询覆盖。
 
 ---
 
@@ -239,7 +245,7 @@ silent_kill_secs = 60           # 短命令复查间隔：到点只体检（交�
 second_levell_secs = 120        # 自动升档后的空闲窗口
 
 [tools.timeouts]
-search_secs = 72                # grep / glob（Grok WSL 60s +20%）
+search_secs = 20                # grep / glob（工作区默认 20s；工作区外自动收口为 10s）
 web_connect_secs = 12           # HTTP connect（Grok 10s +20%）
 web_request_secs = 72           # web_fetch 空闲 / API 整请求（Grok 60s +20%）
 mcp_secs = 180                  # MCP 单次调用空闲；有 progress 则等到 max_timeout_secs
@@ -253,9 +259,10 @@ fs_gate_secs = 36               # 权限门 canonicalize（Grok 30s +20%）
 idle_ttl_secs = 600             # 默认 10 分钟
 
 [tools.tool_output]
-max_bytes = 65536               # 通用压缩阈值（64KiB；0 禁用）
-terminal_max_bytes = 24576      # 终端更早的压缩线（24KiB；0 跟随 max_bytes）
-no_fold_tools = ["code_explore", "web_fetch", "web_search"]
+# 旧版静态字节阈值配置已由按模型上下文窗口连续缩放的动态预算取代（通用 L0 16～42 KiB、read <256K 500～850 行/28～46 KiB 与 >=256K 900 行/50 KiB、bash/grep 保守双档 16/20 KiB），不再从 config.toml 读取：
+# max_bytes = 65536
+# terminal_max_bytes = 24576
+no_fold_tools = ["code_explore", "web_search"]
 
 # =============================================================================
 # 网络代理 [network.proxy]

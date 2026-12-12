@@ -62,6 +62,12 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelFieldApiKey => "API 金鑰".into(),
         Msg::ProviderPanelFieldModel => "模型".into(),
         Msg::ProviderPanelFieldWindow => "上下文視窗".into(),
+        Msg::ProviderPanelFieldMaxTokens => "最大輸出".into(),
+        Msg::ProviderPanelRecommended => "推薦".into(),
+        Msg::ProviderPanelCapabilitySourceVendorList => "廠商宣告".into(),
+        Msg::ProviderPanelCapabilitySourceModelsDev => "目錄共識".into(),
+        Msg::ProviderPanelCapabilitySourceNameInference => "名稱推論".into(),
+        Msg::ProviderPanelCapabilitySourceUnknown => "未偵測到".into(),
         Msg::ProviderPanelFieldSupportsVision => "支援圖片輸入？".into(),
         Msg::ProviderPanelVisionYes => "是 [✓]  （將傳送 base64 圖片）".into(),
         Msg::ProviderPanelVisionNo => "否 [ ]  （僅文字）".into(),
@@ -305,6 +311,19 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RemoteTlsErrNoDomainConfigured => "尚未設定自有網域。".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("網域 {domain} 尚未簽發 Let's Encrypt 憑證，請點擊「套用」申請。").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("找不到網域 {domain} 的私鑰檔案。").into(),
+        Msg::OnboardingStepHeaderInstallCli => "第 3/4 步 · 安裝系統命令".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "偵測到你的電腦尚未將 JeikCode CLI 安裝至系統，是否需要將 jeikcode 安裝為系統命令？".into(),
+        Msg::OnboardingInstallCliYes => "是".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "將 jeikcode 安裝到系統 PATH，方便在任意終端直接輸入呼叫".into(),
+        Msg::OnboardingInstallCliNo => "否".into(),
+        Msg::OnboardingInstallCliNoHint => "暫不安裝，繼續完成設定".into(),
+        Msg::OnboardingInstallCliInstalling => "正在將 JeikCode CLI 安裝為系統命令，請稍候...".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ 已將 JeikCode CLI 安裝為系統命令：{path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("未能將 JeikCode CLI 安裝為系統命令：{error}").into(),
         _ => super::zh_cn::zh_cn(msg),
     }
 }

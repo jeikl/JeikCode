@@ -13,45 +13,29 @@
       <img src="https://img.shields.io/github/v/release/jeikl/JeikCode?color=blue&label=version" alt="version">
     </a>
     <img src="https://img.shields.io/badge/rust-1.93%2B-orange.svg" alt="rust">
-    <img src="https://img.shields.io/badge/license-Non--Commercial%20(CC--BY--NC--4.0)-red.svg" alt="license">
+    <img src="https://img.shields.io/badge/license-Commercial%20Use%20Requires%20Authorization-blue.svg" alt="license">
     <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="platform">
     <a href="https://github.com/jeikl/JeikCode" target="_blank">
       <img src="https://img.shields.io/github/stars/jeikl/JeikCode?style=social" alt="GitHub Stars"/>
     </a>
   </p>
-  <p>
-    <a href="https://jeikcode.top">
-      <img src="https://img.shields.io/badge/📖_Official_Documentation-jeikcode.top-0284c7?style=for-the-badge" alt="Docs">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode">
-      <img src="https://img.shields.io/badge/⭐_Star_on_GitHub-Support_Project-2563eb?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Repo">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode/releases">
-      <img src="https://img.shields.io/badge/📥_Download_Releases-Latest-0ea5e9?style=for-the-badge" alt="Releases">
-    </a>
-  </p>
-  <p>
-    🌐 <strong>Offizielle Dokumentation</strong>: <a href="https://jeikcode.top"><strong>https://jeikcode.top</strong></a> · 
-    ⭐ <strong>Quellcode</strong>: <a href="https://github.com/jeikl/JeikCode"><strong>https://github.com/jeikl/JeikCode</strong></a>
-  </p>
+  <p>⭐ <a href="https://jeikcode.top"><strong>Offizielle Website & Dokumentation</strong></a></p>
 </div>
 
 ---
 
-## 📌 Was ist JeikCode?
+## ✨ Kernfunktionen
 
-**JeikCode** ist ein plattformübergreifender, funktionsreicher Open-Source-KI-Coding-Agent der nächsten Generation, nativ in **Rust** entwickelt. Für komplexe Production-Engineering-Aufgaben konzipiert, bietet er extreme Leichtigkeit, volle Kontrolle und durchgängige Multi-Device-Workflows:
+JeikCode ist ein auf Rust basierender KI-Coding-Agent für echte Repositories. Er verbindet natürliche Code-Graphen-Suche, stabile Prompt-Caches und ein anpassbares Werkzeugsystem für Terminal, Desktop und WebUI.
 
-- 🔍 **Semantischer CodeGraph (CodeExplore)**: Tree-Sitter für 12+ Sprachen. Zweisprachige Domänen-Thesauri (`thesaurus`) ermöglichen Abfragen in natürlicher Geschäftssprache, mit inkrementellen Patches in 1–3 ms;
-- 🛡️ **98–99 % KV-Cache-Schutz (Sacred Floor)**: strikte Append-only-Byte-Unveränderlichkeit und Speicherbewahrung halten den System-Prefix über Turns hinweg eingefroren. Eliminiert Cache-Thrashing, senkt Token-Kosten um über 90 % und komprimiert TTFT auf Millisekunden;
-- ⚡ **Minimale 9k-Prompts und hohe Disziplin**: vermeidet 30–50k Token große System-Prompts. Ein normaler Turn verbraucht nur ~9–11k Token und lässt dem Code maximalen Kontext; Regeln werden live neu geladen;
-- 📱 **Omni-Plattform-Workflows und einheitlicher Agent**: Terminal-TUI, moderne WebUI, Tauri-Desktop, Hintergrund-Daemon und OpenWrt-Router/Gateways (x86_64 / aarch64). Konsistente Erfahrung unter Windows, macOS, Linux und OpenWrt;
-- 🔒 **Git-ähnlicher atomarer Zustandsschutz**: strikte Grenzen für parallele Dateibearbeitung verhindern schmutzige Schreibvorgänge. Stabil mit starken und leichten Modellen, inklusive Undo und Rollback-Checkpoints;
-- 🔄 **Native Unterstützung von 4 Protokollen**: `OpenAI Chat`, `OpenAI Responses`, `Anthropic Claude` und `Google Gemini`, mit vollständiger Entkopplung von Konten und Modellen;
-- 🧩 **Tri-Protokoll-Gateway und offenes Ökosystem**: stellt OpenAI-, Anthropic- und Gemini-kompatible Server-Endpunkte bereit, sodass OpenClaw oder Übersetzungs-Plugins sich mühelos verbinden;
-- 🚀 **Schnelle Iterationen und agiles Review**: Community-Issues und PRs werden sehr schnell geprüft und gemerged, begleitet von schnellen Beta-Builds.
+- **CodeExplore**: Symbole, Aufrufketten und Abhängigkeiten in natürlicher Sprache finden.
+- **Stabiler Cache**: Prompt-Präfixe stabil halten, um Latenz und Token-Kosten zu senken.
+- **Schlanke Tools**: Wiederholungen und vermeidbare Werkzeugfehler reduzieren.
+- **Plattformübergreifende Kontrolle**: Denselben Agenten in TUI, WebUI, Desktop und Headless-Servern nutzen und Prompts, Tools, MCP sowie Skills anpassen.
 
----
+<p align="center">
+  <img src="./assets/jeikcode-desktop.png" width="900" alt="JeikCode Desktop-Arbeitsbereich" />
+</p>
 
 ## 🚀 Installation und Schnellstart
 
@@ -82,6 +66,26 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > Headless-Geräte (Boxen, NAS, Soft-Router) benötigen nur das CLI-Binary. Support-Matrix: [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+
+---
+
+## 🖼️ Produktvorschau
+
+### CodeExplore
+
+Code-Graphen direkt aus der WebUI mit `/init` erstellen.
+
+<p align="center">
+  <img src="./assets/jeikcode-codegraph.png" width="900" alt="Code-Graphen aus der WebUI erstellen" />
+</p>
+
+### Cache-Effizienz
+
+Token- und Cache-Verbrauch nach jeder Anfrage prüfen.
+
+<p align="center">
+  <img src="./assets/jeikcode-cache.png" width="900" alt="JeikCode Cache-Trefferstatistik" />
+</p>
 
 ---
 
@@ -130,10 +134,7 @@ Wenn JeikCode deinen Workflow verbessert, unterstütze gerne die weitere Entwick
 
 ---
 
+
 ## 📄 Lizenz
 
-Dieses Projekt steht unter der **JeikCode Non-Commercial & Attribution License (abgeleitet von CC BY-NC 4.0)**. Details in [LICENSE](./LICENSE):
-
-1. **Nicht-kommerzielle Einschränkung**: Ohne vorherige schriftliche Genehmigung des Autors darf die Software ganz oder teilweise nicht für kommerzielle Zwecke, kommerzielle Produktintegration, monetarisierte Dienste, SaaS-Hosting oder kommerzielle Weiterverbreitung genutzt werden.
-2. **Pflicht zur Namensnennung**: Jede öffentliche Bereitstellung, Verbreitung, Fork oder abgeleitete Arbeit muss den ursprünglichen Copyright-Hinweis, den Projektnamen (**JeikCode**), die Autorennennung und die offizielle Repository-URL `https://github.com/jeikl/JeikCode` deutlich sichtbar beibehalten.
-3. **Kommerzielle Lizenzierung**: Für kommerzielle Lizenzen, Unternehmensintegration oder Partnerschaften kontaktiere den Autor über das offizielle Repository.
+Dieses Projekt verwendet die **JeikCode Commercial Authorization License**. Nichtkommerzielle Nutzung, Veränderung und Verbreitung sind frei erlaubt. Jede kommerzielle Nutzung erfordert die vorherige schriftliche Genehmigung des Autors. Siehe [LICENSE](./LICENSE).

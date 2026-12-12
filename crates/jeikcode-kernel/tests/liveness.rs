@@ -688,3 +688,319 @@ async fn same_round_resume_then_second_drop_opens_distinct_anchored_incidents() 
         "card1 必须在打开 card2 之前完成 Settled"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn model_perf_events_mark_request_and_first_content_token() {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use jeikcode_kernel::message::Message;
+    use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+    use jeikcode_kernel::stream::ProviderError;
+    use jeikcode_kernel::tool::ToolDef;
+
+    struct DelayedProvider;
+
+    #[async_trait]
+    impl LlmProvider for DelayedProvider {
+        fn model_name(&self) -> &str {
+            "delayed"
+        }
+
+        fn context_window(&self) -> u32 {
+            0
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            Ok(Box::pin(futures::stream::unfold(0u8, |step| async move {
+                match step {
+                    0 => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Some((StreamEvent::TextDelta("hi".into()), 1))
+                    }
+                    1 => Some((StreamEvent::Done { truncated: false }, 2)),
+                    _ => None,
+                }
+            })))
+        }
+    }
+
+    // 固定时钟只服务于可复现的 elapsed_ms，不能把真实的首 Token 等待时间也压成 0。
+    let mut handle = Agent::builder()
+        .provider(Arc::new(DelayedProvider))
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .clock(Arc::new(jeikcode_kernel::clock::FixedClock(42)))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let (started, first) = tokio::time::timeout(OUTER_GUARD, async {
+        let mut started = None;
+        let mut first = None;
+        while let Some(event) = handle.events.recv().await {
+            match event {
+                AgentEvent::ModelRequestStarted { request_id } => started = Some(request_id),
+                AgentEvent::ModelFirstToken {
+                    request_id,
+                    message_id,
+                    ttft_ms,
+                } => {
+                    first = Some((request_id, message_id, ttft_ms));
+                }
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+        (started, first)
+    })
+    .await
+    .expect("model perf events must not stall the turn");
+
+    assert!(started.is_some());
+    let (request_id, message_id, ttft_ms) = first.expect("first content token must emit metrics");
+    assert_eq!(started, Some(request_id));
+    assert!(!message_id.is_empty());
+    assert!(
+        ttft_ms >= 20,
+        "TTFT must use monotonic time, got {ttft_ms}ms"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn model_perf_events_mark_tool_call_first_token() {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use jeikcode_kernel::message::Message;
+    use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+    use jeikcode_kernel::stream::ProviderError;
+    use jeikcode_kernel::tool::{ToolCall, ToolDef};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ToolThenStopProvider {
+        round: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ToolThenStopProvider {
+        fn model_name(&self) -> &str {
+            "tool-only-first-token"
+        }
+
+        fn context_window(&self) -> u32 {
+            0
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let round = self.round.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::unfold(
+                0u8,
+                move |step| async move {
+                    match (round, step) {
+                        (0, 0) => {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            Some((
+                                StreamEvent::ToolCallDelta {
+                                    index: 0,
+                                    id: Some("c1".into()),
+                                    name: Some("unknown_tool".into()),
+                                    arguments: "{\"cmd\":".into(),
+                                },
+                                1,
+                            ))
+                        }
+                        (0, 1) => {
+                            tokio::time::sleep(Duration::from_millis(260)).await;
+                            Some((
+                                StreamEvent::ToolCallDelta {
+                                    index: 0,
+                                    id: None,
+                                    name: None,
+                                    arguments: "\"git diff\"}".into(),
+                                },
+                                2,
+                            ))
+                        }
+                        (0, 2) => Some((
+                            StreamEvent::ToolCall(ToolCall {
+                                id: "c1".into(),
+                                name: "unknown_tool".into(),
+                                arguments: "{\"cmd\":\"git diff\"}".into(),
+                            }),
+                            3,
+                        )),
+                        (0, 3) => Some((StreamEvent::Done { truncated: false }, 4)),
+                        (1, 0) => Some((StreamEvent::TextDelta("done".into()), 1)),
+                        (1, 1) => Some((StreamEvent::Done { truncated: false }, 2)),
+                        _ => None,
+                    }
+                },
+            )))
+        }
+    }
+
+    let mut handle = Agent::builder()
+        .provider(Arc::new(ToolThenStopProvider {
+            round: AtomicUsize::new(0),
+        }))
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .build()
+        .spawn();
+    handle.commands.send(send("run tool")).unwrap();
+
+    let mut first_tokens = Vec::new();
+    let mut usage_metas = Vec::new();
+    tokio::time::timeout(OUTER_GUARD, async {
+        while let Some(event) = handle.events.recv().await {
+            match event {
+                AgentEvent::ModelFirstToken { request_id, .. } => first_tokens.push(request_id),
+                AgentEvent::Usage(meta) => usage_metas.push((meta.ttft_ms, meta.output_tps)),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("tool call round must emit ModelFirstToken");
+
+    assert_eq!(
+        first_tokens.len(),
+        2,
+        "both tool-only round 0 and final round 1 must emit ModelFirstToken"
+    );
+    assert_eq!(usage_metas.len(), 2);
+    assert!(
+        usage_metas[0].0.is_some(),
+        "tool-only round MessageMeta.ttft_ms must be set"
+    );
+    assert!(
+        usage_metas[0].1.is_none(),
+        "short 2-chunk tool call must stay output_tps == None while recording ttft_ms"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn streamed_long_tool_round_emits_perceived_tps() {
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use jeikcode_kernel::message::Message;
+    use jeikcode_kernel::provider::{ChatOptions, LlmProvider};
+    use jeikcode_kernel::stream::ProviderError;
+    use jeikcode_kernel::tool::{ToolCall, ToolDef};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LongToolStreamProvider {
+        round: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for LongToolStreamProvider {
+        fn model_name(&self) -> &str {
+            "streamed-long-tool"
+        }
+
+        fn context_window(&self) -> u32 {
+            0
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, ProviderError> {
+            let round = self.round.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::unfold(
+                0u8,
+                move |step| async move {
+                    match (round, step) {
+                        (0, 0) => {
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            Some((
+                                StreamEvent::ToolCallDelta {
+                                    index: 0,
+                                    id: Some("c1".into()),
+                                    name: Some("unknown_tool".into()),
+                                    arguments: "{\"cmd\":\"git status ".into(),
+                                },
+                                1,
+                            ))
+                        }
+                        (0, s @ 1..=5) => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Some((
+                                StreamEvent::ToolCallDelta {
+                                    index: 0,
+                                    id: None,
+                                    name: None,
+                                    arguments: format!(
+                                        "&& git diff --stat crate_{s}/src/agent.rs "
+                                    ),
+                                },
+                                s + 1,
+                            ))
+                        }
+                        (0, 6) => Some((
+                            StreamEvent::ToolCall(ToolCall {
+                                id: "c1".into(),
+                                name: "unknown_tool".into(),
+                                arguments: "{\"cmd\":\"git status\"}".into(),
+                            }),
+                            7,
+                        )),
+                        (0, 7) => Some((StreamEvent::Done { truncated: false }, 8)),
+                        (1, 0) => Some((StreamEvent::TextDelta("done".into()), 1)),
+                        (1, 1) => Some((StreamEvent::Done { truncated: false }, 2)),
+                        _ => None,
+                    }
+                },
+            )))
+        }
+    }
+
+    let mut handle = Agent::builder()
+        .provider(Arc::new(LongToolStreamProvider {
+            round: AtomicUsize::new(0),
+        }))
+        .tools(ToolRegistry::new().mount(&[] as &[&str]))
+        .build()
+        .spawn();
+    handle.commands.send(send("run streamed tool")).unwrap();
+
+    let mut first_tokens = Vec::new();
+    let mut perf_updates = Vec::new();
+    let mut usage_metas = Vec::new();
+    tokio::time::timeout(OUTER_GUARD, async {
+        while let Some(event) = handle.events.recv().await {
+            match event {
+                AgentEvent::ModelFirstToken { request_id, .. } => first_tokens.push(request_id),
+                AgentEvent::ModelPerfUpdate { tps, .. } => perf_updates.push(tps),
+                AgentEvent::Usage(meta) => usage_metas.push((meta.ttft_ms, meta.output_tps)),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("streamed long tool round must complete cleanly");
+
+    assert_eq!(first_tokens.len(), 2);
+    assert!(
+        !perf_updates.is_empty(),
+        "steady streamed ToolCallDelta must emit ModelPerfUpdate"
+    );
+    assert_eq!(usage_metas.len(), 2);
+    assert!(usage_metas[0].0.is_some());
+    assert!(
+        usage_metas[0].1.is_some(),
+        "steady streamed long tool call must emit Usage.output_tps"
+    );
+}

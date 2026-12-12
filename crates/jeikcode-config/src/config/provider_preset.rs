@@ -12,6 +12,31 @@
 //! generic OpenAI-compatible preset via [`preset_or_compatible`], so a custom
 //! endpoint is always reachable without waiting for a release.
 
+use serde::Serialize;
+
+/// One model row from an upstream `/models` catalog.
+///
+/// Capability fields stay optional: an absent field means the vendor did not
+/// say, which is different from an explicit `false` or empty modality list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpstreamModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_model: Option<bool>,
+}
+
 /// Wire protocol a preset speaks. Maps 1:1 to the `type = "..."` string that
 /// `provider_factory` dispatches on (`ProviderConfig.provider_type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,42 +427,414 @@ fn normalize_listed_model_id(id: &str) -> String {
     id.strip_prefix("models/").unwrap_or(id).to_string()
 }
 
-fn extract_ids_from_array(arr: &[serde_json::Value], out: &mut Vec<String>) {
+fn positive_u32(value: &serde_json::Value) -> Option<u32> {
+    let n = value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .or_else(|| {
+            let n = value.as_f64()?;
+            if !n.is_finite() || n.fract() != 0.0 || n <= 0.0 || n > u32::MAX as f64 {
+                None
+            } else {
+                Some(n as u32)
+            }
+        })?;
+    (n > 0).then_some(n)
+}
+
+fn string_array(value: &serde_json::Value) -> Option<Vec<String>> {
+    value.as_array().map(|items| {
+        items
+            .iter()
+            .filter_map(|item| item.as_str())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// Normalize modality words used by the common catalog shapes. MIME values such
+/// as `image/jpeg` and `application/pdf` are reduced to the kind the runtime
+/// reasons about; unknown words are kept rather than discarded.
+fn normalize_modalities(values: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let lower = value.trim().to_ascii_lowercase();
+        let kind = if lower == "application/pdf" {
+            "pdf".to_string()
+        } else if let Some((prefix, _)) = lower.split_once('/') {
+            if matches!(prefix, "text" | "image" | "audio" | "video") {
+                prefix.to_string()
+            } else {
+                lower
+            }
+        } else {
+            lower
+        };
+        if !kind.is_empty() && !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    out
+}
+
+fn modalities_from_object(value: &serde_json::Value) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let Some(obj) = value.as_object() else {
+        return (None, None);
+    };
+    let input = obj
+        .get("input")
+        .and_then(string_array)
+        .or_else(|| obj.get("input_modalities").and_then(string_array))
+        .map(|values| normalize_modalities(&values));
+    let output = obj
+        .get("output")
+        .and_then(string_array)
+        .or_else(|| obj.get("output_modalities").and_then(string_array))
+        .map(|values| normalize_modalities(&values));
+    (input, output)
+}
+
+fn modalities_from_row(item: &serde_json::Value) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let mut input = None;
+    let mut output = None;
+    if let Some(modalities) = item.get("modalities") {
+        if modalities.is_object() {
+            (input, output) = modalities_from_object(modalities);
+        } else if let Some(values) = string_array(modalities) {
+            input = Some(normalize_modalities(&values));
+        }
+    }
+    if input.is_none() {
+        input = item
+            .get("input_modalities")
+            .and_then(string_array)
+            .map(|values| normalize_modalities(&values));
+    }
+    if output.is_none() {
+        output = item
+            .get("output_modalities")
+            .and_then(string_array)
+            .map(|values| normalize_modalities(&values));
+    }
+    // OpenRouter nests the same words under `architecture`.
+    if input.is_none() || output.is_none() {
+        if let Some(architecture) = item.get("architecture") {
+            let (nested_input, nested_output) = modalities_from_object(architecture);
+            if input.is_none() {
+                input = nested_input;
+            }
+            if output.is_none() {
+                output = nested_output;
+            }
+        }
+    }
+    (input, output)
+}
+
+fn reasoning_levels_from_row(item: &serde_json::Value) -> Option<Vec<String>> {
+    let raw = item
+        .get("supported_reasoning_levels")
+        .or_else(|| item.get("reasoning_levels"))
+        .or_else(|| {
+            item.get("reasoning_parameters")
+                .and_then(|value| value.get("efforts"))
+        });
+    let Some(raw) = raw else {
+        return None;
+    };
+    let mut levels = Vec::new();
+    if let Some(values) = raw.as_array() {
+        for value in values {
+            let level = value
+                .as_str()
+                .or_else(|| value.get("effort").and_then(|effort| effort.as_str()));
+            if let Some(level) = level {
+                levels.push(level.to_string());
+            }
+        }
+    }
+    levels.retain(|level| !level.trim().is_empty());
+    levels.sort();
+    levels.dedup();
+    Some(levels)
+}
+
+fn reasoning_from_row(item: &serde_json::Value, levels: &Option<Vec<String>>) -> Option<bool> {
+    if let Some(value) = item.get("reasoning").and_then(|value| value.as_bool()) {
+        return Some(value);
+    }
+    if levels.as_ref().is_some_and(|levels| !levels.is_empty()) {
+        return Some(true);
+    }
+    let features = item.get("supported_features").and_then(string_array);
+    if features.as_ref().is_some_and(|features| {
+        features
+            .iter()
+            .any(|feature| feature.eq_ignore_ascii_case("reasoning"))
+    }) {
+        return Some(true);
+    }
+    if item.get("supports_thinking_type").is_some() {
+        return Some(true);
+    }
+    None
+}
+
+fn upstream_model_from_value(item: &serde_json::Value) -> Option<UpstreamModel> {
+    let id = item
+        .get("id")
+        .and_then(|value| value.as_str())
+        .or_else(|| item.get("name").and_then(|value| value.as_str()))
+        .or_else(|| item.get("model").and_then(|value| value.as_str()))
+        .or_else(|| item.get("slug").and_then(|value| value.as_str()))
+        .or_else(|| item.as_str())
+        .map(normalize_listed_model_id)?;
+    if id.is_empty() {
+        return None;
+    }
+    let name = item
+        .get("display_name")
+        .and_then(|value| value.as_str())
+        .or_else(|| item.get("label").and_then(|value| value.as_str()))
+        .or_else(|| item.get("name").and_then(|value| value.as_str()))
+        .filter(|name| *name != id)
+        .map(str::to_string);
+    let context_window = [
+        "context_length",
+        "context_window",
+        "inputTokenLimit",
+        "max_input_tokens",
+        "max_context_window",
+    ]
+    .iter()
+    .find_map(|key| item.get(*key).and_then(positive_u32));
+    let max_output_tokens = [
+        "max_output_tokens",
+        "max_output_length",
+        "max_completion_tokens",
+        "outputTokenLimit",
+        "max_tokens",
+    ]
+    .iter()
+    .find_map(|key| item.get(*key).and_then(positive_u32))
+    .or_else(|| {
+        item.get("top_provider")
+            .and_then(|provider| provider.get("max_completion_tokens"))
+            .and_then(positive_u32)
+    });
+    let (input_modalities, output_modalities) = modalities_from_row(item);
+    let reasoning_levels = reasoning_levels_from_row(item);
+    let reasoning_model = reasoning_from_row(item, &reasoning_levels);
+    Some(UpstreamModel {
+        id,
+        name,
+        context_window,
+        max_output_tokens,
+        input_modalities,
+        output_modalities,
+        reasoning_levels,
+        reasoning_model,
+    })
+}
+
+fn extract_upstream_models(arr: &[serde_json::Value], out: &mut Vec<UpstreamModel>) {
     for item in arr {
-        let id = item
-            .get("id")
-            .and_then(|x| x.as_str())
-            .or_else(|| item.get("name").and_then(|x| x.as_str()))
-            .or_else(|| item.get("model").and_then(|x| x.as_str()))
-            .or_else(|| item.as_str());
-        if let Some(id) = id.filter(|s| !s.is_empty()) {
-            out.push(normalize_listed_model_id(id));
+        if let Some(model) = upstream_model_from_value(item) {
+            out.push(model);
         }
     }
 }
 
-/// 解析各协议/网关返回的上游模型目录 JSON（OpenAI/Anthropic `{data:[...]}`, Gemini `{models:[...]}`, 或顶层数组）。
-pub fn parse_upstream_model_ids(body: &str) -> Vec<String> {
+/// Parse an upstream catalog into structured model rows. Supports the common
+/// `{data:[...]}`, `{models:[...]}`, and top-level array envelopes.
+pub fn parse_upstream_models(body: &str) -> Vec<UpstreamModel> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
         return Vec::new();
     };
-    let mut ids = Vec::new();
-    if let Some(arr) = value.get("data").and_then(|d| d.as_array()) {
-        extract_ids_from_array(arr, &mut ids);
+    let mut models = Vec::new();
+    if let Some(arr) = value.get("data").and_then(|data| data.as_array()) {
+        extract_upstream_models(arr, &mut models);
     }
-    if ids.is_empty() {
-        if let Some(arr) = value.get("models").and_then(|d| d.as_array()) {
-            extract_ids_from_array(arr, &mut ids);
+    if models.is_empty() {
+        if let Some(arr) = value.get("models").and_then(|models| models.as_array()) {
+            extract_upstream_models(arr, &mut models);
         }
     }
-    if ids.is_empty() {
+    if models.is_empty() {
         if let Some(arr) = value.as_array() {
-            extract_ids_from_array(arr, &mut ids);
+            extract_upstream_models(arr, &mut models);
         }
     }
-    ids.sort();
-    ids.dedup();
-    ids
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut merged: Vec<UpstreamModel> = Vec::with_capacity(models.len());
+    for model in models {
+        if let Some(existing) = merged.last_mut().filter(|existing| existing.id == model.id) {
+            if existing.name.is_none() {
+                existing.name = model.name;
+            }
+            if existing.context_window.is_none() {
+                existing.context_window = model.context_window;
+            }
+            if existing.max_output_tokens.is_none() {
+                existing.max_output_tokens = model.max_output_tokens;
+            }
+            if existing.input_modalities.is_none() {
+                existing.input_modalities = model.input_modalities;
+            }
+            if existing.output_modalities.is_none() {
+                existing.output_modalities = model.output_modalities;
+            }
+            if existing.reasoning_levels.is_none() {
+                existing.reasoning_levels = model.reasoning_levels;
+            }
+            if existing.reasoning_model.is_none() {
+                existing.reasoning_model = model.reasoning_model;
+            }
+        } else {
+            merged.push(model);
+        }
+    }
+    merged
+}
+
+/// Parse only model ids, preserving the historical helper contract.
+pub fn parse_upstream_model_ids(body: &str) -> Vec<String> {
+    parse_upstream_models(body)
+        .into_iter()
+        .map(|model| model.id)
+        .collect()
+}
+
+fn valid_compact_date(tail: &str) -> bool {
+    let (year, month, day) = match tail.len() {
+        8 if tail.starts_with("20") => (&tail[..4], &tail[4..6], &tail[6..]),
+        6 if tail.starts_with('2') => ("20", &tail[..2], &tail[2..]),
+        _ => return false,
+    };
+    if !year.bytes().all(|byte| byte.is_ascii_digit())
+        || !month.bytes().all(|byte| byte.is_ascii_digit())
+        || !day.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let month = month.parse::<u32>().unwrap_or(0);
+    let day = day.parse::<u32>().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+/// Normalize a model id for catalog matching without guessing which leading
+/// word is a relay prefix. Prefix stripping is done only when the remainder is
+/// a known catalog key.
+pub fn normalize_model_id_for_catalog(id: &str) -> String {
+    let mut normalized = id.trim().to_ascii_lowercase();
+    if let Some((_, bare)) = normalized.rsplit_once('/') {
+        normalized = bare.to_string();
+    }
+    normalized = normalized
+        .chars()
+        .map(|ch| {
+            if ch.is_whitespace() || ch == '_' {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    while normalized.contains("--") {
+        normalized = normalized.replace("--", "-");
+    }
+    normalized = normalized.trim_matches('-').to_string();
+
+    let bytes = normalized.as_bytes();
+    let mut dotted = Vec::with_capacity(bytes.len());
+    for (i, byte) in bytes.iter().copied().enumerate() {
+        if (byte == b'.' || byte == b'p')
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            dotted.push(b'-');
+        } else {
+            dotted.push(byte);
+        }
+    }
+    normalized = String::from_utf8_lossy(&dotted).into_owned();
+
+    if let Some(open) = normalized.rfind('[') {
+        if normalized.ends_with(']') {
+            let mark = &normalized[open + 1..normalized.len() - 1];
+            let number = mark
+                .strip_suffix('k')
+                .or_else(|| mark.strip_suffix('m'))
+                .unwrap_or("");
+            if !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()) {
+                normalized = normalized[..open].trim_end_matches('-').to_string();
+            }
+        }
+    }
+
+    if let Some(prefix) = normalized.strip_suffix(":free") {
+        normalized = prefix.to_string();
+    }
+    for suffix in [
+        ":batch",
+        ":thinking",
+        "-thinking",
+        "-xhigh",
+        "-medium",
+        "-high",
+        "-low",
+        "-max",
+        "-fast",
+    ] {
+        if let Some(prefix) = normalized.strip_suffix(suffix) {
+            normalized = prefix.to_string();
+            break;
+        }
+    }
+    if normalized.ends_with(")") {
+        if let Some(open) = normalized.rfind('(') {
+            let variant = &normalized[open + 1..normalized.len() - 1];
+            if matches!(
+                variant.to_ascii_lowercase().as_str(),
+                "high" | "max" | "medium" | "low" | "xhigh" | "thinking" | "fast"
+            ) {
+                normalized = normalized[..open].trim_end_matches('-').to_string();
+            }
+        }
+    }
+
+    if let Some((head, tail)) = normalized.rsplit_once('-') {
+        if valid_compact_date(tail) {
+            normalized = head.to_string();
+        }
+    }
+    if let Some((head, tail)) = normalized.rsplit_once('@') {
+        if valid_compact_date(tail) {
+            normalized = head.to_string();
+        }
+    }
+    normalized
+}
+
+/// Read a context window from a model name such as `qwen-3.8-27b-128k`.
+pub fn context_window_from_model_name(id: &str) -> Option<u32> {
+    let lower = id.trim().to_ascii_lowercase();
+    let tail = lower
+        .rsplit_once('-')
+        .or_else(|| lower.rsplit_once('_'))
+        .or_else(|| lower.rsplit_once(' '))
+        .map(|(_, tail)| tail)?;
+    let (number, multiplier) = match tail.strip_suffix('k') {
+        Some(number) => (number, 1_000u32),
+        None => (tail.strip_suffix('m')?, 1_000_000u32),
+    };
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value = number.parse::<u32>().ok()?.checked_mul(multiplier)?;
+    (value >= 2048).then_some(value)
 }
 
 /// 判断 200 响应是否为「合法但列表为空」的模型目录 JSON，避免把 HTML/文本兜底页误判为空目录。
@@ -1052,6 +1449,106 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/models"
         );
         assert!(gemini.contains(&"https://generativelanguage.googleapis.com/models".to_string()));
+    }
+
+    #[test]
+    fn parse_upstream_models_reads_common_capability_shapes() {
+        let body = r#"{"data":[
+          {"id":"openai/gpt-4o","context_length":128000,"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},"top_provider":{"max_completion_tokens":16384}},
+          {"id":"ark-model","modalities":{"input_modalities":["text","image/jpeg"],"output_modalities":["text"]}},
+          {"id":"flat-model","modalities":["text","application/pdf"]},
+          {"id":"gemini-model","inputTokenLimit":1048576,"outputTokenLimit":65536},
+          {"id":"reasoner","supported_reasoning_levels":[{"effort":"high"},"low"],"supported_features":["reasoning"]},
+          {"id":"odd","modalities":42}
+        ]}"#;
+        let models = parse_upstream_models(body);
+        assert_eq!(models.len(), 6);
+        let gpt = models
+            .iter()
+            .find(|model| model.id == "openai/gpt-4o")
+            .unwrap();
+        assert_eq!(gpt.context_window, Some(128000));
+        assert_eq!(gpt.max_output_tokens, Some(16384));
+        assert_eq!(
+            gpt.input_modalities.as_deref(),
+            Some(&["text".to_string(), "image".to_string()][..])
+        );
+        assert_eq!(
+            gpt.output_modalities.as_deref(),
+            Some(&["text".to_string()][..])
+        );
+        let ark = models.iter().find(|model| model.id == "ark-model").unwrap();
+        assert_eq!(
+            ark.input_modalities.as_deref(),
+            Some(&["text".to_string(), "image".to_string()][..])
+        );
+        let flat = models
+            .iter()
+            .find(|model| model.id == "flat-model")
+            .unwrap();
+        assert_eq!(
+            flat.input_modalities.as_deref(),
+            Some(&["text".to_string(), "pdf".to_string()][..])
+        );
+        let gemini = models
+            .iter()
+            .find(|model| model.id == "gemini-model")
+            .unwrap();
+        assert_eq!(gemini.context_window, Some(1_048_576));
+        assert_eq!(gemini.max_output_tokens, Some(65_536));
+        let reasoner = models.iter().find(|model| model.id == "reasoner").unwrap();
+        assert_eq!(reasoner.reasoning_model, Some(true));
+        assert_eq!(
+            reasoner.reasoning_levels.as_deref(),
+            Some(&["high".to_string(), "low".to_string()][..])
+        );
+        let odd = models.iter().find(|model| model.id == "odd").unwrap();
+        assert!(odd.input_modalities.is_none());
+    }
+
+    #[test]
+    fn parse_upstream_models_merges_duplicate_rows_without_losing_facts() {
+        let models = parse_upstream_models(
+            r#"[{"id":"same","context_length":128000},{"id":"same","max_output_tokens":8192,"modalities":["text","image"]}]"#,
+        );
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].context_window, Some(128000));
+        assert_eq!(models[0].max_output_tokens, Some(8192));
+        assert_eq!(
+            models[0].input_modalities.as_deref(),
+            Some(&["text".to_string(), "image".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn model_id_normalization_is_conservative_and_repeatable() {
+        for (input, expected) in [
+            ("anthropic/claude-opus-5.5", "claude-opus-5-5"),
+            ("Claude_Opus_5-5-20260801", "claude-opus-5-5"),
+            ("deepseek-v4.1-flash[1M]", "deepseek-v4-1-flash"),
+            ("glm-5:free", "glm-5"),
+            ("gpt-5.5(high)", "gpt-5-5"),
+            ("openai/gpt-4o-2024-08-06", "gpt-4o-2024-08-06"),
+            ("qwen3-32b", "qwen3-32b"),
+        ] {
+            let normalized = normalize_model_id_for_catalog(input);
+            assert_eq!(normalized, expected, "input={input}");
+            assert_eq!(normalize_model_id_for_catalog(&normalized), normalized);
+        }
+    }
+
+    #[test]
+    fn context_window_from_model_name_ignores_sizes_and_versions() {
+        assert_eq!(
+            context_window_from_model_name("qwen-3.8-27b-128k"),
+            Some(128_000)
+        );
+        assert_eq!(
+            context_window_from_model_name("qwen3:27b-128k"),
+            Some(128_000)
+        );
+        assert_eq!(context_window_from_model_name("qwen3-32b"), None);
+        assert_eq!(context_window_from_model_name("gpt-4o-2024"), None);
     }
 
     #[test]

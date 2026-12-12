@@ -35,17 +35,21 @@ Short commands undergo health checks at every `silent_kill_secs`: pager/REPL/ful
 - Use `"$TMPDIR"` (or `"$TMP"` / `"$TEMP"`) instead of hardcoded `/tmp`, and `"$DESKTOP"` instead of assuming `~/Desktop`: both work identically inside the shell and as **arguments passed to native Windows programs** (python / node / curl). `"$TMPDIR_WIN"` / `"$DESKTOP_WIN"` are aliases for nested non-bash shell scenarios.
 - Undefined environment variables are **preserved verbatim** (never silently stripped); a typo in a variable name stays relative within the workspace and is exposed in error diagnostics rather than escaping to the filesystem drive root.
 
-### 1.3 grep / glob Search Visibility
+### 1.3 grep / glob Search Visibility, Anti-Blind-Scan & Compact Schemas
 
-- Default search covers source, docs, tests, and ordinary config; build artifacts/caches/dependencies are ignored.
-- `glob` includes log paths by default (paths only); `grep` skips log contents by default.
-- `include_ignored=true` opens build artifacts/caches/dependencies.
-- `include_logs=true` independently opens grep log contents (default false, independent from `include_ignored`); glob includes log paths by default.
-- `include_sensitive=true` opens sensitive credential paths; Build/AcceptEdits/Plan prompt, Auto continues.
-- `read` does not apply the ignore filter to an explicit path; sensitive paths go through `SensitivePathGate`.
-- Ignore sources and precedence: global `~/.jeikcode` < project root < project `.jeikcode`; project rules override global. `.codegraphignore.graph` is a separate hard sensitive gate: `include_ignored=true` can never open it, and a project noise `!` cannot re-open a sensitive path.
-- The graph index and grep/glob share one ignore policy but use different profiles: graph indexing also follows `.gitignore`; grep/glob intentionally do **not** apply `.gitignore` to preserve comprehensive search. The graph warm/edit paths also enforce ignore rules, and editing an ignore file invalidates the graph/query cache via its fingerprint.
-- Nested `.codegraphignore` / `.graph` files are loaded by the deep policy: child rules override parent rules; search and full graph indexing use the deep policy. The hard sensitive baseline (`.env*`, keys, `.ssh`, `.jeikcode/auth.toml`, etc.) is independent of `.graph`, so it still holds when that file is missing.
+- **Three-Layer Search Visibility**:
+  1. **Unconditional Privacy Layer**: `.codegraphignore.graph` and hard sensitive baselines (`.env*`, private keys, `.ssh`, `.jeikcode/auth.toml`, etc.) are unconditionally excluded from all `grep` / `glob` walks with no bypass flag; only a path-free lower-bound count and rule source (`[Excluded by policy: at least N sensitive path(s). Rule: ...]`) are surfaced, while inspecting a sensitive file requires an explicit `read` path through `SensitivePathGate`.
+  2. **Noise Layer Restores `.gitignore` + `.codegraphignore`**: Respects repository `.gitignore` and `.codegraphignore` by default to eliminate ignored clutter (e.g. `.jeik/`). Explicitly targeting an ignored directory (`path=".jeik"`, `path="logs"`) or `glob="*.log"` penetrates automatically. `.jeikcode_store` is scanned only when explicitly targeted or on a zero-match fallback.
+  3. **Three-Tier Zero-Match Disclosure & Scan Completeness**: Complete zero-match directory searches perform a `< 1ms` depth-1 check listing non-sensitive hard-skipped/ignored directory names (or compact entries / `read` paging guidance) plus a 400ms bounded `.gitignore`/`.codegraphignore` hint; partial scans (timeout, walk cap, cancel) are explicitly marked `partial scan` and never claim absence.
+- **Streamlined Schemas & Smart Defaults**:
+  - `glob` (4 params): `pattern`, `path`, `limit` (default `100`, `16 KiB` byte cap), `include_ignored`.
+  - `grep` (8 params): `pattern` (smart-case by default: lowercase is case-insensitive, any uppercase is case-sensitive), `path`, `glob`, `output_mode`, `context`, `max_results`, `is_regex`, `include_ignored` (includes log access; explicit log paths or `glob="*.log"` also penetrate automatically).
+  - Adaptive `grep` Dual-Mode Output: Directory `content` matches `<= 20 KiB` (`16 KiB` on `<= 64K` windows) return full content inline; larger results (including broad `context > 0` searches) spill verbatim to `artifact://` and return a completeness-tagged status header + per-file match count table (up to 30 files / 3 KiB) + sample matches (up to 8 lines / 2 KiB) + `artifact://` handle (single-file `path`, `files_with_matches`, and `count` do not enter distribution-table degradation and remain bounded by `max_results` and the `40 KiB` hard cap).
+- **Cross-Platform Anti-Blind-Scan (Three Lines of Defense)**:
+  - Prompt anchors inject resolved `{user_home}` and `{jeikcode_data_dir}` paths;
+  - `HARD_SKIP_DIRS` (`.git`, `.jeikcode`, `.jeik`, `.claude`) pattern conflicts fast-redirect in 0ms; `load_deep` is disabled outside `working_dir` and bounded to `500ms / 5,000 dirs` inside; traversal checks `cancel` and enforces `MAX_WALK_ENTRIES` (`100,000` inside / `50,000` outside);
+  - Exact-match (`==`, skipping `working_dir`) OS mega-roots on Windows / macOS / Linux (`C:\Users`, `/`, `$HOME`, etc.) reject unbounded `**` / recursive `grep` in 1ms with a depth-1 directory listing (up to 30 entries), while sibling project directories and concrete subdirectories (`$TMPDIR`, `~/Downloads`) pass through untouched.
+- `read` Default Page Windows: Local source files default to **`900 lines / 50 KiB`**; `artifact://` read-backs default to **`250 lines / 24 KiB`** (prefer `keyword` anchoring).
 
 ---
 
@@ -55,7 +59,7 @@ Controls granular timeouts for internal searches, HTTP requests, Skill templates
 
 ```toml
 [tools.timeouts]
-search_secs = 72            # grep / glob file traversal timeout (seconds)
+search_secs = 20            # grep / glob in-workspace traversal timeout (seconds, default 20; 10 outside workspace unless explicitly overridden)
 web_connect_secs = 12       # HTTP connection timeout (seconds)
 web_request_secs = 72       # web_fetch / web_search request timeout (seconds)
 mcp_secs = 180              # Single MCP tool call timeout (seconds)
@@ -75,18 +79,23 @@ Prevents massive tool outputs from exhausting context windows. Non-exempt tools 
 
 ```toml
 [tools.tool_output]
-max_bytes = 65536               # General compression threshold (bytes, default 65536 = 64KiB; 0 disables compression completely)
-terminal_max_bytes = 24576      # Earlier compression threshold for terminal (run_command/bash) (bytes, default 24KiB; 0 follows max_bytes)
-no_fold_tools = [               # Whitelist tools: returned raw and never compressed
+# Legacy max_bytes / terminal_max_bytes have been superseded by 4-tier window-adaptive dynamic compaction and are no longer read from config.toml:
+#   <= 64K:       general 16 KiB / terminal 16 KiB / per-batch soft budget 48 KiB
+#   (64K, 256K]:  general 24 KiB / terminal 20 KiB / per-batch soft budget 72 KiB
+#   (256K, 500K]: general 32 KiB / terminal 20 KiB / per-batch soft budget 96 KiB
+#   > 500K:       general 40 KiB / terminal 20 KiB / per-batch soft budget 128 KiB
+# max_bytes = 65536             # Deprecated: no longer read from config.toml
+# terminal_max_bytes = 24576    # Deprecated: no longer read from config.toml
+no_fold_tools = [               # Whitelist tools: returned raw and never folded
     "code_explore",
-    "web_fetch",
     "web_search"
 ]
 ```
 
-- Effective threshold for terminal tools = `min(max_bytes, terminal_max_bytes)`.
+- Lazy spilling: writes to `ArtifactStore` only when streamlining shrinks output, single-tool folding occurs, per-batch budget folding runs, or Tier-1/1.5 stubbing retires old outputs.
+- Folded previews keep head `2 KiB` + tail `4 KiB` on success, and head `2 KiB` + tail `6 KiB` on failure so stack traces remain intact.
 - Exempt tools (`no_fold_tools` list + tools declaring `never_truncate_result()`) completely bypass folding.
-- Both thresholds support environment variable overrides: `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` (environment variables take precedence over config.toml).
+- For debugging/testing overrides only, env vars remain supported: `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`.
 
 ---
 
@@ -111,7 +120,7 @@ ttft_secs = 180                 # Time to first thinking/content/tool token (ali
 transition_secs = 360           # Transition timeout from thinking completion to first content/tool token
 streaming_sliding_secs = 360    # Sliding window between consecutive content tokens
 first_token_timeout_retries = 6 # Automatic retry attempts upon first token timeout
-compact_threshold = 0.9         # Auto-compaction watermark fraction (0.1–1.0; >= 1.0 disables)
+compact_threshold = 0.88        # Auto high-water compaction (Tier-1.5 / Tier-2) fraction (default 0.88; >= 1.0 disables; Tier-1 runs independently below)
 # compact_max_tokens = 350000   # Optional hard token cap for auto-compaction (stricter limit wins)
 ```
 

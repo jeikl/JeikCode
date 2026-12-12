@@ -613,7 +613,12 @@ fn build_request_body_full(
     );
 
     // 动态 4-breakpoint 缓存预算分配器（Tools -> System[最多2个] -> 末尾消息），确保总计永不超 4。
-    let mut remaining_breakpoints = 4usize;
+    // 冷态同步摘要显式开启 `disable_cache_write` 时跳过所有 `cache_control` 注入，避免 1.25x 冷写费。
+    let mut remaining_breakpoints = if options.disable_cache_write {
+        0usize
+    } else {
+        4usize
+    };
 
     let mut tools_payload: Option<Vec<Value>> = None;
     if !tools.is_empty() {
@@ -671,23 +676,26 @@ fn build_request_body_full(
             body.insert("temperature".into(), json!(t));
         }
     }
-    let forces_tool_use = matches!(
-        &options.tool_choice,
-        ToolChoice::Required | ToolChoice::Specific(_)
-    );
-    match &options.tool_choice {
-        ToolChoice::Auto => {}
-        ToolChoice::Required => {
-            body.insert("tool_choice".into(), json!({ "type": "any" }));
-        }
-        ToolChoice::Specific(name) => {
-            body.insert(
-                "tool_choice".into(),
-                json!({ "type": "tool", "name": name }),
-            );
-        }
-        ToolChoice::None => {
-            body.insert("tool_choice".into(), json!({ "type": "none" }));
+    let forces_tool_use = !tools.is_empty()
+        && matches!(
+            &options.tool_choice,
+            ToolChoice::Required | ToolChoice::Specific(_)
+        );
+    if !tools.is_empty() {
+        match &options.tool_choice {
+            ToolChoice::Auto => {}
+            ToolChoice::Required => {
+                body.insert("tool_choice".into(), json!({ "type": "any" }));
+            }
+            ToolChoice::Specific(name) => {
+                body.insert(
+                    "tool_choice".into(),
+                    json!({ "type": "tool", "name": name }),
+                );
+            }
+            ToolChoice::None => {
+                body.insert("tool_choice".into(), json!({ "type": "none" }));
+            }
         }
     }
     let is_thinking_disabled = super::thinking::is_effort_off(options.reasoning_effort.as_ref())
@@ -2253,6 +2261,7 @@ mod tests {
             temperature: Some(0.5),
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: Default::default(),
+            ..Default::default()
         };
         let tools = vec![ToolDef {
             name: "read".into(),
@@ -2355,6 +2364,27 @@ mod tests {
             tool_choice: ToolChoice::None,
             ..Default::default()
         };
+        let tools = vec![ToolDef {
+            name: "read".into(),
+            description: "r".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_request_body(
+            "claude-opus-4-8",
+            &[Message::user("hi")],
+            &tools,
+            &opts,
+            &cfg(),
+        );
+        assert_eq!(body["tool_choice"], json!({"type":"none"}));
+    }
+
+    #[test]
+    fn tool_choice_none_omitted_when_tools_empty() {
+        let opts = ChatOptions {
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
         let body = build_request_body(
             "claude-opus-4-8",
             &[Message::user("hi")],
@@ -2362,7 +2392,7 @@ mod tests {
             &opts,
             &cfg(),
         );
-        assert_eq!(body["tool_choice"], json!({"type":"none"}));
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]

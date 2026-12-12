@@ -264,6 +264,12 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelFieldApiKey => "Khóa API".into(),
         Msg::ProviderPanelFieldModel => "Mô hình".into(),
         Msg::ProviderPanelFieldWindow => "Cửa sổ ngữ cảnh".into(),
+        Msg::ProviderPanelFieldMaxTokens => "Đầu ra tối đa".into(),
+        Msg::ProviderPanelRecommended => "Đề xuất".into(),
+        Msg::ProviderPanelCapabilitySourceVendorList => "Khai báo từ nhà cung cấp".into(),
+        Msg::ProviderPanelCapabilitySourceModelsDev => "Thống nhất từ danh mục".into(),
+        Msg::ProviderPanelCapabilitySourceNameInference => "Suy luận từ tên".into(),
+        Msg::ProviderPanelCapabilitySourceUnknown => "Chưa phát hiện".into(),
         Msg::ProviderPanelFieldSupportsVision => "Hỗ trợ đầu vào ảnh?".into(),
         Msg::ProviderPanelVisionYes => "Có [✓]  (gửi ảnh base64)".into(),
         Msg::ProviderPanelVisionNo => "Không [ ]  (chỉ văn bản)".into(),
@@ -958,6 +964,7 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
 
         Msg::OnboardingStepHeaderWelcome => "Bước 1/3 · Chào mừng".into(),
         Msg::OnboardingStepHeaderLanguage => "Bước 2/3 · Ngôn ngữ".into(),
+        Msg::OnboardingStepHeaderInstallCli => "Bước 3/4 · Cài đặt CLI".into(),
         Msg::OnboardingStepHeaderSetup => "Bước 3/3 · Thiết lập".into(),
         Msg::OnboardingPanelTitle => "JeikCode".into(),
         Msg::OnboardingIntroVersionLine { v } =>
@@ -981,6 +988,18 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::OnboardingLanguageOptionEn => "English".into(),
         Msg::OnboardingLanguageOptionZhCn => "简体中文".into(),
         Msg::OnboardingSetupTitle => "Bạn muốn thiết lập như thế nào?".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "Phát hiện máy tính của bạn chưa cài JeikCode CLI vào PATH hệ thống. Bạn có muốn cài jeikcode làm lệnh hệ thống không?".into(),
+        Msg::OnboardingInstallCliYes => "Có".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "Cài jeikcode vào PATH để chạy từ bất kỳ terminal nào".into(),
+        Msg::OnboardingInstallCliNo => "Không".into(),
+        Msg::OnboardingInstallCliNoHint => "Bỏ qua lúc này và tiếp tục thiết lập".into(),
+        Msg::OnboardingInstallCliInstalling => "Đang cài JeikCode CLI vào PATH, vui lòng đợi...".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ Đã cài JeikCode CLI vào PATH: {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("Không thể cài JeikCode CLI vào PATH: {error}").into(),
         Msg::OnboardingNavHint =>
             "↑↓ chọn · Enter xác nhận · ← quay lại · Esc bỏ qua".into(),
         Msg::OnboardingConfirmClear =>

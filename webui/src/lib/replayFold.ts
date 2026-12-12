@@ -182,7 +182,11 @@ export function acceptReplayFrame(
   if (
     event.type === 'session_status' ||
     event.type === 'context_compacted' ||
-    event.type === 'state'
+    event.type === 'state' ||
+    event.type === 'model_request_started' ||
+    event.type === 'model_first_token' ||
+    event.type === 'model_perf_update' ||
+    event.type === 'tokens'
   ) {
     return { paint: [event], placeUsers: [] };
   }

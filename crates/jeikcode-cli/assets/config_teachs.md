@@ -193,7 +193,7 @@ context_window = 128000
 - `reasoning_model` (布尔值):
   是否为思考/推理大模型。
 - `reasoning_history` (`"include"` | `"exclude"`):
-  推理过程历史回显策略（DeepSeek V4 的 `deepseek-v4-pro` / `deepseek-flash` 通常使用 `"include"`；DeepSeek R1/V3 旧模型使用 `"exclude"`，Kimi K2 常用 `"include"`）。
+  推理过程历史回显策略（WebUI / TUI 新增模型默认 `"exclude"`，用户可手动改为 `"include"`；DeepSeek V4 的 `deepseek-v4-pro` / `deepseek-flash` 通常使用 `"include"`；DeepSeek R1/V3 旧模型使用 `"exclude"`，Kimi K2 常用 `"include"`）。
 - `reasoning_effort` (`"low"` | `"medium"` | `"high"` | `"max"`):
   设定推理深度/思考强度档位。
 - `reasoning_levels` (字符串数组，例如 `["low", "medium", "high", "max"]`):
@@ -239,7 +239,7 @@ silent_kill_secs = 60           # 短命令复查间隔：到点只体检（交�
 second_levell_secs = 120        # 自动升档后的空闲窗口
 
 [tools.timeouts]
-search_secs = 72                # grep / glob（Grok WSL 60s +20%）
+search_secs = 20                # grep / glob（工作区默认 20s；工作区外自动收口为 10s）
 web_connect_secs = 12           # HTTP connect（Grok 10s +20%）
 web_request_secs = 72           # web_fetch 空闲 / API 整请求（Grok 60s +20%）
 mcp_secs = 180                  # MCP 单次调用空闲；有 progress 则等到 max_timeout_secs
@@ -253,9 +253,10 @@ fs_gate_secs = 36               # 权限门 canonicalize（Grok 30s +20%）
 idle_ttl_secs = 600             # 默认 10 分钟
 
 [tools.tool_output]
-max_bytes = 65536               # 通用压缩阈值（64KiB；0 禁用）
-terminal_max_bytes = 24576      # 终端更早的压缩线（24KiB；0 跟随 max_bytes）
-no_fold_tools = ["code_explore", "web_fetch", "web_search"]
+# 旧版静态字节阈值配置已由按模型上下文窗口连续缩放的动态预算取代（通用 L0 16～42 KiB、read <256K 500～850 行/28～46 KiB 与 >=256K 900 行/50 KiB、bash/grep 保守双档 16/20 KiB），不再从 config.toml 读取：
+# max_bytes = 65536
+# terminal_max_bytes = 24576
+no_fold_tools = ["code_explore", "web_search"]
 
 # =============================================================================
 # 网络代理 [network.proxy]

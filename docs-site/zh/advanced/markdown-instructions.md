@@ -1,67 +1,94 @@
 # 项目指令与提示词规范
 
-JeikCode 深度内建了多层级的 Markdown 规则与模板体系，帮助团队将工程架构规范、提问自动包装与上下文永久记忆持久化到项目中。
+JeikCode 将系统提示词、项目规则、用户偏好和永久记忆分层管理。全局配置位于 `~/.jeikcode/`，项目配置位于工作区根目录或 `.jeikcode/` 下；修改后会自动热重载。
 
----
+## 1. 提示词块与作用域
 
-## 1. 项目规范指令文件 (`AGENTS.md` / `.jeikcode.md`)
+系统提示词采用纯 Markdown 模块，按全局与工作区两层加载：
 
-### 1.1 文件定位与最高裁量权
-项目指令文件用于固化团队专有的编码风格、分支规范、架构约束与测试流程：
-- **存放位置**：位于项目工作区根目录下的 `<workspace>/AGENTS.md`（推荐）或 `<workspace>/.jeikcode.md`；
-- **最高裁量权 (Precedence)**：凡是在项目规范文件中声明的规则，在 Agent 进行代码生成、架构重构或决策时，**严格优先于 System 默认规则**。
+- **全局**：`~/.jeikcode/prompts/*.md`
+- **工作区**：`<workspace>/.jeikcode/prompts/*.md`
+- **顺序与开关**：对应目录下的 `order.json`，记录模块顺序、启用状态、角色与首次提问配置。
 
-### 1.2 注入机制与 KV Cache 稳定性
-- **会话首部紧凑注入**：在会话启动时，系统会将项目规范一次性合并注入至系统提示词首部；
-- **楼板保护 (`sacred_floor`)**：项目规范受底层楼板保护，在多轮对话以及上下文压缩剪枝（`/compact`）时**永不丢失**，同时保障各大模型厂商 Prompt Caching 前缀的字节级稳定性。
+默认模块包括 `System Rules.md`、`Command Execution.md` 和 `Explore Strategy.md`。`Environment` 是内置只读运行时信息，不对应磁盘文件。
 
-### 1.3 一键初始化 (`/init`)
-在终端中输入斜杠命令：
-```text
-/init
-```
-JeikCode 会自动扫描当前工作区的语言类型、依赖包、构建与测试命令，并自动生成第一份标准化的项目指令文件。
+在 WebUI 的**系统设置 → 提示词**中，可以切换 Global / Workspace，直接编辑模块、拖拽排序、启停模块，并预览 `user-wrap` 与首次用户输入。
 
----
+## 2. 项目指令与全局偏好
 
-## 2. 用户提问包装模板 (`user-wrap.md`)
+### 项目指令
 
-`user-wrap.md` 允许你定义一个全局或项目级的 Prompt 模板，在每一次向模型发送提问时**自动包裹你的输入内容**。
+项目规则从工作区根目录按以下顺序选择第一个非空文件，匹配不区分大小写：
 
-### 2.1 存放位置与优先级
-1. **项目级**：`./.jeikcode/user-wrap.md`（仅当前工程生效，优先级最高）；
-2. **全局级**：`~/.jeikcode/user-wrap.md`（对所有工程生效）。
+1. `AGENTS.md`
+2. `.jeikcode.md`
+3. `JEIKCODE.md`
+4. `CLAUDE.md`
 
-### 2.2 核心语法与 <span v-pre><code>{{input}}</code></span> 占位符
-模板文件中**必须包含 <span v-pre><code>{{input}}</code></span> 占位符**。你在终端或 WebUI 中敲下的真实提问会被动态替换至该位置：
+项目指令会注入 `<project_instructions>`，用于编码风格、分支规范、架构约束和测试流程。项目规则优先于全局个人偏好与默认系统规则。
 
+### 全局个人偏好
+
+跨项目的个人偏好位于：
+
+- `~/.jeikcode/preferences/AGENTS.md`
+- `~/.jeikcode/preferences/JEIKCODE.md`
+
+旧版根目录文件会自动迁移到 `preferences/`。全局偏好注入 `<user_preferences>`，只在不与项目规则冲突时生效。
+
+### 缓存稳定性
+
+项目指令、全局偏好和知识包在会话中保持稳定；上下文压缩不会丢弃这些规则，从而保护 Prompt Caching 前缀。
+
+## 3. 用户提问包装（`user-wrap.md`）
+
+`user-wrap.md` 会在每次提交用户输入时自动包装内容。读取优先级为：
+
+1. `<workspace>/.jeikcode/preferences/user-wrap.md`
+2. `<workspace>/user-wrap.md`
+3. `~/.jeikcode/preferences/user-wrap.md`
+
+模板必须包含 <span v-pre><code>{{input}}</code></span> 占位符：
+
+::: v-pre
 ```markdown
-请扮演顶级资深架构师。针对以下用户需求进行解答：
+请针对以下需求给出实现方案：
 
 {{input}}
 
-## 硬性交付约束
-1. 所有修改的代码必须附带清晰的注释；
-2. 保持向后兼容，严禁进行未授权的破坏性重构；
-3. 输出结果请统一使用简体中文。
+要求：
+1. 保持向后兼容；
+2. 修改后运行相关测试；
+3. 用简体中文说明结果。
+```
+:::
+
+保存后下一条用户输入立即使用新模板，无需重启。
+
+## 4. 永久记忆（`memory.md`）
+
+记忆用于跨会话保存技术事实、私有镜像源和个人偏好：
+
+- **全局**：`~/.jeikcode/preferences/memory.md`
+- **项目**：`<workspace>/.jeikcode/preferences/memory.md`
+
+在终端中快速记录：
+
+```text
+/remember 本项目所有 API 响应统一包装为 ApiResponse<T>
+/remember -g 所有提交信息使用 Conventional Commits
 ```
 
-### 2.3 即时热重载
-`user-wrap.md` 采用基于文件修改时间戳（mtime）的动态监听机制。**保存修改后立即生效，无需重启进程或会话**。
+记忆以 `synthetic User` 消息注入，受 `sacred_floor` 保护，多轮对话和 `/compact` 后仍然保留。
 
----
+## 5. WebUI 可视化管理
 
-## 3. 永久记忆事实库 (`memory.md`)
+**系统设置 → 提示词**提供完整的管理界面：
 
-记忆机制用于跨会话固化不易变更的核心技术事实、私有镜像源地址或个人偏好。
+- Global / Workspace 作用域切换；
+- Markdown 模块编辑、排序与启停；
+- `user-wrap` 和首次用户输入预览；
+- 未保存提醒与 `Ctrl+S` / `Cmd+S` 保存；
+- GitHub 共同署名规范开关。
 
-### 3.1 存放位置与记录方式
-- **文件位置**：用户全局级 `~/.jeikcode/memory.md` 与项目级；
-- **快速记录命令**：在交互终端中执行：
-  ```text
-  /remember 本项目所有 API 响应统一包装在 ApiResponse<T> 结构中
-  ```
-  或者直接使用编辑器修改 `memory.md`。
-
-### 3.2 上下文保护
-记忆内容作为 `synthetic User` 消息注入到会话的不可变前缀区，受 `sacred_floor` 保护。无论会话持续了多少轮次，或者经历多次 `/compact` 智能剪枝，**记忆内容始终牢固保存在 Agent 的上下文记忆中**。
+终端中仍可使用 `/init` 生成项目 `AGENTS.md`，或直接编辑对应 Markdown 文件。

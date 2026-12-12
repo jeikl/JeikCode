@@ -1531,6 +1531,50 @@ test('回合终态对账：直播期整轮累积的助手行绝不与权威尾�
   assert.deepEqual(toolIds, ['call-1', 'call-2'], '工具调用必须按权威切片各出现一次');
 });
 
+test('权威尾部对账保留运行中子代理，即使实时行 id 尚未落盘', () => {
+  const task = {
+    id: 'task-call',
+    name: 'task',
+    args: '{}',
+    status: 'pending' as const,
+    subtasks: [{
+      label: 'explore#1',
+      description: 'audit',
+      model: 'model',
+      activity: 'reading files',
+      outputTokens: 60398,
+      status: 'running' as const,
+    }],
+  };
+  const canvas = [{
+    role: 'assistant',
+    id: 'live-row',
+    parts: [{ kind: 'tool' as const, tool: task }],
+  }];
+  const diskTail = [{
+    role: 'assistant',
+    id: 'disk-row',
+    sourceIndex: 1,
+    parts: [{
+      kind: 'tool' as const,
+      tool: {
+        ...task,
+        subtasks: [{ ...task.subtasks[0]!, model: '', activity: '', outputTokens: 0, status: 'pending' as const }],
+      },
+    }],
+  }];
+
+  const merged = spliceAuthoritativeDiskTail(canvas, diskTail, 0);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0]!.id, 'disk-row', 'authoritative row identity must win');
+  const projected = merged[0]!.parts[0]!;
+  assert.equal(projected.kind, 'tool');
+  if (projected.kind !== 'tool') return;
+  assert.equal(projected.tool.subtasks![0]!.status, 'running');
+  assert.equal(projected.tool.subtasks![0]!.activity, 'reading files');
+  assert.equal(projected.tool.subtasks![0]!.outputTokens, 60398);
+});
+
 test('修复后的直播画布：占位行没有绝对下标，整行交给权威切片', () => {
   const answer = '最终回答：与滑动超时无关，是上游连接空闲超时。';
   // 发送路径不再给流式占位行盖 sourceIndex（它还没落盘，绝对下标只有磁盘/身份帧才有）。

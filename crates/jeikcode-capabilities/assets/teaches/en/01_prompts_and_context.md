@@ -72,6 +72,19 @@ To add or reorder blocks, write the body to `prompts/<Label>.md` and register or
 
 ---
 
-## 3. Guide Resolution Order
+## 3. Zero-Config Window-Adaptive Context Governance & Tiered Lossless Compaction
+
+JeikCode reads the active model's `context_window` and governs context across tiers using the effective input watermark `W = window - min(20K, window / 4)` (`compact_threshold` / `compact_max_tokens` / `no_fold_tools` remain configurable; legacy `max_bytes` / `terminal_max_bytes` have been superseded by dynamic compaction and are no longer read from `config.toml`):
+
+- **Complete Turn & Steer Merging**: Mid-turn steers (promoted steers and immediate interrupt-and-continue steers) remain part of the same complete turn and never fragment the hot protection window.
+- **L0 Entry Governance**: Adapts automatically across 4 window tiers (`<=64K` / `(64K,256K]` / `(256K,500K]` / `>500K`) for general fold thresholds (`16/24/32/40 KiB`), `bash`/`grep` inline lines (`20 KiB`, `16 KiB` on `<=64K`), and per-batch concurrent soft budgets (`48/72/96/128 KiB`). Uses lazy spilling so `ArtifactStore` writes happen only when streamlining shrinks output or folding occurs.
+- **Tier-1 Lossless Stubbing Outside Hot 3 Turns (Zero LLM Cost)**: Runs only at complete turn boundaries (never mid-turn), preserving the most recent 3 complete turns and the latest `read` of actively edited files. Fires when either the cache is cold (`>= 5 min` idle and savings `>= 4K` tokens) or all 4 hot-pulse AND locks hold (`used >= min(0.45*W, 250K)`, net savings `>= max(16K, 15%)`, `>= 3` newly cooled turns since the last pulse, and net context growth since the last persisted compaction baseline `>= min(0.18*W, 150K)`, automatically reset upon any drain/summary or `/compact`). Old tool outputs, cold `read`s (including `artifact://` read-backs), and old tool images are collapsed in place with lazy unpinned `artifact_id` snapshots managed by `ArtifactWatchdog` (3-day / LRU eviction).
+- **Tier-1.5 Engineering Fallback & Tier-2 Anchored Summary (Default `0.88 * W`)**: On reaching the high-water mark, Tier-1.5 first narrows protection to only the active complete turn for zero-LLM stubbing; if projected usage drops below `Tier2 * 0.85`, LLM summarization is skipped. Otherwise Tier-2 runs an anchored LLM summary, archives the drained span verbatim with `.pin`, and keeps `clamp(0.25*W, 8K, 256K)` plus the active turn. Separate mid-turn latches allow smooth escalation from Tier-1.5 to Tier-2 within the same turn.
+- **Tier-3 Overflow Backstop**: Pre-send estimates `>= 1.0 * W` or upstream HTTP 400 overflow errors invoke the emergency overflow ladder.
+- **Transient Reminder Convergence**: Behavioral runtime nudges (such as `code_explore` wander reminders) use `LATEST_ONLY` transient injection per request instead of polluting tool results or history, while date, session ID, and per-turn background/long-bash status remain anchored at `turn_start` for prefix stability.
+
+---
+
+## 4. Guide Resolution Order
 
 - When `~/.jeikcode/teaches/` exists on disk, `jeikcode_config(action="guide")` reads from disk first; otherwise it serves the compiled built-in guide.

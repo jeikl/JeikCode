@@ -265,6 +265,12 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelFieldApiKey => "API 密钥".into(),
         Msg::ProviderPanelFieldModel => "模型".into(),
         Msg::ProviderPanelFieldWindow => "上下文窗口".into(),
+        Msg::ProviderPanelFieldMaxTokens => "最大输出".into(),
+        Msg::ProviderPanelRecommended => "推荐".into(),
+        Msg::ProviderPanelCapabilitySourceVendorList => "厂商声明".into(),
+        Msg::ProviderPanelCapabilitySourceModelsDev => "目录共识".into(),
+        Msg::ProviderPanelCapabilitySourceNameInference => "名称推断".into(),
+        Msg::ProviderPanelCapabilitySourceUnknown => "未检测到".into(),
         Msg::ProviderPanelFieldSupportsVision => "支持图片输入？".into(),
         Msg::ProviderPanelVisionYes => "是 [✓]  （将发送 base64 图片）".into(),
         Msg::ProviderPanelVisionNo => "否 [ ]  （仅文本）".into(),
@@ -983,6 +989,7 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         // ── OnboardingWizard ──
         Msg::OnboardingStepHeaderWelcome => "第 1/3 步 · 欢迎".into(),
         Msg::OnboardingStepHeaderLanguage => "第 2/3 步 · 语言".into(),
+        Msg::OnboardingStepHeaderInstallCli => "第 3/4 步 · 安装系统命令".into(),
         Msg::OnboardingStepHeaderSetup => "第 3/3 步 · 配置".into(),
         Msg::OnboardingPanelTitle => "JeikCode".into(),
         Msg::OnboardingIntroVersionLine { v } =>
@@ -1004,8 +1011,20 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::OnboardingLanguageOptionAuto =>
             "自动检测 (LC_ALL / LANG)".into(),
         Msg::OnboardingLanguageOptionEn => "English".into(),
-        Msg::OnboardingLanguageOptionZhCn => "简体中文 (Simplified Chinese)".into(),
+        Msg::OnboardingLanguageOptionZhCn => "简体中文".into(),
         Msg::OnboardingSetupTitle => "想怎么开始？".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "检测到你的电脑还未把 JeikCode CLI 安装进系统，是否需要把 jeikcode 安装为系统命令？".into(),
+        Msg::OnboardingInstallCliYes => "是".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "将 jeikcode 安装到系统 PATH，方便在任意终端直接输入调用".into(),
+        Msg::OnboardingInstallCliNo => "否".into(),
+        Msg::OnboardingInstallCliNoHint => "暂不安装，继续完成配置".into(),
+        Msg::OnboardingInstallCliInstalling => "正在将 JeikCode CLI 安装为系统命令，请稍候...".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ 已将 JeikCode CLI 安装为系统命令：{path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("未能将 JeikCode CLI 安装为系统命令：{error}").into(),
         Msg::OnboardingNavHint =>
             "↑↓ 选择 · Enter 确认 · ← 返回 · Esc 跳过".into(),
         Msg::OnboardingConfirmClear =>

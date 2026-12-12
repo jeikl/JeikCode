@@ -5,7 +5,41 @@ use std::path::{Path, PathBuf};
 
 pub const LAST_SEEN_VERSION_FILE: &str = ".last_seen_version";
 
-/// 读取上一次同步或提示过的版本号
+/// 计算当前二进制内置资产（模板配置、提示词、词林、指南与废弃清单）的稳定指纹。
+///
+/// 用于区分“同版本号重新发版/热更新测试或资产变更”，避免 `.last_seen_version`
+/// 仅记录版本号时把包含新版默认资产/提示词的更新静默吞掉。
+pub fn bundled_assets_fingerprint() -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    for entry in BUNDLED_ASSETS {
+        feed(&mut hash, entry.relative_path.as_bytes());
+        feed(&mut hash, &[0]);
+        feed(&mut hash, entry.content.as_bytes());
+        feed(&mut hash, &[0xff]);
+    }
+    for stale in STALE_HOME_FILES {
+        feed(&mut hash, stale.as_bytes());
+        feed(&mut hash, &[0xfe]);
+    }
+    format!("{hash:016x}")
+}
+
+/// 返回当前版本的资产同步标记（`v<pkg_version>#<assets_fingerprint>`）。
+pub fn current_assets_marker() -> String {
+    format!(
+        "v{}#{}",
+        env!("CARGO_PKG_VERSION"),
+        bundled_assets_fingerprint()
+    )
+}
+
+/// 读取上一次同步或提示过的版本号/资产标记
 pub fn get_last_seen_version(jeikcode_home: &Path) -> Option<String> {
     let p = jeikcode_home.join(LAST_SEEN_VERSION_FILE);
     fs::read_to_string(p).ok().map(|s| s.trim().to_string())
@@ -438,6 +472,61 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
         {
             if let Some(mc) = tmpl_sub.get("max_concurrent") {
                 exist_sub.insert("max_concurrent".to_string(), mc.clone());
+            }
+        }
+
+        // `[tools.tool_output]`：旧版 `max_bytes` / `terminal_max_bytes` 已由新版动态压缩机制取代、不再读取，
+        // 同步时直接清理，并将未改动的旧版 3 元组 `no_fold_tools` 迁回最新精简白名单。
+        if let Some(tool_out) = exist_tab.get_mut("tools").and_then(|t| {
+            t.as_table_mut()
+                .and_then(|tools| tools.get_mut("tool_output"))
+                .and_then(|v| v.as_table_mut())
+        }) {
+            tool_out.remove("max_bytes");
+            tool_out.remove("terminal_max_bytes");
+            if let Some(toml::Value::Array(arr)) = tool_out.get("no_fold_tools") {
+                let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                if items == ["code_explore", "web_fetch", "web_search"] {
+                    if let Some(new_list) = new_tab
+                        .get("tools")
+                        .and_then(|t| t.get("tool_output"))
+                        .and_then(|v| v.get("no_fold_tools"))
+                    {
+                        tool_out.insert("no_fold_tools".to_string(), new_list.clone());
+                    }
+                }
+            }
+        }
+
+        // `[tools.timeouts]`：仅当 `search_secs` 仍严格等于旧官方默认值 `72` 时迁回新版 `20`；用户自定义值保留。
+        if let Some(timeouts) = exist_tab
+            .get_mut("tools")
+            .and_then(|t| t.as_table_mut())
+            .and_then(|tools| tools.get_mut("timeouts"))
+            .and_then(|v| v.as_table_mut())
+        {
+            if timeouts.get("search_secs").and_then(|v| v.as_integer()) == Some(72) {
+                if let Some(new_val) = new_tab
+                    .get("tools")
+                    .and_then(|t| t.get("timeouts"))
+                    .and_then(|v| v.get("search_secs"))
+                {
+                    timeouts.insert("search_secs".to_string(), new_val.clone());
+                }
+            }
+        }
+
+        // `[coding]`：仅当 `compact_threshold` 仍严格等于旧官方默认值 `0.9` 时迁回新版 `0.88`；自定义比例保留。
+        if let Some(coding_tab) = exist_tab.get_mut("coding").and_then(|v| v.as_table_mut()) {
+            let is_legacy_09 = coding_tab
+                .get("compact_threshold")
+                .and_then(|v| v.as_float())
+                .is_some_and(|f| (f - 0.9).abs() < 1e-6);
+            if is_legacy_09 {
+                coding_tab.insert(
+                    "compact_threshold".to_string(),
+                    toml::Value::Float(jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD),
+                );
             }
         }
 
@@ -1525,5 +1614,73 @@ enabled = true
         assert_eq!(val["web_search"]["enabled"].as_bool(), Some(false));
         assert_eq!(val["datalog"]["enabled"].as_bool(), Some(true));
         assert_eq!(val["datalog"]["max_total_mb"].as_integer(), Some(512));
+    }
+
+    #[test]
+    fn merge_removes_superseded_tool_output_bytes_and_migrates_exact_legacy_defaults() {
+        let existing = r#"
+[coding]
+compact_threshold = 0.9
+
+[tools.timeouts]
+search_secs = 72
+
+[tools.tool_output]
+max_bytes = 65536
+terminal_max_bytes = 24576
+no_fold_tools = ["code_explore", "web_fetch", "web_search"]
+"#;
+        let template = include_str!("../assets/default-config.toml");
+        let merged = merge_user_config_preserving_models(existing, template);
+        let val: toml::Value = toml::from_str(&merged).unwrap();
+        assert!(val["tools"]["tool_output"].get("max_bytes").is_none());
+        assert!(val["tools"]["tool_output"]
+            .get("terminal_max_bytes")
+            .is_none());
+        assert_eq!(
+            val["tools"]["timeouts"]["search_secs"].as_integer(),
+            Some(20)
+        );
+        assert_eq!(
+            val["coding"]["compact_threshold"].as_float(),
+            Some(jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD)
+        );
+        let no_fold: Vec<&str> = val["tools"]["tool_output"]["no_fold_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(no_fold, vec!["code_explore", "web_search"]);
+
+        // 用户显式修改过的自定义值必须保留不被覆盖
+        let custom = r#"
+[coding]
+compact_threshold = 0.5
+
+[tools.timeouts]
+search_secs = 60
+"#;
+        let merged_custom = merge_user_config_preserving_models(custom, template);
+        let val_custom: toml::Value = toml::from_str(&merged_custom).unwrap();
+        assert_eq!(
+            val_custom["coding"]["compact_threshold"].as_float(),
+            Some(0.5)
+        );
+        assert_eq!(
+            val_custom["tools"]["timeouts"]["search_secs"].as_integer(),
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn current_assets_marker_includes_version_and_16_hex_fingerprint() {
+        let marker = current_assets_marker();
+        let prefix = format!("v{}#", env!("CARGO_PKG_VERSION"));
+        assert!(marker.starts_with(&prefix), "marker={marker}");
+        let fp = &marker[prefix.len()..];
+        assert_eq!(fp.len(), 16);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(marker, current_assets_marker());
     }
 }

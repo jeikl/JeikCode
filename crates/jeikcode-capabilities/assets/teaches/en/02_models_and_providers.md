@@ -118,13 +118,31 @@ New configurations default to the four standard protocol identifiers below, whil
 | `context_window` | Integer | Total context window token budget (e.g. 64000, 128000). Compaction watermark = window − 20K fixed buffer (**output max does not participate in computation**); automatic compaction triggers at **90% of the watermark** by default (configurable via `[coding]` `compact_threshold` / `compact_max_tokens` or `/compact threshold`) — context grows dynamically within the window. |
 | `max_tokens` | Integer | **Model output capacity declaration** (UI presets: 32K / 64K / 128K / 256K / 384K / custom; default 64K if unset), dispatched as protocol max budget to upstream models; actual output depends on generation. **Does not participate in context accounting or compaction watermark calculations**. |
 | `reasoning_model` | Boolean | Declares whether the model is a deep reasoning/thinking model (such as DeepSeek R1, o1, GLM-Zero). |
-| **`reasoning_history`** | `"exclude"` \| `"include"` | **Thinking history transmission across turns**:<br>• `"exclude"` (default for plain Chat models): Prior `<think>` blocks are stripped in subsequent turns to save tokens and avoid legacy API errors.<br>• `"include"` (default for Responses, Gemini, and `reasoning_model = true`): Preserves and passes back native thinking items and signature anchors (`encrypted_content` / `signature` / `thoughtSignature` / `raw_item`) verbatim when targeting the same provider/model scope; on cross-model/cross-protocol switches returning 400/422, JeikCode transiently strips foreign items, remembers rejection per target scope, and restores the lossless payload when switching back. |
+| **`reasoning_history`** | `"exclude"` \| `"include"` | **Thinking history transmission across turns**:<br>• `"exclude"` (default when adding models in WebUI / TUI): Prior `<think>` blocks are stripped in subsequent turns to save tokens and avoid legacy API errors.<br>• `"include"`: Preserves and passes back native thinking items and signature anchors (`encrypted_content` / `signature` / `thoughtSignature` / `raw_item`) verbatim when targeting the same provider/model scope; on cross-model/cross-protocol switches returning 400/422, JeikCode transiently strips foreign items, remembers rejection per target scope, and restores the lossless payload when switching back. When unset, protocols such as Responses / Gemini still follow their runtime compatibility policy. |
 | **`reasoning_effort`** | `"low"` \| `"medium"` \| `"high"` \| `"max"` | **Reasoning depth gear**. Supported by OpenAI, DeepSeek, Gemini 3+ (automatically mapped to `thinkingLevel: LOW/MEDIUM/HIGH`), and Claude 4.7+ (adaptive + `output_config.effort`). |
 | `reasoning_levels` | Array of strings | Candidate list for cycling thinking effort via `Ctrl+T` shortcut in the TUI (e.g. `["low", "medium", "high", "max"]`). |
 | **`thinking_budget`** | Integer | **Numeric thinking token budget**. Configures `thinking.budget_tokens` for Claude <= 4.6; maps to `thinkingBudget` for Gemini 2.5 (set to 0 to disable thinking). The budget only shrinks (always reserving 1024 answer tokens) and **never inflates `max_tokens`**. Claude 4.7+, Gemini 3+, OpenAI, and Responses do not use this field. |
 | `thinking_enabled` | Boolean | Explicit thinking switch. Claude follows budget when unspecified; Gemini 2.5 and 3+ enable thinking by default. |
 | **`image_input`** | Boolean | Alias `supports_vision`. When `true`, passes images directly to the model. For text-only models (`false`), set top-level `vision_preprocessor_provider = "xxx"` to automatically invoke a visual OCR model for text extraction. |
 | `skip_tls_verify` | Boolean | When `true`, skips TLS certificate validation for self-hosted proxies or internal private gateways with self-signed certs. |
+
+### 5.1 Capability Recommendations on Refresh
+
+After clicking Refresh in the TUI `/provider` or WebUI model form, JeikCode queries capabilities only for the **currently selected Model ID**. Selecting a candidate or confirming a typed id (blur in WebUI / Enter in TUI) also triggers a query. Lookups are local and never send extra network requests for capability metadata.
+
+Recommendations are merged in this order: **vendor catalog declaration → models.dev cross-provider consensus → normalized-id match → family/name inference → unknown**. Unknown fields keep their existing defaults and are never presented as recommendations. Recommendations only prefill untouched add-model fields or appear as hints; they **never write back to configuration automatically**. When editing an existing model, only hints are shown and the saved values remain unchanged until the user confirms the save. Fields the user edited are not overwritten by later queries.
+
+### 5.2 Session-Local Request Parameters
+
+The compact context editor beside each model in the WebUI model picker and the Thinking History control below `Max` modify **current-session + current-provider-model** request parameters:
+
+- Parameters persist per session in `<id>.request.json`, survive daemon restarts, and are deleted with the session.
+- Only explicitly changed fields are stored. They **never write back to `config.toml` or model defaults**.
+- Requests and model switches resolve the sparse table into complete, non-empty effective parameters. An unset context inherits the model configuration; unset thinking history inherits the model configuration and then the existing protocol policy, resolving to `include` or `exclude`.
+- Context presets are `256K / 512K / 1M / 2M / Custom Tokens`, shared with model settings. Include/Exclude uses the same two-state control as model settings.
+- Sessions and providers are isolated. Switching back restores that model's temporary values. After a model-id change, old overrides never leak onto the new model.
+- Current-model edits reuse hot switching: immediate while idle, next model round while running, or next full turn when queuing is unavailable. Effective parameters participate in the provider fingerprint, while `provider_scope` remains protocol + endpoint + model identity; effort, window, and history changes do not change thinking-block or signature ownership.
+- `GET/PATCH /live/session_request_params` reads or updates the table. `model_config` broadcasts carry complete effective parameters; other instances synchronize display without writing back.
 
 ---
 

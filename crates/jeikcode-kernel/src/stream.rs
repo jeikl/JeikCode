@@ -29,6 +29,22 @@ impl TokenUsage {
     }
 }
 
+/// 自动大模型压缩的失败抑制分级（抑制期间放行免费工程折叠，按级别自动解锁）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionSuppressionTier {
+    /// 401/403 鉴权或权限失败：换模型 / 重登解锁。
+    Auth,
+    /// 402 / 余额与额度耗尽：换模型 / 换 Provider 或主对话成功 200 解锁。
+    CreditBlock,
+    /// 400/413 上下文超窗无解：窗口增大或历史回溯/变短解锁。
+    Size,
+    /// 400 请求格式/参数不兼容：换模型解锁。
+    Schema,
+    /// 其他确定性失败（如 404 模型不存在）：换模型解锁。
+    Other,
+}
+
 /// A streaming failure surfaced by the provider. `retryable=true` =
 /// 429/5xx/timeout (the loop MAY retry later); `false` = terminal
 /// (auth/400/bad-request). The kernel does not retry here — it only surfaces.
@@ -144,6 +160,65 @@ impl ProviderError {
             }
         }
         false
+    }
+
+    /// 将确定性上游错误归类为自动压缩抑制分级；瞬态错误（网络抖动、超时、429、5xx）返回 `None`。
+    pub fn classify_compaction_suppression(&self) -> Option<CompactionSuppressionTier> {
+        if self.retryable || self.resumable || self.http_status == Some(429) {
+            return None;
+        }
+        if self.is_context_overflow() {
+            return Some(CompactionSuppressionTier::Size);
+        }
+        let code_lower = self
+            .code
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let msg_lower = self.message.to_ascii_lowercase();
+
+        if self.http_status == Some(402)
+            || matches!(
+                code_lower.as_str(),
+                "insufficient_quota" | "billing_error" | "creditlimitexceeded" | "payment_required"
+            )
+            || msg_lower.contains("insufficient_quota")
+            || msg_lower.contains("insufficient balance")
+            || msg_lower.contains("credit balance")
+            || msg_lower.contains("quota exceeded")
+            || msg_lower.contains("billing")
+        {
+            return Some(CompactionSuppressionTier::CreditBlock);
+        }
+
+        if matches!(self.http_status, Some(401) | Some(403))
+            || matches!(
+                code_lower.as_str(),
+                "authentication_error"
+                    | "permission_error"
+                    | "permission_denied"
+                    | "api_key_invalid"
+                    | "invalid_api_key"
+                    | "authentication_expired"
+            )
+        {
+            return Some(CompactionSuppressionTier::Auth);
+        }
+
+        if self.http_status == Some(400)
+            || matches!(
+                code_lower.as_str(),
+                "invalid_request_error" | "invalid_argument" | "bad_request"
+            )
+        {
+            return Some(CompactionSuppressionTier::Schema);
+        }
+
+        if self.http_status == Some(404) || code_lower == "model_not_found" {
+            return Some(CompactionSuppressionTier::Other);
+        }
+
+        None
     }
 
     /// True iff this failure is clearly an authentication / permission / billing / missing-model

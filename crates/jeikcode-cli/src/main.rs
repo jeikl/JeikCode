@@ -2464,7 +2464,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 }
                 let _ = jeikcode::config_sync::set_last_seen_version(
                     &home,
-                    &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    &jeikcode::config_sync::current_assets_marker(),
                 );
                 return Ok(0);
             }
@@ -2914,6 +2914,10 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
             // A running session owns its resolved provider/model. Shared config
             // changes only define the default for sessions opened afterwards;
             // they must not retarget an already-open runtime.
+            jeikcode_tuix::register_cli_path_installer(jeikcode_tuix::CliPathInstaller {
+                is_on_path: jeikcode::self_cli::is_cli_on_path,
+                install_to_path: jeikcode::self_cli::install_current_cli_to_path,
+            });
             let provider_selection_mode = jeikcode_tuix::ProviderSelectionMode::Pinned;
             tracing::info!(
                 target: "jeikcode::startup",
@@ -4387,9 +4391,6 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
             println!("\nHook Configuration Files:");
             println!("─────────────────────────────────────────────");
             print_paths();
-            println!("\nDocumentation:");
-            println!("─────────────────────────────────────────────");
-            println!("  docs/hooks.md - Hook usage guide");
             println!();
             Ok(())
         }
@@ -5077,7 +5078,7 @@ async fn run_upgrade_cli(
                     }
                     let _ = jeikcode::config_sync::set_last_seen_version(
                         &home,
-                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        &jeikcode::config_sync::current_assets_marker(),
                     );
                 }
             }

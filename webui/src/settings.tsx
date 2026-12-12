@@ -24,7 +24,7 @@ export { resolveEffectiveTheme };
 export type ChatModifiedFileAction = 'preview' | 'diff';
 
 /** Which settings dialog to open from the sidebar settings menu. */
-export type SettingsSection = 'theme' | 'language' | 'model' | 'system' | 'agent_mode';
+export type SettingsSection = 'theme' | 'language' | 'model' | 'context' | 'system' | 'agent_mode';
 
 export type TParams = Record<string, string | number>;
 
@@ -238,10 +238,12 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
       .catch(() => {});
 
     const handleReload = () => {
+      const reloadVersion = selectionVersion.current;
       getConfig().then((cfg) => {
+        if (cancelled) return;
         // 语言（小地球）是全局设置：别的实例改了要立刻跟随；
-        // 本端刚点过（版本已推进）则以本地选择为准，避免慢请求回写旧值。
-        if (version === selectionVersion.current) {
+        // 仅当本次拉取期间本端又触发了新的本地切换时，才保留本端选择，避免慢请求回写旧值。
+        if (reloadVersion === selectionVersion.current) {
           const next = normalizeServerLang(cfg.language);
           if (next) setLangState(next);
         }

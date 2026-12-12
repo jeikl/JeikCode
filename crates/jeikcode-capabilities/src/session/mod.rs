@@ -34,6 +34,8 @@ mod mtime_file;
 pub mod partial;
 pub mod presentation;
 pub mod recall;
+#[cfg(feature = "provider")]
+pub mod request_params;
 pub mod rewind;
 pub mod snapshot;
 pub mod status_reminder;
@@ -45,8 +47,8 @@ pub mod user_wrap;
 pub use crate::tools::write_state::WriteStateHook;
 pub use context::SessionContextHook;
 pub use display::{
-    DisplayHook, DisplayImage, DisplayIndexRow, DisplayMeta, DisplayRecord, DisplayToolCall,
-    DISPLAY_VERSION,
+    DisplayForkCut, DisplayHook, DisplayImage, DisplayIndexRow, DisplayMeta, DisplayRecord,
+    DisplayToolCall, DISPLAY_VERSION,
 };
 pub use eval_trace::{
     default_bundles_dir_for, evaluate_session_metrics, prune_eval_storage, read_trace_records,
@@ -70,6 +72,10 @@ pub use presentation::{
     PresentationFile, PresentationRole,
 };
 pub use recall::{KeywordIndex, RecallIndex, RecallTool};
+#[cfg(feature = "provider")]
+pub use request_params::{
+    EffectiveSessionRequest, SessionRequestOverride, SessionRequestSource, SESSION_REQUEST_VERSION,
+};
 pub use rewind::{
     FileChangeSummary, RewindPoint, WorkspaceCheckpoint, WorkspaceCheckpointError,
     WorkspaceRestoreReceipt,

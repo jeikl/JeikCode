@@ -282,10 +282,20 @@ pub struct CodingParts {
     pub subagent_provider: Option<SharedReviewProvider>,
     /// 热切换兼容：与运行中 `ReadFileTool` 共享的实时视觉能力标记。
     pub(crate) supports_vision: Arc<std::sync::atomic::AtomicBool>,
+    /// 热切换兼容：与 `ReadFileTool` / `GrepTool` / `ArtifactMiddleware` 共享的模型上下文窗口。
+    pub(crate) context_window: Arc<std::sync::atomic::AtomicU32>,
     /// Hot-swap slot for the PRIMARY provider. Reused across `assemble`/respawn so
     /// the runtime can queue a provider change for the next kernel round without
     /// stopping the in-flight turn (`runtime model switch` setting).
     pub(crate) primary_provider_swap: Option<Arc<crate::provider_swap::SwappableProvider>>,
+    /// 脱环摘要调用的动态计费归属包装器（随热切换模型 `on_applied` 同步刷新模型归属）。
+    pub(crate) summary_usage_provider:
+        Option<Arc<jeikcode_capabilities::session::UsageRecordingProvider>>,
+    /// 当前会话的「上下文与压缩」6 项配置热更新共享句柄（与内核和策略共享）。
+    pub(crate) shared_compaction_config: jeikcode_kernel::message::SharedCompactionConfig,
+    /// 当前已装配的 `OverflowCompaction` 实例，供运行期切策略/切模型/盘外改历史同步清理在飞任务。
+    pub(crate) compaction_strategy:
+        Option<Arc<jeikcode_capabilities::compaction::OverflowCompaction>>,
     /// User/project CC external hooks (`$JEIKCODE_HOME/hooks.json` + `<root>/.hooks.json`).
     /// ONE instance is registered as BOTH a [`LifecycleHooks`] (already pushed into `hooks`)
     /// and a [`ToolMiddleware`](jeikcode_kernel::middleware::ToolMiddleware) (registered by
@@ -398,9 +408,9 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // Review-as-capability: code_review tool mounting removed per requirement.
     let review_provider: Option<SharedReviewProvider> = None;
 
-    // `task` subagent tool (env-gated, default ON; opt out with JEIKCODE_SUBAGENT=0). Configured fast/capable tiers use
-    // runtime-owned provider cells; missing/same-as-host tiers reuse the host slot.
-    // Child tools: read-only `explore` vs edit-capable `worker`.
+    // `task` subagent tool (opt-in with JEIKCODE_SUBAGENT=1; default unmounted).
+    // Configured fast/capable tiers use runtime-owned provider cells; missing/same-as-host
+    // tiers reuse the host slot. Child tools: read-only `explore` vs edit-capable `worker`.
     let subagent_parent_session: Arc<std::sync::OnceLock<(Arc<SessionManager>, String)>> =
         Arc::new(std::sync::OnceLock::new());
     let subagent_provider: Option<SharedReviewProvider> =
@@ -898,7 +908,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         review_provider,
         subagent_provider,
         primary_provider_swap: None,
+        summary_usage_provider: None,
+        shared_compaction_config: cfg.shared_compaction_config.clone().unwrap_or_else(|| {
+            Arc::new(std::sync::RwLock::new(cfg.compaction_config.normalized()))
+        }),
+        compaction_strategy: None,
         supports_vision: Arc::new(std::sync::atomic::AtomicBool::new(cfg.supports_vision)),
+        context_window: Arc::new(std::sync::atomic::AtomicU32::new(cfg.context_window)),
         cc_external_hooks: cc_external,
         rate_limit_source: opts.rate_limit_source,
     })
@@ -972,8 +988,15 @@ impl CodingParts {
     ) -> (
         Option<Arc<SnapshotHook>>,
         Option<Arc<jeikcode_capabilities::session::SessionTraceHook>>,
+        Option<Arc<jeikcode_capabilities::session::UsageRecordingProvider>>,
+        Option<Arc<jeikcode_capabilities::compaction::OverflowCompaction>>,
     ) {
-        (self.snapshot_hook.clone(), self.trace_hook.clone())
+        (
+            self.snapshot_hook.clone(),
+            self.trace_hook.clone(),
+            self.summary_usage_provider.clone(),
+            self.compaction_strategy.clone(),
+        )
     }
 
     /// The host-owned CodingPlan quota source, if any. Used at `/goal` start to
@@ -1364,9 +1387,13 @@ pub fn assemble(
     parts
         .supports_vision
         .store(cfg.supports_vision, std::sync::atomic::Ordering::Release);
+    parts
+        .context_window
+        .store(cfg.context_window, std::sync::atomic::Ordering::Release);
     parts.registry.register(Arc::new(
         ReadFileTool::new(cfg.supports_vision)
-            .with_shared_vision(Arc::clone(&parts.supports_vision)),
+            .with_shared_vision(Arc::clone(&parts.supports_vision))
+            .with_shared_context_window(Arc::clone(&parts.context_window)),
     ));
 
     // Runtime model switch: the primary provider lives in a stable hot-swap slot.
@@ -1420,7 +1447,10 @@ pub fn assemble(
     // on_model_response), so without this their token spend is invisible. The host loop's
     // PRIMARY provider stays bare below: the TelemetryHook already meters it, and wrapping
     // it too would double-count. `None` ⇒ telemetry off ⇒ the bare provider (zero overhead).
-    let out_of_loop_provider: Arc<dyn LlmProvider> = match &parts.session {
+    let (out_of_loop_provider, summary_usage_handle): (
+        Arc<dyn LlmProvider>,
+        Option<Arc<jeikcode_capabilities::session::UsageRecordingProvider>>,
+    ) = match &parts.session {
         Some(session) => {
             let mut recorder = jeikcode_capabilities::session::DetachedUsageRecorder::new(
                 session.manager.clone(),
@@ -1432,13 +1462,16 @@ pub fn assemble(
             if let Some(status) = parts.snapshot_persistence_status() {
                 recorder = recorder.with_persistence_status(status);
             }
-            Arc::new(jeikcode_capabilities::session::UsageRecordingProvider::new(
-                provider.clone(),
-                recorder,
-            ))
+            let usage_provider =
+                Arc::new(jeikcode_capabilities::session::UsageRecordingProvider::new(
+                    provider.clone(),
+                    recorder,
+                ));
+            (usage_provider.clone(), Some(usage_provider))
         }
-        None => provider.clone(),
+        None => (provider.clone(), None),
     };
+    parts.summary_usage_provider = summary_usage_handle;
     let metered_provider: Arc<dyn LlmProvider> = match &cfg.telemetry {
         Some(tel) => Arc::new(crate::telemetry::MeteredProvider::new(
             out_of_loop_provider.clone(),
@@ -1515,7 +1548,13 @@ pub fn assemble(
     parts.registry.register(Arc::new(
         ReadFileTool::new(cfg.supports_vision)
             .with_shared_vision(Arc::clone(&parts.supports_vision))
+            .with_shared_context_window(Arc::clone(&parts.context_window))
             .with_optional_artifact_store(artifact_store.clone()),
+    ));
+    parts.registry.register(Arc::new(
+        jeikcode_capabilities::tools::GrepTool::new()
+            .with_optional_artifact_store(artifact_store.clone())
+            .with_shared_context_window(Arc::clone(&parts.context_window)),
     ));
 
     // Must pass cfg.working_dir: the live/WebUI path never std::env::set_current_dir,
@@ -1660,9 +1699,17 @@ pub fn assemble(
                         jeikcode_capabilities::tools::output_artifact::ArtifactStore::new(dir),
                     ));
                 }
+                if let Ok(pre_path) = binding.manager.precompact_path(&binding.id) {
+                    strategy = strategy.with_precompute_path(pre_path);
+                }
+                strategy = strategy.with_session_id(&binding.id);
             }
-            Arc::new(strategy)
+            strategy = strategy.with_compaction_config(Arc::clone(&parts.shared_compaction_config));
+            let strategy = Arc::new(strategy);
+            parts.compaction_strategy = Some(Arc::clone(&strategy));
+            strategy
         })
+        .compaction_config(Arc::clone(&parts.shared_compaction_config))
         .timeouts(cfg.timeouts)
         .first_token_timeout_retries(cfg.first_token_timeout_retries)
         .max_continuations(cfg.max_continuations)
@@ -1779,30 +1826,20 @@ pub fn assemble(
     // Artifact spill middleware: intercepts oversized tool results and saves them to disk so
     // the conversation only carries a preview + handle. Only wired when a session is present
     // (no session = no on-disk store; the fetch_output tool is not registered either).
-    // Compression thresholds: `cfg.tool_output_max_bytes` (env
-    // `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` wins over `[tools.tool_output]
-    // max_bytes`) for general tools — `None` → built-in default (64 KiB),
-    // `Some(0)` disables compression; `cfg.tool_output_terminal_max_bytes` (env
-    // `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` wins over
-    // `terminal_max_bytes`) is the earlier line for terminal tools — `None` →
-    // built-in default (24 KiB), `Some(0)` drops the terminal early line.
+    // Compression thresholds: `None` → window-adaptive 4-tier defaults (`16/24/32/40 KiB`
+    // P0.2 工具出口预算：`general_fold_bytes` 按窗口连续缩放（16~42 KiB），`bash`/`grep` 保留旧版
+    // `16/20 KiB` 双档；`Shared` 窗口句柄确保运行期热切模型立即生效，仅保留 env 显式覆盖优先。
     if let Some(store) = artifact_store {
-        let threshold = cfg
-            .tool_output_max_bytes
-            .unwrap_or(jeikcode_capabilities::tools::THRESHOLD_BYTES);
-        let terminal_threshold = cfg
-            .tool_output_terminal_max_bytes
-            .unwrap_or(jeikcode_capabilities::tools::TERMINAL_THRESHOLD_BYTES);
-        // Config-driven no-fold whitelist (`[tools.tool_output] no_fold_tools`):
-        // listed tool names skip compression entirely, like the intrinsic
-        // `never_truncate_result()` contract (repo_map / code_explore).
-        let no_fold = cfg.tool_output_no_fold_tools.clone();
-        builder = builder.middleware(Arc::new(
-            ArtifactMiddleware::new(store)
-                .with_threshold_bytes(threshold)
-                .with_terminal_threshold_bytes(terminal_threshold)
-                .with_no_fold_tools(no_fold),
-        ));
+        let mut mw = ArtifactMiddleware::new(store)
+            .with_shared_context_window(Arc::clone(&parts.context_window))
+            .with_no_fold_tools(cfg.tool_output_no_fold_tools.clone());
+        if let Some(threshold) = cfg.tool_output_max_bytes {
+            mw = mw.with_threshold_bytes(threshold);
+        }
+        if let Some(terminal_threshold) = cfg.tool_output_terminal_max_bytes {
+            mw = mw.with_terminal_threshold_bytes(terminal_threshold);
+        }
+        builder = builder.middleware(Arc::new(mw));
     }
     // After artifact folding so a wander reminder is not trimmed off a large
     // grep/glob/read_file payload. Per-session meter lives on this shared handle.
@@ -2016,17 +2053,16 @@ fn check_snapshot_version(snap: &SessionSnapshot) -> io::Result<()> {
     Ok(())
 }
 
-/// env `JEIKCODE_SUBAGENT` gate: default ON; only `0`/`false`/`off` (case-insensitive)
-/// disables — unset or any other value = on. (Now matches `JEIKCODE_TODO` /
-/// `JEIKCODE_MEMORY_TOOL`; opt out with `JEIKCODE_SUBAGENT=0`.)
+/// env `JEIKCODE_SUBAGENT` gate: default OFF while subagents are experimental.
+/// Only `1`/`true`/`yes`/`on` (case-insensitive) mounts the tool; unset, empty,
+/// unrecognized, and explicit false values leave it unavailable to the model.
 pub fn subagent_enabled_from_env(var: Option<&str>) -> bool {
-    match var {
-        None => true,
-        Some(v) => !matches!(
+    var.is_some_and(|v| {
+        matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off"
-        ),
-    }
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// Resolve the live `task` subagent knobs. The legacy `timeout_secs` field is deliberately
@@ -2125,6 +2161,7 @@ pub async fn reconcile_forked_snapshot_for_workspace(
     let mut convo = jeikcode_kernel::message::Conversation {
         messages: std::mem::take(&mut snapshot.messages),
         cache_epoch: snapshot.cache_epoch,
+        compaction_baseline_tokens: snapshot.compaction_baseline_tokens,
     };
 
     let has_dialogue_history = convo
@@ -2267,6 +2304,17 @@ mod tests {
 
     struct TestMcpTool;
 
+    struct SubagentEnvGuard(Option<std::ffi::OsString>);
+
+    impl Drop for SubagentEnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("JEIKCODE_SUBAGENT", value),
+                None => std::env::remove_var("JEIKCODE_SUBAGENT"),
+            }
+        }
+    }
+
     #[async_trait::async_trait]
     impl jeikcode_kernel::tool::Tool for TestMcpTool {
         fn name(&self) -> &str {
@@ -2298,13 +2346,15 @@ mod tests {
     #[test]
     fn subagent_env_gate() {
         use super::subagent_enabled_from_env as g;
-        // Default ON: unset or any non-opt-out value enables.
-        assert!(g(None));
-        assert!(g(Some("")));
+        // Default OFF: only an explicit opt-in mounts the experimental tool.
+        assert!(!g(None));
+        assert!(!g(Some("")));
+        assert!(!g(Some("unexpected")));
         assert!(g(Some("1")));
         assert!(g(Some("true")));
         assert!(g(Some("yes")));
-        // Only the explicit opt-out values disable.
+        assert!(g(Some("on")));
+        assert!(g(Some(" TRUE ")));
         assert!(!g(Some("0")));
         assert!(!g(Some("false")));
         assert!(!g(Some("off")));
@@ -3376,14 +3426,45 @@ mod tests {
         );
     }
 
+    /// Default sessions must not advertise the experimental `task` tool; an explicit
+    /// env opt-in preserves the full dispatch path for stability testing.
+    #[tokio::test]
+    #[serial_test::serial(jeikcode_home)]
+    #[serial_test::serial(jeikcode_subagent_env)]
+    async fn task_tool_is_opt_in_at_the_mount_boundary() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let _env = SubagentEnvGuard(std::env::var_os("JEIKCODE_SUBAGENT"));
+        let proj = tempfile::tempdir().unwrap();
+        let cfg = CodingAgentConfig::new("k", "http://localhost", "m", proj.path());
+
+        std::env::remove_var("JEIKCODE_SUBAGENT");
+        let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
+        assert!(!parts.tool_names.contains(&"task".to_string()));
+        assert!(parts.subagent_provider.is_none());
+        let mounted = parts.mount();
+        assert!(mounted.get("task").is_none());
+        assert!(mounted.defs().iter().all(|def| def.name != "task"));
+
+        std::env::set_var("JEIKCODE_SUBAGENT", "1");
+        let mut opted_in = prepare(&cfg, io_free_opts()).await.unwrap();
+        assert!(opted_in.tool_names.contains(&"task".to_string()));
+        assert!(opted_in.subagent_provider.is_some());
+        let mounted = opted_in.mount();
+        assert!(mounted.get("task").is_some());
+        assert!(mounted.defs().iter().any(|def| def.name == "task"));
+    }
+
     /// Ensure subagent registries mount `code_explore` in explore and worker profiles.
     #[tokio::test]
     #[serial_test::serial(jeikcode_home)]
+    #[serial_test::serial(jeikcode_subagent_env)]
     async fn subagent_registry_mounts_code_explore() {
         let home = tempfile::tempdir().unwrap();
         // 线程级 home 覆盖（不再全局写 env）；并行测试互不干扰，且满足“解析一次”契约。
         let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
-        std::env::remove_var("JEIKCODE_SUBAGENT");
+        let _env = SubagentEnvGuard(std::env::var_os("JEIKCODE_SUBAGENT"));
+        std::env::set_var("JEIKCODE_SUBAGENT", "1");
 
         let proj = tempfile::tempdir().unwrap();
         let cfg = CodingAgentConfig::new("k", "http://localhost", "m", proj.path());
@@ -3419,8 +3500,9 @@ mod tests {
         assert!(defs.contains(&"grep"), "explore subagent must have grep");
         assert!(defs.contains(&"glob"), "explore subagent must have glob");
 
-        // Mounted tools carry the REAL schema: the two visibility switches must
-        // reach subagents, otherwise they cannot search logs/sensitive paths.
+        // Mounted tools carry the REAL streamlined schema (glob 4 params, grep 8 params):
+        // `include_ignored` reaches subagents, while removed `include_sensitive` and
+        // `include_logs` stay absent from the advertised schema.
         for name in ["grep", "glob"] {
             let def = explore_defs
                 .iter()
@@ -3432,20 +3514,19 @@ mod tests {
                 "{name} must expose include_ignored to subagents"
             );
             assert!(
-                props.get("include_sensitive").is_some(),
-                "{name} must expose include_sensitive to subagents"
+                props.get("include_sensitive").is_none(),
+                "{name} schema must not re-expose removed include_sensitive"
             );
-            if name == "grep" {
-                assert!(
-                    props.get("include_logs").is_some(),
-                    "grep must expose include_logs to subagents"
-                );
-            } else {
-                assert!(
-                    props.get("include_logs").is_none(),
-                    "glob must not expose grep-only include_logs"
-                );
-            }
+            assert!(
+                props.get("include_logs").is_none(),
+                "{name} schema must not expose merged include_logs"
+            );
+            let expected_len = if name == "grep" { 8 } else { 4 };
+            assert_eq!(
+                props.as_object().map(|m| m.len()),
+                Some(expected_len),
+                "{name} must expose streamlined parameter count"
+            );
         }
 
         let worker = child_reg.mount(&[

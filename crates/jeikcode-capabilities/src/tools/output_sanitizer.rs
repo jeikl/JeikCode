@@ -525,27 +525,58 @@ Prefer keyword match over sequential reading to quickly retrieve target details.
                 .lines()
                 .filter(|l| is_compiler_warning_start(l))
                 .count();
+            let pre_compiling = pre_error
+                .lines()
+                .filter(|l| is_compilation_progress(l))
+                .count();
+            let pre_passed_tests = pre_error.lines().filter(|l| is_passed_test_line(l)).count();
 
-            if pre_warnings >= 3 {
+            if pre_warnings >= 3 || pre_compiling >= 4 || pre_passed_tests >= 10 {
                 let mut condensed_pre = String::new();
+                let mut in_warning_block = false;
                 for line in pre_error.lines() {
-                    if is_compilation_progress(line) || is_compiler_warning_start(line) {
+                    if is_transient_connection_noise(line)
+                        || is_compilation_progress(line)
+                        || is_passed_test_line(line)
+                    {
+                        in_warning_block = false;
+                        continue;
+                    }
+                    if is_compiler_warning_start(line) {
+                        in_warning_block = true;
                         continue;
                     }
                     let trimmed = line.trim_start();
-                    if trimmed.starts_with("-->")
-                        || trimmed.starts_with("=")
-                        || trimmed.starts_with("|")
+                    if in_warning_block
+                        && (trimmed.starts_with("-->")
+                            || trimmed.starts_with('=')
+                            || trimmed.starts_with('|')
+                            || trimmed.starts_with("at ")
+                            || trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            || trimmed.is_empty())
                     {
                         continue;
                     }
+                    in_warning_block = false;
                     condensed_pre.push_str(line);
                     condensed_pre.push('\n');
                 }
 
+                let mut summary_parts = Vec::new();
+                if pre_compiling > 0 {
+                    summary_parts.push(format!("{pre_compiling} build steps"));
+                }
+                if pre_warnings > 0 {
+                    summary_parts.push(format!("{pre_warnings} compiler warnings"));
+                }
+                if pre_passed_tests > 0 {
+                    summary_parts.push(format!("{pre_passed_tests} passed tests"));
+                }
+
                 let mut out = String::with_capacity(content.len());
                 out.push_str(&format!(
-                    "⚠ [{pre_warnings} compiler warnings omitted before first failure.{id_hint}]\n\n"
+                    "⚠ [{} omitted before first failure.{id_hint}]\n\n",
+                    summary_parts.join(", ")
                 ));
                 out.push_str(condensed_pre.trim());
                 if !condensed_pre.trim().is_empty() {
@@ -559,6 +590,31 @@ Prefer keyword match over sequential reading to quickly retrieve target details.
     }
 
     None
+}
+
+/// 识别失败前刷屏的已通过测试用例行（覆盖 Cargo / Go / pytest / Jest / Vitest / Gradle / Maven）。
+fn is_passed_test_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    // Cargo: `test foo::bar ... ok`
+    if t.starts_with("test ") && t.ends_with("... ok") {
+        return true;
+    }
+    // Go: `--- PASS: TestFoo (0.00s)` / `ok  \tpkg\t0.1s`
+    if t.starts_with("--- PASS:") || t.starts_with("=== RUN ") {
+        return true;
+    }
+    // pytest: `tests/test_x.py::test_y PASSED`
+    if t.ends_with(" PASSED") || t.contains(" PASSED [") {
+        return true;
+    }
+    // Jest / Vitest / Mocha: `✓ should ...` / `PASS src/...`
+    if t.starts_with("✓ ") || t.starts_with("✔ ") || t.starts_with("PASS ") {
+        return true;
+    }
+    false
 }
 
 /// Streamline tool output in an append-only, prompt-cache friendly manner.
@@ -710,5 +766,38 @@ mod tests {
         assert!(sanitized.contains("compiler warnings omitted before first failure"));
         assert!(sanitized.contains("src/native/engine.c:88:14: syntax issue"));
         assert!(!sanitized.contains("Permanently added"));
+    }
+
+    #[test]
+    fn f6_failure_path_folds_pre_error_compiling_and_passed_tests_keeping_error_verbatim() {
+        let mut raw = String::new();
+        for i in 0..6 {
+            raw.push_str(&format!("   Compiling crate_{i} v0.1.0\n"));
+        }
+        for i in 0..15 {
+            raw.push_str(&format!("test suite::case_{i} ... ok\n"));
+        }
+        raw.push_str("error[E0308]: mismatched types\n");
+        raw.push_str("  --> src/lib.rs:42:9\n");
+        raw.push_str("   | expected `u32`, found `String`\n");
+        raw.push_str("[exit code 101]\n");
+
+        let sanitized = sanitize_build_output(&raw, true, Some("art-fail"))
+            .expect("failure with pre-error compiling & passed tests must sanitize");
+        assert!(sanitized.contains("6 build steps"), "{sanitized}");
+        assert!(sanitized.contains("15 passed tests"), "{sanitized}");
+        assert!(!sanitized.contains("Compiling crate_0"), "{sanitized}");
+        assert!(
+            !sanitized.contains("test suite::case_0 ... ok"),
+            "{sanitized}"
+        );
+        assert!(
+            sanitized.contains("error[E0308]: mismatched types"),
+            "{sanitized}"
+        );
+        assert!(
+            sanitized.contains("expected `u32`, found `String`"),
+            "{sanitized}"
+        );
     }
 }

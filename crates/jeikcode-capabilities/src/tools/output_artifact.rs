@@ -9,6 +9,7 @@ use flate2::Compression;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// 16 lowercase hex chars of sha256 — deterministic content id (dedup + cache-safe).
@@ -85,6 +86,19 @@ impl ArtifactStore {
         }
         std::fs::create_dir_all(&self.dir)?;
         std::fs::write(self.dir.join(format!("{id}.pin")), b"")
+    }
+
+    /// 解除归档的 `.pin` 保护标记（供作废或覆盖预压缩暂存时释放磁盘配额）。
+    pub fn unpin(&self, id: &str) -> std::io::Result<()> {
+        if !is_valid_id(id) {
+            return Ok(());
+        }
+        let path = self.dir.join(format!("{id}.pin"));
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn get(&self, id: &str, offset: usize, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
@@ -197,17 +211,79 @@ fn touch_mtime(path: &std::path::Path) {
 /// 65 KiB and opts out via `never_truncate_result()`, so a default page is not
 /// folded into fetch_output. Configurable per instance via
 /// [`ArtifactMiddleware::with_threshold_bytes`]; `0` disables compression.
-pub const THRESHOLD_BYTES: usize = 32 * 1024;
-/// Fallback for the terminal (shell) early line: console streams are the
-/// noisiest class, so they compress sooner. The shipped config default is
-/// `[tools.tool_output] terminal_max_bytes` (24 KiB); the effective line is
-/// `min(max_bytes, terminal_max_bytes)` so lowering either tightens the class.
-pub const TERMINAL_THRESHOLD_BYTES: usize = 24 * 1024;
-/// Threshold for external MCP tools — provides dedicated guardrails to protect context windows.
-pub const MCP_THRESHOLD_BYTES: usize = 32 * 1024;
-/// Uniform preview kept from each end of a compressed result (bytes).
-const PREVIEW_HEAD_BYTES: usize = 1500;
-const PREVIEW_TAIL_BYTES: usize = 2200;
+/// 基于模型有效输入预算的连续自适应输出预算：
+/// - `general_fold_bytes` 与 `read`（`< 256K`）随窗口连续平滑缩放；
+/// - `terminal_fold_bytes`（`bash`）与 `grep_inline_bytes` 保留旧版 `16 / 20 KiB` 规则；
+/// - `read` 在 `256K` 及以上封顶保持 `900 行 / 50 KiB`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaptiveToolOutputBudgets {
+    /// L0 通用工具（含 `web_fetch`、`mcp__*` 等）单次直通/折叠门槛（字节，16 ~ 42 KiB）。
+    pub general_fold_bytes: usize,
+    /// 终端（`bash`）直通/折叠门槛（字节，保留旧版 `<=64K: 16 KiB`, `>64K: 20 KiB`）。
+    pub terminal_fold_bytes: usize,
+    /// `grep` 目录 `content` 模式直通门槛（字节，保留旧版 `<=64K: 16 KiB`, `>64K: 20 KiB`）。
+    pub grep_inline_bytes: usize,
+    /// `read` 本地源码默认单页行数上限（`< 256K`: 500~850 行；`>= 256K`: 900 行）。
+    pub read_line_limit: usize,
+    /// `read` 本地源码单页字节上限（`< 256K`: 28~46 KiB；`>= 256K`: 50 KiB）。
+    pub read_byte_budget: usize,
+}
+
+#[inline]
+fn round_even_kib(kib: f64) -> usize {
+    (((kib / 2.0).round() as isize).max(0) as usize) * 2
+}
+
+#[inline]
+fn round_to_50(lines: f64) -> usize {
+    (((lines / 50.0).round() as isize).max(0) as usize) * 50
+}
+
+/// 以 `256K`（扣 20K 输出预留后有效预算 `W = 236_000`）为基准锚点连续计算工具输出预算：
+/// - `context_window == 0` 未知窗口回退至 `256K` 默认基准；
+/// - `bash` 与 `grep` 保持旧版双档（`0 < win <= 64K` 为 `16 KiB`，其余 `20 KiB`）；
+/// - 通用 L0 按 `(W / 236_000)^0.35` 缩放在 `[16, 42] KiB`；
+/// - `read` 按 `min(1, (W / 236_000)^0.28)` 缩放在 `[500, 900]` 行 / `[28, 50] KiB`。
+pub fn adaptive_tool_output_budgets(context_window: u32) -> AdaptiveToolOutputBudgets {
+    const ANCHOR_EFFECTIVE_BUDGET: f64 = 236_000.0;
+    let effective_budget = if context_window == 0 {
+        ANCHOR_EFFECTIVE_BUDGET
+    } else {
+        let reserve = 20_000u32.min(context_window / 4);
+        (context_window.saturating_sub(reserve)) as f64
+    };
+    let ratio = (effective_budget / ANCHOR_EFFECTIVE_BUDGET).max(0.0);
+    let l0_scale = ratio.powf(0.35);
+    let read_scale = ratio.powf(0.28).min(1.0);
+
+    let general_fold_bytes = round_even_kib(26.0 * l0_scale).clamp(16, 42) * 1024;
+    let legacy_tight = if context_window > 0 && context_window <= 64_000 {
+        16 * 1024
+    } else {
+        20 * 1024
+    };
+    let read_line_limit = round_to_50(900.0 * read_scale).clamp(500, 900);
+    let read_byte_budget = round_even_kib(50.0 * read_scale).clamp(28, 50) * 1024;
+
+    AdaptiveToolOutputBudgets {
+        general_fold_bytes,
+        terminal_fold_bytes: legacy_tight,
+        grep_inline_bytes: legacy_tight,
+        read_line_limit,
+        read_byte_budget,
+    }
+}
+
+/// 通用工具默认折叠门槛（对应未知/`256K` 默认锚点）。
+pub const THRESHOLD_BYTES: usize = 26 * 1024;
+/// 终端工具默认折叠门槛（20 KiB，小窗 `<= 64K` 为 16 KiB）。
+pub const TERMINAL_THRESHOLD_BYTES: usize = 20 * 1024;
+/// MCP 工具默认折叠门槛（与通用工具自适应锚点对齐）。
+pub const MCP_THRESHOLD_BYTES: usize = 26 * 1024;
+/// 折叠后保留的头尾预览字节数：成功态 头 2 KiB + 尾 4 KiB；失败态 头 2 KiB + 尾 6 KiB（完整保堆栈）。
+const PREVIEW_HEAD_BYTES: usize = 2 * 1024;
+const PREVIEW_TAIL_BYTES: usize = 4 * 1024;
+const PREVIEW_TAIL_ERROR_BYTES: usize = 6 * 1024;
 /// Stable marker substring embedded in a conversation-visible result when the complete
 /// tool output was replaced by an artifact-backed preview.
 pub const ARTIFACT_TRUNCATION_MARKER_PREFIX: &str = "section of output folded";
@@ -259,6 +335,12 @@ pub struct ArtifactMiddleware {
     terminal_threshold_bytes: usize,
     /// Threshold for MCP tool outputs. Defaults to [`MCP_THRESHOLD_BYTES`].
     mcp_threshold_bytes: usize,
+    /// 可选共享模型上下文窗口句柄；运行中热切换模型时实时生效（未设置显式覆盖的维度）。
+    shared_context_window: Option<Arc<AtomicU32>>,
+    /// 显式阈值覆盖（env / 测试注入），一旦设置优先于 `shared_context_window`。
+    threshold_override: Option<usize>,
+    terminal_threshold_override: Option<usize>,
+    mcp_threshold_override: Option<usize>,
     /// Tool names whose output must reach the model verbatim (never
     /// compressed), configured via `[tools.tool_output] no_fold_tools`.
     /// Batch-friendly: every listed tool name opts out of compression, on top
@@ -273,14 +355,35 @@ impl ArtifactMiddleware {
             threshold_bytes: THRESHOLD_BYTES,
             terminal_threshold_bytes: TERMINAL_THRESHOLD_BYTES,
             mcp_threshold_bytes: MCP_THRESHOLD_BYTES,
+            shared_context_window: None,
+            threshold_override: None,
+            terminal_threshold_override: None,
+            mcp_threshold_override: None,
             no_fold_tools: std::collections::HashSet::new(),
         }
+    }
+
+    /// 按模型配置窗口一次性应用自适应阈值（后续可再叠加显式覆盖）。
+    pub fn with_context_window(mut self, context_window: u32) -> Self {
+        let budgets = adaptive_tool_output_budgets(context_window);
+        self.threshold_bytes = budgets.general_fold_bytes;
+        self.terminal_threshold_bytes = budgets.terminal_fold_bytes;
+        self.mcp_threshold_bytes = budgets.general_fold_bytes;
+        self
+    }
+
+    /// 绑定由 runtime 共享的模型上下文窗口，在未配置显式 env 覆盖时实时响应运行期模型切换。
+    pub fn with_shared_context_window(mut self, context_window: Arc<AtomicU32>) -> Self {
+        let cur = context_window.load(Ordering::Acquire);
+        self.shared_context_window = Some(context_window);
+        self.with_context_window(cur)
     }
 
     /// Override the compression threshold for this instance (bytes). `0`
     /// disables compression — every result passes through verbatim.
     pub fn with_threshold_bytes(mut self, bytes: usize) -> Self {
         self.threshold_bytes = bytes;
+        self.threshold_override = Some(bytes);
         self
     }
 
@@ -288,6 +391,7 @@ impl ArtifactMiddleware {
     /// the early line — terminal tools then follow the general threshold.
     pub fn with_terminal_threshold_bytes(mut self, bytes: usize) -> Self {
         self.terminal_threshold_bytes = bytes;
+        self.terminal_threshold_override = Some(bytes);
         self
     }
 
@@ -295,7 +399,28 @@ impl ArtifactMiddleware {
     /// the early line — MCP tools then follow the general threshold.
     pub fn with_mcp_threshold_bytes(mut self, bytes: usize) -> Self {
         self.mcp_threshold_bytes = bytes;
+        self.mcp_threshold_override = Some(bytes);
         self
+    }
+
+    fn effective_thresholds(&self) -> (usize, usize, usize) {
+        if let Some(shared) = &self.shared_context_window {
+            let budgets = adaptive_tool_output_budgets(shared.load(Ordering::Acquire));
+            (
+                self.threshold_override
+                    .unwrap_or(budgets.general_fold_bytes),
+                self.terminal_threshold_override
+                    .unwrap_or(budgets.terminal_fold_bytes),
+                self.mcp_threshold_override
+                    .unwrap_or(budgets.general_fold_bytes),
+            )
+        } else {
+            (
+                self.threshold_bytes,
+                self.terminal_threshold_bytes,
+                self.mcp_threshold_bytes,
+            )
+        }
     }
 
     /// Batch-register tool names that are exempt from folding (config-driven
@@ -308,6 +433,74 @@ impl ArtifactMiddleware {
             .collect();
         self
     }
+
+    /// 将单条超限内容懒落盘写入 `ArtifactStore` 并替换为头尾预览 + `artifact://` 句柄。
+    fn fold_content_with_preview(
+        &self,
+        content: &str,
+        raw_for_store: &str,
+        existing_artifact_id: Option<String>,
+        is_failure: bool,
+        batch_reason: Option<&str>,
+    ) -> String {
+        let tail_budget = if is_failure {
+            PREVIEW_TAIL_ERROR_BYTES
+        } else {
+            PREVIEW_TAIL_BYTES
+        };
+        let head_end = head_boundary(content, PREVIEW_HEAD_BYTES);
+        let tail_begin = tail_start(content, tail_budget);
+        let head = &content[..head_end];
+        let tail = &content[tail_begin..];
+        let elided_content = if tail_begin >= head_end {
+            &content[head_end..tail_begin]
+        } else {
+            ""
+        };
+        let elided_lines = elided_content.lines().count();
+        let reason_prefix = batch_reason.map(|r| format!("{r}: ")).unwrap_or_default();
+
+        if (raw_for_store.len() as u64) > GLOBAL_MAX_CAPACITY {
+            let position_desc = if !head.is_empty() && !tail.is_empty() {
+                format!(
+                    "{reason_prefix}Middle section of output folded ({elided_lines} lines elided)"
+                )
+            } else {
+                format!("{reason_prefix}Subsequent section of output folded ({elided_lines} lines truncated)")
+            };
+            let marker = format!(
+                "\n\n[{position_desc}. Full output unavailable (exceeds {GLOBAL_MAX_CAPACITY}-byte artifact ceiling).]\n\n"
+            );
+            return format!("{head}{marker}{tail}");
+        }
+
+        let artifact_id =
+            existing_artifact_id.or_else(|| self.store.put(raw_for_store.as_bytes()).ok());
+        let marker = match artifact_id {
+            Some(id) => {
+                let position_desc = if !head.is_empty() && !tail.is_empty() {
+                    format!("{reason_prefix}Middle section of output folded ({elided_lines} lines elided)")
+                } else {
+                    format!("{reason_prefix}Subsequent section of output folded ({elided_lines} lines truncated)")
+                };
+                format!(
+                    "\n\n[{position_desc}, saved as artifact {id}. \
+If current information is insufficient to resolve the issue, \
+call `read(path=\"artifact://{id}\", keyword=\"<keyword>\")` or `read(path=\"artifact://{id}\", offset=1, limit=250)` to inspect more. \
+Prefer keyword match over sequential reading to quickly retrieve target details.]\n\n"
+                )
+            }
+            None => {
+                let position_desc = if !head.is_empty() && !tail.is_empty() {
+                    format!("{reason_prefix}Middle section of output folded ({elided_lines} lines elided)")
+                } else {
+                    format!("{reason_prefix}Subsequent section of output folded ({elided_lines} lines truncated)")
+                };
+                format!("\n\n[{position_desc}. Full output unavailable (could not be saved).]\n\n")
+            }
+        };
+        format!("{head}{marker}{tail}")
+    }
 }
 
 #[async_trait::async_trait]
@@ -318,15 +511,14 @@ impl jeikcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
         tool: Option<&dyn jeikcode_kernel::tool::Tool>,
     ) -> jeikcode_kernel::middleware::AfterOutcome {
         let total = result.content.len();
+        let (general_threshold, terminal_threshold, mcp_threshold) = self.effective_thresholds();
         // Exempt from compression entirely:
         // 1. the tool declares its result must reach the model verbatim
         //    (intrinsic contract, e.g. code_explore / read_file), OR
         // 2. the tool is in the config-driven whitelist (`no_fold_tools`), OR
-        // 3. threshold_bytes == 0 (compression disabled for this instance).
+        // 3. general_threshold == 0 (compression disabled for this instance).
         let in_whitelist = tool.is_some_and(|t| self.no_fold_tools.contains(t.name()));
-        if tool.is_some_and(|t| t.never_truncate_result())
-            || in_whitelist
-            || self.threshold_bytes == 0
+        if tool.is_some_and(|t| t.never_truncate_result()) || in_whitelist || general_threshold == 0
         {
             crate::call_signals::record_result_size(&result.call_id, total, false);
             return jeikcode_kernel::middleware::AfterOutcome::Proceed;
@@ -339,35 +531,46 @@ impl jeikcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
         // model may call `bash`, the registry resolves `run_command`; both
         // classify as terminal (`is_shell_tool_name`).
         let threshold = match tool.map(|t| t.name()) {
-            Some(name) if crate::is_shell_tool_name(name) && self.terminal_threshold_bytes > 0 => {
-                self.threshold_bytes.min(self.terminal_threshold_bytes)
+            Some(name) if crate::is_shell_tool_name(name) && terminal_threshold > 0 => {
+                general_threshold.min(terminal_threshold)
             }
-            Some(name) if name.starts_with("mcp__") && self.mcp_threshold_bytes > 0 => {
-                self.threshold_bytes.min(self.mcp_threshold_bytes)
+            Some(name) if name.starts_with("mcp__") && mcp_threshold > 0 => {
+                general_threshold.min(mcp_threshold)
             }
-            _ => self.threshold_bytes,
+            _ => general_threshold,
         };
 
         let is_failure = is_failure_outcome(result);
 
-        // Pre-spill original content to the artifact store so the marker can
-        // reference the exact artifact ID and guarantee 100% lossless recall.
-        let artifact_id = if total > 1024 && (total as u64) <= GLOBAL_MAX_CAPACITY {
-            self.store.put(result.content.as_bytes()).ok()
+        // F7 懒落盘修复：先无副作用试探语义去噪；仅当去噪确实缩减了输出或结果超限需要折叠时，
+        // 才把原始完整内容写入 `ArtifactStore`（减少 80%+ 短输出无效磁盘 I/O，同时保持 100% 无损回读）。
+        let streamlined_probe =
+            super::output_sanitizer::streamline_tool_output(&result.content, is_failure, None);
+        let streamlined_shrank = streamlined_probe.len() < result.content.len();
+        let needs_fold = streamlined_probe.len() > threshold;
+        if !streamlined_shrank && !needs_fold {
+            crate::call_signals::record_result_size(&result.call_id, total, false);
+            return jeikcode_kernel::middleware::AfterOutcome::Proceed;
+        }
+
+        let raw_original = result.content.clone();
+        let artifact_id = if (total as u64) <= GLOBAL_MAX_CAPACITY {
+            self.store.put(raw_original.as_bytes()).ok()
         } else {
             None
         };
 
-        // 1. Semantic streamlining: fold giant assertion diffs & compile warnings.
-        let streamlined = super::output_sanitizer::streamline_tool_output(
-            &result.content,
-            is_failure,
-            artifact_id.as_deref(),
-        );
-
-        let streamlined_shrank = streamlined.len() < result.content.len();
         if streamlined_shrank {
-            result.content = streamlined;
+            let streamlined_with_id = super::output_sanitizer::streamline_tool_output(
+                &raw_original,
+                is_failure,
+                artifact_id.as_deref(),
+            );
+            if streamlined_with_id.len() < raw_original.len() {
+                result.content = streamlined_with_id;
+            } else {
+                result.content = streamlined_probe;
+            }
         }
 
         let new_total = result.content.len();
@@ -376,60 +579,13 @@ impl jeikcode_kernel::middleware::ToolMiddleware for ArtifactMiddleware {
             return jeikcode_kernel::middleware::AfterOutcome::Proceed;
         }
 
-        // Unified preview: first 1500 + last 2200 bytes with the retrieval
-        // handle. ONE shape for every class (terminal or not, success or
-        // failure) — callers only vary the threshold.
-        let head_end = head_boundary(&result.content, PREVIEW_HEAD_BYTES);
-        let tail_begin = tail_start(&result.content, PREVIEW_TAIL_BYTES);
-        let head = &result.content[..head_end];
-        let tail = &result.content[tail_begin..];
-
-        let elided_content = if tail_begin >= head_end {
-            &result.content[head_end..tail_begin]
-        } else {
-            ""
-        };
-        let elided_lines = elided_content.lines().count();
-
-        if (new_total as u64) > GLOBAL_MAX_CAPACITY {
-            // Runaway process exceeding entire 7GB global ceiling: inline-truncate only.
-            let position_desc = if !head.is_empty() && !tail.is_empty() {
-                format!("Middle section of output folded ({elided_lines} lines elided)")
-            } else {
-                format!("Subsequent section of output folded ({elided_lines} lines truncated)")
-            };
-            let marker = format!(
-                "\n\n[{position_desc}. Full output unavailable (exceeds {GLOBAL_MAX_CAPACITY}-byte artifact ceiling).]\n\n"
-            );
-            result.content = format!("{head}{marker}{tail}");
-            crate::call_signals::record_result_size(&result.call_id, total, true);
-            return jeikcode_kernel::middleware::AfterOutcome::Proceed;
-        }
-
-        let marker = match artifact_id.or_else(|| self.store.put(result.content.as_bytes()).ok()) {
-            Some(id) => {
-                let position_desc = if !head.is_empty() && !tail.is_empty() {
-                    format!("Middle section of output folded ({elided_lines} lines elided)")
-                } else {
-                    format!("Subsequent section of output folded ({elided_lines} lines truncated)")
-                };
-                format!(
-                    "\n\n[{position_desc}, saved as artifact {id}. \
-If current information is insufficient to resolve the issue, \
-call `read(path=\"artifact://{id}\", keyword=\"<keyword>\")` or `read(path=\"artifact://{id}\", offset=1, limit=200)` to inspect more. \
-Prefer keyword match over sequential reading to quickly retrieve target details.]\n\n"
-                )
-            }
-            None => {
-                let position_desc = if !head.is_empty() && !tail.is_empty() {
-                    format!("Middle section of output folded ({elided_lines} lines elided)")
-                } else {
-                    format!("Subsequent section of output folded ({elided_lines} lines truncated)")
-                };
-                format!("\n\n[{position_desc}. Full output unavailable (could not be saved).]\n\n")
-            }
-        };
-        result.content = format!("{head}{marker}{tail}");
+        result.content = self.fold_content_with_preview(
+            &result.content,
+            &raw_original,
+            artifact_id,
+            is_failure,
+            None,
+        );
         crate::call_signals::record_result_size(&result.call_id, total, true);
         jeikcode_kernel::middleware::AfterOutcome::Proceed
     }
@@ -955,5 +1111,98 @@ mod tests {
         let new_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(new_mtime > old_mtime);
         assert!(new_mtime >= std::time::SystemTime::now() - std::time::Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn f7_lazy_spill_skips_disk_write_below_threshold() {
+        use jeikcode_kernel::middleware::ToolMiddleware;
+        use jeikcode_kernel::tool::ToolResult;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(super::ArtifactStore::new_standalone(dir.path()));
+        let mw = super::ArtifactMiddleware::new(store).with_context_window(200_000);
+
+        // 4 KiB > 1 KiB 但远低于 24 KiB 门槛且无去噪缩减 → 懒落盘绝不应写盘！
+        let mut r = ToolResult {
+            call_id: "c1".into(),
+            content: "normal output line\n".repeat(200),
+            is_error: false,
+            images: vec![],
+        };
+        mw.after(&mut r, None).await;
+        let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(
+            files.is_empty(),
+            "F7 lazy spill must not write artifact for small un-folded output, found {} files",
+            files.len()
+        );
+    }
+
+    #[test]
+    fn adaptive_budgets_scale_continuously_with_legacy_terminal_and_grep() {
+        let cases = [
+            (0u32, 26 * 1024, 20 * 1024, 20 * 1024, 900usize, 50 * 1024),
+            (32_000, 16 * 1024, 16 * 1024, 16 * 1024, 500, 28 * 1024),
+            (64_000, 16 * 1024, 16 * 1024, 16 * 1024, 600, 32 * 1024),
+            (100_000, 18 * 1024, 20 * 1024, 20 * 1024, 650, 36 * 1024),
+            (128_000, 20 * 1024, 20 * 1024, 20 * 1024, 700, 40 * 1024),
+            (200_000, 24 * 1024, 20 * 1024, 20 * 1024, 850, 46 * 1024),
+            (256_000, 26 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
+            (320_000, 28 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
+            (400_000, 30 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
+            (500_000, 34 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
+            (1_000_000, 42 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
+            (2_000_000, 42 * 1024, 20 * 1024, 20 * 1024, 900, 50 * 1024),
+        ];
+        for (win, gen, term, grep, r_lines, r_bytes) in cases {
+            let b = super::adaptive_tool_output_budgets(win);
+            assert_eq!(
+                (
+                    b.general_fold_bytes,
+                    b.terminal_fold_bytes,
+                    b.grep_inline_bytes,
+                    b.read_line_limit,
+                    b.read_byte_budget,
+                ),
+                (gen, term, grep, r_lines, r_bytes),
+                "unexpected budgets for context_window={win}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_context_window_updates_middleware_thresholds_dynamically() {
+        use jeikcode_kernel::middleware::ToolMiddleware;
+        use jeikcode_kernel::tool::ToolResult;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(super::ArtifactStore::new_standalone(dir.path()));
+        let shared = Arc::new(AtomicU32::new(64_000));
+        let mw = super::ArtifactMiddleware::new(store).with_shared_context_window(shared.clone());
+
+        // 20 KiB: exceeds 64K general threshold (16 KiB) -> folded
+        let mut r1 = ToolResult {
+            call_id: "c1".into(),
+            content: "A".repeat(20 * 1024),
+            is_error: false,
+            images: vec![],
+        };
+        mw.after(&mut r1, None).await;
+        assert!(r1
+            .content
+            .contains(super::ARTIFACT_TRUNCATION_MARKER_PREFIX));
+
+        // Hot-switch window to 1M (general threshold 42 KiB): 20 KiB passes through
+        shared.store(1_000_000, Ordering::Release);
+        let mut r2 = ToolResult {
+            call_id: "c2".into(),
+            content: "B".repeat(20 * 1024),
+            is_error: false,
+            images: vec![],
+        };
+        mw.after(&mut r2, None).await;
+        assert_eq!(r2.content.len(), 20 * 1024);
     }
 }

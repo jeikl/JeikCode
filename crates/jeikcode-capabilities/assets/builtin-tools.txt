@@ -4,10 +4,9 @@
 #       以便把工具名加入 config.toml 的「不折叠白名单」:
 #
 #   [tools.tool_output]
-#   max_bytes = 65536
-#   no_fold_tools = ["code_explore"]
+#   no_fold_tools = ["code_explore", "web_search"]
 #
-# 白名单效果: 列出的工具输出永不折叠(哪怕超过 max_bytes),
+# 白名单效果: 列出的工具输出永不折叠(哪怕超过当前窗口档位阈值),
 #   直接完整展示, 不需要 read(path="artifact://...") 手动取回。
 #   等价于工具自带的 never_truncate_result() 契约(code_explore 默认已豁免)。
 #

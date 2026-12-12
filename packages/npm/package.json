@@ -8,7 +8,7 @@
     "type": "git",
     "url": "git+https://github.com/jeikl/JeikCode.git"
   },
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "JeikCode",
   "bin": {
     "jeikcode": "./bin/jeikcode.js"

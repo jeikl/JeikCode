@@ -1175,7 +1175,7 @@ export function Sidebar({
           if (s.id !== event.session_id) return s;
           return {
             ...s,
-            ...(event.provider ? { preferred_model: event.provider } : {}),
+            ...(event.provider && !event.request_params_only ? { preferred_model: event.provider } : {}),
             ...(event.effort
               ? {
                   reasoning_effort: event.effort.reasoning_effort ?? null,
@@ -3332,21 +3332,6 @@ export function Sidebar({
               <GithubLogo variant="badge" />
             </a>
           )}
-          <button
-            class="sidebar-rail-btn"
-            onMouseEnter={() => {
-              void getConfig().catch(() => {});
-              void getDesktopSettings().catch(() => {});
-            }}
-            onClick={() => {
-              onCloseDrawer?.();
-              onOpenSettings('system');
-            }}
-            title={t('settings.systemSettings')}
-            aria-label={t('settings.systemSettings')}
-          >
-            <SettingsGlyph />
-          </button>
         </div>
       </aside>
     );
@@ -3884,21 +3869,6 @@ export function Sidebar({
           </a>
         )}
         <span class="sidebar-bottom-spacer" />
-        <button
-          class="sidebar-icon-btn sidebar-settings-btn"
-          onMouseEnter={() => {
-            void getConfig().catch(() => {});
-            void getDesktopSettings().catch(() => {});
-          }}
-          onClick={() => {
-            onCloseDrawer?.();
-            onOpenSettings('system');
-          }}
-          title={t('settings.systemSettings')}
-          aria-label={t('settings.systemSettings')}
-        >
-          <SettingsGlyph />
-        </button>
       </div>
       {renderSkillsMenu()}
       {renderMcpMenu()}

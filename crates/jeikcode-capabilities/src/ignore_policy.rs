@@ -147,12 +147,20 @@ impl IgnorePolicy {
     /// scan is only needed by full graph indexing and search walks, not by every
     /// explicit `read`.
     pub fn load_deep(root: &Path) -> Self {
+        Self::load_deep_with_cancel(root, None)
+    }
+
+    /// 带取消令牌与硬上限的深度加载：仅限工作区内调用，受 500ms 超时与 5,000 目录上限保护。
+    pub fn load_deep_with_cancel(
+        root: &Path,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Self {
         let mut policy = Self::load(root);
         let root = policy.root.clone();
         let mut hasher = DefaultHasher::new();
         policy.fingerprint.hash(&mut hasher);
 
-        for path in nested_ignore_files(&root) {
+        for path in nested_ignore_files(&root, cancel) {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -233,6 +241,15 @@ impl IgnorePolicy {
         let mut policy = Self::load(&root);
         policy.add_nested_ancestor_matchers(path, &root);
         policy.is_sensitive(path)
+    }
+
+    /// Cheap O(depth) policy load covering `policy_root`, global/project `.jeikcode`,
+    /// and any `.codegraphignore*` files along `dir`'s ancestor chain (including `dir` itself).
+    pub(crate) fn load_for_dir(policy_root: &Path, dir: &Path) -> Self {
+        let root = canonical_root(policy_root);
+        let mut policy = Self::load(&root);
+        policy.add_nested_ancestor_matchers(&dir.join("_"), &root);
+        policy
     }
 
     fn add_nested_ancestor_matchers(&mut self, path: &Path, root: &Path) {
@@ -504,11 +521,20 @@ fn fast_policy_cache() -> &'static Mutex<HashMap<PathBuf, (u64, IgnorePolicy)>> 
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 嵌套忽略文件扫描硬限制（F4 防卡死）：最多扫 500ms、最多 5,000 个目录，并响应取消令牌。
+const NESTED_IGNORE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+const NESTED_IGNORE_MAX_DIRS: usize = 5_000;
+
 /// Nested ignore files under `root` (depth > 0). The project `.jeikcode`
 /// directory is loaded by [`IgnorePolicy::load`] already; VCS/build/vendor trees
 /// are skipped so this stays a directory-only scan.
-fn nested_ignore_files(root: &Path) -> Vec<PathBuf> {
+fn nested_ignore_files(
+    root: &Path,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + NESTED_IGNORE_TIMEOUT;
+    let mut dirs_scanned = 0usize;
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -535,6 +561,15 @@ fn nested_ignore_files(root: &Path) -> Vec<PathBuf> {
         if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
+        dirs_scanned += 1;
+        if dirs_scanned > NESTED_IGNORE_MAX_DIRS {
+            break;
+        }
+        if dirs_scanned % 128 == 0 {
+            if cancel.is_some_and(|c| c.is_cancelled()) || std::time::Instant::now() >= deadline {
+                break;
+            }
+        }
         for name in [
             ".codegraphignore",
             ".codegraignore",
@@ -552,28 +587,31 @@ fn nested_ignore_files(root: &Path) -> Vec<PathBuf> {
 }
 
 fn is_nested_skip_dir(name: &str) -> bool {
-    matches!(
-        name,
-        ".git"
-            | ".jeikcode"
-            | "node_modules"
-            | "target"
-            | "dist"
-            | "build"
-            | "vendor"
-            | "__pycache__"
-            | ".venv"
-            | "venv"
-            | ".next"
-            | ".cache"
-            | ".idea"
-            | ".vscode"
-    )
+    crate::tools::is_hard_skip_dir(name) || crate::tools::is_default_skip_dir(name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_skip_dir_delegates_to_tools_skip_tables() {
+        for dir in [
+            ".git",
+            ".jeikcode",
+            ".jeik",
+            ".claude",
+            "node_modules",
+            "target",
+            "dist",
+            ".venv",
+            ".venv-py312",
+        ] {
+            assert!(is_nested_skip_dir(dir), "{dir} must be skipped");
+        }
+        assert!(!is_nested_skip_dir("src"));
+        assert!(!is_nested_skip_dir("crates"));
+    }
 
     #[test]
     fn project_root_rule_can_be_reopened_by_jeikcode() {

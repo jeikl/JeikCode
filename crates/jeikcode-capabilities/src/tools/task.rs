@@ -24,7 +24,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_GLOBAL_SUBAGENT_CONCURRENCY: usize = 64;
-const DEFAULT_SESSION_SUBAGENT_CONCURRENCY: usize = 3;
 
 static GLOBAL_SUBAGENT_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
     let cap = std::env::var("JEIKCODE_MAX_GLOBAL_SUBAGENTS")
@@ -35,11 +34,23 @@ static GLOBAL_SUBAGENT_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLo
     Arc::new(tokio::sync::Semaphore::new(cap))
 });
 
+/// 压缩提交时刻采集的在飞子代理只读快照（用于注入 `<subagents>` 实时清单）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveSubagentSnapshot {
+    pub description: String,
+    pub kind: &'static str,
+    pub uptime_secs: u64,
+    pub child_session_id: Option<String>,
+}
+
 #[cfg(feature = "session")]
 struct ActiveSubagentEntry {
     reg_id: u64,
     cancel: CancellationToken,
     child_session_id: Option<String>,
+    description: String,
+    kind: &'static str,
+    started_at: std::time::Instant,
 }
 
 #[cfg(feature = "session")]
@@ -61,6 +72,8 @@ impl SubagentActiveGuard {
         parent_session_id: String,
         cancel: CancellationToken,
         child_session_id: Option<String>,
+        description: String,
+        kind: &'static str,
     ) -> Self {
         let reg_id = SUBAGENT_REG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut map = ACTIVE_SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -70,11 +83,44 @@ impl SubagentActiveGuard {
                 reg_id,
                 cancel,
                 child_session_id,
+                description,
+                kind,
+                started_at: std::time::Instant::now(),
             });
         Self {
             parent_session_id,
             reg_id,
         }
+    }
+}
+
+/// 采集指定会话当前仍在运行的子代理快照（至多 10 条，按启动顺序排列）。
+pub fn snapshot_active_subagents(parent_session_id: &str) -> Vec<ActiveSubagentSnapshot> {
+    #[cfg(not(feature = "session"))]
+    {
+        let _ = parent_session_id;
+        Vec::new()
+    }
+    #[cfg(feature = "session")]
+    {
+        if parent_session_id.trim().is_empty() {
+            return Vec::new();
+        }
+        let map = ACTIVE_SUBAGENTS.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(parent_session_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .take(10)
+                    .map(|e| ActiveSubagentSnapshot {
+                        description: e.description.clone(),
+                        kind: e.kind,
+                        uptime_secs: e.started_at.elapsed().as_secs(),
+                        child_session_id: e.child_session_id.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -503,7 +549,7 @@ pub struct TaskTool {
     make_explore_tools: Box<dyn Fn() -> MountedTools + Send + Sync>,
     make_worker_tools: Box<dyn Fn() -> MountedTools + Send + Sync>,
     /// `Some(n)` bounds how many children run at once across all `task` calls in this
-    /// session; `None` = follow session default (3 when session-bound, else global pool cap).
+    /// session; `None` = no per-session cap (the global safety pool still applies).
     max_concurrent: Option<usize>,
     session_sem: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     max_rounds: Option<u32>,
@@ -537,17 +583,12 @@ impl TaskTool {
     }
 
     /// Resolve the persistent per-session semaphore (lazy-initialized once).
-    fn resolve_session_semaphore(
-        &self,
-        has_parent_session: bool,
-    ) -> Option<Arc<tokio::sync::Semaphore>> {
+    fn resolve_session_semaphore(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         let mut guard = self.session_sem.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sem) = guard.as_ref() {
             return Some(Arc::clone(sem));
         }
-        let cap = self
-            .max_concurrent
-            .or_else(|| has_parent_session.then_some(DEFAULT_SESSION_SUBAGENT_CONCURRENCY))?;
+        let cap = self.max_concurrent?;
         let sem = Arc::new(tokio::sync::Semaphore::new(cap));
         *guard = Some(Arc::clone(&sem));
         Some(sem)
@@ -576,8 +617,8 @@ impl TaskTool {
         self
     }
 
-    /// Bound how many children run at once. `0` clears explicit overrides so session-bound
-    /// instances use the default fair session cap and standalone instances use global cap.
+    /// Bound how many children run at once. `0` disables the per-session cap; the global
+    /// safety pool still applies.
     pub fn with_max_concurrent(mut self, n: usize) -> Self {
         self.max_concurrent = (n != 0).then_some(n);
         *self.session_sem.lock().unwrap_or_else(|e| e.into_inner()) = self
@@ -658,6 +699,14 @@ impl Tool for TaskTool {
         }
     }
 
+    fn parallel_safe(&self, args: &str) -> bool {
+        // 只读子代理有自己的独立批次锁，可以与同批只读工具重叠。
+        // 一旦包含 worker（或参数无法通过 execute 的同一修复解析），仍持独占写锁。
+        parse_task_args(args).is_ok_and(|parsed| {
+            !parsed.tasks.is_empty() && parsed.tasks.iter().all(|task| !task.is_worker())
+        })
+    }
+
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let parsed: Args = match parse_task_args(args) {
             Ok(a) => a,
@@ -709,12 +758,7 @@ impl Tool for TaskTool {
             .parent_session
             .as_ref()
             .and_then(|slot| slot.get().cloned());
-        #[cfg(not(feature = "session"))]
-        let has_parent_session = false;
-        #[cfg(feature = "session")]
-        let has_parent_session = parent_session_info.is_some();
-
-        let sem = self.resolve_session_semaphore(has_parent_session);
+        let sem = self.resolve_session_semaphore();
         let max_rounds = self.max_rounds;
         let tool_loop_policy = self.tool_loop_policy;
         let inherited_worker_middlewares = self.inherited_worker_middlewares.clone();
@@ -858,6 +902,8 @@ impl Tool for TaskTool {
                                 parent_sid.clone(),
                                 child_cancel.clone(),
                                 Some(child_id.clone()),
+                                desc.clone(),
+                                if is_worker { "worker" } else { "explore" },
                             )
                         });
                 #[cfg(feature = "session")]
@@ -1998,6 +2044,18 @@ mod tests {
     }
 
     #[test]
+    fn child_concurrency_zero_is_unbounded_and_positive_is_capped() {
+        let unbounded = dummy().with_max_concurrent(0);
+        assert_eq!(unbounded.max_concurrent, None);
+        assert!(unbounded.resolve_session_semaphore().is_none());
+
+        let capped = dummy().with_max_concurrent(2);
+        assert_eq!(capped.max_concurrent, Some(2));
+        let sem = capped.resolve_session_semaphore().unwrap();
+        assert_eq!(sem.available_permits(), 2);
+    }
+
+    #[test]
     fn child_exact_loop_policy_can_be_inherited_or_disabled() {
         assert_eq!(dummy().tool_loop_policy, Some(ToolLoopPolicy::default()));
         assert_eq!(dummy().with_tool_loop_policy(None).tool_loop_policy, None);
@@ -2225,6 +2283,23 @@ mod tests {
         let explore = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"explore"}]}"#;
         assert!(matches!(t.risk(worker), RiskLevel::Risky));
         assert!(matches!(t.risk(explore), RiskLevel::Safe));
+    }
+
+    #[test]
+    fn only_all_explore_dispatches_share_the_read_only_tool_lane() {
+        let t = dummy();
+        let explore = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"explore"}]}"#;
+        let two_explore = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"explore"},{"description":"y","prompt":"q","subagent_type":"explore"}]}"#;
+        let default_explore = r#"{"tasks":[{"description":"x","prompt":"p"}]}"#;
+        let worker = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"worker","scope":["src/**"]}]}"#;
+        let mixed = r#"{"tasks":[{"description":"x","prompt":"p","subagent_type":"explore"},{"description":"y","prompt":"q","subagent_type":"worker","scope":["src/**"]}]}"#;
+        assert!(t.parallel_safe(explore));
+        assert!(t.parallel_safe(two_explore));
+        assert!(t.parallel_safe(default_explore));
+        assert!(!t.parallel_safe(worker));
+        assert!(!t.parallel_safe(mixed));
+        assert!(!t.parallel_safe(r#"{"tasks":[]}"#));
+        assert!(!t.parallel_safe("not json"));
     }
 
     #[tokio::test]
@@ -3745,13 +3820,22 @@ mod session_persistence_tests {
             "sess-parent-test".to_string(),
             parent_token.clone(),
             Some("sess-child-test".to_string()),
+            "parent subtask".to_string(),
+            "explore",
         );
-        let _g2 =
-            SubagentActiveGuard::register("sess-child-test".to_string(), child_token.clone(), None);
+        let _g2 = SubagentActiveGuard::register(
+            "sess-child-test".to_string(),
+            child_token.clone(),
+            None,
+            "nested worker".to_string(),
+            "worker",
+        );
         let _g3 = SubagentActiveGuard::register(
             "sess-other-test".to_string(),
             unrelated_token.clone(),
             None,
+            "other subtask".to_string(),
+            "explore",
         );
 
         let cancelled = cancel_subagents_for_session("sess-parent-test");

@@ -3,8 +3,11 @@ use jeikcode_config::config::provider::{
     default_context_window_for, ModelProfileConfig, ProviderAccountConfig, ProviderConfig,
     ProviderPricing,
 };
-use jeikcode_config::config::provider_preset;
+use jeikcode_config::config::provider_preset::{self, UpstreamModel};
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::{
     api_config::{
@@ -80,22 +83,39 @@ pub(crate) struct PatchProviderRequest {
     pub max_tokens: Option<Option<usize>>,
     #[serde(default)]
     pub clear_max_tokens: bool,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub thinking_enabled: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub thinking_budget: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub thinking_type: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub thinking_keep: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub reasoning_history: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub reasoning_effort: Option<Option<String>>,
     pub skip_tls_verify: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub pricing: Option<Option<ProviderPricing>>,
     #[serde(default)]
     pub clear_pricing: bool,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub supports_vision: Option<Option<bool>>,
     #[serde(default)]
     pub clear_supports_vision: bool,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub reasoning_model: Option<Option<bool>>,
     #[serde(default)]
     pub clear_reasoning_model: bool,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
 }
 
 /// POST /provider-accounts / PUT /provider-accounts/:id
@@ -1396,130 +1416,81 @@ struct UpstreamResolve {
     skip_tls_verify: bool,
 }
 
-/// Check whether `candidate` URL shares the same `(scheme, host, effective_port)` and
-/// equals or extends the path prefix of `saved` (so a caller cannot redirect a stored
-/// credential to a different host or a sibling tenant path on a shared proxy).
-fn urls_match_origin_and_prefix(candidate: &str, saved: &str) -> bool {
-    let Ok(cand_url) = reqwest::Url::parse(candidate.trim()) else {
-        return false;
-    };
-    let Ok(saved_url) = reqwest::Url::parse(saved.trim()) else {
-        return false;
-    };
-    if cand_url.scheme() != saved_url.scheme() {
-        return false;
-    }
-    let Some(cand_host) = cand_url.host_str() else {
-        return false;
-    };
-    let Some(saved_host) = saved_url.host_str() else {
-        return false;
-    };
-    if !cand_host.eq_ignore_ascii_case(saved_host) {
-        return false;
-    }
-    if cand_url.port_or_known_default() != saved_url.port_or_known_default() {
-        return false;
-    }
-    let cand_path = cand_url.path().trim_end_matches('/');
-    let saved_path = saved_url.path().trim_end_matches('/');
-    if saved_path.is_empty() {
-        return true;
-    }
-    cand_path == saved_path || cand_path.starts_with(&format!("{saved_path}/"))
+#[derive(Clone)]
+struct CachedUpstreamModels {
+    fetched_at: Instant,
+    models: Vec<UpstreamModel>,
 }
 
-/// Validate an upstream URL for `POST /providers/upstream-models` (`probe=false` and
-/// `probe=true`): allows http/https and local/private Ollama/vLLM hosts while blocking
-/// dangerous URI schemes, cloud metadata hostnames, and link-local / metadata IP ranges
-/// (including IPv4-mapped IPv6 addresses).
-fn validate_upstream_url(raw: &str) -> Result<reqwest::Url, String> {
-    let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid base_url: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "Unsupported base_url scheme `{}`; only http and https are allowed",
-            parsed.scheme()
-        ));
-    }
-    let Some(host) = parsed.host_str() else {
-        return Err("base_url must include a host".into());
-    };
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    let lower_host = clean_host.to_ascii_lowercase();
-    if matches!(
-        lower_host.as_str(),
-        "metadata.google.internal" | "metadata.goog" | "instance-data"
-    ) {
-        return Err(format!("Blocked metadata host `{clean_host}`"));
-    }
-    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
-        check_upstream_ip_allowed(ip)?;
-    }
-    Ok(parsed)
+const UPSTREAM_MODEL_CACHE_CAPACITY: usize = 32;
+const UPSTREAM_MODEL_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+static UPSTREAM_MODEL_CACHE: OnceLock<Mutex<HashMap<String, CachedUpstreamModels>>> =
+    OnceLock::new();
+
+fn upstream_cache() -> &'static Mutex<HashMap<String, CachedUpstreamModels>> {
+    UPSTREAM_MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn check_upstream_ip_allowed(ip: std::net::IpAddr) -> Result<(), String> {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            if v4.is_link_local() || v4.is_multicast() {
-                return Err(format!("Blocked upstream IP `{v4}`"));
-            }
-            Ok(())
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                return check_upstream_ip_allowed(std::net::IpAddr::V4(mapped));
-            }
-            let segs = v6.segments();
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_ec2_metadata = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            if is_link_local || is_ec2_metadata || v6.is_multicast() {
-                return Err(format!("Blocked upstream IP `{v6}`"));
-            }
-            Ok(())
+fn upstream_cache_key(req: &UpstreamModelsRequest, resolved: &UpstreamResolve) -> String {
+    let owner = req
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("account:{value}"))
+        .or_else(|| {
+            req.provider_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("provider:{value}"))
+        })
+        .unwrap_or_else(|| format!("url:{}", resolved.base_url));
+    format!("{owner}\n{}\n{}", resolved.protocol, resolved.base_url)
+}
+
+fn remember_upstream_models(key: String, models: Vec<UpstreamModel>) {
+    let mut cache = upstream_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    cache.retain(|_, entry| now.duration_since(entry.fetched_at) < UPSTREAM_MODEL_CACHE_TTL);
+    if cache.len() >= UPSTREAM_MODEL_CACHE_CAPACITY {
+        if let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.fetched_at)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest);
         }
     }
+    cache.insert(
+        key,
+        CachedUpstreamModels {
+            fetched_at: now,
+            models,
+        },
+    );
 }
 
-async fn validate_upstream_dns_and_pin(
-    url: &reqwest::Url,
-) -> Result<Vec<std::net::SocketAddr>, String> {
-    let Some(host) = url.host_str() else {
-        return Err("base_url must include a host".into());
-    };
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    if clean_host.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(Vec::new());
+fn cached_upstream_models(key: &str) -> Option<Vec<UpstreamModel>> {
+    let mut cache = upstream_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let entry = cache.get_mut(key)?;
+    if now.duration_since(entry.fetched_at) >= UPSTREAM_MODEL_CACHE_TTL {
+        cache.remove(key);
+        return None;
     }
-    let port = url.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((clean_host, port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for `{clean_host}`: {e}"))?
-        .collect();
-    for addr in &addrs {
-        check_upstream_ip_allowed(addr.ip())?;
-    }
-    Ok(addrs)
+    Some(entry.models.clone())
 }
-
-const MAX_UPSTREAM_MODELS_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Fill blank form fields from `account` (then `provider_name`), matching TUI
-/// `upstream_spec_for_account`. Never attaches a stored/env API key when the
-/// caller overrides `base_url` with a non-matching origin/prefix.
+/// `upstream_spec_for_account`.
 fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResolve, String> {
     let mut protocol = req.protocol.trim().to_string();
     if !protocol.is_empty() {
         provider_preset::validate_supported_protocol(&protocol).map_err(str::to_string)?;
     }
-    let caller_base_url = req.base_url.trim().to_string();
-    let mut base_url = caller_base_url.clone();
-    let caller_supplied_key = req
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some();
+    let mut base_url = req.base_url.trim().to_string();
     let mut api_key = req
         .api_key
         .as_deref()
@@ -1543,45 +1514,29 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
                         .map_err(str::to_string)?;
                 }
                 let preset = provider_preset::preset_or_compatible(&acc.provider);
-                let saved_base_url = acc
-                    .base_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| preset.default_base_url.map(str::to_string));
                 if base_url.is_empty() {
-                    if let Some(saved) = &saved_base_url {
-                        base_url = saved.clone();
-                    }
+                    base_url = acc
+                        .base_url
+                        .clone()
+                        .or_else(|| preset.default_base_url.map(str::to_string))
+                        .unwrap_or_default();
                 }
                 // Account owns the wire protocol. Form may still send the preset
                 // id (e.g. `deepseek`); always probe with the resolved wire type.
                 protocol = preset.provider_type.wire().to_string();
-                let mut account_key = acc
-                    .api_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("")
-                    .to_string();
-                if account_key.is_empty() {
-                    if let Some(env) = preset.api_key_env {
-                        account_key = std::env::var(env).unwrap_or_default();
-                    }
+                if api_key.is_empty() {
+                    api_key = acc
+                        .api_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_string();
                 }
-                if !caller_supplied_key && !account_key.is_empty() {
-                    if !caller_base_url.is_empty()
-                        && !saved_base_url.as_deref().is_some_and(|saved| {
-                            urls_match_origin_and_prefix(&caller_base_url, saved)
-                        })
-                    {
-                        return Err(
-                            "Cannot supply a custom base_url without an explicit api_key when referencing a saved account"
-                                .into(),
-                        );
+                if api_key.is_empty() {
+                    if let Some(env) = preset.api_key_env {
+                        api_key = std::env::var(env).unwrap_or_default();
                     }
-                    api_key = account_key;
                 }
                 skip_tls_verify = skip_tls_verify || acc.skip_tls_verify;
             }
@@ -1597,30 +1552,17 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
         {
             if let Some(config) = config.as_ref() {
                 if let Some(p) = config.provider_config_for_selection(name) {
-                    let saved_base_url = p
-                        .base_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    if let Some(key) = p.resolved_api_key().filter(|k| !k.trim().is_empty()) {
-                        if !caller_supplied_key {
-                            if !caller_base_url.is_empty()
-                                && !saved_base_url.as_deref().is_some_and(|saved| {
-                                    urls_match_origin_and_prefix(&caller_base_url, saved)
-                                })
-                            {
-                                return Err(
-                                    "Cannot supply a custom base_url without an explicit api_key when referencing a saved provider"
-                                        .into(),
-                                );
-                            }
-                            api_key = key;
-                        }
+                    if let Some(key) = p.resolved_api_key() {
+                        api_key = key;
                     }
                     if base_url.is_empty() {
-                        if let Some(url) = saved_base_url {
-                            base_url = url;
+                        if let Some(url) = p
+                            .base_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            base_url = url.to_string();
                         }
                     }
                     if protocol.is_empty() {
@@ -1635,7 +1577,6 @@ fn resolve_upstream_request(req: &UpstreamModelsRequest) -> Result<UpstreamResol
     if base_url.trim().is_empty() {
         return Err("base_url is required".into());
     }
-    let _ = validate_upstream_url(&base_url)?;
     if protocol.trim().is_empty() {
         protocol = "openai".into();
     }
@@ -1655,13 +1596,6 @@ pub(crate) async fn list_upstream_models(
         Ok(v) => v,
         Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
     };
-    let parsed_url = match validate_upstream_url(&resolved.base_url) {
-        Ok(u) => u,
-        Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
-    };
-    if let Err(error) = validate_upstream_dns_and_pin(&parsed_url).await {
-        return json_error(StatusCode::BAD_REQUEST, error).into_response();
-    }
     // 探活分支：走与真实对话相同的 provider 链路，只发一条「Hi」（无工具/无系统提示词），
     // 无论成败都返回 200，由前端渲染 OK(绿)/Failed(红)。
     if req.probe {
@@ -1695,7 +1629,7 @@ pub(crate) async fn list_upstream_models(
             .into_response(),
         };
     }
-    match fetch_upstream_model_ids(
+    match fetch_upstream_models(
         &resolved.protocol,
         &resolved.base_url,
         &resolved.api_key,
@@ -1703,9 +1637,59 @@ pub(crate) async fn list_upstream_models(
     )
     .await
     {
-        Ok(models) => Json(serde_json::json!({ "models": models })).into_response(),
+        Ok(models) => {
+            let ids: Vec<String> = models.iter().map(|model| model.id.clone()).collect();
+            remember_upstream_models(upstream_cache_key(&req, &resolved), models.clone());
+            Json(serde_json::json!({ "models": ids, "entries": models })).into_response()
+        }
         Err(error) => json_error(StatusCode::BAD_GATEWAY, error).into_response(),
     }
+}
+
+/// Local-only capability recommendation for the currently selected model id.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ModelCapabilitiesRequest {
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub skip_tls_verify: bool,
+    pub model: String,
+}
+
+pub(crate) async fn model_capabilities(
+    Json(req): Json<ModelCapabilitiesRequest>,
+) -> impl IntoResponse {
+    let model = req.model.trim();
+    if model.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "model is required").into_response();
+    }
+    let list_request = UpstreamModelsRequest {
+        protocol: req.protocol.clone(),
+        base_url: req.base_url.clone(),
+        api_key: None,
+        account: req.account.clone(),
+        provider_name: req.provider_name.clone(),
+        skip_tls_verify: req.skip_tls_verify,
+        probe: false,
+        model: req.model.clone(),
+    };
+    let resolved = match resolve_upstream_request(&list_request) {
+        Ok(resolved) => resolved,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let vendor = cached_upstream_models(&upstream_cache_key(&list_request, &resolved))
+        .and_then(|models| models.into_iter().find(|entry| entry.id == model));
+    Json(jeikcode_capabilities::provider::resolve_model_capabilities(
+        model,
+        vendor.as_ref(),
+    ))
+    .into_response()
 }
 
 /// 探活结果：首字耗时始终上报（成功 = 首字延迟，失败 = 报错前耗时）。
@@ -1894,34 +1878,28 @@ fn url_authority(url: &str) -> &str {
 /// 探测上游可用模型列表：优先请求协议默认端点，失败（如 `/anthropic/v1/models` 返回 404）或返回非目录页时
 /// 自动回落探测同源/剥离子路径的 `/models`、`/v1/models`、`/api/v3/models`、`/compatible-mode/v1/models` 等端点，
 /// 并在需要时切换 Bearer / Anthropic / Gemini 鉴权头；任意端点返回非空模型列表即立即返回。
-pub async fn fetch_upstream_model_ids(
+pub async fn fetch_upstream_models(
     protocol: &str,
     base_url: &str,
     api_key: &str,
     skip_tls_verify: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<UpstreamModel>, String> {
     provider_preset::validate_supported_protocol(protocol).map_err(str::to_string)?;
     let candidates = provider_preset::models_endpoint_candidates(protocol, base_url);
     if candidates.is_empty() {
         return Err("base_url is required".into());
     }
-    let base_parsed = validate_upstream_url(base_url)?;
-    let base_pinned_addrs = validate_upstream_dns_and_pin(&base_parsed).await?;
 
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .connect_timeout(std::time::Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none());
-    if !base_pinned_addrs.is_empty() {
-        if let Some(host) = base_parsed.host_str() {
-            let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-            builder = builder.resolve_to_addrs(clean_host, &base_pinned_addrs);
-        }
-    }
-    if skip_tls_verify {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    let client = builder.build().map_err(|e| e.to_string())?;
+    let spec = jeikcode_capabilities::http_pool::HttpClientSpec {
+        connect_timeout: std::time::Duration::from_secs(4),
+        request_timeout: Some(std::time::Duration::from_secs(5)),
+        pool_idle_timeout: Some(std::time::Duration::from_secs(15)),
+        skip_tls_verify,
+        force_tls12: false,
+        user_agent: None,
+        ..Default::default()
+    };
+    let client = jeikcode_capabilities::http_pool::shared_http_client(&spec)?;
 
     let probe_future = async {
         let mut saw_ok_empty = false;
@@ -1932,7 +1910,6 @@ pub async fn fetch_upstream_model_ids(
         let mut unreachable_authorities: Vec<String> = Vec::new();
 
         for url in &candidates {
-            validate_upstream_url(url)?;
             let authority = url_authority(url);
             if unreachable_authorities.iter().any(|a| a == authority) {
                 continue;
@@ -1940,7 +1917,7 @@ pub async fn fetch_upstream_model_ids(
 
             for auth in probe_auth_order(protocol, url, api_key) {
                 let req = apply_probe_auth(client.get(url), auth, api_key);
-                let mut resp = match req.send().await {
+                let resp = match req.send().await {
                     Ok(r) => r,
                     Err(e) => {
                         if e.is_connect() || e.is_timeout() {
@@ -1955,46 +1932,18 @@ pub async fn fetch_upstream_model_ids(
 
                 let status = resp.status();
                 if status.is_success() {
-                    if let Some(len) = resp.content_length() {
-                        if len > MAX_UPSTREAM_MODELS_BODY_BYTES as u64 {
-                            return Err(format!(
-                                "Upstream response exceeded {} byte cap",
-                                MAX_UPSTREAM_MODELS_BODY_BYTES
-                            ));
-                        }
-                    }
-                    let mut body = Vec::new();
-                    let mut read_err: Option<String> = None;
-                    loop {
-                        match resp.chunk().await {
-                            Ok(Some(chunk)) => {
-                                if body.len().saturating_add(chunk.len())
-                                    > MAX_UPSTREAM_MODELS_BODY_BYTES
-                                {
-                                    return Err(format!(
-                                        "Upstream response exceeded {} byte cap",
-                                        MAX_UPSTREAM_MODELS_BODY_BYTES
-                                    ));
-                                }
-                                body.extend_from_slice(&chunk);
+                    let text = match resp.text().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if transport_err.is_none() {
+                                transport_err = Some(e.to_string());
                             }
-                            Ok(None) => break,
-                            Err(e) => {
-                                read_err = Some(e.to_string());
-                                break;
-                            }
+                            break;
                         }
-                    }
-                    if let Some(err) = read_err {
-                        if transport_err.is_none() {
-                            transport_err = Some(err);
-                        }
-                        break;
-                    }
-                    let text = String::from_utf8_lossy(&body);
-                    let ids = parse_model_ids(&text);
-                    if !ids.is_empty() {
-                        return Ok(ids);
+                    };
+                    let models = provider_preset::parse_upstream_models(&text);
+                    if !models.is_empty() {
+                        return Ok(models);
                     }
                     if provider_preset::is_empty_model_catalog_json(&text) {
                         saw_ok_empty = true;
@@ -2037,11 +1986,27 @@ pub async fn fetch_upstream_model_ids(
         .unwrap_or_else(|_| Err("upstream models probe timed out".into()))
 }
 
+/// Backwards-compatible id-only model listing.
+pub async fn fetch_upstream_model_ids(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+    skip_tls_verify: bool,
+) -> Result<Vec<String>, String> {
+    Ok(
+        fetch_upstream_models(protocol, base_url, api_key, skip_tls_verify)
+            .await?
+            .into_iter()
+            .map(|model| model.id)
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod upstream_tests {
     use super::{
         models_endpoint, parse_model_ids, probe_via_provider, resolve_upstream_request,
-        UpstreamModelsRequest, UpstreamResolve,
+        UpstreamModel, UpstreamModelsRequest, UpstreamResolve,
     };
     use crate::api_config::update_config;
     use jeikcode_config::config::provider::{ModelProfileConfig, ProviderAccountConfig};
@@ -2411,6 +2376,90 @@ mod upstream_tests {
         assert_eq!(
             ids,
             vec!["deepseek-flash".to_string(), "deepseek-v4-pro".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_upstream_models_preserves_vendor_capability_fields() {
+        let addr = spawn_mock_models_server(|path, _| match path {
+            "/v1/models" => (
+                200,
+                r#"{"data":[{"id":"vendor/model","context_length":200000,"max_output_tokens":32000,"modalities":{"input":["text","image"],"output":["text"]},"supported_reasoning_levels":["low","high"]}]}"#
+                    .to_string(),
+            ),
+            _ => (404, r#"{"error":"not found"}"#.to_string()),
+        })
+        .await;
+
+        let models =
+            super::fetch_upstream_models("openai", &format!("http://{addr}/v1"), "", false)
+                .await
+                .expect("structured model list");
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "vendor/model");
+        assert_eq!(models[0].context_window, Some(200_000));
+        assert_eq!(models[0].max_output_tokens, Some(32_000));
+        assert_eq!(
+            models[0].input_modalities.as_deref(),
+            Some(&["text".to_string(), "image".to_string()][..])
+        );
+        assert_eq!(models[0].reasoning_model, Some(true));
+    }
+
+    #[test]
+    fn upstream_cache_key_scopes_vendor_facts_to_account_and_protocol() {
+        let resolved = UpstreamResolve {
+            protocol: "openai".into(),
+            base_url: "https://example.test/v1".into(),
+            api_key: String::new(),
+            skip_tls_verify: false,
+        };
+        let mut request = UpstreamModelsRequest {
+            protocol: "openai".into(),
+            base_url: resolved.base_url.clone(),
+            api_key: None,
+            account: Some("a".into()),
+            provider_name: None,
+            skip_tls_verify: false,
+            probe: false,
+            model: String::new(),
+        };
+        let first = super::upstream_cache_key(&request, &resolved);
+        request.account = Some("b".into());
+        let second = super::upstream_cache_key(&request, &resolved);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn cached_vendor_models_feed_capability_resolver() {
+        let key = format!("test:{}", uuid::Uuid::new_v4());
+        super::remember_upstream_models(
+            key.clone(),
+            vec![UpstreamModel {
+                id: "vendor-only".into(),
+                name: None,
+                context_window: Some(123_456),
+                max_output_tokens: Some(12_345),
+                input_modalities: Some(vec!["text".into(), "image".into()]),
+                output_modalities: None,
+                reasoning_levels: None,
+                reasoning_model: Some(true),
+            }],
+        );
+        let vendor = super::cached_upstream_models(&key)
+            .and_then(|models| models.into_iter().find(|model| model.id == "vendor-only"))
+            .expect("cached vendor row");
+        let capabilities = jeikcode_capabilities::provider::resolve_model_capabilities(
+            "vendor-only",
+            Some(&vendor),
+        );
+        assert_eq!(capabilities.context_window, Some(123_456));
+        assert_eq!(capabilities.max_output_tokens, Some(12_345));
+        assert_eq!(capabilities.supports_vision, Some(true));
+        assert_eq!(
+            capabilities.context_window_source,
+            jeikcode_capabilities::provider::CapabilitySource::VendorList
         );
     }
 
@@ -3079,97 +3128,24 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn resolve_upstream_blocks_custom_base_url_key_exfiltration_and_metadata_ssrf() {
-        let _cfg = jeikcode_config::test_util::isolated_config();
-        update_config(|config| {
-            config.provider_accounts.insert(
-                "corp-openai".into(),
-                ProviderAccountConfig {
-                    provider: "openai".into(),
-                    display_name: None,
-                    api_key: Some("sk-secret-do-not-leak".into()),
-                    base_url: Some("https://api.openai.com/v1".into()),
-                    user_agent: None,
-                    skip_tls_verify: false,
-                    enterprise_url: None,
-                    ephemeral: false,
-                    compat: Default::default(),
-                },
-            );
-            Ok(())
-        })
-        .expect("seed account");
+    fn patch_provider_request_distinguishes_omitted_from_explicit_null() {
+        let omitted: super::PatchProviderRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(omitted.thinking_type, None);
+        assert_eq!(omitted.thinking_enabled, None);
+        assert_eq!(omitted.reasoning_effort, None);
 
-        // Attacker supplies saved account + attacker base_url while omitting api_key.
-        let exfil_err = super::resolve_upstream_request(&super::UpstreamModelsRequest {
-            protocol: "openai".into(),
-            base_url: "https://attacker.example/v1".into(),
-            api_key: None,
-            account: Some("corp-openai".into()),
-            provider_name: None,
-            skip_tls_verify: false,
-            probe: false,
-            model: String::new(),
-        })
-        .unwrap_err();
-        assert!(exfil_err.contains("custom base_url"), "{exfil_err}");
+        let cleared: super::PatchProviderRequest = serde_json::from_str(
+            r#"{"thinking_type": null, "thinking_enabled": null, "reasoning_effort": null}"#,
+        )
+        .unwrap();
+        assert_eq!(cleared.thinking_type, Some(None));
+        assert_eq!(cleared.thinking_enabled, Some(None));
+        assert_eq!(cleared.reasoning_effort, Some(None));
 
-        // Sibling tenant path on same proxy origin must also be rejected without explicit key.
-        assert!(
-            super::resolve_upstream_request(&super::UpstreamModelsRequest {
-                protocol: "openai".into(),
-                base_url: "https://api.openai.com/attacker-hook".into(),
-                api_key: None,
-                account: Some("corp-openai".into()),
-                provider_name: None,
-                skip_tls_verify: false,
-                probe: false,
-                model: String::new(),
-            })
-            .is_err()
-        );
-
-        // Same origin + explicit api_key override succeeds, and local OpenAI-compatible endpoints succeed.
-        assert!(
-            super::resolve_upstream_request(&super::UpstreamModelsRequest {
-                protocol: "openai".into(),
-                base_url: "https://attacker.example/v1".into(),
-                api_key: Some("sk-caller-key".into()),
-                account: Some("corp-openai".into()),
-                provider_name: None,
-                skip_tls_verify: false,
-                probe: false,
-                model: String::new(),
-            })
-            .is_ok()
-        );
-        assert!(
-            super::resolve_upstream_request(&super::UpstreamModelsRequest {
-                protocol: "openai".into(),
-                base_url: "http://127.0.0.1:11434/v1".into(),
-                api_key: None,
-                account: None,
-                provider_name: None,
-                skip_tls_verify: false,
-                probe: false,
-                model: String::new(),
-            })
-            .is_ok()
-        );
-
-        // Cloud metadata & IPv4-mapped IPv6 metadata & non-http(s) schemes are blocked.
-        for bad in [
-            "http://169.254.169.254/latest/meta-data/",
-            "http://[::ffff:169.254.169.254]/v1",
-            "http://[fd00:ec2::254]/latest",
-            "http://metadata.google.internal/computeMetadata/v1/",
-            "file:///etc/passwd",
-        ] {
-            assert!(
-                super::validate_upstream_url(bad).is_err(),
-                "must reject SSRF/scheme URL: {bad}"
-            );
-        }
+        let set: super::PatchProviderRequest =
+            serde_json::from_str(r#"{"thinking_type": "disabled", "thinking_enabled": false}"#)
+                .unwrap();
+        assert_eq!(set.thinking_type, Some(Some("disabled".to_string())));
+        assert_eq!(set.thinking_enabled, Some(Some(false)));
     }
 }

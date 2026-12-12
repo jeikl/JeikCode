@@ -13,45 +13,29 @@
       <img src="https://img.shields.io/github/v/release/jeikl/JeikCode?color=blue&label=version" alt="version">
     </a>
     <img src="https://img.shields.io/badge/rust-1.93%2B-orange.svg" alt="rust">
-    <img src="https://img.shields.io/badge/license-Non--Commercial%20(CC--BY--NC--4.0)-red.svg" alt="license">
+    <img src="https://img.shields.io/badge/license-Commercial%20Use%20Requires%20Authorization-blue.svg" alt="license">
     <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="platform">
     <a href="https://github.com/jeikl/JeikCode" target="_blank">
       <img src="https://img.shields.io/github/stars/jeikl/JeikCode?style=social" alt="GitHub Stars"/>
     </a>
   </p>
-  <p>
-    <a href="https://jeikcode.top">
-      <img src="https://img.shields.io/badge/📖_官方使用教程文档-jeikcode.top-0284c7?style=for-the-badge" alt="Docs">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode">
-      <img src="https://img.shields.io/badge/⭐_GitHub_源码仓库-点个Star支持-2563eb?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Repo">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode/releases">
-      <img src="https://img.shields.io/badge/📥_客户端下载-Releases-0ea5e9?style=for-the-badge" alt="Releases">
-    </a>
-  </p>
-  <p>
-    🌐 <strong>官方文档直达</strong>：<a href="https://jeikcode.top"><strong>https://jeikcode.top</strong></a> · 
-    ⭐ <strong>代码仓库</strong>：<a href="https://github.com/jeikl/JeikCode"><strong>https://github.com/jeikl/JeikCode</strong></a>
-  </p>
+  <p>⭐ <a href="https://jeikcode.top"><strong>官方网站与使用教程</strong></a></p>
 </div>
 
 ---
 
-## 📌 什么是 JeikCode？
+## ✨ 核心亮点
 
-**JeikCode** 是一款采用纯 **Rust** 原生打造的新一代跨平台全功能开源 AI 编程智能体（AI Coding Agent）。它专为应对高复杂度生产工程交付而生，具备极致轻量、高可控与端到端协同能力：
+JeikCode 是一款基于 Rust 的 AI 编程智能体，面向真实代码仓库。它将自然语言代码图谱、稳定提示词缓存和可定制工具系统整合在终端、桌面与 WebUI 中。
 
-- 🔍 **语义代码图谱 (CodeExplore)**：深度内置 Tree-Sitter 原生支持 12+ 种主流语言。融合领域双语词林（`thesaurus`），支持用业务大白话直接提问全局代码与上下游调用链路，1~3ms 极速无感增量差量更新；
-- 🛡️ **98–99% 极致缓存 (KV-Cache)**：基于严格 Append-Only 字节级不可变性与圣地地基设计（`sacred_floor`），首部系统提示词永久固化，彻底杜绝缓存雪崩（Cache Thrashing），API 调用成本降低 90%+，毫秒级首字极速吐出；
-- ⚡ **9k 极简提示词与严苛纪律**：拒绝 30~50k 臃肿系统开销，单次起手仅占约 9~11k Token，将绝大部分宝贵上下文留给代码；全面开源，规则修改热重载即刻生效；
-- 📱 **全场景协同与全平台统一 Agent**：终端 TUI、现代 WebUI、Tauri 桌面端、后台 Daemon 以及 OpenWrt 软路由/网关（**x86_64 / aarch64**）全覆盖。无缝在 Windows、macOS、Linux（x64/ARM64）与 OpenWrt 软路由环境部署运行，统一架构、同一智能体心智与全端一致体验；
-- 🔒 **类 Git 状态机并发原子保护**：多文件大范围并发编辑严格原子性保护防脏写，强模型与弱模型均能稳定执行，支持一键 Undo 历史检查点回滚；
-- 🔄 **原生四大协议全栈兼容**：原生自适应支持 `OpenAI Chat`、`OpenAI Responses`、`Anthropic Claude` 与 `Google Gemini` 格式，账号凭据与模型配置彻底解耦；
-- 🧩 **开放生态与第三方兼容端点**：服务端暴露标准 OpenAI/Claude/Gemini API 端点，外部第三方工具、翻译插件或 OpenClaw 等 Agent 框架可直接无缝接入；
-- 🚀 **高频迭代与社区敏捷审批**：社区 Issue 和 PR 保持极高频审核与合入，快速发布 Beta 测试版本验证，真诚拥抱开源共创。
+- **CodeExplore**：用自然语言查找符号、调用链和模块依赖。
+- **稳定缓存**：保持提示词前缀稳定，降低首字延迟与 Token 成本。
+- **极简工具**：减少重复劳动和可避免的工具报错。
+- **跨平台与自由**：同一 Agent 运行在 TUI、WebUI、桌面端和无头服务器上，提示词、工具、MCP 与 Skills 均可自定义。
 
----
+<p align="center">
+  <img src="./assets/jeikcode-desktop.png" width="900" alt="JeikCode 桌面端工作区" />
+</p>
 
 ## 🚀 安装与起步 (Installation)
 
@@ -82,6 +66,26 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > 无头设备（盒子、NAS、软路由）只需要 CLI 二进制；精确支持矩阵见 [Supported Platforms](https://jeikcode.top/zh/guide/supported-platforms)。
+
+---
+
+## 🖼️ 产品预览
+
+### CodeExplore
+
+在 WebUI 中直接输入 `/init` 即可为当前工作区构建代码图谱。
+
+<p align="center">
+  <img src="./assets/jeikcode-codegraph.png" width="900" alt="在 WebUI 中构建代码图谱" />
+</p>
+
+### 缓存效率
+
+每次请求结束后，直接查看 Token 与缓存用量。
+
+<p align="center">
+  <img src="./assets/jeikcode-cache.png" width="900" alt="JeikCode 缓存命中统计" />
+</p>
 
 ---
 
@@ -130,10 +134,7 @@ jeikcode update
 
 ---
 
+
 ## 📄 License / 开源许可证
 
-本项目遵循 **JeikCode 非商业性使用与署名开源协议（基于 CC BY-NC 4.0 适配）** 开源，详情请参阅 [LICENSE](./LICENSE)：
-
-1. **严格禁止商用**：未经原作者显式书面许可与正式商业授权，严禁任何个人或机构将本软件（含源码与二进制）全部或部分用于商业营利目的、收费产品集成、闭源销售或作为 SaaS/云端增值服务提供；
-2. **强制署名与注明出处**：任何基于本项目的二次修改（二改）、派生版本、代码合并或公开部署使用，**必须在界面显著位置（如欢迎页、关于界面、文档）完整保留原作者版权声明、项目名称（JeikCode）及官方开源仓库地址（`https://github.com/jeikl/JeikCode`）**；
-3. **商业授权与合作**：如需将本软件用于商业环境、企业系统集成或商业合作，请通过官方开源仓库联系作者获得正式书面授权。
+本项目采用 **JeikCode 商业授权协议**：非商业使用、修改和分发自由；任何商业使用必须事先获得作者书面授权。详见 [LICENSE](./LICENSE)。

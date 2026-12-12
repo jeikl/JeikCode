@@ -87,6 +87,39 @@ impl ReasoningPolicy {
         Ok(Self::derive(model, base_url))
     }
 
+    /// Resolve the effective policy for a provider protocol.
+    ///
+    /// This is the single fallback used when neither the session request table
+    /// nor the model config specifies `reasoning_history`. Explicit values are
+    /// parsed first; protocol defaults then mirror each adapter's constructor.
+    pub fn resolve_for_protocol(
+        provider_type: &str,
+        reasoning_model: Option<bool>,
+        thinking_enabled: Option<bool>,
+        reasoning_history: Option<&str>,
+        model: &str,
+        base_url: &str,
+    ) -> Result<Self, String> {
+        if let Some(policy) = Self::from_config(reasoning_history)? {
+            return Ok(policy);
+        }
+        if reasoning_model == Some(false) {
+            return Ok(ReasoningPolicy::Exclude);
+        }
+        match jeikcode_config::config::provider_preset::ProviderType::from_alias(provider_type) {
+            Some(
+                jeikcode_config::config::provider_preset::ProviderType::Responses
+                | jeikcode_config::config::provider_preset::ProviderType::Gemini,
+            ) => Ok(ReasoningPolicy::Include),
+            Some(jeikcode_config::config::provider_preset::ProviderType::Anthropic)
+                if thinking_enabled == Some(true) || reasoning_model == Some(true) =>
+            {
+                Ok(ReasoningPolicy::Include)
+            }
+            _ => Ok(Self::derive(model, base_url)),
+        }
+    }
+
     /// Derive the default policy from the model name + base URL (some vendors are only
     /// identifiable by host, e.g. Moonshot/MiMo/DeepSeek gateways). An explicit
     /// [`OpenAiCompatConfig::reasoning_policy`](super::OpenAiCompatConfig) override takes
@@ -116,6 +149,49 @@ impl ReasoningPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_resolution_matches_adapter_defaults_and_parses_explicit_values() {
+        assert_eq!(
+            ReasoningPolicy::resolve_for_protocol("gemini", None, None, None, "gemini-3-pro", "")
+                .unwrap(),
+            ReasoningPolicy::Include
+        );
+        assert_eq!(
+            ReasoningPolicy::resolve_for_protocol("responses", None, None, None, "gpt-5", "")
+                .unwrap(),
+            ReasoningPolicy::Include
+        );
+        assert_eq!(
+            ReasoningPolicy::resolve_for_protocol(
+                "anthropic",
+                Some(true),
+                None,
+                None,
+                "claude",
+                ""
+            )
+            .unwrap(),
+            ReasoningPolicy::Include
+        );
+        assert_eq!(
+            ReasoningPolicy::resolve_for_protocol(
+                "anthropic",
+                None,
+                None,
+                Some(" Exclude "),
+                "claude",
+                ""
+            )
+            .unwrap(),
+            ReasoningPolicy::Exclude
+        );
+        assert_eq!(
+            ReasoningPolicy::resolve_for_protocol("openai", None, None, None, "deepseek-v4", "")
+                .unwrap(),
+            ReasoningPolicy::Include
+        );
+    }
 
     #[test]
     fn deepseek_v4_and_grok_include() {

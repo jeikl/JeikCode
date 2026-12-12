@@ -21,6 +21,7 @@ import {
   compactToolDetail,
   compactToolDisplay,
   frontendToolAlias,
+  isShortToolName,
   colorizeInlineJson,
 } from './toolDisplay.ts';
 
@@ -77,6 +78,34 @@ test('frontend aliases shorten long tool names without touching backend names', 
     'brave-search / brave_web_search',
   );
   assert.equal(frontendToolAlias('mcp__lonely'), 'lonely');
+});
+
+test('isShortToolName treats display names under 5 significant chars as short', () => {
+  // 短名：去空白/分隔符后 <5，按渲染显示名（含别名）判定。
+  assert.equal(isShortToolName('Grep'), true);
+  assert.equal(isShortToolName('Read'), true);
+  assert.equal(isShortToolName('Bash'), true);
+  assert.equal(isShortToolName('Task'), true);
+  assert.equal(isShortToolName('Edit'), true);
+  assert.equal(isShortToolName('Ask'), true);
+  assert.equal(isShortToolName('Todo'), true);
+  assert.equal(isShortToolName(''), false);
+  assert.equal(isShortToolName('----'), false);
+  // 长名：恰好 5 及以上参与自然宽度竞争。
+  assert.equal(isShortToolName('Write'), false);
+  assert.equal(isShortToolName('Explore'), false);
+  assert.equal(isShortToolName('CodeExplore'), false);
+  assert.equal(isShortToolName('Keywords'), false);
+  assert.equal(isShortToolName('Config'), false);
+  // MCP 显示名按去分隔符后的实体字符计数。
+  assert.equal(isShortToolName('fs / read'), false);
+  assert.equal(isShortToolName('brave-search / brave_web_search'), false);
+  assert.equal(isShortToolName('playwright / browser_navigate'), false);
+  assert.equal(isShortToolName(frontendToolAlias('grep')), true);
+  assert.equal(isShortToolName(frontendToolAlias('run_command')), true);
+  assert.equal(isShortToolName(frontendToolAlias('code_explore')), false);
+  // Bash 摘要混排（名字 + · + 摘要）按整体显示名判定为长名，走自然竞争。
+  assert.equal(isShortToolName('Bash · 构建项目'), false);
 });
 
 test('compactToolDisplay puts description first and tones the key parameter', () => {

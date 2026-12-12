@@ -1327,7 +1327,6 @@ fn shell_tool_description(
         () => {
             "Run a shell command and return stdout, stderr, and exit code. \
              Use for builds, tests, package management, Git operations, binaries, and process checks. \
-             Prefer dedicated tools for files: `read` (also lists directories), `grep`, `glob`, `edit`, `write`. \
              `&&`, `||`, and `|` are supported. Use `;` only when the next command must run even if the previous failed. \
              Shell pipelines and aggregation (such as wc, sort, uniq, git log) are supported."
         };
@@ -1372,7 +1371,7 @@ fn shell_tool_description(
              syntax error. Always quote paths \
              containing spaces, e.g. `if exist \"C:\\Program Files\"` — an unquoted spaced path \
              splits into two tokens and reports a false \"not found\".\n\
-             The dedicated file tools above (read / grep / glob) also \
+             The dedicated file tools (read / grep / glob) also \
              sidestep cmd's type/find/dir and all the quoting pitfalls here."
         };
     }
@@ -1394,7 +1393,7 @@ fn shell_tool_description(
              Do NOT nest `pwsh -Command` inside Bash.\n\
              Windows-native tools (where, reg, tasklist, sc) are still callable by name. Do \
              NOT emit cmd.exe builtins (`dir`, `type`, `copy`, `%VAR%`) — use their bash \
-             equivalents (`ls`, `cat`, `cp`, `$VAR`) or the dedicated file tools above.\n\
+             equivalents (`ls`, `cat`, `cp`, `$VAR`) or dedicated file tools.\n\
              OUTPUT: discard a stream with `>/dev/null` (or `2>/dev/null`) — no special \
              spelling is needed.\n\
              PATHS & FLAGS: hand paths to native Windows programs as `$TMPDIR`/`$DESKTOP` \
@@ -1895,6 +1894,87 @@ fn native_dir_env_value(dir: &std::path::Path) -> Option<String> {
         .filter(|rest| !rest.ends_with(':'))
         .unwrap_or(native.as_str());
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// 导出与配置存储一致的原生路径，供 Git Bash 调用 Windows 程序使用
+/// 避免把 /c/... 当作 Win32 路径
+#[cfg(windows)]
+fn apply_jeikcode_home_win(cmd: &mut tokio::process::Command) {
+    // 不沿用外部同名变量，避免解析失败时误用过期路径
+    cmd.env_remove("JEIKCODE_HOME_WIN");
+    if let Some(value) = crate::special_dirs::jeikcode_home_win()
+        .as_deref()
+        .and_then(native_dir_env_value)
+    {
+        cmd.env("JEIKCODE_HOME_WIN", value);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_uses_resolved_config_root() {
+    let home = std::env::temp_dir().join("JeikCode 测试 home");
+    let _guard = jeikcode_config::test_util::IsolatedHome::at(&home);
+    assert_eq!(
+        crate::pathutil::resolve_path(
+            "$JEIKCODE_HOME_WIN/tools/android-mcp",
+            &std::env::temp_dir()
+        ),
+        home.join("tools/android-mcp")
+    );
+    let mut cmd = tokio::process::Command::new("bash");
+    apply_jeikcode_home_win(&mut cmd);
+    let value = cmd
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| (key == "JEIKCODE_HOME_WIN").then_some(value).flatten());
+    assert_eq!(
+        value,
+        native_dir_env_value(&home)
+            .as_deref()
+            .map(std::ffi::OsStr::new)
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_rejects_rooted_non_native_override() {
+    let _guard = jeikcode_config::test_util::IsolatedHome::at("/home/user/.jeikcode");
+    let mut cmd = tokio::process::Command::new("bash");
+    apply_jeikcode_home_win(&mut cmd);
+    assert!(cmd
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == "JEIKCODE_HOME_WIN" && value.is_none()));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_reaches_native_node_without_path_rewriting() {
+    let home = std::env::temp_dir().join("JeikCode 测试 home");
+    let _guard = jeikcode_config::test_util::IsolatedHome::at(&home);
+    let mut cmd = build_command(
+        "node -e 'console.log(JSON.stringify([process.argv[1], process.argv[2]]))' \"$JEIKCODE_HOME_WIN/tools/android-mcp\" /DEBUG",
+        ShellMode::Default,
+    ).expect("构造 shell 命令失败");
+    let output = cmd
+        .as_std_mut()
+        .output()
+        .expect("启动 shell 和 Node.js 失败");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: Vec<String> =
+        serde_json::from_slice(&output.stdout).expect("读取 Node.js 输出失败");
+    assert_eq!(
+        actual,
+        vec![
+            format!("{}/tools/android-mcp", native_dir_env_value(&home).unwrap()),
+            "/DEBUG".to_owned()
+        ]
+    );
 }
 
 fn build_powershell_command(command: &str) -> tokio::process::Command {
@@ -2881,6 +2961,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
         // Shell env normalization (cross-platform helper): export native-form
         // `$TMPDIR`/`TMP`/`TEMP` and the OS-resolved `$DESKTOP`.
         apply_shell_env(&mut cmd);
+        apply_jeikcode_home_win(&mut cmd);
         cmd.env("PYTHONUTF8", "1");
         cmd.env("PYTHONIOENCODING", "utf-8:surrogateescape");
 
@@ -3619,11 +3700,16 @@ fn format_streams(
             }
         }
         Some((_, Some(code))) => {
-            if !s.is_empty() && !s.ends_with('\n') {
-                s.push('\n');
+            let marker = format!("[exit code {code}]");
+            if s.trim_end().ends_with(&marker) {
+                s
+            } else {
+                if !s.is_empty() && !s.ends_with('\n') {
+                    s.push('\n');
+                }
+                s.push_str(&marker);
+                s
             }
-            s.push_str(&format!("[exit code {code}]"));
-            s
         }
         Some((_, None)) => {
             if !s.is_empty() && !s.ends_with('\n') {
@@ -6363,6 +6449,27 @@ mod tests {
     }
 
     #[test]
+    fn format_streams_deduplicates_trailing_exit_code_marker() {
+        // 避免底层输出或嵌套包装已带 `[exit code N]` 时重复追加同一退出码行
+        let with_marker = format_streams(
+            b"error[E0308]: mismatched types\n[exit code 101]\n",
+            b"",
+            Some((false, Some(101))),
+            false,
+        );
+        assert_eq!(with_marker.matches("[exit code 101]").count(), 1);
+
+        let without_marker = format_streams(
+            b"error[E0308]: mismatched types\n",
+            b"",
+            Some((false, Some(101))),
+            false,
+        );
+        assert_eq!(without_marker.matches("[exit code 101]").count(), 1);
+        assert!(without_marker.ends_with("[exit code 101]"));
+    }
+
+    #[test]
     fn build_layered_windows_path_normalizes_msys_paths_with_semicolons() {
         let raw = "/c/Windows/system32:/usr/bin:/mingw64/bin:/c/Users/User/.cargo/bin";
         let bash = std::path::Path::new(r"D:\FakeGit\bin\bash.exe");
@@ -7089,8 +7196,12 @@ mod tests {
         assert!(BashTool.aliases().contains(&"bash"));
         let desc = shell_tool_description(false, false, false);
         assert!(
-            desc.contains("`read`") && desc.contains("`grep`") && desc.contains("`edit`"),
-            "schema must steer file work to dedicated tools: {desc}"
+            desc.contains("Use for builds, tests"),
+            "schema must advertise shell scope: {desc}"
+        );
+        assert!(
+            !desc.contains("Prefer dedicated tools for files"),
+            "removed redundant dedicated-tools steering clause: {desc}"
         );
         assert!(
             !desc.contains("read_file"),
@@ -7717,10 +7828,10 @@ mod tests {
             win.contains(r#""C:\Program Files""#),
             "must show quoting a spaced path: {win}"
         );
-        // Prefer jeikcode's native file tools over shell file ops.
+        // Prefer jeikcode's native file tools over cmd's quoting pitfalls.
         assert!(win.contains("glob"), "must steer to glob: {win}");
         assert!(win.contains("grep"), "must steer to grep: {win}");
-        assert!(win.contains("`read`"), "must steer to read: {win}");
+        assert!(win.contains("read"), "must steer to read: {win}");
         // The unix description stays lean (no Windows shell noise).
         let unix = shell_tool_description(false, false, false);
         assert!(
@@ -7757,10 +7868,10 @@ mod tests {
             lc.contains("forward slash") || lc.contains("/c/") || lc.contains("c:/"),
             "must steer to forward-slash / POSIX paths: {d}"
         );
-        // Base steering (native file tools) still present.
+        // Base shell scope still present; redundant dedicated-tools clause removed.
         assert!(
-            d.contains("`read`") && d.contains("glob"),
-            "base steering retained: {d}"
+            d.contains("Use for builds, tests") && !d.contains("Prefer dedicated tools for files"),
+            "base scope retained: {d}"
         );
         // Must steer output-discard to /dev/null, NOT `nul`: under Git Bash `> nul`
         // creates a stray, undeletable file (we also rewrite it defensively).
@@ -7819,12 +7930,14 @@ mod tests {
     #[test]
     fn unix_description_steers_file_ops_to_native_tools() {
         let unix = shell_tool_description(false, false, false);
-        for tool in ["read", "grep", "glob"] {
-            assert!(
-                unix.contains(tool),
-                "unix desc must steer to {tool}: {unix}"
-            );
-        }
+        assert!(
+            unix.contains("Use for builds, tests"),
+            "unix desc must advertise shell scope: {unix}"
+        );
+        assert!(
+            !unix.contains("Prefer dedicated tools for files"),
+            "unix desc must omit removed dedicated-tools clause: {unix}"
+        );
         assert!(
             !unix.contains("read_file"),
             "unix desc must not advertise purged/legacy tool names: {unix}"

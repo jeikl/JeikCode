@@ -593,6 +593,12 @@ pub fn active_background_tasks() -> Vec<ActiveBackgroundTask> {
     legacy_bash_runtime_state().active_background_tasks()
 }
 
+/// 读取指定会话名下仍在后台运行的命令快照（按运行态隔离，供压缩提交时注入 `<background-work>`）。
+pub fn active_background_tasks_for_session(session_id: &str) -> Vec<ActiveBackgroundTask> {
+    with_bound_session_state(session_id, |state| state.active_background_tasks())
+        .unwrap_or_default()
+}
+
 /// Returns the last `lines` logs for a background task by pid.
 pub fn get_background_logs(pid: u32, lines: usize) -> Option<Vec<String>> {
     legacy_bash_runtime_state().get_background_logs(pid, lines)
@@ -828,9 +834,68 @@ pub fn decision_prompt(idle_secs: u64, second_secs: u64, suggested_keyword: &str
     )
 }
 
+/// 判断输出是否包含运行时真正生成的等待决定协议，而不是任意子串。
+/// 普通命令输出、测试名称或日志都可能引用标记本身，不能因此保持假运行态。
+pub fn is_await_decision_output(output: &str) -> bool {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut index = 0;
+    while index + 1 < lines.len() {
+        if lines[index] != AWAIT_DECISION_MARK {
+            index += 1;
+            continue;
+        }
+        let prompt_start = lines[index + 1];
+        if !prompt_start.starts_with(
+            "This command already printed output, then went silent through first idle ",
+        ) {
+            index += 1;
+            continue;
+        }
+        let mut saw_running = false;
+        for prompt_line in &lines[index + 1..] {
+            if *prompt_line == "It is STILL RUNNING in this pane."
+                || prompt_line.ends_with(" It is STILL RUNNING in this pane.")
+            {
+                saw_running = true;
+            }
+            if saw_running
+                && *prompt_line
+                    == "Do not start a replacement bash. Output of add stays on this pane."
+            {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn await_decision_protocol_requires_the_complete_runtime_prompt() {
+        let prompt = decision_prompt(15, 30, "sleep");
+        assert!(is_await_decision_output(&prompt));
+        assert!(is_await_decision_output(&format!("build log\n{prompt}\n")));
+        assert!(is_await_decision_output(&format!(
+            "[bash-await-decision]\nIt is STILL RUNNING in this pane.\n{prompt}"
+        )));
+        assert!(is_await_decision_output(&format!(
+            "build log\r\n{}\r\n",
+            prompt.replace('\n', "\r\n")
+        )));
+        assert!(!is_await_decision_output(
+            "✔ quoting [bash-await-decision] in a non-bash tool does not keep it running"
+        ));
+        assert!(!is_await_decision_output(
+            "[bash-await-decision]\nPID: 1001"
+        ));
+        assert!(!is_await_decision_output(
+            "[bash-await-decision]\nIt is STILL RUNNING in this pane."
+        ));
+    }
 
     #[test]
     fn classify_idle_matrix() {

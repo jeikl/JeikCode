@@ -1338,7 +1338,7 @@ fn build_request_body_with_overrides(
         };
         body.insert(field.into(), json!(max_tokens));
     }
-    if supports_tool_choice(model) {
+    if !tools.is_empty() && supports_tool_choice(model) {
         match &options.tool_choice {
             ToolChoice::Auto => {}
             ToolChoice::Required => {
@@ -3302,6 +3302,7 @@ mod tests {
             temperature: Some(0.5),
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: Default::default(),
+            ..Default::default()
         };
         let tools = vec![ToolDef {
             name: "read".into(),
@@ -3588,6 +3589,29 @@ mod tests {
             tool_choice: ToolChoice::None,
             ..Default::default()
         };
+        let tools = vec![ToolDef {
+            name: "read".into(),
+            description: "r".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_request_body(
+            "glm",
+            &[Message::user("hi")],
+            &tools,
+            &opts,
+            &cfg,
+            ReasoningPolicy::Exclude,
+        );
+        assert_eq!(body["tool_choice"], "none");
+    }
+
+    #[test]
+    fn tool_choice_none_omitted_when_tools_empty() {
+        let cfg = OpenAiCompatConfig::new("k", "https://x", "glm");
+        let opts = ChatOptions {
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
         let body = build_request_body(
             "glm",
             &[Message::user("hi")],
@@ -3596,7 +3620,7 @@ mod tests {
             &cfg,
             ReasoningPolicy::Exclude,
         );
-        assert_eq!(body["tool_choice"], "none");
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]

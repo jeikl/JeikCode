@@ -740,6 +740,7 @@ async fn resolve_image_url(url: String) -> Result<ImageInput, String> {
             skip_tls_verify: false,
             force_tls12: false,
             user_agent: None,
+            ..Default::default()
         };
         let client = jeikcode_capabilities::http_pool::shared_http_client(&spec)?;
         let resp = client
@@ -2113,6 +2114,7 @@ mod tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             });
             drop(tx);
 
@@ -2179,6 +2181,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         });
         drop(tx);
         let body = read_response_json(
@@ -2263,6 +2266,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         });
         drop(tx3);
         let body3 = read_response_json(
@@ -2334,6 +2338,7 @@ mod tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             });
             drop(tx);
 

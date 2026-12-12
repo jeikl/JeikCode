@@ -1,7 +1,9 @@
+use crate::provider::ChatOptions;
 use crate::stream::TokenUsage;
-use crate::tool::ToolCall;
+use crate::tool::{ToolCall, ToolDef};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
 
 /// Reserved synthetic-message origin used when a runtime without a dedicated
 /// cold-summary lane persists a legacy cold-summary snapshot inline as a
@@ -162,6 +164,10 @@ pub struct MessageMeta {
     /// `None` if unavailable or from an older snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
+    /// 后端按实际输出 chunk 与时间窗口计算的输出速度，绝不采用上游 TPS。
+    /// 仅在消息落盘时写入，流式过程通过内存事件广播。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f32>,
     /// 该条助手元数据的 `tokens.prompt` / `used_tokens` 是否已因压缩而按比例缩放，
     /// 不再代表当前发送前缀的真实上游计数；直到下一轮收到新回复为止。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -236,6 +242,10 @@ pub struct Message {
     /// first real user prompt, and session replay continues to treat it as synthetic.
     #[serde(default)]
     pub autonomous_turn: bool,
+    /// 是否为回合中途插入的转向（Steer）消息。压缩划定完整 Turn 边界时将其归入当前 Turn，
+    /// 避免中途转向切碎热保护窗口。`#[serde(default)]` 保持旧快照向后兼容。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_steer: bool,
     /// Internal provenance for assistant messages produced by kernel-driven control rounds.
     /// Empty for normal user/model messages. Example: "verify_cadence".
     /// [`TURN_DIAGNOSTIC_ORIGIN`] is display-only: persisted for WebUI/TUI replay,
@@ -337,6 +347,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -359,6 +370,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -381,6 +393,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -409,6 +422,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -438,6 +452,7 @@ impl Message {
             meta: None,
             synthetic: true,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -471,6 +486,7 @@ impl Message {
             meta: None,
             synthetic: false,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -498,6 +514,7 @@ impl Message {
             meta: None,
             synthetic: true,
             autonomous_turn: false,
+            is_steer: false,
             internal_origin: None,
             reasoning: None,
             reasoning_provider: None,
@@ -615,6 +632,24 @@ impl Message {
         self.role == Role::User && (!self.synthetic || self.autonomous_turn)
     }
 
+    /// 判定是否为回合中途转向（Steer）消息：显式 `is_steer` 标记或包含 `[jeikcode-steer]` 标记。
+    pub fn is_steer_message(&self) -> bool {
+        self.role == Role::User && (self.is_steer || self.text.contains("[jeikcode-steer]"))
+    }
+
+    /// 判定本条消息是否为真正回答完毕的助手最终答复（非工具调用、非空正文、非诊断行、非半截中断）。
+    pub fn is_completed_assistant_reply(&self) -> bool {
+        self.role == Role::Assistant
+            && self.tool_calls.is_empty()
+            && !self.text.trim().is_empty()
+            && !self.is_display_only()
+            && self.internal_origin.as_deref() != Some("interrupted_partial")
+            && self
+                .meta
+                .as_ref()
+                .is_none_or(|meta| meta.finish_reason != "incomplete")
+    }
+
     /// 检查本条助手消息在发往 `target_scope` 时，是否包含尚未被 `target_scope` 隔离的外来思考块或纯文本思考。
     pub fn has_foreign_reasoning_for(&self, target_scope: &str) -> bool {
         if self.role != Role::Assistant {
@@ -716,6 +751,15 @@ pub fn new_message_id() -> String {
     format!("m-{}", uuid::Uuid::new_v4().simple())
 }
 
+/// 按内核标准估算历史非展示消息列表的总 tokens。
+pub fn estimate_history_tokens(messages: &[Message]) -> u32 {
+    messages
+        .iter()
+        .filter(|m| !m.is_display_only())
+        .map(Message::estimate_tokens)
+        .fold(0u32, |acc, t| acc.saturating_add(t))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Conversation {
     pub messages: Vec<Message>,
@@ -728,6 +772,10 @@ pub struct Conversation {
     /// 0. ADDITIVE: `#[serde(default)]` so a v1 snapshot still deserializes (→ 0).
     #[serde(default)]
     pub cache_epoch: u64,
+    /// 会话级持久化的上下文增量基线（最近一次已提交压缩后的估算 history tokens）；
+    /// 每次压缩（含 Tier-1/1.5/2 与手动 `/compact`）提交时重置更新，并随快照持久化。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_baseline_tokens: Option<u32>,
 }
 
 impl Conversation {
@@ -1321,6 +1369,41 @@ impl Conversation {
             .unwrap_or(0)
     }
 
+    /// 以上一次模型实测用量为锚点，叠加锚点之后新增消息的保守估算，避免长工具返回导致严重低估。
+    /// 若最近一次压缩锚点晚于该实测助手消息（说明实测值来自压缩前）或实测值为 0，则回退到当前全量消息保守估算。
+    pub fn anchored_context_tokens(&self, include_reasoning: bool) -> Option<(u32, u32)> {
+        let (asst_idx, meta) = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, m)| m.role == Role::Assistant)
+            .find_map(|(idx, m)| m.meta.as_ref().map(|meta| (idx, meta)))?;
+        let base_used = if meta.used_tokens > 0 {
+            meta.used_tokens
+        } else if meta.tokens.prompt > 0 {
+            meta.tokens.prompt.saturating_add(meta.tokens.completion)
+        } else {
+            0
+        };
+        let has_newer_anchor = self.messages[asst_idx + 1..].iter().any(|m| {
+            m.role == Role::User && m.synthetic && m.text.starts_with("<!-- jeikcode:anchor v1 -->")
+        });
+        let total = if base_used == 0 || has_newer_anchor {
+            self.messages
+                .iter()
+                .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                .fold(0u32, u32::saturating_add)
+        } else {
+            let trailing: u32 = self.messages[asst_idx + 1..]
+                .iter()
+                .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                .fold(0u32, u32::saturating_add);
+            base_used.saturating_add(trailing)
+        };
+        Some((meta.ctx_window, total))
+    }
+
     /// Prepare a compaction [`CompactionPlan`] without changing this conversation.
     /// (besides `backfill_cancelled_tool_results`). The kernel — not the strategy —
     /// owns and enforces every invariant here, so a buggy strategy cannot corrupt
@@ -1367,10 +1450,16 @@ impl Conversation {
                 .iter()
                 .map(|c| c.id.len() + c.name.len() + c.arguments.len())
                 .sum();
+            let images: usize = m
+                .images
+                .iter()
+                .map(|img| img.data.len() + img.media_type.len())
+                .sum();
             m.text.len()
                 + m.reasoning.as_ref().map_or(0, |r| r.len())
                 + tool_calls
                 + m.tool_call_id.as_ref().map_or(0, |id| id.len())
+                + images
         }
         let epoch_before = self.cache_epoch;
         let bytes_before: usize = self.messages.iter().map(size).sum();
@@ -1428,6 +1517,24 @@ impl Conversation {
                 m.text = new_text.clone();
             }
         }
+        // 清理计划中指定的历史消息内联图片（与 `rewrites` 共用原始 `self.messages` 索引空间，
+        // 同样受 `sacred_floor` 与已排水区间保护）。
+        for &orig_i in &plan.clear_images {
+            if orig_i < floor {
+                continue;
+            }
+            if orig_i >= drain_from && orig_i < drain_to {
+                continue;
+            }
+            let cand_i = if orig_i < drain_from {
+                orig_i
+            } else {
+                drain_from + summary_shift + (orig_i - drain_to)
+            };
+            if let Some(m) = candidate.get_mut(cand_i) {
+                m.images.clear();
+            }
+        }
         // Append the resume note (if any) as a trailing synthetic user message.
         if let Some(note) = &plan.resume_note {
             candidate.push(Message::synthetic_user(note.clone()));
@@ -1477,12 +1584,14 @@ impl Conversation {
                 }
             }
             let epoch_after = epoch_before + 1;
+            let baseline_after = estimate_history_tokens(&candidate);
             (
                 epoch_after,
                 removed,
                 Some(Conversation {
                     messages: candidate,
                     cache_epoch: epoch_after,
+                    compaction_baseline_tokens: Some(baseline_after),
                 }),
             )
         } else {
@@ -1565,10 +1674,265 @@ pub enum CompactTrigger {
     Overflow { attempt: u8 },
 }
 
+/// 按“完整 Turn”语义切分历史，返回每个完整 Turn 在 `messages` 中的起始索引。
+///
+/// 规则（同时覆盖“steer 折入/转出”与“立即发送中断重发”，防止切碎热保护窗口）：
+/// 1. 首个 `is_compaction_turn_start()` 必然开启 Turn 0；
+/// 2. 同一 `run_turn` 内显式折入的 `m.is_steer == true` 归入当前 Turn；
+/// 3. 上一轮助手处于未完结/中断状态时（`interrupted_partial`、`meta.finish_reason` 为
+///    `"incomplete"` / `"tool_calls"`、空回复，或后续工具结果含 `"(cancelled)"` /
+///    `"(interrupted before execution)"`），紧接的用户消息（含“立即发送”及历史未带 `is_steer`
+///    的 `[jeikcode-steer]`）归入当前 Turn；
+/// 4. 若上一轮助手已完整给出最终答复（`is_completed_assistant_reply()`）且未发生中断，
+///    则后续普通提问及 Leftover / Post-stop 转出（`is_steer == false` 且含 `[jeikcode-steer]`）
+///    开启新 Turn。
+pub fn complete_turn_starts(messages: &[Message]) -> Vec<usize> {
+    let mut starts: Vec<usize> = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        if !m.is_compaction_turn_start() {
+            continue;
+        }
+        let Some(&prev_start) = starts.last() else {
+            starts.push(i);
+            continue;
+        };
+        if m.is_steer {
+            continue;
+        }
+        let prev_asst = messages[prev_start..i]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, msg)| msg.role == Role::Assistant && !msg.is_display_only());
+        match prev_asst {
+            None => continue,
+            Some((rel_idx, asst)) => {
+                let interrupted_tool = messages[prev_start + rel_idx + 1..i].iter().any(|msg| {
+                    msg.role == Role::Tool
+                        && msg.is_error
+                        && matches!(
+                            msg.text.trim(),
+                            "(cancelled)" | "(interrupted before execution)"
+                        )
+                });
+                let unfinished_asst = asst.internal_origin.as_deref()
+                    == Some("interrupted_partial")
+                    || asst.meta.as_ref().is_some_and(|meta| {
+                        matches!(meta.finish_reason.as_str(), "incomplete" | "tool_calls")
+                    })
+                    || (asst.tool_calls.is_empty() && asst.text.trim().is_empty());
+                if interrupted_tool || unfinished_asst {
+                    continue;
+                }
+                if m.is_steer_message() && !asst.is_completed_assistant_reply() {
+                    continue;
+                }
+                starts.push(i);
+            }
+        }
+    }
+    starts
+}
+
+/// 内核态压缩策略枚举（以前端「上下文与压缩」配置为唯一基准）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompactionStrategyKind {
+    #[default]
+    Precompute,
+    Legacy,
+}
+
+impl CompactionStrategyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Precompute => "precompute",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+/// 运行期「上下文与压缩」6 项配置快照（前后端热更新共享真源）。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextCompactionRuntimeConfig {
+    pub compaction_strategy: CompactionStrategyKind,
+    pub compact_threshold: f32,
+    pub precompact_lead_tokens: u32,
+    pub precompact_max_threshold: f32,
+    /// 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，默认 10s，范围 0~180s）。
+    pub precompact_max_wait_secs: u32,
+    pub fresh_keep_ratio: f32,
+}
+
+pub type SharedCompactionConfig = Arc<RwLock<ContextCompactionRuntimeConfig>>;
+
+impl Default for ContextCompactionRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            compaction_strategy: CompactionStrategyKind::Precompute,
+            compact_threshold: 0.88,
+            precompact_lead_tokens: 0,
+            precompact_max_threshold: 0.95,
+            precompact_max_wait_secs: 10,
+            fresh_keep_ratio: 0.25,
+        }
+    }
+}
+
+impl ContextCompactionRuntimeConfig {
+    /// 规范化运行期配置，保证水位、提前量、超时与新鲜保底比例严格落在安全区间内。
+    pub fn normalized(self) -> Self {
+        let round2 = |v: f32| ((v as f64) * 100.0).round() as f32 / 100.0;
+        let compact_threshold = if self.compact_threshold.is_finite() {
+            round2(self.compact_threshold.clamp(0.50, 0.95))
+        } else {
+            0.88
+        };
+        let precompact_lead_tokens = if self.precompact_lead_tokens == 0 {
+            0
+        } else {
+            self.precompact_lead_tokens.clamp(5_000, 200_000)
+        };
+        let raw_max = if self.precompact_max_threshold.is_finite() {
+            round2(self.precompact_max_threshold)
+        } else {
+            0.95
+        };
+        let precompact_max_threshold = raw_max.max(compact_threshold).min(0.99);
+        let precompact_max_wait_secs = self.precompact_max_wait_secs.min(180);
+        let max_fresh = round2((compact_threshold - 0.10).max(0.10)).min(0.50);
+        let fresh_keep_ratio = if self.fresh_keep_ratio.is_finite() {
+            round2(self.fresh_keep_ratio).clamp(0.0, max_fresh)
+        } else {
+            0.25f32.min(max_fresh)
+        };
+        Self {
+            compaction_strategy: self.compaction_strategy,
+            compact_threshold,
+            precompact_lead_tokens,
+            precompact_max_threshold,
+            precompact_max_wait_secs,
+            fresh_keep_ratio,
+        }
+    }
+
+    pub fn is_precompute(&self) -> bool {
+        self.compaction_strategy == CompactionStrategyKind::Precompute
+    }
+
+    /// 标准压缩水位（tokens）：`floor(budget * compact_threshold)`。
+    pub fn watermark(&self, budget: u32) -> u32 {
+        ((budget as f64) * (self.compact_threshold as f64)).floor() as u32
+    }
+
+    /// 预压缩期间的最大压缩水位（tokens）：`floor(budget * precompact_max_threshold)`。
+    pub fn max_mark(&self, budget: u32) -> u32 {
+        let wm = self.watermark(budget);
+        let mm = ((budget as f64) * (self.precompact_max_threshold as f64)).floor() as u32;
+        mm.max(wm)
+    }
+
+    /// 新鲜会话保底额度（tokens）：`floor(budget * fresh_keep_ratio)`。
+    pub fn fresh_min(&self, budget: u32) -> u32 {
+        ((budget as f64) * (self.fresh_keep_ratio as f64)).floor() as u32
+    }
+
+    /// 半窗巨型单轮拆轮红线：`floor(min(budget * 0.50, watermark * 0.65))`。
+    pub fn half_mark(&self, budget: u32) -> u32 {
+        let half_budget = ((budget as f64) * 0.50).floor() as u32;
+        let scaled_wm = ((self.watermark(budget) as f64) * 0.65).floor() as u32;
+        half_budget.min(scaled_wm)
+    }
+
+    /// 按有效输入预算解析最终生效的预压缩提前量（tokens）：
+    /// - 手动固定值（`> 0`）直接按设定值生效；
+    /// - 自动模式（`0`）：`clamp(round_1k(48K * (W / 350K)^0.32), 16K, 48K)`，并受 `floor(wm * 0.50 / 1K) * 1K` 护栏约束。
+    pub fn effective_precompact_lead_tokens(&self, budget: u32) -> u32 {
+        if self.precompact_lead_tokens > 0 {
+            return self.precompact_lead_tokens.clamp(5_000, 200_000);
+        }
+        if budget == 0 {
+            return 45_000;
+        }
+        let raw_k = (48.0 * ((budget as f64) / 350_000.0).powf(0.32)).round() as u32;
+        let raw = raw_k.saturating_mul(1_000).clamp(16_000, 48_000);
+        let wm = self.watermark(budget);
+        let half_wm = ((((wm as f64) * 0.50).floor() as u32) / 1_000) * 1_000;
+        raw.min(half_wm)
+    }
+
+    /// 异步预压缩所需的最小安全跑道：`clamp(floor(W * 0.15), 6_000, 15_000)`，解锁 64K 小窗预压缩。
+    pub fn min_runway_tokens(budget: u32) -> u32 {
+        if budget == 0 {
+            return 15_000;
+        }
+        (((budget as f64) * 0.15).floor() as u32).clamp(6_000, 15_000)
+    }
+
+    /// 预压缩起飞点（tokens）：`watermark - effective_lead`。
+    pub fn prefire(&self, budget: u32) -> u32 {
+        self.watermark(budget)
+            .saturating_sub(self.effective_precompact_lead_tokens(budget))
+    }
+
+    /// 小窗静默门控：`watermark >= effective_lead + min_runway` 时才允许后台异步预压缩。
+    pub fn precompute_window_eligible(&self, budget: u32) -> bool {
+        self.is_precompute()
+            && budget > 0
+            && self.watermark(budget)
+                >= self
+                    .effective_precompact_lead_tokens(budget)
+                    .saturating_add(Self::min_runway_tokens(budget))
+    }
+
+    /// 换入安全上限：`min(floor(watermark * 0.92), max(floor(watermark * 0.75), fresh_min + floor(budget * 0.12)))`。
+    pub fn swap_safe(&self, budget: u32) -> u32 {
+        let wm = self.watermark(budget) as f64;
+        let cap = (wm * 0.92).floor() as u32;
+        let base = (wm * 0.75).floor() as u32;
+        let fresh_plus = self
+            .fresh_min(budget)
+            .saturating_add(((budget as f64) * 0.12).floor() as u32);
+        base.max(fresh_plus).min(cap)
+    }
+
+    /// 巨型单轮 3 步保底的安全尾窗上限：`min(budget * 0.45, watermark * 0.70)`。
+    pub fn giant_turn_tail_ceiling(&self, budget: u32) -> u32 {
+        let b_cap = ((budget as f64) * 0.45).floor() as u32;
+        let w_cap = ((self.watermark(budget) as f64) * 0.70).floor() as u32;
+        b_cap.min(w_cap)
+    }
+}
+
+/// 全链路压缩观测指标（透传至 `AgentEvent::Compacted` 供遥测与验收验证）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionMetrics {
+    pub strategy: String,
+    pub stage: String,
+    pub summary_mode: String,
+    pub cache_warm: bool,
+    pub summary_ms: u64,
+    pub commit_ms: u64,
+    pub summary_tokens_in: u32,
+    pub summary_tokens_out: u32,
+    pub summary_cache_read: u32,
+    pub held_hit: bool,
+    pub held_wait_ms: u64,
+    pub held_discard_reason: Option<String>,
+    pub suppressed_reason: Option<String>,
+    pub summary_nudged: bool,
+    pub summary_degenerate: bool,
+    pub lookahead_skipped_fold: bool,
+    pub max_watermark_takeover: bool,
+    pub intra_turn_step_split: bool,
+}
+
 /// READ-ONLY view handed to a [`CompactionStrategy`]: a borrow of the current
 /// history plus the pressure facts the kernel already records, and the
 /// kernel-computed `sacred_floor`. A strategy reads these to PLAN a drain; it can
 /// never mutate the conversation (the kernel is the sole writer via `apply_plan`).
+#[derive(Clone)]
 pub struct CompactionView<'a> {
     pub messages: &'a [Message],
     pub trigger: CompactTrigger,
@@ -1584,6 +1948,73 @@ pub struct CompactionView<'a> {
     /// The number of leading messages the strategy must NOT propose draining (the
     /// kernel re-enforces this anyway by clamping in `apply_plan`).
     pub sacred_floor: usize,
+    /// 是否位于完整 Turn 边界（`true` = 任务边界，允许触发 Tier-1 轻量脱脂；
+    /// `false` = 回合内 mid-turn 或内部续跑，严禁触发 Tier-1 破热缓存）。
+    pub at_turn_boundary: bool,
+    /// 当前壁钟时间戳（epoch 毫秒），供冷缓存闲置时长判定（`0` 表示未知/不触发时钟条件）。
+    pub now_ms: u64,
+    /// 当前生效的大压缩阈值（例如默认 `0.88` 或用户自定义配置），用于同步推导 Tier-1 水位。
+    pub compact_threshold: Option<f32>,
+    /// 本次触发是否允许先尝试 Tier-1.5 工程降级（收窄保护至当前 Turn 做无 LLM 抢救）；
+    /// 中回合 Tier-1.5 闩锁已触发时为 `false`，直接升级 Tier-2 锚定摘要。
+    pub allow_tier15_fallback: bool,
+    /// 会话级持久化的最近一次压缩后估算 history tokens 基线（用于计算距上次压缩的上下文净增量）。
+    pub compaction_baseline_tokens: Option<u32>,
+    /// 主对话线上完整前缀消息视图（用于热缓存全前缀对齐自然对话摘要）。
+    pub wire_messages: Option<&'a [Message]>,
+    /// 主对话工具定义列表（热态摘要原样透传以对齐缓存前缀）。
+    pub tools: &'a [ToolDef],
+    /// 主对话请求参数快照（含 `reasoning_effort` / 思考参数，热态逐字继承对齐前缀）。
+    pub chat_options: Option<&'a ChatOptions>,
+    /// 当前生效模型 ID。
+    pub model_id: &'a str,
+    /// 当前生效 Provider 作用域标识。
+    pub provider_scope: &'a str,
+    /// 原始模型上下文窗口（未扣 20K 输出预留，用于 `fit_summary_output_tokens` 与收缩阶梯）。
+    pub raw_ctx_window: u32,
+    /// 最近一次主对话估算锚点是否已陈旧（刚提交过压缩/改写）。
+    pub anchor_stale: bool,
+    /// 当前生效的 6 项「上下文与压缩」运行期配置快照。
+    pub runtime_config: Option<ContextCompactionRuntimeConfig>,
+}
+
+impl<'a> Default for CompactionView<'a> {
+    fn default() -> Self {
+        Self {
+            messages: &[],
+            trigger: CompactTrigger::Manual { focus: None },
+            ctx_window: 0,
+            used_tokens: 0,
+            utilization: 0.0,
+            sacred_floor: 0,
+            at_turn_boundary: false,
+            now_ms: 0,
+            compact_threshold: None,
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: None,
+            wire_messages: None,
+            tools: &[],
+            chat_options: None,
+            model_id: "",
+            provider_scope: "",
+            raw_ctx_window: 0,
+            anchor_stale: false,
+            runtime_config: None,
+        }
+    }
+}
+
+/// 策略对给定 `CompactionView` 的无副作用分级判定，供内核进行事件播报与中回合双闩锁调度。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionStage {
+    /// 无需执行压缩。
+    None,
+    /// 完整 Turn 边界的 Tier-1 零 LLM 轻量脱脂（热 3 轮外存根/清图/历史模板剥离）。
+    Lightweight,
+    /// 达大压缩水位时的 Tier-1.5 工程降级（收窄至仅当前 Turn 做无 LLM 存根+清图抢救）。
+    EngineeringFallback,
+    /// Tier-2 重型锚定 LLM 摘要或 Overflow 紧急排水。
+    Summarize,
 }
 
 /// A strategy's PROPOSAL for one compaction. The kernel REVALIDATES and applies it
@@ -1612,20 +2043,27 @@ pub struct CompactionPlan {
     pub drain_to: usize,
     pub summary: Option<String>,
     pub rewrites: Vec<(usize, String)>,
+    /// 需要原地清空内联 Base64 图片的消息索引（与 `rewrites` 共享原始 `self.messages` 索引空间）。
+    pub clear_images: Vec<usize>,
     pub resume_note: Option<String>,
+    /// 本次压缩计划携带的观测指标（由内核补全 `commit_ms` 后随 `AgentEvent::Compacted` 发出）。
+    pub metrics: Option<CompactionMetrics>,
+    /// 标记本次计划是否消费了已落盘的预压缩暂存结果（提交成功后用于删除侧文件并保留 `.pin`）。
+    pub consumed_precompute: bool,
 }
 
 impl CompactionPlan {
-    /// The neutral plan: drain nothing, no summary, no rewrites, no resume note.
+    /// The neutral plan: drain nothing, no summary, no rewrites, no image clears, no resume note.
     pub fn noop() -> Self {
         Self::default()
     }
     /// True iff this plan would change nothing: empty drain range AND no summary AND
-    /// no rewrites AND no resume note.
+    /// no rewrites AND no image clears AND no resume note.
     pub fn is_noop(&self) -> bool {
         self.drain_from >= self.drain_to
             && self.summary.is_none()
             && self.rewrites.is_empty()
+            && self.clear_images.is_empty()
             && self.resume_note.is_none()
     }
 }
@@ -1666,6 +2104,46 @@ pub trait CompactionStrategy: Send + Sync {
     fn will_summarize(&self, _view: &CompactionView<'_>) -> bool {
         false
     }
+
+    /// 便宜且无副作用的策略阶段分级判定（不调用 LLM），用于内核决策任务边界 Tier-1 唤醒
+    /// 与中回合 Tier-1.5 / Tier-2 双闩锁调度。默认兼容旧实现：仅映射 `will_summarize`。
+    fn classify_stage(&self, view: &CompactionView<'_>) -> CompactionStage {
+        if self.will_summarize(view) {
+            CompactionStage::Summarize
+        } else {
+            CompactionStage::None
+        }
+    }
+
+    /// 仅在 `precompute` 模式下，是否存在可直接 0ms 换入的有效预压缩暂存结果（用于跳过 `CompactionStarted` 闪烁与压缩高于折叠调度）。
+    fn has_ready_precompute(&self, _view: &CompactionView<'_>) -> bool {
+        false
+    }
+
+    /// 当前是否有正在后台运行的异步预压缩任务。
+    fn has_inflight_precompute(&self) -> bool {
+        false
+    }
+
+    /// 在助手回复完成且前缀稳定时按电平触发尝试起飞异步后台预压缩（仅 `precompute` 模式生效）。
+    fn maybe_start_precompute(&self, _view: &CompactionView<'_>) -> bool {
+        false
+    }
+
+    /// 历史发生编辑/删除/回溯后主动校验并作废失配的预压缩暂存或取消在飞任务。
+    fn invalidate_precompute_if_stale(&self, _messages: &[Message]) {}
+
+    /// 取消正在后台运行的预压缩任务（用户点停止、切换回 `legacy` 模式或会话关闭）。
+    fn cancel_inflight_precompute(&self) {}
+
+    /// 压缩计划在主快照成功提交后的收尾钩子（删除已消费的 `<id>.precompact.json` 侧文件并重置熔断计数）。
+    fn on_compaction_committed(&self, _consumed_precompute: bool) {}
+
+    /// 主对话请求成功返回 200 后回调（用于解锁 `CreditBlock` 分级抑制）。
+    fn on_main_turn_succeeded(&self) {}
+
+    /// 切换模型/Provider 后回调（解锁 `Auth`/`CreditBlock`/`Schema`/`Other`，按新窗口预判兼容并清理不兼容暂存或在飞任务）。
+    fn on_model_switched(&self, _new_budget: u32, _messages: &[Message]) {}
 }
 
 /// The neutral DEFAULT strategy: never compacts (always returns a noop plan).
@@ -1724,6 +2202,9 @@ pub struct SessionSnapshot {
     pub turn_counter: u64,
     #[serde(default)]
     pub request_counter: u64,
+    /// 会话级持久化的最近一次压缩后估算 history tokens 基线；`#[serde(default)]` 兼容旧快照。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_baseline_tokens: Option<u32>,
 }
 
 impl SessionSnapshot {
@@ -1738,6 +2219,7 @@ impl SessionSnapshot {
             model: None,
             turn_counter,
             request_counter,
+            compaction_baseline_tokens: None,
         }
     }
     /// Snapshot a live conversation losslessly at the current version, carrying its
@@ -1755,6 +2237,7 @@ impl SessionSnapshot {
             model: None,
             turn_counter,
             request_counter,
+            compaction_baseline_tokens: convo.compaction_baseline_tokens,
         }
     }
     /// Max `meta.turn_id` / `meta.request_id` over the messages (0 when none carry meta).
@@ -2288,6 +2771,7 @@ mod tests {
             session_id: Some("sess-1".into()),
             finish_reason: "stop".into(),
             ttft_ms: Some(42),
+            output_tps: Some(56.5),
             anchor_stale: false,
         });
         with_meta.reasoning = Some("thinking…".to_string());
@@ -2634,8 +3118,7 @@ mod tests {
             drain_from: 0,
             drain_to: c.messages.len(),
             summary: Some("SUMMARIZED".into()),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(report.committed, "drain of post-floor history must commit");
@@ -2667,8 +3150,7 @@ mod tests {
             drain_from: 2,
             drain_to: 5,
             summary: Some("summary".into()),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
 
@@ -2721,8 +3203,7 @@ mod tests {
             drain_from: 2,
             drain_to: 4,
             summary: Some("S".repeat(100)),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
 
@@ -2751,8 +3232,7 @@ mod tests {
             drain_from: 2,
             drain_to: 3,
             summary: Some("a very long summary that is bigger".into()),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(!report.committed, "net-loss plan must REFUSE");
@@ -2785,8 +3265,7 @@ mod tests {
             drain_from: 0,
             drain_to: 4,
             summary: Some("s".into()),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(report.committed);
@@ -2820,11 +3299,8 @@ mod tests {
 
         // Rewrite the tool_result (idx 3) in place to a short stub; no drain.
         let plan = CompactionPlan {
-            drain_from: 0,
-            drain_to: 0,
-            summary: None,
             rewrites: vec![(3, "[stubbed]".into())],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(report.committed, "rewrite that shrinks bytes must commit");
@@ -2846,11 +3322,8 @@ mod tests {
         let epoch2 = c2.cache_epoch;
         let report2 = c2.apply_plan(
             CompactionPlan {
-                drain_from: 0,
-                drain_to: 0,
-                summary: None,
                 rewrites: vec![(999, "x".into())],
-                resume_note: None,
+                ..CompactionPlan::default()
             },
             c2.sacred_floor(),
         );
@@ -2961,6 +3434,7 @@ mod tests {
             let mut c = Conversation {
                 messages: base.clone(),
                 cache_epoch: 0,
+                compaction_baseline_tokens: None,
             };
             let floor = c.sacred_floor();
             let view = CompactionView {
@@ -2970,6 +3444,12 @@ mod tests {
                 used_tokens: 0,
                 utilization: 0.0,
                 sacred_floor: floor,
+                at_turn_boundary: true,
+                now_ms: 0,
+                compact_threshold: None,
+                allow_tier15_fallback: true,
+                compaction_baseline_tokens: None,
+                ..CompactionView::default()
             };
             let plan = SummarizeOldestStrategy { keep_recent }.plan(&view).await;
             c.apply_plan(plan, floor);
@@ -3087,15 +3567,12 @@ mod tests {
         // Rewrites at idx 0 (system) and idx 1 (first real user) MUST be ignored;
         // the in-range rewrite at idx 2 (shrinking the middle) applies → commit.
         let plan = CompactionPlan {
-            drain_from: 0,
-            drain_to: 0,
-            summary: None,
             rewrites: vec![
                 (0, "HACKED".into()),
                 (1, "HACKED".into()),
                 (2, "short".into()),
             ],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(
@@ -3165,7 +3642,7 @@ mod tests {
                 (3, "SHOULD-BE-SKIPPED-DRAINED".into()),
                 (0, "HACKED".into()),
             ],
-            resume_note: None,
+            ..CompactionPlan::default()
         };
         let report = c.apply_plan(plan, floor);
         assert!(report.committed, "net-smaller combining plan must commit");
@@ -3231,9 +3708,52 @@ mod tests {
             used_tokens: 900,
             utilization: 0.9,
             sacred_floor: 2,
+            at_turn_boundary: true,
+            now_ms: 0,
+            compact_threshold: Some(0.88),
+            allow_tier15_fallback: true,
+            compaction_baseline_tokens: None,
+            ..CompactionView::default()
         };
         let plan = NoCompaction.plan(&view).await;
         assert!(plan.is_noop(), "NoCompaction must return a noop plan");
         assert_eq!(plan, CompactionPlan::noop());
+    }
+
+    #[test]
+    fn anchored_context_tokens_adds_trailing_and_falls_back_after_newer_anchor() {
+        let mut c = Conversation::new();
+        assert!(c.anchored_context_tokens(true).is_none());
+
+        c.push(Message::system("sys"));
+        c.push(Message::user("run checks"));
+        let mut a1 = Message::assistant("calling read", vec![call("c1", "read")]);
+        a1.meta = Some(MessageMeta {
+            ctx_window: 262_000,
+            used_tokens: 180_000,
+            ..Default::default()
+        });
+        c.push(a1);
+        let tool_msg = Message::tool_result("c1", &"X".repeat(40_000), false);
+        let expected_trailing = tool_msg.estimate_tokens_conservative_for_wire(true);
+        c.push(tool_msg);
+
+        let (win, total) = c.anchored_context_tokens(true).expect("has assistant meta");
+        assert_eq!(win, 262_000);
+        assert_eq!(total, 180_000 + expected_trailing);
+
+        // 若之后出现了更新的压缩锚点（实测 meta 在锚点之前），回退到当前全量消息保守估算，不再累加压缩前基线。
+        c.push(Message::synthetic_user(
+            "<!-- jeikcode:anchor v1 -->\n## 1. Original User Messages\n- run checks".to_string(),
+        ));
+        let expected_full: u32 = c
+            .messages
+            .iter()
+            .map(|m| m.estimate_tokens_conservative_for_wire(true))
+            .fold(0u32, u32::saturating_add);
+        let (win2, total2) = c.anchored_context_tokens(true).expect("still finds meta");
+        assert_eq!(win2, 262_000);
+        assert_eq!(total2, expected_full);
+        assert!(total2 < 180_000);
     }
 }

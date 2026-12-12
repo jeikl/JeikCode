@@ -62,6 +62,12 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelFieldApiKey => "Clé API".into(),
         Msg::ProviderPanelFieldModel => "Modèle".into(),
         Msg::ProviderPanelFieldWindow => "Fenêtre de contexte".into(),
+        Msg::ProviderPanelFieldMaxTokens => "Sortie maximale".into(),
+        Msg::ProviderPanelRecommended => "Recommandé".into(),
+        Msg::ProviderPanelCapabilitySourceVendorList => "Déclaration du fournisseur".into(),
+        Msg::ProviderPanelCapabilitySourceModelsDev => "Consensus du catalogue".into(),
+        Msg::ProviderPanelCapabilitySourceNameInference => "Inférence depuis le nom".into(),
+        Msg::ProviderPanelCapabilitySourceUnknown => "Non détecté".into(),
         Msg::ProviderPanelFieldSupportsVision => "Prend en charge les images ?".into(),
         Msg::ProviderPanelVisionYes => "Oui [✓]  (envoi d'images base64)".into(),
         Msg::ProviderPanelVisionNo => "Non [ ]  (texte seulement)".into(),
@@ -286,6 +292,19 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RemoteTlsErrNoDomainConfigured => "Aucun domaine configuré.".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("Aucun certificat Let's Encrypt émis pour {domain} ; cliquez sur Appliquer.").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("Clé privée introuvable pour le domaine {domain}.").into(),
+        Msg::OnboardingStepHeaderInstallCli => "Étape 3/4 · Installer la CLI".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "JeikCode CLI n'est pas encore installé dans le PATH système. Installer jeikcode comme commande système ?".into(),
+        Msg::OnboardingInstallCliYes => "Oui".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "Installer jeikcode dans le PATH pour l'exécuter depuis n'importe quel terminal".into(),
+        Msg::OnboardingInstallCliNo => "Non".into(),
+        Msg::OnboardingInstallCliNoHint => "Ignorer pour l'instant et continuer la configuration".into(),
+        Msg::OnboardingInstallCliInstalling => "Installation de JeikCode CLI dans le PATH...".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ JeikCode CLI installé dans le PATH : {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("Impossible d'installer JeikCode CLI dans le PATH : {error}").into(),
         _ => super::en::en(msg),
     }
 }

@@ -2150,6 +2150,57 @@ export function mockApiPlugin(): Plugin {
           return sendJson(mockSettingsStore.desktopSettings);
         }
 
+        if (pathname === '/system/context-settings') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              const next = { ...mockSettingsStore.contextSettings };
+              if (body?.compaction_strategy === 'precompute' || body?.compaction_strategy === 'legacy') {
+                next.compaction_strategy = body.compaction_strategy;
+              }
+              if (typeof body?.compact_threshold === 'number' && Number.isFinite(body.compact_threshold)) {
+                next.compact_threshold = Math.min(0.95, Math.max(0.5, Number(body.compact_threshold.toFixed(2))));
+              }
+              if (typeof body?.precompact_lead_tokens === 'number' && Number.isFinite(body.precompact_lead_tokens)) {
+                const roundedLead = Math.round(body.precompact_lead_tokens);
+                next.precompact_lead_tokens =
+                  roundedLead <= 0 ? 0 : Math.min(200_000, Math.max(5_000, roundedLead));
+              }
+              if (
+                typeof body?.precompact_max_threshold === 'number' &&
+                Number.isFinite(body.precompact_max_threshold)
+              ) {
+                next.precompact_max_threshold = Math.min(
+                  0.99,
+                  Math.max(next.compact_threshold, Number(body.precompact_max_threshold.toFixed(2))),
+                );
+              } else if (next.precompact_max_threshold < next.compact_threshold) {
+                next.precompact_max_threshold = next.compact_threshold;
+              }
+              if (
+                typeof body?.precompact_max_wait_secs === 'number' &&
+                Number.isFinite(body.precompact_max_wait_secs)
+              ) {
+                next.precompact_max_wait_secs = Math.min(
+                  180,
+                  Math.max(0, Math.round(body.precompact_max_wait_secs)),
+                );
+              }
+              if (typeof body?.fresh_keep_ratio === 'number' && Number.isFinite(body.fresh_keep_ratio)) {
+                const maxFresh = Math.min(0.5, Number(Math.max(0.1, next.compact_threshold - 0.1).toFixed(2)));
+                next.fresh_keep_ratio = Math.min(maxFresh, Math.max(0, Number(body.fresh_keep_ratio.toFixed(2))));
+              }
+              mockSettingsStore.contextSettings = next;
+              broadcastMockGlobalEvent({
+                type: 'context_settings',
+                settings: mockSettingsStore.contextSettings,
+              });
+              sendJson({ ok: true, settings: mockSettingsStore.contextSettings });
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.contextSettings);
+        }
+
         if (pathname === '/terminal-cli/status') {
           return sendJson(mockSettingsStore.getTerminalCliStatus());
         }
@@ -3033,173 +3084,87 @@ export function mockApiPlugin(): Plugin {
                 res.write(`data: ${JSON.stringify(payload)}\n\n`);
               }
             };
-
-            const simulateFailure = /失败|error|fail/i.test(userText);
-            const liveMsgId = newMockId('m_live');
             const timers: Array<ReturnType<typeof setTimeout>> = [];
             req.on('close', () => {
               for (const timer of timers) clearTimeout(timer);
             });
 
-            sendEvent({ type: 'session_assigned', session_id: sess.id });
-            sendEvent({ type: 'user', content: userText, session_id: sess.id, created_at: now });
+            const requestId = 1;
+            const finalReply = `已完成模拟回答。
 
-            const reasoningChunk1 =
-              '正在检查折叠组件与 Flex 外边距叠加行为…\n';
-            const reasoningChunk2 =
-              '发现工作过程与回复段之间存在未折叠外边距，先读取核心源码核实：\n';
-            const reasoningChunk3 =
-              '已确认 11 语种词典与全局广播字段对齐，准备重构头部投影；\n';
-            const reasoningChunk4 =
-              '接下来收紧纵向间距、接通最新部件单行投影并启用展开区自动滚到底部。';
-            const tcReadArgs = JSON.stringify({ path: 'webui/src/lib/processDisplay.ts', offset: 1, limit: 120 });
-            const tcGrepArgs = JSON.stringify({ pattern: 'processDisplayMode', path: 'webui/src' });
-            const tcEditArgs = JSON.stringify({
-              path: 'webui/src/components/chat/TurnProcessCard.tsx',
-              old_string: 'const [open, setOpen] = useState(false);',
-              new_string: 'const autoOpen = summary.hasAttention || group.hasSearchHit;\nconst [open, setOpen] = useState(autoOpen);',
-            });
-            const tcCmdArgs = JSON.stringify({
-              summary: simulateFailure ? '运行失效校验以触发异常保护展示' : '执行前端类型检查与单元测试',
-              command: simulateFailure ? 'cargo test --test failing_case' : 'cd webui && npm run typecheck && node --test src/lib/processDisplay.test.ts',
+这段文字会以随机速度逐块渲染，用于预览 TTFT 与 TPS 的实时变化。
+
+- TTFT 等待期间动态增长
+- TPS 随输出速度实时波动
+- 结束后冻结最终值`;
+            const chunks = finalReply.match(/[\s\S]{1,4}/g) ?? [finalReply];
+            const ttftMs = 350 + Math.floor(Math.random() * 900);
+            let cursor = 0;
+            let perfElapsed = 0;
+            let tps = 80 + Math.random() * 40;
+            const sendPerf = () => sendEvent({
+              type: 'model_perf_update',
+              request_id: requestId,
+              message_id: liveMsgId,
+              ttft_ms: ttftMs,
+              tps: Math.round(tps),
             });
 
-            const c1 = newMockId('call_r');
-            const c2 = newMockId('call_g');
-            const c3 = newMockId('call_e');
-            const c4 = newMockId('call_b');
+            sendEvent({ type: 'model_request_started', request_id: requestId });
 
-            timers.push(setTimeout(() => {
-              sendEvent({ type: 'reasoning', content: reasoningChunk1, message_id: liveMsgId });
-            }, 120));
+            const streamFinalAnswer = () => {
+              if (res.writableEnded) return;
+              if (cursor === 0) {
+                sendEvent({
+                  type: 'model_first_token',
+                  request_id: requestId,
+                  message_id: liveMsgId,
+                  ttft_ms: ttftMs,
+                });
+              }
+              if (cursor < chunks.length) {
+                const chunk = chunks[cursor++]!;
+                sendEvent({ type: 'text', content: chunk, message_id: liveMsgId });
+                const delay = 45 + Math.floor(Math.random() * 150);
+                perfElapsed += delay;
+                tps = Math.max(35, Math.min(160, tps + (Math.random() - 0.5) * 28));
+                if (perfElapsed >= 250 || cursor === chunks.length) {
+                  perfElapsed = 0;
+                  sendPerf();
+                }
+                timers.push(setTimeout(streamFinalAnswer, delay));
+                return;
+              }
 
-            timers.push(setTimeout(() => {
-              sendEvent({ type: 'reasoning', content: reasoningChunk2, message_id: liveMsgId });
-            }, 620));
-
-            timers.push(setTimeout(() => {
-              sendEvent({ type: 'tool_start', id: c1, name: 'read', arguments: tcReadArgs, message_id: liveMsgId });
-              sendEvent({ type: 'tool_timing', id: c1, status: 'running', started_at: mockNow() });
-            }, 1150));
-
-            timers.push(setTimeout(() => {
-              sendEvent({
-                type: 'tool_result',
-                id: c1,
-                name: 'read',
-                success: true,
-                output: 'Read 120 lines from webui/src/lib/processDisplay.ts',
-                duration_ms: 600,
-              });
-              sendEvent({ type: 'tool_start', id: c2, name: 'grep', arguments: tcGrepArgs, message_id: liveMsgId });
-              sendEvent({ type: 'tool_timing', id: c2, status: 'running', started_at: mockNow() });
-            }, 1750));
-
-            timers.push(setTimeout(() => {
-              sendEvent({
-                type: 'tool_result',
-                id: c2,
-                name: 'grep',
-                success: true,
-                output: 'Matched 9 occurrences across settings.tsx, SystemSettingsDialog.tsx, Chat.tsx',
-                duration_ms: 580,
-              });
-              sendEvent({ type: 'reasoning', content: reasoningChunk3, message_id: liveMsgId });
-            }, 2350));
-
-            timers.push(setTimeout(() => {
-              sendEvent({ type: 'reasoning', content: reasoningChunk4, message_id: liveMsgId });
-            }, 2900));
-
-            timers.push(setTimeout(() => {
-              sendEvent({ type: 'tool_start', id: c3, name: 'edit', arguments: tcEditArgs, message_id: liveMsgId });
-              sendEvent({ type: 'tool_timing', id: c3, status: 'running', started_at: mockNow() });
-            }, 3400));
-
-            timers.push(setTimeout(() => {
-              sendEvent({
-                type: 'tool_result',
-                id: c3,
-                name: 'edit',
-                success: true,
-                output: 'Edited webui/src/components/chat/TurnProcessCard.tsx (+2 -1)',
-                duration_ms: 590,
-              });
-              sendEvent({ type: 'tool_start', id: c4, name: 'run_command', arguments: tcCmdArgs, message_id: liveMsgId });
-              sendEvent({ type: 'tool_timing', id: c4, status: 'running', started_at: mockNow() });
-            }, 4000));
-
-            timers.push(setTimeout(() => {
-              sendEvent({
-                type: 'tool_output',
-                id: c4,
-                chunk: '> tsc --noEmit\n✓ Checking TypeScript types...\n',
-              });
-            }, 4500));
-
-            timers.push(setTimeout(() => {
-              sendEvent({
-                type: 'tool_output',
-                id: c4,
-                chunk: simulateFailure
-                  ? '> cargo test --test failing_case\nthread main panicked at assertion_failed\n'
-                  : '> node --test src/lib/processDisplay.test.ts\n✔ 12 subtests passing...\n',
-              });
-            }, 5000));
-
-            const cmdOutput = simulateFailure
-              ? '> tsc --noEmit\n✓ Checking TypeScript types...\n> cargo test --test failing_case\nerror: assertion `process_group_collapsed` failed in failing_case\nExit code: 101'
-              : '> tsc --noEmit\n✓ Checking TypeScript types...\n> node --test src/lib/processDisplay.test.ts\n✓ tsc --noEmit passed\n✔ 12 tests passed (0 failed)';
-            const finalReply = simulateFailure
-              ? `针对「${userText.slice(0, 60)}」的模拟执行发现异常：由于最后一条命令返回非零状态，「关键细节」模式已自动为你展开失败过程以便直接排查！`
-              : `已完成针对「${userText.slice(0, 60) || '请求'}」的多步分析与验证：\n\n- 流式阶段单行实时投影最新思考或当前命令，展开列表自动滚至最新步；\n- 回合完成后全部工作过程已自动收敛至紧凑摘要栏，与正文保持紧凑间距。`;
-
-            timers.push(setTimeout(() => {
-              sendEvent({
-                type: 'tool_result',
-                id: c4,
-                name: 'run_command',
-                success: !simulateFailure,
-                output: cmdOutput,
-                duration_ms: 1550,
-              });
-              sendEvent({ type: 'text', content: finalReply, message_id: liveMsgId });
-            }, 5550));
-
-            timers.push(setTimeout(() => {
               const endNow = mockNow();
-              const persistedTools: MockToolCall[] = [
-                { id: c1, name: 'read', arguments: tcReadArgs, status: 'done', duration_ms: 600, output: 'Read 120 lines from webui/src/lib/processDisplay.ts' },
-                { id: c2, name: 'grep', arguments: tcGrepArgs, status: 'done', duration_ms: 580, output: 'Matched 9 occurrences across settings.tsx, SystemSettingsDialog.tsx, Chat.tsx' },
-                { id: c3, name: 'edit', arguments: tcEditArgs, status: 'done', duration_ms: 590, output: 'Edited webui/src/components/chat/TurnProcessCard.tsx (+2 -1)' },
-                {
-                  id: c4,
-                  name: 'run_command',
-                  arguments: tcCmdArgs,
-                  status: simulateFailure ? 'error' : 'done',
-                  duration_ms: 1550,
-                  output: cmdOutput,
-                },
-              ];
               sess!.messages.push({
                 id: liveMsgId,
                 role: 'assistant',
-                reasoning: `${reasoningChunk1}${reasoningChunk2}${reasoningChunk3}${reasoningChunk4}`,
                 content: finalReply,
                 created_at: endNow,
-                elapsed_ms: 5750,
-                tool_calls: persistedTools,
+                elapsed_ms: ttftMs + chunks.length * 90,
               });
               sess!.updated_at = endNow;
               runningChats.delete(sess!.id);
               sendEvent({
                 type: 'done',
                 session_id: sess!.id,
-                tokens: { prompt: 2400, completion: 185, total: 2585, cached: 1200 },
+                tokens: {
+                  prompt: 2400,
+                  completion: Math.ceil(finalReply.length / 3.5),
+                  total: 2400 + Math.ceil(finalReply.length / 3.5),
+                  cached: 1200,
+                  request_id: requestId,
+                  message_id: liveMsgId,
+                  ttft_ms: ttftMs,
+                  output_tps: Math.round(tps),
+                },
                 tool_calls: null,
               });
               if (!res.writableEnded) res.end();
-            }, 5800));
+            };
+
+            timers.push(setTimeout(streamFinalAnswer, ttftMs));
           });
           return;
         }

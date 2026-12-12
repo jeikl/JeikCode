@@ -29,8 +29,9 @@ mod api_config;
 mod api_git;
 pub mod api_git_webhook;
 mod api_provider;
-pub use api_provider::fetch_upstream_model_ids;
+pub use api_provider::{fetch_upstream_model_ids, fetch_upstream_models};
 pub mod api_schedule;
+mod api_security;
 mod api_settings;
 mod api_update;
 pub mod approval_mode;
@@ -2267,6 +2268,7 @@ mod global_events_tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: Some(1_234),
         })
         .expect("send Done");
         tx.send(ChatEvent::Stopped).expect("send Stopped");
@@ -3014,6 +3016,7 @@ fn append_promoted_steers(
             reasoning: None,
             synthetic: false,
             internal_origin: Some("promoted_steer".into()),
+            is_steer: true,
             tool_calls: None,
             tool_result: None,
             artifacts: None,
@@ -3245,6 +3248,23 @@ fn prune_rewound_turn_stats(
     )
 }
 
+/// 会话快照遭 WebUI 编辑 / 删除 / 回溯改写后，统一校验并作废过期的在飞预压缩及侧文件。
+fn invalidate_session_precompute_after_mutation(
+    manager: &NativeSessionManager,
+    id: &str,
+    messages: &[jeikcode_kernel::message::Message],
+) {
+    jeikcode_capabilities::compaction::invalidate_active_precompute_for_session(id, messages);
+    if let Ok(pre_path) = manager.precompact_path(id) {
+        let arch = manager.artifacts_dir(id).ok();
+        jeikcode_capabilities::compaction::invalidate_precompute_sidecar_if_stale_at(
+            &pre_path,
+            arch.as_deref(),
+            messages,
+        );
+    }
+}
+
 fn resync_todo_board_after_rewind(id: &str, messages: &[jeikcode_kernel::message::Message]) {
     // 删除/回溯只回退被删掉的那些 todo 动作，保留更早轮次建立/修改过的项。
     // 按**剩余转录**重新推导；板身份（id + 单调 seq）原地重绑，撤销不会被
@@ -3466,6 +3486,10 @@ pub struct SessionTokenUsage {
     pub cached_estimated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctx_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tps: Option<f32>,
 }
 
 fn estimate_prefix_cached_tokens(current_prompt: usize, previous_prompt: usize) -> usize {
@@ -3550,6 +3574,8 @@ fn footer_from_last_request(
     cached: usize,
     ctx_window: Option<usize>,
     cached_estimated: bool,
+    ttft_ms: Option<u64>,
+    output_tps: Option<f32>,
 ) -> SessionTokenUsage {
     let cached = if prompt == 0 { 0 } else { cached.min(prompt) };
     SessionTokenUsage {
@@ -3559,19 +3585,32 @@ fn footer_from_last_request(
         cached,
         cached_estimated,
         ctx_window,
+        ttft_ms,
+        output_tps,
     }
+}
+
+struct LastAssistantRequestUsage {
+    prompt: usize,
+    completion: usize,
+    cached: usize,
+    ctx_window: usize,
+    ttft_ms: Option<u64>,
+    output_tps: Option<f32>,
 }
 
 fn last_assistant_request_usage(
     messages: &[jeikcode_kernel::message::Message],
-) -> Option<(usize, usize, usize, usize)> {
+    cancelled_after_message: usize,
+) -> Option<LastAssistantRequestUsage> {
     use jeikcode_kernel::message::Role;
-    let meta = messages
+    let end = cancelled_after_message.min(messages.len());
+    let index = messages[..end]
         .iter()
-        .rev()
-        .find(|message| message.role == Role::Assistant)?
-        .meta
-        .as_ref()?;
+        .rposition(|message| message.role == Role::Assistant)?;
+    // 取消回合的 partial assistant 仍保留在转录里，但不能成为 footer 基线。
+    // 只检查边界前最后一条助手；若它没有 meta，继续沿用 TurnStat 回退。
+    let meta = messages[index].meta.as_ref()?;
     let prompt = if meta.tokens.prompt > 0 {
         meta.tokens.prompt as usize
     } else {
@@ -3580,10 +3619,35 @@ fn last_assistant_request_usage(
     let completion = meta.tokens.completion as usize;
     let cached = meta.tokens.cached as usize;
     let ctx_window = meta.ctx_window as usize;
-    if prompt == 0 && completion == 0 {
+    if prompt == 0 && completion == 0 && meta.ttft_ms.is_none() && meta.output_tps.is_none() {
         return None;
     }
-    Some((prompt, completion, cached, ctx_window))
+    Some(LastAssistantRequestUsage {
+        prompt,
+        completion,
+        cached,
+        ctx_window,
+        ttft_ms: meta.ttft_ms,
+        output_tps: meta.output_tps,
+    })
+}
+
+/// 末尾取消回合开始前的消息数；边界之后的 assistant 都是取消半成品。
+/// 若全部回合都已取消，边界为 0；若后面又有正常完成回合，则没有取消尾巴。
+fn cancelled_footer_boundary(meta: &jeikcode_capabilities::session::SessionMeta) -> Option<usize> {
+    let mut completed_end = 0usize;
+    let mut boundary = None;
+    for stat in meta.turn_stats.iter().filter(|stat| stat.position_valid) {
+        if stat.stop_reason.as_deref() == Some("cancelled") {
+            if boundary.is_none() {
+                boundary = Some(completed_end);
+            }
+        } else {
+            completed_end = stat.after_message;
+            boundary = None;
+        }
+    }
+    boundary
 }
 
 fn estimate_cache_from_previous_turn(
@@ -3597,7 +3661,7 @@ fn estimate_cache_from_previous_turn(
         .turn_stats
         .iter()
         .rev()
-        .filter(|stat| stat.position_valid)
+        .filter(|stat| stat.position_valid && stat.stop_reason.as_deref() != Some("cancelled"))
         .skip(1)
         .map(turn_stat_occupancy_tokens)
         .find(|value| *value > 0)?;
@@ -3620,29 +3684,38 @@ pub(crate) fn session_token_usage_from_session(
             0,
             None,
             false,
+            None,
+            None,
         ));
     }
-    if let Some((prompt, completion, cached, ctx_window)) =
-        last_assistant_request_usage(&snapshot.messages)
+    let cancelled_boundary = cancelled_footer_boundary(meta);
+    if let Some(usage) =
+        last_assistant_request_usage(&snapshot.messages, cancelled_boundary.unwrap_or(usize::MAX))
     {
         let mut cached_estimated = false;
-        let cached = if cached > 0 && cached <= prompt {
-            cached
-        } else if let Some(estimated) = estimate_cache_from_previous_turn(meta, prompt) {
+        let cached = if usage.cached > 0 && usage.cached <= usage.prompt {
+            usage.cached
+        } else if let Some(estimated) = estimate_cache_from_previous_turn(meta, usage.prompt) {
             cached_estimated = true;
             estimated
         } else {
             0
         };
         return Some(footer_from_last_request(
-            prompt,
-            completion,
+            usage.prompt,
+            usage.completion,
             cached,
-            (ctx_window > 0).then_some(ctx_window),
+            (usage.ctx_window > 0).then_some(usage.ctx_window),
             cached_estimated,
+            usage.ttft_ms,
+            usage.output_tps,
         ));
     }
-    session_token_usage_from_meta(meta)
+    if let Some(usage) = session_token_usage_from_meta(meta) {
+        return Some(usage);
+    }
+    // 首轮即取消：明确返回空基线，避免客户端从 partial 转录估算出假的 Tokens。
+    cancelled_boundary.map(|_| footer_from_last_request(0, 0, 0, None, false, None, None))
 }
 
 /// Occupancy fallback when the snapshot has no last-request `MessageMeta`.
@@ -3650,7 +3723,11 @@ pub(crate) fn session_token_usage_from_session(
 pub(crate) fn session_token_usage_from_meta(
     meta: &jeikcode_capabilities::session::SessionMeta,
 ) -> Option<SessionTokenUsage> {
-    let stat = meta.turn_stats.iter().rev().find(|s| s.position_valid)?;
+    let stat = meta
+        .turn_stats
+        .iter()
+        .rev()
+        .find(|s| s.position_valid && s.stop_reason.as_deref() != Some("cancelled"))?;
     if stat.used_tokens == 0 && stat.total_tokens == 0 && stat.model_usage.is_empty() {
         return None;
     }
@@ -3678,6 +3755,8 @@ pub(crate) fn session_token_usage_from_meta(
         cached,
         ctx_window,
         cached_estimated,
+        None,
+        None,
     ))
 }
 
@@ -4496,16 +4575,8 @@ impl ActiveChatRegistry {
                                     skipped,
                                     "standby chat watcher lagged; disconnecting for resync"
                                 );
-                                let _ = tx.send((
-                                    0,
-                                    ChatEvent::Error {
-                                        message: format!(
-                                            "chat stream lagged by {skipped} events; reconnect"
-                                        ),
-                                        message_id: None,
-                                        event_id: None,
-                                    },
-                                ));
+                                // 滞后丢失事件必须通知前端重同步，不能伪装成 ChatEvent::Error 终结回合
+                                let _ = tx.send((0, ChatEvent::Resync { skipped }));
                                 break;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -5271,6 +5342,12 @@ pub(crate) enum GlobalWireEvent {
         provider: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         effort: Option<ModelEffortWire>,
+        /// Complete session-local request parameters, when the change affects them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_params: Option<SessionRequestParamsWire>,
+        /// True when only request parameters changed; clients must not switch models.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        request_params_only: bool,
         /// 本轮仍在跑，参数已落盘、下一轮生效（仅作 UI 提示，不参与合并）。
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         deferred: bool,
@@ -5338,6 +5415,11 @@ pub(crate) enum GlobalWireEvent {
     DesktopSettingsChanged {
         settings: crate::api_config::DesktopSettingsPayload,
     },
+    /// 上下文与压缩 6 项设置保存后跨实例实时广播同步。
+    #[serde(rename = "context_settings")]
+    ContextSettingsChanged {
+        settings: jeikcode_config::config::ContextCompactionSettings,
+    },
     /// 定时任务配置、开关或执行状态变更，通知所有前端实例刷新定时任务列表
     #[serde(rename = "schedules_updated")]
     SchedulesUpdated,
@@ -5353,6 +5435,28 @@ pub(crate) enum GlobalWireEvent {
 pub(crate) struct ModelEffortWire {
     pub reasoning_effort: Option<String>,
     pub thinking_budget: Option<u32>,
+}
+
+/// Complete effective request parameters for one session/provider pair.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct SessionRequestParamsWire {
+    pub model: String,
+    pub context_window: u32,
+    pub reasoning_history: String,
+    pub context_window_source: jeikcode_capabilities::session::SessionRequestSource,
+    pub reasoning_history_source: jeikcode_capabilities::session::SessionRequestSource,
+}
+
+impl From<jeikcode_capabilities::session::EffectiveSessionRequest> for SessionRequestParamsWire {
+    fn from(request: jeikcode_capabilities::session::EffectiveSessionRequest) -> Self {
+        Self {
+            model: request.model,
+            context_window: request.context_window,
+            reasoning_history: request.reasoning_history,
+            context_window_source: request.context_window_source,
+            reasoning_history_source: request.reasoning_history_source,
+        }
+    }
 }
 
 /// 全局 `steer_folded` 里的单条转向：只带跨端匹配所需的轻量字段。
@@ -5529,10 +5633,25 @@ pub(crate) fn publish_model_config(
     effort: Option<ModelEffortWire>,
     deferred: bool,
 ) {
+    publish_model_config_with_request(session_id, provider, effort, None, deferred);
+}
+
+/// Broadcast a model-config change including the complete effective request
+/// parameters for one session/provider pair.
+pub(crate) fn publish_model_config_with_request(
+    session_id: Option<&str>,
+    provider: Option<&str>,
+    effort: Option<ModelEffortWire>,
+    request_params: Option<SessionRequestParamsWire>,
+    deferred: bool,
+) {
+    let request_params_only = request_params.is_some();
     publish_global(GlobalWireEvent::ModelConfig {
         session_id: session_id.map(str::to_string),
         provider: provider.map(str::to_string),
         effort,
+        request_params,
+        request_params_only,
         deferred,
     });
 }
@@ -6304,145 +6423,218 @@ impl ReplayLog {
         let seq = self.next_seq;
         // SystemNotice 必须按 event_id 在整段缓冲内原位合并：重试过程往往夹杂 TextDelta/ToolCall，
         // 若仅检查 last_mut()，非相邻的进度修订会在重连回放时再次吐出多张卡。
-        let coalesced = if let ChatEvent::SystemNotice {
-            event_id,
-            revision,
-            status,
-            severity,
-            text,
-            part_id,
-            kind,
-            anchor_message_id,
-            anchor_part_id,
-            created_at,
-            ..
-        } = &event
-        {
-            if let Some((
-                prev_seq,
-                ChatEvent::SystemNotice {
-                    event_id: _,
-                    revision: prev_revision,
-                    status: prev_status,
-                    severity: prev_severity,
-                    text: prev_text,
+        let coalesced = match &event {
+            ChatEvent::SystemNotice {
+                event_id,
+                revision,
+                status,
+                severity,
+                text,
+                part_id,
+                kind,
+                anchor_message_id,
+                anchor_part_id,
+                created_at,
+                ..
+            } => {
+                if let Some((
+                    prev_seq,
+                    ChatEvent::SystemNotice {
+                        event_id: _,
+                        revision: prev_revision,
+                        status: prev_status,
+                        severity: prev_severity,
+                        text: prev_text,
+                        part_id: prev_part_id,
+                        kind: prev_kind,
+                        anchor_message_id: prev_anchor_message_id,
+                        anchor_part_id: prev_anchor_part_id,
+                        created_at: prev_created_at,
+                        ..
+                    },
+                )) = self.events.iter_mut().rev().find(|(_, candidate)| {
+                    matches!(
+                        candidate,
+                        ChatEvent::SystemNotice { event_id: prev_id, .. } if prev_id == event_id
+                    )
+                }) {
+                    let prev_settled = *prev_status == jeikcode_kernel::event::NoticeStatus::Settled;
+                    let incoming_settled = *status == jeikcode_kernel::event::NoticeStatus::Settled;
+                    if (!prev_settled || incoming_settled) && *revision >= *prev_revision {
+                        *prev_revision = *revision;
+                        *prev_status = *status;
+                        *prev_severity = *severity;
+                        *prev_text = text.clone();
+                        *prev_part_id = part_id.clone();
+                        *prev_kind = *kind;
+                        if anchor_message_id.is_some() {
+                            *prev_anchor_message_id = anchor_message_id.clone();
+                        }
+                        if anchor_part_id.is_some() {
+                            *prev_anchor_part_id = anchor_part_id.clone();
+                        }
+                        if prev_created_at.is_none() {
+                            *prev_created_at = *created_at;
+                        }
+                    }
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
+            // 每 250ms 广播一次的 ModelPerfUpdate 与 ToolProgress 属于覆盖型状态遥测，原地合并避免塞爆重放队列
+            ChatEvent::ModelPerfUpdate {
+                request_id,
+                message_id,
+                ttft_ms,
+                tps,
+            } => {
+                if let Some((
+                    prev_seq,
+                    ChatEvent::ModelPerfUpdate {
+                        ttft_ms: prev_ttft,
+                        tps: prev_tps,
+                        ..
+                    },
+                )) = self.events.iter_mut().rev().find(|(_, candidate)| {
+                    matches!(
+                        candidate,
+                        ChatEvent::ModelPerfUpdate {
+                            request_id: prev_req,
+                            message_id: prev_msg,
+                            ..
+                        } if prev_req == request_id && prev_msg == message_id
+                    )
+                }) {
+                    *prev_ttft = *ttft_ms;
+                    *prev_tps = *tps;
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
+            ChatEvent::ToolProgress { id, progress } => {
+                if let Some((prev_seq, ChatEvent::ToolProgress { progress: prev, .. })) =
+                    self.events.iter_mut().rev().find(|(_, candidate)| {
+                        matches!(candidate, ChatEvent::ToolProgress { id: prev_id, .. } if prev_id == id)
+                    })
+                {
+                    *prev = progress.clone();
+                    *prev_seq = seq;
+                    true
+                } else {
+                    false
+                }
+            }
+            // TextDelta / ReasoningDelta 允许跨越透明遥测帧向前合并；ToolOutputChunk 允许跨越遥测与其它工具输出向前合并
+            ChatEvent::TextDelta {
+                content,
+                message_id,
+                part_id,
+                part_rev,
+                ..
+            } => Self::coalesce_trailing_slot(&mut self.events, false, |prev_seq, candidate| {
+                if let ChatEvent::TextDelta {
+                    content: prev,
+                    message_id: prev_message_id,
                     part_id: prev_part_id,
-                    kind: prev_kind,
-                    anchor_message_id: prev_anchor_message_id,
-                    anchor_part_id: prev_anchor_part_id,
-                    created_at: prev_created_at,
+                    part_rev: prev_part_rev,
                     ..
-                },
-            )) = self.events.iter_mut().rev().find(|(_, candidate)| {
-                matches!(
-                    candidate,
-                    ChatEvent::SystemNotice { event_id: prev_id, .. } if prev_id == event_id
-                )
-            }) {
-                let prev_settled = *prev_status == jeikcode_kernel::event::NoticeStatus::Settled;
-                let incoming_settled = *status == jeikcode_kernel::event::NoticeStatus::Settled;
-                if (!prev_settled || incoming_settled) && *revision >= *prev_revision {
-                    *prev_revision = *revision;
-                    *prev_status = *status;
-                    *prev_severity = *severity;
-                    *prev_text = text.clone();
-                    *prev_part_id = part_id.clone();
-                    *prev_kind = *kind;
-                    if anchor_message_id.is_some() {
-                        *prev_anchor_message_id = anchor_message_id.clone();
-                    }
-                    if anchor_part_id.is_some() {
-                        *prev_anchor_part_id = anchor_part_id.clone();
-                    }
-                    if prev_created_at.is_none() {
-                        *prev_created_at = *created_at;
+                } = candidate
+                {
+                    if message_id == prev_message_id && part_id == prev_part_id {
+                        prev.push_str(content);
+                        if part_rev.is_some() {
+                            *prev_part_rev = *part_rev;
+                        }
+                        *prev_seq = seq;
+                        return true;
                     }
                 }
-                *prev_seq = seq;
-                true
-            } else {
                 false
-            }
-        } else {
-            false
-        };
-        let coalesced = if coalesced {
-            true
-        } else {
-            match (&event, self.events.last_mut()) {
-                (
-                    ChatEvent::TextDelta {
-                        content,
-                        message_id,
-                        part_id,
-                        part_rev,
-                        ..
-                    },
-                    Some((
-                        prev_seq,
-                        ChatEvent::TextDelta {
-                            content: prev,
-                            message_id: prev_message_id,
-                            part_id: prev_part_id,
-                            part_rev: prev_part_rev,
-                            ..
-                        },
-                    )),
-                ) if message_id == prev_message_id && part_id == prev_part_id => {
-                    prev.push_str(content);
-                    if part_rev.is_some() {
-                        *prev_part_rev = *part_rev;
+            }),
+            ChatEvent::ReasoningDelta {
+                content,
+                message_id,
+                part_id,
+                part_rev,
+                ..
+            } => Self::coalesce_trailing_slot(&mut self.events, false, |prev_seq, candidate| {
+                if let ChatEvent::ReasoningDelta {
+                    content: prev,
+                    message_id: prev_message_id,
+                    part_id: prev_part_id,
+                    part_rev: prev_part_rev,
+                    ..
+                } = candidate
+                {
+                    if message_id == prev_message_id && part_id == prev_part_id {
+                        prev.push_str(content);
+                        if part_rev.is_some() {
+                            *prev_part_rev = *part_rev;
+                        }
+                        *prev_seq = seq;
+                        return true;
                     }
-                    *prev_seq = seq;
-                    true
                 }
-                (
-                    ChatEvent::ReasoningDelta {
-                        content,
-                        message_id,
-                        part_id,
-                        part_rev,
-                        ..
-                    },
-                    Some((
-                        prev_seq,
-                        ChatEvent::ReasoningDelta {
-                            content: prev,
-                            message_id: prev_message_id,
-                            part_id: prev_part_id,
-                            part_rev: prev_part_rev,
-                            ..
-                        },
-                    )),
-                ) if message_id == prev_message_id && part_id == prev_part_id => {
-                    prev.push_str(content);
-                    if part_rev.is_some() {
-                        *prev_part_rev = *part_rev;
+                false
+            }),
+            ChatEvent::ToolOutputChunk { id, chunk } => {
+                Self::coalesce_trailing_slot(&mut self.events, true, |prev_seq, candidate| {
+                    if let ChatEvent::ToolOutputChunk {
+                        id: prev_id,
+                        chunk: prev,
+                    } = candidate
+                    {
+                        if id == prev_id {
+                            prev.push_str(chunk);
+                            *prev_seq = seq;
+                            return true;
+                        }
                     }
-                    *prev_seq = seq;
-                    true
-                }
-                (
-                    ChatEvent::ToolOutputChunk { id, chunk },
-                    Some((
-                        prev_seq,
-                        ChatEvent::ToolOutputChunk {
-                            id: prev_id,
-                            chunk: prev,
-                        },
-                    )),
-                ) if id == prev_id => {
-                    prev.push_str(chunk);
-                    *prev_seq = seq;
-                    true
-                }
-                _ => false,
+                    false
+                })
             }
+            _ => false,
         };
         if !coalesced {
             self.events.push((seq, event));
         }
         seq
+    }
+
+    fn is_transparent_telemetry(event: &ChatEvent) -> bool {
+        matches!(
+            event,
+            ChatEvent::ModelPerfUpdate { .. }
+                | ChatEvent::ModelFirstToken { .. }
+                | ChatEvent::ToolProgress { .. }
+        )
+    }
+
+    fn coalesce_trailing_slot<F>(
+        events: &mut [(u64, ChatEvent)],
+        skip_other_tool_output: bool,
+        mut try_merge: F,
+    ) -> bool
+    where
+        F: FnMut(&mut u64, &mut ChatEvent) -> bool,
+    {
+        for (prev_seq, candidate) in events.iter_mut().rev() {
+            if Self::is_transparent_telemetry(candidate) {
+                continue;
+            }
+            if try_merge(prev_seq, candidate) {
+                return true;
+            }
+            if skip_other_tool_output && matches!(candidate, ChatEvent::ToolOutputChunk { .. }) {
+                continue;
+            }
+            break;
+        }
+        false
     }
 }
 
@@ -7175,6 +7367,9 @@ pub struct MessageInfo {
     pub synthetic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_origin: Option<String>,
+    /// 是否属于当前回合内 mid-turn steer 注入的用户输入（与原始 steer 包裹及 `promoted_steer` 一致）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_steer: bool,
     /// User-facing text. For user rows the display pipeline already unwraps the
     /// user envelope and strips injected reminders; clients must render THIS
     /// instead of re-parsing protocol strings out of `content`.
@@ -7217,6 +7412,10 @@ pub struct MessageInfo {
     /// span) so refresh / session switch still shows the live "用时" total.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    /// True when `elapsed_ms` came from persisted server `TurnStat.duration_ms`
+    /// (already adjusted for interactive wait pauses) rather than raw wall-clock span.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_authoritative: Option<bool>,
     /// Display-only runtime model-switch marker for this assistant round.
     /// Joined from `<session>.model-switches.jsonl` by message id; never part
     /// of the kernel conversation or a provider request.
@@ -7549,6 +7748,7 @@ impl MessageInfo {
             reasoning: msg.reasoning.clone(),
             synthetic: msg.synthetic,
             internal_origin: msg.internal_origin.clone(),
+            is_steer: msg.is_steer,
             display_text,
             internal: Some(internal),
             editable,
@@ -7558,6 +7758,7 @@ impl MessageInfo {
             images,
             created_at: (msg.created_at_ms > 0).then_some(msg.created_at_ms),
             elapsed_ms: msg.meta.as_ref().map(|m| m.elapsed_ms).filter(|&ms| ms > 0),
+            elapsed_authoritative: None,
             switch_to: None,
             notice: notice_info_from_kernel_message(msg),
         }
@@ -9820,15 +10021,24 @@ fn build_session_detail_response(
                             let boundary = messages[anchor + 1..].iter().find(|message| {
                                 message.role.eq_ignore_ascii_case("user") && !message.synthetic
                             });
+                            let boundary_turn_id = boundary
+                                .and_then(|message| message.turn_id)
+                                .filter(|&tid| tid > 0)
+                                .or_else(|| {
+                                    messages[anchor + 1..]
+                                        .iter()
+                                        .find_map(|m| m.turn_id.filter(|&tid| tid > 0))
+                                });
                             let inputs = jeikcode_capabilities::session::inputs::list_global(
                                 &session.meta.id,
                             );
-                            let prefix = display_prefix_from_transcript_with_inputs(
+                            let prefix = display_prefix_from_transcript_with_inputs_and_turn(
                                 &turns,
                                 &inputs,
                                 std::path::Path::new(&session.meta.working_dir),
                                 boundary.and_then(|message| message.created_at),
                                 boundary.map(|message| message.content.as_str()),
+                                boundary_turn_id,
                             );
                             messages = splice_compacted_display(messages, prefix);
                             propagate_contiguous_turn_ids(&mut messages);
@@ -9970,14 +10180,16 @@ fn build_session_detail_response(
                 turns: Vec::new(),
                 input_cursor: jeikcode_capabilities::session::inputs::cursor_global(&id),
                 messages: Vec::new(),
-                preferred_model: None,
+                preferred_model: crate::native_live::get_session_draft_provider(&id),
                 approval_mode: Some(
                     live_api::live_session_approval_mode(Some(&id))
                         .wire()
                         .to_string(),
                 ),
-                reasoning_effort: None,
-                thinking_budget: None,
+                reasoning_effort: crate::native_live::get_session_draft_effort(&id)
+                    .and_then(|(effort, _)| effort),
+                thinking_budget: crate::native_live::get_session_draft_effort(&id)
+                    .and_then(|(_, budget)| budget),
                 token_usage: None,
                 origin: jeikcode_capabilities::session::SessionOrigin::Manual,
                 todos: Vec::new(),
@@ -10090,7 +10302,8 @@ pub(crate) fn attach_display_images(
 
 fn is_steer_user_message(msg: &MessageInfo) -> bool {
     msg.role.eq_ignore_ascii_case("user")
-        && (msg.internal_origin.as_deref() == Some("promoted_steer")
+        && (msg.is_steer
+            || msg.internal_origin.as_deref() == Some("promoted_steer")
             || msg.content.contains("[jeikcode-steer]")
             || (msg.content.contains("<user-query>") && msg.content.contains("</user-query>")))
 }
@@ -10288,6 +10501,9 @@ pub(crate) fn stamp_turn_elapsed_on_last_assistants(
             };
             if let Some(total) = total {
                 messages[ai].elapsed_ms = Some(total);
+                if from_stat.is_some_and(|stat_ms| stat_ms == total) {
+                    messages[ai].elapsed_authoritative = Some(true);
+                }
             }
         }
         turn_i += stats_for_turn;
@@ -10378,6 +10594,9 @@ fn stamp_post_stop_steer_subturn(
             };
             if let Some(total) = total {
                 messages[ai].elapsed_ms = Some(total);
+                if from_stat.is_some_and(|stat_ms| stat_ms == total) {
+                    messages[ai].elapsed_authoritative = Some(true);
+                }
             }
         }
         start = j;
@@ -10789,21 +11008,43 @@ fn display_prefix_from_transcript_with_inputs(
     boundary_ts: Option<u64>,
     boundary_user: Option<&str>,
 ) -> Vec<MessageInfo> {
+    display_prefix_from_transcript_with_inputs_and_turn(
+        turns,
+        inputs,
+        working_dir,
+        boundary_ts,
+        boundary_user,
+        None,
+    )
+}
+
+fn display_prefix_from_transcript_with_inputs_and_turn(
+    turns: &[jeikcode_capabilities::session::TurnRecord],
+    inputs: &[jeikcode_capabilities::session::SessionInput],
+    working_dir: &std::path::Path,
+    boundary_ts: Option<u64>,
+    boundary_user: Option<&str>,
+    boundary_turn_id: Option<u64>,
+) -> Vec<MessageInfo> {
     let boundary_text = boundary_user.map(normalized_display_text);
     let boundary_unwrapped = boundary_user
         .map(|raw| normalized_user_input_text(working_dir, raw))
         .unwrap_or_default();
-    let split = turns
-        .iter()
-        .position(|turn| match boundary_ts {
-            Some(ts) if ts > 0 => u64::try_from(turn.ts).map(|t| t >= ts).unwrap_or(false),
-            _ => boundary_text
-                .as_deref()
-                .filter(|text| !text.is_empty())
-                .is_some_and(|text| {
-                    let user = normalized_display_text(&turn.user);
-                    !user.is_empty() && (text.starts_with(&user) || user.starts_with(text))
-                }),
+    // 优先按真实 `turn_id` 切分压缩前缀，免疫时间戳缺失或回填时钟偏移导致的 split=0 清空历史缺陷。
+    let split = boundary_turn_id
+        .filter(|&bt| bt > 0)
+        .and_then(|bt| turns.iter().position(|turn| turn.turn_id >= bt))
+        .or_else(|| {
+            turns.iter().position(|turn| match boundary_ts {
+                Some(ts) if ts > 0 => u64::try_from(turn.ts).map(|t| t >= ts).unwrap_or(false),
+                _ => boundary_text
+                    .as_deref()
+                    .filter(|text| !text.is_empty())
+                    .is_some_and(|text| {
+                        let user = normalized_display_text(&turn.user);
+                        !user.is_empty() && (text.starts_with(&user) || user.starts_with(text))
+                    }),
+            })
         })
         .unwrap_or(turns.len());
 
@@ -11198,7 +11439,9 @@ fn splice_compacted_display(
 
     // 记录 prefix 用户行下标，便于把快照 `head` 中幸存用户行的真实 `id` / `created_at`
     // 继承回对应的 `prefix` 用户行，防止覆盖丢 ID 导致尾视图无法与快照对齐。
-    let mut moved_head = Vec::new();
+    // 未匹配到的非系统/非合成首轮提问必须保留在最前（`leading_user_head`），绝不能被移到 `prefix` 与 `tail` 中间。
+    let mut leading_user_head = Vec::new();
+    let mut scaffolding_head = Vec::new();
     for message in head {
         if message.role.eq_ignore_ascii_case("system") || message.synthetic {
             let mut preserved = message.clone();
@@ -11208,7 +11451,7 @@ fn splice_compacted_display(
                 // 的时间都拉回会话创建时刻。
                 preserved.created_at = None;
             }
-            moved_head.push(preserved);
+            scaffolding_head.push(preserved);
             continue;
         }
         let text = message.content.trim();
@@ -11259,12 +11502,15 @@ fn splice_compacted_display(
         if message.role.eq_ignore_ascii_case("tool") {
             continue;
         }
-        moved_head.push(message.clone());
+        leading_user_head.push(message.clone());
     }
 
-    let mut out = Vec::with_capacity(prefix.len() + moved_head.len() + tail.len());
+    let mut out = Vec::with_capacity(
+        leading_user_head.len() + prefix.len() + scaffolding_head.len() + tail.len(),
+    );
+    out.extend(leading_user_head);
     out.extend(prefix);
-    out.extend(moved_head);
+    out.extend(scaffolding_head);
     out.extend(tail.iter().cloned());
     out
 }
@@ -11285,7 +11531,10 @@ fn display_turn_elapsed_overrides(
         .collect();
     let mut last_assistant: HashMap<u64, usize> = HashMap::new();
     for (index, record) in records.iter().enumerate() {
-        if record.role.eq_ignore_ascii_case("assistant") && record.turn_id != 0 {
+        if record.role.eq_ignore_ascii_case("assistant")
+            && record.turn_id != 0
+            && record.internal_origin.as_deref() != Some("turn_diagnostic")
+        {
             last_assistant.insert(record.turn_id, index);
         }
     }
@@ -11432,6 +11681,7 @@ fn display_record_to_message_info(
         reasoning: record.reasoning.clone(),
         synthetic: record.synthetic,
         internal_origin: record.internal_origin.clone(),
+        is_steer: record.is_steer || record.internal_origin.as_deref() == Some("promoted_steer"),
         display_text,
         internal: Some(internal),
         editable,
@@ -11441,6 +11691,7 @@ fn display_record_to_message_info(
         images,
         created_at: record.created_at,
         elapsed_ms: record.elapsed_ms,
+        elapsed_authoritative: None,
         notice,
     }
 }
@@ -11522,6 +11773,7 @@ fn mark_display_only_archive_rows(
         };
         if !snapshot_ids.contains(id) {
             message.internal_origin = Some("transcript_archive".to_string());
+            message.editable = Some(false);
         }
     }
 }
@@ -11556,6 +11808,7 @@ fn display_record_from_message_info(
         reasoning: message.reasoning.clone(),
         synthetic: message.synthetic,
         internal_origin: message.internal_origin.clone(),
+        is_steer: message.is_steer || message.internal_origin.as_deref() == Some("promoted_steer"),
         tool_calls: message
             .tool_calls
             .as_ref()
@@ -12362,7 +12615,35 @@ async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
 /// unexpected storage failure (`500`). Flattening everything into
 /// `io::Error::other` made that distinction impossible.
 fn delete_session_file(project_hash: &str, session_id: &str) -> anyhow::Result<()> {
-    crate::legacy_convert::delete_catalog_session_in_project(project_hash, session_id)?;
+    if let Some(working_dir) = crate::native_live::session_draft_working_dir(session_id) {
+        let manager = NativeSessionManager::for_project(&working_dir);
+        manager.update_session_request_params(session_id, &working_dir, |params| params.clear())?;
+        crate::native_live::take_session_draft(session_id);
+    } else {
+        match crate::legacy_convert::delete_catalog_session_in_project(project_hash, session_id) {
+            Ok(()) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<SessionStoreError>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                // A draft created before a restart has no in-memory registry or
+                // catalog row, but its request sidecar still owns the location.
+                let working_dir =
+                    jeikcode_capabilities::session::SessionManager::find_session_request_dir(
+                        &NativeSessionManager::sessions_root(),
+                        session_id,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("session {session_id:?} not found"))?;
+                NativeSessionManager::for_project(&working_dir).update_session_request_params(
+                    session_id,
+                    &working_dir,
+                    |params| params.clear(),
+                )?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
     sidebar_projects::remove_pinned_session(session_id);
     // 跨实例增量：删行 + 让客户端丢弃该 id 的本地缓存。
     publish_global(GlobalWireEvent::SessionDeleted {
@@ -13259,6 +13540,7 @@ async fn patch_session_message(
                 .into_response();
         }
         manager.clear_inflight_snapshot(&id);
+        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
         if truncate_after {
             // Identity, not timestamp: any durable input whose user row is not
             // in the surviving snapshot belongs to a removed branch. This also
@@ -13499,6 +13781,7 @@ async fn delete_session_message(
                 .into_response();
         }
         manager.clear_inflight_snapshot(&id);
+        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
         // Deleting a user turn removes its input identity; deleting a model run
         // keeps the user prompt. In both cases only inputs represented in the
         // surviving snapshot may remain projectable.
@@ -13699,6 +13982,7 @@ async fn truncate_session(
                 .into_response();
         }
         manager.clear_inflight_snapshot(&id);
+        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
         // Identity-based cleanup: the target survives or disappears according
         // to `inclusive`; either way, only rows represented in the surviving
         // snapshot may remain projectable.
@@ -13781,6 +14065,80 @@ async fn truncate_session(
     .await
 }
 
+/// 从只追加展示日志 `kept_display` 确定性重建内核消息列表，用于对已被压缩出工作集快照的早期只读历史执行原生分叉。
+fn reconstruct_messages_from_display(
+    source_snapshot_messages: &[jeikcode_kernel::message::Message],
+    kept_display: &[jeikcode_capabilities::session::DisplayRecord],
+) -> Vec<jeikcode_kernel::message::Message> {
+    use jeikcode_kernel::message::{ImageContent, Message, MessageMeta, Role};
+    use jeikcode_kernel::tool::ToolCall;
+
+    let mut out: Vec<Message> = source_snapshot_messages
+        .iter()
+        .take_while(|m| m.role == Role::System || m.synthetic)
+        .cloned()
+        .collect();
+
+    for record in kept_display {
+        if record.synthetic || record.role.eq_ignore_ascii_case("system") {
+            continue;
+        }
+        if matches!(
+            record.internal_origin.as_deref(),
+            Some("turn_diagnostic") | Some("presentation") | Some("verify_cadence")
+        ) {
+            continue;
+        }
+        if record.role.eq_ignore_ascii_case("user") {
+            let mut msg = Message::user(record.content.clone());
+            msg.id = record.id.clone();
+            msg.created_at_ms = record.created_at.unwrap_or(0);
+            msg.is_steer = record.is_steer;
+            msg.images = record
+                .images
+                .iter()
+                .filter(|img| !img.missing && !img.data.is_empty())
+                .map(|img| ImageContent {
+                    media_type: img.media_type.clone(),
+                    data: img.data.clone(),
+                })
+                .collect();
+            out.push(msg);
+        } else if record.role.eq_ignore_ascii_case("assistant") {
+            let tool_calls = record
+                .tool_calls
+                .iter()
+                .map(|tc| ToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: tc.arguments.clone(),
+                })
+                .collect();
+            let mut msg = Message::assistant(record.content.clone(), tool_calls);
+            msg.id = record.id.clone();
+            msg.created_at_ms = record.created_at.unwrap_or(0);
+            msg.reasoning = record.reasoning.clone();
+            if record.turn_id > 0 {
+                msg.meta = Some(MessageMeta {
+                    turn_id: record.turn_id,
+                    elapsed_ms: record.elapsed_ms.unwrap_or(0),
+                    ..MessageMeta::default()
+                });
+            }
+            out.push(msg);
+        } else if record.role.eq_ignore_ascii_case("tool") {
+            let call_id = record.tool_call_id.clone().unwrap_or_default();
+            let mut msg = Message::tool_result(call_id, record.content.clone(), record.is_error);
+            msg.id = record.id.clone();
+            msg.created_at_ms = record.created_at.unwrap_or(0);
+            out.push(msg);
+        }
+    }
+
+    jeikcode_kernel::message::Conversation::repair_pairing(&mut out);
+    out
+}
+
 /// POST /projects/:hash/sessions/:id/fork - Fork (branch) a session
 async fn fork_session(
     State(state): State<AppState>,
@@ -13840,43 +14198,84 @@ async fn fork_session(
                 .target_message_id
                 .as_deref()
                 .is_some_and(|id| !id.trim().is_empty());
-        let target_message_count = if has_explicit_target {
+        let mut reconstructed_pre_compaction: Option<(
+            Vec<jeikcode_kernel::message::Message>,
+            String,
+            bool,
+        )> = None;
+        let mut resolved_snapshot_cut: Option<(usize, Option<String>, bool)> = None;
+        if has_explicit_target {
             let target_index = req.target_index.unwrap_or(0);
             let inclusive = req.inclusive.unwrap_or(true);
-            let Some(real_index) = resolve_target_message_index(
+            if let Some(real_index) = resolve_target_message_index(
                 &source.snapshot.messages,
                 target_index,
                 req.expected_text.as_deref(),
                 req.expected_role.as_deref(),
                 req.target_message_id.as_deref(),
-            ) else {
-                // 与 patch/truncate 共用严格 fail-closed 契约：显式目标在工作集 snapshot 中找不到时，
-                // 绝不做模糊重写或按 display 坐标硬截断（避免压缩/陈旧视图截到错误回合）。
-                if target_compacted_in_display(&manager, &source_id, req.target_message_id.as_deref()) {
+            ) {
+                let keep_count = if inclusive {
+                    (real_index + 1).min(source.snapshot.messages.len())
+                } else {
+                    real_index.min(source.snapshot.messages.len())
+                };
+                let cut_id = source
+                    .snapshot
+                    .messages
+                    .get(real_index)
+                    .and_then(|m| m.id.clone())
+                    .or_else(|| {
+                        req.target_message_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+                resolved_snapshot_cut = Some((keep_count, cut_id, inclusive));
+            } else {
+                // 目标已被压缩出工作集 snapshot 时，改从只追加 `.display.jsonl` 按精确 ID 确定性重建历史并分叉。
+                let target_id_opt = req
+                    .target_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(target_id) = target_id_opt {
+                    if let Ok(Some((_, records))) = manager.read_display(&source_id) {
+                        if let Some(cut_idx) =
+                            records.iter().rposition(|r| r.id.as_deref() == Some(target_id))
+                        {
+                            let keep_len = if inclusive { cut_idx + 1 } else { cut_idx };
+                            let messages = reconstruct_messages_from_display(
+                                &source.snapshot.messages,
+                                &records[..keep_len],
+                            );
+                            if messages.iter().all(|m| {
+                                m.role == jeikcode_kernel::message::Role::System || m.synthetic
+                            }) {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(serde_json::json!({
+                                        "success": false,
+                                        "error": "no messages remain before target"
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            reconstructed_pre_compaction =
+                                Some((messages, target_id.to_string(), inclusive));
+                        }
+                    }
+                }
+                if reconstructed_pre_compaction.is_none() {
                     return (
-                        StatusCode::CONFLICT,
-                        Json(serde_json::json!({
-                            "success": false,
-                            "compacted": true,
-                            "error": "target message was compacted out of context"
-                        })),
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "success": false, "error": "target message not found" })),
                     )
                         .into_response();
                 }
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({ "success": false, "error": "target message not found" })),
-                )
-                    .into_response();
-            };
-            Some(if inclusive {
-                (real_index + 1).min(source.snapshot.messages.len())
-            } else {
-                real_index.min(source.snapshot.messages.len())
-            })
-        } else {
-            None
-        };
+            }
+        }
+        let target_message_count = resolved_snapshot_cut.as_ref().map(|(c, _, _)| *c);
 
         let resolved_target_dir = req
             .working_dir
@@ -13963,14 +14362,30 @@ async fn fork_session(
             None
         };
 
+        let (effective_custom_messages, display_cut_owned): (
+            Option<Vec<jeikcode_kernel::message::Message>>,
+            Option<(String, bool)>,
+        ) = if let Some((messages, target_id, inclusive)) = reconstructed_pre_compaction {
+            (Some(messages), Some((target_id, inclusive)))
+        } else {
+            let cut = resolved_snapshot_cut
+                .as_ref()
+                .and_then(|(_, cut_id, inc)| cut_id.clone().map(|id| (id, *inc)));
+            (custom_messages, cut)
+        };
+        let display_cut_ref = display_cut_owned
+            .as_ref()
+            .map(|(id, inc)| (id.as_str(), *inc));
+
         let new_id = uuid::Uuid::new_v4().to_string();
         let now = jeikcode_capabilities::session::now_ms();
-        let (mut forked, lease) = match manager.fork_native_session_with_messages_into(
+        let (mut forked, lease) = match manager.fork_native_session_with_cut_into(
             &dest_manager,
             &source_id,
             &new_id,
-            custom_messages,
+            effective_custom_messages,
             target_message_count,
+            display_cut_ref,
             target_wd_str.as_deref(),
             now,
         ) {
@@ -14026,6 +14441,34 @@ async fn fork_session(
         )
         .await;
 
+        // `reconcile_forked_snapshot_for_workspace` 可能增删前置系统/工作区脚手架块导致下标偏移，
+        // 必须在最终提交前按真实存活消息重新对齐 `turn_stats[*].after_message` 坐标。
+        if !forked.meta.turn_stats.is_empty()
+            || forked
+                .snapshot
+                .messages
+                .iter()
+                .any(|m| m.meta.as_ref().is_some_and(|mm| mm.turn_id > 0))
+        {
+            let has_native_stats = forked
+                .meta
+                .turn_stats
+                .iter()
+                .any(|s| s.position_valid && s.turn_id > 0)
+                || forked
+                    .snapshot
+                    .messages
+                    .iter()
+                    .any(|m| m.meta.as_ref().is_some_and(|mm| mm.turn_id > 0));
+            if has_native_stats {
+                forked.meta.turn_stats =
+                    jeikcode_capabilities::session::manager::rebuild_forked_turn_stats(
+                        &forked.snapshot.messages,
+                        &forked.meta.turn_stats,
+                    );
+            }
+        }
+
         forked.meta.updated_at = now.saturating_add(1);
         forked.meta.message_count = u32::try_from(forked.snapshot.messages.len()).unwrap_or(0);
         // 用户通过 /fork 创建的是独立对话分支，不得被自动恢复分叉的侧栏折叠或 GC 清理隐藏。
@@ -14047,11 +14490,13 @@ async fn fork_session(
             forked.meta.user_renamed = true;
         }
         let next_meta = forked.meta.clone();
+        let next_presentation = forked.presentation.clone();
         let write_res = dest_manager.commit_native_runtime_mutation(
             &lease,
             &forked.snapshot,
-            |_, meta, _| {
+            |_, meta, presentation| {
                 *meta = next_meta;
+                *presentation = next_presentation;
                 Ok(())
             },
         );
@@ -14278,6 +14723,12 @@ pub struct ModelInfo {
     pub reasoning_effort: Option<String>,
     /// Available reasoning effort levels for this model (e.g. `["low", "medium", "high", "xhigh"]`).
     pub reasoning_levels: Vec<String>,
+    /// Explicit reasoning-model capability, when configured or inferred.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_model: Option<bool>,
+    /// Model-level thinking-history policy; session overrides live separately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_history: Option<String>,
     /// Model's configured context window size in tokens, if known (e.g. 128000, 1000000).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<usize>,
@@ -14326,6 +14777,8 @@ fn models_from_config(config: &Config) -> Vec<ModelInfo> {
                 ),
                 reasoning_effort: p.reasoning_effort.clone(),
                 reasoning_levels: p.effective_reasoning_levels(),
+                reasoning_model: Some(p.is_reasoning_model()),
+                reasoning_history: p.reasoning_history.clone(),
                 context_window: Some(p.context_window).filter(|w| *w > 0),
                 thinking_budget: p.thinking_budget,
                 max_tokens: p.max_tokens,
@@ -14689,6 +15142,24 @@ pub enum ChatEvent {
     /// on the later `tool_result` frame. Purely observational.
     #[serde(rename = "tool_finished")]
     ToolFinished { id: String, success: bool },
+    /// Provider 请求已打开。仅用于驱动 TTFT 等待计时，不落盘。
+    #[serde(rename = "model_request_started")]
+    ModelRequestStarted { request_id: u64 },
+    /// 本轮首个有效内容 Token 已到达，携带权威 TTFT。
+    #[serde(rename = "model_first_token")]
+    ModelFirstToken {
+        request_id: u64,
+        message_id: String,
+        ttft_ms: u64,
+    },
+    /// 后端统一计算的实时 TPS，广播给所有实例。
+    #[serde(rename = "model_perf_update")]
+    ModelPerfUpdate {
+        request_id: u64,
+        message_id: String,
+        ttft_ms: u64,
+        tps: f32,
+    },
     /// Token usage update
     #[serde(rename = "tokens")]
     TokenUsage {
@@ -14699,6 +15170,14 @@ pub enum ChatEvent {
         /// so clients can tell an explicit miss apart from absent telemetry.
         #[serde(default)]
         cached: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttft_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tps: Option<f32>,
     },
     /// Artifact started - detected code block or HTML
     #[serde(rename = "artifact_start")]
@@ -14743,6 +15222,11 @@ pub enum ChatEvent {
         /// 替代文案包含与 `eventId` 前缀猜测）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         explained_by_event_id: Option<String>,
+        /// Full agent-loop wall-clock duration. Kept on the terminal frame so
+        /// background/protocol clients can render the same duration that a
+        /// foreground local stopwatch or a later disk reload would show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
     },
     /// A tool requires user approval. The browser must POST the decision back
     /// to `/chat/permission`, correlated by `session_id` and `approval_id`.
@@ -14868,6 +15352,9 @@ pub enum ChatEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
+    /// 广播通道发生滞后丢帧时通知客户端重同步（而非当作致命错误终止回合）。
+    #[serde(rename = "resync")]
+    Resync { skipped: u64 },
     /// AI session title generated / renamed
     #[serde(rename = "session_renamed")]
     SessionRenamed { session_id: String, name: String },
@@ -15013,6 +15500,8 @@ mod session_token_usage_tests {
                 cached: 32_540,
                 cached_estimated: false,
                 ctx_window: Some(1_000_000),
+                ttft_ms: None,
+                output_tps: None,
             }
         );
     }
@@ -15098,6 +15587,8 @@ mod session_token_usage_tests {
                 cached: 48_000,
                 cached_estimated: true,
                 ctx_window: Some(1_000_000),
+                ttft_ms: None,
+                output_tps: None,
             }
         );
         assert!(
@@ -15136,6 +15627,161 @@ mod session_token_usage_tests {
         assert_eq!(session_token_usage_from_meta(&meta), None);
     }
 
+    fn assistant_with_perf(turn_id: u64, prompt: u32, completion: u32) -> Message {
+        let mut assistant = Message::assistant("ok", Vec::new());
+        assistant.meta = Some(MessageMeta {
+            tokens: KernelTokenUsage {
+                prompt,
+                completion,
+                cached: prompt / 2,
+            },
+            used_tokens: prompt,
+            ctx_window: 1_000_000,
+            ttft_ms: Some(500 + turn_id as u64),
+            output_tps: Some(80.0 + turn_id as f32),
+            turn_id,
+            finish_reason: "incomplete".into(),
+            ..MessageMeta::default()
+        });
+        assistant
+    }
+
+    #[test]
+    fn cancelled_tail_restores_previous_completed_assistant_performance() {
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.turn_stats = vec![
+            usage_stat(10_000, 100, 8_000),
+            TurnStat {
+                stop_reason: Some("cancelled".into()),
+                ..usage_stat(12_000, 900, 8_000)
+            },
+        ];
+        meta.turn_stats[0].after_message = 2;
+        meta.turn_stats[1].after_message = 4;
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user("completed"),
+            assistant_with_perf(1, 10_000, 100),
+            Message::user("cancelled"),
+            assistant_with_perf(2, 12_000, 900),
+        ]);
+
+        let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
+        assert_eq!(usage.prompt, 10_000);
+        assert_eq!(usage.completion, 100);
+        assert_eq!(usage.ttft_ms, Some(501));
+        assert_eq!(usage.output_tps, Some(81.0));
+    }
+
+    #[test]
+    fn first_cancelled_turn_projects_an_empty_footer() {
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.turn_stats = vec![TurnStat {
+            stop_reason: Some("cancelled".into()),
+            ..usage_stat(12_000, 900, 8_000)
+        }];
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user("cancelled"),
+            assistant_with_perf(1, 12_000, 900),
+        ]);
+
+        let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
+        assert_eq!(usage.prompt, 0);
+        assert_eq!(usage.completion, 0);
+        assert_eq!(usage.ttft_ms, None);
+        assert_eq!(usage.output_tps, None);
+    }
+
+    #[test]
+    fn cancellation_between_tool_rounds_keeps_the_same_turn_baseline() {
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.turn_stats = vec![TurnStat {
+            stop_reason: Some("cancelled".into()),
+            ..usage_stat(12_000, 900, 8_000)
+        }];
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user("cancelled"),
+            Message::tool_result("call-1", "partial", false),
+            assistant_with_perf(1, 12_000, 900),
+        ]);
+
+        let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
+        assert_eq!(usage.total, 0);
+        assert_eq!(usage.ttft_ms, None);
+    }
+
+    #[test]
+    fn later_completed_turn_replaces_a_cancelled_footer_baseline() {
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        meta.turn_stats = vec![
+            TurnStat {
+                stop_reason: Some("cancelled".into()),
+                ..usage_stat(12_000, 900, 8_000)
+            },
+            usage_stat(20_000, 200, 10_000),
+        ];
+        meta.turn_stats[0].after_message = 2;
+        meta.turn_stats[1].after_message = 4;
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user("cancelled"),
+            assistant_with_perf(1, 12_000, 900),
+            Message::user("completed"),
+            assistant_with_perf(2, 20_000, 200),
+        ]);
+
+        let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
+        assert_eq!(usage.prompt, 20_000);
+        assert_eq!(usage.completion, 200);
+        assert_eq!(usage.ttft_ms, Some(502));
+    }
+
+    #[test]
+    fn cancelled_turn_without_assistant_meta_falls_back_to_previous_turn_stat() {
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        let mut completed = usage_stat(10_000, 100, 8_000);
+        completed.after_message = 2;
+        meta.turn_stats = vec![
+            completed,
+            TurnStat {
+                stop_reason: Some("cancelled".into()),
+                ..usage_stat(12_000, 900, 8_000)
+            },
+        ];
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user("completed"),
+            Message::assistant("legacy answer", Vec::new()),
+            Message::user("cancelled"),
+            assistant_with_perf(2, 12_000, 900),
+        ]);
+
+        let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
+        assert_eq!(usage.prompt, 10_000);
+        assert_eq!(usage.completion, 100);
+        assert_eq!(usage.ttft_ms, None);
+        assert_eq!(usage.output_tps, None);
+    }
+
+    #[test]
+    fn truncation_removes_cancelled_tail_baseline_after_rewind() {
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        let mut completed = usage_stat(10_000, 100, 8_000);
+        completed.after_message = 2;
+        meta.turn_stats = vec![
+            completed,
+            TurnStat {
+                stop_reason: Some("cancelled".into()),
+                ..usage_stat(12_000, 900, 8_000)
+            },
+        ];
+        let snapshot = SessionSnapshot::new(vec![
+            Message::user("completed"),
+            assistant_with_perf(1, 10_000, 100),
+        ]);
+
+        let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
+        assert_eq!(usage.prompt, 10_000);
+        assert_eq!(usage.ttft_ms, Some(501));
+    }
+
     #[test]
     fn restart_matches_live_last_request_not_billing_sum() {
         // Live footer last frame: prompt 200_000 + completion 1_500 = 201_500.
@@ -15151,6 +15797,9 @@ mod session_token_usage_tests {
             },
             used_tokens: 200_000,
             ctx_window: 1_000_000,
+            ttft_ms: Some(800),
+            output_tps: Some(42.5),
+            elapsed_ms: 5_000,
             ..MessageMeta::default()
         });
         let snapshot = SessionSnapshot::new(vec![Message::user("go"), assistant]);
@@ -15190,6 +15839,8 @@ mod session_token_usage_tests {
                 cached: 180_000,
                 cached_estimated: false,
                 ctx_window: Some(1_000_000),
+                ttft_ms: Some(800),
+                output_tps: Some(42.5),
             }
         );
         assert_eq!(
@@ -15669,6 +16320,9 @@ mod chat_event_type_tests {
                 completion: 5,
                 cached: 2,
             },
+            request_id: 42,
+            ttft_ms: Some(120),
+            elapsed_ms: 1_000,
             ..Default::default()
         };
         let events = projector.project_agent(
@@ -15683,9 +16337,62 @@ mod chat_event_type_tests {
                 completion: 5,
                 total: 12,
                 cached: 2,
+                request_id: Some(42),
+                message_id: None,
+                ttft_ms: Some(120),
+                output_tps: None,
             }]
         ));
         assert_eq!(projector.total_tokens, 12);
+    }
+
+    #[test]
+    fn model_perf_events_reach_chat_projection() {
+        let mut projector = ChatRuntimeProjector::default();
+        let started = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelRequestStarted { request_id: 7 },
+            "test-session",
+        );
+        assert!(matches!(
+            started.as_slice(),
+            [ChatEvent::ModelRequestStarted { request_id: 7 }]
+        ));
+
+        let first = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelFirstToken {
+                request_id: 7,
+                message_id: "m-1".into(),
+                ttft_ms: 120,
+            },
+            "test-session",
+        );
+        assert!(matches!(
+            first.as_slice(),
+            [ChatEvent::ModelFirstToken {
+                request_id: 7,
+                message_id,
+                ttft_ms: 120,
+            }] if message_id == "m-1"
+        ));
+
+        let update = projector.project_agent(
+            jeikcode_kernel::event::AgentEvent::ModelPerfUpdate {
+                request_id: 7,
+                message_id: "m-1".into(),
+                ttft_ms: 120,
+                tps: 96.5,
+            },
+            "test-session",
+        );
+        assert!(matches!(
+            update.as_slice(),
+            [ChatEvent::ModelPerfUpdate {
+                request_id: 7,
+                message_id,
+                ttft_ms: 120,
+                tps,
+            }] if message_id == "m-1" && (*tps - 96.5).abs() < 0.01
+        ));
     }
 
     #[test]
@@ -15776,7 +16483,10 @@ mod chat_event_type_tests {
                         snapshot: std::sync::Arc::new(
                             jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
                         ),
-                        stats: jeikcode_coding::RuntimeTurnStats::default(),
+                        stats: jeikcode_coding::RuntimeTurnStats {
+                            duration: std::time::Duration::from_millis(12_345),
+                            ..Default::default()
+                        },
                     },
                 ),
                 "session-1",
@@ -15788,6 +16498,7 @@ mod chat_event_type_tests {
                 .expect("TurnFinished must reach the HTTP terminal event");
             let json = serde_json::to_value(done).unwrap();
             assert_eq!(json["stop_reason"], expected);
+            assert_eq!(json["elapsed_ms"], 12_345);
         }
     }
 
@@ -16911,13 +17622,22 @@ pub(crate) fn ensure_v4_display_for_session(
             let boundary = messages[anchor + 1..]
                 .iter()
                 .find(|message| message.role.eq_ignore_ascii_case("user") && !message.synthetic);
+            let boundary_turn_id = boundary
+                .and_then(|message| message.turn_id)
+                .filter(|&tid| tid > 0)
+                .or_else(|| {
+                    messages[anchor + 1..]
+                        .iter()
+                        .find_map(|m| m.turn_id.filter(|&tid| tid > 0))
+                });
             let inputs = jeikcode_capabilities::session::inputs::list_global(&loaded.meta.id);
-            let prefix = display_prefix_from_transcript_with_inputs(
+            let prefix = display_prefix_from_transcript_with_inputs_and_turn(
                 &turns,
                 &inputs,
                 std::path::Path::new(&loaded.meta.working_dir),
                 boundary.and_then(|message| message.created_at),
                 boundary.map(|message| message.content.as_str()),
+                boundary_turn_id,
             );
             messages = splice_compacted_display(messages, prefix);
             propagate_contiguous_turn_ids(&mut messages);
@@ -17263,6 +17983,7 @@ impl ChatRuntimeProjector {
                     message: self.last_error.clone(),
                     message_id: self.notice_anchor(),
                     explained_by_event_id,
+                    elapsed_ms: Some(stats.duration.as_millis() as u64),
                 });
                 if reason == jeikcode_kernel::event::StopReason::Cancelled {
                     // Legacy clients still understand `stopped`; typed clients latch
@@ -17760,6 +18481,29 @@ impl ChatRuntimeProjector {
                 }
                 events
             }
+            Agent::ModelRequestStarted { request_id } => {
+                vec![ChatEvent::ModelRequestStarted { request_id }]
+            }
+            Agent::ModelFirstToken {
+                request_id,
+                message_id,
+                ttft_ms,
+            } => vec![ChatEvent::ModelFirstToken {
+                request_id,
+                message_id,
+                ttft_ms,
+            }],
+            Agent::ModelPerfUpdate {
+                request_id,
+                message_id,
+                ttft_ms,
+                tps,
+            } => vec![ChatEvent::ModelPerfUpdate {
+                request_id,
+                message_id,
+                ttft_ms,
+                tps,
+            }],
             Agent::Usage(meta) => {
                 let prompt = meta.tokens.prompt as usize;
                 let completion = meta.tokens.completion as usize;
@@ -17771,6 +18515,10 @@ impl ChatRuntimeProjector {
                     completion,
                     total,
                     cached,
+                    request_id: Some(meta.request_id),
+                    message_id: self.current_message_id.clone(),
+                    ttft_ms: meta.ttft_ms,
+                    output_tps: meta.output_tps,
                 }]
             }
             Agent::SystemNotice(notice) => {
@@ -18587,6 +19335,7 @@ pub(crate) async fn finalize_chat_task(
                     stop_reason: Some("internal_error".into()),
                     message: Some("chat task failed".into()),
                     explained_by_event_id: None,
+                    elapsed_ms: None,
                 });
             }
         }
@@ -19319,6 +20068,13 @@ fn publish_chat_session_assignment(
         );
         meta.owner = jeikcode_capabilities::session::StorageOwner::Native;
         meta.preferred_model = preferred_model.map(str::to_string);
+        // 新建会话首轮落盘 meta.json 时，一并迁移草稿思考等级，避免草稿选择在首轮后丢失。
+        if let Some((draft_effort, draft_budget)) =
+            crate::native_live::take_session_draft_effort(session_id)
+        {
+            meta.reasoning_effort = draft_effort;
+            meta.thinking_budget = draft_budget;
+        }
         let has_protocol_title = session_title
             .map(str::trim)
             .is_some_and(|title| !title.is_empty());
@@ -19574,6 +20330,7 @@ mod chat_watch_frame_tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: Some(1_234),
             },
             "s-1",
             None,
@@ -20024,14 +20781,7 @@ fn spawn_chat_watch_bus_pump(
                         skipped,
                         "chat_watch stream lagged; disconnecting client for resync"
                     );
-                    let _ = tx.send((
-                        0,
-                        ChatEvent::Error {
-                            message: format!("chat stream lagged by {skipped} events; reconnect"),
-                            message_id: None,
-                            event_id: None,
-                        },
-                    ));
+                    let _ = tx.send((0, ChatEvent::Resync { skipped }));
                     break;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -20066,6 +20816,7 @@ async fn chat_watch(
     tokio::spawn(async move {
         let mut cached_wire: Option<Arc<std::sync::Mutex<SharedChatWireCache>>> = None;
         while let Some((seq, event)) = raw_rx.recv().await {
+            let is_resync = matches!(event, ChatEvent::Resync { .. });
             if cached_wire.is_none() {
                 cached_wire = chats.wire_cache_for_session(&live_session_id).await;
             }
@@ -20088,6 +20839,10 @@ async fn chat_watch(
                     live_operation_id.as_deref(),
                 ))
             };
+            if is_resync {
+                let _ = tokio::time::timeout(Duration::from_secs(5), sse_tx.send(watch_json)).await;
+                break;
+            }
             match sse_tx.try_send(watch_json) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -20162,26 +20917,54 @@ async fn stream_ws_handler(
     ws.on_upgrade(move |socket| handle_stream_ws_socket(socket, state))
 }
 
-const STREAM_WS_OUTBOUND_CAP: usize = 1024;
+const STREAM_WS_OUTBOUND_CAP: usize = 2048;
+const STREAM_WS_SEND_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_WS_WRITER_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn try_push_ws_frame(
+/// 带异步背压等待的 WebSocket 出站发送：允许 writer 消费大段 head_json 重放而不在 2048 帧处误杀连接。
+async fn send_ws_frame_with_backpressure(
     tx: &mpsc::Sender<axum::extract::ws::Message>,
     socket_cancel: &CancellationToken,
     msg: axum::extract::ws::Message,
     context: &str,
 ) -> bool {
-    match tx.try_send(msg) {
-        Ok(()) => true,
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-            tracing::warn!(
-                context,
-                "closing lagging /stream/ws client (outbound queue full)"
-            );
-            socket_cancel.cancel();
-            false
+    tokio::select! {
+        _ = socket_cancel.cancelled() => false,
+        res = tokio::time::timeout(STREAM_WS_SEND_BACKPRESSURE_TIMEOUT, tx.send(msg)) => match res {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => {
+                socket_cancel.cancel();
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    context,
+                    "closing stalled /stream/ws client (outbound backpressure timed out)"
+                );
+                socket_cancel.cancel();
+                false
+            }
         }
-        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            socket_cancel.cancel();
+    }
+}
+
+async fn send_ws_sink_with_timeout<S>(
+    sender: &mut S,
+    msg: axum::extract::ws::Message,
+    cancel: &CancellationToken,
+) -> bool
+where
+    S: futures::Sink<axum::extract::ws::Message> + Unpin,
+{
+    match tokio::time::timeout(
+        STREAM_WS_WRITER_TIMEOUT,
+        futures::SinkExt::send(sender, msg),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) | Err(_) => {
+            cancel.cancel();
             false
         }
     }
@@ -20189,7 +20972,7 @@ fn try_push_ws_frame(
 
 async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: AppState) {
     use axum::extract::ws::Message as WsMessage;
-    use futures::{SinkExt, StreamExt};
+    use futures::StreamExt;
 
     let active_conns = state.active_connections.clone();
     active_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -20209,8 +20992,7 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                 maybe_msg = out_rx.recv() => {
                     match maybe_msg {
                         Some(msg) => {
-                            if ws_sender.send(msg).await.is_err() {
-                                writer_cancel.cancel();
+                            if !send_ws_sink_with_timeout(&mut ws_sender, msg, &writer_cancel).await {
                                 break;
                             }
                         }
@@ -20218,8 +21000,11 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                     }
                 }
                 _ = ping_interval.tick() => {
-                    if ws_sender.send(WsMessage::Ping(Vec::new())).await.is_err() {
-                        writer_cancel.cancel();
+                    if !send_ws_sink_with_timeout(
+                        &mut ws_sender,
+                        WsMessage::Ping(Vec::new()),
+                        &writer_cancel,
+                    ).await {
                         break;
                     }
                 }
@@ -20231,12 +21016,14 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
     let global_out = out_tx.clone();
     let global_cancel = socket_cancel.clone();
     let global_task = tokio::spawn(async move {
-        if !try_push_ws_frame(
+        if !send_ws_frame_with_backpressure(
             &global_out,
             &global_cancel,
             WsMessage::Text(r#"{"channel":"global","event":{"type":"sync"}}"#.to_string()),
             "global-sync",
-        ) {
+        )
+        .await
+        {
             return;
         }
         let mut rx = global_wire_frames().subscribe();
@@ -20245,23 +21032,27 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                 _ = global_cancel.cancelled() => break,
                 res = rx.recv() => match res {
                     Ok(frame) => {
-                        if !try_push_ws_frame(
+                        if !send_ws_frame_with_backpressure(
                             &global_out,
                             &global_cancel,
                             WsMessage::Text(frame.ws_frame.as_ref().to_string()),
                             "global-event",
-                        ) {
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "/stream/ws global bus lagged; requesting client resync");
-                        if !try_push_ws_frame(
+                        if !send_ws_frame_with_backpressure(
                             &global_out,
                             &global_cancel,
                             WsMessage::Text(r#"{"channel":"global","event":{"type":"sync"}}"#.to_string()),
                             "global-resync",
-                        ) {
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -20289,12 +21080,14 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                 };
                 match cmd {
                     StreamWsClientCmd::Ping => {
-                        if !try_push_ws_frame(
+                        if !send_ws_frame_with_backpressure(
                             &out_tx,
                             &socket_cancel,
                             WsMessage::Text(r#"{"channel":"pong"}"#.to_string()),
                             "pong",
-                        ) {
+                        )
+                        .await
+                        {
                             break;
                         }
                     }
@@ -20328,27 +21121,32 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                             Ok(mut prepared) => {
                                 let sid_json = serde_json::to_string(&prepared.session_id)
                                     .unwrap_or_else(|_| "\"\"".to_string());
-                                for head in &prepared.head_json {
-                                    let frame = wrap_chat_ws_frame(&sid_json, head);
-                                    if !try_push_ws_frame(
-                                        &out_tx,
-                                        &socket_cancel,
-                                        WsMessage::Text(frame),
-                                        "chat-head",
-                                    ) {
-                                        break;
-                                    }
-                                }
+                                let head_json = std::mem::take(&mut prepared.head_json);
                                 let pump_out = out_tx.clone();
                                 let pump_cancel = socket_cancel.clone();
                                 let live_sid = prepared.session_id.clone();
                                 let live_op_id = prepared.operation_id.clone();
                                 let chats = state.active_chats.clone();
                                 let handle = tokio::spawn(async move {
+                                    // 把全量回放头移入异步订阅任务内部背压发送：不阻塞 ws_receiver，也不会因 >1024 帧瞬时 try_send 爆队列而假断流
+                                    for head in head_json {
+                                        let frame = wrap_chat_ws_frame(&sid_json, &head);
+                                        if !send_ws_frame_with_backpressure(
+                                            &pump_out,
+                                            &pump_cancel,
+                                            WsMessage::Text(frame),
+                                            "chat-head",
+                                        )
+                                        .await
+                                        {
+                                            return;
+                                        }
+                                    }
                                     let mut cached_wire: Option<
                                         Arc<std::sync::Mutex<SharedChatWireCache>>,
                                     > = chats.wire_cache_for_session(&live_sid).await;
                                     while let Some((seq, event)) = prepared.rx.recv().await {
+                                        let is_resync = matches!(event, ChatEvent::Resync { .. });
                                         if cached_wire.is_none() {
                                             cached_wire =
                                                 chats.wire_cache_for_session(&live_sid).await;
@@ -20374,24 +21172,44 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                                                 );
                                                 Arc::from(wrap_chat_ws_frame(&sid_json, &ev_json))
                                             };
-                                        if !try_push_ws_frame(
+                                        if !send_ws_frame_with_backpressure(
                                             &pump_out,
                                             &pump_cancel,
                                             WsMessage::Text(ws_frame.as_ref().to_string()),
-                                            "chat-live",
-                                        ) {
+                                            if is_resync {
+                                                "chat-resync"
+                                            } else {
+                                                "chat-live"
+                                            },
+                                        )
+                                        .await
+                                        {
+                                            return;
+                                        }
+                                        if is_resync {
+                                            let ended_lagged = format!(
+                                                r#"{{"channel":"chat","session_id":{sid_json},"ended":true,"reason":"lagged"}}"#
+                                            );
+                                            let _ = send_ws_frame_with_backpressure(
+                                                &pump_out,
+                                                &pump_cancel,
+                                                WsMessage::Text(ended_lagged),
+                                                "chat-ended-lagged",
+                                            )
+                                            .await;
                                             return;
                                         }
                                     }
                                     let ended = format!(
                                         r#"{{"channel":"chat","session_id":{sid_json},"ended":true}}"#
                                     );
-                                    let _ = try_push_ws_frame(
+                                    let _ = send_ws_frame_with_backpressure(
                                         &pump_out,
                                         &pump_cancel,
                                         WsMessage::Text(ended),
                                         "chat-ended",
-                                    );
+                                    )
+                                    .await;
                                 });
                                 watch_tasks.insert(sid, handle);
                             }
@@ -20401,12 +21219,14 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
                                 let ended = format!(
                                     r#"{{"channel":"chat","session_id":{sid_json},"ended":true,"error":"invalid_session"}}"#
                                 );
-                                if !try_push_ws_frame(
+                                if !send_ws_frame_with_backpressure(
                                     &out_tx,
                                     &socket_cancel,
                                     WsMessage::Text(ended),
                                     "chat-invalid",
-                                ) {
+                                )
+                                .await
+                                {
                                     break;
                                 }
                             }
@@ -23365,8 +24185,21 @@ async fn chat_runtime(
     } else {
         "idle"
     };
+    let paused_since_ms = if running {
+        meta.as_ref().and_then(|entry| entry.paused_since_ms)
+    } else {
+        None
+    };
+    let accumulated_paused_ms = if running {
+        meta.as_ref()
+            .map(|entry| entry.accumulated_paused_ms)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     Json(serde_json::json!({
         "running": running,
+        "server_ts": u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0),
         "source": source,
         "status": status,
         "phase": compaction_phase_started_at.map(|_| "compacting"),
@@ -23375,6 +24208,8 @@ async fn chat_runtime(
         "revision": execution_revision,
         "started_at": chat_started_at,
         "compaction_started_at": compaction_phase_started_at,
+        "paused_since_ms": paused_since_ms,
+        "accumulated_paused_ms": accumulated_paused_ms,
         "turn_id": turn_id,
         "loop": {
             "active": controller.loop_active,
@@ -23769,7 +24604,14 @@ async fn chat_permission(
             // browser request that never settles, and the card's buttons stay
             // disabled with no way back.
             return match tokio::time::timeout(PERMISSION_ACK_WAIT, accepted).await {
-                Ok(Ok(())) => Json(serde_json::json!({ "success": true })),
+                Ok(Ok(())) => {
+                    jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global()
+                        .set_activity(
+                            &canonical_session_id,
+                            jeikcode_coding::session_runtime_registry::RuntimeActivity::Running,
+                        );
+                    Json(serde_json::json!({ "success": true }))
+                }
                 Ok(Err(_)) => Json(serde_json::json!({
                     "success": false,
                     "expired": true,
@@ -23863,6 +24705,12 @@ async fn chat_user_input(
     let accepted = state
         .pending_user_inputs
         .deliver(&req.session_id, request_id, value);
+    if accepted {
+        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global().set_activity(
+            &req.session_id,
+            jeikcode_coding::session_runtime_registry::RuntimeActivity::Running,
+        );
+    }
     Json(serde_json::json!({ "accepted": accepted })).into_response()
 }
 
@@ -24935,6 +25783,7 @@ async fn try_terminate_stale_daemon_on_port(port: u16) -> bool {
         skip_tls_verify: false,
         force_tls12: false,
         user_agent: None,
+        ..Default::default()
     };
     let Ok(client) = jeikcode_capabilities::http_pool::shared_http_client(&spec) else {
         return false;
@@ -26972,6 +27821,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/live/reasoning_effort",
             post(live_api::live_reasoning_effort),
         )
+        .route(
+            "/live/session_request_params",
+            get(live_api::get_session_request_params).patch(live_api::patch_session_request_params),
+        )
         // Skills + user commands API
         .route("/skills", get(get_skills))
         .route("/api/skills", get(get_skills))
@@ -27048,6 +27901,14 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/api/system/desktop-settings",
             get(api_config::get_desktop_settings).post(api_config::post_desktop_settings),
         )
+        .route(
+            "/api/config/security/network",
+            get(api_security::get_network_security).post(api_security::post_network_security),
+        )
+        .route(
+            "/api/system/context-settings",
+            get(api_config::get_context_settings).post(api_config::post_context_settings),
+        )
         // Provider API (P0)
         .route(
             "/providers",
@@ -27056,6 +27917,10 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route(
             "/providers/upstream-models",
             post(api_provider::list_upstream_models),
+        )
+        .route(
+            "/providers/model-capabilities",
+            post(api_provider::model_capabilities),
         )
         .route(
             "/providers/:name",
@@ -27230,6 +28095,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         println!("  GET    /providers                      - List providers");
         println!("  POST   /providers                      - Create/replace provider");
         println!("  POST   /providers/upstream-models      - List upstream model ids");
+        println!("  POST   /providers/model-capabilities   - Recommend capabilities for one model");
         println!("  PATCH  /providers/:name                - Partially update provider");
         println!("  DELETE /providers/:name                - Delete provider");
         println!("  POST   /providers/:name/default        - Set default provider");
@@ -29210,6 +30076,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         }
     }
 
@@ -29778,6 +30645,7 @@ mod tests {
                     message: None,
                     message_id: None,
                     explained_by_event_id: None,
+                    elapsed_ms: None,
                 },
             )
             .await;
@@ -30987,6 +31855,45 @@ mod tests {
             elapsed_ms,
             id: None,
         }
+    }
+
+    #[test]
+    fn display_turn_elapsed_skips_trailing_diagnostic_notice() {
+        use jeikcode_capabilities::session::{DisplayRecord, TurnStat};
+
+        let records = vec![
+            DisplayRecord {
+                role: "assistant".into(),
+                turn_id: 7,
+                content: "final review".into(),
+                ..Default::default()
+            },
+            DisplayRecord {
+                role: "assistant".into(),
+                turn_id: 7,
+                internal_origin: Some("turn_diagnostic".into()),
+                content: "Connection recovered".into(),
+                ..Default::default()
+            },
+        ];
+        let stats = vec![TurnStat {
+            after_message: 2,
+            position_valid: true,
+            turn_id: 7,
+            round_count: 1,
+            tool_call_count: 0,
+            duration_ms: 2_485_638,
+            total_tokens: 1,
+            errored: false,
+            used_tokens: 1,
+            ctx_window: 1,
+            model_usage: vec![],
+            stop_reason: None,
+        }];
+
+        let overrides = display_turn_elapsed_overrides(&records, &stats);
+        assert_eq!(overrides.get(&0), Some(&2_485_638));
+        assert!(!overrides.contains_key(&1));
     }
 
     #[test]
@@ -33163,6 +34070,7 @@ mod channel_mode_tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             },
         ];
         let (perm, user) = pending_interactive_from_replay(&sequenced(&events));
@@ -34963,5 +35871,552 @@ mod session_b95e_regression_tests {
         let f2 = recv_matching(&mut rx2);
         assert!(Arc::ptr_eq(&f1.event_json, &f2.event_json));
         assert!(Arc::ptr_eq(&f1.ws_frame, &f2.ws_frame));
+    }
+
+    #[test]
+    fn replay_log_coalesces_text_reasoning_and_tool_output_across_perf_telemetry() {
+        let mut log = ReplayLog::new(0);
+        log.push(ChatEvent::TextDelta {
+            content: "你".into(),
+            message_id: Some("a-1".into()),
+            part_id: Some("p-1".into()),
+            part_seq: None,
+            part_rev: Some(1),
+        });
+        // 模拟长时间生成期间连续插入 500 帧 250ms ModelPerfUpdate 与 ToolProgress
+        for i in 1..=500 {
+            log.push(ChatEvent::ModelPerfUpdate {
+                request_id: 1,
+                message_id: "a-1".into(),
+                ttft_ms: 300,
+                tps: i as f32,
+            });
+            log.push(ChatEvent::ToolProgress {
+                id: "call-1".into(),
+                progress: format!("step {i}"),
+            });
+        }
+        let latest_text_seq = log.push(ChatEvent::TextDelta {
+            content: "好".into(),
+            message_id: Some("a-1".into()),
+            part_id: Some("p-1".into()),
+            part_seq: None,
+            part_rev: Some(2),
+        });
+        log.push(ChatEvent::ReasoningDelta {
+            content: "思".into(),
+            message_id: Some("a-1".into()),
+            part_id: Some("r-1".into()),
+            part_seq: None,
+            part_rev: Some(1),
+        });
+        log.push(ChatEvent::ModelFirstToken {
+            request_id: 1,
+            message_id: "a-1".into(),
+            ttft_ms: 250,
+        });
+        log.push(ChatEvent::ReasoningDelta {
+            content: "考".into(),
+            message_id: Some("a-1".into()),
+            part_id: Some("r-1".into()),
+            part_seq: None,
+            part_rev: Some(2),
+        });
+
+        // 同 ID 的 ToolOutputChunk 跨越并发工具输出与遥测帧仍可合并
+        log.push(ChatEvent::ToolOutputChunk {
+            id: "call-a".into(),
+            chunk: "a1".into(),
+        });
+        log.push(ChatEvent::ToolOutputChunk {
+            id: "call-b".into(),
+            chunk: "b1".into(),
+        });
+        log.push(ChatEvent::ModelPerfUpdate {
+            request_id: 2,
+            message_id: "a-2".into(),
+            ttft_ms: 100,
+            tps: 12.0,
+        });
+        log.push(ChatEvent::ToolOutputChunk {
+            id: "call-a".into(),
+            chunk: "a2".into(),
+        });
+
+        assert!(
+            log.events.len() <= 10,
+            "unexpected bloat: {}",
+            log.events.len()
+        );
+        let text_entry = log
+            .events
+            .iter()
+            .find(|(_, e)| matches!(e, ChatEvent::TextDelta { part_id: Some(p), .. } if p == "p-1"))
+            .unwrap();
+        assert_eq!(text_entry.0, latest_text_seq);
+        assert!(matches!(&text_entry.1, ChatEvent::TextDelta { content, .. } if content == "你好"));
+        assert!(log.events.iter().any(|(_, e)| matches!(
+            e,
+            ChatEvent::ReasoningDelta { content, .. } if content == "思考"
+        )));
+        assert!(log.events.iter().any(|(_, e)| matches!(
+            e,
+            ChatEvent::ModelPerfUpdate { request_id: 1, tps, .. } if (*tps - 500.0).abs() < 0.01
+        )));
+        assert!(log.events.iter().any(|(_, e)| matches!(
+            e,
+            ChatEvent::ToolProgress { id, progress } if id == "call-1" && progress == "step 500"
+        )));
+        assert!(log.events.iter().any(|(_, e)| matches!(
+            e,
+            ChatEvent::ToolOutputChunk { id, chunk } if id == "call-a" && chunk == "a1a2"
+        )));
+    }
+
+    #[tokio::test]
+    async fn lagged_broadcast_emits_resync_instead_of_fatal_error() {
+        let (bus_tx, bus_rx) = tokio::sync::broadcast::channel::<(u64, ChatEvent)>(2);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(u64, ChatEvent)>();
+        spawn_chat_watch_bus_pump("sess-lag".to_string(), bus_rx, out_tx);
+        for i in 1..=10u64 {
+            let _ = bus_tx.send((
+                i,
+                ChatEvent::ModelPerfUpdate {
+                    request_id: 1,
+                    message_id: "a-1".into(),
+                    ttft_ms: 100,
+                    tps: i as f32,
+                },
+            ));
+        }
+        drop(bus_tx);
+        let mut seen = Vec::new();
+        while let Some((_, ev)) = out_rx.recv().await {
+            seen.push(ev);
+        }
+        assert!(
+            seen.iter()
+                .any(|ev| matches!(ev, ChatEvent::Resync { skipped } if *skipped > 0)),
+            "expected ChatEvent::Resync on broadcast lag, got {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|ev| matches!(ev, ChatEvent::Error { .. })),
+            "broadcast lag must not emit fatal ChatEvent::Error"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_ws_frame_with_backpressure_delivers_more_than_outbound_cap_frames() {
+        use axum::extract::ws::Message as WsMessage;
+
+        let (tx, mut rx) = mpsc::channel::<WsMessage>(STREAM_WS_OUTBOUND_CAP);
+        let cancel = CancellationToken::new();
+        let total_frames = STREAM_WS_OUTBOUND_CAP + 500;
+        let reader = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(_msg) = rx.recv().await {
+                count += 1;
+                if count == total_frames {
+                    break;
+                }
+            }
+            count
+        });
+
+        for idx in 0..total_frames {
+            let ok = send_ws_frame_with_backpressure(
+                &tx,
+                &cancel,
+                WsMessage::Text(format!("{idx}")),
+                "test-head",
+            )
+            .await;
+            assert!(ok, "frame {idx} aborted unexpectedly");
+        }
+        assert!(!cancel.is_cancelled());
+        assert_eq!(reader.await.unwrap(), total_frames);
+    }
+
+    #[test]
+    fn promoted_steer_and_display_record_preserve_is_steer() {
+        let promoted = message_info! {
+            turn_id: Some(1),
+            role: "user".into(),
+            id: Some("u-steer".into()),
+            content: "补充一条要求".into(),
+            internal_origin: Some("promoted_steer".into()),
+            is_steer: true,
+        };
+        assert!(is_steer_user_message(&promoted));
+
+        let record = display_record_from_message_info("sess-1", 1, &promoted);
+        assert!(record.is_steer);
+        let restored = display_record_to_message_info(&record);
+        assert!(restored.is_steer);
+        assert!(is_steer_user_message(&restored));
+
+        let mut legacy_record = record;
+        legacy_record.is_steer = false;
+        let restored_legacy = display_record_to_message_info(&legacy_record);
+        assert!(restored_legacy.is_steer);
+        assert!(is_steer_user_message(&restored_legacy));
+    }
+
+    #[test]
+    fn mark_display_only_archive_rows_sets_editable_false_for_archived_user_and_assistant() {
+        use jeikcode_capabilities::session::{DisplayRecord, DISPLAY_VERSION};
+
+        let records = vec![
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 1,
+                role: "user".into(),
+                id: Some("u1".into()),
+                content: "sacred".into(),
+                ..DisplayRecord::default()
+            },
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 2,
+                role: "user".into(),
+                id: Some("u2".into()),
+                content: "archived user".into(),
+                ..DisplayRecord::default()
+            },
+            DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: "s1".into(),
+                turn_id: 2,
+                role: "assistant".into(),
+                id: Some("a2".into()),
+                content: "archived assistant".into(),
+                ..DisplayRecord::default()
+            },
+        ];
+        let mut infos: Vec<MessageInfo> =
+            records.iter().map(display_record_to_message_info).collect();
+        let mut snapshot_ids = std::collections::HashSet::new();
+        snapshot_ids.insert("u1");
+
+        mark_display_only_archive_rows(&records, &mut infos, &snapshot_ids, 2, true);
+
+        assert_eq!(infos[0].internal_origin, None);
+        assert_eq!(infos[0].editable, Some(true));
+        assert_eq!(
+            infos[1].internal_origin.as_deref(),
+            Some("transcript_archive")
+        );
+        assert_eq!(infos[1].editable, Some(false));
+        assert_eq!(
+            infos[2].internal_origin.as_deref(),
+            Some("transcript_archive")
+        );
+        assert_eq!(infos[2].editable, Some(false));
+    }
+
+    #[test]
+    fn splice_compacted_display_keeps_unmatched_leading_user_before_prefix() {
+        let head_u1 = test_msg_info(
+            "user",
+            Some("u1"),
+            "unmatched sacred",
+            Some(100),
+            None,
+            false,
+        );
+        let anchor = test_msg_info(
+            "user",
+            None,
+            "<!-- jeikcode:anchor v1 -->\nsummary",
+            Some(500),
+            None,
+            true,
+        );
+        let tail_u3 = test_msg_info("user", Some("u3"), "turn 3", Some(600), Some(3), false);
+        let prefix = vec![test_msg_info(
+            "user",
+            Some("u2"),
+            "turn 2",
+            Some(300),
+            Some(2),
+            false,
+        )];
+
+        let spliced = splice_compacted_display(vec![head_u1, anchor, tail_u3], prefix);
+        let ids: Vec<Option<&str>> = spliced.iter().map(|m| m.id.as_deref()).collect();
+        assert_eq!(ids, vec![Some("u1"), Some("u2"), Some("u3")]);
+    }
+
+    #[tokio::test]
+    async fn fork_session_handles_compacted_mid_turn_first_user_and_pre_compaction_readonly() {
+        use crate::tests::{chat_test_state, ScopedChatHome};
+        use jeikcode_capabilities::session::{
+            DisplayRecord, PresentationEntry, PresentationFile, PresentationRole, SessionMeta,
+            StorageOwner, TurnStat, DISPLAY_VERSION,
+        };
+        use jeikcode_kernel::message::{Message, MessageMeta, SessionSnapshot};
+
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+        let ws_tmp = tempfile::tempdir().unwrap();
+        let ws = ws_tmp.path().join("compacted_fork_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let hash = NativeSessionManager::project_hash(&ws);
+        let manager = NativeSessionManager::for_project(&ws);
+
+        let source_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let lease = manager.acquire_lease(source_id).unwrap();
+
+        let mut u1 = Message::user(format!(
+            "turn 1\n\n<system-reminder>\nCurrent session ID: {source_id}\n</system-reminder>"
+        ));
+        u1.id = Some("u1-id".into());
+        let mut anchor = Message::synthetic_user("<!-- jeikcode:anchor v1 -->\nsummary");
+        anchor.id = Some("anchor-id".into());
+        let mut u3 = Message::user("turn 3");
+        u3.id = Some("u3-id".into());
+        let mut a3 = Message::assistant("answer 3", Vec::new());
+        a3.id = Some("a3-id".into());
+        a3.meta = Some(MessageMeta {
+            turn_id: 3,
+            elapsed_ms: 120,
+            ..Default::default()
+        });
+        let mut u4 = Message::user("turn 4");
+        u4.id = Some("u4-id".into());
+        let mut a4 = Message::assistant("answer 4", Vec::new());
+        a4.id = Some("a4-id".into());
+        a4.meta = Some(MessageMeta {
+            turn_id: 4,
+            elapsed_ms: 210,
+            ..Default::default()
+        });
+
+        let mut snap =
+            SessionSnapshot::new(vec![Message::system("sys"), u1, anchor, u3, a3, u4, a4]);
+        snap.turn_counter = 4;
+        snap.cache_epoch = 1;
+
+        let mut meta = SessionMeta::new(source_id, ws.to_string_lossy(), 100);
+        meta.owner = StorageOwner::Native;
+        meta.name = "Compacted Fork".into();
+        meta.user_renamed = true;
+        meta.message_count = snap.messages.len() as u32;
+        meta.turn_count = 4;
+        meta.compacted_context_tokens = Some(150_000);
+        meta.turn_stats = vec![
+            TurnStat {
+                after_message: 5,
+                position_valid: true,
+                turn_id: 3,
+                round_count: 1,
+                tool_call_count: 0,
+                duration_ms: 120,
+                total_tokens: 100,
+                errored: false,
+                used_tokens: 100,
+                ctx_window: 262_144,
+                model_usage: Vec::new(),
+                stop_reason: None,
+            },
+            TurnStat {
+                after_message: 7,
+                position_valid: true,
+                turn_id: 4,
+                round_count: 1,
+                tool_call_count: 0,
+                duration_ms: 210,
+                total_tokens: 120,
+                errored: false,
+                used_tokens: 120,
+                ctx_window: 262_144,
+                model_usage: Vec::new(),
+                stop_reason: None,
+            },
+        ];
+
+        let presentation = PresentationFile {
+            v: 1,
+            entries: vec![PresentationEntry {
+                anchor: jeikcode_capabilities::session::DisplayAnchor::AfterTurn { turn_id: 4 },
+                role: PresentationRole::Assistant,
+                text: "turn 4 banner".into(),
+            }],
+        };
+
+        manager
+            .commit_native_import(&lease, Some(&snap), Some(&presentation), &meta)
+            .unwrap();
+        drop(lease);
+
+        let drec =
+            |turn_id: u64, role: &str, id: &str, text: &str, origin: Option<&str>| DisplayRecord {
+                v: DISPLAY_VERSION,
+                session_id: source_id.into(),
+                turn_id,
+                role: role.into(),
+                id: Some(id.into()),
+                content: text.into(),
+                internal_origin: origin.map(str::to_string),
+                ..DisplayRecord::default()
+            };
+        let mut a2_call = drec(2, "assistant", "a2-call-id", "", Some("transcript_archive"));
+        a2_call
+            .tool_calls
+            .push(jeikcode_capabilities::session::DisplayToolCall {
+                id: "tc_1".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            });
+        let mut t2_res = drec(2, "tool", "t2-id", "file body", Some("transcript_archive"));
+        t2_res.tool_call_id = Some("tc_1".into());
+        let display_rows = vec![
+            drec(1, "user", "u1-id", "turn 1", Some("transcript_archive")),
+            drec(
+                1,
+                "assistant",
+                "a1-id",
+                "answer 1",
+                Some("transcript_archive"),
+            ),
+            drec(2, "user", "u2-id", "turn 2", Some("transcript_archive")),
+            a2_call,
+            t2_res,
+            drec(
+                2,
+                "assistant",
+                "a2-id",
+                "answer 2",
+                Some("transcript_archive"),
+            ),
+            drec(3, "user", "u3-id", "turn 3", None),
+            drec(3, "assistant", "a3-id", "answer 3", None),
+            drec(4, "user", "u4-id", "turn 4", None),
+            drec(4, "assistant", "a4-id", "answer 4", None),
+        ];
+        manager
+            .rewrite_display_rows(source_id, &display_rows, 4, &[1, 2, 3, 4], false)
+            .unwrap();
+
+        let art_dir = manager.artifacts_dir(source_id).unwrap();
+        std::fs::create_dir_all(&art_dir).unwrap();
+        std::fs::write(art_dir.join("63156edb9ea63008.txt"), "archive content").unwrap();
+
+        // 1) 从压缩后中间轮 a3 分叉：必须裁剪 turn_stats（剔除 turn 4）与 presentation，保留 artifact。
+        let resp_mid = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((hash.clone(), source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_message_id: Some("a3-id".into()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_mid.status(), StatusCode::OK);
+        let body_mid = axum::body::to_bytes(resp_mid.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let forked_mid: ForkSessionResponse = serde_json::from_slice(&body_mid).unwrap();
+        let loaded_mid = manager.load_native_session(&forked_mid.id).unwrap();
+        assert!(loaded_mid.meta.compacted_context_tokens.is_none());
+        assert_eq!(
+            loaded_mid
+                .meta
+                .turn_stats
+                .iter()
+                .map(|s| s.turn_id)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert!(loaded_mid.presentation.entries.is_empty());
+        assert!(manager
+            .artifacts_dir(&forked_mid.id)
+            .unwrap()
+            .join("63156edb9ea63008.txt")
+            .is_file());
+        let (mid_dmeta, mid_drows) = manager.read_display(&forked_mid.id).unwrap().unwrap();
+        let mid_ids: std::collections::HashSet<String> =
+            mid_drows.iter().filter_map(|r| r.id.clone()).collect();
+        let mid_last_stat = loaded_mid
+            .meta
+            .turn_stats
+            .iter()
+            .map(|s| s.turn_id)
+            .max()
+            .unwrap_or(0);
+        assert!(v4_display_covers_completed_user_turns(
+            &mid_dmeta,
+            &mid_ids,
+            &loaded_mid.snapshot.messages,
+            &loaded_mid.meta.turn_stats,
+            mid_last_stat,
+        ));
+
+        // 2) 从压缩后第一条用户消息 u3 分叉（快照内无任何 Assistant turn_id）：turn_counter 不得归零！
+        let resp_u3 = fork_session(
+            State(state.clone()),
+            axum::Extension(SessionMode::Ide),
+            Path((hash.clone(), source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_message_id: Some("u3-id".into()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_u3.status(), StatusCode::OK);
+        let body_u3 = axum::body::to_bytes(resp_u3.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let forked_u3: ForkSessionResponse = serde_json::from_slice(&body_u3).unwrap();
+        let loaded_u3 = manager.load_native_session(&forked_u3.id).unwrap();
+        assert!(loaded_u3.snapshot.turn_counter >= 3);
+
+        // 3) 从压缩前只读消息 a2-id 分叉：不再报 409，而是由 display.jsonl 确定性重建并剥离 transcript_archive。
+        let resp_pre = fork_session(
+            State(state),
+            axum::Extension(SessionMode::Ide),
+            Path((hash, source_id.to_string())),
+            Some(Json(ForkSessionRequest {
+                target_message_id: Some("a2-id".into()),
+                inclusive: Some(true),
+                ..Default::default()
+            })),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp_pre.status(), StatusCode::OK);
+        let body_pre = axum::body::to_bytes(resp_pre.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let forked_pre: ForkSessionResponse = serde_json::from_slice(&body_pre).unwrap();
+        let loaded_pre = manager.load_native_session(&forked_pre.id).unwrap();
+        assert_eq!(loaded_pre.snapshot.turn_counter, 2);
+        assert!(!loaded_pre
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.text.contains("<!-- jeikcode:anchor")));
+        assert!(loaded_pre
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.id.as_deref() == Some("a2-id")));
+        assert!(!loaded_pre
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.id.as_deref() == Some("u3-id")));
+        let (_, pre_drows) = manager.read_display(&forked_pre.id).unwrap().unwrap();
+        assert_eq!(pre_drows.last().unwrap().id.as_deref(), Some("a2-id"));
+        assert!(pre_drows
+            .iter()
+            .all(|r| r.internal_origin.as_deref() != Some("transcript_archive")));
     }
 }

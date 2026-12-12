@@ -1,67 +1,94 @@
 # Project Instructions & Prompt Templates
 
-JeikCode integrates a multi-layered Markdown configuration and template system, helping teams codify architectural rules, automate prompt wrapping, and persist long-term context across sessions.
+JeikCode manages system prompts, project rules, user preferences, and persistent memory in separate layers. Global configuration lives under `~/.jeikcode/`; project configuration lives in the workspace root or `.jeikcode/`. Changes hot-reload automatically.
 
----
+## 1. Prompt Blocks & Scope
 
-## 1. Project Instruction Files (`AGENTS.md` / `.jeikcode.md`)
+System prompts are pure Markdown modules loaded from two scopes:
 
-### 1.1 File Location & Highest Precedence
-Project instruction files establish repository-specific conventions, branch naming rules, architectural boundaries, and testing requirements:
-- **Location**: In your project root as `<workspace>/AGENTS.md` (recommended) or `<workspace>/.jeikcode.md`;
-- **Highest Precedence**: Rules defined in project instruction files hold **strict precedence over default system prompts** when the agent plans, refactors, or makes decisions.
+- **Global**: `~/.jeikcode/prompts/*.md`
+- **Workspace**: `<workspace>/.jeikcode/prompts/*.md`
+- **Order and toggles**: `order.json` in each directory records module order, enabled state, role, and first-user-query behavior.
 
-### 1.2 Injection & KV Cache Stability
-- **Compact Header Injection**: Merged tightly into the system prompt once at session start;
-- **Sacred Floor Protection**: Safeguarded under the `sacred_floor` guarantee so instructions are **never discarded** during multi-turn compaction (`/compact`), ensuring byte-stable prompt caching.
+Default modules include `System Rules.md`, `Command Execution.md`, and `Explore Strategy.md`. `Environment` is built-in read-only runtime information and has no file on disk.
 
-### 1.3 Quick Initialization (`/init`)
-Type `/init` in your terminal:
-```text
-/init
-```
-JeikCode automatically inspects your repository layout, tech stack, and build scripts, drafting an initial `AGENTS.md` file automatically.
+In **System Settings → Prompts**, you can switch between Global and Workspace, edit modules, drag to reorder, enable or disable blocks, and preview `user-wrap` and the first user input.
 
----
+## 2. Project Instructions & Global Preferences
 
-## 2. User Prompt Wrapper Template (`user-wrap.md`)
+### Project Instructions
 
-`user-wrap.md` defines a global or project-specific prompt template that **automatically wraps every user message** before it reaches the model.
+JeikCode selects the first non-empty file from the workspace root in this order, matching case-insensitively:
 
-### 2.1 File Location & Priority
-1. **Workspace Project-Level**: `./.jeikcode/user-wrap.md` (highest priority, scoped to project);
-2. **User Global-Level**: `~/.jeikcode/user-wrap.md` (shared across all projects).
+1. `AGENTS.md`
+2. `.jeikcode.md`
+3. `JEIKCODE.md`
+4. `CLAUDE.md`
 
-### 2.2 Template Syntax & <span v-pre><code>{{input}}</code></span> Placeholder
-The template file **must include the <span v-pre><code>{{input}}</code></span> placeholder**. Your active prompt in the terminal or WebUI will be dynamically inserted here:
+Project instructions are injected as `<project_instructions>` and define coding style, branch rules, architecture constraints, and testing requirements. Project rules take precedence over global personal preferences and default system rules.
 
+### Global Personal Preferences
+
+Cross-project personal preferences live in:
+
+- `~/.jeikcode/preferences/AGENTS.md`
+- `~/.jeikcode/preferences/JEIKCODE.md`
+
+Legacy root-level files migrate automatically into `preferences/`. Global preferences are injected as `<user_preferences>` and apply only when they do not conflict with project rules.
+
+### Cache Stability
+
+Project instructions, global preferences, and knowledge packs remain stable across a session. Compaction does not discard them, preserving Prompt Caching prefixes.
+
+## 3. User Prompt Wrapper (`user-wrap.md`)
+
+`user-wrap.md` automatically wraps every submitted user input. Resolution order is:
+
+1. `<workspace>/.jeikcode/preferences/user-wrap.md`
+2. `<workspace>/user-wrap.md`
+3. `~/.jeikcode/preferences/user-wrap.md`
+
+The template must include the <span v-pre><code>{{input}}</code></span> placeholder:
+
+::: v-pre
 ```markdown
-You are a principal staff engineer. Answer the user prompt below:
+Propose an implementation for the following request:
 
 {{input}}
 
-## Non-Negotiable Constraints
-1. Include clear, concise comments with all code changes;
-2. Preserve backward compatibility and avoid unrequested refactoring;
-3. Respond in English.
+Requirements:
+1. Preserve backward compatibility;
+2. Run relevant tests after changes;
+3. Explain the result in English.
+```
+:::
+
+Saved changes apply to the next user input without restarting.
+
+## 4. Persistent Memory (`memory.md`)
+
+Memory stores technical facts, private registries, and personal preferences across sessions:
+
+- **Global**: `~/.jeikcode/preferences/memory.md`
+- **Project**: `<workspace>/.jeikcode/preferences/memory.md`
+
+Quick recording from the terminal:
+
+```text
+/remember All API responses in this service must wrap in ApiResponse<T>
+/remember -g Use Conventional Commits for every commit
 ```
 
-### 2.3 Instant Hot-Reload
-`user-wrap.md` uses active mtime file monitoring. **Saved changes apply immediately to your next turn without restarting the session**.
+Memory is injected as a `synthetic User` message under `sacred_floor` protection and remains available after multiple turns and `/compact`.
 
----
+## 5. Visual Management in WebUI
 
-## 3. Persistent Memory (`memory.md`)
+**System Settings → Prompts** provides:
 
-The memory system records persistent facts, internal private registries, or personal architectural preferences across sessions.
+- Global / Workspace scope switching;
+- Markdown module editing, ordering, and toggles;
+- `user-wrap` and first-user-input previews;
+- Unsaved-change warnings and `Ctrl+S` / `Cmd+S` saving;
+- A GitHub co-authorship specification toggle.
 
-### 3.1 Locations & Recording
-- **File Location**: `~/.jeikcode/memory.md` (global) and project-level;
-- **Quick Record Command**: In the terminal, type:
-  ```text
-  /remember All API responses in this service must wrap in ApiResponse<T>
-  ```
-  Or edit `memory.md` directly in your text editor.
-
-### 3.2 Context Safety
-Memories are injected into the immutable session prefix as `synthetic User` messages under `sacred_floor` protection. No matter how many turns elapse or how frequently `/compact` prunes historical context, **memories remain permanently accessible to the agent**.
+You can still use `/init` in the terminal to generate a project `AGENTS.md`, or edit the Markdown files directly.

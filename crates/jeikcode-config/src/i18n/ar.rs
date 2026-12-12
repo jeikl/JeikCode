@@ -62,6 +62,12 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::ProviderPanelFieldApiKey => "مفتاح API".into(),
         Msg::ProviderPanelFieldModel => "النموذج".into(),
         Msg::ProviderPanelFieldWindow => "نافذة السياق".into(),
+        Msg::ProviderPanelFieldMaxTokens => "الحد الأقصى للإخراج".into(),
+        Msg::ProviderPanelRecommended => "موصى به".into(),
+        Msg::ProviderPanelCapabilitySourceVendorList => "تصريح المزود".into(),
+        Msg::ProviderPanelCapabilitySourceModelsDev => "إجماع الكتالوج".into(),
+        Msg::ProviderPanelCapabilitySourceNameInference => "استنتاج من الاسم".into(),
+        Msg::ProviderPanelCapabilitySourceUnknown => "لم يتم الكشف".into(),
         Msg::ProviderPanelFieldSupportsVision => "هل يدعم الصور؟".into(),
         Msg::ProviderPanelVisionYes => "نعم [✓]  (إرسال صور base64)".into(),
         Msg::ProviderPanelVisionNo => "لا [ ]  (نص فقط)".into(),
@@ -286,6 +292,19 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::RemoteTlsErrNoDomainConfigured => "لم يتم تكوين نطاق بعد.".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("لم يتم إصدار شهادة Let's Encrypt للنطاق {domain} بعد؛ انقر تطبيق للإصدار.").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("ملف المفتاح الخاص للنطاق {domain} غير موجود.").into(),
+        Msg::OnboardingStepHeaderInstallCli => "الخطوة 3/4 · تثبيت CLI".into(),
+        Msg::OnboardingInstallCliPrompt =>
+            "لم يتم تثبيت JeikCode CLI في مسار النظام PATH بعد. هل تريد تثبيت jeikcode كأمر للنظام؟".into(),
+        Msg::OnboardingInstallCliYes => "نعم".into(),
+        Msg::OnboardingInstallCliYesHint =>
+            "تثبيت jeikcode في PATH لتشغيله من أي طرفية".into(),
+        Msg::OnboardingInstallCliNo => "لا".into(),
+        Msg::OnboardingInstallCliNoHint => "تخطي الآن ومتابعة الإعداد".into(),
+        Msg::OnboardingInstallCliInstalling => "جارٍ تثبيت JeikCode CLI في PATH...".into(),
+        Msg::OnboardingInstallCliSuccess { path } =>
+            format!("✓ تم تثبيت JeikCode CLI في PATH: {path}").into(),
+        Msg::OnboardingInstallCliFailed { error } =>
+            format!("تعذر تثبيت JeikCode CLI في PATH: {error}").into(),
         _ => super::en::en(msg),
     }
 }

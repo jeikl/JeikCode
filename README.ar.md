@@ -13,45 +13,29 @@
       <img src="https://img.shields.io/github/v/release/jeikl/JeikCode?color=blue&label=version" alt="version">
     </a>
     <img src="https://img.shields.io/badge/rust-1.93%2B-orange.svg" alt="rust">
-    <img src="https://img.shields.io/badge/license-Non--Commercial%20(CC--BY--NC--4.0)-red.svg" alt="license">
+    <img src="https://img.shields.io/badge/license-Commercial%20Use%20Requires%20Authorization-blue.svg" alt="license">
     <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg" alt="platform">
     <a href="https://github.com/jeikl/JeikCode" target="_blank">
       <img src="https://img.shields.io/github/stars/jeikl/JeikCode?style=social" alt="GitHub Stars"/>
     </a>
   </p>
-  <p>
-    <a href="https://jeikcode.top">
-      <img src="https://img.shields.io/badge/📖_Official_Documentation-jeikcode.top-0284c7?style=for-the-badge" alt="Docs">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode">
-      <img src="https://img.shields.io/badge/⭐_Star_on_GitHub-Support_Project-2563eb?style=for-the-badge&logo=github&logoColor=white" alt="GitHub Repo">
-    </a>
-    <a href="https://github.com/jeikl/JeikCode/releases">
-      <img src="https://img.shields.io/badge/📥_Download_Releases-Latest-0ea5e9?style=for-the-badge" alt="Releases">
-    </a>
-  </p>
-  <p>
-    🌐 <strong>بوابة التوثيق الرسمية</strong>: <a href="https://jeikcode.top"><strong>https://jeikcode.top</strong></a> · 
-    ⭐ <strong>المستودع البرمجي</strong>: <a href="https://github.com/jeikl/JeikCode"><strong>https://github.com/jeikl/JeikCode</strong></a>
-  </p>
+  <p>⭐ <a href="https://jeikcode.top"><strong>الموقع الرسمي ودليل الاستخدام</strong></a></p>
 </div>
 
 ---
 
-## 📌 ما هو JeikCode؟
+## ✨ أبرز الميزات
 
-**JeikCode** هو وكيل برمجة بالذكاء الاصطناعي مفتوح المصدر من الجيل الجديد، متعدد المنصات وكامل الميزات، بُني أصلاً بلغة **Rust**. صُمم لهندسة البرمجيات الإنتاجية المعقدة، ويوفر خفة فائقة وتحكماً كاملاً وسير عمل متعدد الأجهزة من البداية إلى النهاية:
+JeikCode هو وكيل برمجة بالذكاء الاصطناعي مبني بلغة Rust وموجه للمستودعات الحقيقية. يجمع بين استرجاع الرموز والعلاقات باللغة الطبيعية، والتخزين المؤقت المستقر، ونظام أدوات قابل للتخصيص عبر الطرفية وسطح المكتب وWebUI.
 
-- 🔍 **رسم بياني دلالي للشيفرة (CodeExplore)**: مدعوم بـ Tree-Sitter لأكثر من 12 لغة. تتيح القواميس ثنائية اللغة (`thesaurus`) الاستعلام عن الشيفرة وسلاسل الاستدعاء بلغة الأعمال الطبيعية، مع تحديثات تدريجية من 1 إلى 3 مللي ثانية؛
-- 🛡️ **حماية ذاكرة KV بنسبة 98–99% (Sacred Floor)**: ثبات بايتات صارم بنمط append-only وحفظ للذاكرة يبقيان بادئة النظام مجمّدة بين الأدوار. يزيل اهتزاز الذاكرة ويقلل تكلفة الرموز بأكثر من 90% ويضغط زمن أول رمز إلى المللي ثانية؛
-- ⚡ **أوامر نظام مختصرة بحجم 9k وانضباط عالٍ**: يتجنب تضخم أوامر النظام إلى 30–50k رمزاً. يستهلك الدور العادي نحو 9–11k رمزاً فقط، مع ترك أقصى سياق للشيفرة؛ وتُعاد القواعد تحميلها فورياً؛
-- 📱 **سير عمل موحّد عبر المنصات**: TUI طرفية، WebUI حديثة، تطبيق Tauri سطح مكتب، خادم خلفي، وموجّهات/بوابات OpenWrt (x86_64 / aarch64). تجربة متسقة على Windows وmacOS وLinux وOpenWrt؛
-- 🔒 **حماية ذرّية بنمط Git**: حدود صارمة للتحرير المتزامن للملفات تمنع الكتابات الفاسدة. يعمل بثبات مع النماذج القوية والخفيفة، مع تراجع ونقاط استعادة بنقرة واحدة؛
-- 🔄 **دعم أصلي لأربعة بروتوكولات**: `OpenAI Chat` و`OpenAI Responses` و`Anthropic Claude` و`Google Gemini` مع فصل كامل للحسابات والنماذج؛
-- 🧩 **بوابة ثلاثية البروتوكولات ونظام بيئي مفتوح**: exposes نقاط نهاية متوافقة مع OpenAI وAnthropic وGemini، ما يتيح لـ OpenClaw أو إضافات الترجمة الاتصال بسهولة؛
-- 🚀 **تكرار سريع ومراجعة مرنة**: تُراجع Issues وPRs المجتمع وتُدمج بسرعة عالية، مع إصدارات beta سريعة.
+- **CodeExplore**: العثور على الرموز وسلاسل الاستدعاء والاعتماديات بلغة طبيعية.
+- **تخزين مؤقت مستقر**: الحفاظ على ثبات بادئة المطالبة لتقليل التأخير وتكلفة الرموز.
+- **أدوات خفيفة**: تقليل العمل المتكرر وأخطاء الأدوات القابلة للتجنب.
+- **تحكم عبر المنصات**: استخدام الوكيل نفسه في TUI وWebUI وسطح المكتب والخوادم، مع تخصيص المطالبات والأدوات وMCP وSkills.
 
----
+<p align="center">
+  <img src="./assets/jeikcode-desktop.png" width="900" alt="مساحة عمل JeikCode لسطح المكتب" />
+</p>
 
 ## 🚀 التثبيت والبدء السريع
 
@@ -82,6 +66,26 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > الأجهزة بلا واجهة (الصناديق، NAS، الموجّهات البرمجية) تحتاج فقط إلى ثنائي CLI. مصفوفة الدعم: [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+
+---
+
+## 🖼️ معاينة المنتج
+
+### CodeExplore
+
+يمكنك بناء مخطط الكود مباشرة من WebUI باستخدام `/init`.
+
+<p align="center">
+  <img src="./assets/jeikcode-codegraph.png" width="900" alt="بناء مخطط كود من WebUI" />
+</p>
+
+### كفاءة التخزين المؤقت
+
+اعرض استهلاك الرموز والتخزين المؤقت بعد كل طلب.
+
+<p align="center">
+  <img src="./assets/jeikcode-cache.png" width="900" alt="إحصاءات إصابة تخزين JeikCode" />
+</p>
 
 ---
 
@@ -130,10 +134,7 @@ jeikcode update
 
 ---
 
+
 ## 📄 الترخيص
 
-يُوزَّع هذا المشروع بموجب **ترخيص JeikCode غير التجاري مع الإسناد (مستند إلى CC BY-NC 4.0)**. راجع [LICENSE](./LICENSE):
-
-1. **قيد غير تجاري**: لا يجوز استخدام البرنامج أو أعماله المشتقة، كلياً أو جزئياً، لأي غرض تجاري أو دمج في منتج تجاري أو خدمة مربحة أو استضافة SaaS أو إعادة توزيع تجاري دون إذن كتابي مسبق من المؤلف.
-2. **إسناد إلزامي**: يجب على أي نشر عام أو توزيع أو fork أو عمل مشتق الاحتفاظ بشكل بارز بإشعار حقوق النشر الأصلي واسم المشروع (**JeikCode**) واسم المؤلف ورابط المستودع الرسمي `https://github.com/jeikl/JeikCode`.
-3. **الترخيص التجاري**: للترخيص التجاري أو التكامل المؤسسي أو الشراكات، تواصل مع المؤلف عبر المستودع الرسمي.
+يستخدم هذا المشروع **ترخيص JeikCode للاستخدام التجاري بالتفويض**. الاستخدام غير التجاري والتعديل والتوزيع مسموحة بحرية. أي استخدام تجاري يتطلب تفويضًا كتابيًا مسبقًا من المؤلف. راجع [LICENSE](./LICENSE).
