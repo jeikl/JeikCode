@@ -586,7 +586,7 @@ const zh = {
   'settings.menuTheme': '主题设置',
   'settings.menuLang': '语言设置',
   'settings.menuModel': '模型配置',
-  'settings.menuCompaction': '压缩配置',
+  'settings.menuCompaction': '压缩设置',
   'settings.menuRemote': '远程访问',
 
   // Remote access (蒲公英 / Oray PGY) dialog
@@ -1082,9 +1082,9 @@ const zh = {
   'todo.summary': '{done}/{total} 完成 · {active} 进行中',
 
   // Token Details Popover & Footers
-  'tokens.popoverTitle': 'Token 与上下文详情',
+  'tokens.popoverTitle': '上下文详情',
   'tokens.contextProgressTitle': '上下文',
-  'tokens.compactAction': '压缩',
+  'tokens.compactAction': '压缩上下文',
   'tokens.inputLabel': '输入',
   'tokens.onlineCacheHit': '缓存',
   'tokens.estimatedCache': '预估缓存',
@@ -2282,7 +2282,7 @@ export const en: Record<MsgKey, string> = {
   'settings.menuTheme': 'Theme settings',
   'settings.menuLang': 'Language settings',
   'settings.menuModel': 'Model configuration',
-  'settings.menuCompaction': 'Compaction config',
+  'settings.menuCompaction': 'Settings',
   'settings.menuRemote': 'Remote access',
 
   'remote.title': 'Remote access',
@@ -2775,9 +2775,9 @@ export const en: Record<MsgKey, string> = {
   'todo.summary': '{done}/{total} done · {active} in progress',
 
   // Token Details Popover & Footers
-  'tokens.popoverTitle': 'Token & Context Details',
+  'tokens.popoverTitle': 'Context Usage',
   'tokens.contextProgressTitle': 'Context',
-  'tokens.compactAction': 'Compact',
+  'tokens.compactAction': 'Compact Context',
   'tokens.inputLabel': 'Input',
   'tokens.onlineCacheHit': 'Cache',
   'tokens.estimatedCache': 'Estimated Cache',
