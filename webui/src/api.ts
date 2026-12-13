@@ -903,6 +903,11 @@ export interface SessionRequestParamsPatch {
   clear_reasoning_history?: boolean;
 }
 
+export interface SessionRequestParamSeed {
+  context_window?: number;
+  reasoning_history?: 'include' | 'exclude';
+}
+
 export async function patchSessionRequestParams(
   sessionId: string,
   provider: string,
@@ -967,6 +972,7 @@ export interface StreamChatBody {
   provider?: string;
   images?: ImageData[];
   approval_mode?: ApprovalMode;
+  session_request_params?: Record<string, SessionRequestParamSeed>;
 }
 
 export interface PromptAck {

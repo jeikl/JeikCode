@@ -1019,6 +1019,7 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         // (`user_renamed=true`) so later lookups by `user` stay stable.
         session_title: Some(session_key_raw.clone()),
         is_scheduled: false,
+        session_request_params: Default::default(),
     };
 
     let occupancy = format!("compat-user:{session_key_raw}");

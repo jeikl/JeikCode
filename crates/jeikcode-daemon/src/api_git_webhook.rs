@@ -556,6 +556,7 @@ pub(crate) async fn execute_git_workflow(
             event.repo_full_name, pr_or_issue_number
         )),
         is_scheduled: false,
+        session_request_params: Default::default(),
     };
 
     // 6. Shared admission: same identity, input-log and display rows as /chat.

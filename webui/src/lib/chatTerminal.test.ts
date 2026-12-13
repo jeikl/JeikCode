@@ -12,6 +12,7 @@ import {
   resolveTokenCache,
   formatCacheHitRate,
   contextRingModel,
+  buildComposerContextMeter,
   estimatePrefixCached,
   estimateLocalCached,
   estimateCacheFromHistoryPrompt,
@@ -832,6 +833,43 @@ test('context ring model maps used/cached ratios and center label', () => {
     contextRingModel({ total: 400_000, limit: null, cached: 200_000, prompt: 400_000 }),
     { usedRatio: null, cachedRatio: 0.5, centerLabel: '50' },
   );
+});
+
+test('composer context meter falls back to 0/limit before first turn', () => {
+  const fmt = (n: number | undefined | null) => {
+    if (n == null || n <= 0) return '0';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 10_000) return `${(n / 1_000).toFixed(0)}k`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return String(n);
+  };
+
+  // 首轮未发送时：已知当前临时/模型上限 -> 保底显示 0/1.0M，且可交互查看详情。
+  const baseline = buildComposerContextMeter(null, 1_048_576, fmt);
+  assert.equal(baseline.hasUsage, false);
+  assert.equal(baseline.hasData, true);
+  assert.equal(baseline.pctOfLimit, 0);
+  assert.equal(baseline.pillLabel, '0/1.0M');
+  assert.equal(baseline.ringCenterLabel, '—');
+
+  // 上限未知且无 usage -> 回退单横线且不可点击。
+  const unknown = buildComposerContextMeter(null, null, fmt);
+  assert.equal(unknown.hasUsage, false);
+  assert.equal(unknown.hasData, false);
+  assert.equal(unknown.pctOfLimit, null);
+  assert.equal(unknown.pillLabel, '—');
+
+  // 对话过程中：按 total/limit 展示实时占用与缓存命中率中心数字。
+  const active = buildComposerContextMeter(
+    { prompt: 12_000, completion: 300, total: 12_300, cached: 6_000 },
+    1_048_576,
+    fmt,
+  );
+  assert.equal(active.hasUsage, true);
+  assert.equal(active.hasData, true);
+  assert.equal(active.pillLabel, '12k/1.0M');
+  assert.equal(active.pctOfLimit, 1);
+  assert.equal(active.ringCenterLabel, '50');
 });
 
 test('clampCachedToPrompt never exceeds occupancy', () => {

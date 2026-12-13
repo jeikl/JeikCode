@@ -15291,6 +15291,15 @@ mod reference_context_tests {
     }
 }
 
+/// 落地页新建会话首轮携带的单个提供商临时请求参数覆盖。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionRequestParamSeed {
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    #[serde(default)]
+    pub reasoning_history: Option<String>,
+}
+
 /// Chat request body
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
@@ -15333,6 +15342,9 @@ pub struct ChatRequest {
     /// 标记本次请求是否源自后台定时任务触发（用于打上 SessionOrigin::Scheduled 标签）
     #[serde(default)]
     pub is_scheduled: bool,
+    /// 落地页新建会话首轮携带的临时请求参数覆盖（随新建会话一并写入 `<id>.request.json`）
+    #[serde(default)]
+    pub session_request_params: std::collections::HashMap<String, SessionRequestParamSeed>,
 }
 
 /// One attached image from the webui (base64-encoded), mapped to core `ImagePart`.
@@ -19377,6 +19389,62 @@ async fn persist_admitted_user_async(
     }
 }
 
+/// 落地页新建会话携带的临时请求参数，随会话准入同步写入 `<session_id>.request.json`，
+/// 保证首轮运行态创建时立即按该上下文窗口与思考历史策略解析，而不改写模型配置。
+fn seed_new_session_request_params(
+    config: &jeikcode_config::config::Config,
+    working_dir: &std::path::Path,
+    session_id: &str,
+    seeds: &std::collections::HashMap<String, SessionRequestParamSeed>,
+) {
+    use jeikcode_capabilities::session::{SessionManager, SessionRequestOverride};
+    if seeds.is_empty() {
+        return;
+    }
+    let mut validated: Vec<(String, SessionRequestOverride)> = Vec::new();
+    for (provider, seed) in seeds {
+        let provider_key = provider.trim();
+        if provider_key.is_empty() {
+            continue;
+        }
+        let context_window = seed.context_window.filter(|w| *w > 0);
+        let reasoning_history = seed
+            .reasoning_history
+            .as_deref()
+            .filter(|value| matches!(*value, "include" | "exclude"))
+            .map(str::to_string);
+        if context_window.is_none() && reasoning_history.is_none() {
+            continue;
+        }
+        let Ok(resolved) = config.resolve_model(Some(provider_key)) else {
+            continue;
+        };
+        validated.push((
+            provider_key.to_string(),
+            SessionRequestOverride {
+                model: resolved.model,
+                context_window,
+                reasoning_history,
+            },
+        ));
+    }
+    if validated.is_empty() {
+        return;
+    }
+    let manager = SessionManager::for_project(working_dir);
+    if let Err(error) = manager.update_session_request_params(session_id, working_dir, |params| {
+        for (provider, entry) in validated {
+            params.insert(provider, entry);
+        }
+    }) {
+        tracing::warn!(
+            session_id = %session_id,
+            %error,
+            "chat admission: seed_new_session_request_params failed"
+        );
+    }
+}
+
 /// The one admission pipeline for every chat transport.
 ///
 /// It mints the internal identity when the wire did not provide one, admits the
@@ -19388,11 +19456,11 @@ pub(crate) async fn admit_chat_turn(
     mode: ChatAdmissionMode,
     occupancy: Option<String>,
 ) -> Result<AdmittedChatTurn, ActiveChatAdmissionError> {
-    if request
+    let is_brand_new_session = request
         .session_id
         .as_deref()
-        .map_or(true, |session_id| session_id.trim().is_empty())
-    {
+        .map_or(true, |session_id| session_id.trim().is_empty());
+    if is_brand_new_session {
         request.session_id = Some(uuid::Uuid::new_v4().to_string());
     }
     let session_id = request
@@ -19442,6 +19510,33 @@ pub(crate) async fn admit_chat_turn(
         client_input_id.clone(),
     )
     .await;
+    if is_brand_new_session && !request.session_request_params.is_empty() {
+        let seed_dir = request.working_dir.clone();
+        let seed_sid = session_id.clone();
+        let seeds = request.session_request_params.clone();
+        if let Err(error) = spawn_blocking_isolated(move || {
+            let working_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                seed_dir
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            );
+            let config = jeikcode_config::ConfigStore::default_store()
+                .read()
+                .map(|snap| snap.config)
+                .or_else(|_| {
+                    jeikcode_config::config::Config::load(
+                        &jeikcode_config::config::Config::default_path(),
+                    )
+                });
+            if let Ok(config) = config {
+                seed_new_session_request_params(&config, &working_dir, &seed_sid, &seeds);
+            }
+        })
+        .await
+        {
+            tracing::warn!(%error, "chat admission: seed_new_session_request_params task panicked");
+        }
+    }
 
     let (client_tx, rx) = mpsc::unbounded_channel::<ChatEvent>();
     let event_bus = state
@@ -30534,6 +30629,7 @@ mod tests {
             context_references: Vec::new(),
             session_title: None,
             is_scheduled: false,
+            session_request_params: Default::default(),
         };
 
         let first = chat_stream(
@@ -30588,6 +30684,7 @@ mod tests {
                 context_references: Vec::new(),
                 session_title: None,
                 is_scheduled: false,
+                session_request_params: Default::default(),
             }),
         )
         .await
@@ -30606,6 +30703,82 @@ mod tests {
         tokio::task::yield_now().await;
 
         assert_eq!(active_ids, vec![session_id.to_string()]);
+    }
+
+    #[test]
+    fn seed_new_session_request_params_persists_valid_overrides_only() {
+        let home = ScopedChatHome::new();
+        let working_dir = home.path();
+        let config: jeikcode_config::config::Config = serde_json::from_value(serde_json::json!({
+            "default_model": "group/auto1",
+            "provider_accounts": {
+                "group": { "provider": "openai", "base_url": "https://example.test/v1" }
+            },
+            "models": {
+                "group/auto1": {
+                    "account": "group",
+                    "model": "auto-1",
+                    "context_window": 1048576,
+                    "reasoning_history": "exclude"
+                }
+            }
+        }))
+        .unwrap();
+
+        let mut seeds = std::collections::HashMap::new();
+        seeds.insert(
+            "group/auto1".into(),
+            SessionRequestParamSeed {
+                context_window: Some(524_288),
+                reasoning_history: Some("include".into()),
+            },
+        );
+        // 无效模型与非法取值均应被忽略，不污染 sidecar。
+        seeds.insert(
+            "unknown/model".into(),
+            SessionRequestParamSeed {
+                context_window: Some(262_144),
+                reasoning_history: None,
+            },
+        );
+        seeds.insert(
+            "empty-only".into(),
+            SessionRequestParamSeed {
+                context_window: Some(0),
+                reasoning_history: Some("bogus".into()),
+            },
+        );
+
+        let sid = "seeded-new-session";
+        seed_new_session_request_params(&config, working_dir, sid, &seeds);
+
+        let effective =
+            jeikcode_capabilities::session::request_params::resolve_session_request_params(
+                &config,
+                working_dir,
+                Some(sid),
+                "group/auto1",
+            )
+            .unwrap();
+        assert_eq!(effective.context_window, 524_288);
+        assert_eq!(
+            effective.context_window_source,
+            jeikcode_capabilities::session::SessionRequestSource::Session
+        );
+        assert_eq!(effective.reasoning_history, "include");
+        assert_eq!(
+            effective.reasoning_history_source,
+            jeikcode_capabilities::session::SessionRequestSource::Session
+        );
+
+        // 全局模型配置未被改动。
+        assert_eq!(
+            config
+                .resolve_model(Some("group/auto1"))
+                .unwrap()
+                .context_window,
+            1_048_576
+        );
     }
 
     fn done_event(session_id: &str) -> ChatEvent {
@@ -31419,6 +31592,7 @@ mod tests {
                 context_references: Vec::new(),
                 session_title: None,
                 is_scheduled: false,
+                session_request_params: Default::default(),
             },
             event_tx,
             admission.cancellation,
@@ -32252,6 +32426,7 @@ mod tests {
                 context_references: Vec::new(),
                 session_title: None,
                 is_scheduled: false,
+                session_request_params: Default::default(),
             },
             event_tx,
             admission.cancellation,

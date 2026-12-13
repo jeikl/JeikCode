@@ -83,6 +83,12 @@ import { ForkSessionPopover, executeForkSession, type ForkActionMode } from './c
 import { pullSession } from '../lib/sessionPull';
 import { InlineBubbleEditor } from './InlineBubbleEditor';
 import {
+  applyDraftSessionRequestPatch,
+  buildChatPromptSessionRequestSeed,
+  buildDraftSessionRequestParamsMap,
+  type DraftSessionRequestOverrides,
+} from '../lib/sessionRequestDraft';
+import {
   estimateAllMessagesTokens,
   estimateMessageTokens,
   estimateSessionTokens,
@@ -331,7 +337,7 @@ import {
   isWatchTurnActivationEvent,
   resolveTokenCache,
   formatCacheHitRate,
-  contextRingModel,
+  buildComposerContextMeter,
   createTokenCacheState,
   resetTokenCacheState,
   estimateLocalCached,
@@ -2034,7 +2040,11 @@ export function Chat({
     };
   }, [showTokenDetails]);
 
-  const [modelCatalog, setModelCatalog] = useState<ModelInfo[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<ModelInfo[]>(
+    () => peekBootstrapCache()?.models ?? [],
+  );
+  const modelCatalogRef = useRef<ModelInfo[]>(modelCatalog);
+  modelCatalogRef.current = modelCatalog;
   const [historyHint, setHistoryHint] = useState<string | null>(null);
   const [isCompacting, setIsCompacting] = useState(false);
   const isCompactingRef = useRef(false);
@@ -2374,6 +2384,8 @@ export function Chat({
   const [sessionRequestParams, setSessionRequestParams] = useState<
     Record<string, SessionRequestParams>
   >({});
+  const draftRequestOverridesRef = useRef<DraftSessionRequestOverrides>({});
+  const prevRequestSessionIdRef = useRef<string | null>(sessionId ?? null);
   const requestParamsLoadSeqRef = useRef(0);
   const updateSessionRequestParams = useCallback(
     (sid: string | null, provider: string, params: SessionRequestParams) => {
@@ -2410,15 +2422,32 @@ export function Chat({
 
   useEffect(() => {
     const sid = sessionId ?? null;
+    const prevSid = prevRequestSessionIdRef.current;
+    prevRequestSessionIdRef.current = sid;
     if (!sid) {
       requestParamsLoadSeqRef.current += 1;
-      setSessionRequestParams({});
+      if (prevSid) {
+        draftRequestOverridesRef.current = {};
+      }
+      setSessionRequestParams(
+        buildDraftSessionRequestParamsMap(
+          draftRequestOverridesRef.current,
+          modelCatalogRef.current,
+        ),
+      );
       return;
     }
     const cached = sessionRequestParamsBySessionRef.current.get(sid);
     setSessionRequestParams(cached ?? {});
     refreshSessionRequestParams(sid);
   }, [sessionId, refreshSessionRequestParams]);
+
+  useEffect(() => {
+    if (sessionId ?? activeIdRef.current) return;
+    setSessionRequestParams(
+      buildDraftSessionRequestParamsMap(draftRequestOverridesRef.current, modelCatalog),
+    );
+  }, [sessionId, modelCatalog]);
   const rememberSessionEffort = useCallback(
     (sid: string | null, effort: string | null, budget: number | null) => {
       setSessionEffort(effort);
@@ -2557,7 +2586,8 @@ export function Chat({
   const activeModelMeta = modelCatalog.find((m) => m.provider === provider)
     ?? modelCatalog.find((m) => m.is_default)
     ?? modelCatalog[0];
-  const contextLimit = sessionRequestParams[provider ?? '']?.context_window
+  const effectiveProvider = provider ?? activeModelMeta?.provider ?? '';
+  const contextLimit = sessionRequestParams[effectiveProvider]?.context_window
     ?? activeModelMeta?.context_window;
   // 审批模式（build / accept_edits / bypass / plan）。进程级 runtime 状态，
   // 由 /live snapshot + 'mode' 事件同步，切换调 postLiveMode（当前回合立即生效）。
@@ -4873,10 +4903,13 @@ export function Chat({
             if (sid) {
               updateSessionRequestParams(sid, event.provider ?? request.model, request);
             } else if (activeIdRef.current == null && !providerPinnedRef.current) {
-              setSessionRequestParams((prev) => ({
-                ...prev,
-                [event.provider ?? request.model]: request,
-              }));
+              const key = event.provider ?? request.model;
+              if (!draftRequestOverridesRef.current[key]) {
+                setSessionRequestParams((prev) => ({
+                  ...prev,
+                  [key]: request,
+                }));
+              }
             }
           }
           if (!event.request_params_only && event.provider) {
@@ -9433,14 +9466,29 @@ export function Chat({
 
   /** Persist one session-local request parameter without touching model config. */
   async function changeSessionRequestParams(
-    provider: string,
+    targetProvider: string,
     patch: SessionRequestParamsPatch,
   ): Promise<boolean> {
     const sid = sessionId ?? activeIdRef.current;
-    if (!sid) return false;
+    if (!sid) {
+      const modelMeta = modelCatalogRef.current.find((m) => m.provider === targetProvider);
+      if (!modelMeta) return false;
+      draftRequestOverridesRef.current = applyDraftSessionRequestPatch(
+        draftRequestOverridesRef.current,
+        modelMeta,
+        patch,
+      );
+      setSessionRequestParams(
+        buildDraftSessionRequestParamsMap(
+          draftRequestOverridesRef.current,
+          modelCatalogRef.current,
+        ),
+      );
+      return true;
+    }
     try {
-      const result = await patchSessionRequestParams(sid, provider, patch);
-      updateSessionRequestParams(sid, provider, result.request_params);
+      const result = await patchSessionRequestParams(sid, targetProvider, patch);
+      updateSessionRequestParams(sid, targetProvider, result.request_params);
       if (result.queued) showToast(t('cmd.model.queued'), 'info');
       if (result.deferred) showToast(t('cmd.model.deferred'), 'warning');
       return true;
@@ -12312,6 +12360,12 @@ export function Chat({
 
     try {
       const targetProvider = overrideProvider || provider || undefined;
+      const rawDraftRequestOverrides = !turnOwnerSid
+        ? { ...draftRequestOverridesRef.current }
+        : null;
+      const draftRequestSeed = rawDraftRequestOverrides
+        ? buildChatPromptSessionRequestSeed(rawDraftRequestOverrides)
+        : undefined;
       const body = {
         message: text,
         ...(opts?.contextReferences?.length ? { context_references: opts.contextReferences } : {}),
@@ -12321,10 +12375,24 @@ export function Chat({
         ...(targetProvider ? { provider: targetProvider } : {}),
         ...(images.length ? { images } : {}),
         approval_mode: approvalMode,
+        ...(draftRequestSeed ? { session_request_params: draftRequestSeed } : {}),
       };
 
       const ack = await postChatPrompt(body, controller.signal);
       const effectiveSid = ack.session_id || boundSessionId || turnOwnerSid;
+      if (!turnOwnerSid && effectiveSid && rawDraftRequestOverrides) {
+        const seededParams = buildDraftSessionRequestParamsMap(
+          rawDraftRequestOverrides,
+          modelCatalogRef.current,
+        );
+        if (Object.keys(seededParams).length > 0) {
+          sessionRequestParamsBySessionRef.current.set(effectiveSid, seededParams);
+          if (activeIdRef.current == null || activeIdRef.current === effectiveSid) {
+            setSessionRequestParams(seededParams);
+          }
+        }
+        draftRequestOverridesRef.current = {};
+      }
       if (effectiveSid && effectiveSid !== turnOwnerSid) {
         rollbackBoundPerf = modelPerfStore.beginTurn(effectiveSid);
         beginTokenTurn(effectiveSid, requestId);
@@ -15398,20 +15466,26 @@ export function Chat({
               </span>
             )}
             {(() => {
-                const prompt = tokens?.prompt ?? 0;
-                const completion = tokens?.completion ?? 0;
-                const cached = tokens?.cached ?? 0;
-                const isEstimated = Boolean(tokens?.cached_estimated);
-                const reasoning = tokens?.reasoning ?? 0;
-                const total = tokens?.total ?? (prompt + completion);
+                const meter = buildComposerContextMeter(tokens, contextLimit, formatTokenMetric);
+                const {
+                  hasData,
+                  hasUsage,
+                  prompt,
+                  completion,
+                  cached,
+                  isEstimated,
+                  reasoning,
+                  total,
+                  limit: effectiveLimit,
+                  pctOfLimit,
+                  pillLabel,
+                  ring,
+                  ringCenterLabel,
+                } = meter;
                 const stepPct = formatCacheHitRate(cached, prompt, isEstimated);
-                const cachedPct = stepPct;
-                const pctOfLimit = contextLimit && contextLimit > 0 ? Math.min(100, Math.round((total / contextLimit) * 100)) : null;
-                const ring = contextRingModel({ total, limit: contextLimit, cached, prompt, estimated: isEstimated });
                 const ringCircumference = 2 * Math.PI * 9;
                 const ringUsedDash = ring.usedRatio != null ? ring.usedRatio * ringCircumference : 0;
                 const ringCachedDash = ring.usedRatio != null ? ring.usedRatio * ring.cachedRatio * ringCircumference : 0;
-                const ringCenterLabel = tokens ? ring.centerLabel : '—';
                 const billable = completion + Math.max(0, prompt - cached);
 
                 const promptStr = prompt.toLocaleString();
@@ -15419,7 +15493,7 @@ export function Chat({
                 const cachedStr = cached.toLocaleString();
                 const reasoningStr = reasoning.toLocaleString();
                 const totalStr = total.toLocaleString();
-                const limitStr = contextLimit ? contextLimit.toLocaleString() : null;
+                const limitStr = effectiveLimit ? effectiveLimit.toLocaleString() : null;
                 const billableStr = billable.toLocaleString();
 
                 const tooltipLines: string[] = [
@@ -15441,7 +15515,7 @@ export function Chat({
                   `${t('tokens.outputLabel')}: ${completionStr}`,
                   t('tokens.totalTooltip', { total: totalStr }),
                 );
-                if (contextLimit) {
+                if (effectiveLimit) {
                   tooltipLines.push(
                     t('tokens.totalLimitTooltip', {
                       total: totalStr,
@@ -15457,8 +15531,8 @@ export function Chat({
                     <button
                       type="button"
                       class={'footer-tokens composer-compact-tokens' + (showTokenDetails ? ' is-active' : '')}
-                      disabled={!tokens}
-                      title={tokens ? tooltipLines.join('\n') : undefined}
+                      disabled={!hasData}
+                      title={hasData ? tooltipLines.join('\n') : undefined}
                       aria-label={t('tokens.popoverTitle')}
                       aria-haspopup="dialog"
                       aria-expanded={showTokenDetails}
@@ -15492,11 +15566,11 @@ export function Chat({
                         <span class={'context-ring-center' + (ringCenterLabel.length >= 3 ? ' is-compact' : '')}>{ringCenterLabel}</span>
                       </span>
                       <span class="token-pill token-total">
-                        <span>{tokens ? `${formatTokenMetric(total)}${contextLimit ? `/${formatTokenMetric(contextLimit)}` : ''}` : '—'}</span>
+                        <span>{pillLabel}</span>
                       </span>
                     </button>
 
-                    {showTokenDetails && tokens && (
+                    {showTokenDetails && hasData && (
                       <div
                         class="token-details-popover"
                         ref={tokenPopoverRef}
@@ -15545,7 +15619,7 @@ export function Chat({
                           </div>
                         </div>
 
-                        {contextLimit && (
+                        {effectiveLimit && (
                           <div class="token-popover-progress-box">
                             <div class="token-popover-progress-labels">
                               <span class="token-popover-progress-title">
@@ -15559,7 +15633,9 @@ export function Chat({
                               <div
                                 class="token-popover-progress-fill"
                                 style={{
-                                  width: `${Math.min(100, Math.max(2, pctOfLimit ?? 0))}%`,
+                                  width: pctOfLimit && pctOfLimit > 0
+                                    ? `${Math.min(100, Math.max(2, pctOfLimit))}%`
+                                    : '0%',
                                   backgroundColor:
                                     (pctOfLimit ?? 0) > 85
                                       ? '#ef4444'
@@ -15623,7 +15699,7 @@ export function Chat({
                           <button
                             type="button"
                             class="token-popover-compact"
-                            disabled={busy || isCompacting}
+                            disabled={busy || isCompacting || !hasUsage}
                             title={busy ? t('cmd.session.busy') : t('tokens.compactAction')}
                             onClick={(e) => {
                               e.stopPropagation();

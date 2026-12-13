@@ -563,7 +563,7 @@ export function ModelSelector({
     provider: string,
     patch: SessionRequestParamsPatch,
   ) => {
-    if (!sessionId || !onSessionRequestParamsChange) return false;
+    if (!onSessionRequestParamsChange) return false;
     setPendingRequestParams((prev) => new Set(prev).add(provider));
     try {
       return await onSessionRequestParamsChange(provider, patch);
@@ -944,7 +944,7 @@ export function ModelSelector({
           </div>
         );
       })}
-      {current && sessionId && onSessionRequestParamsChange && (current.reasoning_model || current.effort_applicable) && (
+      {current && onSessionRequestParamsChange && (current.reasoning_model || current.effort_applicable) && (
         <div class="effort-history-section" onClick={(event) => event.stopPropagation()}>
           <div class="effort-history-heading">
             <span>{t('settings.reasoningHistory')}</span>
@@ -1474,7 +1474,7 @@ export function ModelSelector({
                             )}
                           </button>
 
-                          {sessionId && onSessionRequestParamsChange && m.context_window && (
+                          {onSessionRequestParamsChange && m.context_window && (
                             <ContextWindowControl
                               compact
                               value={sessionRequestParams?.[m.provider]?.context_window ?? m.context_window}

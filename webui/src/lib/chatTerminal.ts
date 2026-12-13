@@ -1256,6 +1256,87 @@ export function contextRingModel(input: {
   return { usedRatio, cachedRatio, centerLabel: hitLabel ? hitLabel.replace(/%$/, '') : '—' };
 }
 
+export interface ComposerContextTokenLike {
+  prompt?: number;
+  completion?: number;
+  cached?: number;
+  cached_estimated?: boolean;
+  reasoning?: number;
+  total?: number;
+}
+
+export interface ComposerContextMeter {
+  hasData: boolean;
+  hasUsage: boolean;
+  prompt: number;
+  completion: number;
+  cached: number;
+  isEstimated: boolean;
+  reasoning: number;
+  total: number;
+  limit: number | null;
+  pctOfLimit: number | null;
+  pillLabel: string;
+  ringCenterLabel: string;
+  ring: ContextRingModel;
+}
+
+/**
+ * 构建输入框底部上下文用量指示器视图模型：
+ * - 已有 usage 时展示 `{total}/{limit}`（无上限时仅展示 `{total}`）；
+ * - 尚未开始对话（`tokens` 为空）但已知模型/会话临时上下文上限时保底展示 `0/{limit}`；
+ * - 二者皆无时回退 `'—'`。
+ */
+export function buildComposerContextMeter(
+  tokens: ComposerContextTokenLike | null | undefined,
+  contextLimit: number | null | undefined,
+  formatMetric: (num: number | undefined | null) => string,
+): ComposerContextMeter {
+  const prompt = tokens?.prompt ?? 0;
+  const completion = tokens?.completion ?? 0;
+  const cached = tokens?.cached ?? 0;
+  const isEstimated = Boolean(tokens?.cached_estimated);
+  const reasoning = tokens?.reasoning ?? 0;
+  const total = tokens?.total ?? (prompt + completion);
+  const limit = contextLimit != null && Number.isFinite(contextLimit) && contextLimit > 0
+    ? contextLimit
+    : null;
+  const hasUsage = Boolean(tokens);
+  const hasData = hasUsage || limit !== null;
+  const pctOfLimit = limit !== null
+    ? Math.min(100, Math.round((total / limit) * 100))
+    : null;
+  const ring = contextRingModel({
+    total,
+    limit,
+    cached,
+    prompt,
+    estimated: isEstimated,
+  });
+  const limitMetric = limit !== null ? formatMetric(limit) : null;
+  const pillLabel = hasUsage
+    ? `${formatMetric(total)}${limitMetric ? `/${limitMetric}` : ''}`
+    : limitMetric
+    ? `${formatMetric(0)}/${limitMetric}`
+    : '—';
+  const ringCenterLabel = hasUsage ? ring.centerLabel : '—';
+  return {
+    hasData,
+    hasUsage,
+    prompt,
+    completion,
+    cached,
+    isEstimated,
+    reasoning,
+    total,
+    limit,
+    pctOfLimit,
+    pillLabel,
+    ringCenterLabel,
+    ring,
+  };
+}
+
 /**
  * Detect persisted footer usage that is turn-cumulative billing rather than
  * last-request occupancy. Older daemons summed every LLM round's prompt/cache

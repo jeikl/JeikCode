@@ -173,8 +173,7 @@ export function ContextWindowControl({
               onMouseDown={(event) => event.stopPropagation()}
             >
               {contextOptions(t).map((option) => {
-                // 自定义项就地编辑：与设置/压缩里的自定义行为一致，
-                // 点“自定义 Tokens”后这一行本身变成琥珀色下划线输入，
+                // 自定义项就地编辑：点“自定义 Tokens”后标签消失，整行变成琥珀色下划线输入，
                 // 不再在菜单底部另起一个输入框（移动端会被键盘/菜单挡住）。
                 if (option.value === 'custom') {
                   return customOpen ? (
@@ -182,9 +181,6 @@ export function ContextWindowControl({
                       key={option.value}
                       class="context-window-compact-option context-window-compact-editing"
                     >
-                      <span class="context-window-compact-edit-label">
-                        {t('settings.customTokens')}
-                      </span>
                       <input
                         ref={customInputRef}
                         type="text"
