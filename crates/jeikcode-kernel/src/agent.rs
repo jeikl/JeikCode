@@ -58,10 +58,13 @@ const MODEL_PERF_EMA_CURR_WEIGHT: f64 = 0.4;
 const MODEL_PERF_MAX_TPS: f64 = 10_000.0;
 const MODEL_PERF_MAX_POINTS_PER_SERIES: usize = 65_536;
 const MODEL_PERF_MEDIAN_SAMPLE_CAP: usize = 256;
-const MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT: f64 = 0.50;
-const MODEL_PERF_UPSTREAM_RATIO_CORE_LOW: f64 = 0.75;
-const MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH: f64 = 1.35;
-const MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT: f64 = 1.80;
+const MODEL_PERF_HELD_WINDOW_MS: u64 = 1_000;
+const MODEL_PERF_HELD_SHARE: u64 = 4;
+const MODEL_PERF_FINAL_MIN_FLOW_RATIO: f64 = 0.25;
+const MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT: f64 = 0.65;
+const MODEL_PERF_UPSTREAM_RATIO_CORE_LOW: f64 = 0.80;
+const MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH: f64 = 1.20;
+const MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT: f64 = 1.35;
 const MODEL_PERF_UPSTREAM_MAX_WEIGHT: f64 = 0.70;
 const MODEL_PERF_UPSTREAM_HIGH_QUALITY_FLOW: f64 = 0.60;
 const MODEL_PERF_UPSTREAM_HIGH_QUALITY_MS: u64 = 500;
@@ -137,16 +140,18 @@ struct PerfSeries {
     points: Vec<PerfPoint>,
 }
 
-/// 纯客户端体感 TPS 累加器 + 终态上游一致性门控软融合：
+/// 纯客户端体感 TPS 累加器 + 终态全轮窗口与上游一致性门控软融合：
 /// - 覆盖 `Reasoning`、`TextDelta` 与 `ToolCallDelta` 三个流式通道，按三权重英文等效 Token 计量；
-/// - 跨通道硬切段，同通道内基于中位间隔 `g_med` 自适应识别偶发卡顿与慢流；
-/// - 统一用「均匀度 + 最大空档占比 + 多片快/慢流 + 双大段半流 + 间歇卡顿兜底」区分真低速与短包噪声；
-/// - 终态耗时分母恒定以本地活跃窗口为准；仅在无密封/原子回填且上游 `usage.completion` 与本地估算满足
-///   一致性比值 `[0.50, 1.80]` 时，按本地流式质量联合软融合校准分子，否则 100% 退回纯本地结果。
+/// - 实时态按通道硬切段 + 中位间隔 `g_med` 自适应识别偶发卡顿与慢流，保持流式平滑且能测出真慢流；
+/// - 终态采用全轮真实流式窗口 `all_points`（跨通道切换不砍分母、不丢大工具块），并恢复
+///   `HeldWindow` 短窗泄洪保护（`span < 1000ms && ttft > 4 * span`）；
+/// - 仅在无密封/原子回填且上游 `usage.completion` 与本地估算满足一致性比值 `[0.65, 1.35]` 时，
+///   按本地流式质量联合软融合校准分子，否则 100% 退回纯本地结果。
 #[derive(Default)]
 struct ModelPerfAccumulator {
+    ttft_ms: Option<u64>,
     first_token_at: Option<tokio::time::Instant>,
-    closed_segments: Vec<PerfSeries>,
+    all_points: Vec<PerfPoint>,
     active_segment: Option<PerfSeries>,
     closed_runs: Vec<PerfSeries>,
     active_run: Option<PerfSeries>,
@@ -163,6 +168,12 @@ struct SegmentEval {
     tokens: f64,
     span_ms: u64,
     high_quality: bool,
+}
+
+fn is_held_short_window(ttft_ms: Option<u64>, span_ms: u64) -> bool {
+    ttft_ms.is_some_and(|ttft| {
+        span_ms < MODEL_PERF_HELD_WINDOW_MS && ttft > MODEL_PERF_HELD_SHARE.saturating_mul(span_ms)
+    })
 }
 
 fn push_merged_point(points: &mut Vec<PerfPoint>, at: tokio::time::Instant, tokens: f64) {
@@ -228,9 +239,20 @@ fn compute_flow_ratio(eff_points: &[PerfPoint], span_ms: u64) -> f64 {
 }
 
 fn eval_segment_slice(points: &[PerfPoint]) -> Option<SegmentEval> {
-    // 冷启动开局离群首间隔剥离：若前 2 点间夹了偶发长停顿，但后续进入稳定快流，从第 1 点起算。
-    // 先检查首间隔门槛再取样算中位数，避免正常快流在长切片上做全量排序。
-    let pts = if points.len() >= 5 {
+    eval_segment_slice_with(points, true, MODEL_PERF_MIN_FLOW_RATIO)
+}
+
+fn eval_round_points(points: &[PerfPoint]) -> Option<SegmentEval> {
+    eval_segment_slice_with(points, false, MODEL_PERF_FINAL_MIN_FLOW_RATIO)
+}
+
+fn eval_segment_slice_with(
+    points: &[PerfPoint],
+    trim_opening_stall: bool,
+    min_flow_ratio: f64,
+) -> Option<SegmentEval> {
+    // 实时滑窗允许剥离冷启动开局离群首间隔；终态全轮评估保持真实墙钟边界，不裁掉跨通道缓冲空档。
+    let pts = if trim_opening_stall && points.len() >= 5 {
         let g0 = points[1]
             .at
             .saturating_duration_since(points[0].at)
@@ -302,7 +324,7 @@ fn eval_segment_slice(points: &[PerfPoint]) -> Option<SegmentEval> {
         return None;
     }
     let flow_ratio = compute_flow_ratio(&pts[1..], span_ms);
-    if flow_ratio < MODEL_PERF_MIN_FLOW_RATIO {
+    if flow_ratio < min_flow_ratio {
         return None;
     }
     let fast_min_tokens = if k >= 4 {
@@ -403,6 +425,10 @@ impl ModelPerfAccumulator {
         self.first_token_at.get_or_insert(now);
     }
 
+    fn set_ttft_ms(&mut self, ttft_ms: u64) {
+        self.ttft_ms.get_or_insert(ttft_ms);
+    }
+
     fn push_text(&mut self, text: &str, now: tokio::time::Instant) {
         if text.is_empty() {
             return;
@@ -456,20 +482,18 @@ impl ModelPerfAccumulator {
             PerfChannel::Tool => self.saw_streamed_tool = true,
             PerfChannel::Text => {}
         }
-        // 规则 1：跨通道硬切段（Reasoning <-> Text <-> Tool），阶段切换空档绝不计入吐字分母。
+        // 规则 1：跨通道硬切段（Reasoning <-> Text <-> Tool），仅作用于实时滑窗与 ChannelRun。
         if self
             .active_run
             .as_ref()
             .is_some_and(|r| r.channel != channel)
         {
-            if let Some(seg) = self.active_segment.take() {
-                self.closed_segments.push(seg);
-            }
+            self.active_segment = None;
             if let Some(run) = self.active_run.take() {
                 self.closed_runs.push(run);
             }
         }
-        // 规则 2：同通道自适应离群停顿切段（仅切 PerfSegment，不切断 ChannelRun 以供卡顿慢流兜底）。
+        // 规则 2：同通道自适应离群停顿切段（仅切实时 PerfSegment，不切断 all_points 与 ChannelRun）。
         // 所有切段分支都要求 gap >= 600ms，因此未达门槛的正常增量直接跳过中位数排序。
         if let Some(seg) = self.active_segment.as_ref() {
             if let Some(last) = seg.points.last() {
@@ -492,13 +516,13 @@ impl ModelPerfAccumulator {
                         None => gap_ms >= MODEL_PERF_COLD_STALL_MS,
                     };
                     if should_cut {
-                        if let Some(closed) = self.active_segment.take() {
-                            self.closed_segments.push(closed);
-                        }
+                        self.active_segment = None;
                     }
                 }
             }
         }
+
+        push_merged_point(&mut self.all_points, now, tokens);
 
         let seg = self.active_segment.get_or_insert_with(|| PerfSeries {
             channel,
@@ -534,6 +558,14 @@ impl ModelPerfAccumulator {
     }
 
     fn current_tps(&self, now: tokio::time::Instant) -> Option<f32> {
+        let round_elapsed_ms = self
+            .all_points
+            .first()
+            .map(|p| now.saturating_duration_since(p.at).as_millis() as u64)
+            .unwrap_or(0);
+        if is_held_short_window(self.ttft_ms, round_elapsed_ms) {
+            return None;
+        }
         if let Some(seg) = self.active_segment.as_ref() {
             if let (Some(first), Some(last)) = (seg.points.first(), seg.points.last()) {
                 let slow_cutoff = now.checked_sub(MODEL_PERF_SLOW_WINDOW).unwrap_or(now);
@@ -586,44 +618,31 @@ impl ModelPerfAccumulator {
     }
 
     fn final_tps(&self, completion_tokens: u32) -> Option<f32> {
-        let mut total_tokens = 0.0f64;
-        let mut total_ms = 0u64;
-        let mut high_quality_ms = 0u64;
-        for seg in self
-            .closed_segments
-            .iter()
-            .chain(self.active_segment.iter())
-        {
-            if let Some(eval) = eval_segment_slice(&seg.points) {
-                total_tokens += eval.tokens;
-                total_ms = total_ms.saturating_add(eval.span_ms);
-                if eval.high_quality {
-                    high_quality_ms = high_quality_ms.saturating_add(eval.span_ms);
-                }
+        if let Some(eval) = eval_round_points(&self.all_points) {
+            if is_held_short_window(self.ttft_ms, eval.span_ms) {
+                return None;
             }
-        }
-        if total_ms > 0 && total_tokens > 0.0 {
-            let quality = if total_ms >= MODEL_PERF_UPSTREAM_HIGH_QUALITY_MS
-                && high_quality_ms.saturating_mul(2) >= total_ms
-            {
-                1.0
-            } else {
-                0.5
-            };
+            let quality = if eval.high_quality { 1.0 } else { 0.5 };
             let blend = upstream_blend_factor(
                 completion_tokens,
                 self.total_local_tokens,
                 self.saw_unstreamed_block,
                 quality,
             );
-            let calibrated_tokens = total_tokens * blend;
-            let tps = calibrated_tokens * 1000.0 / total_ms as f64;
+            let calibrated_tokens = eval.tokens * blend;
+            let tps = calibrated_tokens * 1000.0 / eval.span_ms as f64;
             if tps.is_finite() && tps > 0.0 && tps <= MODEL_PERF_MAX_TPS {
                 return Some(tps as f32);
             }
         }
 
         // 规则 4 卡顿兜底：仅信纯本地体感，不融合上游。
+        if let Some((tokens, span_ms)) = eval_stutter_run(&self.all_points) {
+            let tps = tokens * 1000.0 / span_ms as f64;
+            if tps.is_finite() && tps > 0.0 && tps <= MODEL_PERF_MAX_TPS {
+                return Some(tps as f32);
+            }
+        }
         let mut stutter_tokens = 0.0f64;
         let mut stutter_ms = 0u64;
         for run in self.closed_runs.iter().chain(self.active_run.iter()) {
@@ -5234,6 +5253,7 @@ impl RunningAgent {
                         now.saturating_duration_since(open_started_at).as_millis() as u64;
                     ttft_ms = Some(measured);
                     model_perf.start_first_token(now);
+                    model_perf.set_ttft_ms(measured);
                     self.rt.emit(AgentEvent::ModelFirstToken {
                         request_id,
                         message_id: assistant_message_id.clone(),
@@ -8794,12 +8814,12 @@ mod partial_stream_persistence_tests {
             .final_tps(0)
             .expect("steady streamed ToolCallDelta must emit final TPS");
         assert!(
-            (live - settled).abs() < 1.0,
-            "first live emit should match final TPS: live={live}, settled={settled}"
+            live > 70.0 && live < 150.0,
+            "expected ~100 tok/s for live tool delta stream, got {live}"
         );
         assert!(
-            settled > 70.0 && settled < 150.0,
-            "expected ~100 tok/s for tool delta stream, got {settled}"
+            settled > 45.0 && settled < 80.0,
+            "expected ~59 tok/s for whole-round 1s span including Text->Tool gap, got {settled}"
         );
     }
 
@@ -8982,7 +9002,7 @@ mod partial_stream_persistence_tests {
         let start = tokio::time::Instant::now();
         let make_block = |toks: usize| "aaaa".repeat(toks);
 
-        // 1) 快流中途偶发 900ms 停顿：被自适应切为两段，合并后保持 ~200 tok/s，不被停顿拖低。
+        // 1) 快流中途偶发 900ms 停顿：实时态自适应切段维持 ~200 tok/s，终态按全轮真实墙钟封顶（不被切段翻倍）。
         let mut mid_stall = ModelPerfAccumulator::default();
         mid_stall.start_first_token(start);
         for step in 0..=4u64 {
@@ -8998,12 +9018,17 @@ mod partial_stream_persistence_tests {
                 resume + std::time::Duration::from_millis(step * 50),
             );
         }
+        let mid_live = mid_stall
+            .current_tps(resume + std::time::Duration::from_millis(200))
+            .expect("live TPS after stall reset should recover to ~200 tok/s");
+        assert!((mid_live - 200.0).abs() < 1.0, "got {mid_live}");
         let settled = mid_stall
             .final_tps(0)
-            .expect("two fast segments separated by 900ms stall should both count");
-        assert!((settled - 200.0).abs() < 1.0, "got {settled}");
+            .expect("whole round across mid stall should settle at real wall-clock speed");
+        // 全轮有效 90 tok / 1.3s = 69.2 tok/s（若按子段切掉停顿则会虚高）
+        assert!((settled - 90.0 / 1.3).abs() < 1.0, "got {settled}");
 
-        // 2) 开局首间隔 900ms 抖动，后续稳定 50ms 快流：自动剥离首点，还原 200 tok/s。
+        // 2) 开局首间隔 900ms 抖动，后续稳定 50ms 快流：实时态自动剥离首点还原 200 tok/s，终态受全轮墙钟约束。
         let mut open_stall = ModelPerfAccumulator::default();
         open_stall.start_first_token(start);
         open_stall.push_text(&make_block(10), start);
@@ -9014,10 +9039,26 @@ mod partial_stream_persistence_tests {
                 steady + std::time::Duration::from_millis(step * 50),
             );
         }
-        let open_settled = open_stall
-            .final_tps(0)
-            .expect("opening first-gap stall should be trimmed");
-        assert!((open_settled - 200.0).abs() < 1.0, "got {open_settled}");
+        let open_live = open_stall
+            .current_tps(steady + std::time::Duration::from_millis(200))
+            .expect("live TPS should trim opening first-gap stall");
+        assert!((open_live - 200.0).abs() < 1.0, "got {open_live}");
+        // 若 82% 耗时都卡在开局停顿上，终态必须拦截成 None，绝不当作真实全轮速率。
+        assert_eq!(open_stall.final_tps(0), None);
+        // 后续稳定流继续展开（110 tok / 1.4s，有效跨度占优），终态按全轮真实墙钟 78.6 tok/s 结算。
+        for step in 5..=10u64 {
+            open_stall.push_text(
+                &make_block(10),
+                steady + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let open_settled = open_stall.final_tps(0).expect(
+            "whole round once steady portion dominates stall should settle at wall-clock speed",
+        );
+        assert!(
+            (open_settled - 110.0 / 1.4).abs() < 1.0,
+            "got {open_settled}"
+        );
 
         // 3) 实时 250ms 节流与 EMA 平滑（0.6 * prev + 0.4 * curr）。
         let mut ema = ModelPerfAccumulator::default();
@@ -9085,17 +9126,19 @@ mod partial_stream_persistence_tests {
         let blended_core = hq.final_tps(132).unwrap();
         assert!((blended_core - 114.0).abs() < 0.3, "got {blended_core}");
 
-        // 边界平滑衰减区间 r = 1.575（173 / 110 ≈ 1.5727，位于 [1.35, 1.80] 中点 => w ≈ 0.354）：
-        // 明显低于线性硬切，平滑校准。
-        let blended_edge = hq.final_tps(173).unwrap();
+        // 边界平滑衰减区间 r = 1.273（140 / 110 ≈ 1.2727，位于 [1.20, 1.35] 中点 => w ≈ 0.36）：
+        // 平滑校准至 ~109.8 tok/s。
+        let blended_edge = hq.final_tps(140).unwrap();
         assert!(
-            blended_edge > 118.0 && blended_edge < 123.0,
-            "expected smooth edge blend around ~120, got {blended_edge}"
+            blended_edge > 107.0 && blended_edge < 113.0,
+            "expected smooth edge blend around ~110, got {blended_edge}"
         );
 
-        // 隐藏思考膨胀（r = 4.0 > 1.80）与严重少报（r = 0.3 < 0.50）=> w = 0，100% 退回纯本地 100.0。
+        // 轻度/重度隐藏思考膨胀（r = 1.38、r = 1.47、r = 4.0 > 1.35）与少报（r = 0.55 < 0.65）=> w = 0，100% 退回纯本地 100.0。
+        assert!((hq.final_tps(152).unwrap() - local_hq).abs() < 1e-4);
+        assert!((hq.final_tps(162).unwrap() - local_hq).abs() < 1e-4);
         assert!((hq.final_tps(440).unwrap() - local_hq).abs() < 1e-4);
-        assert!((hq.final_tps(33).unwrap() - local_hq).abs() < 1e-4);
+        assert!((hq.final_tps(60).unwrap() - local_hq).abs() < 1e-4);
 
         // 2) 短/中质量流（span=250ms < 500ms, q=0.5）：
         //    总本地 = 6 * 10 = 60 tok，有效 = 50 / 0.25 = 200 tok/s；r = 1.20（72 / 60）=> 权重减半 1 + 0.35 * 0.20 = 1.07 => 214.0。
@@ -9152,17 +9195,19 @@ mod partial_stream_persistence_tests {
             "streamed tool round with flushed ToolCall summary must still apply honest fusion"
         );
 
-        // 5) 规则 4 卡顿慢流兜底：忽略上游 completion_tokens（q = 0），保持纯本地卡顿速度。
+        // 5) 规则 4 卡顿慢流兜底（例如 4 波次跨 1.8s 且含 >80% 单空档使全轮段校验回退到 Rule 4）：
+        //    忽略上游 completion_tokens（q = 0），保持纯本地卡顿速度。
         let mut stutter = ModelPerfAccumulator::default();
         stutter.start_first_token(start);
-        for wave in 0..4u64 {
-            let wave_at = start + std::time::Duration::from_millis(wave * 1_200);
-            for sub in 0..4u64 {
-                stutter.push_text("你好", wave_at + std::time::Duration::from_millis(sub * 5));
-            }
-        }
+        stutter.push_text("你好", start);
+        stutter.push_text(
+            &"你好".repeat(4),
+            start + std::time::Duration::from_millis(100),
+        );
+        stutter.push_text("你好", start + std::time::Duration::from_millis(200));
+        stutter.push_text("你好", start + std::time::Duration::from_millis(1_800));
         let stutter_local = stutter.final_tps(0).unwrap();
-        assert!((stutter.final_tps(30).unwrap() - stutter_local).abs() < 1e-4);
+        assert!((stutter.final_tps(12).unwrap() - stutter_local).abs() < 1e-4);
     }
 
     #[test]
@@ -9188,7 +9233,100 @@ mod partial_stream_persistence_tests {
             .final_tps(0)
             .expect("long 5000-chunk stream with mid stall must settle accurately");
         assert!((live - 200.0).abs() < 2.0, "got live={live}");
-        assert!((settled - 200.0).abs() < 2.0, "got settled={settled}");
+        // 终态按全轮 25s + 900ms 真实跨度结算：4999 / 25.895s ≈ 193.0 tok/s
+        assert!((settled - 193.0).abs() < 2.0, "got settled={settled}");
+    }
+
+    #[test]
+    fn model_perf_guards_held_window_bursts_and_whole_round_multi_tool() {
+        let start = tokio::time::Instant::now();
+        let make_block = |toks: usize| "aaaa".repeat(toks);
+
+        // 1) req=118 同款短窗泄洪：TTFT=4685ms 后在 797ms 内吐完 ~445 tok（r=1.47），实时与终态均应拦截返回 None。
+        let mut held_burst = ModelPerfAccumulator::default();
+        held_burst.start_first_token(start);
+        held_burst.set_ttft_ms(4_685);
+        held_burst.push_text(&make_block(19), start);
+        for step in 1..=6u64 {
+            held_burst.push_tool_delta(
+                if step == 1 { Some("edit") } else { None },
+                &make_block(71),
+                start + std::time::Duration::from_millis(step * 130),
+            );
+        }
+        let burst_end = start + std::time::Duration::from_millis(797);
+        held_burst.push_tool_delta(None, &make_block(1), burst_end);
+        assert_eq!(held_burst.current_tps(burst_end), None);
+        assert_eq!(held_burst.final_tps(655), None);
+
+        // 2) req=108 同款 Text -> 500ms 缓冲空档 -> Tool（TTFT=4066ms, 总跨度=1050ms, r=1.38）：
+        //    终态不得因跨通道切段翻倍成 887，且 r=1.38 > 1.35 不得参与上游放大，应稳定在 ~380-420 tok/s。
+        let mut buffered_tool = ModelPerfAccumulator::default();
+        buffered_tool.start_first_token(start);
+        buffered_tool.set_ttft_ms(4_066);
+        buffered_tool.push_text(&make_block(18), start);
+        buffered_tool.push_text(
+            &make_block(18),
+            start + std::time::Duration::from_millis(50),
+        );
+        for step in 0..5u64 {
+            buffered_tool.push_tool_delta(
+                if step == 0 { Some("run_command") } else { None },
+                &make_block(80),
+                start + std::time::Duration::from_millis(550 + step * 125),
+            );
+        }
+        let settled_108 = buffered_tool
+            .final_tps(600)
+            .expect("1050ms multi-tool round must settle at whole-round rate");
+        assert!(
+            settled_108 > 360.0 && settled_108 < 450.0,
+            "expected whole-round ~396 tok/s without 887 spike, got {settled_108}"
+        );
+
+        // 3) req=82 同款长多工具轮（含 600ms 停顿后的大 edit 工具块，总跨度 4748ms, r=1.09）：
+        //    终态保留全轮所有字节并正常软融合，稳定在 ~380-440 tok/s，不得丢字节掉成 193。
+        let mut multi_tool = ModelPerfAccumulator::default();
+        multi_tool.start_first_token(start);
+        multi_tool.set_ttft_ms(4_139);
+        multi_tool.push_text(&make_block(20), start);
+        for step in 1..=3u64 {
+            multi_tool.push_tool_delta(
+                if step == 1 { Some("run_command") } else { None },
+                &make_block(55),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        // 停顿 600ms 后流式吐出大 edit 工具与后续工具
+        for step in 0..16u64 {
+            multi_tool.push_tool_delta(
+                if step == 0 { Some("edit") } else { None },
+                &make_block(103),
+                start + std::time::Duration::from_millis(900 + step * 256),
+            );
+        }
+        let settled_82 = multi_tool
+            .final_tps(1999)
+            .expect("4.75s multi-tool round with large edit chunk must preserve all bytes");
+        assert!(
+            settled_82 > 360.0 && settled_82 < 460.0,
+            "expected ~400 tok/s aligned with Magpie 422, got {settled_82}"
+        );
+
+        // 4) 短等待快回复（TTFT=300ms, 200ms decode）：不被 HeldWindow 误杀。
+        let mut fast_short_ttft = ModelPerfAccumulator::default();
+        fast_short_ttft.start_first_token(start);
+        fast_short_ttft.set_ttft_ms(300);
+        for step in 0..=4u64 {
+            fast_short_ttft.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        assert!(fast_short_ttft
+            .current_tps(start + std::time::Duration::from_millis(200))
+            .is_some());
+        assert!(fast_short_ttft.final_tps(0).is_some());
     }
 
     #[test]
