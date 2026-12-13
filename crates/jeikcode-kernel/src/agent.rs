@@ -6872,6 +6872,14 @@ impl RunningAgent {
                         continue;
                     };
                     if prior_wave_failed && !*continue_on_error {
+                        // 补齐与正常执行路径一致的生命周期事件，否则 daemon 的
+                        // live_tools 查不到名字、只能兜底为 "tool"，前端渲染出空卡片。
+                        // 顺序与 Phase ② 一致：Started → Finished → (Phase ③) ToolResult。
+                        self.rt.emit(AgentEvent::ToolStarted { call: call.clone() });
+                        self.rt.emit(AgentEvent::ToolFinished {
+                            call_id: call.id.clone(),
+                            is_error: true,
+                        });
                         let content = match &first_failed_call {
                             Some((failed_id, failed_name)) => format!(
                                 "skipped: higher-priority call `{failed_id}` ({failed_name}) failed (set continue_on_error=true to run regardless)"

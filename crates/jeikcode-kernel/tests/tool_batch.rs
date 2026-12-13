@@ -1050,10 +1050,17 @@ async fn higher_wave_failure_respects_continue_on_error_flag() {
 
     let mut results = Vec::new();
     let mut started = Vec::new();
+    let mut lifecycle = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolStarted { call } => started.push(call.id),
+                AgentEvent::ToolStarted { call } => {
+                    lifecycle.push(format!("started:{}", call.id));
+                    started.push(call.id)
+                }
+                AgentEvent::ToolFinished { call_id, is_error } => {
+                    lifecycle.push(format!("finished:{call_id}:{is_error}"))
+                }
                 AgentEvent::ToolResult { result } => {
                     results.push((result.call_id, result.is_error, result.content))
                 }
@@ -1064,7 +1071,16 @@ async fn higher_wave_failure_respects_continue_on_error_flag() {
     })
     .await;
 
-    assert_eq!(started, vec!["1", "3", "4"]);
+    assert_eq!(started, vec!["1", "2", "3", "4"]);
+    assert!(
+        lifecycle.iter().any(|e| e == "finished:2:true"),
+        "gated call must still emit ToolFinished(is_error=true): {lifecycle:?}"
+    );
+    assert!(
+        !log.lock().unwrap().iter().any(|n| n == "lo_skip"),
+        "gated call must not actually execute: {:?}",
+        log.lock().unwrap()
+    );
     assert_eq!(results.len(), 4);
     assert!(results[0].1);
     assert!(results[1].1);
@@ -1132,10 +1148,17 @@ async fn structured_exit_status_failure_gates_lower_waves() {
 
     let mut results = Vec::new();
     let mut started = Vec::new();
+    let mut lifecycle = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                AgentEvent::ToolStarted { call } => started.push(call.id),
+                AgentEvent::ToolStarted { call } => {
+                    lifecycle.push(format!("started:{}", call.id));
+                    started.push(call.id)
+                }
+                AgentEvent::ToolFinished { call_id, is_error } => {
+                    lifecycle.push(format!("finished:{call_id}:{is_error}"))
+                }
                 AgentEvent::ToolResult { result } => {
                     results.push((result.call_id, result.is_error, result.content))
                 }
@@ -1146,7 +1169,16 @@ async fn structured_exit_status_failure_gates_lower_waves() {
     })
     .await;
 
-    assert_eq!(started, vec!["2", "1", "4"], "{results:?}");
+    assert_eq!(started, vec!["2", "1", "3", "4"], "{results:?}");
+    assert!(
+        lifecycle.iter().any(|e| e == "finished:3:true"),
+        "gated call must still emit ToolFinished(is_error=true): {lifecycle:?}"
+    );
+    assert!(
+        !log.lock().unwrap().iter().any(|n| n == "lo_skip"),
+        "gated call must not actually execute: {:?}",
+        log.lock().unwrap()
+    );
     assert_eq!(results.len(), 4);
     assert!(
         !results[0].1 && !results[1].1,
