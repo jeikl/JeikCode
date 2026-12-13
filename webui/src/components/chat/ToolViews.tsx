@@ -4,7 +4,7 @@ import { toolMatchesSearch } from '../../lib/canvasSearch';
 import { copyTextToClipboard } from '../../lib/clipboard';
 import {
   compactToolDisplay,
-  isShortToolName,
+  isShortToolDescription,
   computeToolDiffStats,
   formatToolDetail,
   formatToolPayload,
@@ -314,7 +314,7 @@ export function ToolRowView({
         <span
           class={
             'tool-name notranslate' +
-            (isShortToolName(compactDisplay.description.map((p) => p.text).join(''))
+            (isShortToolDescription(compactDisplay.description)
               ? ' is-short'
               : '')
           }

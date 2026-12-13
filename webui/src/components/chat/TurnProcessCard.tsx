@@ -32,6 +32,7 @@ import { subtasksFromTaskArgs } from '../../lib/subtasks';
 import {
   compactToolDisplay,
   computeToolDiffStats,
+  isShortToolDescription,
   isViewOnlyShellDiff,
   isWritingTool,
   toolRendersAsDiff,
@@ -399,6 +400,9 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
         <span
           class={
             'process-live-tool-desc notranslate' +
+            (isShortToolDescription(compactDisplay.description)
+              ? ' is-short'
+              : '') +
             (liveTool.status === 'pending' && liveTool.started_at == null
               ? ' codex-shimmer-status'
               : '')
