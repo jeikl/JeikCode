@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import { useData } from 'vitepress'
+import { getThemeMessages } from './i18n'
 import { useProductLightbox } from './useProductLightbox'
 
 const props = defineProps<{
@@ -9,13 +12,15 @@ const props = defineProps<{
   label?: string
 }>()
 
+const { lang, localeIndex } = useData()
+const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 const { open, register } = useProductLightbox()
 
 register([props])
 </script>
 
 <template>
-  <button type="button" class="product-shot" :aria-label="`${title} — enlarge`" @click="open(src, [props])">
+  <button type="button" class="product-shot" :aria-label="`${title} — ${m.enlarge}`" @click="open(src, [props])">
     <img :src="src" :alt="alt" loading="lazy" />
     <span v-if="label" class="product-shot-label">{{ label }}</span>
     <span class="product-shot-zoom" aria-hidden="true">↗</span>

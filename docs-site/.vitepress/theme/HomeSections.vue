@@ -1,46 +1,47 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useData } from 'vitepress'
+import { getThemeMessages } from './i18n'
 import ProductImageStack from './ProductImageStack.vue'
 import ProductShot from './ProductShot.vue'
 import ControlImageStack from './ControlImageStack.vue'
 
-const { lang } = useData()
-const isZh = computed(() => lang.value.startsWith('zh'))
+const { lang, localeIndex } = useData()
+const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 </script>
 
 <template>
   <div class="home-sections">
     <section id="highlights" class="home-section highlights-section">
-      <div class="highlight-index" :aria-label="isZh ? '核心亮点索引' : 'Highlight index'">
+      <div class="highlight-index" :aria-label="m.highlightIndexAria">
         <a href="#highlight-cross-platform">
           <span>01</span>
-          <strong>{{ isZh ? '跨平台' : 'Cross-platform' }}</strong>
+          <strong>{{ m.navCrossPlatform }}</strong>
           <small>runtime</small>
         </a>
         <a href="#highlight-minimal">
           <span>02</span>
-          <strong>{{ isZh ? '极简' : 'Minimal' }}</strong>
+          <strong>{{ m.navMinimal }}</strong>
           <small>focus</small>
         </a>
         <a href="#highlight-cache">
           <span>03</span>
-          <strong>{{ isZh ? '高缓存' : 'Cache' }}</strong>
+          <strong>{{ m.navCache }}</strong>
           <small>latency</small>
         </a>
         <a href="#highlight-speed">
           <span>04</span>
-          <strong>{{ isZh ? '极速' : 'Speed' }}</strong>
+          <strong>{{ m.navSpeed }}</strong>
           <small>CodeExplore</small>
         </a>
         <a href="#highlight-control">
           <span>05</span>
-          <strong>{{ isZh ? '自由度' : 'Control' }}</strong>
+          <strong>{{ m.navControl }}</strong>
           <small>customize</small>
         </a>
         <a href="#highlight-interaction">
           <span>06</span>
-          <strong>{{ isZh ? '交互友好' : 'Interaction' }}</strong>
+          <strong>{{ m.navInteraction }}</strong>
           <small>keyboard</small>
         </a>
       </div>
@@ -51,15 +52,9 @@ const isZh = computed(() => lang.value.startsWith('zh'))
             <div class="highlight-heading">
               <span class="highlight-number">01</span>
               <span class="highlight-separator" aria-hidden="true">/</span>
-              <h3>{{ isZh ? '跨平台' : 'Cross-platform' }}</h3>
+              <h3>{{ m.hCrossPlatform }}</h3>
             </div>
-            <p>
-              {{
-                isZh
-                  ? '支持 Windows、Linux、macOS、OpenWrt、iStoreOS 等几乎所有常见平台，支持桌面端、TUI、网页端。你甚至可以在普通的 512MB 内存路由器、Armbian、树莓派、NAS、低端服务器等各种系统中运行，并且支持 HTTP、HTTPS 异地访问。后续还会推出原生 SSH 和强大的 Bot Team 模式。'
-                  : 'JeikCode supports Windows, Linux, macOS, OpenWrt, iStoreOS, and almost every common platform. It runs on desktop, TUI, and web, and can even run on an ordinary 512MB router, Amlogic boxes, Raspberry Pi, NAS devices, and low-end servers. Remote access supports HTTP and HTTPS. Native SSH and a powerful Bot Team mode are on the roadmap.'
-              }}
-            </p>
+            <p>{{ m.pCrossPlatform }}</p>
           </div>
           <ProductImageStack />
         </article>
@@ -69,33 +64,22 @@ const isZh = computed(() => lang.value.startsWith('zh'))
             <div class="highlight-heading">
               <span class="highlight-number">02</span>
               <span class="highlight-separator" aria-hidden="true">/</span>
-              <h3>{{ isZh ? '极简' : 'Minimal' }}</h3>
+              <h3>{{ m.hMinimal }}</h3>
             </div>
-            <p>
-              {{
-                isZh
-                  ? '一个 AI 智能体，不是越简洁越好。如果你深度做过 Agent 开发，就会知道 Agent 的开发核心是：尽量减少 AI 造轮子、对任务无效的推理轨迹，以及减少我们代码能解决的工具报错、格式报错、语法兼容等问题，让 AI 尽量聚焦于问题本身，而不是造轮子，因为它是最耗时的部分。'
-                  : 'An AI agent is not better simply because it is smaller. If you have built agents seriously, you know the real work is reducing wheel reinvention, useless reasoning traces, tool errors, format errors, and syntax compatibility problems that code can solve. The model should focus on the problem itself, because that is the expensive part.'
-              }}
-            </p>
+            <p>{{ m.pMinimal }}</p>
           </div>
           <div class="highlight-visual minimal-visual" data-figure="FIG.02 / FOCUS" aria-hidden="true">
             <div class="compare-panel">
               <div class="compare-column">
-                <span class="compare-label">{{ isZh ? '交给代码' : 'Handled by code' }}</span>
+                <span class="compare-label">{{ m.minimalCodeLabel }}</span>
                 <ul>
-                  <li>{{ isZh ? '工具报错' : 'Tool errors' }}</li>
-                  <li>{{ isZh ? '格式错误' : 'Format errors' }}</li>
-                  <li>{{ isZh ? '语法兼容' : 'Syntax compatibility' }}</li>
-                  <li>{{ isZh ? '重复机械工作' : 'Repeated mechanical work' }}</li>
+                  <li v-for="item in m.minimalCodeItems" :key="item">{{ item }}</li>
                 </ul>
               </div>
               <div class="compare-column compare-column-accent">
-                <span class="compare-label">{{ isZh ? '交给模型' : 'Left to the model' }}</span>
+                <span class="compare-label">{{ m.minimalModelLabel }}</span>
                 <ul>
-                  <li>{{ isZh ? '理解任务' : 'Understand the task' }}</li>
-                  <li>{{ isZh ? '推理方案' : 'Reason about the solution' }}</li>
-                  <li>{{ isZh ? '编写代码' : 'Write the code' }}</li>
+                  <li v-for="item in m.minimalModelItems" :key="item">{{ item }}</li>
                 </ul>
               </div>
             </div>
@@ -107,22 +91,16 @@ const isZh = computed(() => lang.value.startsWith('zh'))
             <div class="highlight-heading">
               <span class="highlight-number">03</span>
               <span class="highlight-separator" aria-hidden="true">/</span>
-              <h3>{{ isZh ? '高缓存' : 'High cache efficiency' }}</h3>
+              <h3>{{ m.hCache }}</h3>
             </div>
-            <p>
-              {{
-                isZh
-                  ? 'JeikCode 的每一句请求都严格遵循四大 AI 协议的特点，缓存命中率最高可达 97% 以上，最大程度保证首字速度和成本。'
-                  : 'Every JeikCode request follows the behavior of the four major AI protocols. Cache hit rates can reach 97% or higher, preserving first-token speed and keeping costs under control.'
-              }}
-            </p>
+            <p>{{ m.pCache }}</p>
           </div>
           <ProductShot
             src="/images/product/cache-hit-rate.png"
-            :alt="isZh ? 'JeikCode Token 与缓存用量面板' : 'JeikCode token and cache usage panel'"
-            :title="isZh ? '缓存命中与 Token 用量' : 'Cache hits and token usage'"
-            :description="isZh ? '请求结束后直接查看上下文、输入、缓存与输出用量。' : 'Inspect context, input, cache, and output usage after each request.'"
-            :label="isZh ? '缓存命中 97%' : '97% cache hit'"
+            :alt="m.cacheShotAlt"
+            :title="m.cacheShotTitle"
+            :description="m.cacheShotDesc"
+            :label="m.cacheShotLabel"
           />
         </article>
 
@@ -131,28 +109,22 @@ const isZh = computed(() => lang.value.startsWith('zh'))
             <div class="highlight-heading">
               <span class="highlight-number">04</span>
               <span class="highlight-separator" aria-hidden="true">/</span>
-              <h3>{{ isZh ? '极速' : 'Speed' }}</h3>
+              <h3>{{ m.hSpeed }}</h3>
             </div>
-            <p>
-              {{
-                isZh
-                  ? '我们借鉴了 CodeGraph 这个爆火的开源代码图谱 MCP，但是在生产环境中使用效果并不好：它并不支持自然语言，而是更倾向于通过代码符号检索代码。因此作者借其思想独创了本地向量化的 CodeExplore 代码图谱工具。它支持通过自然语言直接检索到核心业务代码，并且有极度克制的工具上下文设计。'
-                  : 'We drew inspiration from CodeGraph, the open-source code-graph MCP that became hugely popular. In production, however, it did not work well for us: it favors code symbols over natural language. So the author created CodeExplore, a local vectorized code-graph tool built around that idea. It lets you find core business code directly through natural language, with an extremely restrained tool-context design.'
-              }}
-            </p>
+            <p>{{ m.pSpeed }}</p>
           </div>
           <div class="highlight-visual speed-visual" data-figure="FIG.04 / RETRIEVAL" aria-hidden="true">
             <div class="speed-panel">
               <div class="speed-query">
                 <span>›</span>
-                {{ isZh ? '订单超时未支付如何自动取消？' : 'How is an expired unpaid order cancelled?' }}
+                {{ m.speedQuery }}
               </div>
               <div class="speed-flow">
-                <span>{{ isZh ? '自然语言' : 'Natural language' }}</span>
+                <span>{{ m.speedFlowLeft }}</span>
                 <i>→</i>
                 <span>CodeExplore</span>
                 <i>→</i>
-                <span>{{ isZh ? '业务代码' : 'Business code' }}</span>
+                <span>{{ m.speedFlowRight }}</span>
               </div>
               <div class="speed-result">
                 <strong>cancel_expired_order</strong>
@@ -167,15 +139,9 @@ const isZh = computed(() => lang.value.startsWith('zh'))
             <div class="highlight-heading">
               <span class="highlight-number">05</span>
               <span class="highlight-separator" aria-hidden="true">/</span>
-              <h3>{{ isZh ? '自由度' : 'Full control' }}</h3>
+              <h3>{{ m.hControl }}</h3>
             </div>
-            <p>
-              {{
-                isZh
-                  ? '我们有 Pi 的自由度，但比 Pi 的精简更克制。你可以自定义 JeikCode 的所有提示、工具、MCP、Skills、全局、项目作用域。Pi 在设计上是很好的 Agent 产品，但是在推理上却对 Agent 极度不友好：极简的工具设计和上下文设置，导致本来一步能到位的命令，Agent 却需要造轮子 5 步才能完成，还有可能在对任务无所谓的引号错误等报错上浪费时间。'
-                  : 'We have the freedom of Pi, but with more restraint than Pi’s minimalism. You can customize every JeikCode prompt, tool, MCP server, Skill, global rule, and project scope. Pi is a good agent product, but its reasoning experience can be hostile to agents: minimal tool design and context setup turn a one-step command into five steps of wheel reinvention, while irrelevant quoting errors waste more time.'
-              }}
-            </p>
+            <p>{{ m.pControl }}</p>
           </div>
           <ControlImageStack />
         </article>
@@ -185,33 +151,27 @@ const isZh = computed(() => lang.value.startsWith('zh'))
             <div class="highlight-heading">
               <span class="highlight-number">06</span>
               <span class="highlight-separator" aria-hidden="true">/</span>
-              <h3>{{ isZh ? '交互友好' : 'Interaction' }}</h3>
+              <h3>{{ m.hInteraction }}</h3>
             </div>
-            <p>
-              {{
-                isZh
-                  ? '所有快捷键和设计都经过作者的痛点反馈设计。你都可以通过快捷键操作，比如 Agent 提问时可以通过数字键作答，Esc 回退，Enter 提交，甚至还有像终端一样的上下命令记忆快捷键；编辑区还无缝兼容 VS Code 的 Ctrl+Shift+V 进行预览编辑。如果你用过 JeikCode 习惯了以后，一定会吐槽其他 Agent 的快捷键设计。'
-                  : 'Every shortcut and design detail comes from the author’s own pain points. You can answer agent questions with number keys, go back with Esc, submit with Enter, and use terminal-like up/down command history. The editor also supports VS Code-style Ctrl+Shift+V preview editing. Once you get used to JeikCode, you will complain about every other agent’s shortcut design.'
-              }}
-            </p>
+            <p>{{ m.pInteraction }}</p>
           </div>
           <div class="highlight-visual interaction-visual" data-figure="FIG.06 / INPUT" aria-hidden="true">
             <div class="keys-panel">
               <div class="key-row">
                 <div class="key-group"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></div>
-                <span>{{ isZh ? '快速作答' : 'Quick answers' }}</span>
+                <span>{{ m.keyQuickAnswers }}</span>
               </div>
               <div class="key-row">
                 <div class="key-group"><kbd>Esc</kbd><kbd>Enter</kbd></div>
-                <span>{{ isZh ? '回退 / 提交' : 'Back / submit' }}</span>
+                <span>{{ m.keyBackSubmit }}</span>
               </div>
               <div class="key-row">
                 <div class="key-group"><kbd>↑</kbd><kbd>↓</kbd></div>
-                <span>{{ isZh ? '命令历史' : 'Command history' }}</span>
+                <span>{{ m.keyCommandHistory }}</span>
               </div>
               <div class="key-row">
                 <div class="key-group"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>V</kbd></div>
-                <span>{{ isZh ? '预览编辑' : 'Preview editing' }}</span>
+                <span>{{ m.keyPreviewEditing }}</span>
               </div>
             </div>
           </div>

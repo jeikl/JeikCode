@@ -1,45 +1,46 @@
 <script setup lang="ts">
+import { computed, watch } from 'vue'
 import { useData } from 'vitepress'
+import { getThemeMessages } from './i18n'
 import { useProductLightbox } from './useProductLightbox'
 
-const { lang } = useData()
-const isZh = lang.value.startsWith('zh')
+const { lang, localeIndex } = useData()
+const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 const { open, register } = useProductLightbox()
 
-const promptShot = {
-  src: '/images/product/prompt-customization.png',
-  alt: 'JeikCode prompt customization',
-  title: isZh ? '提示词与规则' : 'Prompts and rules',
-  description: isZh ? '系统规则、执行策略与输入包装，按全局或项目独立配置。' : 'Configure system rules, execution strategy, and prompt wrapping globally or per workspace.',
-}
+const shots = computed(() => [
+  {
+    src: '/images/product/prompt-customization.png',
+    alt: m.value.promptsShotTitle,
+    title: m.value.promptsShotTitle,
+    description: m.value.promptsShotDesc,
+  },
+  {
+    src: '/images/product/mcp-configuration.png',
+    alt: 'JeikCode MCP configuration',
+    title: 'MCP',
+    description: m.value.mcpShotDesc,
+  },
+  {
+    src: '/images/product/skills-management.png',
+    alt: 'JeikCode Skills management',
+    title: 'Skills',
+    description: m.value.skillsShotDesc,
+  },
+])
 
-const mcpShot = {
-  src: '/images/product/mcp-configuration.png',
-  alt: 'JeikCode MCP configuration',
-  title: 'MCP',
-  description: isZh ? '集中管理外部工具、连接状态与启用范围。' : 'Manage external tools, connection health, and scope in one place.',
-}
-
-const skillsShot = {
-  src: '/images/product/skills-management.png',
-  alt: 'JeikCode Skills management',
-  title: 'Skills',
-  description: isZh ? '把领域经验封装成可复用工作流，按需启用。' : 'Turn domain knowledge into reusable workflows that activate on demand.',
-}
-
-const shots = [promptShot, mcpShot, skillsShot]
-register(shots)
+watch(shots, (list) => register(list), { immediate: true })
 </script>
 
 <template>
-  <div class="control-stack" :aria-label="isZh ? '提示词、MCP 与 Skills 产品截图' : 'Prompt, MCP, and Skills product screenshots'">
+  <div class="control-stack" :aria-label="m.controlScreenshotsAria">
     <button
       v-for="(shot, index) in shots"
       :key="shot.src"
       type="button"
       class="control-shot"
       :class="`control-shot-${index + 1}`"
-      :aria-label="`${shot.title} — enlarge`"
+      :aria-label="`${shot.title} — ${m.enlarge}`"
       @click="open(shot.src, shots)"
     >
       <img :src="shot.src" :alt="shot.alt" loading="lazy" />

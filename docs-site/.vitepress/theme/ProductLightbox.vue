@@ -1,7 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useData } from 'vitepress'
+import { getThemeMessages } from './i18n'
 import { useProductLightbox, type ProductMediaItem } from './useProductLightbox'
 
+const { lang, localeIndex } = useData()
+const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 const { items, activeIndex, isOpen, close, next, prev } = useProductLightbox()
 const dialogRef = ref<HTMLElement | null>(null)
 const touchStartX = ref<number | null>(null)
@@ -53,14 +57,14 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div v-if="current" class="media-lightbox" role="dialog" aria-modal="true" aria-label="Product screenshot preview" @click.self="close">
-      <button type="button" class="media-close" aria-label="Close preview" @click="close">×</button>
+    <div v-if="current" class="media-lightbox" role="dialog" aria-modal="true" :aria-label="m.lightboxLabel" @click.self="close">
+      <button type="button" class="media-close" :aria-label="m.closePreview" @click="close">×</button>
 
       <figure ref="dialogRef" class="media-figure" @touchstart="handleTouchStart" @touchend="handleTouchEnd">
         <div class="media-stage">
           <img :src="current.src" :alt="current.alt" />
-          <button type="button" class="media-arrow media-prev" aria-label="Previous image" @click="prev">‹</button>
-          <button type="button" class="media-arrow media-next" aria-label="Next image" @click="next">›</button>
+          <button type="button" class="media-arrow media-prev" :aria-label="m.prevImage" @click="prev">‹</button>
+          <button type="button" class="media-arrow media-next" :aria-label="m.nextImage" @click="next">›</button>
         </div>
         <figcaption>
           <span class="media-counter">{{ String((activeIndex ?? 0) + 1).padStart(2, '0') }} / {{ String(items.length).padStart(2, '0') }}</span>

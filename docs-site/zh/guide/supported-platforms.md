@@ -61,8 +61,8 @@ jeikcode serve --host 0.0.0.0 --port 4096 --token sk-your-secret-token
 | 桌面安装包 | 操作系统 | 架构 | 格式 |
 | --- | --- | --- | --- |
 | `windows-x64` | Windows | x64 | NSIS `.exe` |
-| `macos-arm64` | undefined | ARM64 | `.dmg` / `.app` |
-| `macos-x64` | undefined | x64 | `.dmg` / `.app` |
+| `macos-arm64` | macOS | ARM64 | `.dmg` / `.app` |
+| `macos-x64` | macOS | x64 | `.dmg` / `.app` |
 | `linux-x64` | Linux | x64 | `.deb` / `.AppImage` |
 <!-- <<< platforms:desktop -->
 

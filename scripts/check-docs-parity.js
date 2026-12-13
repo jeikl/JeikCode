@@ -74,11 +74,18 @@ function readmeErrors() {
   return errors;
 }
 
+const DOCS_LOCALES = ['vi', 'zh', 'zh-TW', 'ja', 'ko', 'ru', 'fr', 'es', 'de', 'ar'];
+
+const UNSUPPORTED_HARMONY_RE =
+  /not supported|unsupported|removed|不支持|已移除|不支援|không được hỗ trợ|đã gỡ|非対応|削除されました|지원되지 않음|제거되었습니다|не поддерживается|поддержка удалена|non pris en charge|prise en charge supprimée|no compatible|soporte eliminado|nicht unterstützt|unterstützung entfernt|غير مدعوم|تمت إزالة الدعم/i;
+
 function walk(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (['node_modules', 'dist', '.vitepress', 'zh'].includes(entry.name)) continue;
+      if (['node_modules', 'dist', '.vitepress', 'functions', 'public', ...DOCS_LOCALES].includes(entry.name)) {
+        continue;
+      }
       walk(full, out);
     } else if (entry.isFile() && entry.name.endsWith('.md')) {
       out.push(full);
@@ -87,33 +94,39 @@ function walk(dir, out = []) {
   return out;
 }
 
+function checkHarmonyDrift(file, errors) {
+  const text = fs.readFileSync(file, 'utf8');
+  // A page may explicitly document that a platform is unsupported; only
+  // positive support claims are drift.
+  const advertising = text
+    .split(/\r?\n/)
+    .filter((line) => /HarmonyOS|ohos/i.test(line))
+    .filter((line) => !UNSUPPORTED_HARMONY_RE.test(line));
+  if (advertising.length) {
+    errors.push(`${path.relative(ROOT, file)}: still advertises HarmonyOS/ohos`);
+  }
+}
+
 function docsErrors() {
   const errors = [];
   const docsRoot = path.join(ROOT, 'docs-site');
   for (const source of walk(docsRoot)) {
     const relative = path.relative(docsRoot, source);
-    const target = path.join(docsRoot, 'zh', relative);
-    if (!fs.existsSync(target)) {
-      errors.push(`docs-site: missing Chinese counterpart for ${relative.split(path.sep).join('/')}`);
-      continue;
-    }
-    compare(
-      `docs ${relative.split(path.sep).join('/')}`,
-      path.relative(ROOT, source).split(path.sep).join('/'),
-      path.relative(ROOT, target).split(path.sep).join('/'),
-      errors,
-    );
-    for (const file of [source, target]) {
-      const text = fs.readFileSync(file, 'utf8');
-      // A page may explicitly document that a platform is unsupported; only
-      // positive support claims are drift.
-      const advertising = text
-        .split(/\r?\n/)
-        .filter((line) => /HarmonyOS|ohos/i.test(line))
-        .filter((line) => !/not supported|unsupported|removed|不支持|已移除/i.test(line));
-      if (advertising.length) {
-        errors.push(`${path.relative(ROOT, file)}: still advertises HarmonyOS/ohos`);
+    const relPosix = relative.split(path.sep).join('/');
+    checkHarmonyDrift(source, errors);
+    for (const locale of DOCS_LOCALES) {
+      const target = path.join(docsRoot, locale, relative);
+      if (!fs.existsSync(target)) {
+        errors.push(`docs-site: missing ${locale} counterpart for ${relPosix}`);
+        continue;
       }
+      compare(
+        `docs[${locale}] ${relPosix}`,
+        path.relative(ROOT, source).split(path.sep).join('/'),
+        path.relative(ROOT, target).split(path.sep).join('/'),
+        errors,
+      );
+      checkHarmonyDrift(target, errors);
     }
   }
 
@@ -125,4 +138,4 @@ if (errors.length) {
   console.error('Docs parity check failed:\n- ' + errors.join('\n- '));
   process.exit(1);
 }
-console.log('Docs parity OK: README translations and docs-site zh mirror the English structure.');
+console.log(`Docs parity OK: README translations and ${DOCS_LOCALES.length} docs-site locales mirror the English structure.`);

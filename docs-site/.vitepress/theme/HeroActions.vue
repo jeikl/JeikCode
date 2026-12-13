@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { useData } from 'vitepress'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useData, withBase } from 'vitepress'
+import { getLocalePrefix, getThemeMessages } from './i18n'
 
-const { lang } = useData()
-const isZh = lang.value.startsWith('zh')
+const { lang, localeIndex } = useData()
+const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
+const prefix = computed(() => getLocalePrefix(localeIndex.value, lang.value))
 
 const rootRef = ref<HTMLElement | null>(null)
 const open = ref(false)
@@ -62,7 +64,7 @@ onBeforeUnmount(() => {
         aria-controls="hero-install-menu"
         @click="toggleOpen"
       >
-        <span>{{ isZh ? '快速安装' : 'Quick install' }}</span>
+        <span>{{ m.quickInstall }}</span>
         <span class="install-chevron" :class="{ open }" aria-hidden="true">⌄</span>
       </button>
 
@@ -71,7 +73,7 @@ onBeforeUnmount(() => {
           <div class="install-option-head">
             <strong>macOS / Linux / OpenWrt</strong>
             <button type="button" @click="copyCommand('unix')">
-              {{ copied === 'unix' ? (isZh ? '已复制' : 'Copied') : (isZh ? '复制' : 'Copy') }}
+              {{ copied === 'unix' ? m.copied : m.copy }}
             </button>
           </div>
           <code><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh</span> <span class="syntax-pipe">|</span> <span class="syntax-command">sh</span></code>
@@ -81,7 +83,7 @@ onBeforeUnmount(() => {
           <div class="install-option-head">
             <strong>Windows</strong>
             <button type="button" @click="copyCommand('windows')">
-              {{ copied === 'windows' ? (isZh ? '已复制' : 'Copied') : (isZh ? '复制' : 'Copy') }}
+              {{ copied === 'windows' ? m.copied : m.copy }}
             </button>
           </div>
           <code><span class="syntax-command">irm</span> <span class="syntax-url">https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
@@ -89,21 +91,21 @@ onBeforeUnmount(() => {
 
         <a class="desktop-option" href="https://github.com/jeikl/JeikCode/releases/latest" target="_blank" rel="noopener noreferrer">
           <span>
-            <strong>{{ isZh ? '桌面端下载' : 'Desktop app' }}</strong>
+            <strong>{{ m.desktopApp }}</strong>
             <small>Windows · macOS · Linux</small>
           </span>
           <span aria-hidden="true">↓</span>
         </a>
 
-        <a class="all-options" :href="isZh ? '/zh/guide/installation' : '/guide/installation'">
-          {{ isZh ? '查看全部安装方式' : 'All install options' }}
+        <a class="all-options" :href="withBase(`${prefix}/guide/installation`)">
+          {{ m.allInstallOptions }}
           <span aria-hidden="true">→</span>
         </a>
       </div>
     </div>
 
-    <a class="docs-button" :href="isZh ? '/zh/guide/introduction' : '/guide/introduction'">
-      {{ isZh ? '阅读文档' : 'Read the docs' }}
+    <a class="docs-button" :href="withBase(`${prefix}/guide/introduction`)">
+      {{ m.readDocs }}
     </a>
   </div>
 </template>

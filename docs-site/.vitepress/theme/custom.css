@@ -816,3 +816,43 @@ button {
     animation-iteration-count: 1 !important;
   }
 }
+
+[dir="rtl"] .highlight-visual::before {
+  right: 24px;
+  left: auto;
+}
+
+[dir="rtl"] .highlight-visual::after {
+  right: auto;
+  left: 24px;
+  border-right: 0;
+  border-left: 1px solid var(--home-accent-border);
+}
+
+[dir="rtl"] .install-menu {
+  right: 0;
+  left: auto;
+}
+
+[dir="rtl"] .compare-column + .compare-column {
+  border-right: 1px solid var(--home-border);
+  border-left: 0;
+}
+
+[dir="rtl"] .compare-column li {
+  padding-right: 16px;
+  padding-left: 0;
+}
+
+[dir="rtl"] .compare-column li::before {
+  right: 0;
+  left: auto;
+}
+
+[dir="rtl"] .speed-flow,
+[dir="rtl"] .speed-result,
+[dir="rtl"] .key-group,
+[dir="rtl"] .install-option code {
+  direction: ltr;
+  text-align: left;
+}

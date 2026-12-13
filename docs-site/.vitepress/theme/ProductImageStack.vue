@@ -1,36 +1,39 @@
 <script setup lang="ts">
+import { computed, watch } from 'vue'
 import { useData } from 'vitepress'
+import { getThemeMessages } from './i18n'
 import { useProductLightbox } from './useProductLightbox'
 
-const { lang } = useData()
-const isZh = lang.value.startsWith('zh')
+const { lang, localeIndex } = useData()
+const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 const { open, register } = useProductLightbox()
 
-const desktopShot = {
-  src: '/images/product/desktop-workspace.png',
-  alt: 'JeikCode desktop workspace',
-  title: isZh ? '桌面端工作区' : 'Desktop workspace',
-  description: isZh ? '会话、代码图谱、Git 操作与编辑器集中在同一个工作区。' : 'Sessions, code graphs, Git operations, and the editor live in one workspace.',
-}
+const shots = computed(() => [
+  {
+    src: '/images/product/desktop-workspace.png',
+    alt: m.value.desktopShotTitle,
+    title: m.value.desktopShotTitle,
+    description: m.value.desktopShotDesc,
+  },
+  {
+    src: '/images/product/tui-session.png',
+    alt: m.value.tuiShotTitle,
+    title: m.value.tuiShotTitle,
+    description: m.value.tuiShotDesc,
+  },
+])
 
-const tuiShot = {
-  src: '/images/product/tui-session.png',
-  alt: 'JeikCode terminal TUI',
-  title: isZh ? '终端 TUI' : 'Terminal TUI',
-  description: isZh ? '命令、工具执行与对话历史在终端内连续推进。' : 'Commands, tool execution, and conversation history stay in one flow.',
-}
-
-register([desktopShot, tuiShot])
+watch(shots, (list) => register(list), { immediate: true })
 </script>
 
 <template>
-  <div class="product-stack" :aria-label="isZh ? '桌面端与 TUI 产品截图' : 'Desktop and TUI product screenshots'">
-    <button type="button" class="stack-shot stack-desktop" :aria-label="`${desktopShot.title} — enlarge`" @click="open(desktopShot.src, [desktopShot, tuiShot])">
-      <img :src="desktopShot.src" :alt="desktopShot.alt" loading="lazy" />
+  <div class="product-stack" :aria-label="m.desktopTuiScreenshotsAria">
+    <button type="button" class="stack-shot stack-desktop" :aria-label="`${shots[0].title} — ${m.enlarge}`" @click="open(shots[0].src, shots)">
+      <img :src="shots[0].src" :alt="shots[0].alt" loading="lazy" />
       <span class="stack-label">Desktop</span>
     </button>
-    <button type="button" class="stack-shot stack-tui" :aria-label="`${tuiShot.title} — enlarge`" @click="open(tuiShot.src, [desktopShot, tuiShot])">
-      <img :src="tuiShot.src" :alt="tuiShot.alt" loading="lazy" />
+    <button type="button" class="stack-shot stack-tui" :aria-label="`${shots[1].title} — ${m.enlarge}`" @click="open(shots[1].src, shots)">
+      <img :src="shots[1].src" :alt="shots[1].alt" loading="lazy" />
       <span class="stack-label">TUI</span>
     </button>
   </div>

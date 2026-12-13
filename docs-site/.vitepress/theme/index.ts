@@ -24,13 +24,15 @@ export default {
     app.component('ProductFigureGrid', ProductFigureGrid)
 
     if (typeof window !== 'undefined') {
+      const LOCALE_PREFIXES = ['vi', 'zh-TW', 'zh', 'ja', 'ko', 'ru', 'fr', 'es', 'de', 'ar']
       router.onAfterRouteChanged = (to) => {
         try {
-          if (to.startsWith('/zh/') || to === '/zh') {
-            localStorage.setItem('jeikcode_docs_locale', 'zh')
-          } else {
-            localStorage.setItem('jeikcode_docs_locale', 'en')
-          }
+          const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '')
+          const path = base && to.startsWith(base) ? to.slice(base.length) : to
+          const matched = LOCALE_PREFIXES.find(
+            (loc) => path === `/${loc}` || path.startsWith(`/${loc}/`),
+          )
+          localStorage.setItem('jeikcode_docs_locale', matched || 'en')
         } catch (e) {}
       }
     }

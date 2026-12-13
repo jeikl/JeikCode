@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useData } from 'vitepress'
+import { getThemeMessages } from './i18n'
 
-const { lang } = useData()
-const isZh = lang.value.startsWith('zh')
+const { lang, localeIndex } = useData()
+const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 
 const stableVersion = ref('v7.5.6')
 const betaVersion = ref('v7.5.6-beta.9')
@@ -36,7 +37,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="hero-brand" :aria-label="isZh ? 'JeikCode 品牌标识' : 'JeikCode brand mark'">
+  <div class="hero-brand" :aria-label="m.brandAriaLabel">
     <div class="brand-stage">
       <span class="brand-coordinate brand-coordinate-top">JEIKCODE / CORE</span>
       <img src="/logo.svg" alt="JeikCode" class="brand-logo" />
@@ -45,11 +46,11 @@ onMounted(async () => {
 
     <div class="version-row">
       <a class="version-stable" :href="`https://github.com/jeikl/JeikCode/releases/tag/${stableVersion}`" target="_blank" rel="noopener noreferrer">
-        <span class="version-label">{{ isZh ? '稳定版' : 'Stable' }}</span>
+        <span class="version-label">{{ m.stable }}</span>
         <span class="version-value">{{ stableVersion }}</span>
       </a>
       <a v-if="betaVersion" class="version-beta" :href="`https://github.com/jeikl/JeikCode/releases/tag/${betaVersion}`" target="_blank" rel="noopener noreferrer">
-        <span class="version-label">{{ isZh ? '预览版' : 'Beta' }}</span>
+        <span class="version-label">{{ m.beta }}</span>
         <span class="version-value">{{ betaVersion }}</span>
       </a>
     </div>
