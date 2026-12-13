@@ -331,12 +331,14 @@ impl LlmProvider for ResponsesProvider {
 
         let s = async_stream::stream! {
             let mut dec = ResponsesSseDecoder::with_scope(scope);
+            let mut emitted_replay_sensitive = false;
             let mut bytes = resp.bytes_stream();
             loop {
                 match tokio::time::timeout(idle_timeout, bytes.next()).await {
                     Err(_) => {
                         yield StreamEvent::Error(ProviderError {
-                            retryable: true,
+                            retryable: false,
+                            resumable: true,
                             message: format!("stream idle timeout ({}s)", idle_timeout.as_secs()),
                             ..Default::default()
                         });
@@ -349,16 +351,18 @@ impl LlmProvider for ResponsesProvider {
                         return;
                     }
                     Ok(Some(Err(e))) => {
-                        yield StreamEvent::Error(ProviderError {
-                            retryable: true,
-                            message: format!("stream read failed: {}", retry::err_chain(&e)),
-                            ..Default::default()
-                        });
+                        yield StreamEvent::Error(super::build_stream_read_error(
+                            &client,
+                            &url,
+                            &e,
+                            emitted_replay_sensitive,
+                        ));
                         return;
                     }
                     Ok(Some(Ok(chunk))) => {
                         let mut saw_done = false;
                         for ev in dec.feed(chunk.as_ref()) {
+                            emitted_replay_sensitive |= retry::is_replay_sensitive_event(&ev);
                             if matches!(ev, StreamEvent::Done { .. }) {
                                 saw_done = true;
                             }
@@ -1572,17 +1576,15 @@ impl ResponsesSseDecoder {
         if ty.is_empty() && v.get("error").is_some() {
             let detail = super::extract_http_error_detail(&v.to_string());
             let code = super::extract_provider_error_code_from_value(v);
+            let message = if detail.is_empty() {
+                "responses stream error".to_string()
+            } else {
+                detail
+            };
             self.emitted_done = true;
-            return Some(vec![StreamEvent::Error(ProviderError {
-                retryable: false,
-                message: if detail.is_empty() {
-                    "responses stream error".to_string()
-                } else {
-                    detail
-                },
-                code,
-                ..Default::default()
-            })]);
+            return Some(vec![StreamEvent::Error(super::build_stream_json_error(
+                v, message, code,
+            ))]);
         }
         match ty {
             "response.created" => {
@@ -1896,12 +1898,9 @@ impl ResponsesSseDecoder {
                     .map(str::to_string)
                     .or_else(|| super::extract_provider_error_code_from_value(v));
                 self.emitted_done = true;
-                Some(vec![StreamEvent::Error(ProviderError {
-                    retryable: false,
-                    message: msg,
-                    code,
-                    ..Default::default()
-                })])
+                Some(vec![StreamEvent::Error(super::build_stream_json_error(
+                    v, msg, code,
+                ))])
             }
             _ => None,
         }

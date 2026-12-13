@@ -649,29 +649,12 @@ impl LlmProvider for OpenAiCompatProvider {
                             return;
                         }
                         Ok(Some(Err(e))) => {
-                            if retry::is_stale_connection_error(&e)
-                                || retry::chain_has_tls_corruption(&e)
-                            {
-                                if let Err(rebuild_error) = client.rebuild(
-                                    jeikcode_config::tls::should_cap_url(&url),
-                                ) {
-                                    yield StreamEvent::Error(rebuild_error);
-                                    return;
-                                }
-                            }
-                            yield StreamEvent::Error(ProviderError {
-                                retryable: false,
-                                resumable: true,
-                                message: retry::stream_read_error_message(
-                                    &e,
-                                    if emitted_replay_sensitive {
-                                        retry::StreamReadRecovery::PartialResponse
-                                    } else {
-                                        retry::StreamReadRecovery::Interrupted
-                                    },
-                                ),
-                                ..Default::default()
-                            });
+                            yield StreamEvent::Error(super::build_stream_read_error(
+                                &client,
+                                &url,
+                                &e,
+                                emitted_replay_sensitive,
+                            ));
                             return;
                         }
                         Ok(Some(Ok(chunk))) => {
@@ -2011,21 +1994,17 @@ impl SseDecoder {
             let envelope = json!({ "error": err });
             let detail = super::extract_http_error_detail(&envelope.to_string());
             let code = super::extract_provider_error_code_from_value(&envelope);
-            out.push(StreamEvent::Error(ProviderError {
-                retryable: false,
-                resumable: false,
-                message: format!(
-                    "provider error: {}",
-                    if detail.is_empty() {
-                        "unknown error"
-                    } else {
-                        &detail
-                    }
-                ),
-                http_status: None,
-                code,
-                retry_after_secs: None,
-            }));
+            let message = format!(
+                "provider error: {}",
+                if detail.is_empty() {
+                    "unknown error"
+                } else {
+                    &detail
+                }
+            );
+            out.push(StreamEvent::Error(super::build_stream_json_error(
+                &envelope, message, code,
+            )));
             self.done = true;
             return;
         }

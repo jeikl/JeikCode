@@ -319,6 +319,7 @@ impl LlmProvider for AnthropicProvider {
                         Err(_elapsed) => {
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
+                                resumable: true,
                                 message: "stream idle timeout".to_string(),
                                 ..Default::default()
                             });
@@ -341,19 +342,12 @@ impl LlmProvider for AnthropicProvider {
                             return;
                         }
                         Ok(Some(Err(e))) => {
-                            yield StreamEvent::Error(ProviderError {
-                                retryable: false,
-                                resumable: true,
-                                message: retry::stream_read_error_message(
-                                    &e,
-                                    if emitted_replay_sensitive {
-                                        retry::StreamReadRecovery::PartialResponse
-                                    } else {
-                                        retry::StreamReadRecovery::Interrupted
-                                    },
-                                ),
-                                ..Default::default()
-                            });
+                            yield StreamEvent::Error(super::build_stream_read_error(
+                                &client,
+                                &url,
+                                &e,
+                                emitted_replay_sensitive,
+                            ));
                             return;
                         }
                         Ok(Some(Ok(chunk))) => {
@@ -1269,21 +1263,17 @@ impl AnthropicSseDecoder {
         if ty.is_empty() && v.get("error").is_some() {
             let detail = super::extract_http_error_detail(&v.to_string());
             let code = super::extract_provider_error_code_from_value(&v);
-            out.push(StreamEvent::Error(ProviderError {
-                retryable: false,
-                resumable: false,
-                message: format!(
-                    "provider error: {}",
-                    if detail.is_empty() {
-                        "unknown error"
-                    } else {
-                        &detail
-                    }
-                ),
-                http_status: None,
-                code,
-                retry_after_secs: None,
-            }));
+            let message = format!(
+                "provider error: {}",
+                if detail.is_empty() {
+                    "unknown error"
+                } else {
+                    &detail
+                }
+            );
+            out.push(StreamEvent::Error(super::build_stream_json_error(
+                &v, message, code,
+            )));
             self.done = true;
             return;
         }
@@ -1605,21 +1595,17 @@ impl AnthropicSseDecoder {
             "error" => {
                 let detail = super::extract_http_error_detail(&v.to_string());
                 let code = super::extract_provider_error_code_from_value(&v);
-                out.push(StreamEvent::Error(ProviderError {
-                    retryable: false,
-                    resumable: false,
-                    message: format!(
-                        "provider error: {}",
-                        if detail.is_empty() {
-                            "unknown error"
-                        } else {
-                            &detail
-                        }
-                    ),
-                    http_status: None,
-                    code,
-                    retry_after_secs: None,
-                }));
+                let message = format!(
+                    "provider error: {}",
+                    if detail.is_empty() {
+                        "unknown error"
+                    } else {
+                        &detail
+                    }
+                );
+                out.push(StreamEvent::Error(super::build_stream_json_error(
+                    &v, message, code,
+                )));
                 self.done = true;
             }
             _ => {}
@@ -2755,7 +2741,28 @@ mod tests {
         assert!(e.message.contains("overloaded_error"));
         assert!(e.message.contains("overloaded"));
         assert_eq!(e.code.as_deref(), Some("overloaded_error"));
-        assert!(!e.retryable, "mid-stream errors are non-retryable");
+        assert!(!e.retryable);
+        assert!(
+            e.resumable,
+            "transient overloaded_error should be resumable"
+        );
+
+        let mut d_bad = AnthropicSseDecoder::new();
+        let ev_bad = d_bad.feed(
+            line(
+                "error",
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"bad field"}}),
+            )
+            .as_bytes(),
+        );
+        let e_bad = ev_bad
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Error(e) => Some(e.clone()),
+                _ => None,
+            })
+            .expect("client error surfaced");
+        assert!(!e_bad.retryable && !e_bad.resumable);
     }
 
     #[test]

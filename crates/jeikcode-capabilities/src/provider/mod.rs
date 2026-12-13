@@ -920,6 +920,256 @@ pub(crate) fn extract_provider_error_code_from_value(val: &Value) -> Option<Stri
         .or_else(|| extract_code_from_obj(v))
 }
 
+/// 中流读取错误统一构造：若属于陈旧连接或 TLS 记录损坏，先重建连接池以免下一轮重连复用坏连接。
+pub(crate) fn build_stream_read_error(
+    client: &openai_compat::SwappableClient,
+    url: &str,
+    err: &reqwest::Error,
+    emitted_replay_sensitive: bool,
+) -> jeikcode_kernel::stream::ProviderError {
+    if retry::is_stale_connection_error(err) || retry::chain_has_tls_corruption(err) {
+        if let Err(rebuild_error) = client.rebuild(jeikcode_config::tls::should_cap_url(url)) {
+            return rebuild_error;
+        }
+    }
+    jeikcode_kernel::stream::ProviderError {
+        retryable: false,
+        resumable: true,
+        message: retry::stream_read_error_message(
+            err,
+            if emitted_replay_sensitive {
+                retry::StreamReadRecovery::PartialResponse
+            } else {
+                retry::StreamReadRecovery::Interrupted
+            },
+        ),
+        ..Default::default()
+    }
+}
+
+fn extract_embedded_http_status(val: &Value) -> Option<u16> {
+    for key in ["status", "status_code", "http_status", "code"] {
+        if let Some(v) = val.get(key) {
+            let parsed = match v {
+                Value::Number(n) => n.as_u64().and_then(|u| u16::try_from(u).ok()),
+                Value::String(s) => s.trim().parse::<u16>().ok(),
+                _ => None,
+            };
+            if let Some(code) = parsed.filter(|c| (400..600).contains(c)) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+/// 根据 SSE 流内 JSON 错误载荷判定其瞬态/限流属性，统一生成 `ProviderError`。
+///
+/// 约定：
+/// - 上下文超窗（`is_context_overflow()`）与确定性客户端/鉴权/计费/安全错误保持
+///   `retryable: false, resumable: false`，确保超窗可走压缩自愈且确定性报错不空转；
+/// - 流内限流补全 `http_status: Some(429)`，交由内核 429 限流等待分支处理；
+/// - 流内服务端瞬态故障设置 `resumable: true`，交由内核 `StreamDrop` 统一阶梯恢复。
+pub(crate) fn build_stream_json_error(
+    payload: &Value,
+    message: String,
+    code: Option<String>,
+) -> jeikcode_kernel::stream::ProviderError {
+    let mut err = jeikcode_kernel::stream::ProviderError {
+        retryable: false,
+        resumable: false,
+        message,
+        http_status: None,
+        code,
+        retry_after_secs: None,
+    };
+
+    if err.is_context_overflow() || err.is_auth_or_non_compat_client_error() {
+        return err;
+    }
+
+    let root = unwrap_error_envelope(payload);
+    let err_obj = root
+        .pointer("/response/error")
+        .or_else(|| root.get("error"))
+        .unwrap_or(root);
+    let embedded_status =
+        extract_embedded_http_status(err_obj).or_else(|| extract_embedded_http_status(root));
+
+    if matches!(
+        embedded_status,
+        Some(s) if (400..500).contains(&s) && !matches!(s, 408 | 425 | 429)
+    ) {
+        return err;
+    }
+
+    let code_lower = err
+        .code
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let type_lower = err_obj
+        .get("type")
+        .or_else(|| err_obj.get("__type"))
+        .or_else(|| err_obj.pointer("/metadata/error_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let status_str_lower = err_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let msg_lower = err.message.to_ascii_lowercase();
+
+    if matches!(
+        code_lower.as_str(),
+        "invalid_request_error"
+            | "invalid_argument"
+            | "bad_request"
+            | "validation_error"
+            | "not_found_error"
+            | "not_found"
+            | "failed_precondition"
+            | "unauthenticated"
+            | "permission_denied"
+            | "permission_error"
+            | "authentication_error"
+            | "content_filter"
+            | "safety"
+            | "recitation"
+            | "blocklist"
+            | "prohibited_content"
+            | "refusal"
+            | "billing_hard_limit_reached"
+            | "insufficient_balance"
+            | "1113"
+    ) || matches!(
+        type_lower.as_str(),
+        "invalid_request_error"
+            | "invalid_argument"
+            | "bad_request"
+            | "not_found_error"
+            | "authentication_error"
+            | "permission_error"
+    ) || matches!(
+        status_str_lower.as_str(),
+        "invalid_argument"
+            | "permission_denied"
+            | "unauthenticated"
+            | "not_found"
+            | "failed_precondition"
+    ) {
+        return err;
+    }
+
+    if msg_lower.contains("content_filter")
+        || msg_lower.contains("safety filter")
+        || msg_lower.contains("prohibited_content")
+        || msg_lower.contains("billing")
+        || msg_lower.contains("余额不足")
+        || msg_lower.contains("请充值")
+        || msg_lower.contains("无可用资源包")
+    {
+        return err;
+    }
+
+    let is_rate_limit = embedded_status == Some(429)
+        || matches!(
+            code_lower.as_str(),
+            "rate_limit_error"
+                | "rate_limit_exceeded"
+                | "rate_limited"
+                | "too_many_requests"
+                | "throttling_error"
+                | "throttlingexception"
+                | "resource_exhausted"
+        )
+        || matches!(
+            type_lower.as_str(),
+            "rate_limit_error"
+                | "rate_limit_exceeded"
+                | "rate_limited"
+                | "too_many_requests"
+                | "throttling_error"
+                | "throttlingexception"
+                | "tokens_limit_exceeded"
+        )
+        || status_str_lower == "resource_exhausted"
+        || msg_lower.contains("rate limit")
+        || msg_lower.contains("too many requests");
+
+    if is_rate_limit {
+        err.http_status = Some(429);
+        return err;
+    }
+
+    let is_transient = embedded_status.is_some_and(retry::is_retryable_status)
+        || matches!(
+            code_lower.as_str(),
+            "server_error"
+                | "internal_error"
+                | "internal"
+                | "api_error"
+                | "overloaded_error"
+                | "overloaded"
+                | "service_unavailable"
+                | "unavailable"
+                | "bad_gateway"
+                | "gateway_timeout"
+                | "deadline_exceeded"
+                | "upstream_error"
+                | "model_error"
+                | "engine_overloaded"
+                | "aborted"
+                | "timeout"
+                | "network_error"
+        )
+        || matches!(
+            type_lower.as_str(),
+            "server_error"
+                | "internal_error"
+                | "api_error"
+                | "overloaded_error"
+                | "service_unavailable"
+                | "bad_gateway"
+                | "gateway_timeout"
+                | "upstream_error"
+                | "model_error"
+                | "engine_overloaded"
+        )
+        || matches!(
+            status_str_lower.as_str(),
+            "unavailable" | "deadline_exceeded" | "internal" | "aborted"
+        )
+        || msg_lower.contains("model provider failed")
+        || msg_lower.contains("please try again")
+        || msg_lower.contains("try again later")
+        || msg_lower.contains("retry your request")
+        || msg_lower.contains("temporarily unavailable")
+        || msg_lower.contains("service unavailable")
+        || msg_lower.contains("server is busy")
+        || msg_lower.contains("currently overloaded")
+        || msg_lower.contains("overloaded")
+        || msg_lower.contains("internal server error")
+        || msg_lower.contains("bad gateway")
+        || msg_lower.contains("gateway timeout")
+        || (msg_lower.contains("upstream")
+            && (msg_lower.contains("error")
+                || msg_lower.contains("timeout")
+                || msg_lower.contains("reset")
+                || msg_lower.contains("unavailable")
+                || msg_lower.contains("closed")));
+
+    if is_transient {
+        err.resumable = true;
+    }
+    err
+}
+
 /// 工具调用 ID 清洗方言（对齐 OpenCode 跨模型投影规范）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolIdScrubMode {
@@ -1590,5 +1840,108 @@ mod l1_shared_compat_tests {
         assert_eq!(p_colon.parent(), Some(dir.path()));
         assert_eq!(p_under.parent(), Some(dir.path()));
         assert_ne!(p_colon, p_under);
+    }
+
+    #[test]
+    fn stream_json_error_classifies_transient_rate_limit_and_terminal_cases() {
+        // 1. OpenAI/中转常见流内瞬态故障（无显式 code）→ 走 StreamDrop 续写/重发。
+        let provider_failed = json!({
+            "error": {
+                "message": "The model provider failed while generating this response. Please try again."
+            }
+        });
+        let err = build_stream_json_error(
+            &provider_failed,
+            "provider error: The model provider failed while generating this response. Please try again.".into(),
+            None,
+        );
+        assert!(err.resumable);
+        assert!(!err.retryable);
+        assert_eq!(err.http_status, None);
+        assert_eq!(
+            jeikcode_kernel::retry::classify_stream(&err),
+            jeikcode_kernel::retry::RetryClass::StreamDrop
+        );
+
+        // 2. Anthropic overloaded_error / Responses server_error / Gemini UNAVAILABLE → StreamDrop。
+        let overloaded = json!({
+            "type": "error",
+            "error": { "type": "overloaded_error", "message": "Overloaded" }
+        });
+        let err_ov = build_stream_json_error(
+            &overloaded,
+            "provider error: [overloaded_error] Overloaded".into(),
+            Some("overloaded_error".into()),
+        );
+        assert!(err_ov.resumable);
+        assert_eq!(err_ov.http_status, None);
+
+        let gemini_unavailable = json!({
+            "error": { "code": 503, "message": "upstream unavailable", "status": "UNAVAILABLE" }
+        });
+        let err_gem = build_stream_json_error(
+            &gemini_unavailable,
+            "[UNAVAILABLE/503] upstream unavailable".into(),
+            Some("503".into()),
+        );
+        assert!(err_gem.resumable);
+        assert_eq!(err_gem.http_status, None);
+
+        // 3. 流内限流 → 补全 http_status=429，走内核限流等待。
+        let rate_limit = json!({
+            "type": "error",
+            "error": { "type": "rate_limit_error", "message": "Rate limit reached" }
+        });
+        let err_rl = build_stream_json_error(
+            &rate_limit,
+            "provider error: [rate_limit_error] Rate limit reached".into(),
+            Some("rate_limit_error".into()),
+        );
+        assert_eq!(err_rl.http_status, Some(429));
+        assert!(!err_rl.resumable);
+
+        // 4. 上下文超窗、客户端 400、鉴权、余额与安全审核 → 保持 Terminal（不阻断超窗压缩，不空转）。
+        let overflow = json!({
+            "type": "response.failed",
+            "response": {
+                "error": {
+                    "code": "context_length_exceeded",
+                    "message": "Your input exceeds the context window"
+                }
+            }
+        });
+        let err_of = build_stream_json_error(
+            &overflow,
+            "Your input exceeds the context window".into(),
+            Some("context_length_exceeded".into()),
+        );
+        assert!(err_of.is_context_overflow());
+        assert!(!err_of.resumable);
+        assert!(!err_of.retryable);
+        assert_eq!(err_of.http_status, None);
+
+        let bad_req = json!({
+            "type": "error",
+            "error": { "type": "invalid_request_error", "message": "invalid parameter" }
+        });
+        let err_bad = build_stream_json_error(
+            &bad_req,
+            "provider error: [invalid_request_error] invalid parameter".into(),
+            Some("invalid_request_error".into()),
+        );
+        assert!(!err_bad.resumable);
+        assert!(!err_bad.retryable);
+        assert_eq!(err_bad.http_status, None);
+
+        let billing = json!({
+            "error": { "code": "insufficient_quota", "message": "You exceeded your current quota" }
+        });
+        let err_bill = build_stream_json_error(
+            &billing,
+            "provider error: [insufficient_quota] You exceeded your current quota".into(),
+            Some("insufficient_quota".into()),
+        );
+        assert!(!err_bill.resumable);
+        assert_eq!(err_bill.http_status, None);
     }
 }
