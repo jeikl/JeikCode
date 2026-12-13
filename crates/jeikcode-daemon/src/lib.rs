@@ -34930,7 +34930,7 @@ mod channel_mode_tests {
                 id: "call-7".into(),
                 name: "request_user_input".into(),
                 success: true,
-                output: "No answer was provided. Proceed with your own best judgment; only ask again if you are truly blocked.".into(),
+                output: "User skipped this question; no answer was given. This means the user chose not to answer for now; it does not authorize you to decide or act on their behalf.".into(),
                 duration_ms: 1,
             },
         ];

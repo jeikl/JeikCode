@@ -8058,7 +8058,7 @@ fn yield_overlays_for_blocking_prompt(app: &mut App, ctx: &mut LoopCtx) {
 /// OS-level Ctrl+C / SIGINT. The keyboard reader is often wedged here
 /// (git live-tail echoing `CSI ? 2026 h` into stdin, pager stealing the TTY),
 /// so this must NOT be routed through the in-app prompt key handlers —
-/// those silently decline `request_user_input` ("No answer was provided")
+/// those silently skip `request_user_input` (rendered as "User skipped")
 /// while the TUI still looks frozen. Cancel the turn instead.
 fn handle_os_interrupt(
     app: &mut App,

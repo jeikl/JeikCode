@@ -155,12 +155,48 @@ fn answer_summary(resp: &UserInputResponse) -> String {
     }
 }
 
-const SKIPPED_QUESTION_ANSWER: &str = "User chose to skip this question.";
+/// Inline fact for one skipped question. Rules live in `SKIP_BATCH_FOOTER` so a mixed
+/// batch does not repeat the same long guidance per line.
+const SKIPPED_QUESTION_FACT: &str = "User skipped this question.";
+
+/// Batch-level footer, appended once when at least one question in the batch was skipped.
+const SKIP_BATCH_FOOTER: &str =
+    "Note: skipped questions in this batch received no answer. This means the user chose not \
+     to answer for now; it does not authorize you to decide or act on their behalf. Do not \
+     invent answers for these unanswered questions, and do not treat a skip as permission for \
+     a destructive or irreversible action. Continue only where the intent and answer are \
+     already clear from the existing context, and state any assumption you make. If later work \
+     depends on these missing answers, stop, give your recommendation with the reasoning, and \
+     ask the user to confirm.";
+
+/// Guidance when every question was skipped. A single question and a real batch differ in
+/// number and phrasing, so they get separate sentences instead of a `N question(s)` template.
+fn skipped_all_answer(count: usize) -> String {
+    if count <= 1 {
+        return "User skipped this question; no answer was given. This means the user chose not \
+                to answer for now; it does not authorize you to decide or act on their behalf. \
+                Do not invent an answer for this unanswered question, and do not treat a skip \
+                as permission for a destructive or irreversible action. Continue only where \
+                the intent and answer are already clear from the existing context, and state \
+                any assumption you make. If later work depends on this missing answer, stop, \
+                give your recommendation with the reasoning, and ask the user to confirm."
+            .to_string();
+    }
+    format!(
+        "User skipped all {count} questions; none received an answer. This means the user \
+         chose not to answer for now; it does not authorize you to decide or act on their \
+         behalf. Do not invent answers for these unanswered questions, and do not treat a skip \
+         as permission for a destructive or irreversible action. Continue only where the \
+         intent and answer are already clear from the existing context, and state each \
+         assumption you make. If later work depends on these missing answers, stop, give your \
+         recommendation with the reasoning, and ask the user to confirm."
+    )
+}
 
 /// Map one question's response to its answer clause (shared by single + batch).
 fn answer_clause(resp: &UserInputResponse) -> String {
     if resp.declined {
-        return SKIPPED_QUESTION_ANSWER.to_string();
+        return SKIPPED_QUESTION_FACT.to_string();
     }
     let summary = answer_summary(resp);
     if resp.images.is_empty() {
@@ -171,7 +207,7 @@ fn answer_clause(resp: &UserInputResponse) -> String {
 }
 
 /// Format a batch of answers, one line per question keyed by its `header`. When every
-/// question was declined, degrade to the same "no answer" guidance a single decline gives.
+/// question was skipped, degrade to the same count-aware skip guidance a single skip gives.
 pub fn format_batch_result(reqs: &[UserInputRequest], resps: &[UserInputResponse]) -> ToolResult {
     if resps.len() >= reqs.len() && resps.iter().all(|r| r.declined) {
         // Prefer an explicit driver handoff message (e.g. YOLO residual → final answer).
@@ -182,12 +218,10 @@ pub fn format_batch_result(reqs: &[UserInputRequest], resps: &[UserInputResponse
         {
             return ok_result(t.clone());
         }
-        return ok_result(
-            "No answer was provided. Proceed with your own best judgment; only ask again if you \
-             are truly blocked.",
-        );
+        return ok_result(skipped_all_answer(reqs.len()));
     }
     let mut image_offset = 0;
+    let mut any_skipped = false;
     let lines: Vec<String> = reqs
         .iter()
         .enumerate()
@@ -196,7 +230,9 @@ pub fn format_batch_result(reqs: &[UserInputRequest], resps: &[UserInputResponse
                 .get(i)
                 .map(|resp| {
                     let mut clause = answer_clause(resp);
-                    if !resp.declined && !resp.images.is_empty() {
+                    if resp.declined {
+                        any_skipped = true;
+                    } else if !resp.images.is_empty() {
                         let indices = (image_offset + 1..=image_offset + resp.images.len())
                             .map(|n| n.to_string())
                             .collect::<Vec<_>>()
@@ -208,11 +244,20 @@ pub fn format_batch_result(reqs: &[UserInputRequest], resps: &[UserInputResponse
                     }
                     clause
                 })
-                .unwrap_or_else(|| SKIPPED_QUESTION_ANSWER.to_string());
+                .unwrap_or_else(|| {
+                    // A missing response is an unanswered question, not an implicit answer.
+                    any_skipped = true;
+                    SKIPPED_QUESTION_FACT.to_string()
+                });
             format!("Q{} ({}): {}", i + 1, req.header, clause)
         })
         .collect();
-    let mut result = ok_result(lines.join("\n"));
+    let mut content = lines.join("\n");
+    if any_skipped {
+        content.push_str("\n\n");
+        content.push_str(SKIP_BATCH_FOOTER);
+    }
+    let mut result = ok_result(content);
     result.images = resps
         .iter()
         .take(reqs.len())
@@ -247,15 +292,12 @@ pub fn format_result(resp: &UserInputResponse) -> ToolResult {
     if resp.declined {
         // Drivers may attach a handoff reason in `text` (e.g. residual call under
         // YOLO/API: question already returned as the user-visible final answer).
-        // Prefer that over the generic "proceed with judgment" guidance so the
-        // model waits for the next user message instead of guessing.
+        // Prefer that over the generic skip guidance so the model waits for the
+        // next user message instead of guessing.
         if let Some(t) = resp.text.as_ref().filter(|t| !t.is_empty()) {
             return ok_result(t.clone());
         }
-        return ok_result(
-            "No answer was provided. Proceed with your own best judgment; only ask again if you \
-             are truly blocked.",
-        );
+        return ok_result(skipped_all_answer(1));
     }
     let mut result = ok_result(answer_clause(resp));
     result.images = resp.images.clone();
@@ -264,14 +306,16 @@ pub fn format_result(resp: &UserInputResponse) -> ToolResult {
 
 /// Result when no driver can present the question (Null round-trip / missing requester).
 ///
-/// Phrased as friendly, scenario-based guidance rather than a bare "not supported":
-/// the model should keep working with the context it already has instead of retrying.
+/// The user never saw the question, so this must never read as a refusal: the model may not
+/// substitute an answer they never gave, and has no interactive channel to re-ask through.
 pub fn null_result() -> ToolResult {
     err_result(
-        "No interactive prompt is available right now, so the question could not be shown \
-         and no answer was provided. Continue with your best judgment using the available \
-         context. You may ask this question again later — or restate it plainly in your reply \
-         so the user can answer in their next message.",
+        "The question could not be shown to the user, so no answer exists: the user never saw \
+         it, and this is neither a refusal nor a skip. Do not assume their intent, and do not \
+         treat the missing answer as permission. Continue only where the intent is already \
+         clear from the existing context, and state any assumption you make explicitly; \
+         otherwise restate the question plainly in your reply, give your recommendation, and \
+         wait for the user's next message.",
     )
 }
 
@@ -585,11 +629,7 @@ mod tests {
             !d.is_error,
             "declined must not be an error — model should proceed, not retry/abort"
         );
-        assert_eq!(
-            d.content,
-            "No answer was provided. Proceed with your own best judgment; only ask again if you \
-             are truly blocked.",
-        );
+        assert_eq!(d.content, skipped_all_answer(1));
     }
 
     #[test]
@@ -616,13 +656,13 @@ mod tests {
             r.content
         );
         assert!(
-            lower.contains("best judgment"),
-            "must guide the model to continue with available context: {}",
+            lower.contains("do not assume their intent"),
+            "must forbid inventing an answer the user never gave: {}",
             r.content
         );
         assert!(
-            lower.contains("again"),
-            "must allow the model to re-ask: {}",
+            lower.contains("restate the question"),
+            "must let the model surface the question again: {}",
             r.content
         );
     }
@@ -701,7 +741,9 @@ mod tests {
         let out = format_batch_result(&reqs, &resps).content;
         assert_eq!(
             out,
-            "Q1 (Auth): User selected: \"OAuth\"\nQ2 (Note): User chose to skip this question."
+            format!(
+                "Q1 (Auth): User selected: \"OAuth\"\nQ2 (Note): {SKIPPED_QUESTION_FACT}\n\n{SKIP_BATCH_FOOTER}"
+            )
         );
 
         let three = vec![reqs[0].clone(), reqs[1].clone(), reqs[1].clone()];
@@ -717,12 +759,14 @@ mod tests {
         ];
         assert_eq!(
             format_batch_result(&three, &mixed).content,
-            "Q1 (Auth): User chose to skip this question.\nQ2 (Note): User answered: \"keep going\"\nQ3 (Note): User chose to skip this question."
+            format!(
+                "Q1 (Auth): {SKIPPED_QUESTION_FACT}\nQ2 (Note): User answered: \"keep going\"\nQ3 (Note): {SKIPPED_QUESTION_FACT}\n\n{SKIP_BATCH_FOOTER}"
+            )
         );
     }
 
     #[test]
-    fn format_batch_all_declined_is_the_single_no_answer_guidance() {
+    fn format_batch_all_declined_reports_skip_count_and_guidance() {
         let reqs = vec![UserInputRequest {
             header: "A".into(),
             question: "?".into(),
@@ -732,7 +776,43 @@ mod tests {
         }];
         let out = format_batch_result(&reqs, &[UserInputResponse::declined()]);
         assert!(!out.is_error);
-        assert!(out.content.starts_with("No answer was provided."));
+        assert_eq!(out.content, skipped_all_answer(1));
+        assert!(out.content.contains("do not treat a skip as permission"));
+        assert!(out
+            .content
+            .contains("give your recommendation with the reasoning"));
+        // 批量全部跳过也必须带上真实题数，而不是退化成无信息的一句话。
+        let two = vec![reqs[0].clone(), reqs[0].clone()];
+        assert_eq!(
+            format_batch_result(
+                &two,
+                &[UserInputResponse::declined(), UserInputResponse::declined()]
+            )
+            .content,
+            skipped_all_answer(2)
+        );
+        assert!(skipped_all_answer(2).starts_with("User skipped all 2 questions;"));
+    }
+
+    /// 全部作答的批次绝不能带上跳过页脚，否则规则会污染正常答案。
+    #[test]
+    fn fully_answered_batch_has_no_skip_footer() {
+        let reqs = vec![UserInputRequest {
+            header: "A".into(),
+            question: "?".into(),
+            mode: UserInputMode::Text,
+            options: vec![],
+            custom: true,
+        }];
+        let resps = vec![UserInputResponse {
+            declined: false,
+            selected: vec![],
+            text: Some("ok".into()),
+            images: vec![],
+        }];
+        let out = format_batch_result(&reqs, &resps);
+        assert!(!out.content.contains(SKIP_BATCH_FOOTER));
+        assert_eq!(out.content, "Q1 (A): User answered: \"ok\"");
     }
 
     #[test]
