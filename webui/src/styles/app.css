@@ -2480,7 +2480,7 @@ body {
   font-style: normal;
   font-synthesis: none;
   line-height: 1.4;
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5706,10 +5706,13 @@ body {
 .markdown-root a { color: var(--app-link-color); text-decoration: none; }
 .markdown-root a:hover { text-decoration: underline; }
 .markdown-root blockquote {
-  border-left: 4px solid var(--app-brand, #3b82f6);
+  border-inline-start: 4px solid var(--app-brand, #3b82f6);
   padding: 8px 14px;
   margin: 10px 0;
-  border-radius: 0 8px 8px 0;
+  border-start-start-radius: 0;
+  border-start-end-radius: 8px;
+  border-end-end-radius: 8px;
+  border-end-start-radius: 0;
   background: color-mix(in srgb, var(--app-brand, #3b82f6) 8%, transparent);
   color: var(--app-secondary-foreground);
 }
@@ -5853,7 +5856,7 @@ body {
 .markdown-root li:has(> p > input[type="checkbox"]),
 .markdown-root li.task-list-item {
   list-style: none;
-  margin-left: -1.15em;
+  margin-inline-start: -1.15em;
 }
 /* 任务列表首段若被 marked 渲染为 <p>，设为行内显示，避免复选框与后续首行文字断行 */
 .markdown-root li:has(> input[type="checkbox"]) > p:first-child,
@@ -5890,7 +5893,8 @@ body {
   height: 15px;
   flex-shrink: 0;
   border-radius: 4px;
-  margin: 0 0.55em 0 0;
+  margin: 0;
+  margin-inline-end: 0.55em;
   vertical-align: -2.5px;
   cursor: default;
   outline: none;
@@ -5954,20 +5958,23 @@ body {
   }
 }
 .markdown-root .md-alert {
-  border-left-width: 4px;
+  border-inline-start-width: 4px;
   padding: 8px 12px;
-  border-radius: 0 6px 6px 0;
+  border-start-start-radius: 0;
+  border-start-end-radius: 6px;
+  border-end-end-radius: 6px;
+  border-end-start-radius: 0;
 }
 .markdown-root .md-alert-title {
   font-weight: 700;
   margin: 0 0 0.25em;
   letter-spacing: 0.01em;
 }
-.markdown-root .md-alert-note { border-left-color: var(--app-link-color); background: color-mix(in srgb, var(--app-link-color), transparent 92%); }
-.markdown-root .md-alert-tip { border-left-color: var(--app-success-foreground); background: color-mix(in srgb, var(--app-success-foreground), transparent 92%); }
-.markdown-root .md-alert-important { border-left-color: var(--app-primary-foreground); background: color-mix(in srgb, var(--app-secondary-background), transparent 35%); }
-.markdown-root .md-alert-warning { border-left-color: var(--app-warning-accent); background: color-mix(in srgb, var(--app-warning-accent), transparent 90%); }
-.markdown-root .md-alert-caution { border-left-color: var(--app-error-foreground); background: color-mix(in srgb, var(--app-error-foreground), transparent 92%); }
+.markdown-root .md-alert-note { border-inline-start-color: var(--app-link-color); background: color-mix(in srgb, var(--app-link-color), transparent 92%); }
+.markdown-root .md-alert-tip { border-inline-start-color: var(--app-success-foreground); background: color-mix(in srgb, var(--app-success-foreground), transparent 92%); }
+.markdown-root .md-alert-important { border-inline-start-color: var(--app-primary-foreground); background: color-mix(in srgb, var(--app-secondary-background), transparent 35%); }
+.markdown-root .md-alert-warning { border-inline-start-color: var(--app-warning-accent); background: color-mix(in srgb, var(--app-warning-accent), transparent 90%); }
+.markdown-root .md-alert-caution { border-inline-start-color: var(--app-error-foreground); background: color-mix(in srgb, var(--app-error-foreground), transparent 92%); }
 .markdown-root .md-footnote-ref {
   font-size: 0.75em;
   line-height: 0;
@@ -6016,7 +6023,7 @@ body {
   border-right: 1px solid var(--app-border, rgba(255, 255, 255, 0.08));
   border-bottom: 1px solid var(--app-border, rgba(255, 255, 255, 0.08));
   padding: 8px 14px;
-  text-align: left;
+  text-align: start;
   vertical-align: top;
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -6028,6 +6035,8 @@ body {
 .markdown-root tr:last-child td {
   border-bottom: none;
 }
+.markdown-root th[align="left"],
+.markdown-root td[align="left"] { text-align: left; }
 .markdown-root th[align="center"],
 .markdown-root td[align="center"] { text-align: center; }
 .markdown-root th[align="right"],
@@ -6373,12 +6382,13 @@ html[data-keyboard-open] .chat-landing {
   overflow-y: auto;
   padding: 2px 2px 4px;
   width: 100%;
-  text-align: left !important;
+  text-align: start !important;
+  unicode-bidi: plaintext;
   box-sizing: border-box;
 }
 .message-input::placeholder {
   color: var(--app-input-placeholder-foreground);
-  text-align: left !important;
+  text-align: start !important;
 }
 .message-input:disabled {
   opacity: 0.5;
@@ -25719,3 +25729,65 @@ button.prompt-tag-chip.is-copyable.is-copied {
 .commit-diff-content { display: flex; flex: 1; min-width: 0; min-height: 0; }
 .commit-diff-message { padding: 16px; overflow: auto; }
 @media (max-width: 600px) { .commit-diff-layout { flex-direction: column; } .commit-diff-files { flex: 0 1 35% !important; max-width: none; border-bottom: 1px solid var(--border-color, #555); } .commit-diff-resizer { display: none; } }
+
+/* === 内容级双向文本（BiDi）与阿拉伯语排版隔离 === */
+/* 外壳保持 LTR，确保代码/公式/图表严格左起，自然语言段落与输入按内容自动排版。 */
+.markdown-root :not(pre) > code,
+.markdown-root code:not(pre code),
+.markdown-root kbd,
+.markdown-root .katex {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.markdown-root .code-block-wrapper,
+.markdown-root pre,
+.markdown-root pre code,
+.markdown-root .katex-display,
+.markdown-root .md-math-display,
+.markdown-root .md-math-fallback,
+.markdown-root .mermaid-diagram-mount {
+  direction: ltr;
+  text-align: left;
+}
+
+.user-message-bubble:not(.is-markdown),
+.queued-text-content,
+.reasoning-body,
+.msg-notice-content,
+.error-message-content,
+.inline-bubble-textarea,
+.user-input-textarea,
+.msg-search-input,
+.turn-nav-search,
+.search-input {
+  unicode-bidi: plaintext;
+  text-align: start;
+}
+
+:root[data-app-lang='ar'] .message-input:placeholder-shown,
+:root[data-app-lang='ar'] .inline-bubble-textarea:placeholder-shown,
+:root[data-app-lang='ar'] .user-input-textarea:placeholder-shown,
+:root[data-app-lang='ar'] .msg-search-input:placeholder-shown,
+:root[data-app-lang='ar'] .turn-nav-search:placeholder-shown,
+:root[data-app-lang='ar'] .search-input:placeholder-shown {
+  direction: rtl;
+  text-align: start;
+}
+
+:root[data-app-lang='ar'] .webui-toast-msg,
+:root[data-app-lang='ar'] .field-hint,
+:root[data-app-lang='ar'] .ds-setting-title,
+:root[data-app-lang='ar'] .ds-setting-desc,
+:root[data-app-lang='ar'] .system-settings-saved-hint,
+:root[data-app-lang='ar'] .session-empty,
+:root[data-app-lang='ar'] .search-empty,
+:root[data-app-lang='ar'] .turn-nav-empty,
+:root[data-app-lang='ar'] .preview-empty-title,
+:root[data-app-lang='ar'] .preview-empty-desc,
+:root[data-app-lang='ar'] .git-empty-state,
+:root[data-app-lang='ar'] .permission-lead,
+:root[data-app-lang='ar'] .user-input-option-label,
+:root[data-app-lang='ar'] .user-input-option-desc {
+  unicode-bidi: plaintext;
+}

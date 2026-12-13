@@ -51,7 +51,7 @@ export function QueuedMessageCard({
                 : t('chat.queued')}
           </span>
         </div>
-        <div class="queued-text-content">{q.text}</div>
+        <div class="queued-text-content" dir="auto">{q.text}</div>
         <QueuedCardActions
           cardId={cardKey(q)}
           kind={q.kind}

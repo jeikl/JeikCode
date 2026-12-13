@@ -14,7 +14,7 @@ const RUNTIME_BADGE_CLASSES = [
   'is-selecting',
 ];
 
-const RUNTIME_ONLY_ATTRS = new Set(['tabindex', 'role', 'data-md-table-key']);
+const RUNTIME_ONLY_ATTRS = new Set(['tabindex', 'role', 'data-md-table-key', 'dir']);
 
 function syncElementAttributes(cur: Element, next: Element): void {
   const curRuntimeClasses = RUNTIME_BADGE_CLASSES.filter((cls) => cur.classList?.contains(cls));

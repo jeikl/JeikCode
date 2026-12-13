@@ -321,6 +321,7 @@ export function InlineBubbleEditor({
         <textarea
           ref={textareaRef}
           class="inline-bubble-textarea"
+          dir="auto"
           value={text}
           onInput={(e) => setText((e.target as HTMLTextAreaElement).value)}
           onPaste={handlePaste}

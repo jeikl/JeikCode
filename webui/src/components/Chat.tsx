@@ -15503,6 +15503,7 @@ export function Chat({
       <textarea
         ref={textareaRef}
         class="message-input"
+        dir="auto"
         rows={1}
         placeholder={t('chat.inputPlaceholder')}
         value={input}
@@ -16571,6 +16572,7 @@ export function Chat({
         <div class="msg-search-float" role="search" aria-label={t('chat.searchPlaceholder')}>
           <input
             class="msg-search-input"
+            dir="auto"
             // type="text" 而非 "search"——后者在 Firefox 仍显示默认清除按钮,
             // 与自定义 × 重复。type="text" 全浏览器一致,清除仅走自定义路径。
             type="text"

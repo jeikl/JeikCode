@@ -3189,7 +3189,7 @@ export function Sidebar({
                 <PinIcon filled size={11} />
               </span>
             )}
-            <span class="session-item-name">{label}</span>
+            <span class="session-item-name" dir="auto">{label}</span>
           </div>
           <span class="session-item-meta">
             {formatTime(s.updated_at || s.created_at, t)}
@@ -3882,6 +3882,7 @@ export function Sidebar({
               <input
                 ref={searchInputRef}
                 class="search-input"
+                dir="auto"
                 type="text"
                 placeholder={t('sidebar.searchPlaceholder')}
                 value={searchQuery}

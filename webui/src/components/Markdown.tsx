@@ -12,6 +12,7 @@ import { showToast } from './Toast';
 import { isLoopbackHost, parseFilePathAndLines } from '../lib/displayPath';
 import { revealInFileExplorer, revealInFileExplorerWithFallback, openFileWithOs } from '../api';
 import { morphMarkdownRoot, stampEnhancedTableSnapshots } from '../lib/markdownMorph';
+import { enhanceMarkdownBidi } from '../lib/markdownBidi';
 import { getPageZoom } from '../lib/pageZoom';
 import { shouldDismissPopoverOnScroll } from '../lib/scrollDismiss';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -251,6 +252,7 @@ export function Markdown({
       root.innerHTML = next;
       enhanceMarkdownTables(root, tableLabelsRef.current);
       stampEnhancedTableSnapshots(root);
+      enhanceMarkdownBidi(root);
       return;
     }
     if (prev === next) return;
@@ -270,6 +272,7 @@ export function Markdown({
       enhanceMarkdownTables(root, tableLabelsRef.current);
       stampEnhancedTableSnapshots(root);
     }
+    enhanceMarkdownBidi(root);
   }, [renderedHtml]);
 
   useEffect(() => {

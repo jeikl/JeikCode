@@ -40,14 +40,14 @@ export function ReasoningBlock({ text, search }: { text: string; search: string 
       >
         <span class="reasoning-label">{t('chat.thinking')}</span>
         {!open && text.trim() && (
-          <span class="reasoning-preview" aria-hidden="true">
+          <span class="reasoning-preview" dir="auto" aria-hidden="true">
             {text.replace(/\s+/g, ' ').trim()}
           </span>
         )}
         <span class={'reasoning-chevron' + (open ? ' expanded' : '')}>▾</span>
       </button>
       {open && (
-        <div class="reasoning-body" ref={bodyRef} onScroll={recomputeFollow}>
+        <div class="reasoning-body" dir="auto" ref={bodyRef} onScroll={recomputeFollow}>
           {highlightText(text, search)}
         </div>
       )}

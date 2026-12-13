@@ -359,7 +359,7 @@ function QuestionBody({
       onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
     >
-      <p class="permission-lead">{q.question}</p>
+      <p class="permission-lead" dir="auto">{q.question}</p>
 
       {q.mode === 'single' && q.options.length > 0 && (
         <div class="field-group">
@@ -388,8 +388,8 @@ function QuestionBody({
                 </kbd>
               )}
               <span class="user-input-option-body">
-                <span class="user-input-option-label">{opt.label}</span>
-                {opt.description && <span class="user-input-option-desc">{opt.description}</span>}
+                <span class="user-input-option-label" dir="auto">{opt.label}</span>
+                {opt.description && <span class="user-input-option-desc" dir="auto">{opt.description}</span>}
               </span>
             </label>
           ))}
@@ -417,7 +417,7 @@ function QuestionBody({
                 </kbd>
               )}
               <span class="user-input-option-body">
-                <span class="user-input-option-label">{t('userInput.other')}</span>
+                <span class="user-input-option-label" dir="auto">{t('userInput.other')}</span>
               </span>
             </label>
           )}
@@ -425,6 +425,7 @@ function QuestionBody({
             <textarea
               ref={freeTextRef}
               class="user-input-textarea"
+              dir="auto"
               rows={3}
               value={state.freeText}
               onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}
@@ -452,8 +453,8 @@ function QuestionBody({
                 </kbd>
               )}
               <span class="user-input-option-body">
-                <span class="user-input-option-label">{opt.label}</span>
-                {opt.description && <span class="user-input-option-desc">{opt.description}</span>}
+                <span class="user-input-option-label" dir="auto">{opt.label}</span>
+                {opt.description && <span class="user-input-option-desc" dir="auto">{opt.description}</span>}
               </span>
             </label>
           ))}
@@ -471,7 +472,7 @@ function QuestionBody({
                 </kbd>
               )}
               <span class="user-input-option-body">
-                <span class="user-input-option-label">{t('userInput.other')}</span>
+                <span class="user-input-option-label" dir="auto">{t('userInput.other')}</span>
               </span>
             </label>
           )}
@@ -479,6 +480,7 @@ function QuestionBody({
             <textarea
               ref={freeTextRef}
               class="user-input-textarea"
+              dir="auto"
               rows={3}
               value={state.freeText}
               onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}
@@ -493,6 +495,7 @@ function QuestionBody({
         <div class="field-group">
           <textarea
             class="user-input-textarea"
+            dir="auto"
             rows={4}
             value={state.freeText}
             onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}

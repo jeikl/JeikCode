@@ -175,7 +175,7 @@ export const AssistantMessageView = memo(function AssistantMessageView({
       {msg.switchTo ? <ModelSwitchBadge model={msg.switchTo} /> : null}
       {/* Error turns are pure injected text — render flat. */}
       {isError ? (
-        <div class="error-message-content">
+        <div class="error-message-content" dir="auto">
           {highlightText(text, search)}
           {streaming && !hasContent && (
             <span class="codex-shimmer-status" aria-live="polite">

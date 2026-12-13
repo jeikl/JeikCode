@@ -120,6 +120,7 @@ function TurnNavList({
             key={item.id}
             type="button"
             data-turn-nav-item={item.id}
+            dir="auto"
             class={
               'turn-nav-item' +
               (item.id === activeId ? ' active' : '') +
@@ -354,6 +355,7 @@ export function RightInspector({
               <div class="turn-nav-header">
                 <input
                   class="turn-nav-search"
+                  dir="auto"
                   type="text"
                   value={turnNav.query}
                   placeholder={t('turnNav.searchPlaceholder')}
