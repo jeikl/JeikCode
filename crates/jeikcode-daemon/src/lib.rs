@@ -3601,15 +3601,18 @@ struct LastAssistantRequestUsage {
 
 fn last_assistant_request_usage(
     messages: &[jeikcode_kernel::message::Message],
-    cancelled_after_message: usize,
 ) -> Option<LastAssistantRequestUsage> {
     use jeikcode_kernel::message::Role;
-    let end = cancelled_after_message.min(messages.len());
-    let index = messages[..end]
-        .iter()
-        .rposition(|message| message.role == Role::Assistant)?;
-    // 取消回合的 partial assistant 仍保留在转录里，但不能成为 footer 基线。
-    // 只检查边界前最后一条助手；若它没有 meta，继续沿用 TurnStat 回退。
+    // 只有流式半途中断写入的半成品会标 `finish_reason == "incomplete"`，需要跳过；
+    // 即使后续在工具执行阶段取消导致整轮记为 `cancelled`，先前已完整结算的模型轮次仍真实存在于上下文中。
+    let index = messages.iter().rposition(|message| {
+        message.role == Role::Assistant
+            && !message
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.finish_reason == "incomplete")
+    })?;
+    // 若最后一条已结束的助手来自旧快照（无 meta），返回 None 继续回退 TurnStat。
     let meta = messages[index].meta.as_ref()?;
     let prompt = if meta.tokens.prompt > 0 {
         meta.tokens.prompt as usize
@@ -3650,6 +3653,12 @@ fn cancelled_footer_boundary(meta: &jeikcode_capabilities::session::SessionMeta)
     boundary
 }
 
+fn turn_stat_has_completed_usage(stat: &jeikcode_capabilities::session::TurnStat) -> bool {
+    stat.position_valid
+        && (stat.stop_reason.as_deref() != Some("cancelled")
+            || (stat.round_count > 0 && stat.used_tokens > 0))
+}
+
 fn estimate_cache_from_previous_turn(
     meta: &jeikcode_capabilities::session::SessionMeta,
     prompt: usize,
@@ -3661,7 +3670,7 @@ fn estimate_cache_from_previous_turn(
         .turn_stats
         .iter()
         .rev()
-        .filter(|stat| stat.position_valid && stat.stop_reason.as_deref() != Some("cancelled"))
+        .filter(|stat| turn_stat_has_completed_usage(stat))
         .skip(1)
         .map(turn_stat_occupancy_tokens)
         .find(|value| *value > 0)?;
@@ -3688,10 +3697,7 @@ pub(crate) fn session_token_usage_from_session(
             None,
         ));
     }
-    let cancelled_boundary = cancelled_footer_boundary(meta);
-    if let Some(usage) =
-        last_assistant_request_usage(&snapshot.messages, cancelled_boundary.unwrap_or(usize::MAX))
-    {
+    if let Some(usage) = last_assistant_request_usage(&snapshot.messages) {
         let mut cached_estimated = false;
         let cached = if usage.cached > 0 && usage.cached <= usage.prompt {
             usage.cached
@@ -3714,8 +3720,9 @@ pub(crate) fn session_token_usage_from_session(
     if let Some(usage) = session_token_usage_from_meta(meta) {
         return Some(usage);
     }
-    // 首轮即取消：明确返回空基线，避免客户端从 partial 转录估算出假的 Tokens。
-    cancelled_boundary.map(|_| footer_from_last_request(0, 0, 0, None, false, None, None))
+    // 首轮即取消（且无任何已完成轮次）：明确返回空基线，避免客户端从 partial 转录估算出假的 Tokens。
+    cancelled_footer_boundary(meta)
+        .map(|_| footer_from_last_request(0, 0, 0, None, false, None, None))
 }
 
 /// Occupancy fallback when the snapshot has no last-request `MessageMeta`.
@@ -3727,7 +3734,7 @@ pub(crate) fn session_token_usage_from_meta(
         .turn_stats
         .iter()
         .rev()
-        .find(|s| s.position_valid && s.stop_reason.as_deref() != Some("cancelled"))?;
+        .find(|s| turn_stat_has_completed_usage(s))?;
     if stat.used_tokens == 0 && stat.total_tokens == 0 && stat.model_usage.is_empty() {
         return None;
     }
@@ -16011,7 +16018,12 @@ mod session_token_usage_tests {
         assert_eq!(session_token_usage_from_meta(&meta), None);
     }
 
-    fn assistant_with_perf(turn_id: u64, prompt: u32, completion: u32) -> Message {
+    fn assistant_with_finish(
+        turn_id: u64,
+        prompt: u32,
+        completion: u32,
+        finish_reason: &str,
+    ) -> Message {
         let mut assistant = Message::assistant("ok", Vec::new());
         assistant.meta = Some(MessageMeta {
             tokens: KernelTokenUsage {
@@ -16024,29 +16036,47 @@ mod session_token_usage_tests {
             ttft_ms: Some(500 + turn_id as u64),
             output_tps: Some(80.0 + turn_id as f32),
             turn_id,
-            finish_reason: "incomplete".into(),
+            finish_reason: finish_reason.into(),
             ..MessageMeta::default()
         });
         assistant
     }
 
+    fn completed_assistant_with_perf(turn_id: u64, prompt: u32, completion: u32) -> Message {
+        assistant_with_finish(turn_id, prompt, completion, "stop")
+    }
+
+    fn incomplete_assistant_with_perf(turn_id: u64, prompt: u32, completion: u32) -> Message {
+        assistant_with_finish(turn_id, prompt, completion, "incomplete")
+    }
+
+    fn cancelled_empty_stat(after_message: usize, turn_id: u64) -> TurnStat {
+        TurnStat {
+            after_message,
+            position_valid: true,
+            turn_id,
+            round_count: 0,
+            tool_call_count: 0,
+            duration_ms: 1,
+            total_tokens: 0,
+            errored: true,
+            used_tokens: 0,
+            ctx_window: 1_000_000,
+            model_usage: Vec::new(),
+            stop_reason: Some("cancelled".into()),
+        }
+    }
+
     #[test]
     fn cancelled_tail_restores_previous_completed_assistant_performance() {
         let mut meta = SessionMeta::new("s1", "/p", 1);
-        meta.turn_stats = vec![
-            usage_stat(10_000, 100, 8_000),
-            TurnStat {
-                stop_reason: Some("cancelled".into()),
-                ..usage_stat(12_000, 900, 8_000)
-            },
-        ];
+        meta.turn_stats = vec![usage_stat(10_000, 100, 8_000), cancelled_empty_stat(4, 2)];
         meta.turn_stats[0].after_message = 2;
-        meta.turn_stats[1].after_message = 4;
         let snapshot = SessionSnapshot::new(vec![
             Message::user("completed"),
-            assistant_with_perf(1, 10_000, 100),
+            completed_assistant_with_perf(1, 10_000, 100),
             Message::user("cancelled"),
-            assistant_with_perf(2, 12_000, 900),
+            incomplete_assistant_with_perf(2, 12_000, 900),
         ]);
 
         let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
@@ -16059,13 +16089,10 @@ mod session_token_usage_tests {
     #[test]
     fn first_cancelled_turn_projects_an_empty_footer() {
         let mut meta = SessionMeta::new("s1", "/p", 1);
-        meta.turn_stats = vec![TurnStat {
-            stop_reason: Some("cancelled".into()),
-            ..usage_stat(12_000, 900, 8_000)
-        }];
+        meta.turn_stats = vec![cancelled_empty_stat(2, 1)];
         let snapshot = SessionSnapshot::new(vec![
             Message::user("cancelled"),
-            assistant_with_perf(1, 12_000, 900),
+            incomplete_assistant_with_perf(1, 12_000, 900),
         ]);
 
         let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
@@ -16078,14 +16105,11 @@ mod session_token_usage_tests {
     #[test]
     fn cancellation_between_tool_rounds_keeps_the_same_turn_baseline() {
         let mut meta = SessionMeta::new("s1", "/p", 1);
-        meta.turn_stats = vec![TurnStat {
-            stop_reason: Some("cancelled".into()),
-            ..usage_stat(12_000, 900, 8_000)
-        }];
+        meta.turn_stats = vec![cancelled_empty_stat(3, 1)];
         let snapshot = SessionSnapshot::new(vec![
             Message::user("cancelled"),
             Message::tool_result("call-1", "partial", false),
-            assistant_with_perf(1, 12_000, 900),
+            incomplete_assistant_with_perf(1, 12_000, 900),
         ]);
 
         let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
@@ -16096,20 +16120,13 @@ mod session_token_usage_tests {
     #[test]
     fn later_completed_turn_replaces_a_cancelled_footer_baseline() {
         let mut meta = SessionMeta::new("s1", "/p", 1);
-        meta.turn_stats = vec![
-            TurnStat {
-                stop_reason: Some("cancelled".into()),
-                ..usage_stat(12_000, 900, 8_000)
-            },
-            usage_stat(20_000, 200, 10_000),
-        ];
-        meta.turn_stats[0].after_message = 2;
+        meta.turn_stats = vec![cancelled_empty_stat(2, 1), usage_stat(20_000, 200, 10_000)];
         meta.turn_stats[1].after_message = 4;
         let snapshot = SessionSnapshot::new(vec![
             Message::user("cancelled"),
-            assistant_with_perf(1, 12_000, 900),
+            incomplete_assistant_with_perf(1, 12_000, 900),
             Message::user("completed"),
-            assistant_with_perf(2, 20_000, 200),
+            completed_assistant_with_perf(2, 20_000, 200),
         ]);
 
         let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
@@ -16123,18 +16140,12 @@ mod session_token_usage_tests {
         let mut meta = SessionMeta::new("s1", "/p", 1);
         let mut completed = usage_stat(10_000, 100, 8_000);
         completed.after_message = 2;
-        meta.turn_stats = vec![
-            completed,
-            TurnStat {
-                stop_reason: Some("cancelled".into()),
-                ..usage_stat(12_000, 900, 8_000)
-            },
-        ];
+        meta.turn_stats = vec![completed, cancelled_empty_stat(4, 2)];
         let snapshot = SessionSnapshot::new(vec![
             Message::user("completed"),
             Message::assistant("legacy answer", Vec::new()),
             Message::user("cancelled"),
-            assistant_with_perf(2, 12_000, 900),
+            incomplete_assistant_with_perf(2, 12_000, 900),
         ]);
 
         let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
@@ -16149,21 +16160,74 @@ mod session_token_usage_tests {
         let mut meta = SessionMeta::new("s1", "/p", 1);
         let mut completed = usage_stat(10_000, 100, 8_000);
         completed.after_message = 2;
-        meta.turn_stats = vec![
-            completed,
-            TurnStat {
-                stop_reason: Some("cancelled".into()),
-                ..usage_stat(12_000, 900, 8_000)
-            },
-        ];
+        meta.turn_stats = vec![completed, cancelled_empty_stat(4, 2)];
         let snapshot = SessionSnapshot::new(vec![
             Message::user("completed"),
-            assistant_with_perf(1, 10_000, 100),
+            completed_assistant_with_perf(1, 10_000, 100),
         ]);
 
         let usage = session_token_usage_from_session(&meta, &snapshot).unwrap();
         assert_eq!(usage.prompt, 10_000);
         assert_eq!(usage.ttft_ms, Some(501));
+    }
+
+    #[test]
+    fn multi_round_cancelled_turn_preserves_last_completed_round_usage() {
+        let mut meta = SessionMeta::new("s1", "/p", 1);
+        let mut turn15 = usage_stat(53_383, 2_963, 0);
+        turn15.after_message = 2;
+        turn15.turn_id = 15;
+        let turn16 = TurnStat {
+            after_message: 4,
+            turn_id: 16,
+            round_count: 99,
+            tool_call_count: 275,
+            errored: true,
+            stop_reason: Some("cancelled".into()),
+            ..usage_stat(386_692, 170, 386_164)
+        };
+        let turn17 = TurnStat {
+            after_message: 7,
+            turn_id: 17,
+            round_count: 1,
+            tool_call_count: 2,
+            errored: true,
+            stop_reason: Some("cancelled".into()),
+            ..usage_stat(387_182, 957, 386_676)
+        };
+        let turn18 = cancelled_empty_stat(8, 18);
+        meta.turn_stats = vec![turn15, turn16, turn17, turn18];
+
+        let mut base_msgs = vec![
+            Message::user("turn 15"),
+            completed_assistant_with_perf(15, 53_383, 2_963),
+            Message::user("turn 16"),
+            assistant_with_finish(16, 386_692, 170, "tool_calls"),
+            Message::user("turn 17"),
+            assistant_with_finish(17, 387_182, 957, "tool_calls"),
+            Message::tool_result("call-1", "[task was canceled by bash kill tool]", true),
+            Message::user("turn 18"),
+        ];
+        let snap = SessionSnapshot::new(base_msgs.clone());
+        let usage = session_token_usage_from_session(&meta, &snap).unwrap();
+        assert_eq!(usage.prompt, 387_182);
+        assert_eq!(usage.completion, 957);
+        assert_eq!(usage.total, 388_139);
+
+        // 即使 Turn 18 在流式半途被掐断留下了 incomplete 半成品，也必须跳过它并保住 Turn 17 的实测基线。
+        base_msgs.push(incomplete_assistant_with_perf(18, 390_000, 12));
+        let snap_with_partial = SessionSnapshot::new(base_msgs);
+        let usage_after_partial =
+            session_token_usage_from_session(&meta, &snap_with_partial).unwrap();
+        assert_eq!(usage_after_partial.prompt, 387_182);
+        assert_eq!(usage_after_partial.completion, 957);
+        assert_eq!(usage_after_partial.total, 388_139);
+
+        // 无 MessageMeta 回退 TurnStat 时，同样取最后已完成至少一轮的 Turn 17。
+        let meta_fallback = session_token_usage_from_meta(&meta).unwrap();
+        assert_eq!(meta_fallback.prompt, 387_182);
+        assert_eq!(meta_fallback.completion, 957);
+        assert_eq!(meta_fallback.total, 388_139);
     }
 
     #[test]

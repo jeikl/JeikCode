@@ -1714,6 +1714,56 @@ export function Chat({
     }, cacheState, true);
   };
 
+  /** 已结算的权威用量（来自完整 LLM 轮次结束后的 Usage 事件）同步推进取消恢复基线，避免多轮工具取消倒退回旧轮次。 */
+  const recordAuthoritativeTokenBaseline = (
+    sid: string,
+    usage: TokenUsage,
+    cacheState: TokenCacheState,
+  ) => {
+    const snap: SessionTokenSnapshot = {
+      tokens: { ...usage },
+      cacheState: { ...cacheState },
+      authoritative: true,
+    };
+    tokenUsageCacheRef.current.set(sid, snap);
+    tokenBaselineCacheRef.current.set(sid, {
+      tokens: { ...usage },
+      cacheState: { ...cacheState },
+      authoritative: true,
+    });
+  };
+
+  const applyCompactedTokenSnapshot = (sid: string | null | undefined, rawTokens: number) => {
+    const prompt = Math.max(0, rawTokens);
+    const cacheState: TokenCacheState = {
+      lastPrompt: prompt,
+      providerReportsCache: false,
+    };
+    const tokensSnapshot: TokenUsage = {
+      prompt,
+      completion: 0,
+      total: prompt,
+      cached: 0,
+      cached_estimated: false,
+      reasoning: 0,
+    };
+    applyTokenUsage(tokensSnapshot, cacheState, false);
+    if (sid) {
+      tokenUsageCacheRef.current.set(sid, {
+        tokens: { ...tokensSnapshot },
+        cacheState: { ...cacheState },
+        authoritative: false,
+        compacted: true,
+      });
+      tokenBaselineCacheRef.current.set(sid, {
+        tokens: { ...tokensSnapshot },
+        cacheState: { ...cacheState },
+        authoritative: false,
+        compacted: true,
+      });
+    }
+  };
+
   const beginTokenTurn = (sid: string | null | undefined, requestId: string): boolean => {
     if (!sid || !requestId) return false;
     const active = activeTokenTurnsRef.current.get(sid);
@@ -10250,6 +10300,24 @@ export function Chat({
           success: event.success,
         });
         break;
+      case 'tokens': {
+        if (cancelledTokenSessionsRef.current.has(targetSid)) break;
+        const prevSnap = tokenUsageCacheRef.current.get(targetSid);
+        const resolved = resolveTokenCache(
+          { prompt: event.prompt, cached: event.cached },
+          prevSnap?.cacheState ?? createTokenCacheState(),
+        );
+        const nextTokens: TokenUsage = {
+          prompt: event.prompt,
+          completion: event.completion,
+          total: event.total,
+          cached: resolved.cached,
+          cached_estimated: resolved.cached_estimated,
+          reasoning: prevSnap?.tokens.reasoning ?? 0,
+        };
+        recordAuthoritativeTokenBaseline(targetSid, nextTokens, resolved.nextState);
+        break;
+      }
       case 'done':
       case 'stopped':
       case 'error': {
@@ -11000,18 +11068,23 @@ export function Chat({
 
       case 'tokens': {
         if (cancelledTokenSessionsRef.current.has(eventSessionId ?? '')) break;
+        const targetSid = eventSessionId ?? activeIdRef.current;
         const resolved = resolveTokenCache(
           { prompt: event.prompt, cached: event.cached },
           tokenCacheRef.current,
         );
-        commitTokenUsage({
+        const nextTokens: TokenUsage = {
           prompt: event.prompt,
           completion: event.completion,
           total: event.total,
           cached: resolved.cached,
           cached_estimated: resolved.cached_estimated,
           reasoning: tokensRef.current?.reasoning ?? 0,
-        }, resolved.nextState, true);
+        };
+        commitTokenUsage(nextTokens, resolved.nextState, true);
+        if (targetSid) {
+          recordAuthoritativeTokenBaseline(targetSid, nextTokens, resolved.nextState);
+        }
         break;
       }
 
@@ -11613,31 +11686,7 @@ export function Chat({
           }
           // 真正标记已上屏，临时的“正在压缩…”行不再需要。
           retireCompactPendingNotice();
-          const prompt = Math.max(0, event.tokens_after);
-          const cacheState = {
-            lastPrompt: prompt,
-            providerReportsCache: false,
-          };
-          applyTokenUsage(
-            { prompt, completion: 0, total: prompt, cached: 0, cached_estimated: false, reasoning: 0 },
-            cacheState,
-            false,
-          );
-          if (activeIdRef.current) {
-            tokenUsageCacheRef.current.set(activeIdRef.current, {
-              tokens: {
-                prompt,
-                completion: 0,
-                total: prompt,
-                cached: 0,
-                cached_estimated: false,
-                reasoning: 0,
-              },
-              cacheState,
-              authoritative: false,
-              compacted: true,
-            });
-          }
+          applyCompactedTokenSnapshot(activeIdRef.current, event.tokens_after);
           setSessionCompacting(
             (event as { session_id?: string }).session_id ?? activeIdRef.current,
             false,
@@ -11654,31 +11703,7 @@ export function Chat({
         // Compaction changed the context WITHOUT a usage frame: update the footer
         // meter right away instead of waiting for the next model response.
         retireCompactPendingNotice();
-        const prompt = Math.max(0, event.tokens);
-        const cacheState = {
-          lastPrompt: prompt,
-          providerReportsCache: false,
-        };
-        applyTokenUsage(
-          { prompt, completion: 0, total: prompt, cached: 0, cached_estimated: false, reasoning: 0 },
-          cacheState,
-          false,
-        );
-        if (activeIdRef.current) {
-          tokenUsageCacheRef.current.set(activeIdRef.current, {
-            tokens: {
-              prompt,
-              completion: 0,
-              total: prompt,
-              cached: 0,
-              cached_estimated: false,
-              reasoning: 0,
-            },
-            cacheState,
-            authoritative: false,
-            compacted: true,
-          });
-        }
+        applyCompactedTokenSnapshot(activeIdRef.current, event.tokens);
         // The daemon also sends SessionStatus("running"), but clear here too so a
         // dropped status frame can never leave the shimmer stuck on "Compacting...".
         setSessionCompacting(activeIdRef.current ?? sessionId, false);
