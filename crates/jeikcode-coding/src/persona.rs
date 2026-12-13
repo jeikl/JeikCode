@@ -610,7 +610,7 @@ mod tests {
         assert!(p.contains("The no-re-check rule does NOT apply to code fixes"));
         assert!(p.contains("## Task Execution Guidelines"));
         assert!(p.contains("Task scope awareness"));
-        assert!(p.contains("Root-cause architectural fixes"));
+        assert!(p.contains("Root-cause investigation awareness"));
         assert!(p.contains("Objective technical review"));
         assert!(p.contains("## Task Checklist Guidelines & Operations:"));
         assert!(p.contains("Incremental Update (`update: [...]`)"));
