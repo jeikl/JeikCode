@@ -8,7 +8,7 @@
 
 | 目录 | 存放内容 | 热生效属性 |
 | :--- | :--- | :--- |
-| **`prompts/`** | 纯 Markdown 提示词块（`System Rules.md`、`Command Execution.md`、`Explore Strategy.md`、自定义 `<Label>.md` 与 `order.json`） | **自动热生效**（按 mtime 自动重载，WebUI 激活页双向同步） |
+| **`prompts/`** | 纯 Markdown 提示词块（`System Rules.md`、`Command Execution.md`、`Explore Strategy.md`、用户区 `Toolcall Batch.md`、自定义 `<Label>.md` 与 `order.json`） | **自动热生效**（按 mtime 自动重载，WebUI 激活页双向同步） |
 | **`teaches/`** | 系统配置指南与知识库文档 | 系统内置/覆盖 |
 | **`thesaurus/`** | 中英双语代码检索词林文件（`*.txt`） | **自动热生效**（下次检索自动重载） |
 | **`skills/`** | 全局用户技能目录（子目录包含 `SKILL.md`） | 需触发热生效（`jeikcode_config(action="reload")`） |

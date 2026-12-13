@@ -291,6 +291,12 @@ export function PromptsSettingsPane({
 
   const cancelRename = () => setRenamingBlock(null);
 
+  // 内置核心资产仅限在本区内重排，不得跨 System / User 区迁移。
+  const canDropIntoTargetArea = (
+    drag: typeof dragBlock,
+    targetRole: 'system' | 'user',
+  ) => !!drag && !(drag.kind === 'core_editable' && drag.role !== targetRole);
+
   const handleDropAt = (targetRole: 'system' | 'user', targetIndex: number) => {
     if (!dragBlock) return;
     const res = movePromptBlock(
@@ -668,7 +674,7 @@ export function PromptsSettingsPane({
     const isLockedAnchor = block.readonly || (isSystem && block.kind === 'core_locked');
     const isCoreEditable = isSystem && block.kind === 'core_editable';
     const canRename = !isLockedAnchor && block.kind === 'custom';
-    const canDropHere = !(block.role === 'user' && dragBlock?.kind === 'core_editable');
+    const canDropHere = !dragBlock || canDropIntoTargetArea(dragBlock, block.role);
     const isDragging = dragBlock?.id === block.id && dragBlock?.role === block.role;
     const isDropBefore =
       dropTarget?.role === block.role && dropTarget.index === index;
@@ -1135,12 +1141,12 @@ export function PromptsSettingsPane({
                 : '')
             }
             onDragOver={(e) => {
-              if (!dragBlock || dragBlock.kind === 'core_editable') return;
+              if (!canDropIntoTargetArea(dragBlock, 'user')) return;
               e.preventDefault();
               setDropTarget({ role: 'user', index: userBlocks.length });
             }}
             onDrop={(e) => {
-              if (!dragBlock || dragBlock.kind === 'core_editable') return;
+              if (!canDropIntoTargetArea(dragBlock, 'user')) return;
               e.preventDefault();
               handleDropAt('user', userBlocks.length);
             }}
@@ -1175,13 +1181,13 @@ export function PromptsSettingsPane({
                   : '')
               }
               onDragOver={(e) => {
-                if (!dragBlock || dragBlock.kind === 'core_editable') return;
+                if (!canDropIntoTargetArea(dragBlock, 'user')) return;
                 e.preventDefault();
                 e.stopPropagation();
                 setDropTarget({ role: 'user', index: userBlocks.length });
               }}
               onDrop={(e) => {
-                if (!dragBlock || dragBlock.kind === 'core_editable') return;
+                if (!canDropIntoTargetArea(dragBlock, 'user')) return;
                 e.preventDefault();
                 e.stopPropagation();
                 handleDropAt('user', userBlocks.length);

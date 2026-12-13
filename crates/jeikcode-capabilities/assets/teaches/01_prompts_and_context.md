@@ -20,7 +20,7 @@
 | `50` | `<memory>`（`synthetic`） | 全局 `~/.jeikcode/preferences/memory.md`<br>工作区 `<workspace>/.jeikcode/preferences/memory.md`（**合并**） | 会话启动读取 |
 | `55` | `<user_preferences>`（`synthetic`） | 全局 `~/.jeikcode/preferences/{AGENTS.md,JEIKCODE.md}` | 每轮按 mtime 读取 |
 | `60` | `<project_instructions>`（`synthetic`） | 工作区 `<workspace>/AGENTS.md` 等与知识包 | 每轮按 mtime 读取 |
-| `70` | `<user_prompt name="<Label>">`（`synthetic`） | 全局 `~/.jeikcode/prompts/<Label>.md`<br>工作区 `<workspace>/.jeikcode/prompts/<Label>.md`（**工作区覆盖全局**） | 按 mtime 动态热重载 |
+| `70` | `<user_prompt name="<Label>">`（`synthetic`） | 全局 `~/.jeikcode/prompts/<Label>.md`<br>工作区 `<workspace>/.jeikcode/prompts/<Label>.md`（**工作区覆盖全局**）<br>内置默认：`Toolcall Batch.md`（固定于首条真实提问前） | 按 mtime 动态热重载 |
 | `80+` | 用户提问包装与首轮上下文 | `preferences/user-wrap.md` 每轮生效；`order.json` 中的 `first_user_query` 仅在会话首轮生效（均优先使用工作区配置，否则回退全局 `~/.jeikcode/`） | 按 mtime 动态热重载 |
 
 ---
@@ -59,6 +59,7 @@
 ```
 
 - `label` 对应文件名 `<Label>.md`（仅限合法路径字符，排除 `.`、`..`、`\ / : * ? " < > |` 与控制字符）；`role="system"` 设置 `tag` 时自动补全 `<tag>...</tag>`，`role="user"` 运行时自动包裹为 `<user_prompt name="<Label>">`。
+- 内置用户区资产 `Toolcall Batch`（`usr-1`，`kind=core_editable`）随二进制与 `prompts/Toolcall Batch.md` 下发，默认启用并位于首条真实提问之前；可在设置页编辑正文、启停或单块重置（恢复默认即恢复随包内置正文），不可重命名或删除。工作区自定义用户块不会吞掉该内置资产，仅同名块可显式覆盖。
 - WebUI 中可拖动块左侧 6 点手柄调整顺序或在 System / User 区之间移动；`Restore Defaults` 仅重置编辑器草稿，点击 `Save` 后才写入磁盘生效。
 
 ### 2.2 `preferences/user-wrap.md` 与 `First User Query`

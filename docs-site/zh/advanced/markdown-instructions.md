@@ -10,7 +10,7 @@ JeikCode 将系统提示词、项目规则、用户偏好和永久记忆分层�
 - **工作区**：`<workspace>/.jeikcode/prompts/*.md`
 - **顺序与开关**：对应目录下的 `order.json`，记录模块顺序、启用状态、角色与首次提问配置。
 
-默认模块包括 `System Rules.md`、`Command Execution.md` 和 `Explore Strategy.md`。`Environment` 是内置只读运行时信息，不对应磁盘文件。
+默认模块包括 `System Rules.md`、`Command Execution.md` 和 `Explore Strategy.md`，以及内置用户区资产 `Toolcall Batch.md`（注入于首条真实用户提问之前）。`Environment` 是内置只读运行时信息，不对应磁盘文件。
 
 在 WebUI 的**系统设置 → 提示词**中，可以切换 Global / Workspace，直接编辑模块、拖拽排序、启停模块，并预览 `user-wrap` 与首次用户输入。
 

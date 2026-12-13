@@ -85,6 +85,13 @@ pub const DEFAULT_PROMPTS_ORDER_JSON: &str = r#"{
       "kind": "core_editable",
       "tag": "explore_strategy",
       "enabled": true
+    },
+    {
+      "id": "usr-1",
+      "label": "Toolcall Batch",
+      "role": "user",
+      "kind": "core_editable",
+      "enabled": true
     }
   ],
   "first_user_query": {
@@ -110,6 +117,11 @@ pub const BUNDLED_ASSETS: &[BundledFileEntry] = &[
         relative_path: "prompts/Explore Strategy.md",
         content: include_str!("../assets/prompts/Explore Strategy.md"),
         description: "代码库探索策略 (prompts/Explore Strategy.md)",
+    },
+    BundledFileEntry {
+        relative_path: "prompts/Toolcall Batch.md",
+        content: include_str!("../assets/prompts/Toolcall Batch.md"),
+        description: "批量工具调用策略 (prompts/Toolcall Batch.md)",
     },
     BundledFileEntry {
         relative_path: "prompts/order.json",
@@ -387,6 +399,7 @@ pub fn localized_asset_description(relative_path: &str, zh_fallback: &str) -> St
         "prompts/System Rules.md" => "Workflow and execution rules (prompts/System Rules.md)",
         "prompts/Command Execution.md" => "Command execution discipline (prompts/Command Execution.md)",
         "prompts/Explore Strategy.md" => "Codebase exploration strategy (prompts/Explore Strategy.md)",
+        "prompts/Toolcall Batch.md" => "Batched tool-call strategy (prompts/Toolcall Batch.md)",
         "prompts/order.json" => "Prompt block order manifest (prompts/order.json)",
         "config.toml" => "Shared settings (config.toml — your models and accounts stay)",
         "config_teachs.md" => "Config guide for agents (config_teachs.md)",
@@ -1474,6 +1487,12 @@ max_rounds = 230
                 "missing {n} in BUNDLED_ASSETS"
             );
         }
+        assert!(
+            BUNDLED_ASSETS
+                .iter()
+                .any(|e| e.relative_path == "prompts/Toolcall Batch.md"),
+            "builtin Toolcall Batch user asset must stay bundled"
+        );
         assert!(
             !BUNDLED_ASSETS
                 .iter()

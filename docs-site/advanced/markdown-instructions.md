@@ -10,7 +10,7 @@ System prompts are pure Markdown modules loaded from two scopes:
 - **Workspace**: `<workspace>/.jeikcode/prompts/*.md`
 - **Order and toggles**: `order.json` in each directory records module order, enabled state, role, and first-user-query behavior.
 
-Default modules include `System Rules.md`, `Command Execution.md`, and `Explore Strategy.md`. `Environment` is built-in read-only runtime information and has no file on disk.
+Default modules include `System Rules.md`, `Command Execution.md`, and `Explore Strategy.md`, plus the built-in user-area asset `Toolcall Batch.md` injected before the first real user message. `Environment` is built-in read-only runtime information and has no file on disk.
 
 In **System Settings → Prompts**, you can switch between Global and Workspace, edit modules, drag to reorder, enable or disable blocks, and preview `user-wrap` and the first user input.
 

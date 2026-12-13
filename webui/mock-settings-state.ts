@@ -265,6 +265,17 @@ When both built-in tools and terminal commands can achieve the goal, built-in to
 - 'Concurrency First': Batch-call multiple independent \`read\`, \`grep\`, and \`code_explore\` invocations concurrently.
 </explore_strategy>`;
 
+const DEFAULT_TOOLCALL_BATCH = `# Toolcall Batch
+
+Maximize the work completed per assistant round trip: batch tool calls whenever they are independent, and make their execution order explicit.
+
+- Issue independent calls together in a single turn instead of one call per turn: parallel reads, greps, symbol lookups, and directory listings should share one batch.
+- Keep dependent calls sequential: start a call only after the result it consumes is available, and never guess arguments that an earlier result already determines.
+- Order the batch deliberately from cheap/decisive to expensive/confirmatory, so later calls can be dropped as soon as an earlier result settles the question.
+- When a batch partially fails, continue with the independent calls that are still valid instead of replaying the entire batch; retry only the affected call.
+- Reserve serial execution for genuine data dependencies, destructive mutations, or steps whose target path or identifier is produced by a preceding call.
+`;
+
 const DEFAULT_USER_INPUT_WRAP_CONTENT = `{{input}}`;
 
 const DEFAULT_FIRST_USER_QUERY_CONTENT = `{{user_input_wrap}}
@@ -1076,7 +1087,22 @@ export class MockSettingsStore {
         source: 'global' as const,
         content: DEFAULT_USER_INPUT_WRAP_CONTENT,
       },
-      user_blocks: [] as MockPromptBlock[],
+      user_blocks: [
+        {
+          id: 'usr-1',
+          label: 'Toolcall Batch',
+          role: 'user' as const,
+          kind: 'core_editable' as const,
+          source: 'builtin' as const,
+          file_path: '~/.jeikcode/prompts/Toolcall Batch.md',
+          readonly: false,
+          deletable: false,
+          resettable: true,
+          enabled: true,
+          content: DEFAULT_TOOLCALL_BATCH,
+          default_content: DEFAULT_TOOLCALL_BATCH,
+        },
+      ] as MockPromptBlock[],
       first_user_query: {
         file_path: '',
         source: 'global' as const,
@@ -1209,7 +1235,7 @@ export class MockSettingsStore {
   }) {
     const scope = body.scope === 'global' ? 'global' : 'workspace';
     const dir = normDir(body.working_dir);
-    if ((body.user_blocks || []).some((b) => b.kind === 'core_editable')) {
+    if ((body.user_blocks || []).some((b) => b.kind === 'core_editable' && b.role !== 'user')) {
       return { ok: false, error: 'Built-in system blocks cannot be moved to User Prompt Area' };
     }
     const seenLabels = new Set<string>();

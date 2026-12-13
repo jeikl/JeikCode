@@ -8,7 +8,7 @@ Global root directory path: `~/.jeikcode/` (or `$JEIKCODE_HOME`).
 
 | Directory | Content Description | Reload Semantics |
 | :--- | :--- | :--- |
-| **`prompts/`** | Pure Markdown prompt blocks (`System Rules.md`, `Command Execution.md`, `Explore Strategy.md`, custom `<Label>.md`, and `order.json`) | **Automatic hot-reload** (Reloaded based on file mtime with WebUI active-tab sync) |
+| **`prompts/`** | Pure Markdown prompt blocks (`System Rules.md`, `Command Execution.md`, `Explore Strategy.md`, user-area `Toolcall Batch.md`, custom `<Label>.md`, and `order.json`) | **Automatic hot-reload** (Reloaded based on file mtime with WebUI active-tab sync) |
 | **`teaches/`** | System configuration guides and knowledge base documents | System built-in / host override |
 | **`thesaurus/`** | Bilingual code search thesaurus files (`*.txt`) | **Automatic hot-reload** (Reloaded on next code search) |
 | **`skills/`** | Global user skills directory (subdirectories containing `SKILL.md`) | Requires manual reload trigger (`jeikcode_config(action="reload")`) |

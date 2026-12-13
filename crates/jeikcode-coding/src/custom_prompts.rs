@@ -2,7 +2,7 @@
 //!
 //! 职责边界：
 //! - 锁定核心块 `Environment`（`block_1`）：完全由 Rust 代码内置运行时上下文直读拼装，不再写盘下发 `init.yaml`，亦不暴露文件路径；
-//! - 可编辑系统块（`System Rules`、`Command Execution`、`Explore Strategy`）与全部用户/自定义块：
+//! - 可编辑系统块（`System Rules`、`Command Execution`、`Explore Strategy`）、内置用户区资产（`Toolcall Batch`）与全部用户/自定义块：
 //!   统一以纯 `.md` 文件存储于 `~/.jeikcode/prompts/<块名>.md`（全局）与 `<workspace>/.jeikcode/prompts/<块名>.md`（工作区），
 //!   配合同目录下的 `order.json` 记录顺序、启用状态、角色（`system` / `user`）以及 `first_user_query` 配置；
 //! - 兼容低版本遗留资产：首次读取/加载目录时自动归档遗留 `init.yaml` -> `.legacy/init.yaml.bak`，并将自定义 `rules.yaml` 幂等渲染转换为
@@ -34,16 +34,68 @@ pub const BUILTIN_EXPLORE_ID: &str = "sys-4";
 pub const BUILTIN_EXPLORE_LABEL: &str = "Explore Strategy";
 pub const BUILTIN_EXPLORE_TAG: &str = "explore_strategy";
 
+/// 内置用户区资产 `Toolcall Batch`：默认落于首条真实用户消息之前，可编辑、启停与重置。
+pub const BUILTIN_TOOLCALL_BATCH_ID: &str = "usr-1";
+pub const BUILTIN_TOOLCALL_BATCH_LABEL: &str = "Toolcall Batch";
+
 pub const DEFAULT_SYSTEM_RULES_MD: &str = include_str!("../assets/prompts/System Rules.md");
 pub const DEFAULT_COMMAND_EXECUTION_MD: &str =
     include_str!("../assets/prompts/Command Execution.md");
 pub const DEFAULT_EXPLORE_STRATEGY_MD: &str = include_str!("../assets/prompts/Explore Strategy.md");
+pub const DEFAULT_TOOLCALL_BATCH_MD: &str = include_str!("../assets/prompts/Toolcall Batch.md");
+
+/// 内置提示词资产定义：`role` / `kind` / `tag` 与默认正文集中声明。
+/// 加载与保存统一以此为准，避免再从文件名或旧 `order.json` 猜测内置块角色（用户区资产不得被强制改回系统区）。
+struct BuiltinPromptDef {
+    id: &'static str,
+    label: &'static str,
+    role: &'static str,
+    kind: &'static str,
+    tag: Option<&'static str>,
+    content: &'static str,
+}
+
+const BUILTIN_PROMPT_DEFS: &[BuiltinPromptDef] = &[
+    BuiltinPromptDef {
+        id: BUILTIN_SYS_RULES_ID,
+        label: BUILTIN_SYS_RULES_LABEL,
+        role: "system",
+        kind: "core_editable",
+        tag: Some(BUILTIN_SYS_RULES_TAG),
+        content: DEFAULT_SYSTEM_RULES_MD,
+    },
+    BuiltinPromptDef {
+        id: BUILTIN_CMD_EXEC_ID,
+        label: BUILTIN_CMD_EXEC_LABEL,
+        role: "system",
+        kind: "core_editable",
+        tag: Some(BUILTIN_CMD_EXEC_TAG),
+        content: DEFAULT_COMMAND_EXECUTION_MD,
+    },
+    BuiltinPromptDef {
+        id: BUILTIN_EXPLORE_ID,
+        label: BUILTIN_EXPLORE_LABEL,
+        role: "system",
+        kind: "core_editable",
+        tag: Some(BUILTIN_EXPLORE_TAG),
+        content: DEFAULT_EXPLORE_STRATEGY_MD,
+    },
+    BuiltinPromptDef {
+        id: BUILTIN_TOOLCALL_BATCH_ID,
+        label: BUILTIN_TOOLCALL_BATCH_LABEL,
+        role: "user",
+        kind: "core_editable",
+        tag: None,
+        content: DEFAULT_TOOLCALL_BATCH_MD,
+    },
+];
 
 /// 首次启动下发至 `~/.jeikcode/prompts/` 的纯 Markdown 默认模板（已彻底移除 `init.yaml` 与 `rules.yaml`）。
 pub const PROMPT_SEEDS: &[(&str, &str)] = &[
     ("System Rules.md", DEFAULT_SYSTEM_RULES_MD),
     ("Command Execution.md", DEFAULT_COMMAND_EXECUTION_MD),
     ("Explore Strategy.md", DEFAULT_EXPLORE_STRATEGY_MD),
+    ("Toolcall Batch.md", DEFAULT_TOOLCALL_BATCH_MD),
 ];
 
 /// 内置只读锁定系统基线 `Environment`（`block_1`）：不再读取磁盘 `init.yaml`，移除 `- Git branch:` 检测。
@@ -467,55 +519,34 @@ pub fn default_order_json_string() -> String {
 }
 
 fn builtin_default_order_entries() -> Vec<PromptOrderEntry> {
-    vec![
-        PromptOrderEntry {
-            id: BUILTIN_SYS_RULES_ID.to_string(),
-            label: BUILTIN_SYS_RULES_LABEL.to_string(),
-            role: "system".to_string(),
-            kind: "core_editable".to_string(),
-            tag: Some(BUILTIN_SYS_RULES_TAG.to_string()),
+    BUILTIN_PROMPT_DEFS
+        .iter()
+        .map(|def| PromptOrderEntry {
+            id: def.id.to_string(),
+            label: def.label.to_string(),
+            role: def.role.to_string(),
+            kind: def.kind.to_string(),
+            tag: def.tag.map(ToOwned::to_owned),
             enabled: true,
-        },
-        PromptOrderEntry {
-            id: BUILTIN_CMD_EXEC_ID.to_string(),
-            label: BUILTIN_CMD_EXEC_LABEL.to_string(),
-            role: "system".to_string(),
-            kind: "core_editable".to_string(),
-            tag: Some(BUILTIN_CMD_EXEC_TAG.to_string()),
-            enabled: true,
-        },
-        PromptOrderEntry {
-            id: BUILTIN_EXPLORE_ID.to_string(),
-            label: BUILTIN_EXPLORE_LABEL.to_string(),
-            role: "system".to_string(),
-            kind: "core_editable".to_string(),
-            tag: Some(BUILTIN_EXPLORE_TAG.to_string()),
-            enabled: true,
-        },
-    ]
+        })
+        .collect()
+}
+
+fn builtin_def_for(id: &str, label: &str) -> Option<&'static BuiltinPromptDef> {
+    BUILTIN_PROMPT_DEFS
+        .iter()
+        .find(|def| def.id == id || def.label == label)
 }
 
 fn builtin_default_content_for(id: &str, label: &str) -> Option<&'static str> {
-    match id {
-        BUILTIN_SYS_RULES_ID => Some(DEFAULT_SYSTEM_RULES_MD),
-        BUILTIN_CMD_EXEC_ID => Some(DEFAULT_COMMAND_EXECUTION_MD),
-        BUILTIN_EXPLORE_ID => Some(DEFAULT_EXPLORE_STRATEGY_MD),
-        _ => match label {
-            BUILTIN_SYS_RULES_LABEL => Some(DEFAULT_SYSTEM_RULES_MD),
-            BUILTIN_CMD_EXEC_LABEL => Some(DEFAULT_COMMAND_EXECUTION_MD),
-            BUILTIN_EXPLORE_LABEL => Some(DEFAULT_EXPLORE_STRATEGY_MD),
-            _ => None,
-        },
-    }
+    builtin_def_for(id, label).map(|def| def.content)
 }
 
 fn builtin_tag_for(id: &str) -> Option<&'static str> {
-    match id {
-        BUILTIN_SYS_RULES_ID => Some(BUILTIN_SYS_RULES_TAG),
-        BUILTIN_CMD_EXEC_ID => Some(BUILTIN_CMD_EXEC_TAG),
-        BUILTIN_EXPLORE_ID => Some(BUILTIN_EXPLORE_TAG),
-        _ => None,
-    }
+    BUILTIN_PROMPT_DEFS
+        .iter()
+        .find(|def| def.id == id)
+        .and_then(|def| def.tag)
 }
 
 fn render_legacy_rules_yaml(cfg: &LegacyRulesYaml) -> String {
@@ -830,14 +861,20 @@ fn load_prompts_dir_uncached(prompts_dir: &Path, is_global: bool) -> LoadedPromp
                 continue;
             }
             item.label = sanitize_prompt_name_for_migration(&item.label, &item.id);
-            let is_builtin =
-                is_global && builtin_default_content_for(&item.id, &item.label).is_some();
-            if is_builtin {
-                item.kind = "core_editable".to_string();
-                item.role = "system".to_string();
-                if item.tag.is_none() {
-                    item.tag = builtin_tag_for(&item.id).map(ToOwned::to_owned);
-                }
+            let builtin_def = if is_global {
+                builtin_def_for(&item.id, &item.label)
+            } else {
+                None
+            };
+            if let Some(def) = builtin_def {
+                // 内置资产的角色/形态由定义表裁决，旧 `order.json` 里被写成系统区的记录也会被纠正。
+                item.kind = def.kind.to_string();
+                item.role = def.role.to_string();
+                item.tag = if def.role == "user" {
+                    None
+                } else {
+                    item.tag.clone().or_else(|| def.tag.map(ToOwned::to_owned))
+                };
             } else {
                 item.kind = "custom".to_string();
                 if item.role != "user" {
@@ -849,12 +886,8 @@ fn load_prompts_dir_uncached(prompts_dir: &Path, is_global: bool) -> LoadedPromp
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(&item.label))
                 .map(|(_, v)| v.clone());
-            let resolved_body = match file_body {
-                Some(b) => Some(b),
-                None if is_builtin => builtin_default_content_for(&item.id, &item.label)
-                    .map(|s| strip_utf8_bom(s).to_string()),
-                None => None,
-            };
+            let resolved_body = file_body
+                .or_else(|| builtin_def.map(|def| strip_utf8_bom(def.content).to_string()));
             let Some(body) = resolved_body else {
                 continue;
             };
@@ -1014,6 +1047,10 @@ fn embedded_default_prompts_dir() -> LoadedPromptsDir {
     contents.insert(
         BUILTIN_EXPLORE_ID.to_string(),
         DEFAULT_EXPLORE_STRATEGY_MD.to_string(),
+    );
+    contents.insert(
+        BUILTIN_TOOLCALL_BATCH_ID.to_string(),
+        DEFAULT_TOOLCALL_BATCH_MD.to_string(),
     );
     LoadedPromptsDir {
         order: PromptsOrderFile {
@@ -1230,39 +1267,87 @@ fn format_user_prompt_block(label: &str, raw: &str) -> String {
     format!("<user_prompt name=\"{escaped}\">\n{trimmed}\n</user_prompt>")
 }
 
-/// 解析当前会话生效的自定义 `Role::User` 合成提示词块：工作区有定义则完全覆盖全局，否则回退全局。
+/// 解析当前会话生效的自定义 `Role::User` 合成提示词块。
+///
+/// - 全局内置用户资产（`Toolcall Batch` 等）始终参与注入，工作区自定义用户块不得静默吞掉产品默认；
+///   若工作区显式定义了同名块，则以工作区块为准。
+/// - 自定义用户块沿用原有作用域语义：工作区有定义则完全覆盖全局，否则回退全局。
 pub fn assemble_custom_user_blocks(working_dir: Option<&Path>) -> Vec<String> {
-    if let Some(ws) = load_active_workspace_prompts(working_dir) {
-        let has_ws_user = ws.order.blocks.iter().any(|b| b.role == "user");
-        if has_ws_user {
-            return ws
-                .order
-                .blocks
-                .iter()
-                .filter(|b| b.enabled && b.role == "user")
-                .filter_map(|b| {
-                    ws.contents
-                        .get(&b.id)
-                        .map(|raw| format_user_prompt_block(&b.label, raw))
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
+    let global = load_active_global_prompts();
+    let ws = load_active_workspace_prompts(working_dir);
+    let ws_user_entries: Vec<&PromptOrderEntry> = ws
+        .as_ref()
+        .map(|w| w.order.blocks.iter().filter(|b| b.role == "user").collect())
+        .unwrap_or_default();
+
+    let mut out: Vec<String> = Vec::new();
+    let mut emitted: HashSet<String> = HashSet::new();
+
+    // 1) 全局内置用户资产（工作区同名块可显式覆盖）
+    for entry in global.order.blocks.iter().filter(|b| b.role == "user") {
+        let Some(def) = builtin_def_for(&entry.id, &entry.label) else {
+            continue;
+        };
+        if def.role != "user" || !entry.enabled {
+            continue;
+        }
+        if ws_user_entries
+            .iter()
+            .any(|w| w.label.eq_ignore_ascii_case(&entry.label))
+        {
+            continue;
+        }
+        if let Some(raw) = global.contents.get(&entry.id) {
+            let block = format_user_prompt_block(&entry.label, raw);
+            if !block.is_empty() {
+                emitted.insert(entry.label.to_ascii_lowercase());
+                out.push(block);
+            }
         }
     }
-    let global = load_active_global_prompts();
-    global
-        .order
-        .blocks
-        .iter()
-        .filter(|b| b.enabled && b.role == "user")
-        .filter_map(|b| {
-            global
-                .contents
-                .get(&b.id)
-                .map(|raw| format_user_prompt_block(&b.label, raw))
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
+
+    // 2) 自定义用户块：工作区有定义则覆盖全局，否则回退全局
+    let use_ws_custom = !ws_user_entries.is_empty();
+    if let Some(ws) = ws.as_ref().filter(|_| use_ws_custom) {
+        for entry in ws
+            .order
+            .blocks
+            .iter()
+            .filter(|b| b.role == "user" && b.enabled)
+        {
+            if !emitted.insert(entry.label.to_ascii_lowercase()) {
+                continue;
+            }
+            if let Some(raw) = ws.contents.get(&entry.id) {
+                let block = format_user_prompt_block(&entry.label, raw);
+                if !block.is_empty() {
+                    out.push(block);
+                }
+            }
+        }
+    } else {
+        for entry in global
+            .order
+            .blocks
+            .iter()
+            .filter(|b| b.role == "user" && b.enabled)
+        {
+            if builtin_def_for(&entry.id, &entry.label).is_some() {
+                continue;
+            }
+            if !emitted.insert(entry.label.to_ascii_lowercase()) {
+                continue;
+            }
+            if let Some(raw) = global.contents.get(&entry.id) {
+                let block = format_user_prompt_block(&entry.label, raw);
+                if !block.is_empty() {
+                    out.push(block);
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// 解析当前生效的 `First User Query` 模板（工作区配置优先于全局配置）。
@@ -1656,24 +1741,30 @@ pub fn save_prompts_config_in(
             return Err(format!("Duplicate prompt block name: '{label}'"));
         }
         let filename = format!("{label}.md");
-        let is_core =
-            scope_norm == "global" && builtin_default_content_for(&b.id, &label).is_some();
-        let role = if is_core {
-            "system"
-        } else if b.role == "user" {
-            "user"
+        let builtin_def = if scope_norm == "global" {
+            builtin_def_for(&b.id, &label)
         } else {
-            "system"
+            None
+        };
+        let is_core = builtin_def.is_some();
+        // 内置资产的角色由定义表裁决，旧客户端把用户区资产传成 system 也会被纠正。
+        let role = match builtin_def {
+            Some(def) => def.role,
+            None if b.role == "user" => "user",
+            None => "system",
         };
         order_entries.push(PromptOrderEntry {
             id: b.id.clone(),
             label,
             role: role.to_string(),
             kind: if is_core { "core_editable" } else { "custom" }.to_string(),
-            tag: b
-                .tag
-                .clone()
-                .or_else(|| builtin_tag_for(&b.id).map(ToOwned::to_owned)),
+            tag: if role == "user" {
+                None
+            } else {
+                b.tag
+                    .clone()
+                    .or_else(|| builtin_tag_for(&b.id).map(ToOwned::to_owned))
+            },
             enabled: b.enabled,
         });
         target_files.insert(filename.clone());
@@ -2039,6 +2130,7 @@ mod tests {
                 "System Rules.md",
                 "Command Execution.md",
                 "Explore Strategy.md",
+                "Toolcall Batch.md",
             ]
         );
         for (name, body) in PROMPT_SEEDS {
@@ -2052,6 +2144,129 @@ mod tests {
         assert!(DEFAULT_EXPLORE_STRATEGY_MD
             .trim()
             .starts_with("<explore_strategy>"));
+        // 用户区资产由运行时自动包裹 `<user_prompt>`，正文不得自带外壳以免双重包裹。
+        assert!(!DEFAULT_TOOLCALL_BATCH_MD.contains("<user_prompt"));
+    }
+
+    #[test]
+    #[serial_test::serial(jeikcode_home)]
+    fn builtin_toolcall_batch_is_seeded_injected_and_resettable() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        invalidate_cache_for_test();
+
+        seed_prompts_into(&home.path().join("prompts"));
+        let seeded = home.path().join("prompts/Toolcall Batch.md");
+        assert_eq!(
+            std::fs::read_to_string(&seeded).unwrap(),
+            DEFAULT_TOOLCALL_BATCH_MD
+        );
+
+        let cfg = load_prompts_config_in(home.path(), "global", None, false).unwrap();
+        let block = cfg
+            .user_blocks
+            .iter()
+            .find(|b| b.label == BUILTIN_TOOLCALL_BATCH_LABEL)
+            .expect("builtin Toolcall Batch block should exist");
+        assert_eq!(block.id, BUILTIN_TOOLCALL_BATCH_ID);
+        assert_eq!(block.role, "user");
+        assert_eq!(block.kind, "core_editable");
+        assert_eq!(block.source, "builtin");
+        assert!(!block.deletable);
+        assert_eq!(block.resettable, Some(true));
+        assert_eq!(
+            block.default_content.as_deref(),
+            Some(DEFAULT_TOOLCALL_BATCH_MD)
+        );
+        assert!(block.enabled);
+
+        // 默认注入位置：首条真实用户消息之前（合成 user 块序列的第一项）。
+        let injected = assemble_custom_user_blocks(None);
+        assert!(injected
+            .first()
+            .is_some_and(|b| b.starts_with("<user_prompt name=\"Toolcall Batch\">")));
+
+        // 老用户升级路径：旧 order.json 缺少该内置块时，加载期自动补齐并回落到内置正文。
+        std::fs::write(
+            home.path().join("prompts/order.json"),
+            r#"{
+  "version": 1,
+  "blocks": [
+    { "id": "sys-2", "label": "System Rules", "role": "system", "kind": "core_editable", "tag": "system_rules", "enabled": true },
+    { "id": "sys-3", "label": "Command Execution", "role": "system", "kind": "core_editable", "tag": "command_execution", "enabled": true },
+    { "id": "sys-4", "label": "Explore Strategy", "role": "system", "kind": "core_editable", "tag": "explore_strategy", "enabled": true }
+  ],
+  "first_user_query": { "prefix": "", "suffix": "" }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::remove_file(&seeded).unwrap();
+        invalidate_cache_for_test();
+        let legacy_cfg = load_prompts_config_in(home.path(), "global", None, false).unwrap();
+        let legacy_block = legacy_cfg
+            .user_blocks
+            .iter()
+            .find(|b| b.label == BUILTIN_TOOLCALL_BATCH_LABEL)
+            .expect("legacy order.json should be back-filled with the builtin user block");
+        assert_eq!(legacy_block.role, "user");
+        assert_eq!(
+            legacy_block.content.trim(),
+            DEFAULT_TOOLCALL_BATCH_MD.trim(),
+            "missing .md must fall back to bundled content"
+        );
+
+        // 编辑/禁用持久化后，仍保留内置可重置语义，且禁用后不再注入。
+        let mut edited = legacy_cfg.user_blocks.clone();
+        let target = edited
+            .iter_mut()
+            .find(|b| b.label == BUILTIN_TOOLCALL_BATCH_LABEL)
+            .unwrap();
+        target.content = "Custom batching note".to_string();
+        target.enabled = false;
+        save_prompts_config_in(
+            home.path(),
+            SavePromptsConfigRequest {
+                scope: "global".to_string(),
+                working_dir: None,
+                system_blocks: legacy_cfg.system_blocks,
+                user_input_wrap: None,
+                user_blocks: edited,
+                first_user_query: None,
+            },
+        )
+        .unwrap();
+        let reloaded = load_prompts_config_in(home.path(), "global", None, false).unwrap();
+        let reloaded_block = reloaded
+            .user_blocks
+            .iter()
+            .find(|b| b.label == BUILTIN_TOOLCALL_BATCH_LABEL)
+            .unwrap();
+        assert_eq!(reloaded_block.content.trim(), "Custom batching note");
+        assert!(!reloaded_block.enabled);
+        assert_eq!(
+            reloaded_block.default_content.as_deref(),
+            Some(DEFAULT_TOOLCALL_BATCH_MD)
+        );
+
+        // 全局“恢复默认”（defaults=1）必须回到随包内置正文，而非空模板。
+        let defaults = load_prompts_config_in(home.path(), "global", None, true).unwrap();
+        let default_block = defaults
+            .user_blocks
+            .iter()
+            .find(|b| b.label == BUILTIN_TOOLCALL_BATCH_LABEL)
+            .expect("defaults=1 must include the builtin Toolcall Batch block");
+        assert_eq!(default_block.content, DEFAULT_TOOLCALL_BATCH_MD);
+        assert_eq!(
+            default_block.default_content.as_deref(),
+            Some(DEFAULT_TOOLCALL_BATCH_MD)
+        );
+        assert!(default_block.enabled);
+        assert!(!assemble_custom_user_blocks(None)
+            .iter()
+            .any(|b| b.contains("Custom batching note")));
+
+        invalidate_cache_for_test();
     }
 
     #[test]
@@ -2183,8 +2398,9 @@ mod tests {
         assert_eq!(fq.suffix, "\nFOOTER");
 
         let user_blocks = assemble_custom_user_blocks(Some(ws.path()));
-        assert_eq!(user_blocks.len(), 1);
-        assert!(user_blocks[0].contains("Global custom note"));
+        assert_eq!(user_blocks.len(), 2);
+        assert!(user_blocks[0].contains("name=\"Toolcall Batch\""));
+        assert!(user_blocks[1].contains("Global custom note"));
 
         // 2. 工作区覆盖 User block 后不再回退全局 User block
         save_prompts_config_in(
@@ -2214,9 +2430,11 @@ mod tests {
         )
         .unwrap();
         let ws_blocks = assemble_custom_user_blocks(Some(ws.path()));
-        assert_eq!(ws_blocks.len(), 1);
-        assert!(ws_blocks[0].contains("Workspace override"));
-        assert!(!ws_blocks[0].contains("Global custom note"));
+        // 内置用户资产不被工作区自定义块吞掉；全局自定义块仍按原语义被工作区覆盖。
+        assert_eq!(ws_blocks.len(), 2);
+        assert!(ws_blocks[0].contains("name=\"Toolcall Batch\""));
+        assert!(ws_blocks[1].contains("Workspace override"));
+        assert!(!ws_blocks.iter().any(|b| b.contains("Global custom note")));
 
         // 3. 验证中文文件名不产生 ID 碰撞、保留设备名被拒、且保存工作区时不写多余 user-wrap.md 占位
         assert!(validate_prompt_name("CON").is_err());

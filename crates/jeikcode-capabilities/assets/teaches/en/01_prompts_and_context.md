@@ -20,7 +20,7 @@
 | `50` | `<memory>` (`synthetic`) | Global `~/.jeikcode/preferences/memory.md`<br>Workspace `<workspace>/.jeikcode/preferences/memory.md` (**merged**) | Read at session start |
 | `55` | `<user_preferences>` (`synthetic`) | Global `~/.jeikcode/preferences/{AGENTS.md,JEIKCODE.md}` | Read by mtime per turn |
 | `60` | `<project_instructions>` (`synthetic`) | Workspace `<workspace>/AGENTS.md`, etc. & knowledge packs | Read by mtime per turn |
-| `70` | `<user_prompt name="<Label>">` (`synthetic`) | Global `~/.jeikcode/prompts/<Label>.md`<br>Workspace `<workspace>/.jeikcode/prompts/<Label>.md` (**workspace overrides global**) | Dynamic Hot-Reload by mtime |
+| `70` | `<user_prompt name="<Label>">` (`synthetic`) | Global `~/.jeikcode/prompts/<Label>.md`<br>Workspace `<workspace>/.jeikcode/prompts/<Label>.md` (**workspace overrides global**)<br>Built-in default: `Toolcall Batch.md` (pinned before the first real user turn) | Dynamic Hot-Reload by mtime |
 | `80+` | User input wrapping & first-turn context | `preferences/user-wrap.md` applies on every turn; `order.json` `first_user_query` applies on the first turn of a session (both prefer workspace config and fall back to global `~/.jeikcode/`) | Dynamic Hot-Reload by mtime |
 
 ---
@@ -59,6 +59,7 @@ To add or reorder blocks, write the body to `prompts/<Label>.md` and register or
 ```
 
 - `label` maps to `<Label>.md` (valid path characters only, excluding `.`, `..`, `\ / : * ? " < > |`, and control chars); setting `tag` on `role="system"` wraps with `<tag>...</tag>` when absent, and `role="user"` wraps with `<user_prompt name="<Label>">` at runtime.
+- The built-in user-area asset `Toolcall Batch` (`usr-1`, `kind=core_editable`) ships with the binary and `prompts/Toolcall Batch.md`; it is enabled by default and sits before the first real user turn. The settings pane can edit its body, toggle it, or reset that single block (reset restores the bundled default), while rename and delete stay disabled. Workspace custom user blocks never swallow this built-in asset; only a same-label block explicitly overrides it.
 - In WebUI, drag the 6-dot handle to reorder blocks or move custom blocks between System and User areas; `Restore Defaults` resets the editor draft without applying changes until `Save` is clicked.
 
 ### 2.2 `preferences/user-wrap.md` & `First User Query`
