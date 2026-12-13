@@ -670,7 +670,9 @@ mod tests {
             progress: ProgressSink::noop(),
             requester: None,
         };
-        let res1 = tool.execute(r#"{"action":"reload"}"#, &ctx).await;
+        let res1 = tool
+            .execute(r#"{"action":"reload","lang":"en"}"#, &ctx)
+            .await;
         assert!(!res1.is_error);
         assert!(res1.content.contains("Configuration reload requested"));
         assert!(pending_config_reload());
@@ -678,7 +680,9 @@ mod tests {
         assert!(take_pending_mcp_cache_reload());
         assert!(!pending_config_reload());
 
-        let res2 = tool.execute(r#"{"actions":"reload"}"#, &ctx).await;
+        let res2 = tool
+            .execute(r#"{"actions":"reload","lang":"en"}"#, &ctx)
+            .await;
         assert!(!res2.is_error);
         assert!(res2.content.contains("Configuration reload requested"));
         assert!(take_pending_live_reload());
