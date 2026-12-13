@@ -1387,7 +1387,7 @@ enum CallPlan {
         terminate_turn: bool,
         priority: i32,
     },
-    /// Run this tool in Phase ②. `parallel_safe`, `priority`, and `continue_on_error`
+    /// Run this tool in Phase ②. `parallel_safe`, `priority`, and `require_prior_success`
     /// are captured at classification time.
     Execute {
         tool: std::sync::Arc<dyn crate::tool::Tool>,
@@ -1398,9 +1398,9 @@ enum CallPlan {
         /// Captured from `Tool::execution_priority()` at classification time; Phase ②
         /// groups equal priorities into waves and runs higher numbers first.
         priority: i32,
-        /// Captured from `Tool::continue_on_error()` at classification time; Phase ②
-        /// skips lower-priority waves on earlier wave failure unless `true`.
-        continue_on_error: bool,
+        /// Captured from `Tool::require_prior_success()` at classification time; Phase ②
+        /// skips this call on earlier wave failure only when `true`.
+        require_prior_success: bool,
     },
     /// Same-key sibling of an earlier `Execute` in this batch. Phase ② skips it;
     /// Phase ③ clones the leader's result onto this call_id so every model-emitted
@@ -1448,14 +1448,19 @@ fn coalesce_same_key_executes(plans: &mut [CallPlan]) {
             tool,
             call,
             priority,
-            continue_on_error,
+            require_prior_success,
             ..
         } = plan
         {
             if let Some(key) = tool.coalesce_group_key(&call.arguments) {
                 if !key.is_empty() {
                     groups
-                        .entry((tool.name().to_string(), *priority, *continue_on_error, key))
+                        .entry((
+                            tool.name().to_string(),
+                            *priority,
+                            *require_prior_success,
+                            key,
+                        ))
                         .or_default()
                         .push(i);
                 }
@@ -6780,7 +6785,7 @@ impl RunningAgent {
                             // incremental update, which happened as calls ran in order.
                             let parallel_safe = tool.parallel_safe(&call.arguments);
                             let priority = tool.execution_priority(&call.arguments);
-                            let continue_on_error = tool.continue_on_error(&call.arguments);
+                            let require_prior_success = tool.require_prior_success(&call.arguments);
                             result_ids.insert(call.id.clone());
                             seen_calls.insert(dedup_key);
                             plans.push(CallPlan::Execute {
@@ -6788,7 +6793,7 @@ impl RunningAgent {
                                 call,
                                 parallel_safe,
                                 priority,
-                                continue_on_error,
+                                require_prior_success,
                             });
                         }
                     }
@@ -6890,13 +6895,13 @@ impl RunningAgent {
                         tool,
                         call,
                         parallel_safe,
-                        continue_on_error,
+                        require_prior_success,
                         ..
                     } = &plans[idx]
                     else {
                         continue;
                     };
-                    if prior_wave_failed && !*continue_on_error {
+                    if prior_wave_failed && *require_prior_success {
                         // 补齐与正常执行路径一致的生命周期事件，否则 daemon 的
                         // live_tools 查不到名字、只能兜底为 "tool"，前端渲染出空卡片。
                         // 顺序与 Phase ② 一致：Started → Finished → (Phase ③) ToolResult。
@@ -6912,10 +6917,10 @@ impl RunningAgent {
                                     triggered_skip_source = Some((*failed_idx, short_tag.clone()));
                                 }
                                 format!(
-                                    "skipped: higher-priority call `{short_tag}` ({failed_name}) failed (set continue_on_error=true to run regardless)"
+                                    "skipped: higher-priority call `{short_tag}` ({failed_name}) failed (require_prior_success=true)"
                                 )
                             }
-                            None => "skipped: a higher-priority tool call in this batch failed (set continue_on_error=true to run regardless)".to_string(),
+                            None => "skipped: a higher-priority tool call in this batch failed (require_prior_success=true)".to_string(),
                         };
                         results[idx] = Some(ExecutedCallResult {
                             result: ToolResult {

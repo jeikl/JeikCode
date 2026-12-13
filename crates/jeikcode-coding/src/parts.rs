@@ -3501,9 +3501,9 @@ mod tests {
         assert!(defs.contains(&"grep"), "explore subagent must have grep");
         assert!(defs.contains(&"glob"), "explore subagent must have glob");
 
-        // Mounted tools carry the REAL streamlined schema (glob 5 params, grep 9 params incl. priority, without continue_on_error):
+        // Mounted tools carry the REAL streamlined schema (glob 5 params, grep 9 params incl. priority, without require_prior_success):
         // `include_ignored` reaches subagents, while removed `include_sensitive`,
-        // `include_logs`, and read-only `continue_on_error` stay absent from the advertised schema.
+        // `include_logs`, and read-only `require_prior_success` stay absent from the advertised schema.
         for name in ["grep", "glob"] {
             let def = explore_defs
                 .iter()
@@ -3523,8 +3523,8 @@ mod tests {
                 "{name} schema must not expose merged include_logs"
             );
             assert!(
-                props.get("continue_on_error").is_none(),
-                "{name} schema must not expose continue_on_error"
+                props.get("require_prior_success").is_none(),
+                "{name} schema must not expose require_prior_success"
             );
             let expected_len = if name == "grep" { 9 } else { 5 };
             assert_eq!(

@@ -2165,8 +2165,8 @@ impl Tool for TodoTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, args: &str) -> bool {
-        super::parse_continue_on_error(args)
+    fn require_prior_success(&self, args: &str) -> bool {
+        super::parse_require_prior_success(args)
     }
     fn coalesce_group_key(&self, args: &str) -> Option<String> {
         let v = serde_json::from_str::<serde_json::Value>(args).ok()?;
@@ -2242,7 +2242,7 @@ impl Tool for TodoTool {
                     "description": "Clear the entire checklist. Use only when the user explicitly asks to clear all tasks."
                 },
                 "priority": super::priority_schema_property(),
-                "continue_on_error": super::continue_on_error_schema_property()
+                "require_prior_success": super::require_prior_success_schema_property()
             }
         })
     }
@@ -2305,7 +2305,7 @@ impl Tool for TodoTool {
         // `list=true` and `action=list` stay accepted for legacy transcripts.
         let is_query_list = v.as_object().is_some_and(|o| {
             o.keys()
-                .all(|k| matches!(k.as_str(), "priority" | "continue_on_error"))
+                .all(|k| matches!(k.as_str(), "priority" | "require_prior_success"))
         }) || v.get("list").is_some()
             || v.get("action").and_then(|a| a.as_str()) == Some("list")
             || matches!(
@@ -4056,7 +4056,13 @@ mod tests {
         roots.sort_unstable();
         assert_eq!(
             roots,
-            vec!["clear", "continue_on_error", "plan", "priority", "update"]
+            vec![
+                "clear",
+                "plan",
+                "priority",
+                "require_prior_success",
+                "update"
+            ]
         );
 
         let plan_items = s["properties"]["plan"]["items"]["properties"]
@@ -5082,11 +5088,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn todo_query_accepts_priority_and_continue_on_error_only() {
+    async fn todo_query_accepts_priority_and_require_prior_success_only() {
         let t = TodoTool::new();
-        let args = r#"{"priority":-1,"continue_on_error":true}"#;
+        let args = r#"{"priority":-1,"require_prior_success":true}"#;
         assert_eq!(t.execution_priority(args), -1);
-        assert!(t.continue_on_error(args));
+        assert!(t.require_prior_success(args));
 
         let r = t.execute(args, &ctx()).await;
         assert!(!r.is_error, "{}", r.content);

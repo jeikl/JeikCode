@@ -855,7 +855,7 @@ async fn fast_call_finishes_before_the_slow_sibling_result() {
     );
 }
 
-/// Probe tool driven by JSON args: `priority`, `continue_on_error`, `fail`, `ro`, `delay_ms`.
+/// Probe tool driven by JSON args: `priority`, `require_prior_success`, `fail`, `ro`, `delay_ms`.
 struct PriorityProbeTool {
     name: &'static str,
     log: Arc<std::sync::Mutex<Vec<String>>>,
@@ -887,10 +887,10 @@ impl Tool for PriorityProbeTool {
             .map(|n| n as i32)
             .unwrap_or(0)
     }
-    fn continue_on_error(&self, args: &str) -> bool {
+    fn require_prior_success(&self, args: &str) -> bool {
         serde_json::from_str::<serde_json::Value>(args)
             .ok()
-            .and_then(|v| v.get("continue_on_error").and_then(|b| b.as_bool()))
+            .and_then(|v| v.get("require_prior_success").and_then(|b| b.as_bool()))
             .unwrap_or(false)
     }
     async fn execute(&self, args: &str, _c: &ToolContext) -> ToolResult {
@@ -1007,7 +1007,7 @@ async fn priority_waves_run_high_to_low_and_preserve_emission_order() {
 }
 
 #[tokio::test]
-async fn higher_wave_failure_respects_continue_on_error_flag() {
+async fn higher_wave_failure_respects_require_prior_success_flag() {
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let inflight = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -1023,17 +1023,13 @@ async fn higher_wave_failure_respects_continue_on_error_flag() {
     let provider = Arc::new(MockProvider::new(vec![
         vec![
             StreamEvent::ToolCall(tc_args("1", "hi_fail", r#"{"priority":10,"fail":true}"#)),
-            StreamEvent::ToolCall(tc_args("2", "lo_skip", r#"{"priority":5}"#)),
             StreamEvent::ToolCall(tc_args(
-                "3",
-                "lo_keep",
-                r#"{"priority":5,"continue_on_error":true}"#,
+                "2",
+                "lo_skip",
+                r#"{"priority":5,"require_prior_success":true}"#,
             )),
-            StreamEvent::ToolCall(tc_args(
-                "4",
-                "lowest_after_skip",
-                r#"{"priority":1,"continue_on_error":true}"#,
-            )),
+            StreamEvent::ToolCall(tc_args("3", "lo_keep", r#"{"priority":5}"#)),
+            StreamEvent::ToolCall(tc_args("4", "lowest_after_skip", r#"{"priority":1}"#)),
             StreamEvent::Done { truncated: false },
         ],
         vec![
@@ -1127,7 +1123,7 @@ async fn wave_failure_without_any_skipped_downstream_leaves_error_output_clean()
             StreamEvent::ToolCall(tc_args(
                 "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_2",
                 "lo_keep",
-                r#"{"priority":5,"continue_on_error":true}"#,
+                r#"{"priority":5}"#,
             )),
             StreamEvent::Done { truncated: false },
         ],
@@ -1189,7 +1185,7 @@ async fn long_call_id_uses_short_unique_paired_tail_on_wave_skip() {
             StreamEvent::ToolCall(tc_args(
                 "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_2",
                 "lo_skip",
-                r#"{"priority":5}"#,
+                r#"{"priority":5,"require_prior_success":true}"#,
             )),
             StreamEvent::Done { truncated: false },
         ],
@@ -1245,9 +1241,9 @@ async fn structured_exit_status_failure_gates_lower_waves() {
             peak: peak.clone(),
         }));
     }
-    // hi_exit(非零退出) 在最高波：它的结构化失败门控其后所有波；
-    // hi_signal(信号形态) 设 continue_on_error=true 才能在 hi_exit 失败后仍执行，
-    // 以证明信号形态同样被调度层计为失败（其结果 is_error=false）。
+    // hi_exit(非零退出) 在最高波：它的结构化失败门控显式声明 require_prior_success=true 的低波节点；
+    // hi_signal(信号形态) 未设该标记，因此在 hi_exit 失败后仍正常执行，
+    // 其结果同样计入失败并跳过 lo_skip（is_error=false）。
     let provider = Arc::new(MockProvider::new(vec![
         vec![
             StreamEvent::ToolCall(tc_args(
@@ -1258,14 +1254,14 @@ async fn structured_exit_status_failure_gates_lower_waves() {
             StreamEvent::ToolCall(tc_args(
                 "1",
                 "hi_signal",
-                r#"{"priority":10,"exit_status":null,"continue_on_error":true}"#,
+                r#"{"priority":10,"exit_status":null}"#,
             )),
-            StreamEvent::ToolCall(tc_args("3", "lo_skip", r#"{"priority":5}"#)),
             StreamEvent::ToolCall(tc_args(
-                "4",
-                "lo_keep",
-                r#"{"priority":5,"continue_on_error":true}"#,
+                "3",
+                "lo_skip",
+                r#"{"priority":5,"require_prior_success":true}"#,
             )),
+            StreamEvent::ToolCall(tc_args("4", "lo_keep", r#"{"priority":5}"#)),
             StreamEvent::Done { truncated: false },
         ],
         vec![
@@ -1376,7 +1372,7 @@ async fn structured_zero_exit_status_does_not_gate_lower_waves() {
 }
 
 #[tokio::test]
-async fn higher_wave_middleware_deny_skips_lower_unless_continue_on_error() {
+async fn higher_wave_middleware_deny_skips_lower_when_require_prior_success() {
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let inflight = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -1423,12 +1419,12 @@ async fn higher_wave_middleware_deny_skips_lower_unless_continue_on_error() {
     let provider = Arc::new(MockProvider::new(vec![
         vec![
             StreamEvent::ToolCall(tc("1", "prio_risky")),
-            StreamEvent::ToolCall(tc_args("2", "lo_skip", r#"{"priority":1}"#)),
             StreamEvent::ToolCall(tc_args(
-                "3",
-                "lo_keep",
-                r#"{"priority":1,"continue_on_error":true}"#,
+                "2",
+                "lo_skip",
+                r#"{"priority":1,"require_prior_success":true}"#,
             )),
+            StreamEvent::ToolCall(tc_args("3", "lo_keep", r#"{"priority":1}"#)),
             StreamEvent::Done { truncated: false },
         ],
         vec![
@@ -1496,10 +1492,10 @@ impl Tool for PriorityCoalesceProbe {
             .map(|n| n as i32)
             .unwrap_or(0)
     }
-    fn continue_on_error(&self, args: &str) -> bool {
+    fn require_prior_success(&self, args: &str) -> bool {
         serde_json::from_str::<serde_json::Value>(args)
             .ok()
-            .and_then(|v| v.get("continue_on_error").and_then(|b| b.as_bool()))
+            .and_then(|v| v.get("require_prior_success").and_then(|b| b.as_bool()))
             .unwrap_or(false)
     }
     fn coalesce_group_key(&self, args: &str) -> Option<String> {
@@ -1532,7 +1528,7 @@ impl Tool for PriorityCoalesceProbe {
 }
 
 #[tokio::test]
-async fn coalescing_respects_priority_and_continue_on_error_boundaries() {
+async fn coalescing_respects_priority_and_require_prior_success_boundaries() {
     let executes = Arc::new(AtomicUsize::new(0));
     let mut reg = ToolRegistry::new();
     reg.register(Arc::new(PriorityCoalesceProbe {
@@ -1558,7 +1554,7 @@ async fn coalescing_respects_priority_and_continue_on_error_boundaries() {
             StreamEvent::ToolCall(tc_args(
                 "4",
                 "prio_editish",
-                r#"{"file":"a.rs","n":8,"priority":1,"continue_on_error":true}"#,
+                r#"{"file":"a.rs","n":8,"priority":1,"require_prior_success":true}"#,
             )),
             StreamEvent::Done { truncated: false },
         ],
@@ -1585,7 +1581,7 @@ async fn coalescing_respects_priority_and_continue_on_error_boundaries() {
     assert_eq!(
         executes.load(Ordering::SeqCst),
         3,
-        "equal (priority, continue_on_error) merges once; different priority or error flag stays separate"
+        "equal (priority, require_prior_success) merges once; different priority or gate flag stays separate"
     );
 }
 

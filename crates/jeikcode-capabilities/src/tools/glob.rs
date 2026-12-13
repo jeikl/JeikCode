@@ -85,9 +85,6 @@ impl Tool for GlobTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, _args: &str) -> bool {
-        true
-    }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
     fn read_only_hint(&self) -> bool {
@@ -1324,7 +1321,7 @@ mod tests {
 
     #[tokio::test]
     async fn anti_blind_scan_defenses_schema_cancel_and_sensitive_badge() {
-        // C4: 4 个业务参数 + priority（只读工具不再暴露 continue_on_error）
+        // C4: 4 个业务参数 + priority（只读工具不再暴露 require_prior_success）
         let schema = GlobTool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
@@ -1335,10 +1332,12 @@ mod tests {
         for k in ["pattern", "path", "limit", "include_ignored", "priority"] {
             assert!(props.contains_key(k), "missing {k}");
         }
-        assert!(props.get("continue_on_error").is_none());
+        assert!(props.get("require_prior_success").is_none());
         let priority_args = r#"{"pattern":"*.rs","priority":4}"#;
         assert_eq!(GlobTool.execution_priority(priority_args), 4);
-        assert!(GlobTool.continue_on_error(r#"{"pattern":"*.rs"}"#));
+        assert!(
+            !GlobTool.require_prior_success(r#"{"pattern":"*.rs","require_prior_success":true}"#)
+        );
 
         // N5②: HARD_SKIP_DIRS 冲突 0ms 快纠偏
         let d = tempfile::tempdir().unwrap();

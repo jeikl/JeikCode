@@ -91,9 +91,6 @@ impl Tool for WebFetchTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, _args: &str) -> bool {
-        true
-    }
     // read-only fetch; SSRF guards block the dangerous targets → Safe.
     async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
         if jeikcode_config::config::offline::is_offline_active() {
@@ -977,14 +974,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_and_scheduling_hooks_expose_priority_and_always_continue_on_error() {
+    fn schema_and_scheduling_hooks_expose_priority_without_require_prior_success() {
         let schema = WebFetchTool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(props["priority"]["type"], "integer");
-        assert!(props.get("continue_on_error").is_none());
+        assert!(props.get("require_prior_success").is_none());
         let args = r#"{"url":"https://example.com","priority":6}"#;
         assert_eq!(WebFetchTool.execution_priority(args), 6);
-        assert!(WebFetchTool.continue_on_error(args));
+        assert!(!WebFetchTool.require_prior_success(
+            r#"{"url":"https://example.com","require_prior_success":true}"#
+        ));
     }
 
     #[test]

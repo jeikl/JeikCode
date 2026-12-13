@@ -111,7 +111,7 @@ impl Tool for EditFileTool {
                     }
                 },
                 "priority": super::priority_schema_property(),
-                "continue_on_error": super::continue_on_error_schema_property()
+                "require_prior_success": super::require_prior_success_schema_property()
             },
             "required": ["path", "edits"]
         })
@@ -119,8 +119,8 @@ impl Tool for EditFileTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, args: &str) -> bool {
-        super::parse_continue_on_error(args)
+    fn require_prior_success(&self, args: &str) -> bool {
+        super::parse_require_prior_success(args)
     }
     fn risk(&self, _args: &str) -> RiskLevel {
         RiskLevel::Risky // mutates an existing file
@@ -6016,11 +6016,11 @@ fn b() { 2 }
     }
 
     #[tokio::test]
-    async fn edit_schema_and_execute_accept_priority_and_continue_on_error() {
+    async fn edit_schema_and_execute_accept_priority_and_require_prior_success() {
         let schema = EditFileTool.parameters_schema();
         let props = &schema["properties"];
         assert_eq!(props["priority"]["type"], "integer");
-        assert_eq!(props["continue_on_error"]["type"], "boolean");
+        assert_eq!(props["require_prior_success"]["type"], "boolean");
 
         let ws = tempfile::tempdir().unwrap();
         let target = ws.path().join("a.txt");
@@ -6030,11 +6030,11 @@ fn b() { 2 }
             "path": "a.txt",
             "edits": [{"old_string": "hello", "new_string": "world"}],
             "priority": -3,
-            "continue_on_error": true
+            "require_prior_success": true
         })
         .to_string();
         assert_eq!(EditFileTool.execution_priority(&args), -3);
-        assert!(EditFileTool.continue_on_error(&args));
+        assert!(EditFileTool.require_prior_success(&args));
 
         let r = EditFileTool.execute(&args, &ctx(ws.path())).await;
         assert!(!r.is_error, "{}", r.content);

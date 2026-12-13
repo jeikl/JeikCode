@@ -432,12 +432,12 @@ pub(crate) fn parse_execution_priority(args: &str) -> i32 {
         .unwrap_or(0)
 }
 
-/// 解析工具入参中的 `continue_on_error`（默认 `false`：高优先级波次出错时跳过本调用；`true` 则无视前序错误继续执行）。
-pub(crate) fn parse_continue_on_error(args: &str) -> bool {
+/// 解析工具入参中的 `require_prior_success`（默认 `false`：不因前序波次失败而跳过；`true` 则在更高优先级波次失败时跳过本调用）。
+pub(crate) fn parse_require_prior_success(args: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(args) else {
         return false;
     };
-    let Some(raw) = v.get("continue_on_error") else {
+    let Some(raw) = v.get("require_prior_success") else {
         return false;
     };
     if let Some(b) = raw.as_bool() {
@@ -460,16 +460,16 @@ pub(crate) fn priority_schema_property() -> serde_json::Value {
     serde_json::json!({
         "type": "integer",
         "default": 0,
-        "description": "Optional execution priority within the same turn (higher runs earlier; default 0). Higher-priority calls finish before lower-priority calls start; equal priorities run concurrently. Omit on independent read-only calls so they stay concurrent; only set when ordering real dependencies (e.g. reading after a write)."
+        "description": "Optional wave priority in this turn (higher runs first, default 0; equal priorities run concurrently). Omit unless strict cross-call ordering is needed (e.g. read after write)."
     })
 }
 
-/// 统一生成 `continue_on_error` 参数的 JSON Schema 定义（面向模型的提示保持纯英文）。
-pub(crate) fn continue_on_error_schema_property() -> serde_json::Value {
+/// 统一生成 `require_prior_success` 参数的 JSON Schema 定义（面向模型的提示保持纯英文）。
+pub(crate) fn require_prior_success_schema_property() -> serde_json::Value {
     serde_json::json!({
         "type": "boolean",
         "default": false,
-        "description": "Optional priority-queue error policy (default false). When false, this call is skipped if any higher-priority call in the same turn failed; set true to run regardless of prior wave errors. Has no effect within the same wave; a call that omits priority defaults to 0 and still respects prior-wave failures. All calls in the same wave run to completion before all results are returned."
+        "description": "Optional cross-wave gate (default false). Set true only when this call must be skipped if any higher-priority call in the same turn failed (no effect within the same wave)."
     })
 }
 
@@ -2342,17 +2342,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_continue_on_error_handles_bools_strings_and_invalid() {
-        assert!(!parse_continue_on_error("{}"));
-        assert!(!parse_continue_on_error("not json"));
-        assert!(parse_continue_on_error(r#"{"continue_on_error":true}"#));
-        assert!(!parse_continue_on_error(r#"{"continue_on_error":false}"#));
-        assert!(parse_continue_on_error(r#"{"continue_on_error":"true"}"#));
-        assert!(parse_continue_on_error(r#"{"continue_on_error":" TRUE "}"#));
-        assert!(!parse_continue_on_error(r#"{"continue_on_error":"false"}"#));
-        assert!(!parse_continue_on_error(
-            r#"{"continue_on_error":"invalid"}"#
+    fn parse_require_prior_success_handles_bools_strings_and_invalid() {
+        assert!(!parse_require_prior_success("{}"));
+        assert!(!parse_require_prior_success("not json"));
+        assert!(parse_require_prior_success(
+            r#"{"require_prior_success":true}"#
         ));
-        assert!(!parse_continue_on_error(r#"{"continue_on_error":1}"#));
+        assert!(!parse_require_prior_success(
+            r#"{"require_prior_success":false}"#
+        ));
+        assert!(parse_require_prior_success(
+            r#"{"require_prior_success":"true"}"#
+        ));
+        assert!(parse_require_prior_success(
+            r#"{"require_prior_success":" TRUE "}"#
+        ));
+        assert!(!parse_require_prior_success(
+            r#"{"require_prior_success":"false"}"#
+        ));
+        assert!(!parse_require_prior_success(
+            r#"{"require_prior_success":"invalid"}"#
+        ));
+        assert!(!parse_require_prior_success(
+            r#"{"require_prior_success":1}"#
+        ));
     }
 }

@@ -486,9 +486,6 @@ impl Tool for GrepTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, _args: &str) -> bool {
-        true
-    }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
     fn read_only_hint(&self) -> bool {
@@ -3512,7 +3509,7 @@ mod tests {
 
     #[tokio::test]
     async fn grep_schema_9_params_and_adaptive_artifact_spill_over_20kib() {
-        // C5: 8 个业务参数 + priority，保留 is_regex（只读工具不再暴露 continue_on_error）
+        // C5: 8 个业务参数 + priority，保留 is_regex（只读工具不再暴露 require_prior_success）
         let tool = GrepTool::new();
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
@@ -3534,10 +3531,10 @@ mod tests {
         ] {
             assert!(props.contains_key(k), "missing {k}");
         }
-        assert!(props.get("continue_on_error").is_none());
+        assert!(props.get("require_prior_success").is_none());
         let priority_args = r#"{"pattern":"x","priority":-3}"#;
         assert_eq!(tool.execution_priority(priority_args), -3);
-        assert!(tool.continue_on_error(r#"{"pattern":"x"}"#));
+        assert!(!tool.require_prior_success(r#"{"pattern":"x","require_prior_success":true}"#));
 
         // N3: > 20 KiB 自适应双模降级落盘 ArtifactStore，返回分布表 + 样本 + artifact:// 句柄
         let d = tempfile::tempdir().unwrap();

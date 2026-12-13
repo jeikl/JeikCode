@@ -500,10 +500,6 @@ impl Tool for CodeExploreTool {
         crate::tools::parse_execution_priority(args)
     }
 
-    fn continue_on_error(&self, _args: &str) -> bool {
-        true
-    }
-
     fn read_only_hint(&self) -> bool {
         true
     }
@@ -4276,15 +4272,17 @@ mod tests {
     }
 
     #[test]
-    fn schema_and_scheduling_hooks_expose_priority_and_always_continue_on_error() {
+    fn schema_and_scheduling_hooks_expose_priority_without_require_prior_success() {
         let tool = CodeExploreTool::new(Arc::new(CodeIndex::new()));
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(props["priority"]["type"], "integer");
-        assert!(props.get("continue_on_error").is_none());
+        assert!(props.get("require_prior_success").is_none());
         let args = r#"{"query":"x","path":".","priority":9}"#;
         assert_eq!(tool.execution_priority(args), 9);
-        assert!(tool.continue_on_error(args));
+        assert!(
+            !tool.require_prior_success(r#"{"query":"x","path":".","require_prior_success":true}"#)
+        );
     }
 
     #[tokio::test]

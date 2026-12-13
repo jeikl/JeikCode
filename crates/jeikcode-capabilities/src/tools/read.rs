@@ -535,9 +535,6 @@ impl Tool for ReadFileTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, _args: &str) -> bool {
-        true
-    }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
     fn read_only_hint(&self) -> bool {
@@ -2313,8 +2310,8 @@ mod tests {
         // except the shared scheduling parameter whose schema factory declares it explicitly.
         if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
             assert!(
-                props.get("continue_on_error").is_none(),
-                "read-only read schema must NOT expose continue_on_error: {props:?}"
+                props.get("require_prior_success").is_none(),
+                "read-only read schema must NOT expose require_prior_success: {props:?}"
             );
             for (field, val) in props {
                 if field == "priority" {
@@ -2328,7 +2325,7 @@ mod tests {
         }
         let priority_args = r#"{"path":"x","priority":-2}"#;
         assert_eq!(tool.execution_priority(priority_args), -2);
-        assert!(tool.continue_on_error(r#"{"path":"x"}"#));
+        assert!(!tool.require_prior_success(r#"{"path":"x","require_prior_success":true}"#));
 
         // Verify cross-crate prompt files consistency when available
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

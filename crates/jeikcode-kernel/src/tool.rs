@@ -274,12 +274,12 @@ pub trait Tool: Send + Sync {
     fn execution_priority(&self, _args: &str) -> i32 {
         0
     }
-    /// Cross-wave error policy when a higher-priority wave in the same batch fails
+    /// Cross-wave gate when a higher-priority wave in the same batch fails
     /// (any call with `is_error == true` or a failed structured exit status — see
-    /// [`ToolResult::failed_for_wave_gate`]). Default `false` skips this call when
-    /// an earlier wave failed; `true` runs it regardless. Has no effect within the
-    /// same wave.
-    fn continue_on_error(&self, _args: &str) -> bool {
+    /// [`ToolResult::failed_for_wave_gate`]). Default `false` runs regardless of
+    /// earlier wave failures; `true` skips this call when an earlier wave failed.
+    /// Has no effect within the same wave.
+    fn require_prior_success(&self, _args: &str) -> bool {
         false
     }
     /// The scope under which an "always" approval grant ("总是 / Always") is
@@ -571,7 +571,7 @@ mod tests {
         );
         assert!(RO.parallel_safe("{}"), "a read-only tool IS parallel-safe");
         assert_eq!(Plain.execution_priority("{}"), 0);
-        assert!(!Plain.continue_on_error("{}"));
+        assert!(!Plain.require_prior_success("{}"));
     }
 
     struct Dummy(&'static str, RiskLevel);

@@ -201,7 +201,7 @@ impl Tool for BashTool {
                     "description": "One sentence in the language used by the user, describing the purpose of running this command."
                 },
                 "priority": super::priority_schema_property(),
-                "continue_on_error": super::continue_on_error_schema_property()
+                "require_prior_success": super::require_prior_success_schema_property()
             },
             "required": ["command"]
         })
@@ -248,8 +248,8 @@ impl Tool for BashTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, args: &str) -> bool {
-        super::parse_continue_on_error(args)
+    fn require_prior_success(&self, args: &str) -> bool {
+        super::parse_require_prior_success(args)
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let runtime = self.runtime_state();
@@ -9473,20 +9473,22 @@ mod msys_arg_rewrite_tests {
     }
 
     #[test]
-    fn bash_schema_and_scheduling_hooks_expose_priority_and_continue_on_error() {
+    fn bash_schema_and_scheduling_hooks_expose_priority_and_require_prior_success() {
         let schema = BashTool.parameters_schema();
         let props = &schema["properties"];
         assert_eq!(props["priority"]["type"], "integer");
         assert_eq!(props["priority"]["default"], 0);
-        assert_eq!(props["continue_on_error"]["type"], "boolean");
-        assert_eq!(props["continue_on_error"]["default"], false);
+        assert_eq!(props["require_prior_success"]["type"], "boolean");
+        assert_eq!(props["require_prior_success"]["default"], false);
 
         assert_eq!(BashTool.execution_priority(r#"{"command":"echo 1"}"#), 0);
         assert_eq!(
             BashTool.execution_priority(r#"{"command":"echo 1","priority":15}"#),
             15
         );
-        assert!(!BashTool.continue_on_error(r#"{"command":"echo 1"}"#));
-        assert!(BashTool.continue_on_error(r#"{"command":"echo 1","continue_on_error":true}"#));
+        assert!(!BashTool.require_prior_success(r#"{"command":"echo 1"}"#));
+        assert!(
+            BashTool.require_prior_success(r#"{"command":"echo 1","require_prior_success":true}"#)
+        );
     }
 }
