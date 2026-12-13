@@ -1320,6 +1320,33 @@ fn host_service_marker() -> Option<String> {
         .clone()
 }
 
+/// 返回托管当前进程的服务名（若由开机自启/系统服务拉起）。
+pub fn host_service_name() -> Option<String> {
+    host_service_marker().or_else(|| {
+        std::env::var(HOST_SERVICE_ENV)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+fn is_managed_launch(mode: LaunchMode, marker: Option<&str>, env_marker: Option<&str>) -> bool {
+    !matches!(mode, LaunchMode::Foreground)
+        || marker.is_some_and(|v| !v.trim().is_empty())
+        || env_marker.is_some_and(|v| !v.trim().is_empty())
+}
+
+/// 当前进程是否由系统服务/登录自启或桌面壳托管（而非用户手动从前台启动）。
+pub fn is_managed_service_process() -> bool {
+    let marker = host_service_marker();
+    let env_marker = std::env::var(HOST_SERVICE_ENV).ok();
+    is_managed_launch(
+        detect_launch_mode(),
+        marker.as_deref(),
+        env_marker.as_deref(),
+    )
+}
+
 /// 当前进程的启动方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchMode {
@@ -4680,6 +4707,24 @@ mod tests {
         let out = rewrite_windows_cmd_content(cmd, None, Some(5000), Some("b"), Some(false));
         assert!(out.contains("set \"JEIKCODE_HOST_SERVICE=JeikCode-jeikcode\""));
         assert!(out.contains("jeikcode.exe --host 0.0.0.0 --port 5000 --token b"));
+    }
+
+    #[test]
+    fn managed_launch_skips_prompt_when_service_or_marker_present() {
+        assert!(!is_managed_launch(LaunchMode::Foreground, None, None));
+        assert!(!is_managed_launch(LaunchMode::Foreground, Some("  "), None));
+        assert!(is_managed_launch(
+            LaunchMode::Foreground,
+            Some("JeikCode-13457"),
+            None
+        ));
+        assert!(is_managed_launch(
+            LaunchMode::Foreground,
+            None,
+            Some("JeikCode-13457")
+        ));
+        assert!(is_managed_launch(LaunchMode::WindowsLogon, None, None));
+        assert!(is_managed_launch(LaunchMode::Systemd, None, None));
     }
 
     #[test]
