@@ -6741,6 +6741,7 @@ pub(crate) fn fanout_chat_events_for_session(
         while let Some(event) = rx.recv().await {
             let mut deferred_activity: Option<GlobalWireEvent> = None;
             let mut deferred_upsert_sid: Option<String> = None;
+            let mut deferred_compacted_sid: Option<String> = None;
             match &event {
                 ChatEvent::ToolCallStarted {
                     id,
@@ -6906,6 +6907,12 @@ pub(crate) fn fanout_chat_events_for_session(
                         }
                     }
                 }
+                ChatEvent::ContextCompacted { session_id, .. } => {
+                    if current_sid.is_none() {
+                        current_sid = Some(session_id.clone());
+                    }
+                    deferred_compacted_sid = Some(session_id.clone());
+                }
                 ChatEvent::SessionAssigned { session_id }
                 | ChatEvent::SessionRenamed { session_id, .. } => {
                     if current_sid.is_none() {
@@ -6939,6 +6946,44 @@ pub(crate) fn fanout_chat_events_for_session(
             // running: false 与执行磁盘扫描，避免前端收到 Activity 信号时 /chat/watch 尚未收到 Done。
             if let Some(activity) = deferred_activity {
                 publish_global(activity);
+            }
+            if let Some(sid) = deferred_compacted_sid.as_deref() {
+                invalidate_display_log_cache(sid);
+                let wd_opt = current_wd.clone();
+                let sid_owned = sid.to_string();
+                let _ = spawn_blocking_isolated(move || {
+                    let revision = wd_opt
+                        .as_deref()
+                        .and_then(|wd| {
+                            NativeSessionManager::for_project(wd)
+                                .load_snapshot(&sid_owned)
+                                .ok()
+                                .map(|s| s.cache_epoch)
+                        })
+                        .or_else(|| {
+                            resolve_session_by_id(&sid_owned)
+                                .ok()
+                                .flatten()
+                                .and_then(|resolved| {
+                                    NativeSessionManager::for_project(std::path::Path::new(
+                                        &resolved.meta.working_dir,
+                                    ))
+                                    .load_snapshot(&sid_owned)
+                                    .ok()
+                                    .map(|s| s.cache_epoch)
+                                })
+                        });
+                    if let Some(revision) = revision {
+                        publish_global(GlobalWireEvent::SessionMutated {
+                            session_id: sid_owned.clone(),
+                            revision,
+                        });
+                    }
+                    if let Some(wd) = wd_opt.as_deref() {
+                        publish_session_upsert(wd, &sid_owned);
+                    }
+                })
+                .await;
             }
             if let (Some(wd), Some(sid)) = (current_wd.as_deref(), deferred_upsert_sid.as_deref()) {
                 let wd_owned = wd.to_path_buf();
@@ -22301,7 +22346,33 @@ fn set_queued_steer_kind(
     true
 }
 
-async fn update_chat_queue_steer_state(
+async fn broadcast_queue_snapshot(
+    active_chats: Option<&ActiveChatRegistry>,
+    session_id: &str,
+    items: &[QueuedMessageItem],
+) {
+    if let Some(chats) = active_chats {
+        let value_items: Vec<serde_json::Value> = items
+            .iter()
+            .map(|item| serde_json::to_value(item).unwrap_or_default())
+            .collect();
+        chats
+            .broadcast_to_session(
+                session_id,
+                ChatEvent::QueueUpdated {
+                    session_id: session_id.to_string(),
+                    items: value_items,
+                },
+            )
+            .await;
+    }
+    publish_global(GlobalWireEvent::QueueUpdated {
+        session_id: session_id.to_string(),
+    });
+}
+
+async fn update_chat_queue_steer_state_with_chats(
+    active_chats: Option<&ActiveChatRegistry>,
     session_id: &str,
     client_input_id: &str,
     kind: &str,
@@ -22320,21 +22391,34 @@ async fn update_chat_queue_steer_state(
         return;
     }
     let map = get_session_queues_map().await;
-    let changed = {
+    let updated_items = {
         let mut writer = map.write().await;
         let items = writer.entry(sid.to_string()).or_default();
-        set_queued_steer_kind(items, cid, kind, fallback)
+        if set_queued_steer_kind(items, cid, kind, fallback) {
+            Some(items.clone())
+        } else {
+            None
+        }
     };
-    if changed {
+    if updated_items.is_some() {
         bump_queue_revision(sid).await;
         persist_session_queue(sid).await;
     }
     drop(guard);
-    if changed {
-        publish_global(GlobalWireEvent::QueueUpdated {
-            session_id: sid.to_string(),
-        });
+    if let Some(items) = updated_items {
+        broadcast_queue_snapshot(active_chats, sid, &items).await;
     }
+}
+
+#[allow(dead_code)]
+async fn update_chat_queue_steer_state(
+    session_id: &str,
+    client_input_id: &str,
+    kind: &str,
+    fallback: Option<QueuedMessageItem>,
+) {
+    update_chat_queue_steer_state_with_chats(None, session_id, client_input_id, kind, fallback)
+        .await;
 }
 
 async fn reconcile_stale_steer_queue(session_id: &str) {
@@ -22479,7 +22563,10 @@ struct ChatQueueReleaseRequest {
     item: Option<QueuedMessageItem>,
 }
 
-async fn update_chat_queue(Json(req): Json<ChatQueueUpdateRequest>) -> impl IntoResponse {
+async fn update_chat_queue(
+    State(state): State<AppState>,
+    Json(req): Json<ChatQueueUpdateRequest>,
+) -> impl IntoResponse {
     let sid = req.session_id.trim().to_string();
     if !sid.is_empty() {
         // Serialize with claim/release: a stale whole-list write must not
@@ -22535,11 +22622,8 @@ async fn update_chat_queue(Json(req): Json<ChatQueueUpdateRequest>) -> impl Into
         };
         if changed {
             persist_session_queue(&sid).await;
-            // 广播放在锁外：对端收到信号会再拉 `/chat/queue`，绝不能在持锁期间等它。
-            // 只带会话 id：卡片里的图片可能是整张 base64，不背进全局通道。
-            publish_global(GlobalWireEvent::QueueUpdated {
-                session_id: sid.clone(),
-            });
+            // 广播放在锁外：同时推当前会话流（零延迟同步转向/队列状态）与全局失效通道。
+            broadcast_queue_snapshot(Some(&state.active_chats), &sid, &items).await;
         }
         return Json(serde_json::json!({ "success": true, "revision": revision })).into_response();
     }
@@ -24283,7 +24367,8 @@ async fn admit_chat_steer(
             "submitted" => {
                 if !active_turn {
                     mark_input_rejected_async(&req.session_id, &client_id).await;
-                    update_chat_queue_steer_state(
+                    update_chat_queue_steer_state_with_chats(
+                        Some(&state.active_chats),
                         &req.session_id,
                         &client_id,
                         "queue",
@@ -24299,7 +24384,8 @@ async fn admit_chat_steer(
                     );
                 }
 
-                update_chat_queue_steer_state(
+                update_chat_queue_steer_state_with_chats(
+                    Some(&state.active_chats),
                     &req.session_id,
                     &client_id,
                     "steer",
@@ -24326,7 +24412,8 @@ async fn admit_chat_steer(
             "admitted" => {
                 if !active_turn {
                     mark_input_rejected_async(&req.session_id, &client_id).await;
-                    update_chat_queue_steer_state(
+                    update_chat_queue_steer_state_with_chats(
+                        Some(&state.active_chats),
                         &req.session_id,
                         &client_id,
                         "queue",
@@ -24342,7 +24429,8 @@ async fn admit_chat_steer(
                     );
                 }
 
-                update_chat_queue_steer_state(
+                update_chat_queue_steer_state_with_chats(
+                    Some(&state.active_chats),
                     &req.session_id,
                     &client_id,
                     "steering",
@@ -24406,7 +24494,8 @@ async fn admit_chat_steer(
             }),
         );
     }
-    update_chat_queue_steer_state(
+    update_chat_queue_steer_state_with_chats(
+        Some(&state.active_chats),
         &req.session_id,
         &client_id,
         "steering",
@@ -24518,7 +24607,8 @@ async fn chat_steer(
             }
             "submitted" => {
                 if let Some(client_id) = req.client_input_id.as_deref() {
-                    update_chat_queue_steer_state(
+                    update_chat_queue_steer_state_with_chats(
+                        Some(&state.active_chats),
                         &req.session_id,
                         client_id,
                         "steer",
@@ -24610,8 +24700,14 @@ async fn chat_steer(
         None
     };
     if let Some(client_id) = req.client_input_id.as_deref() {
-        update_chat_queue_steer_state(&req.session_id, client_id, "steering", fallback_queue_item)
-            .await;
+        update_chat_queue_steer_state_with_chats(
+            Some(&state.active_chats),
+            &req.session_id,
+            client_id,
+            "steering",
+            fallback_queue_item,
+        )
+        .await;
     }
     // Record the client correlation id and timestamp BEFORE submitting
     state
@@ -24645,7 +24741,14 @@ async fn chat_steer(
     if tx.send(live_api::ChatSteerSignal::Submit(pending)).is_err() {
         if let Some(client_id) = req.client_input_id.as_deref() {
             mark_input_rejected_async(&req.session_id, client_id).await;
-            update_chat_queue_steer_state(&req.session_id, client_id, "queue", None).await;
+            update_chat_queue_steer_state_with_chats(
+                Some(&state.active_chats),
+                &req.session_id,
+                client_id,
+                "queue",
+                None,
+            )
+            .await;
         }
         return (
             StatusCode::CONFLICT,
@@ -24664,7 +24767,14 @@ async fn chat_steer(
         Ok(()) => {
             if let Some(client_id) = req.client_input_id.as_deref() {
                 mark_input_submitted_async(&req.session_id, client_id).await;
-                update_chat_queue_steer_state(&req.session_id, client_id, "steer", None).await;
+                update_chat_queue_steer_state_with_chats(
+                    Some(&state.active_chats),
+                    &req.session_id,
+                    client_id,
+                    "steer",
+                    None,
+                )
+                .await;
             }
             // 服务端已将转向接收进运行中的回合：这是「会话仍在干活」的权威证据，
             // 广播出去让任何一端（包括刚清过 busy 的观察者）立即回到运行态。
@@ -24685,7 +24795,14 @@ async fn chat_steer(
         Err(error) => {
             if let Some(client_id) = req.client_input_id.as_deref() {
                 mark_input_rejected_async(&req.session_id, client_id).await;
-                update_chat_queue_steer_state(&req.session_id, client_id, "queue", None).await;
+                update_chat_queue_steer_state_with_chats(
+                    Some(&state.active_chats),
+                    &req.session_id,
+                    client_id,
+                    "queue",
+                    None,
+                )
+                .await;
             }
             (
                 StatusCode::CONFLICT,

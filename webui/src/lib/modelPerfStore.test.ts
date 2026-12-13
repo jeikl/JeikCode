@@ -496,3 +496,37 @@ test('model perf refreshes TTFT from 0 on live steered events without losing TPS
   });
   modelPerfStore.dispose();
 });
+
+test('unlockCancelled clears prior cancellation lock for remote/replayed turn metrics', () => {
+  const store = new ModelPerfStore();
+  const sessionId = 'model-perf-unlock-cancelled-test';
+  store.cancel(sessionId);
+
+  // Blocked while locked from the cancelled turn.
+  store.handleEvent(sessionId, { type: 'model_request_started', request_id: 2 });
+  assert.deepEqual(store.getSnapshot(sessionId), { ttftMs: null, tps: null, phase: 'done' });
+
+  // Remote or new authoritative turn unlocks cancelled gate so replayed metrics resume.
+  store.unlockCancelled(sessionId);
+  store.handleEvent(sessionId, { type: 'model_request_started', request_id: 2 });
+  assert.equal(store.getSnapshot(sessionId).phase, 'waiting');
+  store.handleEvent(sessionId, {
+    type: 'model_first_token',
+    request_id: 2,
+    message_id: 'm-2',
+    ttft_ms: 210,
+  });
+  store.handleEvent(sessionId, {
+    type: 'model_perf_update',
+    request_id: 2,
+    message_id: 'm-2',
+    ttft_ms: 210,
+    tps: 95,
+  });
+  assert.deepEqual(store.getSnapshot(sessionId), {
+    ttftMs: 210,
+    tps: 95,
+    phase: 'streaming',
+  });
+  store.dispose();
+});

@@ -778,6 +778,7 @@ export function Chat({
     if (!sid) return;
     terminalSeenBySessionRef.current.add(sid);
     terminalAtBySessionRef.current.set(sid, serverNowMs());
+    turnClockOperationBySessionRef.current.delete(sid);
   }
 
   function startTurnClock(sessionId?: string | null, explicitStartTs?: number) {
@@ -794,20 +795,26 @@ export function Chat({
       const stored = getStoredTurnClock(targetId);
       if (stored && stored > 0 && stored <= now) epoch = stored;
     }
-    if (epoch == null) {
-      // 中途 steer（没有经过终态）要穿透到本轮最初提问；
-      // 已经经过真实终态时，下一条 user（即使仍带 steer 标记）就是新任务的根。
+    const lastCanvasMsg = messagesRef.current[messagesRef.current.length - 1];
+    const canvasLooksSettledTurn =
+      lastCanvasMsg?.role === 'assistant' && lastCanvasMsg.elapsedMs != null;
+    if (epoch == null && !afterTerminal && !canvasLooksSettledTurn) {
+      // 同一未结算回合内的恢复/中途 steer 要穿透到本轮最初提问；
+      // 若上一回合已经结束，绝不能拿上一回合的提问时间戳当作新回合的起点。
       const lastUserTs = rootTurnUserTs(messagesRef.current, messagesRef.current.length, {
-        penetrateSteers: !afterTerminal,
+        penetrateSteers: true,
       });
       if (lastUserTs && Number.isFinite(lastUserTs) && lastUserTs > 0 && lastUserTs <= now) {
-        epoch = afterTerminal ? Math.max(lastUserTs, terminalAt ?? 0) : lastUserTs;
-      } else if (!afterTerminal && transcriptHasOpenUserTurn(messagesRef.current)) {
+        epoch = lastUserTs;
+      } else if (transcriptHasOpenUserTurn(messagesRef.current)) {
         epoch = resumeTurnClockEpoch(now, lastUserTs);
         usedLocalFallback = lastUserTs == null || !Number.isFinite(lastUserTs) || lastUserTs <= 0;
       }
     }
-    if (epoch == null && afterTerminal && terminalAt) epoch = terminalAt;
+    if (epoch == null && (afterTerminal || canvasLooksSettledTurn)) {
+      epoch = now;
+      usedLocalFallback = true;
+    }
     if (epoch == null || epoch > now) {
       epoch = now;
       usedLocalFallback = true;
@@ -999,11 +1006,19 @@ export function Chat({
       setSessionCompacting(sid, false);
     }
     const running = serverRuntimeRunning(runtime);
+    const prevKnownOp = currentOperationBySessionRef.current.get(sid);
+    const turnChanged =
+      Boolean(runtime?.turn_id) &&
+      runtime?.turn_id !== prevKnownOp &&
+      !isCancelledOperation(sid, runtime?.turn_id);
     if (running) {
       suppressedIdleBySessionRef.current.delete(sid);
       clearTrailingHandoverIdleVerify(sid);
-      if (runtime?.turn_id) {
+      if (runtime?.turn_id && !isCancelledOperation(sid, runtime.turn_id)) {
         noteTurnOperation(sid, runtime.turn_id);
+        if (turnChanged) {
+          modelPerfStore.unlockCancelled(sid);
+        }
       }
       hydrateTurnPauseFromRuntime(sid, runtime);
     }
@@ -1025,12 +1040,22 @@ export function Chat({
           ? runtime.started_at
           : undefined;
     if (action === 'arm') {
+      if (runtime?.turn_id && authStartedAt !== undefined) {
+        turnClockOperationBySessionRef.current.set(sid, runtime.turn_id);
+      }
       armRunningForSession(sid, authStartedAt);
       return;
     }
-    // 已处于 busy 时也要校准计时器：若之前仅以本地时钟兜底或比服务端 started_at 更晚，立刻拉齐（保留更早的连续 send-now 起点）。
+    // 已处于 busy 时校准计时器：若换了新回合（turn_id 变更）或当前仍使用本地兜底时钟，强制拉齐到权威 started_at。
     if (running && authStartedAt !== undefined) {
-      adoptTurnUserTs(authStartedAt, false);
+      const clockOp = turnClockOperationBySessionRef.current.get(sid);
+      const forceSyncClock =
+        (Boolean(runtime?.turn_id) && clockOp !== runtime?.turn_id) ||
+        (!hasRunningLocalSend(sid) && turnStartedAtIsLocalFallbackRef.current);
+      if (runtime?.turn_id && forceSyncClock) {
+        turnClockOperationBySessionRef.current.set(sid, runtime.turn_id);
+      }
+      adoptTurnUserTs(authStartedAt, forceSyncClock);
     }
     if (action === 'settle') {
       suppressedIdleBySessionRef.current.delete(sid);
@@ -1174,6 +1199,8 @@ export function Chat({
   // daemon stamps terminal frames with the same id; a late terminal from a
   // displaced turn is ignored instead of clearing the replacement turn.
   const currentOperationBySessionRef = useRef<Map<string, string>>(new Map());
+  const cancelledOperationIdsBySessionRef = useRef<Map<string, Set<string>>>(new Map());
+  const turnClockOperationBySessionRef = useRef<Map<string, string>>(new Map());
   /** 执行态 revision 闸门：只接受更高的 runtime_activity / /chat/runtime 快照。 */
   const runtimeRevisionBySessionRef = useRef<Map<string, number>>(new Map());
   /** 该会话已从服务端拿到带 revision 的执行态；只有这类会话才忽略旧 activity。 */
@@ -1203,8 +1230,48 @@ export function Chat({
     runtimeAuthorityFetchRef.current.set(key, promise);
     return promise;
   }
+  function recordCancelledOperation(sid: string | null | undefined, operationId: string | null | undefined) {
+    if (!sid || !operationId) return;
+    let set = cancelledOperationIdsBySessionRef.current.get(sid);
+    if (!set) {
+      set = new Set();
+      cancelledOperationIdsBySessionRef.current.set(sid, set);
+    }
+    if (set.size >= 32) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(operationId);
+  }
+  function isCancelledOperation(sid: string | null | undefined, operationId: string | null | undefined): boolean {
+    if (!sid || !operationId) return false;
+    if (cancelledTokenOperationRef.current.get(sid) === operationId) return true;
+    return cancelledOperationIdsBySessionRef.current.get(sid)?.has(operationId) ?? false;
+  }
+  function shouldDropStaleUserFrame(
+    sid: string | null | undefined,
+    echoedOperation: string | null | undefined,
+    isReplay: boolean,
+  ): boolean {
+    if (!sid) return false;
+    if (echoedOperation && isCancelledOperation(sid, echoedOperation)) return true;
+    const activeOperation = currentOperationBySessionRef.current.get(sid);
+    // 只有「重连回放帧」且当前端已有在跑的更新回合/活跃操作时，不同 operation 才可能是旧回合迟到回放；
+    // 实时直播（!isReplay）的 user 帧代表服务端刚准入的新回合，异地切过来发消息必须立即接管。
+    if (
+      isReplay &&
+      echoedOperation &&
+      activeOperation &&
+      echoedOperation !== activeOperation &&
+      (hasRunningLocalSend(sid) || activeTokenTurnsRef.current.has(sid))
+    ) {
+      return true;
+    }
+    return false;
+  }
   function noteTurnOperation(sid: string | null | undefined, operationId: string | null | undefined) {
     if (!sid || !operationId) return;
+    if (isCancelledOperation(sid, operationId)) return;
     const cancelledOperation = cancelledTokenOperationRef.current.get(sid);
     if (cancelledOperation && cancelledOperation !== operationId) {
       // 权威的新 operation 是解除取消保护的唯一证据；旧 operation 的回声无效。
@@ -1773,11 +1840,11 @@ export function Chat({
   const beginTokenTurn = (sid: string | null | undefined, requestId: string): boolean => {
     if (!sid || !requestId) return false;
     const active = activeTokenTurnsRef.current.get(sid);
-    if (active && active !== requestId) {
-      // 旧发送的迟到回声不能抢走新回合；但同一个回合的 steer/echo 只是幂等确认。
+    if (active && active !== requestId && hasRunningLocalSend(sid)) {
+      // 本地还有在途发送时，旧发送的迟到回声不能抢走新回合；但非本地发送（异地接管）必须接管。
       return false;
     }
-    if (cancelledTokenOperationRef.current.get(sid) === requestId) return false;
+    if (isCancelledOperation(sid, requestId)) return false;
     // 必须在用户 token 估算与任何流式 delta 之前冻结取消前基线。
     // 切会话/立即发送可能复用同一基线；正常完成后会清除，下一回合再捕获新值。
     if (!tokenBaselineCacheRef.current.has(sid)) {
@@ -1795,6 +1862,7 @@ export function Chat({
     cancelledTokenOperationRef.current.delete(sid);
     cancelledTokenSessionsRef.current.delete(sid);
     activeTokenTurnsRef.current.set(sid, requestId);
+    modelPerfStore.unlockCancelled(sid);
     return true;
   };
 
@@ -1811,7 +1879,10 @@ export function Chat({
     activeTokenTurnsRef.current.delete(sid);
     cancelledTokenSessionsRef.current.add(sid);
     const operation = currentOperationBySessionRef.current.get(sid);
-    if (operation) cancelledTokenOperationRef.current.set(sid, operation);
+    if (operation) {
+      cancelledTokenOperationRef.current.set(sid, operation);
+      recordCancelledOperation(sid, operation);
+    }
     const baseline = tokenBaselineCacheRef.current.get(sid);
     if (baseline) {
       tokenUsageCacheRef.current.set(sid, baseline);
@@ -4172,20 +4243,34 @@ export function Chat({
    * 磁盘历史增量对账：直接拉取磁盘权威 transcript 并更新会话内存缓存与持久化缓存。
    * 如果该会话正好在屏幕上呈现，同步平滑更新画布、大纲与状态，彻底杜绝“通知响了/会话切回却卡在旧命令转圈”的断层。
    */
-  const syncSessionCacheFromDisk = useCallback(async (hash: string, sid: string): Promise<boolean> => {
+  const syncSessionCacheFromDisk = useCallback(async (
+    hash: string,
+    sid: string,
+    opts?: { allowLiveMutation?: boolean },
+  ): Promise<boolean> => {
     if (!hash || !sid) return false;
     // 单事件总线（RPC 202 + `/chat/watch`）模式下，在途回合由存活的观察流与运行态集合共同标识：
     // 若本端有真实发送流或存活观察流正在推流本回合，拒绝非权威的中间态磁盘回读，防止旧快照抹掉新提问与流式正文。
-    // （当服务端确认空闲、收到终态或用户停止时，调用方会先清理运行态并中止 watcher，再触发对账。）
+    // 若触发源是权威 `session_mutated`（压缩/回溯/删除），允许探测磁盘 revision 是否发生跃迁后再决定是否接管。
     const liveWatcher = sessionWatchersRef.current.get(sid);
     const activeLiveTurn =
       Boolean(liveWatcher && !liveWatcher.signal.aborted) &&
       (localTurnSessionsRef.current.has(sid) || backgroundRunningSessionsRef.current.has(sid));
-    if (hasRunningLocalSend(sid) || activeLiveTurn) return true;
+    const turnInFlight = hasRunningLocalSend(sid) || activeLiveTurn;
+    if (turnInFlight && opts?.allowLiveMutation !== true) return true;
     try {
       const todoEpochAtPull = todoLiveEpoch(sid);
       const detail = await pullSession({ projectHash: hash, sessionId: sid, mode: 'snapshot', limit: HISTORY_PAGE });
       if (!detail || !Array.isArray(detail.messages)) return false;
+      const knownRevision = cacheRevisionBySessionRef.current.get(sid);
+      const revisionMoved =
+        typeof detail.revision === 'number' &&
+        typeof knownRevision === 'number' &&
+        detail.revision !== knownRevision;
+      if (turnInFlight && !revisionMoved) return true;
+      if (revisionMoved) {
+        clearStreamCursor(sid);
+      }
       if (Array.isArray(detail.caps)) serverCapsRef.current = detail.caps;
       const loaded = sessionMessagesToDisplay(detail.messages, detail.offset ?? 0, detail.pinned_user_index);
       // 立即发送会先把用户气泡画上。停止触发的这次对账往往早于落盘，
@@ -4790,7 +4875,7 @@ export function Chat({
           if (isActive) {
             // 前台：不提前覆盖 `cacheRevisionBySessionRef`，交给 `adoptAuthoritativeDiskTail`
             // 感知版本跃迁并清空旧缓存后统一写入新 revision，防止首次或手动压缩绕过作废防线。
-            if (hash) void syncSessionCacheFromDisk(hash, sid);
+            if (hash) void syncSessionCacheFromDisk(hash, sid, { allowLiveMutation: true });
           } else {
             // 后台：若仍在运行中，保留内存缓存与旧 revision 基线以免后续流式帧丢弃，待回前台/终态统一作废对账；
             // 空闲时先清掉过期 L1/L2 缓存再记录新 revision。
@@ -5054,7 +5139,7 @@ export function Chat({
     const sid = sessionId ?? activeIdRef.current;
     if (!sid || loading) return;
     let cancelled = false;
-    const refresh = async () => {
+    const refresh = async (opts?: { includeMetadata?: boolean }) => {
       try {
         const runtime = await getChatRuntime(sid);
         if (cancelled) return;
@@ -5062,10 +5147,22 @@ export function Chat({
       } catch {
         /* 旧 daemon / 离线：保持事件驱动判定，不刷屏重试。 */
       }
+      if (!cancelled && opts?.includeMetadata) {
+        refreshSessionRequestParams(sid);
+        restorePendingInteractive(sid, sessionGenerationRef.current);
+      }
     };
     void refresh();
+    let syncSeen = 0;
+    const unsubscribeSync = onGlobalEvent((ev) => {
+      if (ev.type === 'sync' && ++syncSeen > 1) {
+        void refresh({ includeMetadata: true });
+      }
+    });
     const onWake = () => {
-      if (document.visibilityState !== 'hidden') void refresh();
+      if (document.visibilityState !== 'hidden') {
+        void refresh({ includeMetadata: true });
+      }
     };
     document.addEventListener('visibilitychange', onWake);
     window.addEventListener('focus', onWake);
@@ -5085,6 +5182,7 @@ export function Chat({
 
     return () => {
       cancelled = true;
+      unsubscribeSync();
       void flushPendingPersist();
       document.removeEventListener('visibilitychange', flushOnHide);
       window.removeEventListener('pagehide', flushOnUnload);
@@ -7143,11 +7241,11 @@ export function Chat({
   ) {
     if (event.type === 'user') {
       const operation = event.client_input_id ?? event.message_id;
-      const current = targetSid ? currentOperationBySessionRef.current.get(targetSid) : undefined;
-      // 旧回合的迟到 user 与旧终态一样，不能重新启动新回合的 TTFT。
-      // 已取消操作自身的迟到回声也不能解除取消保护。
-      if (operation && current && operation !== current) return;
-      if (operation && cancelledTokenOperationRef.current.get(targetSid ?? '') === operation) return;
+      // 仅过滤真正已取消操作或重连旧回放帧；异地实时新回合 user 必须解开 modelPerfStore 的取消保护并重启 TTFT。
+      if (shouldDropStaleUserFrame(targetSid, operation, isModelPerfReplayFrame(event))) return;
+      if (targetSid && event.internal !== true) {
+        modelPerfStore.unlockCancelled(targetSid);
+      }
     }
     if (
       (event.type === 'done' || event.type === 'stopped' || event.type === 'error') &&
@@ -9330,6 +9428,7 @@ export function Chat({
         cancelledTokenOperationRef.current.delete(id);
         applySessionTokens(id, loaded, detail.token_usage ?? null);
         setMessages({ type: 'replace', rows: loaded });
+        clearStreamCursor(id);
         noteCacheRevision(id, detail.revision);
         setHistoryHint(null);
         scheduleCanvasCacheSave();
@@ -10002,7 +10101,9 @@ export function Chat({
     if (event.type === 'context_compacted') {
       // No usage event follows a compaction: refresh the background session's
       // cached context meter immediately so switching back never shows the
-      // pre-compaction number.
+      // pre-compaction number. Also clear the stream cursor because message indices compacted.
+      clearStreamCursor(targetSid);
+      setSessionCompacting(targetSid, false);
       const prompt = Math.max(0, event.tokens);
       tokenUsageCacheRef.current.set(targetSid, {
         tokens: {
@@ -10037,8 +10138,8 @@ export function Chat({
       applyBackgroundSystemNotice(targetSid, event);
       return;
     }
-    const msgs = messageCacheRef.current.get(targetSid);
-    if (!msgs || msgs.length === 0) return;
+    // 后台冷会话或刚清空缓存的会话切回前若收到实时流，允许从空画布开始累积尾窗（切回时再与磁盘尾部归并）。
+    const msgs = messageCacheRef.current.get(targetSid) ?? [];
     if (event.type === 'display_notice') {
       messageCacheRef.current.set(
         targetSid,
@@ -10151,13 +10252,11 @@ export function Chat({
     }
     if (event.type === 'user') {
       if (event.internal === true) return;
-      const echoedOperation = event.message_id ?? event.client_input_id ?? null;
-      const currentOperation = currentOperationBySessionRef.current.get(targetSid);
-      if (
-        !isReplayUserFrame(event)
-        && (!echoedOperation || !currentOperation || echoedOperation === currentOperation)
-      ) {
-        // 后台新回合同样必须解除取消保护；不触碰当前前台画布的 Token 状态。
+      const echoedOperation = event.client_input_id ?? event.message_id ?? null;
+      const userReplay = isReplayUserFrame(event);
+      if (shouldDropStaleUserFrame(targetSid, echoedOperation, userReplay)) return;
+      if (!userReplay || !isCancelledOperation(targetSid, echoedOperation)) {
+        noteTurnOperation(targetSid, echoedOperation);
         beginTokenTurn(targetSid, echoedOperation ?? `remote:${Date.now()}`);
       }
       const userText = event.display_text ?? visibleUserText(event.content);
@@ -10402,7 +10501,9 @@ export function Chat({
             authoritative: true,
           });
         }
-        messageCacheRef.current.set(targetSid, next);
+        if (next.length > 0) {
+          messageCacheRef.current.set(targetSid, next);
+        }
         const ph = projectHashBySessionRef.current.get(targetSid) || viewedProjectHashRef.current || activeSession?.project_hash || '';
         if (ph) {
           void syncSessionCacheFromDisk(ph, targetSid);
@@ -10431,7 +10532,9 @@ export function Chat({
         }
       }
     }
-    if (next !== msgs) messageCacheRef.current.set(targetSid, next);
+    if (next !== msgs && (next.length > 0 || messageCacheRef.current.has(targetSid))) {
+      messageCacheRef.current.set(targetSid, next);
+    }
   }
 
   /**
@@ -10659,18 +10762,17 @@ export function Chat({
         const userText = event.display_text ?? visibleUserText(event.content);
         const echoedSid = event.session_id ?? sessionId ?? activeIdRef.current ?? null;
         const echoedOperation = event.client_input_id ?? event.message_id ?? null;
-        const activeOperation = echoedSid ? currentOperationBySessionRef.current.get(echoedSid) : undefined;
         // requireReplayDedup 只约束画面幂等；首次连接期间的实时回声仍必须推进指标。
         const userReplay = isReplayUserFrame(event);
-        // 旧提问的迟到回声只做画面去重，绝不能清除新回合的取消保护或推进指标。
-        if (echoedOperation && activeOperation && echoedOperation !== activeOperation) break;
+        // 仅丢弃已取消操作或重连回放的旧回合；异地实时发出的新回合 user 必须立即接管。
+        if (shouldDropStaleUserFrame(echoedSid, echoedOperation, userReplay)) break;
         // The user echo carries the client correlation id (= persisted message
         // id). Bind it so a terminal from this turn is accepted by id.
         noteTurnOperation(echoedSid, echoedOperation);
         if (
           echoedSid
           && cancelledTokenSessionsRef.current.has(echoedSid)
-          && (!echoedOperation || cancelledTokenOperationRef.current.get(echoedSid) === echoedOperation)
+          && (!echoedOperation || isCancelledOperation(echoedSid, echoedOperation))
         ) break;
         const hasImages = Array.isArray(event.images) && event.images.length > 0;
         // 关键防呆拦截：若既无可见文本也无图片附件，绝不能画空气泡！
@@ -10716,9 +10818,17 @@ export function Chat({
             ? event.created_at
             : serverNowMs();
         const incomingIsSteer = isSteerUserMessage({ role: 'user', content: event.content });
+        const clockOp = echoedOperation ?? knownUserId;
+        const isNewClockTurn =
+          Boolean(echoedSid && clockOp) &&
+          turnClockOperationBySessionRef.current.get(echoedSid!) !== clockOp;
+        if (echoedSid && clockOp && !incomingIsSteer) {
+          turnClockOperationBySessionRef.current.set(echoedSid, clockOp);
+        }
         adoptTurnUserTs(
           userTs,
-          !incomingIsSteer && event.created_at != null && event.created_at > 0,
+          !incomingIsSteer &&
+            (isNewClockTurn || (event.created_at != null && event.created_at > 0)),
         );
         // 长回合切回/重连时，`/chat/watch` 会在回放头部补发本轮开场提问 `opening_user`（如 16:45）。
         // 若该提问已经退到当前 48 行尾窗折叠线之上（`outlineHit.index < historyOffsetRef.current`），
@@ -11748,13 +11858,17 @@ export function Chat({
       }
 
       case 'context_compacted': {
-        // Compaction changed the context WITHOUT a usage frame: update the footer
-        // meter right away instead of waiting for the next model response.
+        // Compaction changed the context WITHOUT a usage frame: update the target
+        // session's meter immediately, clear stale stream cursor, and persist snapshot.
+        const compactSid = event.session_id || activeIdRef.current || sessionId;
         retireCompactPendingNotice();
-        applyCompactedTokenSnapshot(activeIdRef.current, event.tokens);
-        // The daemon also sends SessionStatus("running"), but clear here too so a
-        // dropped status frame can never leave the shimmer stuck on "Compacting...".
-        setSessionCompacting(activeIdRef.current ?? sessionId, false);
+        if (compactSid) {
+          clearStreamCursor(compactSid);
+          applyCompactedTokenSnapshot(compactSid, event.tokens);
+          setSessionCompacting(compactSid, false);
+          if (activeIdRef.current === compactSid) saveTokenSnapshot(compactSid);
+          scheduleCanvasCacheSave();
+        }
         break;
       }
 

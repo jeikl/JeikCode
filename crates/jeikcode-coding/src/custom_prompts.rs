@@ -1352,37 +1352,29 @@ impl LifecycleHooks for FirstUserQueryHook {
     }
 }
 
-/// 剥离前端 `FirstUserQuery` 编辑区附带的预览版 `<system-reminder>...</system-reminder>`，
-/// 避免保存时与运行时 `StatusReminderHook` 注入的真实日期/会话 ID 重复。
+/// 仅剥离**未经过用户修改**的默认预览 `<system-reminder>...</system-reminder>` 后缀，
+/// 避免把前端默认展示用预览块冗余写入 `order.json`；若用户在 `<system-reminder>`
+/// 块内或空隙中加入/修改了任意内容，则原样保留，由运行时 `StatusReminderHook` 原地渲染占位符。
 fn strip_preview_reminder_suffix(text: &str) -> String {
-    let current = text.trim_end();
-    while let Some(start) = current.rfind("<system-reminder>") {
-        let rest = &current[start..];
-        let Some(rel_end) = rest.find("</system-reminder>") else {
-            break;
-        };
-        let end_idx = start + rel_end + "</system-reminder>".len();
-        let candidate = &rest[..rel_end + "</system-reminder>".len()];
-        if candidate.contains("{{current_date}}") || candidate.contains("{{current_session_id}}") {
-            let before = current[..start].trim_end();
-            let after = current[end_idx..].trim_start();
-            let rebuilt = if before.is_empty() {
-                after.to_string()
-            } else if after.is_empty() {
-                before.to_string()
-            } else {
-                format!("{before}\n{after}")
-            };
-            let next_trimmed = rebuilt.trim_end();
-            if next_trimmed == current {
-                break;
+    let trimmed = text.trim_end();
+    if let Some(start) = trimmed.rfind("<system-reminder>") {
+        let rest = &trimmed[start..];
+        if let Some(rel_end) = rest.find("</system-reminder>") {
+            let candidate = &rest[..rel_end + "</system-reminder>".len()];
+            let after = trimmed[start + rel_end + "</system-reminder>".len()..].trim();
+            if after.is_empty() && candidate.trim() == DEFAULT_SYSTEM_REMINDER_PREVIEW.trim() {
+                return trimmed[..start]
+                    .trim_end_matches(|c| c == '\n' || c == '\r' || c == ' ' || c == '\t')
+                    .to_string();
             }
-            // Check iteratively only when no suffix remains or continue stripping
-            return strip_preview_reminder_suffix(&rebuilt);
         }
-        break;
     }
     text.trim_end_matches(|c| c == '\r').to_string()
+}
+
+fn has_runtime_reminder_block(text: &str) -> bool {
+    text.contains("<system-reminder>")
+        && (text.contains("{{current_date}}") || text.contains("{{current_session_id}}"))
 }
 
 fn compose_first_user_query_content(fq: &FirstUserQueryConfig) -> String {
@@ -1391,7 +1383,11 @@ fn compose_first_user_query_content(fq: &FirstUserQueryConfig) -> String {
     } else {
         format!("{}{{{{user_input_wrap}}}}{}", fq.prefix, fq.suffix)
     };
-    format!("{body}\n\n{DEFAULT_SYSTEM_REMINDER_PREVIEW}")
+    if has_runtime_reminder_block(&fq.prefix) || has_runtime_reminder_block(&fq.suffix) {
+        body
+    } else {
+        format!("{body}\n\n{DEFAULT_SYSTEM_REMINDER_PREVIEW}")
+    }
 }
 
 fn display_prompt_file_path(scope: &str, working_dir: Option<&Path>, file_name: &str) -> String {
@@ -2343,6 +2339,56 @@ mod tests {
         )
         .unwrap();
         assert!(!ws_pref.join("user-wrap.md").exists());
+
+        invalidate_cache_for_test();
+    }
+
+    #[test]
+    #[serial_test::serial(jeikcode_home)]
+    fn custom_text_inside_first_user_query_reminder_is_preserved() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
+        let ws = tempfile::tempdir().unwrap();
+        invalidate_cache_for_test();
+
+        let cfg = load_prompts_config_in(home.path(), "global", None, false).unwrap();
+        let edited_content = concat!(
+            "{{user_input_wrap}}\n\n",
+            "<system-reminder>\n",
+            "块内前置\n",
+            "Current date: {{current_date}}\n\n",
+            "块内中间\n",
+            "Current session ID: {{current_session_id}} — Use this ONLY when the user reports session-data anomalies, when invoking a skill or tool that accepts a session ID, or when troubleshooting programmatic bugs.\n",
+            "打打死我\n",
+            "</system-reminder>"
+        );
+        let (_, suffix) = edited_content.split_once("{{user_input_wrap}}").unwrap();
+        let saved = save_prompts_config_in(
+            home.path(),
+            SavePromptsConfigRequest {
+                scope: "global".to_string(),
+                working_dir: None,
+                system_blocks: cfg.system_blocks,
+                user_input_wrap: Some(SaveUserInputWrapInput {
+                    content: cfg.user_input_wrap.content,
+                }),
+                user_blocks: cfg.user_blocks,
+                first_user_query: Some(SaveFirstUserQueryInput {
+                    content: Some(edited_content.to_string()),
+                    prefix: String::new(),
+                    suffix: suffix.to_string(),
+                }),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(saved.first_user_query.content, edited_content);
+        let reloaded = load_prompts_config_in(home.path(), "global", None, false).unwrap();
+        assert_eq!(reloaded.first_user_query.content, edited_content);
+        let fq = resolve_first_user_query(Some(ws.path()));
+        assert!(fq.suffix.contains("打打死我"));
+        assert!(fq.suffix.contains("块内前置"));
+        assert!(fq.suffix.contains("块内中间"));
 
         invalidate_cache_for_test();
     }

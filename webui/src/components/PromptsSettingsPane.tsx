@@ -115,7 +115,11 @@ function SparkHubGlyph() {
   );
 }
 
-const FIRST_QUERY_PROTECTED_PHRASES = ['Current date:', 'Current session ID:'];
+const FIRST_QUERY_PROTECTED_PHRASES = [
+  'Current date:',
+  'Current session ID:',
+  '— Use this ONLY when the user reports session-data anomalies, when invoking a skill or tool that accepts a session ID, or when troubleshooting programmatic bugs.',
+];
 
 function composeFirstQueryText(fq: Pick<FirstUserQueryTemplate, 'content' | 'prefix' | 'suffix' | 'system_reminder_preview'>): string {
   if (typeof fq.content === 'string' && fq.content.length > 0) return fq.content;

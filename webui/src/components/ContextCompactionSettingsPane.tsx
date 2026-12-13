@@ -16,6 +16,7 @@ import {
   minPrecompactRunwayTokens,
 } from '../lib/contextCompaction.ts';
 import { useSettings } from '../settings';
+import { onGlobalEvent } from '../lib/globalEvents';
 
 export interface ContextCompactionSettingsPaneProps {
   onRegisterDirtyCheck?: (fn: () => boolean) => void;
@@ -109,9 +110,11 @@ export function ContextCompactionSettingsPane({
   const previewCustomInputRef = useRef<HTMLInputElement>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const saveActionRef = useRef<() => void>(() => {});
   const isDirtyRef = useRef(false);
+  const syncCountRef = useRef(0);
 
   const isDirty = useMemo(() => !settingsEqual(draft, savedSnapshot), [draft, savedSnapshot]);
   const isAtDefaults = useMemo(
@@ -156,16 +159,31 @@ export function ContextCompactionSettingsPane({
     };
   }, []);
 
-  // 跨标签页同步保存后的设置
+  // 跨标签页同步保存后的设置，并在重连 sync 时防覆盖本地未保存编辑
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onSettings = (event: Event) => {
+      if (isDirtyRef.current || savingRef.current) return;
       const next = (event as CustomEvent<{ settings?: ContextCompactionSettings }>).detail?.settings;
       if (!next) return;
       syncUiFromSettings(next);
     };
     window.addEventListener('jeikcode:context_settings_changed', onSettings);
-    return () => window.removeEventListener('jeikcode:context_settings_changed', onSettings);
+    const unsubscribeGlobal = onGlobalEvent((ev) => {
+      if (ev.type !== 'sync') return;
+      if (++syncCountRef.current <= 1) return;
+      if (isDirtyRef.current || savingRef.current) return;
+      void getContextCompactionSettings()
+        .then((next) => {
+          if (isDirtyRef.current || savingRef.current) return;
+          syncUiFromSettings(next);
+        })
+        .catch(() => {});
+    });
+    return () => {
+      window.removeEventListener('jeikcode:context_settings_changed', onSettings);
+      unsubscribeGlobal();
+    };
   }, []);
 
   const isPrecompute = draft.compaction_strategy === 'precompute';
@@ -233,6 +251,7 @@ export function ContextCompactionSettingsPane({
 
   async function handleSave() {
     if (saving || loading) return;
+    savingRef.current = true;
     setSaving(true);
     setSavedSuccess(false);
     try {
@@ -309,6 +328,7 @@ export function ContextCompactionSettingsPane({
     } catch {
       /* ignore */
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }

@@ -214,6 +214,10 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
 
   const selectionVersion = useRef(0);
   const processDisplayVersion = useRef(0);
+  const themeVersion = useRef(0);
+  const escUndoVersion = useRef(0);
+  const modifiedFileActionVersion = useRef(0);
+  const headerFoldVersion = useRef(0);
   const pendingSave = useRef(Promise.resolve());
 
   // The config file is the global switch. A missing choice stays English.
@@ -279,8 +283,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     return save;
   }
 
-  // ESC 撤销是浏览器本地快捷键偏好：立即持久化，跨标签页通过 storage 事件同步。
-  function setEscUndoEnabled(next: boolean): void {
+  function applyEscUndoMirror(next: boolean): void {
     setEscUndoEnabledState(next);
     try {
       localStorage.setItem(ESC_UNDO_KEY, next ? '1' : '0');
@@ -289,7 +292,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }
 
-  function setChatModifiedFileAction(next: ChatModifiedFileAction): void {
+  function applyChatModifiedFileActionMirror(next: ChatModifiedFileAction): void {
     setChatModifiedFileActionState(next);
     try {
       localStorage.setItem(CHAT_MODIFIED_FILE_ACTION_KEY, next);
@@ -298,7 +301,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }
 
-  function setHeaderFoldEnabled(next: boolean): void {
+  function applyHeaderFoldMirror(next: boolean): void {
     setHeaderFoldEnabledState(next);
     try {
       localStorage.setItem(HEADER_FOLD_KEY, next ? '1' : '0');
@@ -316,42 +319,116 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }
 
-  // 全局工作过程展示模式：冷启动从 bootstrap/desktop-settings 对齐，变更后写盘并广播全端。
+  function persistDesktopPreference(update: Partial<DesktopSettings>): Promise<void> {
+    if (typeof postDesktopSettings !== 'function') {
+      return Promise.resolve();
+    }
+    const save = pendingSave.current
+      .then(() => postDesktopSettings(update))
+      .then((saved) => {
+        if (typeof window !== 'undefined' && saved) {
+          window.dispatchEvent(
+            new CustomEvent('jeikcode:desktop_settings_changed', {
+              detail: { settings: saved },
+            }),
+          );
+        }
+      });
+    pendingSave.current = save.catch(() => {});
+    return save;
+  }
+
+  function setTheme(next: Theme): void {
+    themeVersion.current += 1;
+    setThemeState(next);
+    void persistDesktopPreference({ theme: next });
+  }
+
+  function setEscUndoEnabled(next: boolean): void {
+    escUndoVersion.current += 1;
+    applyEscUndoMirror(next);
+    void persistDesktopPreference({ esc_undo_enabled: next });
+  }
+
+  function setChatModifiedFileAction(next: ChatModifiedFileAction): void {
+    modifiedFileActionVersion.current += 1;
+    applyChatModifiedFileActionMirror(next);
+    void persistDesktopPreference({ chat_modified_file_action: next });
+  }
+
+  function setHeaderFoldEnabled(next: boolean): void {
+    headerFoldVersion.current += 1;
+    applyHeaderFoldMirror(next);
+    void persistDesktopPreference({ header_fold_enabled: next });
+  }
+
+  // 全局 UI 偏好（过程展示 / 主题 / ESC 撤销 / 修改文件动作 / 顶栏折叠）：
+  // 冷启动从 bootstrap/desktop-settings 对齐，变更后写盘并广播全端。
   useEffect(() => {
     let cancelled = false;
-    const version = processDisplayVersion.current;
+    const initialVersions = {
+      process: processDisplayVersion.current,
+      theme: themeVersion.current,
+      escUndo: escUndoVersion.current,
+      fileAction: modifiedFileActionVersion.current,
+      headerFold: headerFoldVersion.current,
+    };
 
-    const applyRemoteSettings = (settings?: Partial<DesktopSettings> | null) => {
+    const applyRemoteSettings = (
+      settings: Partial<DesktopSettings> | null | undefined,
+      versions: typeof initialVersions,
+    ) => {
       if (cancelled || !settings) return;
-      const normalized = normalizeProcessDisplayMode(settings.process_display_mode);
-      if (!normalized) return;
-      applyProcessDisplayMirror(normalized);
+      if (versions.process === processDisplayVersion.current) {
+        const normalized = normalizeProcessDisplayMode(settings.process_display_mode);
+        if (normalized) applyProcessDisplayMirror(normalized);
+      }
+      if (
+        versions.theme === themeVersion.current &&
+        (settings.theme === 'light' || settings.theme === 'dark' || settings.theme === 'system')
+      ) {
+        setThemeState(settings.theme);
+      }
+      if (
+        versions.escUndo === escUndoVersion.current &&
+        typeof settings.esc_undo_enabled === 'boolean'
+      ) {
+        applyEscUndoMirror(settings.esc_undo_enabled);
+      }
+      if (
+        versions.fileAction === modifiedFileActionVersion.current &&
+        (settings.chat_modified_file_action === 'preview' || settings.chat_modified_file_action === 'diff')
+      ) {
+        applyChatModifiedFileActionMirror(settings.chat_modified_file_action);
+      }
+      if (
+        versions.headerFold === headerFoldVersion.current &&
+        typeof settings.header_fold_enabled === 'boolean'
+      ) {
+        applyHeaderFoldMirror(settings.header_fold_enabled);
+      }
     };
 
     if (typeof getBootstrap === 'function') {
       getBootstrap()
         .then((boot) => {
-          if (cancelled || version !== processDisplayVersion.current) return;
+          if (cancelled) return;
           if (boot?.desktop_settings) {
-            applyRemoteSettings(boot.desktop_settings);
+            applyRemoteSettings(boot.desktop_settings, initialVersions);
             return;
           }
           if (typeof getDesktopSettings === 'function') {
             return getDesktopSettings().then((settings) => {
-              if (!cancelled && version === processDisplayVersion.current) {
-                applyRemoteSettings(settings);
-              }
+              if (!cancelled) applyRemoteSettings(settings, initialVersions);
             });
           }
         })
         .catch(() => {
-          if (cancelled || version !== processDisplayVersion.current) return;
+          if (cancelled) return;
           if (typeof getDesktopSettings === 'function') {
             void getDesktopSettings()
               .then((settings) => {
-                if (!cancelled && version === processDisplayVersion.current) {
-                  applyRemoteSettings(settings);
-                }
+                if (!cancelled) applyRemoteSettings(settings, initialVersions);
               })
               .catch(() => {});
           }
@@ -359,9 +436,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     } else if (typeof getDesktopSettings === 'function') {
       getDesktopSettings()
         .then((settings) => {
-          if (!cancelled && version === processDisplayVersion.current) {
-            applyRemoteSettings(settings);
-          }
+          if (!cancelled) applyRemoteSettings(settings, initialVersions);
         })
         .catch(() => {});
     }
@@ -369,8 +444,14 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     const onDesktopSettings = (event: Event) => {
       const settings = (event as CustomEvent<{ settings?: Partial<DesktopSettings> }>).detail?.settings;
       if (!settings) return;
-      processDisplayVersion.current += 1;
-      applyRemoteSettings(settings);
+      const currentVersions = {
+        process: processDisplayVersion.current,
+        theme: themeVersion.current,
+        escUndo: escUndoVersion.current,
+        fileAction: modifiedFileActionVersion.current,
+        headerFold: headerFoldVersion.current,
+      };
+      applyRemoteSettings(settings, currentVersions);
     };
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('jeikcode:desktop_settings_changed', onDesktopSettings);
@@ -386,22 +467,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
   function setProcessDisplayMode(next: ProcessDisplayMode): Promise<void> {
     processDisplayVersion.current += 1;
     applyProcessDisplayMirror(next);
-    if (typeof postDesktopSettings !== 'function') {
-      return Promise.resolve();
-    }
-    const save = pendingSave.current
-      .then(() => postDesktopSettings({ process_display_mode: next }))
-      .then((saved) => {
-        if (typeof window !== 'undefined' && saved) {
-          window.dispatchEvent(
-            new CustomEvent('jeikcode:desktop_settings_changed', {
-              detail: { settings: saved },
-            }),
-          );
-        }
-      });
-    pendingSave.current = save.catch(() => {});
-    return save;
+    return persistDesktopPreference({ process_display_mode: next });
   }
 
   useEffect(() => {
@@ -525,7 +591,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
 
   return (
     <Ctx.Provider
-      value={{ theme, effectiveTheme, setTheme: setThemeState, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction, headerFoldEnabled, setHeaderFoldEnabled, processDisplayMode, setProcessDisplayMode }}
+      value={{ theme, effectiveTheme, setTheme, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction, headerFoldEnabled, setHeaderFoldEnabled, processDisplayMode, setProcessDisplayMode }}
     >
       {children}
     </Ctx.Provider>

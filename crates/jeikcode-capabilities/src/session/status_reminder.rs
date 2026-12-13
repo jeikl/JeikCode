@@ -299,9 +299,44 @@ pub fn rewrite_session_id_in_text(text: &str, new_session_id: &str) -> String {
     out
 }
 
+/// 将文本中首条用户输入模板预留的 `{{current_date}}` / `{{current_session_id}}` 占位符
+/// 原地渲染为当前真实日期时间与会话 ID，保留用户在 `<system-reminder>` 块空隙中加入的全部内容。
+fn render_reminder_placeholders(text: &mut String, now: DateTime<Local>, session_id: Option<&str>) {
+    if text.contains("{{current_date}}") {
+        let formatted_date = format!(
+            "{} ({}, {})",
+            now.format("%Y-%m-%d %H:%M:%S"),
+            now.format("%a"),
+            now.format("%:z")
+        );
+        *text = text.replace("{{current_date}}", &formatted_date);
+    }
+    if text.contains("{{current_session_id}}") {
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            *text = text.replace("{{current_session_id}}", sid);
+        }
+    }
+}
+
+/// 文本最后一个 `<system-reminder>...</system-reminder>` 块内是否已经包含 `Current date:`。
+fn has_status_reminder_block(text: &str) -> bool {
+    let Some(start) = text.rfind("<system-reminder>") else {
+        return false;
+    };
+    let rest = &text[start..];
+    let Some(end) = rest.find("</system-reminder>") else {
+        return false;
+    };
+    rest[..end].contains("Current date:")
+}
+
 /// 将会话 ID 提示补注到既有用户提问（通常为受 `sacred_floor` 压缩保护的首轮提问）尾部。
 /// 若已存在旧版 `Current session ID:` 标记，直接原地替换为新 ID 而非重复追加。
 fn inject_session_id_into_existing_prompt(text: &mut String, session_id: &str) {
+    if text.contains("{{current_session_id}}") {
+        *text = text.replace("{{current_session_id}}", session_id);
+        return;
+    }
     if text.contains(SESSION_ID_PREFIX) {
         let replaced = rewrite_session_id_in_text(text, session_id);
         if replaced != *text {
@@ -313,14 +348,18 @@ fn inject_session_id_into_existing_prompt(text: &mut String, session_id: &str) {
         return;
     }
     let sid_line = format_session_id_line(session_id);
-    const DATE_MARKER: &str = "<system-reminder>\nCurrent date:";
-    if let Some(marker_start) = text.rfind(DATE_MARKER) {
-        let after_marker = marker_start + "<system-reminder>\n".len();
-        if let Some(rel_nl) = text[after_marker..].find('\n') {
-            let line_end = after_marker + rel_nl;
-            if text[line_end..].contains("</system-reminder>") {
-                text.insert_str(line_end, &format!("\n\n{sid_line}"));
-                return;
+    if let Some(marker_start) = text.rfind("<system-reminder>") {
+        let rest = &text[marker_start..];
+        if rest.contains("</system-reminder>") {
+            if let Some(date_rel) = rest.find("Current date:") {
+                let date_abs = marker_start + date_rel;
+                if let Some(rel_nl) = text[date_abs..].find('\n') {
+                    let line_end = date_abs + rel_nl;
+                    if text[line_end..].contains("</system-reminder>") {
+                        text.insert_str(line_end, &format!("\n\n{sid_line}"));
+                        return;
+                    }
+                }
             }
         }
     }
@@ -337,8 +376,9 @@ impl LifecycleHooks for StatusReminderHook {
     }
 
     async fn turn_start(&self, convo: &mut Conversation) {
+        let now = Local::now();
+        let effective_sid = self.effective_session_id();
         self.reconcile_session_ids(convo);
-        let pending_session_id = self.pending_session_id_for_turn(convo);
         let first_real_idx = convo
             .messages
             .iter()
@@ -351,6 +391,21 @@ impl LifecycleHooks for StatusReminderHook {
             return;
         };
 
+        // 首条用户输入模板如果保留了定制后的 <system-reminder>，先原地渲染日期与会话 ID，
+        // 避免后续重复注入或把字面占位符直接发给模型。
+        if convo.messages[last_idx].text.contains("{{current_date}}")
+            || convo.messages[last_idx]
+                .text
+                .contains("{{current_session_id}}")
+        {
+            render_reminder_placeholders(
+                &mut convo.messages[last_idx].text,
+                now,
+                effective_sid.as_deref(),
+            );
+        }
+
+        let pending_session_id = self.pending_session_id_for_turn(convo);
         // 旧会话（首轮提问与当前提问不是同一条）统一补注到受 `sacred_floor` 保护的首轮提问尾部，
         // 避免落到后续轮次后在上下文压缩时被摘要裁掉。
         let session_id_for_query = if first_idx < last_idx {
@@ -363,7 +418,7 @@ impl LifecycleHooks for StatusReminderHook {
         };
 
         let query = &mut convo.messages[last_idx];
-        if query.text.contains("<system-reminder>\nCurrent date:") {
+        if has_status_reminder_block(&query.text) {
             if let Some(sid) = session_id_for_query.as_deref() {
                 inject_session_id_into_existing_prompt(&mut query.text, sid);
             }
@@ -372,7 +427,7 @@ impl LifecycleHooks for StatusReminderHook {
         query.text.push_str("\n\n");
         query
             .text
-            .push_str(&self.render_turn_start(Local::now(), session_id_for_query.as_deref()));
+            .push_str(&self.render_turn_start(now, session_id_for_query.as_deref()));
     }
 }
 
@@ -807,5 +862,31 @@ mod tests {
             convo2.messages[0].text.matches(SESSION_ID_PREFIX).count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn turn_start_renders_customized_first_user_query_reminder_in_place() {
+        let hook = StatusReminderHook::new().with_session_id("sess-custom-999");
+        let mut convo = Conversation::default();
+        convo.messages = vec![Message::user(concat!(
+            "你好\n\n",
+            "<system-reminder>\n",
+            "前置说明\n",
+            "Current date: {{current_date}}\n\n",
+            "中间补充\n",
+            "Current session ID: {{current_session_id}} — Use this ONLY when needed.\n",
+            "尾注\n",
+            "</system-reminder>"
+        ))];
+
+        hook.turn_start(&mut convo).await;
+        let out = &convo.messages[0].text;
+        assert!(!out.contains("{{current_date}}"));
+        assert!(!out.contains("{{current_session_id}}"));
+        assert!(out.contains("前置说明"));
+        assert!(out.contains("中间补充"));
+        assert!(out.contains("尾注"));
+        assert!(out.contains("Current session ID: sess-custom-999 — Use this ONLY when needed."));
+        assert_eq!(out.matches("<system-reminder>").count(), 1);
     }
 }

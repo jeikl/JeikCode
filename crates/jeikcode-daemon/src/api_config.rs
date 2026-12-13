@@ -1872,6 +1872,18 @@ fn default_process_display_mode() -> String {
     "key_details".to_string()
 }
 
+fn default_theme() -> String {
+    "system".to_string()
+}
+
+fn default_esc_undo_enabled() -> bool {
+    true
+}
+
+fn default_chat_modified_file_action() -> String {
+    "preview".to_string()
+}
+
 fn default_toggle_shortcut() -> String {
     "Ctrl+Alt+J".to_string()
 }
@@ -1893,6 +1905,18 @@ pub struct DesktopSettingsPayload {
     /// 工作过程展示模式：`"key_details"`（关键细节，默认）或 `"full"`（完整过程）。
     #[serde(default = "default_process_display_mode")]
     pub process_display_mode: String,
+    /// 界面主题偏好：`"system"`（跟随系统，默认）、`"light"` 或 `"dark"`。
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// 连续按 ESC 执行撤回/取消开关（默认开启）。
+    #[serde(default = "default_esc_undo_enabled")]
+    pub esc_undo_enabled: bool,
+    /// 对话中修改文件卡片点击默认动作：`"preview"`（默认）或 `"diff"`。
+    #[serde(default = "default_chat_modified_file_action")]
+    pub chat_modified_file_action: String,
+    /// 顶栏快捷操作折叠开关（默认关闭）。
+    #[serde(default)]
+    pub header_fold_enabled: bool,
     /// 仅 GitHub 仓库提交附带 JeikCode 共同署名 Trailer（默认开启）。
     #[serde(default = "default_github_coauthor")]
     pub github_coauthor: bool,
@@ -1925,6 +1949,10 @@ impl Default for DesktopSettingsPayload {
             agent_mode_policy: default_agent_mode_policy(),
             agent_global_mode: default_agent_global_mode(),
             process_display_mode: default_process_display_mode(),
+            theme: default_theme(),
+            esc_undo_enabled: default_esc_undo_enabled(),
+            chat_modified_file_action: default_chat_modified_file_action(),
+            header_fold_enabled: false,
             github_coauthor: default_github_coauthor(),
             runtime_model_switch: false,
             autostart: false,
@@ -1946,6 +1974,14 @@ pub struct DesktopSettingsUpdate {
     pub agent_global_mode: Option<String>,
     #[serde(default)]
     pub process_display_mode: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub esc_undo_enabled: Option<bool>,
+    #[serde(default)]
+    pub chat_modified_file_action: Option<String>,
+    #[serde(default)]
+    pub header_fold_enabled: Option<bool>,
     #[serde(default)]
     pub github_coauthor: Option<bool>,
     #[serde(default)]
@@ -1996,6 +2032,20 @@ pub(crate) fn normalize_desktop_settings(
         "key_details".to_string()
     } else {
         default_process_display_mode()
+    };
+    payload.theme = match payload.theme.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => default_theme(),
+    };
+    payload.chat_modified_file_action = if payload
+        .chat_modified_file_action
+        .trim()
+        .eq_ignore_ascii_case("diff")
+    {
+        "diff".to_string()
+    } else {
+        default_chat_modified_file_action()
     };
     payload.toggle_shortcut = payload.toggle_shortcut.trim().to_string();
     payload.autostart_error = payload
@@ -2066,6 +2116,24 @@ fn desktop_settings_from_object(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(default_process_display_mode),
+        theme: root
+            .get("theme")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(default_theme),
+        esc_undo_enabled: root
+            .get("esc_undo_enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(default_esc_undo_enabled),
+        chat_modified_file_action: root
+            .get("chat_modified_file_action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(default_chat_modified_file_action),
+        header_fold_enabled: root
+            .get("header_fold_enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         github_coauthor: root
             .get("github_coauthor")
             .and_then(serde_json::Value::as_bool)
@@ -2137,6 +2205,18 @@ pub(crate) fn merge_desktop_settings_at(
     if let Some(display_mode) = &update.process_display_mode {
         current.process_display_mode = display_mode.clone();
     }
+    if let Some(theme) = &update.theme {
+        current.theme = theme.clone();
+    }
+    if let Some(esc_undo) = update.esc_undo_enabled {
+        current.esc_undo_enabled = esc_undo;
+    }
+    if let Some(file_action) = &update.chat_modified_file_action {
+        current.chat_modified_file_action = file_action.clone();
+    }
+    if let Some(header_fold) = update.header_fold_enabled {
+        current.header_fold_enabled = header_fold;
+    }
     if let Some(enabled) = update.github_coauthor {
         current.github_coauthor = enabled;
     }
@@ -2172,6 +2252,22 @@ pub(crate) fn merge_desktop_settings_at(
     root.insert(
         "process_display_mode".to_string(),
         serde_json::Value::String(normalized.process_display_mode.clone()),
+    );
+    root.insert(
+        "theme".to_string(),
+        serde_json::Value::String(normalized.theme.clone()),
+    );
+    root.insert(
+        "esc_undo_enabled".to_string(),
+        serde_json::Value::Bool(normalized.esc_undo_enabled),
+    );
+    root.insert(
+        "chat_modified_file_action".to_string(),
+        serde_json::Value::String(normalized.chat_modified_file_action.clone()),
+    );
+    root.insert(
+        "header_fold_enabled".to_string(),
+        serde_json::Value::Bool(normalized.header_fold_enabled),
     );
     root.insert(
         "github_coauthor".to_string(),
@@ -3269,5 +3365,38 @@ mod tests {
 
         // 恢复默认值，避免污染同进程其余 Daemon 单测。
         let _ = sync_shared_context_compaction_config(ContextCompactionSettings::default());
+    }
+
+    #[test]
+    fn desktop_settings_syncs_ui_preferences_with_validation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+
+        let defaults = super::load_desktop_settings_payload_at(&path);
+        assert_eq!(defaults.theme, "system");
+        assert!(defaults.esc_undo_enabled);
+        assert_eq!(defaults.chat_modified_file_action, "preview");
+        assert!(!defaults.header_fold_enabled);
+
+        let saved = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                theme: Some("DARK".into()),
+                esc_undo_enabled: Some(false),
+                chat_modified_file_action: Some("DIFF".into()),
+                header_fold_enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(saved.theme, "dark");
+        assert!(!saved.esc_undo_enabled);
+        assert_eq!(saved.chat_modified_file_action, "diff");
+        assert!(saved.header_fold_enabled);
+
+        let reloaded = super::load_desktop_settings_payload_at(&path);
+        assert_eq!(reloaded.theme, "dark");
+        assert!(!reloaded.esc_undo_enabled);
+        assert_eq!(reloaded.chat_modified_file_action, "diff");
+        assert!(reloaded.header_fold_enabled);
     }
 }

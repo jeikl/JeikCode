@@ -210,6 +210,14 @@ export class ModelPerfStore {
     this.finish(sessionId, true);
   }
 
+  /** 权威新回合或重连对齐时解除上一个取消回合遗留的拦截锁，避免后续回放性能帧被吞。 */
+  unlockCancelled(sessionId: string | null | undefined): void {
+    if (!sessionId) return;
+    const state = this.states.get(sessionId);
+    if (!state || !state.cancelled) return;
+    state.cancelled = false;
+  }
+
   /** 权威空基线（例如首轮取消、回溯到空会话）：清除旧性能值。 */
   clear(sessionId: string | null | undefined): void {
     if (!sessionId) return;

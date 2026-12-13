@@ -9,6 +9,7 @@
  * “增量 + 回写缓存 + 刷新不丢”的既有语义）。
  */
 import {
+  invalidateApiGetCache,
   invalidateBootstrapCache,
   invalidateCapabilitiesCache,
   invalidateConfigCache,
@@ -91,6 +92,9 @@ export function emitGlobalEvent(event: GlobalWireEvent): void {
         }),
       );
     } catch {}
+  }
+  if (event.type === 'queue_updated') {
+    invalidateApiGetCache('/chat/queue');
   }
   if (event.type === 'schedules_updated') {
     try {

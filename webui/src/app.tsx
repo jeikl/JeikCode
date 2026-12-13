@@ -77,8 +77,12 @@ import {
   getActiveChatSessions,
   getHealth,
   getApprovalModeState,
+  getContextCompactionSettings,
+  getDesktopSettings,
   invalidateApiGetCache,
   invalidateBootstrapCache,
+  invalidateCapabilitiesCache,
+  invalidateConfigCache,
   checkUpdate,
   fetchUpgradeDiffs,
   postSessionSeen,
@@ -231,6 +235,26 @@ export function App() {
           // A reconnect may have missed activity/health while the socket was down.
           // Reconcile once on this edge; never fall back to periodic polling.
           if (reconnect) {
+            invalidateApiGetCache();
+            invalidateBootstrapCache();
+            invalidateConfigCache();
+            invalidateCapabilitiesCache();
+            window.dispatchEvent(new CustomEvent('jeikcode:config-reloaded'));
+            window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
+            void getDesktopSettings()
+              .then((settings) => {
+                window.dispatchEvent(
+                  new CustomEvent('jeikcode:desktop_settings_changed', { detail: { settings } }),
+                );
+              })
+              .catch(() => {});
+            void getContextCompactionSettings()
+              .then((settings) => {
+                window.dispatchEvent(
+                  new CustomEvent('jeikcode:context_settings_changed', { detail: { settings } }),
+                );
+              })
+              .catch(() => {});
             void getActiveChatSessions()
               .then((ids) => setLiveRunningIds(new Set(ids)))
               .catch(() => {});

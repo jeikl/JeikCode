@@ -442,8 +442,7 @@ function getCacheTtlMs(input: RequestInfo | URL): number {
   if (path === '/config') return 10_000;
   if (path === '/capabilities' || path === '/mcp/status') return 5_000;
   if (path === '/runtime/sessions') return 3_000;
-  // /chat/runtime 与 /chat/active 是停/走权威判定接口，绝不能返回陈旧缓存（仍由 inFlightGets 合并同帧并发请求）。
-  if (path === '/chat/queue') return 1_000;
+  // /chat/runtime、/chat/active、/chat/queue 是权威状态接口，绝不能返回陈旧缓存（仍由 inFlightGets 合并同帧并发请求）。
   if (/^\/projects\/[^/]+\/sessions$/.test(path)) return 10_000;
   return 0;
 }
@@ -2559,6 +2558,10 @@ export interface DesktopSettings {
   agent_mode_policy?: 'memory' | 'global';
   agent_global_mode?: ApprovalMode;
   process_display_mode?: ProcessDisplayMode;
+  theme?: 'light' | 'dark' | 'system';
+  esc_undo_enabled?: boolean;
+  chat_modified_file_action?: 'preview' | 'diff';
+  header_fold_enabled?: boolean;
   github_coauthor?: boolean;
   runtime_model_switch?: boolean;
   autostart?: boolean;
@@ -2579,6 +2582,10 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       agent_mode_policy: 'memory',
       agent_global_mode: 'build',
       process_display_mode: 'key_details',
+      theme: 'system',
+      esc_undo_enabled: true,
+      chat_modified_file_action: 'preview',
+      header_fold_enabled: false,
       github_coauthor: true,
       runtime_model_switch: false,
       autostart: false,
