@@ -45,7 +45,7 @@ auto_update_mins = 30
 在 TUI 中输入 `/update` 或 `/upgrade` 与终端 CLI 等价（WebUI 通过顶部更新弹窗与配置同步向导完成）；终端另支持 `jeikcode list` / `up` / `down` / `rollback` 管理通道与版本：
 
 ```bash
-# 交互式升级：下载新版并弹出配置差异列表（含 Unified Diff 与敏感字段脱敏），由用户逐项选择是否应用；用户 legacy rules/init 归档至 .legacy/，root 偏好移至 preferences/，已废弃种子文件直接清理（TUI 可输入 /update 或 /upgrade）
+# 交互式升级：下载新版并展示配置差异列表，按确认逐项应用（TUI 可输入 /update 或 /upgrade）
 jeikcode update
 jeikcode upgrade
 
@@ -81,12 +81,8 @@ jeikcode --host 0.0.0.0 --port 13457
 - **Windows**：写入注册表当前用户启动项。
 - 非交互环境跳过服务注册向导；端口与 Token 配置持久化于 `~/.jeikcode/webui-listen.json`。
 
-更新/回退只解析发布清单中实际存在的目标（当前为 win/mac/linux 的 x64 与 arm64）。不支持的 32 位用户态与 MIPS 会明确失败，不会下载错误架构的二进制。
+仅支持发布清单中提供的目标平台与架构（Windows / macOS / Linux 的 x64 与 arm64）。
 
 ---
 
-## 5. 热生效说明
-
-- **环境变量**：设置即刻生效，优先级最高。
-- **命令行设置**：`jeikcode update set <URL>` 立即持久化写入 `config.toml`。
-- **手改 `config.toml`**：保存后调用工具 `jeikcode_config(action="reload")` 或输入 `/reload` 即刻生效，无需重启进程。
+> 环境变量优先级最高并即刻生效；`jeikcode update set <URL>` 立即写入 `config.toml`，手改 `config.toml` 后调用 `jeikcode_config(action="reload")` 或输入 `/reload` 生效（详情见 `00`）。

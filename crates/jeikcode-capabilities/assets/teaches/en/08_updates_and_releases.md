@@ -45,7 +45,7 @@ auto_update_mins = 30
 Entering `/update` or `/upgrade` in the TUI matches the terminal CLI (WebUI uses the topbar update dialog and config-sync wizard); the CLI also provides `jeikcode list` / `up` / `down` / `rollback` for channel and version management:
 
 ```bash
-# Interactive upgrade: Downloads new release and opens config diff prompt (unified diff with secrets redacted); legacy rules/init archive to .legacy/, root preference files migrate to preferences/, and obsolete seed files are removed directly
+# Interactive upgrade: Downloads new release and shows config diff prompts for selective application (or enter /update / /upgrade in TUI)
 jeikcode update
 jeikcode upgrade
 
@@ -81,12 +81,8 @@ jeikcode --host 0.0.0.0 --port 13457
 - **Windows**: Writes to registry under current user Run keys.
 - Non-interactive environments skip the service wizard. Port and token configurations persist in `~/.jeikcode/webui-listen.json`.
 
-Updates and rollbacks only resolve targets published in the release manifest (currently x64/arm64 for Windows, macOS and Linux). Unsupported 32-bit userlands and MIPS fail explicitly instead of downloading a wrong-architecture binary.
+Only platform architectures published in the release manifest (x64/arm64 for Windows, macOS, and Linux) are supported.
 
 ---
 
-## 5. Reload & Effective Semantics
-
-- **Environment Variables**: Take effect immediately with highest priority.
-- **CLI Commands**: `jeikcode update set <URL>` persists immediately to `config.toml`.
-- **Manual Edits**: Modifying `config.toml` directly requires invoking `jeikcode_config(action="reload")` or entering `/reload` to apply without process restart.
+> Environment variables apply immediately with highest precedence; `jeikcode update set <URL>` persists to `config.toml` immediately, and manual `config.toml` edits take effect via `jeikcode_config(action="reload")` or `/reload` (see `00`).

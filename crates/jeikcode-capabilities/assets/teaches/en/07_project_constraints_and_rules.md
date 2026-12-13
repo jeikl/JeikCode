@@ -4,7 +4,7 @@
 
 ## 1. Two-Tier Project Instruction Hierarchy
 
-The system resolves and injects project instructions as **two independent blocks**: the global tier → `<user_preferences>`, the project tier → `<project_instructions>` (both are frozen synthetic-user blocks placed before the first real query, inside the compaction-protected floor):
+The system resolves and injects project instructions as **two independent blocks**: the global tier → `<user_preferences>`, the project tier → `<project_instructions>`:
 
 | Tier | File Path (First matching hit in order) | Inject Block | Purpose & Nuances |
 | :--- | :--- | :--- | :--- |
@@ -29,44 +29,28 @@ The system supports 3 specialized domain knowledge files within the project, che
 
 ---
 
-## 3. Project-Specific Capability Extension Paths
-
-| Extension | Path Location |
-| :--- | :--- |
-| **Project Skills** | `<workspace>/.skills/<skill-name>/SKILL.md` or `<workspace>/.jeikcode/skills/<skill-name>/SKILL.md` |
-| **Prompt Wrap** | `<workspace>/.jeikcode/preferences/user-wrap.md`, `<workspace>/.jeikcode/user-wrap.md`, or `<workspace>/user-wrap.md` |
-| **Project MCP** | `<workspace>/.jeikcode/mcp.json` (preferred) or legacy `<workspace>/.mcp.json` |
-| **Project Thesaurus** | `<workspace>/.jeikcode/thesaurus/*.txt` |
-| **Index/Search Ignore** | `<workspace>/.codegraphignore` (Noise rules for code graph and the default glob/grep filter; `include_ignored=true` opens them) |
-| **Sensitive Credential Rules (Unconditional Graph + Search Exclusion)** | `<workspace>/.codegraphignore.graph` (`.env`, secrets, SSH keys are unconditionally excluded from graph indexing and glob/grep; inspect only via explicit `read` with approval) |
-
----
-
-## 4. Recommended Project Directory Layout
+## 3. Recommended Project Directory Layout
 
 ```text
 my-project/
-├── AGENTS.md                 # Project architecture boundaries & development constraints
+├── AGENTS.md                 # Project architecture boundaries & standards (details in §1)
+├── .codegraphignore          # Project index/search noise ignore rules (extends global 06)
+├── .codegraphignore.graph    # Project sensitive-credential exclusion rules (extends global 06)
 ├── .jeikcode/
-│   ├── mcp.json              # Preferred project-specific MCP config (legacy .mcp.json fallback)
+│   ├── mcp.json              # Project MCP config (details in 03; legacy .mcp.json fallback)
 │   ├── preferences/
-│   │   ├── memory.md         # Project long-term memory
-│   │   └── user-wrap.md      # Project-specific prompt wrapper
+│   │   ├── memory.md         # Project long-term memory (details in 01)
+│   │   └── user-wrap.md      # Project prompt wrapper (details in 01)
 │   ├── skills/
 │   │   └── disabled.json     # Project disabled skills list
 │   ├── rules.md              # Business logic & state machine rules
 │   ├── glossary.md           # Business terminology glossary
 │   ├── dbwords.md            # Database schema dictionary
 │   └── thesaurus/
-│       └── biz.txt           # Project bilingual thesaurus
+│       └── biz.txt           # Project bilingual thesaurus (details in 04)
 └── .skills/
     └── deploy-check/
-        └── SKILL.md          # Project-specific deployment skill
+        └── SKILL.md          # Project deployment skill (details in 03)
 ```
 
----
-
-## 5. Reload & Effective Semantics
-
-- **Automatic Hot-Reload**: `AGENTS.md`, `preferences/AGENTS.md`, `JEIKCODE.md`, `rules.md`, `glossary.md`, `dbwords.md`, `preferences/user-wrap.md`, and `thesaurus/*.txt` are read fresh at the start of every turn, **never requiring a restart or reload**.
-- **Active Reload Required**: Modifying project-level `.jeikcode/mcp.json`, `.mcp.json`, `skills/disabled.json`, or `.skills/` requires calling `jeikcode_config(action="reload")` or entering `/mcp reload` or `/reload` (WebUI saves reload automatically).
+> Reload semantics: `AGENTS.md`, `rules.md` / `glossary.md` / `dbwords.md`, `user-wrap.md`, and thesaurus files reload automatically every turn; `mcp.json` and `skills/` require a reload (see `00`).

@@ -77,7 +77,7 @@ jeikcode mcp logout github
   - `"global"`：全局级共享。跨所有项目与会话复用单例进程，生命周期贯穿应用。适合完全无本地工程状态的纯云端或公共服务（如 Brave 网页搜索、公网翻译等），实现资源极限轻量。
   - `"project"`（默认）：项目级共享单例。同项目下所有会话复用同一子进程，生命周期跟随项目。适合无状态或工程级工具（如 filesystem、git、代码分析）。
   - `"session"`：会话级独立隔离。每个会话单独启动一个独立子进程，并自动向子进程注入环境变量 `JEIKCODE_SESSION_ID=<当前会话ID>`。适合浏览器（Playwright）、有状态调试器等需要独占沙箱的工具。
-  - **进程闲置回收**：在 `scope: "session"` 模式下，当会话切走且距离上次工具调用超过 `[mcp.session] idle_ttl_secs`（默认 600 秒 / 10 分钟）时，系统会自动回收终止该进程释放资源；在 `config.toml` 中设置 `idle_ttl_secs = 0` 可关闭闲置回收。
+  - **进程闲置回收**：`scope: "session"` 的闲置回收超时由 `05` 中的 `[mcp.session] idle_ttl_secs` 控制。
 - **`maxConcurrentCalls` 并发调用上限（单服务并发控制）**：
   - **缺省默认值**：`8`（不写即为 8，支持最多 8 个请求同时并发执行，适合文件读取、网页搜索等无状态服务）；
   - **允许范围**：`1 ~ 64`；
@@ -87,19 +87,7 @@ jeikcode mcp logout github
 - **`disabled` 临时禁用**：
   - 设为 `true` 即可临时停用该服务而无需删除配置。
 
-### 1.5 守护进程 REST API
-
-Daemon 提供 MCP 服务的动态管理与热重载接口：
-
-- `GET /api/mcp/status`：获取当前 MCP 服务与连接状态。
-- `POST /api/mcp/add`：动态添加/更新 stdio 或 http MCP 配置并触发重载。
-  - 请求体示例：`{ "name": "remote-api", "url": "https://mcp.example.com/sse", "trust": true }`
-- `POST /api/mcp/remove`：动态删除 MCP 配置并触发重载。
-  - 请求体示例：`{ "name": "remote-api", "global": false }`
-- `DELETE /api/mcp/:name`：通过路径参数删除指定 MCP 服务。
-- `POST /api/mcp/reload`：手动触发 MCP 实例重载。
-
-### 1.6 重载与生效方式
+### 1.5 重载与生效方式
 
 修改配置后**无需重启 JeikCode 进程**：
 
@@ -109,7 +97,7 @@ Daemon 提供 MCP 服务的动态管理与热重载接口：
 | **终端命令** | `/mcp reload` | WebUI / TUI 重新读取配置并后台重连。 |
 | **WebUI 界面** | 侧栏 MCP 菜单的「刷新按钮」 | 点按即可即时重新挂载。 |
 | **状态查看** | `/mcp` | 列出当前所有 MCP 服务连接状态。 |
-| **信任授权** | `/mcp trust` | 信任门只审「能不能被加载」：项目级 `.jeikcode/mcp.json` / `.mcp.json` 在未信任项目里默认被拦截，但开关（GLOBAL/PROJECT union-disabled，Skills 启用状态持久化于 `~/.jeikcode/skills/disabled.json` 与 `.jeikcode/skills/disabled.json`）才是是否加载的唯一权威。WebUI 检测到拦截或拨开 MCP 开关时会自动静默信任，并通过 SSE 与侧栏实时双向同步；TUI / 命令行需 `/mcp trust` 显式授权。 |
+| **信任授权** | `/mcp trust` | 工作区级 `.jeikcode/mcp.json` / `.mcp.json` 在未信任项目里默认被拦截；TUI / CLI 需运行 `/mcp trust` 授权，WebUI 在开启对应开关时自动信任。MCP 启停由 `disabled` 字段控制，Skills 启用状态持久化于 `~/.jeikcode/skills/disabled.json` 与 `.jeikcode/skills/disabled.json`。 |
 
 ---
 
@@ -149,13 +137,10 @@ description: 专精于代码审查与架构规范检查。当用户要求 review
 - `scripts/`：放辅助脚本或模板。
 
 ### 2.4 查看与重载
-- 在 WebUI 或 TUI 输入 `/skills` 浏览当前已挂载技能。
-- 新增或修改 `SKILL.md` 后，调用工具 `jeikcode_config(action="reload")` 或输入 `/reload` 即可在下一轮生效。
+- 在 WebUI 或 TUI 输入 `/skills` 浏览已挂载技能；增删或修改后按上方 `1.5` 方式触发重载即可生效。
 
 ---
 
 ## 3. Plugins 插件管理
 
-- 插件主目录：`~/.jeikcode/plugins/`。
-- 可在 TUI 输入 `/plugin`（或终端 `jeikcode plugin`）浏览、安装与卸载插件。
-- 安装或更新插件后调用工具 `jeikcode_config(action="reload")` 立即生效，无需重启。
+- 插件主目录：`~/.jeikcode/plugins/`；在 TUI 输入 `/plugin`（或终端 `jeikcode plugin`）管理插件，变更后重载即生效（无需重启）。

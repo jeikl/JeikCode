@@ -601,13 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn embedded_prompts_guide_documents_sacred_floor_and_ui_visibility() {
+    fn embedded_prompts_guide_documents_wrap_placeholders_without_internals() {
         for doc in [DOC_PROMPTS, DOC_PROMPTS_EN] {
-            assert!(doc.contains("sacred_floor"));
             assert!(doc.contains("{{user_input_wrap}}"));
             assert!(doc.contains("{{current_date}}"));
             assert!(doc.contains("{{current_session_id}}"));
-            assert!(doc.contains("Message.display_text"));
+            assert!(!doc.contains("sacred_floor"));
+            assert!(!doc.contains("Message.display_text"));
             assert!(!doc.contains("insert_mode"));
             assert!(!doc.contains("project_instructions >> memory"));
         }

@@ -4,7 +4,7 @@
 
 ## 1. 两层项目指令配置
 
-系统自动匹配并把两层指令注入为**相互独立的块**：全局层 → `<user_preferences>` 块，项目层 → `<project_instructions>` 块（两者都是首条真实提问之前的 frozen synthetic user 块，处于压缩保护区内）：
+系统自动匹配并把两层指令注入为**相互独立的块**：全局层 → `<user_preferences>` 块，项目层 → `<project_instructions>` 块：
 
 | 层级 | 配置文件路径（按顺序匹配首个命中项） | 注入块 | 适用场景与差异说明 |
 | :--- | :--- | :--- | :--- |
@@ -29,44 +29,28 @@
 
 ---
 
-## 3. 项目级专属能力扩展路径
-
-| 扩展项 | 放置路径 |
-| :--- | :--- |
-| **项目技能** | `<workspace>/.skills/<skill-name>/SKILL.md` 或 `<workspace>/.jeikcode/skills/<skill-name>/SKILL.md` |
-| **提问包装** | `<workspace>/.jeikcode/preferences/user-wrap.md`、`<workspace>/.jeikcode/user-wrap.md` 或 `<workspace>/user-wrap.md` |
-| **专属 MCP** | `<workspace>/.jeikcode/mcp.json`（推荐）或兼容旧根 `<workspace>/.mcp.json` |
-| **专属词林** | `<workspace>/.jeikcode/thesaurus/*.txt` |
-| **索引/搜索忽略** | `<workspace>/.codegraphignore`（构建符号图谱与 glob/grep 默认过滤的噪声规则；`include_ignored=true` 可打开） |
-| **敏感凭据规则（图谱 + 搜索无条件排除）** | `<workspace>/.codegraphignore.graph`（`.env`、密钥、SSH 等敏感凭据图谱与 glob/grep 无条件排除；需用 `read` 指定显式路径并经审批查看） |
-
----
-
-## 4. 推荐项目配置结构
+## 3. 推荐项目配置结构
 
 ```text
 my-project/
-├── AGENTS.md                 # 项目架构边界与开发约束
+├── AGENTS.md                 # 项目架构边界与开发约束（详情见 §1）
+├── .codegraphignore          # 项目索引/检索噪声忽略规则（补充全局 06）
+├── .codegraphignore.graph    # 项目敏感凭据排除规则（补充全局 06）
 ├── .jeikcode/
-│   ├── mcp.json              # 推荐项目专属 MCP 配置（兼容根目录 .mcp.json）
+│   ├── mcp.json              # 项目专属 MCP 配置（详情见 03；兼容根目录 .mcp.json）
 │   ├── preferences/
-│   │   ├── memory.md         # 项目长期记忆
-│   │   └── user-wrap.md      # 专属提问包装
+│   │   ├── memory.md         # 项目长期记忆（详情见 01）
+│   │   └── user-wrap.md      # 专属提问包装（详情见 01）
 │   ├── skills/
 │   │   └── disabled.json     # 项目级禁用技能清单
 │   ├── rules.md              # 业务规则与状态机约束
 │   ├── glossary.md           # 业务术语表
 │   ├── dbwords.md            # 数据库表与字段说明
 │   └── thesaurus/
-│       └── biz.txt           # 业务双语词林
+│       └── biz.txt           # 业务双语词林（详情见 04）
 └── .skills/
     └── deploy-check/
-        └── SKILL.md          # 专属部署检查技能
+        └── SKILL.md          # 项目专属技能（详情见 03）
 ```
 
----
-
-## 5. 热生效说明
-
-- **自动热生效**：`AGENTS.md`、`preferences/AGENTS.md`、`JEIKCODE.md`、`rules.md`、`glossary.md`、`dbwords.md`、`preferences/user-wrap.md`、`thesaurus/*.txt` 在每轮对话开始时自动读取最新内容，**无需重启或重载**。
-- **需触发热生效**：修改项目级 `.jeikcode/mcp.json`、`.mcp.json`、`skills/disabled.json` 或 `.skills/` 后，需调用工具 `jeikcode_config(action="reload")` 或输入 `/mcp reload`、`/reload` 生效（WebUI 修改会自动重载）。
+> 生效规则：`AGENTS.md`、`rules.md` / `glossary.md` / `dbwords.md`、`user-wrap.md` 与词林每轮自动读取生效；`mcp.json` 与 `skills/` 变更需重载（详情见 `00`）。
