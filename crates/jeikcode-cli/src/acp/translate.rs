@@ -136,6 +136,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         };
         let u = event_to_update(&AgentEvent::ToolResult { result }).unwrap();
         let v = serde_json::to_value(&u).unwrap();
