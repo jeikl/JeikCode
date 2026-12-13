@@ -6787,6 +6787,107 @@ Dependencies verified.
             "successful manual /compact must unlock auto suppression"
         );
     }
+
+    #[test]
+    fn active_edited_reads_prepend_file_headers_and_inherit_prior_anchor_turn_prompt() {
+        let rt_cfg = ContextCompactionRuntimeConfig::default();
+        // 模拟第 1 次压缩已把 Turn 1 压走并保留在 sacred_floor([1])，
+        // 而第 1 次锚点([2])记录了真正进行中的 Turn 2 `<original-turn-prompt>`，后面跟着 steer([3])。
+        let prior_anchor = format!(
+            "{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n<original-turn-prompt>\n新增默认资产 Toolcall Batch\n</original-turn-prompt>\n## 1. Original User Messages\n- ...\n## 2. Task Breakdown, Artifacts & Status\n- ...\n## 3. Notes & User Preferences\n- none"
+        );
+        let mut msgs = vec![
+            Message::system("sys"),
+            Message::user("Turn 1: 扫描 beta 更新报告"),
+            Message::synthetic_user(prior_anchor),
+        ];
+        let mut steer = Message::user("恢复默认按钮也要恢复新资产");
+        steer.is_steer = true;
+        msgs.push(steer);
+
+        // 两个被编辑且 > 4000 chars 的长文件 read（末尾才带 `File:` 元信息，模拟真实 read 输出被截断）。
+        let long_doc_a = format!(
+            "1→# Doc A\n{}\n\nFile: docs/a.md\nTotal Lines: 120 | Total Bytes: 6000",
+            "甲".repeat(4_800)
+        );
+        let long_doc_b = format!(
+            "1→# Doc B\n{}\n\nFile: docs/b.md\nTotal Lines: 120 | Total Bytes: 6000",
+            "乙".repeat(4_800)
+        );
+        msgs.push(Message::assistant(
+            "read docs a and b",
+            vec![
+                ToolCall {
+                    id: "ra".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"docs/a.md","offset":1}"#.into(),
+                },
+                ToolCall {
+                    id: "rb".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"docs/b.md","offset":1}"#.into(),
+                },
+            ],
+        ));
+        msgs.push(Message::tool_result("ra", &long_doc_a, false));
+        msgs.push(Message::tool_result("rb", &long_doc_b, false));
+
+        // 加一个无法被 FitRung 压缩的纯文本助手步拉高前段占位，确保 steer([3]) 与两个 read([4..7]) 确定落入被排水区间。
+        msgs.push(Message::assistant(&"Z".repeat(36_000), vec![]));
+
+        // 最新保留步：编辑了 docs/a.md 与 docs/b.md，并留下足以占满 tail_cap (~25K) 的不可压缩文本。
+        msgs.push(Message::assistant(
+            &format!("editing both docs: {}", "K".repeat(72_000)),
+            vec![
+                ToolCall {
+                    id: "ea".into(),
+                    name: "edit".into(),
+                    arguments: r#"{"path":"docs/a.md","old_string":"a","new_string":"b"}"#.into(),
+                },
+                ToolCall {
+                    id: "eb".into(),
+                    name: "edit".into(),
+                    arguments: r#"{"path":"docs/b.md","old_string":"a","new_string":"b"}"#.into(),
+                },
+            ],
+        ));
+        msgs.push(Message::tool_result("ea", "edited a", false));
+        msgs.push(Message::tool_result("eb", &"R".repeat(12_000), false));
+
+        let (_, split_opt) =
+            compaction_summary::resolve_drain_target(&msgs, 2, &rt_cfg, 100_000, false, None);
+        let split = split_opt.expect("expected second-gen giant turn split");
+        assert_eq!(
+            split.preserved_turn_prompt, "新增默认资产 Toolcall Batch",
+            "second-gen split must inherit prior anchor's <original-turn-prompt> instead of duplicating Turn 1 from sacred_floor"
+        );
+        assert_eq!(split.preserved_steers, vec!["恢复默认按钮也要恢复新资产"]);
+        assert_eq!(split.preserved_active_reads.len(), 2);
+
+        let prefix = compaction_summary::format_giant_turn_preserved_prefix(&split);
+        assert!(
+            prefix.contains("=== File: docs/a.md (offset=1) ===\n1→# Doc A"),
+            "clipped read a must retain file path header at top"
+        );
+        assert!(
+            prefix.contains("[... ")
+                && prefix.contains("=== File: docs/b.md (offset=1) ===\n1→# Doc B"),
+            "clipped read b must be cleanly separated with its own file path header"
+        );
+        assert!(
+            prefix.contains("omitted ...]\n\n=== File: docs/b.md"),
+            "consecutive read excerpts must be separated by a blank line"
+        );
+        let anchored = compaction_summary::assemble_anchored_summary(
+            "## 1. Original User Messages\n- test",
+            None,
+            Some(&prefix),
+        );
+        assert!(
+            anchored.contains("</active-edited-reads>\n\n## 1. Original User Messages"),
+            "giant_prefix must end with a blank line before Markdown headings"
+        );
+    }
 }
 
 /// Tiny test helper to chain two assistant tool calls into one message (a real assistant

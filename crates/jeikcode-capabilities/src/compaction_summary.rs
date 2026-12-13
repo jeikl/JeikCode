@@ -495,13 +495,35 @@ pub(super) fn plan_step_split_in_span(
 
     // 锁定四锚点前三项文字原文（第 4 项为归档 .pin，在 apply_plan/archive_span 落盘），
     // 剥离运行时注入的 `<system-reminder>` 与 `[jeikcode-steer]` 调度八股文，避免锚点冗余膨胀。
-    let preserved_turn_prompt = msgs
-        .get(turn_start)
-        .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "(empty turn prompt)".to_string());
+    // 若当前轮承接在前代压缩锚点之后且 `turn_start < floor`（`complete_turn_starts` 因旧回复已入摘要而退回首轮），
+    // 优先继承前代锚点保存的 `<original-turn-prompt>`（或首个非 steer 新用户提问），避免误把已被 `sacred_floor`
+    // 永久保留的首轮提问覆盖成当前轮目标。
+    let prior_anchor = find_prior_anchor(&msgs[floor..drain_to]);
+    let preserved_turn_prompt = if turn_start < floor {
+        if let Some(anchor_body) = prior_anchor {
+            extract_anchor_original_turn_prompt(anchor_body)
+                .or_else(|| {
+                    msgs[floor..drain_to]
+                        .iter()
+                        .find(|m| m.role == Role::User && !m.synthetic && !m.is_steer)
+                        .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
+                        .filter(|t| !t.is_empty())
+                })
+                .unwrap_or_default()
+        } else {
+            msgs.get(turn_start)
+                .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "(empty turn prompt)".to_string())
+        }
+    } else {
+        msgs.get(turn_start)
+            .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "(empty turn prompt)".to_string())
+    };
 
-    let steer_start = (turn_start + 1).min(drain_to);
+    let steer_start = (turn_start + 1).max(floor).min(drain_to);
     let preserved_steers: Vec<String> = msgs[steer_start..drain_to]
         .iter()
         .filter(|m| m.role == Role::User && m.is_steer)
@@ -510,6 +532,7 @@ pub(super) fn plan_step_split_in_span(
         .collect();
 
     // 采集从 `turn_start` 起被编辑过的活跃文件，在 `[floor..drain_to)` 区间内对应的最新 read 摘录（P0.1 修复）。
+    // 每条摘录开头显式标注 `=== File: <path> (offset=...) ===`，避免工具末尾的 `File:` 元信息被 4K 截断后丢失路径或前后粘连。
     let meta_map = collect_tool_call_meta(msgs);
     let mut active_reads: Vec<usize> =
         active_edited_latest_read_indices(msgs, turn_start, &meta_map)
@@ -525,13 +548,26 @@ pub(super) fn plan_step_split_in_span(
             break;
         }
         if let Some(m) = msgs.get(idx) {
-            let excerpt = clip_read_excerpt(
-                &m.text,
-                ACTIVE_EDITED_READ_EXCERPT_CHARS.min(remaining_budget),
-            );
-            if !excerpt.is_empty() {
-                total_excerpt_chars += excerpt.chars().count();
-                preserved_active_reads.push(excerpt);
+            let tool_meta = m.tool_call_id.as_deref().and_then(|id| meta_map.get(id));
+            let header = match tool_meta.and_then(|tm| tm.path.as_deref()) {
+                Some(path) => match tool_meta.and_then(|tm| tm.offset).filter(|&o| o > 0) {
+                    Some(offset) => format!("=== File: {path} (offset={offset}) ===\n"),
+                    None => format!("=== File: {path} ===\n"),
+                },
+                None => String::new(),
+            };
+            let header_chars = header.chars().count();
+            let body_budget = ACTIVE_EDITED_READ_EXCERPT_CHARS
+                .min(remaining_budget)
+                .saturating_sub(header_chars);
+            if body_budget < 64 {
+                break;
+            }
+            let body = clip_read_excerpt(&m.text, body_budget);
+            if !body.is_empty() {
+                let block = format!("{header}{body}");
+                total_excerpt_chars += block.chars().count();
+                preserved_active_reads.push(block);
             }
         }
     }
@@ -544,6 +580,16 @@ pub(super) fn plan_step_split_in_span(
         preserved_steers,
         preserved_active_reads,
     })
+}
+
+fn extract_anchor_original_turn_prompt(anchor_body: &str) -> Option<String> {
+    let start_tag = "<original-turn-prompt>\n";
+    let end_tag = "\n</original-turn-prompt>";
+    let start = anchor_body.find(start_tag)? + start_tag.len();
+    let rest = anchor_body.get(start..)?;
+    let end = rest.find(end_tag)?;
+    let extracted = rest[..end].trim();
+    (!extracted.is_empty()).then(|| extracted.to_string())
 }
 
 /// 裁剪单条活跃文件 read 摘录至指定字符上限（UTF-8 边界安全）。
@@ -569,6 +615,9 @@ pub(super) fn format_giant_turn_preserved_prefix(plan: &GiantTurnSplitPlan) -> S
         out.push_str("\n</original-turn-prompt>\n");
     }
     if !plan.preserved_steers.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
         out.push_str("<active-turn-steers>\n");
         for steer in &plan.preserved_steers {
             out.push_str("- ");
@@ -578,8 +627,14 @@ pub(super) fn format_giant_turn_preserved_prefix(plan: &GiantTurnSplitPlan) -> S
         out.push_str("</active-turn-steers>\n");
     }
     if !plan.preserved_active_reads.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
         out.push_str("<active-edited-reads>\n");
-        for r in &plan.preserved_active_reads {
+        for (i, r) in plan.preserved_active_reads.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
             out.push_str(r);
             out.push('\n');
         }
@@ -1101,7 +1156,7 @@ pub(super) fn assemble_anchored_summary(
     let mut out = format!("{ANCHOR_SENTINEL}\n{SUMMARY_FRAMING}\n");
     if let Some(gp) = giant_prefix.map(str::trim).filter(|g| !g.is_empty()) {
         out.push_str(gp);
-        out.push('\n');
+        out.push_str("\n\n");
     }
     out.push_str(&clean_body);
     attach_archive_pointer_deduped(&mut out, pointer);
