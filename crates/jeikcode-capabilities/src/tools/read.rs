@@ -526,10 +526,18 @@ impl Tool for ReadFileTool {
                 "max_matches": {
                     "type": "integer",
                     "description": "Maximum matches to show for keyword. Used only when keyword is specified; ignored otherwise. If omitted, all matches are shown."
-                }
+                },
+                "priority": super::priority_schema_property(),
+                "continue_on_error": super::continue_on_error_schema_property()
             },
             "required": ["path"]
         })
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
+    }
+    fn continue_on_error(&self, args: &str) -> bool {
+        super::parse_continue_on_error(args)
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -2302,15 +2310,22 @@ mod tests {
             "external schema must not expose key_string: {schema_str}"
         );
 
-        // Schema properties must not contain any "default" keys (defaults live at execution layer)
+        // Schema properties must not contain any "default" keys (defaults live at execution layer),
+        // except the shared scheduling parameters whose schema factory declares them explicitly.
         if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
             for (field, val) in props {
+                if matches!(field.as_str(), "priority" | "continue_on_error") {
+                    continue;
+                }
                 assert!(
                     val.get("default").is_none(),
                     "property '{field}' in parameters_schema must NOT have a default field"
                 );
             }
         }
+        let priority_args = r#"{"path":"x","priority":-2,"continue_on_error":true}"#;
+        assert_eq!(tool.execution_priority(priority_args), -2);
+        assert!(tool.continue_on_error(priority_args));
 
         // Verify cross-crate prompt files consistency when available
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

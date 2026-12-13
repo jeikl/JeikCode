@@ -16600,6 +16600,7 @@ mod chat_event_type_tests {
                     content: "hi".into(),
                     is_error: false,
                     images: Vec::new(),
+                    exit_status: None,
                 },
             },
             "sess-timing",

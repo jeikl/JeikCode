@@ -76,10 +76,18 @@ impl Tool for GlobTool {
                     "type": "boolean",
                     "default": false,
                     "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies)."
-                }
+                },
+                "priority": super::priority_schema_property(),
+                "continue_on_error": super::continue_on_error_schema_property()
             },
             "required": ["pattern"]
         })
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
+    }
+    fn continue_on_error(&self, args: &str) -> bool {
+        super::parse_continue_on_error(args)
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -1260,17 +1268,27 @@ mod tests {
 
     #[tokio::test]
     async fn anti_blind_scan_defenses_schema_cancel_and_sensitive_badge() {
-        // C4: Schema 精简为 4 个参数
+        // C4: 4 个业务参数 + priority / continue_on_error
         let schema = GlobTool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.len(),
-            4,
-            "glob schema must expose exactly 4 params: {props:?}"
+            6,
+            "glob schema must expose exactly 6 params: {props:?}"
         );
-        for k in ["pattern", "path", "limit", "include_ignored"] {
+        for k in [
+            "pattern",
+            "path",
+            "limit",
+            "include_ignored",
+            "priority",
+            "continue_on_error",
+        ] {
             assert!(props.contains_key(k), "missing {k}");
         }
+        let priority_args = r#"{"pattern":"*.rs","priority":4,"continue_on_error":true}"#;
+        assert_eq!(GlobTool.execution_priority(priority_args), 4);
+        assert!(GlobTool.continue_on_error(priority_args));
 
         // N5②: HARD_SKIP_DIRS 冲突 0ms 快纠偏
         let d = tempfile::tempdir().unwrap();

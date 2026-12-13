@@ -6460,6 +6460,7 @@ impl RunningAgent {
                                 .to_string(),
                         is_error: true,
                         images: vec![],
+                        exit_status: None,
                     };
                     self.rt.emit(AgentEvent::ToolResult {
                         result: result.clone(),
@@ -6617,6 +6618,7 @@ impl RunningAgent {
                                     .into(),
                             is_error: true,
                             images: vec![],
+                            exit_status: None,
                         },
                         terminate_turn: false,
                         priority: 0,
@@ -6637,6 +6639,7 @@ impl RunningAgent {
                             .to_string(),
                         is_error: false,
                         images: vec![],
+                        exit_status: None,
                     };
                     result_ids.insert(call.id.clone());
                     plans.push(CallPlan::Result {
@@ -6659,6 +6662,7 @@ impl RunningAgent {
                                 content: format!("unknown or unmounted tool: {}", call.name),
                                 is_error: true,
                                 images: vec![],
+                                exit_status: None,
                             },
                             terminate_turn: false,
                             priority: 0,
@@ -6715,6 +6719,7 @@ impl RunningAgent {
                                     content: format!("blocked: {reason}"),
                                     is_error: true,
                                     images: vec![],
+                                    exit_status: None,
                                 },
                                 terminate_turn,
                                 priority: blocked_priority,
@@ -6732,6 +6737,7 @@ impl RunningAgent {
                                                     .into(),
                                                 is_error: true,
                                                 images: vec![],
+                                                exit_status: None,
                                             },
                                             terminate_turn: false,
                                             priority,
@@ -6813,16 +6819,42 @@ impl RunningAgent {
             }
 
             let mut failed_in_earlier_wave = false;
+            // 首个触发门控失败的调用（call_id + 工具名），只用于 skipped 文案点名。
+            let mut first_failed_call: Option<(String, String)> = None;
             for (std::cmp::Reverse(wave_priority), wave_indices) in waves {
                 if cancel.is_cancelled() {
                     break;
+                }
+                if first_failed_call.is_none() {
+                    if let Some(plan) = plans.iter().find(|p| {
+                        matches!(
+                            p,
+                            CallPlan::Result { result, priority, .. }
+                                if result.failed_for_wave_gate() && *priority > wave_priority
+                        )
+                    }) {
+                        if let CallPlan::Result { result, .. } = plan {
+                            let name = plans.iter().find_map(|p| match p {
+                                CallPlan::Execute { tool, call, .. }
+                                    if call.id == result.call_id =>
+                                {
+                                    Some(tool.name().to_string())
+                                }
+                                _ => None,
+                            });
+                            first_failed_call = Some((
+                                result.call_id.clone(),
+                                name.unwrap_or_else(|| "unknown".to_string()),
+                            ));
+                        }
+                    }
                 }
                 let prior_wave_failed = failed_in_earlier_wave
                     || plans.iter().any(|p| {
                         matches!(
                             p,
                             CallPlan::Result { result, priority, .. }
-                                if result.is_error && *priority > wave_priority
+                                if result.failed_for_wave_gate() && *priority > wave_priority
                         )
                     });
 
@@ -6840,12 +6872,19 @@ impl RunningAgent {
                         continue;
                     };
                     if prior_wave_failed && !*continue_on_error {
+                        let content = match &first_failed_call {
+                            Some((failed_id, failed_name)) => format!(
+                                "skipped: higher-priority call `{failed_id}` ({failed_name}) failed (set continue_on_error=true to run regardless)"
+                            ),
+                            None => "skipped: a higher-priority tool call in this batch failed (set continue_on_error=true to run regardless)".to_string(),
+                        };
                         results[idx] = Some(ExecutedCallResult {
                             result: ToolResult {
                                 call_id: call.id.clone(),
-                                content: "skipped: a higher-priority tool call in this batch failed (set continue_on_error=true to run regardless)".into(),
+                                content,
                                 is_error: true,
                                 images: vec![],
+                                exit_status: None,
                             },
                             effective_cwd: None,
                         });
@@ -6933,6 +6972,7 @@ impl RunningAgent {
                                 content: "(cancelled — side effects unknown)".into(),
                                 is_error: true,
                                 images: vec![],
+                                exit_status: None,
                             },
                         };
                         r.call_id = call.id.clone();
@@ -6956,8 +6996,16 @@ impl RunningAgent {
                 }
                 // Drain this priority wave completely before starting lower-priority waves.
                 while let Some((idx, r)) = ordered.next().await {
-                    if r.as_ref().is_some_and(|res| res.result.is_error) {
-                        wave_had_error = true;
+                    if let Some(res) = r.as_ref() {
+                        if res.result.failed_for_wave_gate() {
+                            wave_had_error = true;
+                            if first_failed_call.is_none() {
+                                if let CallPlan::Execute { tool, call, .. } = &plans[idx] {
+                                    first_failed_call =
+                                        Some((call.id.clone(), tool.name().to_string()));
+                                }
+                            }
+                        }
                     }
                     results[idx] = r;
                 }
@@ -8121,6 +8169,7 @@ mod cap_tool_result_tests {
             content,
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 
@@ -8513,6 +8562,7 @@ mod cap_tests {
             content: content.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 

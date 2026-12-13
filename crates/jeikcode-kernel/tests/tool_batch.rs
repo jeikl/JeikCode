@@ -4,7 +4,7 @@ use jeikcode_kernel::stream::StreamEvent;
 use jeikcode_kernel::testkit::{
     ApprovalMiddleware, ArgGatedProbeTool, ConcurrencyProbeTool, MockProvider, RiskyWriteTool,
 };
-use jeikcode_kernel::tool::{Tool, ToolContext, ToolRegistry, ToolResult};
+use jeikcode_kernel::tool::{Tool, ToolContext, ToolExitStatus, ToolRegistry, ToolResult};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,6 +45,7 @@ impl Tool for NamedRO {
             content: self.0.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -212,6 +213,7 @@ impl Tool for ExclusiveProbe {
             content: self.name.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -398,6 +400,7 @@ async fn approval_requests_are_sequential_not_concurrent() {
                 content: format!("wrote2: {args}"),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }
@@ -661,6 +664,7 @@ impl Tool for CoalesceProbe {
             content: args.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -893,6 +897,18 @@ impl Tool for PriorityProbeTool {
         let v: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
         let delay_ms = v.get("delay_ms").and_then(|n| n.as_u64()).unwrap_or(0);
         let fail = v.get("fail").and_then(|b| b.as_bool()).unwrap_or(false);
+        // exit_status 探针：None=无状态；Some(null)=信号终止；Some(n)=以 n 退出。
+        let exit_status = match v.get("exit_status") {
+            None => None,
+            Some(serde_json::Value::Null) => Some(ToolExitStatus {
+                success: false,
+                code: None,
+            }),
+            Some(other) => other.as_i64().map(|code| ToolExitStatus {
+                success: code == 0,
+                code: Some(code as i32),
+            }),
+        };
         let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         self.log
@@ -913,6 +929,7 @@ impl Tool for PriorityProbeTool {
             },
             is_error: fail,
             images: vec![],
+            exit_status,
         }
     }
 }
@@ -1056,6 +1073,140 @@ async fn higher_wave_failure_respects_continue_on_error_flag() {
     assert_eq!(results[2].2, "lo_keep");
     assert!(!results[3].1);
     assert_eq!(results[3].2, "lowest_after_skip");
+    assert!(
+        results[1].2.contains("`1`") && results[1].2.contains("hi_fail"),
+        "skipped text must name the first failed call: {}",
+        results[1].2
+    );
+}
+
+#[tokio::test]
+async fn structured_exit_status_failure_gates_lower_waves() {
+    // is_error=false + 非零退出状态 / 信号形态都必须触发门控；continue 节点放行。
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_exit", "hi_signal", "lo_skip", "lo_keep"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    // hi_exit(非零退出) 在最高波：它的结构化失败门控其后所有波；
+    // hi_signal(信号形态) 设 continue_on_error=true 才能在 hi_exit 失败后仍执行，
+    // 以证明信号形态同样被调度层计为失败（其结果 is_error=false）。
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args(
+                "2",
+                "hi_exit",
+                r#"{"priority":20,"exit_status":3}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "1",
+                "hi_signal",
+                r#"{"priority":10,"exit_status":null,"continue_on_error":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args("3", "lo_skip", r#"{"priority":5}"#)),
+            StreamEvent::ToolCall(tc_args(
+                "4",
+                "lo_keep",
+                r#"{"priority":5,"continue_on_error":true}"#,
+            )),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_exit", "hi_signal", "lo_skip", "lo_keep"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut results = Vec::new();
+    let mut started = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolStarted { call } => started.push(call.id),
+                AgentEvent::ToolResult { result } => {
+                    results.push((result.call_id, result.is_error, result.content))
+                }
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(started, vec!["2", "1", "4"], "{results:?}");
+    assert_eq!(results.len(), 4);
+    assert!(
+        !results[0].1 && !results[1].1,
+        "structured failures keep is_error=false: {results:?}"
+    );
+    assert!(results[2].1);
+    assert!(results[2].2.contains("skipped:"), "{}", results[2].2);
+    assert!(
+        results[2].2.contains("`2`") && results[2].2.contains("hi_exit"),
+        "{}",
+        results[2].2
+    );
+    assert!(!results[3].1);
+    assert_eq!(results[3].2, "lo_keep");
+}
+
+#[tokio::test]
+async fn structured_zero_exit_status_does_not_gate_lower_waves() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_ok", "lo_runs"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args("1", "hi_ok", r#"{"priority":10,"exit_status":0}"#)),
+            StreamEvent::ToolCall(tc_args("2", "lo_runs", r#"{"priority":5}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_ok", "lo_runs"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut started = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolStarted { call } => started.push(call.id),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(started, vec!["1", "2"]);
 }
 
 #[tokio::test]
@@ -1097,6 +1248,7 @@ async fn higher_wave_middleware_deny_skips_lower_unless_continue_on_error() {
                 content: "ran".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }
@@ -1208,6 +1360,7 @@ impl Tool for PriorityCoalesceProbe {
             content: args.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

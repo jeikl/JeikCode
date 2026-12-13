@@ -79,6 +79,7 @@ impl Tool for ImageTool {
                 media_type: "image/jpeg".into(),
                 data: "QUJD".into(),
             }],
+            exit_status: None,
         }
     }
 }
@@ -290,6 +291,7 @@ impl Tool for SlowTextTool {
             content: "cancelled".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

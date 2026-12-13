@@ -343,6 +343,7 @@ impl Tool for EchoTool {
             content: format!("echo: {args}"),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -380,6 +381,7 @@ impl Tool for CountingTool {
             content: format!("count#{n} args={args}"),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -445,6 +447,7 @@ impl Tool for InjectCommandTool {
             content: "injected".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -472,6 +475,7 @@ impl Tool for RiskyWriteTool {
             content: format!("wrote: {args}"),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -721,6 +725,7 @@ impl Tool for DangerousBashTool {
             content: format!("ran: {args}"),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1190,6 +1195,7 @@ impl Tool for SubAgentTool {
             content,
             is_error,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1216,6 +1222,7 @@ impl Tool for WorkingDirProbeTool {
             content: ctx.working_dir.display().to_string(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1256,6 +1263,7 @@ impl Tool for BlockUntilCancelTool {
             content: "observed cancel".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1393,6 +1401,7 @@ impl Tool for NoopTool {
             content: "noop".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1432,6 +1441,7 @@ impl Tool for ConcurrencyProbeTool {
             content: self.name.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1474,6 +1484,7 @@ impl Tool for ArgGatedProbeTool {
             content: self.name.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

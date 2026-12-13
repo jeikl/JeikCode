@@ -268,6 +268,7 @@ pub(crate) fn ok(content: impl Into<String>) -> ToolResult {
         content: content.into(),
         is_error: false,
         images: vec![],
+        exit_status: None,
     }
 }
 pub(crate) fn err(content: impl Into<String>) -> ToolResult {
@@ -276,6 +277,7 @@ pub(crate) fn err(content: impl Into<String>) -> ToolResult {
         content: content.into(),
         is_error: true,
         images: vec![],
+        exit_status: None,
     }
 }
 

@@ -489,10 +489,20 @@ impl Tool for CodeExploreTool {
                     "default": 12,
                     "maximum": 30,
                     "description": "Maximum number of files to render source code from (default: 12, max: 30)."
-                }
+                },
+                "priority": crate::tools::priority_schema_property(),
+                "continue_on_error": crate::tools::continue_on_error_schema_property()
             },
             "required": ["query", "path"]
         })
+    }
+
+    fn execution_priority(&self, args: &str) -> i32 {
+        crate::tools::parse_execution_priority(args)
+    }
+
+    fn continue_on_error(&self, args: &str) -> bool {
+        crate::tools::parse_continue_on_error(args)
     }
 
     fn read_only_hint(&self) -> bool {
@@ -4254,6 +4264,18 @@ mod tests {
         let line = index_status_line(&stats);
         assert!(line.contains("[Cache MISS]"), "{line}");
         assert!(line.contains("全量重建"), "{line}");
+    }
+
+    #[test]
+    fn schema_and_scheduling_hooks_expose_priority_and_continue_on_error() {
+        let tool = CodeExploreTool::new(Arc::new(CodeIndex::new()));
+        let schema = tool.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props["priority"]["type"], "integer");
+        assert_eq!(props["continue_on_error"]["type"], "boolean");
+        let args = r#"{"query":"x","path":".","priority":9,"continue_on_error":true}"#;
+        assert_eq!(tool.execution_priority(args), 9);
+        assert!(tool.continue_on_error(args));
     }
 
     #[tokio::test]

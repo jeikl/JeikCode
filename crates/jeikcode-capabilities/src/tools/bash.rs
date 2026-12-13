@@ -24,7 +24,9 @@ use super::bash_runtime::{
 use super::{err, ok};
 use async_trait::async_trait;
 use base64::Engine;
-use jeikcode_kernel::tool::{ProgressSink, RiskLevel, Tool, ToolContext, ToolResult};
+use jeikcode_kernel::tool::{
+    ProgressSink, RiskLevel, Tool, ToolContext, ToolExitStatus, ToolResult,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
@@ -590,7 +592,10 @@ impl Tool for BashTool {
                         }
                         runtime.unregister_live_bash(child_pid_val);
                         let (out, errb) = snapshot();
-                        return annotate(err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)));
+                        return annotate(with_exit_status(
+                            err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)),
+                            killed_exit_status(),
+                        ));
                     }
                     status = child.wait() => {
                         #[cfg(not(target_os = "windows"))]
@@ -600,16 +605,18 @@ impl Tool for BashTool {
                         runtime.unregister_live_bash(child_pid_val);
                         let (out, errb) = snapshot();
                         return annotate(match status {
-                            Ok(st) if st.success() => {
-                                ok(format_streams(&out, &errb, Some((true, st.code())), false))
-                            }
-                            Ok(st) => {
+                            Ok(st) if st.success() => with_exit_status(
+                                ok(format_streams(&out, &errb, Some((true, st.code())), false)),
+                                tool_exit_status(&st),
+                            ),
+                            Ok(st) => with_exit_status(
                                 err(format!(
                                     "bash: background command failed during startup (exit code: {:?}):\n{}",
                                     st.code(),
                                     format_streams(&out, &errb, Some((false, st.code())), false)
-                                ))
-                            }
+                                )),
+                                tool_exit_status(&st),
+                            ),
                             Err(e) => err(format!("bash: error running command: {e}")),
                         });
                     }
@@ -908,7 +915,10 @@ impl Tool for BashTool {
                     }
                     runtime.unregister_live_bash(child_pid_val);
                     let (out, errb) = snapshot();
-                    break Drive::Result(err(with_note(&out, &errb, "bash: cancelled before completion.")));
+                    break Drive::Result(with_exit_status(
+                        err(with_note(&out, &errb, "bash: cancelled before completion.")),
+                        killed_exit_status(),
+                    ));
                 }
                 _ = live.kill.cancelled() => {
                     #[cfg(windows)]
@@ -920,7 +930,10 @@ impl Tool for BashTool {
                     runtime.unregister_live_bash(child_pid_val);
                     progress.emit(format!("{KILLED_BY_TOOL_MARK}\n"));
                     let (out, errb) = snapshot();
-                    break Drive::Result(err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)));
+                    break Drive::Result(with_exit_status(
+                        err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)),
+                        killed_exit_status(),
+                    ));
                 }
                 // 控制面优先于数据面：硬超时必须排在 stdout/stderr 读取之前，防止高频刷屏命令在 biased select 下永久饿死 max_timeout_secs
                 _ = &mut hard_sleep => {
@@ -932,13 +945,16 @@ impl Tool for BashTool {
                     }
                     runtime.unregister_live_bash(child_pid_val);
                     let (out, errb) = snapshot();
-                    break Drive::Result(err(with_note(
-                        &out,
-                        &errb,
-                        &format!(
-                            "bash: reached configured max_timeout_secs ({max_timeout}s); the process was stopped."
-                        ),
-                    )));
+                    break Drive::Result(with_exit_status(
+                        err(with_note(
+                            &out,
+                            &errb,
+                            &format!(
+                                "bash: reached configured max_timeout_secs ({max_timeout}s); the process was stopped."
+                            ),
+                        )),
+                        killed_exit_status(),
+                    ));
                 }
                 n = stdout.read(&mut out_buf), if !stdout_done => {
                     match n {
@@ -1006,14 +1022,17 @@ impl Tool for BashTool {
                             }
                             runtime.unregister_live_bash(child_pid_val);
                             let (out, errb) = snapshot();
-                            break Drive::Result(err(with_note(
-                                &out,
-                                &errb,
-                                &format!(
-                                    "bash: process stalled waiting for interactive input ({kind_str}). \
-                                     In non-interactive agent execution, please pass non-interactive flags (e.g. -y/--yes) or use dedicated tools."
-                                ),
-                            )));
+                            break Drive::Result(with_exit_status(
+                                err(with_note(
+                                    &out,
+                                    &errb,
+                                    &format!(
+                                        "bash: process stalled waiting for interactive input ({kind_str}). \
+                                         In non-interactive agent execution, please pass non-interactive flags (e.g. -y/--yes) or use dedicated tools."
+                                    ),
+                                )),
+                                killed_exit_status(),
+                            ));
                         }
                     } else if elapsed >= Duration::from_secs(15) && !is_network_or_download_workload(&effective_command) {
                         // 陌生脚本 / 阻塞式命令自适应收网：
@@ -1034,7 +1053,10 @@ impl Tool for BashTool {
                             let notice = "\n[Process finished emitting output and became idle waiting for stdin. Harvested available output.]";
                             let mut full_out = out;
                             full_out.extend_from_slice(notice.as_bytes());
-                            break Drive::Result(ok(format_streams(&full_out, &errb, Some((true, Some(0))), false)));
+                            break Drive::Result(with_exit_status(
+                                ok(format_streams(&full_out, &errb, Some((true, Some(0))), false)),
+                                killed_exit_status(),
+                            ));
                         }
                     }
                 }
@@ -1088,7 +1110,10 @@ impl Tool for BashTool {
                     break Drive::Result(match status {
                         Ok(st) => {
                             let (out, errb) = snapshot();
-                            ok(format_streams(&out, &errb, Some((st.success(), st.code())), false))
+                            with_exit_status(
+                                ok(format_streams(&out, &errb, Some((st.success(), st.code())), false)),
+                                tool_exit_status(&st),
+                            )
                         }
                         Err(e) => err(format!("bash: error running command: {e}")),
                     });
@@ -1146,14 +1171,17 @@ impl Tool for BashTool {
                                     unsafe { killpg(pgid as i32, SIGKILL) };
                                 }
                                 runtime.unregister_live_bash(child_pid_val);
-                                break Drive::Result(err(with_note(
-                                    &out,
-                                    &errb,
-                                    &format!(
-                                        "bash: process stalled waiting for interactive input ({kind_str}). \
-                                         Resident interactive sessions are not supported."
-                                    ),
-                                )));
+                                break Drive::Result(with_exit_status(
+                                    err(with_note(
+                                        &out,
+                                        &errb,
+                                        &format!(
+                                            "bash: process stalled waiting for interactive input ({kind_str}). \
+                                             Resident interactive sessions are not supported."
+                                        ),
+                                    )),
+                                    killed_exit_status(),
+                                ));
                             }
                             // Silent wait: `silent_kill_secs` is a recheck interval.
                             // No pager/REPL/TUI fingerprint → keep running until the
@@ -1169,14 +1197,17 @@ impl Tool for BashTool {
                             }
                             runtime.unregister_live_bash(child_pid_val);
                             let (out, errb) = snapshot();
-                            break Drive::Result(err(with_note(
-                                &out,
-                                &errb,
-                                "bash: this looks like a resident service (web server / proxy / compose without -d). \
-                                 Do not run it in the foreground and do not long_bash_keyword_actions. \
-                                 Start it in the background (`run_command` with `background=true`) or detached (`nohup … &`, `systemctl start`, `docker run -d`) \
-                                 then probe with ss/curl/systemctl is-active.",
-                            )));
+                            break Drive::Result(with_exit_status(
+                                err(with_note(
+                                    &out,
+                                    &errb,
+                                    "bash: this looks like a resident service (web server / proxy / compose without -d). \
+                                     Do not run it in the foreground and do not long_bash_keyword_actions. \
+                                     Start it in the background (`run_command` with `background=true`) or detached (`nohup … &`, `systemctl start`, `docker run -d`) \
+                                     then probe with ss/curl/systemctl is-active.",
+                                )),
+                                killed_exit_status(),
+                            ));
                         }
                         IdleAction::AwaitDecision => {
                             break Drive::Yield;
@@ -1849,8 +1880,6 @@ fn apply_shell_env(cmd: &mut tokio::process::Command) {
         }
     }
 }
-
-/// Name of the rc file every bash child sources (`BASH_ENV`) and of the variable carrying
 
 /// Name of the rc file every bash child sources (`BASH_ENV`) and of the variable carrying
 /// the user's previous `BASH_ENV` so ours chains instead of clobbering it.
@@ -3723,6 +3752,29 @@ fn annotate_platform_failure(
     }
     r.content.push_str(&extra);
     r
+}
+
+/// 从子进程的 `ExitStatus` 构造结构化退出状态，供优先级波次门控使用。
+/// 保持 `is_error` 既有语义不变：非零退出只填写该状态，不翻转错误位。
+fn tool_exit_status(status: &std::process::ExitStatus) -> ToolExitStatus {
+    ToolExitStatus {
+        success: status.success(),
+        code: status.code(),
+    }
+}
+
+/// 标记“命令已启动并被工具终止”的失败状态（超时、交互挂起、外部停止等）。
+/// 这类路径的文本说明已标明终止原因；显式状态可避免被门控误判为成功。
+fn killed_exit_status() -> ToolExitStatus {
+    ToolExitStatus {
+        success: false,
+        code: None,
+    }
+}
+
+fn with_exit_status(mut result: ToolResult, exit_status: ToolExitStatus) -> ToolResult {
+    result.exit_status = Some(exit_status);
+    result
 }
 
 fn with_note(stdout: &[u8], stderr: &[u8], note: &str) -> String {
@@ -8612,6 +8664,32 @@ mod tests {
             r.content
         );
         assert!(r.content.contains("[exit code 3]"), "{}", r.content);
+        assert_eq!(
+            r.exit_status,
+            Some(jeikcode_kernel::tool::ToolExitStatus {
+                success: false,
+                code: Some(3),
+            }),
+            "structured exit status must carry the real status for wave gating"
+        );
+        assert!(r.failed_for_wave_gate());
+    }
+
+    #[tokio::test]
+    async fn zero_exit_carries_successful_structured_status() {
+        let d = tempfile::tempdir().unwrap();
+        let r = BashTool
+            .execute(r#"{"command":"exit 0"}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(
+            r.exit_status,
+            Some(jeikcode_kernel::tool::ToolExitStatus {
+                success: true,
+                code: Some(0),
+            })
+        );
+        assert!(!r.failed_for_wave_gate());
     }
 
     #[tokio::test]

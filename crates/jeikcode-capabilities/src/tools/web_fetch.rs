@@ -82,10 +82,18 @@ impl Tool for WebFetchTool {
         json!({
             "type": "object",
             "properties": {
-                "url": { "type": "string", "description": "The http(s) URL to fetch." }
+                "url": { "type": "string", "description": "The http(s) URL to fetch." },
+                "priority": super::priority_schema_property(),
+                "continue_on_error": super::continue_on_error_schema_property()
             },
             "required": ["url"]
         })
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
+    }
+    fn continue_on_error(&self, args: &str) -> bool {
+        super::parse_continue_on_error(args)
     }
     // read-only fetch; SSRF guards block the dangerous targets → Safe.
     async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
@@ -968,6 +976,17 @@ fn replace_tag_with(html: &str, tag: &str, replacement: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_and_scheduling_hooks_expose_priority_and_continue_on_error() {
+        let schema = WebFetchTool.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props["priority"]["type"], "integer");
+        assert_eq!(props["continue_on_error"]["type"], "boolean");
+        let args = r#"{"url":"https://example.com","priority":6,"continue_on_error":true}"#;
+        assert_eq!(WebFetchTool.execution_priority(args), 6);
+        assert!(WebFetchTool.continue_on_error(args));
+    }
 
     #[test]
     fn description_prefers_web_fetch_for_user_supplied_urls() {

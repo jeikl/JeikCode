@@ -1295,6 +1295,7 @@ async fn shared_cwd_change_is_reflected_in_a_later_tool_call() {
                 content: "set".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }
@@ -1320,6 +1321,7 @@ async fn shared_cwd_change_is_reflected_in_a_later_tool_call() {
                 content: "got".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }

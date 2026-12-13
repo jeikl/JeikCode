@@ -53,6 +53,26 @@ pub enum RiskLevel {
     Risky,
 }
 
+/// Structured process exit status produced by a tool that actually ran an
+/// external process (e.g. `run_command`). This is deliberately SEPARATE from
+/// `ToolResult::is_error`: a non-zero exit is reported in-band in `content`
+/// and is NOT an error for the model/UI/loop-detection layers, but the
+/// priority-wave scheduler treats a failed exit status as a wave failure.
+/// `success == false, code == None` means the process was terminated by a
+/// signal (or killed, e.g. on timeout) — `ExitStatus::code()` is `None` there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolExitStatus {
+    pub success: bool,
+    pub code: Option<i32>,
+}
+
+impl ToolExitStatus {
+    /// Failed exit status: command exited non-zero or was terminated/killed.
+    pub fn is_failed(&self) -> bool {
+        !self.success
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolResult {
     pub call_id: String,
@@ -68,6 +88,22 @@ pub struct ToolResult {
     /// (no `images`) still deserializes (→ empty). See [`crate::message::ImageContent`].
     #[serde(default)]
     pub images: Vec<crate::message::ImageContent>,
+    /// Structured exit status when the tool actually ran an external process;
+    /// `None` for every non-process tool and for failures that never started a
+    /// process (those already carry `is_error == true`). ADDITIVE:
+    /// `#[serde(default)]` so older snapshots still deserialize (→ `None`).
+    #[serde(default)]
+    pub exit_status: Option<ToolExitStatus>,
+}
+
+impl ToolResult {
+    /// Whether this result counts as a failure for priority-wave gating:
+    /// either the tool reported an error, or it ran a process that exited
+    /// non-zero / was terminated. The model-facing `is_error` flag is
+    /// intentionally unchanged — this predicate is scheduler-only.
+    pub fn failed_for_wave_gate(&self) -> bool {
+        self.is_error || self.exit_status.is_some_and(|s| s.is_failed())
+    }
 }
 
 /// What the LLM sees for a mounted tool.
@@ -239,8 +275,10 @@ pub trait Tool: Send + Sync {
         0
     }
     /// Cross-wave error policy when a higher-priority wave in the same batch fails
-    /// (`is_error == true`). Default `false` skips this call when an earlier wave
-    /// failed; `true` runs it regardless. Has no effect within the same wave.
+    /// (any call with `is_error == true` or a failed structured exit status — see
+    /// [`ToolResult::failed_for_wave_gate`]). Default `false` skips this call when
+    /// an earlier wave failed; `true` runs it regardless. Has no effect within the
+    /// same wave.
     fn continue_on_error(&self, _args: &str) -> bool {
         false
     }
@@ -498,6 +536,7 @@ mod tests {
                     content: String::new(),
                     is_error: false,
                     images: vec![],
+                    exit_status: None,
                 }
             }
         }
@@ -522,6 +561,7 @@ mod tests {
                     content: String::new(),
                     is_error: false,
                     images: vec![],
+                    exit_status: None,
                 }
             }
         }
@@ -556,6 +596,7 @@ mod tests {
                 content: "ok".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }

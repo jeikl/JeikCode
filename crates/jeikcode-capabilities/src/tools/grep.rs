@@ -477,10 +477,18 @@ impl Tool for GrepTool {
                     "type": "boolean",
                     "default": false,
                     "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies, logs)."
-                }
+                },
+                "priority": super::priority_schema_property(),
+                "continue_on_error": super::continue_on_error_schema_property()
             },
             "required": ["pattern"]
         })
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
+    }
+    fn continue_on_error(&self, args: &str) -> bool {
+        super::parse_continue_on_error(args)
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -3372,15 +3380,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_schema_8_params_and_adaptive_artifact_spill_over_20kib() {
-        // C5: 精确 8 个参数，保留 is_regex
+    async fn grep_schema_10_params_and_adaptive_artifact_spill_over_20kib() {
+        // C5: 8 个业务参数 + priority / continue_on_error，保留 is_regex
         let tool = GrepTool::new();
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.len(),
-            8,
-            "grep schema must expose 8 params: {props:?}"
+            10,
+            "grep schema must expose 10 params: {props:?}"
         );
         for k in [
             "pattern",
@@ -3391,9 +3399,14 @@ mod tests {
             "max_results",
             "is_regex",
             "include_ignored",
+            "priority",
+            "continue_on_error",
         ] {
             assert!(props.contains_key(k), "missing {k}");
         }
+        let priority_args = r#"{"pattern":"x","priority":-3,"continue_on_error":true}"#;
+        assert_eq!(tool.execution_priority(priority_args), -3);
+        assert!(tool.continue_on_error(priority_args));
 
         // N3: > 20 KiB 自适应双模降级落盘 ArtifactStore，返回分布表 + 样本 + artifact:// 句柄
         let d = tempfile::tempdir().unwrap();

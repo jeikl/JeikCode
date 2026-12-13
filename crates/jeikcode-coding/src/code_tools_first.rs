@@ -172,6 +172,7 @@ mod tests {
                 content: String::new(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }
@@ -182,6 +183,7 @@ mod tests {
             content: content.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 

@@ -721,6 +721,7 @@ impl Tool for TaskTool {
                     ),
                     is_error: true,
                     images: vec![],
+                    exit_status: None,
                 }
             }
         };
@@ -730,6 +731,7 @@ impl Tool for TaskTool {
                 content: "no tasks provided".into(),
                 is_error: true,
                 images: vec![],
+                exit_status: None,
             };
         }
 
@@ -749,6 +751,7 @@ impl Tool for TaskTool {
                 ),
                 is_error: true,
                 images: vec![],
+                exit_status: None,
             };
         }
 
@@ -1091,6 +1094,7 @@ impl Tool for TaskTool {
             // survivors instead of re-dispatching — and double-applying — the whole batch (#5).
             is_error: n_total > 0 && n_error == n_total,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -2235,12 +2239,14 @@ mod tests {
             content: String::new(),
             is_error: false,
             images: Vec::new(),
+            exit_status: None,
         });
         hook.tool_finished(&ToolResult {
             call_id: grep.id.clone(),
             content: String::new(),
             is_error: false,
             images: Vec::new(),
+            exit_status: None,
         });
 
         let captured = captured.lock().unwrap();
@@ -2868,6 +2874,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         ledger.record_call("2", "edit", r#"{"path":"src/auth/login.rs"}"#);
         ledger.record_tool_result(&ToolResult {
@@ -2875,6 +2882,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         // 2. write_file legacy with leading ./
@@ -2884,6 +2892,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         // 3. create_file alias via single-source FILE_MUTATION_TOOLS
@@ -2893,6 +2902,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         // 4. search_replace directory
@@ -2906,6 +2916,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         // 5. read_file is read-only, must not be counted as touched
@@ -2915,6 +2926,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         let touched = ledger.touched_files();
@@ -2939,6 +2951,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         ledger.record_call(
@@ -2951,6 +2964,7 @@ mod tests {
             content: "failed".into(),
             is_error: true,
             images: vec![],
+            exit_status: None,
         });
 
         // Multi-line command should only take first line
@@ -2960,6 +2974,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         let commands = ledger.executed_commands();
@@ -2980,6 +2995,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         l1.record_call("2", "run_command", r#"{"command":"cargo check"}"#);
         l1.record_tool_result(&ToolResult {
@@ -2987,6 +3003,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l1.render_worker_receipt(),
@@ -3001,6 +3018,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l2.render_worker_receipt(),
@@ -3015,6 +3033,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l3.render_worker_receipt(),
@@ -3036,6 +3055,7 @@ mod tests {
             content: "denied".into(),
             is_error: true,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l5.render_worker_receipt(),
@@ -3050,6 +3070,7 @@ mod tests {
             content: "mismatch".into(),
             is_error: true,
             images: vec![],
+            exit_status: None,
         });
         l6.record_call("2", "edit", r#"{"path":"src/retry.rs"}"#);
         l6.record_tool_result(&ToolResult {
@@ -3057,6 +3078,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l6.render_worker_receipt(),
@@ -3075,6 +3097,7 @@ mod tests {
                 content: "ok".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             });
         }
         for i in 1..=7 {
@@ -3085,6 +3108,7 @@ mod tests {
                 content: "ok".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             });
         }
         let receipt = ledger.render_worker_receipt();
@@ -3136,6 +3160,7 @@ mod tests {
                 content: "edited file".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }
@@ -3158,6 +3183,7 @@ mod tests {
                 content: "cargo check ok".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }
@@ -3316,6 +3342,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         ledger.record_call("2", "read_file", r#"{"file_path":"./src/auth/login.rs"}"#);
         ledger.record_tool_result(&ToolResult {
@@ -3323,6 +3350,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         // 2a. code_explore with directory scope: only query is counted in searches, not queried_files
@@ -3332,6 +3360,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         // 2b. code_explore targeting a specific file: path IS counted in queried_files
@@ -3345,6 +3374,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         // 3. grep with pattern
@@ -3354,6 +3384,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         // 4. glob with pattern
@@ -3363,6 +3394,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
 
         let queried = ledger.queried_files();
@@ -3392,6 +3424,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         l1.record_call("2", "grep", r#"{"pattern":"Config"}"#);
         l1.record_tool_result(&ToolResult {
@@ -3399,6 +3432,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l1.render_explore_receipt(),
@@ -3413,6 +3447,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l2.render_explore_receipt(),
@@ -3427,6 +3462,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l3.render_explore_receipt(),
@@ -3448,6 +3484,7 @@ mod tests {
             content: "file not found".into(),
             is_error: true,
             images: vec![],
+            exit_status: None,
         });
         assert_eq!(
             l5.render_explore_receipt(),
@@ -3464,6 +3501,7 @@ mod tests {
                 content: "ok".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             });
         }
         for i in 1..=7 {
@@ -3474,6 +3512,7 @@ mod tests {
                 content: "ok".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             });
         }
         let receipt = l6.render_explore_receipt();
@@ -3514,6 +3553,7 @@ mod tests {
                 content: "file content preview".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }
@@ -3536,6 +3576,7 @@ mod tests {
                 content: "search match found".into(),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }

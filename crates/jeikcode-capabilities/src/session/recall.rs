@@ -212,6 +212,7 @@ impl Tool for RecallTool {
                     content: format!("invalid recall arguments: {e}"),
                     is_error: true,
                     images: vec![],
+                    exit_status: None,
                 }
             }
         };
@@ -246,6 +247,7 @@ impl Tool for RecallTool {
                     content: format!("failed to read session transcripts: {error}"),
                     is_error: true,
                     images: vec![],
+                    exit_status: None,
                 }
             }
             Err(join_err) => {
@@ -254,6 +256,7 @@ impl Tool for RecallTool {
                     content: format!("recall worker failed: {join_err}"),
                     is_error: true,
                     images: vec![],
+                    exit_status: None,
                 }
             }
         };
@@ -262,6 +265,7 @@ impl Tool for RecallTool {
             content,
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

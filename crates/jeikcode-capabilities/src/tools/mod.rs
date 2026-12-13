@@ -469,7 +469,7 @@ pub(crate) fn continue_on_error_schema_property() -> serde_json::Value {
     serde_json::json!({
         "type": "boolean",
         "default": false,
-        "description": "Optional priority-queue error policy (default false). When false, this call is skipped if any higher-priority call in the same turn failed; set true to run regardless of prior wave errors. Has no effect when calls share the same priority or priority is omitted; all calls in the same wave run to completion before all results are returned."
+        "description": "Optional priority-queue error policy (default false). When false, this call is skipped if any higher-priority call in the same turn failed; set true to run regardless of prior wave errors. Has no effect within the same wave; a call that omits priority defaults to 0 and still respects prior-wave failures. All calls in the same wave run to completion before all results are returned."
     })
 }
 
@@ -1542,6 +1542,7 @@ pub(crate) fn ok(content: impl Into<String>) -> ToolResult {
         content: content.into(),
         is_error: false,
         images: vec![],
+        exit_status: None,
     }
 }
 /// A successful tool result that also carries inline `images` for a VISION model to
@@ -1556,6 +1557,7 @@ pub(crate) fn ok_with_images(
         content: content.into(),
         is_error: false,
         images,
+        exit_status: None,
     }
 }
 /// A failed tool result (`is_error: true`) — surfaced to the model so it can recover.
@@ -1565,6 +1567,7 @@ pub(crate) fn err(content: impl Into<String>) -> ToolResult {
         content: content.into(),
         is_error: true,
         images: vec![],
+        exit_status: None,
     }
 }
 

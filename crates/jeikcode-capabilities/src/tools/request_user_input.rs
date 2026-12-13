@@ -228,6 +228,7 @@ fn err_result(msg: impl Into<String>) -> ToolResult {
         content: msg.into(),
         is_error: true,
         images: vec![],
+        exit_status: None,
     }
 }
 
@@ -237,6 +238,7 @@ fn ok_result(msg: impl Into<String>) -> ToolResult {
         content: msg.into(),
         is_error: false,
         images: vec![],
+        exit_status: None,
     }
 }
 

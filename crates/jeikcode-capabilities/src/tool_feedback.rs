@@ -109,6 +109,7 @@ impl ParamError {
             content: self.format_for_model(),
             is_error: true,
             images: vec![],
+            exit_status: None,
         }
     }
 }

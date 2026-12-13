@@ -2339,6 +2339,7 @@ mod tests {
                 content: "ok".into(),
                 is_error: false,
                 images: Vec::new(),
+                exit_status: None,
             }
         }
     }
@@ -3774,6 +3775,7 @@ mod tests {
             content: big.clone(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         };
         mw.after(&mut result, None).await;
         assert!(

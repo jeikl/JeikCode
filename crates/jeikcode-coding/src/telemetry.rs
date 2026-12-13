@@ -938,6 +938,7 @@ mod tests {
             content: "blocked: user denied".into(),
             is_error: true,
             images: vec![],
+            exit_status: None,
         };
         mw.after(&mut result, None).await;
 
@@ -979,6 +980,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         };
         mw.after(&mut result, None).await;
 
