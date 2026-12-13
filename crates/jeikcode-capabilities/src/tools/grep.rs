@@ -16,7 +16,7 @@ use super::output_artifact::ArtifactStore;
 use super::read::lenient_usize;
 use super::{
     check_hard_skip_pattern_conflict, effective_search_timeout_secs, err, for_each_project_entry,
-    for_each_project_entry_with_options, for_each_upload_store_entry, format_search_timeout_hint,
+    for_each_project_entry_parallel, for_each_upload_store_entry, format_search_timeout_hint,
     format_skipped_sensitive_badge, format_zero_match_dir_disclosure, is_log_dir, is_os_mega_root,
     list_first_level_subdirs_suffix, mega_root_downgrade_listing, not_found_hint, ok,
     path_in_upload_store, resolve_path, ScanCompleteness, WalkReport,
@@ -478,8 +478,7 @@ impl Tool for GrepTool {
                     "default": false,
                     "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies, logs)."
                 },
-                "priority": super::priority_schema_property(),
-                "continue_on_error": super::continue_on_error_schema_property()
+                "priority": super::priority_schema_property()
             },
             "required": ["pattern"]
         })
@@ -487,8 +486,8 @@ impl Tool for GrepTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, args: &str) -> bool {
-        super::parse_continue_on_error(args)
+    fn continue_on_error(&self, _args: &str) -> bool {
+        true
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -513,7 +512,7 @@ impl Tool for GrepTool {
         // ② 否则退到最近的、仍在工作区内的已存在祖先目录（同时列出 did-you-mean 候选）；
         // ③ 都不可用（工作区外等）→ 保持原有报错语义（含最近祖先提示）。
         if tokio::fs::metadata(&root).await.is_err() {
-            match missing_path_fallback(&root, &ctx.working_dir).await {
+            match missing_path_fallback(&raw, &root, &ctx.working_dir).await {
                 Some((fallback, notice)) => {
                     root = fallback;
                     recovered = Some(match recovered {
@@ -1180,13 +1179,37 @@ impl Tool for GrepTool {
 
 const GREP_SHAPE: &str = r#"{"pattern":"<regex>","path":"<dir>"}"#;
 
+fn looks_like_explicit_file(raw_path: &str, resolved: &Path) -> bool {
+    !raw_path.ends_with('/') && resolved.extension().is_some_and(|ext| !ext.is_empty())
+}
+
 /// 目标路径不存在时的兜底搜索根（含写进输出的告示）。
 ///
-/// 返回 `None` 表示不应兜底（例如最近祖先在工作区之外），调用方保留原有报错语义。
+/// 返回 `None` 表示不应兜底（例如最近祖先在工作区之外，或明确带扩展名的单文件路径缺失），
+/// 调用方保留原有报错语义（`is_error = true` + `Did you mean` / 最近目录条目提示）。
 async fn missing_path_fallback(
+    raw_path: &str,
     resolved: &Path,
     working_dir: &Path,
 ) -> Option<(std::path::PathBuf, String)> {
+    // 先校验目标路径最近的已存在祖先是否仍在工作区内；
+    // 工作区外的外部绝对/相对路径绝不回退去搜工作区同名条目或祖先目录。
+    let base = tokio::fs::canonicalize(working_dir)
+        .await
+        .unwrap_or_else(|_| working_dir.to_path_buf());
+    let mut nearest_in_workspace: Option<std::path::PathBuf> = None;
+    let mut ancestor = resolved.parent();
+    while let Some(dir) = ancestor {
+        if let Ok(canonical) = tokio::fs::canonicalize(dir).await {
+            if canonical.starts_with(&base) {
+                nearest_in_workspace = Some(canonical);
+            }
+            break;
+        }
+        ancestor = dir.parent();
+    }
+    let nearest_ancestor = nearest_in_workspace?;
+
     let leaf = resolved.file_name()?.to_string_lossy().to_string();
     let display = crate::pathnorm::to_display(resolved);
     // ① 工作区内同名候选（最多列 5 个；唯一时才自动选中）。
@@ -1214,6 +1237,11 @@ async fn missing_path_fallback(
             ),
         ));
     }
+    // 明确指向带扩展名的单文件路径但工作区内无唯一同名命中时，不再退回父目录搜其他文件
+    // （避免把 `ar.ts` / `dev.toml` 的匹配结果当成 `en.ts` / `prod.toml` 返回给模型）。
+    if looks_like_explicit_file(raw_path, resolved) {
+        return None;
+    }
     let did_you_mean = if candidates.is_empty() {
         String::new()
     } else {
@@ -1224,27 +1252,13 @@ async fn missing_path_fallback(
         format!("\ndid you mean: {}", listed.join(", "))
     };
     // ② 最近的、仍在工作区内的已存在祖先目录。
-    // 路径含 `..` 时必须 canonicalize 后再比：词法 `starts_with` 会把 `wd/..` 误判成在 wd 内。
-    let mut ancestor = resolved.parent();
-    while let Some(dir) = ancestor {
-        if let Ok(canonical) = tokio::fs::canonicalize(dir).await {
-            let base = tokio::fs::canonicalize(working_dir)
-                .await
-                .unwrap_or_else(|_| working_dir.to_path_buf());
-            if canonical.starts_with(&base) {
-                return Some((
-                    canonical.clone(),
-                    format!(
-                        "⚠ grep: path not found: {display} \u{2014} searched from the nearest existing directory instead: {}{did_you_mean}",
-                        crate::pathnorm::to_display(&canonical)
-                    ),
-                ));
-            }
-            break;
-        }
-        ancestor = dir.parent();
-    }
-    None
+    Some((
+        nearest_ancestor.clone(),
+        format!(
+            "⚠ grep: path not found: {display} \u{2014} searched from the nearest existing directory instead: {}{did_you_mean}",
+            crate::pathnorm::to_display(&nearest_ancestor)
+        ),
+    ))
 }
 
 fn parse_grep_args(args: &str) -> Result<(Args, Option<String>), crate::tool_feedback::ParamError> {
@@ -1844,50 +1858,64 @@ fn search(
     deadline: Instant,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> (Vec<String>, usize, usize, bool, WalkReport) {
-    let mut out: Vec<String> = Vec::new();
-    let mut match_count = 0usize;
-    let mut files_searched = 0usize;
-    let mut timed_out = false;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
-    let mut searcher = SearcherBuilder::new()
-        .line_number(true)
-        .before_context(before_ctx)
-        .after_context(after_ctx)
-        // Treat NUL-containing files as binary and stop (ripgrep-standard). Non-UTF-8
-        // text is searched lossily rather than skipped, so ASCII patterns still match in
-        // e.g. a GBK-encoded file (the old whole-file read skipped those entirely).
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        // Absolute memory guard: cap the per-file line buffer so a single huge line
-        // (minified bundle / one-line log) can't grow the buffer without bound.
-        .heap_limit(Some(MAX_LINE_BUF_BYTES))
-        .build();
+    struct SharedGrepState {
+        out: Vec<String>,
+        match_count: usize,
+    }
 
-    let report = for_each_project_entry_with_options(
+    let shared = Mutex::new(SharedGrepState {
+        out: Vec::new(),
+        match_count: 0,
+    });
+    let global_matches = AtomicUsize::new(0);
+    let files_searched = AtomicUsize::new(0);
+    let timed_out = AtomicBool::new(false);
+
+    let report = for_each_project_entry_parallel(
         root,
         base,
         false,
         include_ignored,
         include_logs,
+        None,
         cancel,
-        |entry| {
+        || {
+            SearcherBuilder::new()
+                .line_number(true)
+                .before_context(before_ctx)
+                .after_context(after_ctx)
+                // Treat NUL-containing files as binary and stop (ripgrep-standard). Non-UTF-8
+                // text is searched lossily rather than skipped, so ASCII patterns still match in
+                // e.g. a GBK-encoded file (the old whole-file read skipped those entirely).
+                .binary_detection(BinaryDetection::quit(b'\x00'))
+                // Absolute memory guard: cap the per-file line buffer so a single huge line
+                // (minified bundle / one-line log) can't grow the buffer without bound.
+                .heap_limit(Some(MAX_LINE_BUF_BYTES))
+                .build()
+        },
+        |searcher, entry| {
             if Instant::now() >= deadline {
-                timed_out = true;
-                return false;
+                timed_out.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
             }
-            if match_count >= max {
-                return false;
+            let current_global = global_matches.load(Ordering::Acquire);
+            if current_global >= max {
+                return ignore::WalkState::Quit;
             }
             let path = entry.path();
             if !path.is_file() {
-                return true;
+                return ignore::WalkState::Continue;
             }
             if let Some((glob, pat)) = glob_filter {
                 let rel = path.strip_prefix(root).unwrap_or(path);
                 if !grep_glob_matches(rel, glob, pat) {
-                    return true;
+                    return ignore::WalkState::Continue;
                 }
             } else if is_known_binary_extension(path) {
-                return true;
+                return ignore::WalkState::Continue;
             }
             // Log contents are high-cost and high-noise. `include_logs=true` / `include_ignored=true`
             // / explicit log path or `glob="*.log"` opens them.
@@ -1897,36 +1925,90 @@ fn search(
                     .map(|x| x.eq_ignore_ascii_case("log"))
                     .unwrap_or(false)
             {
-                return true;
+                return ignore::WalkState::Continue;
             }
-            files_searched += 1;
-            if files_searched % 64 == 0 {
-                if cancel.is_some_and(|c| c.is_cancelled()) {
-                    return false;
-                }
-                std::thread::yield_now();
-            }
+            files_searched.fetch_add(1, Ordering::Relaxed);
+
             let rel = crate::pathnorm::to_display(path.strip_prefix(base).unwrap_or(path));
+            let local_budget = max.saturating_sub(current_global).max(1);
+            let mut file_out = Vec::new();
+            let mut file_sink_matches = 0usize;
             let mut file_matches = 0usize;
             {
                 let mut sink = GrepSink {
                     rel: &rel,
-                    out: &mut out,
-                    match_count: &mut match_count,
-                    max,
+                    out: &mut file_out,
+                    match_count: &mut file_sink_matches,
+                    max: local_budget,
                     output_mode,
                     file_matches: &mut file_matches,
                 };
                 // io / binary / decode errors ⇒ skip the file (same as the old read failure).
                 let _ = searcher.search_path(matcher, path, &mut sink);
             }
-            if output_mode == OutputMode::Count && file_matches > 0 {
-                out.push(format!("{}: {} matches", rel, file_matches));
+            if file_matches == 0 {
+                return ignore::WalkState::Continue;
             }
-            true
+
+            let Ok(mut guard) = shared.lock() else {
+                return ignore::WalkState::Quit;
+            };
+            if guard.match_count >= max {
+                return ignore::WalkState::Quit;
+            }
+            let remaining = max - guard.match_count;
+            match output_mode {
+                OutputMode::FilesWithMatches => {
+                    guard.out.extend(file_out.into_iter().take(1));
+                    guard.match_count += 1;
+                }
+                OutputMode::Count => {
+                    let counted = file_matches.min(remaining);
+                    guard.out.push(format!("{}: {} matches", rel, counted));
+                    guard.match_count += counted;
+                }
+                OutputMode::Content => {
+                    if file_sink_matches <= remaining {
+                        guard.out.extend(file_out);
+                        guard.match_count += file_sink_matches;
+                    } else {
+                        // 按剩余额度裁剪，保持与串行 GrepSink 一致的 max_results 精确上限。
+                        let mut kept = 0usize;
+                        for line in file_out {
+                            let is_match_line =
+                                grep_line_path_and_kind(&line).is_some_and(|(_, is_ctx)| !is_ctx);
+                            if is_match_line {
+                                if kept >= remaining {
+                                    break;
+                                }
+                                kept += 1;
+                            }
+                            guard.out.push(line);
+                        }
+                        guard.match_count += kept;
+                    }
+                }
+            }
+            global_matches.store(guard.match_count, Ordering::Release);
+            if guard.match_count >= max {
+                ignore::WalkState::Quit
+            } else {
+                ignore::WalkState::Continue
+            }
         },
     );
-    (out, match_count, files_searched, timed_out, report)
+
+    let state = shared.into_inner().unwrap_or(SharedGrepState {
+        out: Vec::new(),
+        match_count: 0,
+    });
+    (
+        state.out,
+        state.match_count,
+        files_searched.load(Ordering::Relaxed),
+        timed_out.load(Ordering::Relaxed),
+        report,
+    )
 }
 
 /// Render a raw line (bytes from the searcher) for display: strip the trailing line
@@ -2069,18 +2151,67 @@ mod tests {
         assert!(r.content.contains("NEEDLE here"), "{}", r.content);
     }
 
-    /// 工作区之外的落空路径不兜底（否则会搜整个盘）：保留原有报错语义。
+    /// 工作区之外的落空路径不兜底（即使工作区内有同名目录也不得跨仓替换）：保留原有报错语义。
     #[tokio::test]
     async fn missing_path_outside_the_workspace_still_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("jeikcode");
+        std::fs::create_dir_all(ws.join("src/tools")).unwrap();
+        std::fs::write(ws.join("src/tools/dummy.rs"), "pub fn ask_user() {}\n").unwrap();
+
+        let missing_ext = root.path().join("opencode/packages/opencode/src/tools");
+        let args = serde_json::json!({
+            "pattern": "ask_user",
+            "path": missing_ext.to_string_lossy()
+        })
+        .to_string();
+        let r = GrepTool::new().execute(&args, &ctx(&ws)).await;
+        assert!(
+            r.is_error,
+            "external missing path must error even when workspace has same-named 'tools' dir: {}",
+            r.content
+        );
+        assert!(r.content.contains("does not exist"), "{}", r.content);
+        assert!(
+            !r.content.contains("dummy.rs"),
+            "must not search workspace: {}",
+            r.content
+        );
+    }
+
+    /// 明确带扩展名的工作区内单文件路径缺失（且无唯一同名条目）时，直接报错并列出同级目录，
+    /// 不再自动退回父目录把其他文件（如 `ar.ts`）的命中当成成功返回。
+    #[tokio::test]
+    async fn missing_explicit_file_path_errors_instead_of_searching_parent_dir() {
         let d = tempfile::tempdir().unwrap();
+        let locales = d.path().join("webui/src/locales");
+        std::fs::create_dir_all(&locales).unwrap();
+        std::fs::write(locales.join("ar.ts"), "Explore Strategy\n").unwrap();
+        std::fs::write(locales.join("de.ts"), "Explore Strategy\n").unwrap();
+
         let r = GrepTool::new()
             .execute(
-                r#"{"pattern":"x","path":"../outside-worktree"}"#,
+                r#"{"pattern":"Explore Strategy","path":"webui/src/locales/en.ts"}"#,
                 &ctx(d.path()),
             )
             .await;
-        assert!(r.is_error, "{}", r.content);
-        assert!(r.content.contains("does not exist"), "{}", r.content);
+        assert!(
+            r.is_error,
+            "missing explicit file must error instead of returning sibling matches: {}",
+            r.content
+        );
+        assert!(r.content.contains("path does not exist"), "{}", r.content);
+        assert!(
+            r.content.contains("Nearest existing directory") && r.content.contains("ar.ts"),
+            "should surface nearest directory entries for quick recovery: {}",
+            r.content
+        );
+        assert!(
+            !r.content
+                .contains("searched from the nearest existing directory"),
+            "{}",
+            r.content
+        );
     }
 
     // Issue #722 parity (v2): weak models send max_results/context as a string ("50")
@@ -3380,15 +3511,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grep_schema_10_params_and_adaptive_artifact_spill_over_20kib() {
-        // C5: 8 个业务参数 + priority / continue_on_error，保留 is_regex
+    async fn grep_schema_9_params_and_adaptive_artifact_spill_over_20kib() {
+        // C5: 8 个业务参数 + priority，保留 is_regex（只读工具不再暴露 continue_on_error）
         let tool = GrepTool::new();
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.len(),
-            10,
-            "grep schema must expose 10 params: {props:?}"
+            9,
+            "grep schema must expose 9 params: {props:?}"
         );
         for k in [
             "pattern",
@@ -3400,13 +3531,13 @@ mod tests {
             "is_regex",
             "include_ignored",
             "priority",
-            "continue_on_error",
         ] {
             assert!(props.contains_key(k), "missing {k}");
         }
-        let priority_args = r#"{"pattern":"x","priority":-3,"continue_on_error":true}"#;
+        assert!(props.get("continue_on_error").is_none());
+        let priority_args = r#"{"pattern":"x","priority":-3}"#;
         assert_eq!(tool.execution_priority(priority_args), -3);
-        assert!(tool.continue_on_error(priority_args));
+        assert!(tool.continue_on_error(r#"{"pattern":"x"}"#));
 
         // N3: > 20 KiB 自适应双模降级落盘 ArtifactStore，返回分布表 + 样本 + artifact:// 句柄
         let d = tempfile::tempdir().unwrap();

@@ -13,7 +13,7 @@
 
 use super::{
     check_hard_skip_pattern_conflict, effective_search_timeout_secs, err,
-    for_each_project_entry_with_options, for_each_upload_store_entry, format_search_timeout_hint,
+    for_each_project_entry_parallel, for_each_upload_store_entry, format_search_timeout_hint,
     format_skipped_sensitive_badge, format_zero_match_dir_disclosure, is_absolute_path,
     is_os_mega_root, list_first_level_subdirs_suffix, mega_root_downgrade_listing, not_found_hint,
     ok, path_in_upload_store, resolve_path, ScanCompleteness, WalkReport,
@@ -77,8 +77,7 @@ impl Tool for GlobTool {
                     "default": false,
                     "description": "Include non-sensitive paths filtered by .gitignore / .codegraphignore (build artifacts, caches, dependencies)."
                 },
-                "priority": super::priority_schema_property(),
-                "continue_on_error": super::continue_on_error_schema_property()
+                "priority": super::priority_schema_property()
             },
             "required": ["pattern"]
         })
@@ -86,8 +85,8 @@ impl Tool for GlobTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, args: &str) -> bool {
-        super::parse_continue_on_error(args)
+    fn continue_on_error(&self, _args: &str) -> bool {
+        true
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -135,6 +134,7 @@ impl Tool for GlobTool {
         // Models often prefix a pattern with `./`; the walked relative path never has that prefix.
         let normalized_pattern = normalize_match_pattern(&match_pattern);
         let has_separator = normalized_pattern.contains('/');
+        let fixed_max_depth = glob_fixed_max_depth(&normalized_pattern);
 
         // 防线 2（N5②）：HARD_SKIP_DIRS 冲突 0ms 快纠偏（如 pattern 含 `.jeikcode/` 而 path 非该目录）。
         if let Some(redirect) = check_hard_skip_pattern_conflict(&normalized_pattern, &base, "glob")
@@ -178,6 +178,7 @@ impl Tool for GlobTool {
                 &wd,
                 &matcher,
                 has_separator,
+                fixed_max_depth,
                 include_dirs,
                 include_ignored,
                 deadline,
@@ -196,6 +197,7 @@ impl Tool for GlobTool {
                 if unescaped != match_pattern_clone {
                     let norm = normalize_match_pattern(&unescaped);
                     let has_sep = norm.contains('/');
+                    let retry_max_depth = glob_fixed_max_depth(&norm);
                     if let Ok(g) = GlobBuilder::new(&norm)
                         .literal_separator(true)
                         .case_insensitive(!case_sensitive)
@@ -207,6 +209,7 @@ impl Tool for GlobTool {
                             &wd,
                             &retry_matcher,
                             has_sep,
+                            retry_max_depth,
                             include_dirs,
                             include_ignored,
                             deadline,
@@ -563,44 +566,91 @@ fn glob_overflow_hint(
     hint
 }
 
-/// 执行单次文件系统遍历并搜集命中项（贯通 `cancel` 与无路径敏感下限计数）
+/// 当模式含 `/` 且不含 `**` 时（如 `*/package.json`、`crates/*/Cargo.toml`），
+/// 计算固定最大目录深度，避免在父目录/多仓库根上做无谓的全树深递归。
+fn glob_fixed_max_depth(normalized_pattern: &str) -> Option<usize> {
+    if !normalized_pattern.contains('/') || normalized_pattern.contains("**") {
+        return None;
+    }
+    // 花括号展开内若含 `/`（如 `{a/b,c}/*.ts`），不同分支深度不同，跳过固定深度剪枝。
+    let mut in_brace = false;
+    for ch in normalized_pattern.chars() {
+        match ch {
+            '{' => in_brace = true,
+            '}' => in_brace = false,
+            '/' if in_brace => return None,
+            _ => {}
+        }
+    }
+    let trimmed = normalized_pattern.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.split('/').count())
+}
+
+/// 执行并行文件系统遍历并搜集命中项（贯通 `cancel`、`max_depth` 与无路径敏感下限计数）
 #[allow(clippy::too_many_arguments)]
 fn run_glob_walk(
     base: &Path,
     wd: &Path,
     matcher: &globset::GlobMatcher,
     has_separator: bool,
+    max_depth: Option<usize>,
     include_dirs: bool,
     include_ignored: bool,
     deadline: Instant,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> (Vec<(String, std::time::SystemTime)>, bool, WalkReport) {
-    let mut timed_out = false;
-    let mut hits: Vec<(String, std::time::SystemTime)> = Vec::new();
-    let report = for_each_project_entry_with_options(
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    let timed_out = AtomicBool::new(false);
+    let hits: Mutex<Vec<(String, std::time::SystemTime)>> = Mutex::new(Vec::new());
+
+    struct LocalHits<'a> {
+        buf: Vec<(String, std::time::SystemTime)>,
+        shared: &'a Mutex<Vec<(String, std::time::SystemTime)>>,
+    }
+    impl Drop for LocalHits<'_> {
+        fn drop(&mut self) {
+            if !self.buf.is_empty() {
+                if let Ok(mut guard) = self.shared.lock() {
+                    guard.append(&mut self.buf);
+                }
+            }
+        }
+    }
+
+    let report = for_each_project_entry_parallel(
         base,
         wd,
         false,
         include_ignored,
         true,
+        max_depth,
         cancel,
-        |entry| {
+        || LocalHits {
+            buf: Vec::new(),
+            shared: &hits,
+        },
+        |local, entry| {
             if Instant::now() >= deadline {
-                timed_out = true;
-                return false;
+                timed_out.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
             }
             let path = entry.path();
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
             if path == base {
-                return true; // never list the search root itself
+                return ignore::WalkState::Continue; // never list the search root itself
             }
             if is_file {
                 // keep
             } else if include_dirs && is_dir {
                 // keep
             } else {
-                return true;
+                return ignore::WalkState::Continue;
             }
             // Match standard glob semantics (ripgrep / grok-build aligned):
             // If pattern contains a path separator (e.g. "src/*.rs", "**/*.sh"), match the relative path.
@@ -624,12 +674,18 @@ fn run_glob_walk(
                     .ok()
                     .and_then(|m| m.modified().ok())
                     .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                hits.push((shown, mtime));
+                local.buf.push((shown, mtime));
+                if local.buf.len() >= 64 {
+                    if let Ok(mut guard) = local.shared.lock() {
+                        guard.append(&mut local.buf);
+                    }
+                }
             }
-            true
+            ignore::WalkState::Continue
         },
     );
-    (hits, timed_out, report)
+    let collected = hits.into_inner().unwrap_or_default();
+    (collected, timed_out.load(Ordering::Relaxed), report)
 }
 
 /// 检查模式串是否包含反斜杠转义的 glob/regex 元字符或点号（例如 `\*`、`\.`、`\?` 等）
@@ -1268,27 +1324,21 @@ mod tests {
 
     #[tokio::test]
     async fn anti_blind_scan_defenses_schema_cancel_and_sensitive_badge() {
-        // C4: 4 个业务参数 + priority / continue_on_error
+        // C4: 4 个业务参数 + priority（只读工具不再暴露 continue_on_error）
         let schema = GlobTool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(
             props.len(),
-            6,
-            "glob schema must expose exactly 6 params: {props:?}"
+            5,
+            "glob schema must expose exactly 5 params: {props:?}"
         );
-        for k in [
-            "pattern",
-            "path",
-            "limit",
-            "include_ignored",
-            "priority",
-            "continue_on_error",
-        ] {
+        for k in ["pattern", "path", "limit", "include_ignored", "priority"] {
             assert!(props.contains_key(k), "missing {k}");
         }
-        let priority_args = r#"{"pattern":"*.rs","priority":4,"continue_on_error":true}"#;
+        assert!(props.get("continue_on_error").is_none());
+        let priority_args = r#"{"pattern":"*.rs","priority":4}"#;
         assert_eq!(GlobTool.execution_priority(priority_args), 4);
-        assert!(GlobTool.continue_on_error(priority_args));
+        assert!(GlobTool.continue_on_error(r#"{"pattern":"*.rs"}"#));
 
         // N5②: HARD_SKIP_DIRS 冲突 0ms 快纠偏
         let d = tempfile::tempdir().unwrap();
@@ -1576,6 +1626,32 @@ mod tests {
             r3.content.contains("test_suite.py"),
             "应通过去转义自愈成功匹配：{}",
             r3.content
+        );
+    }
+
+    #[tokio::test]
+    async fn fixed_depth_pattern_prunes_deep_subtrees() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("repo_a/deep/nested")).unwrap();
+        std::fs::write(d.path().join("repo_a/package.json"), "{}").unwrap();
+        std::fs::write(d.path().join("repo_a/deep/nested/package.json"), "{}").unwrap();
+        assert_eq!(glob_fixed_max_depth("*/package.json"), Some(2));
+        assert_eq!(glob_fixed_max_depth("**/package.json"), None);
+        assert_eq!(glob_fixed_max_depth("*.json"), None);
+        assert_eq!(
+            effective_search_timeout_secs(&d.path().join("../ext"), d.path()),
+            20
+        );
+
+        let r = GlobTool
+            .execute(r#"{"pattern":"*/package.json"}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("repo_a/package.json"), "{}", r.content);
+        assert!(
+            !r.content.contains("repo_a/deep/nested/package.json"),
+            "fixed depth pattern must not match deeper files: {}",
+            r.content
         );
     }
 }

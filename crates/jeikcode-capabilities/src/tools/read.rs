@@ -527,8 +527,7 @@ impl Tool for ReadFileTool {
                     "type": "integer",
                     "description": "Maximum matches to show for keyword. Used only when keyword is specified; ignored otherwise. If omitted, all matches are shown."
                 },
-                "priority": super::priority_schema_property(),
-                "continue_on_error": super::continue_on_error_schema_property()
+                "priority": super::priority_schema_property()
             },
             "required": ["path"]
         })
@@ -536,8 +535,8 @@ impl Tool for ReadFileTool {
     fn execution_priority(&self, args: &str) -> i32 {
         super::parse_execution_priority(args)
     }
-    fn continue_on_error(&self, args: &str) -> bool {
-        super::parse_continue_on_error(args)
+    fn continue_on_error(&self, _args: &str) -> bool {
+        true
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -2311,10 +2310,14 @@ mod tests {
         );
 
         // Schema properties must not contain any "default" keys (defaults live at execution layer),
-        // except the shared scheduling parameters whose schema factory declares them explicitly.
+        // except the shared scheduling parameter whose schema factory declares it explicitly.
         if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+            assert!(
+                props.get("continue_on_error").is_none(),
+                "read-only read schema must NOT expose continue_on_error: {props:?}"
+            );
             for (field, val) in props {
-                if matches!(field.as_str(), "priority" | "continue_on_error") {
+                if field == "priority" {
                     continue;
                 }
                 assert!(
@@ -2323,9 +2326,9 @@ mod tests {
                 );
             }
         }
-        let priority_args = r#"{"path":"x","priority":-2,"continue_on_error":true}"#;
+        let priority_args = r#"{"path":"x","priority":-2}"#;
         assert_eq!(tool.execution_priority(priority_args), -2);
-        assert!(tool.continue_on_error(priority_args));
+        assert!(tool.continue_on_error(r#"{"path":"x"}"#));
 
         // Verify cross-crate prompt files consistency when available
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

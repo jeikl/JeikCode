@@ -1094,6 +1094,140 @@ async fn higher_wave_failure_respects_continue_on_error_flag() {
         "skipped text must name the first failed call: {}",
         results[1].2
     );
+    assert!(
+        results[0].2.ends_with("[call_id: 1]"),
+        "triggering failed call must carry paired call_id tail when a downstream call was skipped: {}",
+        results[0].2
+    );
+    assert_eq!(results[2].2, "lo_keep");
+}
+
+#[tokio::test]
+async fn wave_failure_without_any_skipped_downstream_leaves_error_output_clean() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_fail", "lo_keep"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    let long_id = "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_1";
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args(
+                long_id,
+                "hi_fail",
+                r#"{"priority":10,"fail":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_2",
+                "lo_keep",
+                r#"{"priority":5,"continue_on_error":true}"#,
+            )),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_fail", "lo_keep"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut results = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolResult { result } => results.push((result.call_id, result.content)),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(results.len(), 2);
+    assert!(
+        !results[0].1.contains("[call_id:"),
+        "must not pollute failed output when no downstream call was skipped: {}",
+        results[0].1
+    );
+    assert_eq!(results[1].1, "lo_keep");
+}
+
+#[tokio::test]
+async fn long_call_id_uses_short_unique_paired_tail_on_wave_skip() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_fail", "lo_skip"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    let long_id = "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_1";
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args(
+                long_id,
+                "hi_fail",
+                r#"{"priority":10,"fail":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_2",
+                "lo_skip",
+                r#"{"priority":5}"#,
+            )),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_fail", "lo_skip"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut results = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolResult { result } => results.push((result.call_id, result.content)),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(results.len(), 2);
+    assert!(
+        results[0].1.ends_with("[call_id: ...0D4KNT_1]"),
+        "expected short tail tag on failed call: {}",
+        results[0].1
+    );
+    assert!(
+        results[1].1.contains("`...0D4KNT_1`"),
+        "expected matching short tail tag on skipped call: {}",
+        results[1].1
+    );
 }
 
 #[tokio::test]

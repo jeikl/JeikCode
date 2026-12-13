@@ -58,8 +58,8 @@ long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test
 
 ### 1.4 并发波次优先级与容错 (`priority` / `continue_on_error`)
 
-- 工具 schema 中暴露该参数的工具支持可选参数 `priority`（整数，默认 `0`，支持负数）：同一回合内按 `priority` 从大到小分波次执行，高优先级波次全部完成后才启动下一低优先级波次；同优先级内部沿用原有并发与写锁规则。支持范围以各工具自身的 schema 为准。
-- 上述工具同时支持独立的 `continue_on_error` 参数（布尔值，默认 `false`）：波次失败指任一调用返回错误；对于 `run_command`，非零退出码或被信号终止同样计为波次失败。当更高优先级波次出现失败时，默认跳过未开启该标志的低优先级调用；设为 `true` 则无视前序波次错误继续执行。该参数在同一波次内不生效；缺省 `priority` 等同于 `0`，仍受更高波次失败影响。同一波次内的并发工具会全部执行完毕后再统一返回所有结果。
+- 工具 schema 中暴露 `priority` 的工具支持可选整数 `priority`（默认 `0`，支持负数）：同一回合内按 `priority` 从大到小分波次执行，高优先级波次全部完成后才启动下一低优先级波次；同优先级内部沿用原有并发与写锁规则。无真实先后依赖的只读调用（`read` / `grep` / `glob` / `code_explore` / `web_fetch`）请省略 `priority`，以免被切分成串行波次。
+- 仅修改状态或执行命令的工具（`run_command`、`write`、`edit`、`todo_write`）暴露独立的 `continue_on_error` 参数（布尔值，默认 `false`）；只读工具不暴露该参数且默认不会因前序波次失败而被跳过。波次失败指任一调用返回错误；对于 `run_command`，非零退出码或被信号终止同样计为波次失败。当更高优先级波次出现失败且导致低优先级调用被跳过时，触发门控的失败结果末尾会与跳过结果成对附上同一个短 `[call_id: ...]` 标识，平时不追加任何多余内容。该参数在同一波次内不生效；同一波次内的并发工具会全部执行完毕后再统一返回所有结果。
 
 ---
 
@@ -69,7 +69,7 @@ long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test
 
 ```toml
 [tools.timeouts]
-search_secs = 20            # grep / glob 工作区内遍历超时（秒，默认 20；工作区外自动收口为 10，显式配置优先）
+search_secs = 20            # grep / glob 遍历超时（秒，默认 20；工作区内外统一默认 20，显式配置优先）
 web_connect_secs = 12       # HTTP 连接超时（秒）
 web_request_secs = 72       # web_fetch / web_search 请求单次超时（秒）
 mcp_secs = 180              # MCP 单次工具调用超时（秒）

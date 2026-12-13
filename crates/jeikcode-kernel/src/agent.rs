@@ -1500,6 +1500,33 @@ fn coalesce_same_key_executes(plans: &mut [CallPlan]) {
     }
 }
 
+/// 为同一批次内触发跳过的失败调用生成尽短且批内唯一的 `call_id` 标签：
+/// - `<= 10` 字符时直接原样返回；
+/// - 更长时从末尾取 8 字符（形如 `...0D4KNT_1`），若与同批其他 `call_id` 尾缀冲突则逐步拉长直到唯一。
+fn short_batch_call_tag(call_id: &str, all_ids: &[&str]) -> String {
+    let total_chars = call_id.chars().count();
+    if total_chars <= 10 {
+        return call_id.to_string();
+    }
+    let tail_chars = |s: &str, n: usize| -> String {
+        let len = s.chars().count();
+        let skip = len.saturating_sub(n);
+        s.chars().skip(skip).collect()
+    };
+    let mut width = 8usize;
+    while width < total_chars {
+        let suffix = tail_chars(call_id, width);
+        let collides = all_ids
+            .iter()
+            .any(|other| *other != call_id && tail_chars(other, width) == suffix);
+        if !collides {
+            return format!("...{suffix}");
+        }
+        width += 4;
+    }
+    call_id.to_string()
+}
+
 fn fan_out_coalesced_results(
     plans: &[CallPlan],
     results: &mut [Option<ExecutedCallResult>],
@@ -6818,35 +6845,33 @@ impl RunningAgent {
                 }
             }
 
+            let batch_call_ids: Vec<&str> = call_keys_by_id.keys().map(String::as_str).collect();
             let mut failed_in_earlier_wave = false;
-            // 首个触发门控失败的调用（call_id + 工具名），只用于 skipped 文案点名。
-            let mut first_failed_call: Option<(String, String)> = None;
+            // 首个触发门控失败的调用（plan_idx, call_id, 工具名），仅用于 skipped 文案点名与事后补尾巴。
+            let mut first_failed_call: Option<(usize, String, String)> = None;
+            // 仅当后续波次真有调用因前序波次失败而被 skipped 时，才记录触发源索引及短尾巴，
+            // 避免平时或未发生连坐跳过时往工具输出追加额外字符污染上下文。
+            let mut triggered_skip_source: Option<(usize, String)> = None;
             for (std::cmp::Reverse(wave_priority), wave_indices) in waves {
                 if cancel.is_cancelled() {
                     break;
                 }
                 if first_failed_call.is_none() {
-                    if let Some(plan) = plans.iter().find(|p| {
-                        matches!(
-                            p,
-                            CallPlan::Result { result, priority, .. }
-                                if result.failed_for_wave_gate() && *priority > wave_priority
-                        )
-                    }) {
-                        if let CallPlan::Result { result, .. } = plan {
-                            let name = plans.iter().find_map(|p| match p {
-                                CallPlan::Execute { tool, call, .. }
-                                    if call.id == result.call_id =>
-                                {
-                                    Some(tool.name().to_string())
-                                }
-                                _ => None,
-                            });
-                            first_failed_call = Some((
-                                result.call_id.clone(),
-                                name.unwrap_or_else(|| "unknown".to_string()),
-                            ));
-                        }
+                    if let Some((plan_idx, result)) =
+                        plans.iter().enumerate().find_map(|(i, p)| match p {
+                            CallPlan::Result {
+                                result, priority, ..
+                            } if result.failed_for_wave_gate() && *priority > wave_priority => {
+                                Some((i, result))
+                            }
+                            _ => None,
+                        })
+                    {
+                        let name = call_keys_by_id
+                            .get(result.call_id.as_str())
+                            .map(|(n, _)| n.clone())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        first_failed_call = Some((plan_idx, result.call_id.clone(), name));
                     }
                 }
                 let prior_wave_failed = failed_in_earlier_wave
@@ -6881,9 +6906,15 @@ impl RunningAgent {
                             is_error: true,
                         });
                         let content = match &first_failed_call {
-                            Some((failed_id, failed_name)) => format!(
-                                "skipped: higher-priority call `{failed_id}` ({failed_name}) failed (set continue_on_error=true to run regardless)"
-                            ),
+                            Some((failed_idx, failed_id, failed_name)) => {
+                                let short_tag = short_batch_call_tag(failed_id, &batch_call_ids);
+                                if triggered_skip_source.is_none() {
+                                    triggered_skip_source = Some((*failed_idx, short_tag.clone()));
+                                }
+                                format!(
+                                    "skipped: higher-priority call `{short_tag}` ({failed_name}) failed (set continue_on_error=true to run regardless)"
+                                )
+                            }
                             None => "skipped: a higher-priority tool call in this batch failed (set continue_on_error=true to run regardless)".to_string(),
                         };
                         results[idx] = Some(ExecutedCallResult {
@@ -7010,7 +7041,7 @@ impl RunningAgent {
                             if first_failed_call.is_none() {
                                 if let CallPlan::Execute { tool, call, .. } = &plans[idx] {
                                     first_failed_call =
-                                        Some((call.id.clone(), tool.name().to_string()));
+                                        Some((idx, call.id.clone(), tool.name().to_string()));
                                 }
                             }
                         }
@@ -7019,6 +7050,14 @@ impl RunningAgent {
                 }
                 if wave_had_error {
                     failed_in_earlier_wave = true;
+                }
+            }
+            if let Some((failed_idx, tag)) = triggered_skip_source {
+                if let Some(Some(entry)) = results.get_mut(failed_idx) {
+                    if !entry.result.content.is_empty() && !entry.result.content.ends_with('\n') {
+                        entry.result.content.push('\n');
+                    }
+                    entry.result.content.push_str(&format!("[call_id: {tag}]"));
                 }
             }
             fan_out_coalesced_results(&plans, &mut results, &self.rt);

@@ -53,8 +53,8 @@ Short commands undergo health checks at every `silent_kill_secs`: pager/REPL/ful
 
 ### 1.4 Concurrent Wave Ordering & Error Policy (`priority` / `continue_on_error`)
 
-- `run_command`, `write`, `edit`, and `todo_write` accept an optional integer `priority` (default `0`, negative values supported): calls in the same turn execute in waves from highest to lowest `priority`, waiting for each higher-priority wave to finish before starting the next; equal priorities follow normal concurrency and write-lock rules.
-- They also accept an independent boolean `continue_on_error` (default `false`): if a higher-priority wave fails (`is_error = true`), lower-priority calls with `false` are skipped, whereas calls with `continue_on_error: true` still run. This parameter has no effect when calls share the same priority or `priority` is omitted; all concurrent calls in the same wave run to completion before all results are returned.
+- Tools exposing `priority` accept an optional integer `priority` (default `0`, negative values supported): calls in the same turn execute in waves from highest to lowest `priority`, waiting for each higher-priority wave to finish before starting the next; equal priorities follow normal concurrency and write-lock rules. Omit `priority` on independent read-only calls (`read`, `grep`, `glob`, `code_explore`, `web_fetch`) so they execute concurrently in one wave.
+- Only side-effecting tools (`run_command`, `write`, `edit`, `todo_write`) accept `continue_on_error` (default `false`); read-only tools omit it and are never skipped due to prior-wave errors. If a higher-priority wave fails (`is_error = true` or non-zero/signaled `run_command`) and causes lower-priority calls with `continue_on_error = false` to be skipped, both the triggering failed result and the skipped notice carry a paired short `call_id` tag (omitted otherwise). This parameter has no effect within the same wave; all concurrent calls in the same wave run to completion before all results are returned.
 
 ---
 
@@ -64,7 +64,7 @@ Controls granular timeouts for internal searches, HTTP requests, Skill templates
 
 ```toml
 [tools.timeouts]
-search_secs = 20            # grep / glob in-workspace traversal timeout (seconds, default 20; 10 outside workspace unless explicitly overridden)
+search_secs = 20            # grep / glob traversal timeout (seconds, default 20 both inside and outside workspace unless explicitly overridden)
 web_connect_secs = 12       # HTTP connection timeout (seconds)
 web_request_secs = 72       # web_fetch / web_search request timeout (seconds)
 mcp_secs = 180              # Single MCP tool call timeout (seconds)

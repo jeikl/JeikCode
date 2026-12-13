@@ -460,7 +460,7 @@ pub(crate) fn priority_schema_property() -> serde_json::Value {
     serde_json::json!({
         "type": "integer",
         "default": 0,
-        "description": "Optional execution priority within the same turn (higher runs earlier; default 0). Higher-priority calls finish before lower-priority calls start; equal priorities follow normal concurrency rules."
+        "description": "Optional execution priority within the same turn (higher runs earlier; default 0). Higher-priority calls finish before lower-priority calls start; equal priorities run concurrently. Omit on independent read-only calls so they stay concurrent; only set when ordering real dependencies (e.g. reading after a write)."
     })
 }
 
@@ -528,7 +528,7 @@ pub(crate) struct WalkReport {
     pub skipped_sensitive_source: Option<PathBuf>,
 }
 
-/// 分层搜索超时（C6）：工作区内默认 20s，工作区外默认 10s；
+/// 分层搜索超时（C6）：工作区内默认 20s，工作区外默认 20s；
 /// 若用户在 `[tools.timeouts] search_secs` 显式覆盖为非默认值，则优先尊重用户配置。
 pub(crate) fn effective_search_timeout_secs(root: &Path, working_dir: &Path) -> u64 {
     let configured = tool_timeouts().search_secs;
@@ -536,7 +536,7 @@ pub(crate) fn effective_search_timeout_secs(root: &Path, working_dir: &Path) -> 
     if root.starts_with(working_dir) {
         configured
     } else if configured == default_secs {
-        10
+        20
     } else {
         configured
     }
@@ -1239,6 +1239,79 @@ pub(crate) fn for_each_project_entry(
     );
 }
 
+enum PreparedProjectWalk {
+    Cancelled,
+    UploadStore(WalkBuilder),
+    Main {
+        builder: WalkBuilder,
+        allow_noise: bool,
+        include_logs: bool,
+        policy: Arc<crate::ignore_policy::IgnorePolicy>,
+    },
+}
+
+fn prepare_project_walk(
+    root: &Path,
+    policy_root: &Path,
+    hidden: bool,
+    include_ignored: bool,
+    include_logs: bool,
+    max_depth: Option<usize>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> PreparedProjectWalk {
+    if path_in_upload_store(root) {
+        let mut b = gitignore_off_walk(root);
+        if let Some(d) = max_depth {
+            b.max_depth(Some(d));
+        }
+        return PreparedProjectWalk::UploadStore(b);
+    }
+
+    // F4 修复：仅当搜索根位于工作区内时调用带限时的 `load_deep_with_cancel`，
+    // 工作区外一律走轻量 `IgnorePolicy::load`（0 递归，彻底消除 `C:\Users` 100s+ 卡死）。
+    let in_workspace = root.starts_with(policy_root);
+    let policy = if in_workspace {
+        Arc::new(crate::ignore_policy::IgnorePolicy::load_deep_with_cancel(
+            policy_root,
+            cancel,
+        ))
+    } else {
+        Arc::new(crate::ignore_policy::IgnorePolicy::load(root))
+    };
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return PreparedProjectWalk::Cancelled;
+    }
+
+    // 显式指向忽略目录（`target` / `logs` / `.jeik` / `.gitignore` 规则命中的目录等）时自动穿透噪音层，
+    // 隐私敏感层始终无条件拦截。
+    let root_in_skip_dir = root
+        .components()
+        .any(|c| c.as_os_str().to_str().map(is_skip_dir).unwrap_or(false))
+        || root_is_gitignored(root, policy_root)
+        || (root != policy_root && policy.is_noise_ignored(root));
+    let allow_noise = include_ignored || root_in_skip_dir;
+
+    let mut main = WalkBuilder::new(root);
+    // N4 噪音层恢复 `.gitignore` + `.codegraphignore`：
+    // - 默认遵循仓库 `.gitignore` / `.git/info/exclude`（滤掉 `.jeik/` 等私仓垃圾）；
+    // - `include_ignored=true` 或显式指向忽略目录时关闭 `.gitignore` 穿透。
+    main.hidden(hidden)
+        .git_ignore(!allow_noise)
+        .git_global(false)
+        .git_exclude(!allow_noise)
+        .ignore(false)
+        .parents(!allow_noise);
+    if let Some(d) = max_depth {
+        main.max_depth(Some(d));
+    }
+    PreparedProjectWalk::Main {
+        builder: main,
+        allow_noise,
+        include_logs,
+        policy,
+    }
+}
+
 /// 三层搜索可见性遍历（F4 + F5 + N4 + N5③）：
 /// 1. 隐私层无条件拦截：`.codegraphignore.graph` + `is_hard_sensitive_path` 永远生效，仅累计无上限下限计数与规则来源（绝不泄露目标路径）；
 /// 2. 噪音层恢复 `.gitignore` + `.codegraphignore`；显式指向忽略目录（`path=".jeik"` / `path="logs"` / gitignored 目录）或 `include_ignored=true` 自动穿透；
@@ -1318,51 +1391,149 @@ pub(crate) fn for_each_project_entry_with_options(
         }
     };
 
-    let in_store = path_in_upload_store(root);
-    if in_store {
-        run(gitignore_off_walk(root), true, true, None, false);
-        return report;
+    match prepare_project_walk(
+        root,
+        policy_root,
+        hidden,
+        include_ignored,
+        include_logs,
+        None,
+        cancel,
+    ) {
+        PreparedProjectWalk::Cancelled => {
+            report.cancelled = true;
+            return report;
+        }
+        PreparedProjectWalk::UploadStore(b) => {
+            run(b, true, true, None, false);
+            return report;
+        }
+        PreparedProjectWalk::Main {
+            builder,
+            allow_noise,
+            include_logs,
+            policy,
+        } => {
+            run(builder, allow_noise, include_logs, Some(policy), true);
+        }
     }
-
-    // F4 修复：仅当搜索根位于工作区内时调用带限时的 `load_deep_with_cancel`，
-    // 工作区外一律走轻量 `IgnorePolicy::load`（0 递归，彻底消除 `C:\Users` 100s+ 卡死）。
-    let policy = if in_workspace {
-        Arc::new(crate::ignore_policy::IgnorePolicy::load_deep_with_cancel(
-            policy_root,
-            cancel,
-        ))
-    } else {
-        Arc::new(crate::ignore_policy::IgnorePolicy::load(root))
-    };
-    if cancel.is_some_and(|c| c.is_cancelled()) {
-        report.cancelled = true;
-        return report;
-    }
-
-    // 显式指向忽略目录（`target` / `logs` / `.jeik` / `.gitignore` 规则命中的目录等）时自动穿透噪音层，
-    // 隐私敏感层始终无条件拦截。
-    let root_in_skip_dir = root
-        .components()
-        .any(|c| c.as_os_str().to_str().map(is_skip_dir).unwrap_or(false))
-        || root_is_gitignored(root, policy_root)
-        || (root != policy_root && policy.is_noise_ignored(root));
-    let allow_noise = include_ignored || root_in_skip_dir;
-
-    let mut main = WalkBuilder::new(root);
-    // N4 噪音层恢复 `.gitignore` + `.codegraphignore`：
-    // - 默认遵循仓库 `.gitignore` / `.git/info/exclude`（滤掉 `.jeik/` 等私仓垃圾）；
-    // - `include_ignored=true` 或显式指向忽略目录时关闭 `.gitignore` 穿透。
-    main.hidden(hidden)
-        .git_ignore(!allow_noise)
-        .git_global(false)
-        .git_exclude(!allow_noise)
-        .ignore(false)
-        .parents(!allow_noise);
-    run(main, allow_noise, include_logs, Some(policy), true);
 
     report.skipped_sensitive_total = skipped_count.load(std::sync::atomic::Ordering::Relaxed);
     if let Ok(guard) = skipped_source.lock() {
         report.skipped_sensitive_source = guard.clone();
+    }
+    report
+}
+
+/// 多线程并行版本（基于 `ignore::WalkBuilder::build_parallel()`）：
+/// 保持与 `for_each_project_entry_with_options` 完全一致的三层可见性、敏感下限计数、`max_entries`、
+/// `cancel` 与可选 `max_depth` 剪枝契约，为 `grep`/`glob` 提供接近原生 `rg` 的多核遍历吞吐。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_project_entry_parallel<T: Send>(
+    root: &Path,
+    policy_root: &Path,
+    hidden: bool,
+    include_ignored: bool,
+    include_logs: bool,
+    max_depth: Option<usize>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    init_thread: impl Fn() -> T + Sync,
+    visit: impl Fn(&mut T, &ignore::DirEntry) -> ignore::WalkState + Sync,
+) -> WalkReport {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let in_workspace = root.starts_with(policy_root);
+    let max_entries = if in_workspace {
+        MAX_WALK_ENTRIES_IN_WORKSPACE
+    } else {
+        MAX_WALK_ENTRIES_OUTSIDE
+    };
+    let mut report = WalkReport {
+        hit_entry_cap: false,
+        max_entries,
+        cancelled: false,
+        skipped_sensitive_total: 0,
+        skipped_sensitive_source: None,
+    };
+
+    let (mut builder, scan_ignored, scan_logs, policy, enforce_sensitive) =
+        match prepare_project_walk(
+            root,
+            policy_root,
+            hidden,
+            include_ignored,
+            include_logs,
+            max_depth,
+            cancel,
+        ) {
+            PreparedProjectWalk::Cancelled => {
+                report.cancelled = true;
+                return report;
+            }
+            PreparedProjectWalk::UploadStore(b) => (b, true, true, None, false),
+            PreparedProjectWalk::Main {
+                builder,
+                allow_noise,
+                include_logs,
+                policy,
+            } => (builder, allow_noise, include_logs, Some(policy), true),
+        };
+
+    let skipped_count = Arc::new(AtomicUsize::new(0));
+    let skipped_source = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    apply_skip_dirs(
+        &mut builder,
+        scan_ignored,
+        scan_logs,
+        policy,
+        enforce_sensitive,
+        Some(Arc::clone(&skipped_count)),
+        Some(Arc::clone(&skipped_source)),
+    );
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4);
+    builder.threads(threads);
+
+    let total_visited = AtomicUsize::new(0);
+    let hit_entry_cap = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    let visit_ref = &visit;
+    let total_visited_ref = &total_visited;
+    let hit_entry_cap_ref = &hit_entry_cap;
+    let cancelled_ref = &cancelled;
+
+    builder.build_parallel().run(|| {
+        let mut local_state = init_thread();
+        let mut loop_count = 0usize;
+        Box::new(move |entry_res| {
+            let Ok(entry) = entry_res else {
+                return ignore::WalkState::Continue;
+            };
+            if total_visited_ref.fetch_add(1, Ordering::Relaxed) >= max_entries {
+                hit_entry_cap_ref.store(true, Ordering::Relaxed);
+                return ignore::WalkState::Quit;
+            }
+            loop_count += 1;
+            if loop_count >= 64 {
+                loop_count = 0;
+                if cancel.is_some_and(|c| c.is_cancelled()) {
+                    cancelled_ref.store(true, Ordering::Relaxed);
+                    return ignore::WalkState::Quit;
+                }
+            }
+            visit_ref(&mut local_state, &entry)
+        })
+    });
+
+    report.hit_entry_cap = hit_entry_cap.load(Ordering::Relaxed);
+    report.cancelled = cancelled.load(Ordering::Relaxed);
+    if enforce_sensitive {
+        report.skipped_sensitive_total = skipped_count.load(Ordering::Relaxed);
+        if let Ok(guard) = skipped_source.lock() {
+            report.skipped_sensitive_source = guard.clone();
+        }
     }
     report
 }

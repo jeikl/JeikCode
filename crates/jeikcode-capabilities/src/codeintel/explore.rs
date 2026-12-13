@@ -490,8 +490,7 @@ impl Tool for CodeExploreTool {
                     "maximum": 30,
                     "description": "Maximum number of files to render source code from (default: 12, max: 30)."
                 },
-                "priority": crate::tools::priority_schema_property(),
-                "continue_on_error": crate::tools::continue_on_error_schema_property()
+                "priority": crate::tools::priority_schema_property()
             },
             "required": ["query", "path"]
         })
@@ -501,8 +500,8 @@ impl Tool for CodeExploreTool {
         crate::tools::parse_execution_priority(args)
     }
 
-    fn continue_on_error(&self, args: &str) -> bool {
-        crate::tools::parse_continue_on_error(args)
+    fn continue_on_error(&self, _args: &str) -> bool {
+        true
     }
 
     fn read_only_hint(&self) -> bool {
@@ -621,6 +620,16 @@ impl CodeExploreTool {
                 }
             })
         };
+
+        if let Some(ref scope) = scope_path {
+            if !scope.starts_with(&root) {
+                return ok(format!(
+                    "code_explore only indexes the current workspace (`{}`), so external path `{}` is outside the symbol index. Use `grep`, `glob`, or `read` to explore external directories.",
+                    crate::pathnorm::to_display(&root),
+                    crate::pathnorm::to_display(scope),
+                ));
+            }
+        }
 
         let t_index_start = std::time::Instant::now();
         let graph = self.index.get_scoped(&root, scope_path.as_deref());
@@ -4267,15 +4276,51 @@ mod tests {
     }
 
     #[test]
-    fn schema_and_scheduling_hooks_expose_priority_and_continue_on_error() {
+    fn schema_and_scheduling_hooks_expose_priority_and_always_continue_on_error() {
         let tool = CodeExploreTool::new(Arc::new(CodeIndex::new()));
         let schema = tool.parameters_schema();
         let props = schema["properties"].as_object().unwrap();
         assert_eq!(props["priority"]["type"], "integer");
-        assert_eq!(props["continue_on_error"]["type"], "boolean");
-        let args = r#"{"query":"x","path":".","priority":9,"continue_on_error":true}"#;
+        assert!(props.get("continue_on_error").is_none());
+        let args = r#"{"query":"x","path":".","priority":9}"#;
         assert_eq!(tool.execution_priority(args), 9);
         assert!(tool.continue_on_error(args));
+    }
+
+    #[tokio::test]
+    async fn external_path_returns_workspace_scope_guidance() {
+        use jeikcode_kernel::tool::{ProgressSink, Tool, ToolContext};
+        use tokio_util::sync::CancellationToken;
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("jeikcode");
+        let ext = root.path().join("sibling").join("crates");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+
+        let tool = CodeExploreTool::new(Arc::new(CodeIndex::new()));
+        let args = serde_json::json!({
+            "path": ext.to_string_lossy(),
+            "query": "ask_user_question"
+        })
+        .to_string();
+        let res = tool
+            .execute(
+                &args,
+                &ToolContext {
+                    working_dir: ws,
+                    cancel: CancellationToken::new(),
+                    progress: ProgressSink::noop(),
+                    requester: None,
+                },
+            )
+            .await;
+        assert!(!res.is_error);
+        assert!(
+            res.content.contains("outside the symbol index"),
+            "external scope should guide to grep/glob/read: {}",
+            res.content
+        );
     }
 
     #[tokio::test]
