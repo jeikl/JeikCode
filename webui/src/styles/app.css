@@ -8680,12 +8680,15 @@ html[data-keyboard-open] .chat-landing {
   opacity: 0.72;
   transition: transform 0.14s ease, opacity 0.14s ease;
 }
-.notify-session:hover {
+.notify-session.is-static {
+  cursor: default;
+}
+.notify-session:not(.is-static):hover {
   border-color: var(--app-brand-accent, #3b82f6);
   background: color-mix(in srgb, var(--app-menu-background) 80%, var(--app-brand-accent, #3b82f6) 20%);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
 }
-.notify-session:hover .notify-session-arrow {
+.notify-session:not(.is-static):hover .notify-session-arrow {
   opacity: 1;
   transform: translate(1px, -1px);
 }
@@ -8695,7 +8698,7 @@ html[data-keyboard-open] .chat-landing {
   color: #0f172a;
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
 }
-:root[data-theme='light'] .notify-session:hover {
+:root[data-theme='light'] .notify-session:not(.is-static):hover {
   background: #ffffff;
   border-color: var(--app-brand-accent, #2563eb);
   box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
@@ -17598,8 +17601,22 @@ select option {
   pointer-events: none;
   z-index: 80;
 }
+.center-stage-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(560px, 100%);
+  max-width: 100%;
+  pointer-events: none;
+}
+.center-stage-stack > .notify-session,
+.center-stage-stack > .modal-card,
 .center-stage > .modal-card {
   pointer-events: auto;
+}
+.center-stage-stack > .modal-card,
+.center-stage > .modal-card {
+  width: 100%;
   max-height: 80vh;
   overflow-y: auto;
   box-shadow: 0 16px 44px rgba(0, 0, 0, 0.35);

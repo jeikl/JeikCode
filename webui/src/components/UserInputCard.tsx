@@ -64,8 +64,10 @@ interface UserInputCardProps {
   center?: boolean;
   /** Optional header pointer-drag handlers (desktop/non-mobile floating stage). */
   headerDrag?: CardHeaderDragProps;
-  /** Center-stage drag offset applied to `.modal-card`. */
+  /** Center-stage drag offset applied to `.center-stage-stack`. */
   dragOffset?: DragOffset;
+  /** 居中弹窗顶部展示的会话主题胶囊徽章。 */
+  sessionBadge?: preact.ComponentChildren;
 }
 
 type AnswerState = UserInputAnswerState;
@@ -598,6 +600,7 @@ function CardShell({
   center,
   headerDrag,
   dragOffset,
+  sessionBadge,
 }: {
   cardRef?: RefObject<HTMLDivElement>;
   title: string;
@@ -609,6 +612,7 @@ function CardShell({
   center?: boolean;
   headerDrag?: CardHeaderDragProps;
   dragOffset?: DragOffset;
+  sessionBadge?: preact.ComponentChildren;
 }) {
   const t = useT();
   const centerTransform =
@@ -620,7 +624,7 @@ function CardShell({
     (headerDrag ? ' is-draggable' : '') +
     (headerDrag?.dragging ? ' is-dragging' : '');
   const card = (
-      <div class="modal-card permission-card" ref={cardRef} data-user-input-card="true" style={centerTransform}>
+      <div class="modal-card permission-card" ref={cardRef} data-user-input-card="true">
         <div
           class={headerClass}
           title={headerDrag?.title}
@@ -666,7 +670,16 @@ function CardShell({
       </div>
   );
   if (dock) return <div class="notify-card">{card}</div>;
-  if (center) return <div class="center-stage">{card}</div>;
+  if (center) {
+    return (
+      <div class="center-stage">
+        <div class="center-stage-stack" style={centerTransform}>
+          {sessionBadge}
+          {card}
+        </div>
+      </div>
+    );
+  }
   return (
     <div
       class="modal-overlay"
@@ -691,6 +704,7 @@ function SingleCard({
   center,
   headerDrag,
   dragOffset,
+  sessionBadge,
 }: UserInputCardProps) {
   const t = useT();
   const cardRef = useRef<HTMLDivElement>(null);
@@ -798,6 +812,7 @@ function SingleCard({
       center={center}
       headerDrag={headerDrag}
       dragOffset={dragOffset}
+      sessionBadge={sessionBadge}
       closing={loading}
       onClose={() => void skip()}
       footer={
@@ -845,6 +860,7 @@ function BatchCard({
   center,
   headerDrag,
   dragOffset,
+  sessionBadge,
 }: UserInputCardProps) {
   const t = useT();
   const qs = req.questions as UserInputQuestion[];
@@ -1026,6 +1042,7 @@ function BatchCard({
       center={center}
       headerDrag={headerDrag}
       dragOffset={dragOffset}
+      sessionBadge={sessionBadge}
       closing={loading}
       onClose={() => void skipAll()}
       footer={
@@ -1099,6 +1116,7 @@ export function UserInputCard({
   center,
   headerDrag,
   dragOffset,
+  sessionBadge,
 }: UserInputCardProps) {
   const isBatch = isUserInputBatch(req);
   return isBatch
@@ -1113,6 +1131,7 @@ export function UserInputCard({
         center={center}
         headerDrag={headerDrag}
         dragOffset={dragOffset}
+        sessionBadge={sessionBadge}
       />
     )
     : (
@@ -1126,6 +1145,7 @@ export function UserInputCard({
         center={center}
         headerDrag={headerDrag}
         dragOffset={dragOffset}
+        sessionBadge={sessionBadge}
       />
     );
 }

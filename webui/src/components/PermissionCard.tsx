@@ -38,8 +38,10 @@ interface PermissionCardProps {
   center?: boolean;
   /** Optional header pointer-drag handlers (desktop/non-mobile floating stage). */
   headerDrag?: CardHeaderDragProps;
-  /** Center-stage drag offset applied to `.modal-card`. */
+  /** Center-stage drag offset applied to `.center-stage-stack`. */
   dragOffset?: DragOffset;
+  /** 居中弹窗顶部展示的会话主题胶囊徽章。 */
+  sessionBadge?: preact.ComponentChildren;
 }
 
 function formatArgs(args: unknown): string {
@@ -62,6 +64,7 @@ export function PermissionCard({
   center,
   headerDrag,
   dragOffset,
+  sessionBadge,
 }: PermissionCardProps) {
   const t = useT();
   const [loading, setLoading] = useState(false);
@@ -118,7 +121,7 @@ export function PermissionCard({
     (headerDrag?.dragging ? ' is-dragging' : '');
 
   const card = (
-      <div class="modal-card permission-card" style={centerTransform}>
+      <div class="modal-card permission-card">
         <div
           class={headerClass}
           title={headerDrag?.title}
@@ -190,6 +193,15 @@ export function PermissionCard({
       </div>
   );
   if (dock) return <div class="notify-card">{card}</div>;
-  if (center) return <div class="center-stage">{card}</div>;
+  if (center) {
+    return (
+      <div class="center-stage">
+        <div class="center-stage-stack" style={centerTransform}>
+          {sessionBadge}
+          {card}
+        </div>
+      </div>
+    );
+  }
   return <div class="modal-overlay">{card}</div>;
 }

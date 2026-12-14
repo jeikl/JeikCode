@@ -273,7 +273,7 @@ export function NotificationDock({
     if (e.button !== 0 || isDragIgnoredTarget(e.target)) return;
     e.preventDefault();
     const headerEl = e.currentTarget as HTMLElement;
-    const cardEl = headerEl.closest('.modal-card') as HTMLElement | null;
+    const cardEl = (headerEl.closest('.center-stage-stack') ?? headerEl.closest('.modal-card')) as HTMLElement | null;
     centerDragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -363,10 +363,16 @@ export function NotificationDock({
 
   function labelFor(id: string, workingDir?: string | null): string {
     const hint = hintsRef.current[id];
+    const activeFallback = activeSession?.id === id ? activeSession : null;
     return sessionNoticeLabel({
       id,
-      name: hint?.name,
-      workingDir: workingDir ?? hint?.workingDir,
+      name: hint?.name ?? activeFallback?.name,
+      workingDir:
+        workingDir ??
+        hint?.workingDir ??
+        (activeFallback?.working_dir
+          ? stripExtendedPathPrefix(activeFallback.working_dir)
+          : undefined),
     });
   }
 
@@ -982,9 +988,32 @@ export function NotificationDock({
     };
   };
 
-  // The one interactive card (permission / question), rendered in the dock OR the
-  // centered stage. `isCenter` drops the session label (the centered card already sits
-  // in front of the active session) and switches the card to its non-blocking stage.
+  // 无论居中还是右下角通知坞，卡片顶部统一展示高对比会话主题胶囊；
+  // 居中模式展示当前会话主题，右下角非聚焦卡片附带跳转箭头可一键切入对应会话。
+  const renderSessionPill = (sessionId: string, isCenter: boolean) => {
+    const title = labelFor(sessionId);
+    if (isCenter) {
+      return (
+        <div class="notify-session is-static" title={title}>
+          <span class="notify-session-dot" aria-hidden="true" />
+          <span class="notify-session-name">{title}</span>
+        </div>
+      );
+    }
+    return (
+      <button
+        type="button"
+        class="notify-session"
+        title={title}
+        onClick={() => onFocusSession(sessionId)}
+      >
+        <span class="notify-session-dot" aria-hidden="true" />
+        <span class="notify-session-name">{title}</span>
+        <span class="notify-session-arrow" aria-hidden="true">↗</span>
+      </button>
+    );
+  };
+
   const renderCardEntry = (
     entry: (typeof interactiveCards)[number] | null,
     mode: 'dock' | 'center',
@@ -993,26 +1022,17 @@ export function NotificationDock({
     const isCenter = mode === 'center';
     const headerDrag = buildHeaderDrag(isCenter);
     const dragOffset = isCenter && !isMobile ? centerOffset : undefined;
+    const sessionPill = renderSessionPill(entry.card.sessionId, isCenter);
     if (entry.kind === 'permission') {
       return (
         <section class="notify-item" key={entry.card.key}>
-          {!isCenter && (
-            <button
-              type="button"
-              class="notify-session"
-              title={labelFor(entry.card.sessionId)}
-              onClick={() => onFocusSession(entry.card.sessionId)}
-            >
-              <span class="notify-session-dot" aria-hidden="true" />
-              <span class="notify-session-name">{labelFor(entry.card.sessionId)}</span>
-              <span class="notify-session-arrow" aria-hidden="true">↗</span>
-            </button>
-          )}
+          {!isCenter && sessionPill}
           <PermissionCard
             dock={!isCenter}
             center={isCenter}
             headerDrag={headerDrag}
             dragOffset={dragOffset}
+            sessionBadge={isCenter ? sessionPill : undefined}
             req={{
               session_id: entry.card.sessionId,
               approval_id: entry.card.approval_id,
@@ -1088,18 +1108,7 @@ export function NotificationDock({
     }
     return (
       <section class="notify-item" key={entry.card.key}>
-        {!isCenter && (
-          <button
-            type="button"
-            class="notify-session"
-            title={labelFor(entry.card.sessionId)}
-            onClick={() => onFocusSession(entry.card.sessionId)}
-          >
-            <span class="notify-session-dot" aria-hidden="true" />
-            <span class="notify-session-name">{labelFor(entry.card.sessionId)}</span>
-            <span class="notify-session-arrow" aria-hidden="true">↗</span>
-          </button>
-        )}
+        {!isCenter && sessionPill}
         <UserInputCard
           key={entry.card.key}
           sessionId={entry.card.sessionId}
@@ -1107,6 +1116,7 @@ export function NotificationDock({
           center={isCenter}
           headerDrag={headerDrag}
           dragOffset={dragOffset}
+          sessionBadge={isCenter ? sessionPill : undefined}
           req={entry.card.req}
           onDone={() => {
             dismissCardLocally(

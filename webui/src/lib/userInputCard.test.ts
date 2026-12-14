@@ -73,3 +73,14 @@ test('expired user-input cards retire cleanly without stranding on send-now or s
   // Manual stop also clears userInputReq alongside onPermissionResolved.
   assert.match(chat, /onPermissionResolved\?\.\(null\);\s*setUserInputReq\(null\);/);
 });
+
+test('both center-stage and dock interactive cards render the session pill badge', () => {
+  const dock = readFileSync(join(root, 'src/components/NotificationDock.tsx'), 'utf8');
+  const userCard = readFileSync(join(root, 'src/components/UserInputCard.tsx'), 'utf8');
+  const permCard = readFileSync(join(root, 'src/components/PermissionCard.tsx'), 'utf8');
+
+  assert.match(dock, /sessionBadge=\{isCenter \? sessionPill : undefined\}/);
+  assert.match(dock, /headerEl\.closest\('\.center-stage-stack'\)/);
+  assert.match(userCard, /class="center-stage-stack"[\s\S]*?\{sessionBadge\}[\s\S]*?\{card\}/);
+  assert.match(permCard, /class="center-stage-stack"[\s\S]*?\{sessionBadge\}[\s\S]*?\{card\}/);
+});
