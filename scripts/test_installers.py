@@ -489,7 +489,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 skip_desktop_exec=True,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("推荐你安装桌面端（包括TUI）", result.stdout)
+        self.assertIn("Detected Windows. Desktop app (includes TUI) is recommended.", result.stdout)
         self.assertIn(f"[test] Verified desktop installer: {filenames['windows-x64']}", result.stdout)
         self.assertFalse(self.installed_path().exists())
 
@@ -500,7 +500,7 @@ class InstallerIntegrityTests(unittest.TestCase):
         with FixtureServer(self.server_root) as base:
             result = self.run_installer(base, prompt_answer="n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("推荐你安装桌面端（包括TUI）", result.stdout)
+        self.assertIn("Detected Windows. Desktop app (includes TUI) is recommended.", result.stdout)
         self.assertIn("Verified SHA256 and size for windows-x64", result.stdout)
         self.assertTrue(self.installed_path().is_file())
 
@@ -516,7 +516,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 prompt_answer="<enter>",
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("推荐你安装桌面端", result.stdout)
+        self.assertNotIn("Desktop app (includes TUI) is recommended.", result.stdout)
         self.assertIn("Verified SHA256 and size for windows-arm64", result.stdout)
         self.assertTrue(self.installed_path().is_file())
 
@@ -603,7 +603,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 skip_desktop_exec=True,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("检测到你是 macOS，推荐你安装桌面端（包括TUI）", result.stdout)
+        self.assertIn("Detected macOS. Desktop app (includes TUI) is recommended.", result.stdout)
         self.assertIn(f"[test] Verified desktop installer: {filenames['darwin-arm64-dmg']}", result.stdout)
         self.assertFalse(self.installed_path().exists())
 
@@ -620,7 +620,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 prompt_answer="n",
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("检测到你是 macOS，推荐你安装桌面端（包括TUI）", result.stdout)
+        self.assertIn("Detected macOS. Desktop app (includes TUI) is recommended.", result.stdout)
         self.assertIn("Verified SHA256 and size for darwin-arm64", result.stdout)
         self.assertTrue(self.installed_path().is_file())
 
@@ -638,7 +638,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 prompt_answer="<enter>",
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("检测到你是 Linux，推荐你安装 TUI（可远程访问），是否另外安装桌面端？", result.stdout)
+        self.assertIn("Detected Linux. TUI (accessible remotely) is recommended. Also install Desktop app?", result.stdout)
         self.assertIn("Verified SHA256 and size for linux-x64", result.stdout)
         self.assertNotIn("Reading desktop release manifest", result.stdout)
         self.assertTrue(self.installed_path().is_file())
@@ -677,7 +677,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 prompt_answer="y",
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("是否另外安装桌面端", result.stdout)
+        self.assertNotIn("Also install Desktop app?", result.stdout)
         self.assertIn("Verified SHA256 and size for linux-arm64", result.stdout)
         self.assertTrue(self.installed_path().is_file())
 
@@ -695,8 +695,8 @@ class InstallerIntegrityTests(unittest.TestCase):
                 prompt_answer="y",
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("检测到你是 OpenWrt，将固定安装 TUI", result.stdout)
-        self.assertNotIn("是否另外安装桌面端", result.stdout)
+        self.assertIn("Detected OpenWrt; installing TUI only.", result.stdout)
+        self.assertNotIn("Also install Desktop app?", result.stdout)
         self.assertIn("Verified SHA256 and size for linux-x64", result.stdout)
         self.assertTrue(self.installed_path().is_file())
 
@@ -752,6 +752,142 @@ class InstallerIntegrityTests(unittest.TestCase):
                 f"{base}/proxy/https://github.com/jeikl/JeikCode/releases/download/{TAG}/jeikcode-{TAG}-linux-x64",
                 res_proxy.stdout,
             )
+
+    def _render_cf_install_ps1(self, upstream_text: str, request_url: str) -> str:
+        node = shutil.which("node")
+        if node:
+            fn_path = REPO_ROOT / "functions" / "install.ps1.js"
+            harness = (
+                "import fs from 'node:fs';\n"
+                "import { pathToFileURL } from 'node:url';\n"
+                "const fnUrl = pathToFileURL(process.env.CF_FN_PATH).href;\n"
+                "const upstreamBody = fs.readFileSync(process.env.UPSTREAM_PATH, 'utf8');\n"
+                "globalThis.fetch = async () => new Response(upstreamBody, { status: 200 });\n"
+                "const { onRequest } = await import(fnUrl);\n"
+                "const resp = await onRequest({ request: new Request(process.env.REQ_URL) });\n"
+                "if (!resp.ok) process.exit(2);\n"
+                "process.stdout.write(await resp.text());\n"
+            )
+            upstream_file = self.root / "upstream-install.ps1"
+            upstream_file.write_text(upstream_text, encoding="utf-8")
+            env = os.environ.copy()
+            env["CF_FN_PATH"] = str(fn_path)
+            env["UPSTREAM_PATH"] = str(upstream_file)
+            env["REQ_URL"] = request_url
+            res = subprocess.run(
+                [node, "--input-type=module", "-e", harness],
+                env=env,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout
+
+        origin = request_url.rsplit("/", 1)[0]
+        raw = upstream_text.lstrip("\ufeff")
+        inject_line = f'if (-not $env:JEIKCODE_MIRROR) {{ $env:JEIKCODE_MIRROR = "{origin}/releases" }}'
+        return raw.replace("# __JEIKCODE_MIRROR_DEFAULT__", inject_line, 1)
+
+    def test_windows_install_ps1_no_bom_and_cf_function_sync(self) -> None:
+        ps1_bytes = (REPO_ROOT / "scripts" / "install.ps1").read_bytes()
+        self.assertFalse(
+            ps1_bytes.startswith(b"\xef\xbb\xbf"),
+            "scripts/install.ps1 must not have a UTF-8 BOM (breaks irm ... | iex)",
+        )
+        ps1_bytes.decode("ascii")
+
+        root_fn = (REPO_ROOT / "functions" / "install.ps1.js").read_text(encoding="utf-8")
+        docs_fn = (REPO_ROOT / "docs-site" / "functions" / "install.ps1.js").read_text(encoding="utf-8")
+        self.assertEqual(root_fn, docs_fn, "functions/install.ps1.js and docs-site/functions/install.ps1.js drifted")
+
+        rendered = self._render_cf_install_ps1(
+            (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8"),
+            "https://jeikcode.top/install.ps1",
+        )
+        self.assertFalse(rendered.startswith("\ufeff"), "rendered /install.ps1 must not emit UTF-8 BOM")
+        self.assertLess(rendered.index("param("), rendered.index("$env:JEIKCODE_MIRROR = \"https://jeikcode.top/releases\""))
+
+        # Legacy upstream (with BOM and without marker) must still strip BOM and inject after param(...)
+        legacy_upstream = "\ufeff# legacy\r\nparam(\r\n    [switch]$n\r\n)\r\n\r\n$ErrorActionPreference = \"Stop\"\r\n"
+        legacy_rendered = self._render_cf_install_ps1(legacy_upstream, "https://jeikcode.top/install.ps1")
+        self.assertFalse(legacy_rendered.startswith("\ufeff"))
+        self.assertLess(legacy_rendered.index("param("), legacy_rendered.index("$env:JEIKCODE_MIRROR"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows irm | iex and scriptblock parameter execution")
+    def test_windows_irm_iex_and_scriptblock_preserve_params_and_mirror(self) -> None:
+        self.write_fixture()
+        filenames = self.write_desktop_fixture()
+        ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+        with FixtureServer(self.server_root) as base:
+            served = self._render_cf_install_ps1(
+                (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8"),
+                f"{base}/install.ps1",
+            )
+            (self.server_root / "install.ps1").write_bytes(served.encode("utf-8"))
+
+            base_env = os.environ.copy()
+            for k in (
+                "JEIKCODE_MANIFEST_URL",
+                "JEIKCODE_DOWNLOAD_BASE",
+                "JEIKCODE_MIRROR",
+                "JEIKCODE_INSTALL_MODE",
+                "JEIKCODE_INSTALL_DESKTOP",
+                "JEIKCODE_NONINTERACTIVE",
+                "JEIKCODE_TEST_PROMPT_ANSWER",
+                "JEIKCODE_TEST_SKIP_DESKTOP_EXEC",
+                "JEIKCODE_TEST_PROCESSOR_ARCHITECTURE",
+                "PROCESSOR_ARCHITEW6432",
+            ):
+                base_env.pop(k, None)
+            base_env.update(
+                {
+                    "JEIKCODE_PREFIX": str(self.prefix),
+                    "JEIKCODE_HOME": str(self.root / "missing-home"),
+                    "HOME": str(self.home),
+                    "JEIKCODE_NO_PATH_UPDATE": "1",
+                    "PROCESSOR_ARCHITECTURE": "AMD64",
+                }
+            )
+
+            # 1) Interactive `irm ... | iex` choosing TUI (`n`)
+            env_iex = dict(base_env, JEIKCODE_TEST_PROMPT_ANSWER="n")
+            res_iex = subprocess.run(
+                [ps_bin, "-NoProfile", "-Command", f"irm '{base}/install.ps1' | iex"],
+                env=env_iex,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=45,
+            )
+            self.assertEqual(res_iex.returncode, 0, res_iex.stdout + res_iex.stderr)
+            self.assertNotIn("CommandNotFoundException", res_iex.stderr)
+            self.assertIn("Detected Windows. Desktop app (includes TUI) is recommended.", res_iex.stdout)
+            self.assertIn(f"{base}/releases/download/{TAG}/jeikcode-{TAG}-windows-x64.exe", res_iex.stdout)
+            self.assertTrue(self.installed_path().is_file())
+
+            # 2) Non-interactive `& ([scriptblock]::Create((irm ...))) -y`
+            env_sb = dict(base_env, JEIKCODE_TEST_SKIP_DESKTOP_EXEC="1")
+            res_y = subprocess.run(
+                [
+                    ps_bin,
+                    "-NoProfile",
+                    "-Command",
+                    f"& ([scriptblock]::Create((irm '{base}/install.ps1'))) -y",
+                ],
+                env=env_sb,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=45,
+            )
+            self.assertEqual(res_y.returncode, 0, res_y.stdout + res_y.stderr)
+            self.assertNotIn("CommandNotFoundException", res_y.stderr)
+            self.assertIn(f"{base}/releases/download/{TAG}/{filenames['windows-x64']}", res_y.stdout)
+            self.assertIn(f"[test] Verified desktop installer: {filenames['windows-x64']}", res_y.stdout)
 
 
 if __name__ == "__main__":

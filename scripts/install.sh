@@ -308,7 +308,7 @@ case "$RAW_MODE" in
                     ;;
             esac
         elif [ "$is_openwrt" = "1" ]; then
-            echo "==> 检测到你是 OpenWrt，将固定安装 TUI。"
+            echo "==> Detected OpenWrt; installing TUI only."
             INSTALL_TUI=1
             INSTALL_DESKTOP=0
         elif [ "$has_desktop_package" != "1" ]; then
@@ -321,7 +321,7 @@ case "$RAW_MODE" in
                 else
                     OS_DISPLAY="Windows"
                 fi
-                read_prompt_answer "检测到你是 ${OS_DISPLAY}，推荐你安装桌面端（包括TUI），是否安装？[Y/n]（默认 y，若选择 n 则只安装 TUI）: "
+                read_prompt_answer "Detected ${OS_DISPLAY}. Desktop app (includes TUI) is recommended. Install it? [Y/n] (default: y; choose n for TUI only): "
                 case "$PROMPT_ANS" in
                     [Nn]|[Nn][Oo])
                         INSTALL_TUI=1
@@ -337,7 +337,7 @@ case "$RAW_MODE" in
                         ;;
                 esac
             else
-                read_prompt_answer "检测到你是 Linux，推荐你安装 TUI（可远程访问），是否另外安装桌面端？[y/N]（默认 n）: "
+                read_prompt_answer "Detected Linux. TUI (accessible remotely) is recommended. Also install Desktop app? [y/N] (default: n): "
                 case "$PROMPT_ANS" in
                     [Yy]|[Yy][Ee][Ss])
                         INSTALL_TUI=1
@@ -558,11 +558,11 @@ post_install_cli() {
         if [ -w /usr/bin ]; then
             ln -sf "$_installed_target" "/usr/bin/jeikcode${ext}"
             OPENWRT_LINKED=1
-            echo "==> [OpenWrt] 已自动创建软链接: /usr/bin/jeikcode -> $_installed_target"
+            echo "==> [OpenWrt] Created symlink: /usr/bin/jeikcode -> $_installed_target"
         elif command -v sudo >/dev/null 2>&1; then
             sudo ln -sf "$_installed_target" "/usr/bin/jeikcode${ext}"
             OPENWRT_LINKED=1
-            echo "==> [OpenWrt] 已自动创建软链接: /usr/bin/jeikcode -> $_installed_target (sudo)"
+            echo "==> [OpenWrt] Created symlink: /usr/bin/jeikcode -> $_installed_target (sudo)"
         fi
     fi
 
@@ -570,13 +570,13 @@ post_install_cli() {
     JEIKCODE_HOME="${JEIKCODE_HOME:-$HOME/.jeikcode}"
     if [ -d "$JEIKCODE_HOME" ]; then
         echo ""
-        echo "==> 检测到已有配置目录 ($JEIKCODE_HOME)，正在检查内置配置更新..."
+        echo "==> Existing config directory detected ($JEIKCODE_HOME); checking built-in config updates..."
         if [ -t 0 ]; then
             "$_installed_target" __sync_config || true
         elif [ -e /dev/tty ] && [ -r /dev/tty ]; then
             "$_installed_target" __sync_config < /dev/tty || true
         else
-            echo "    (非交互终端环境，将在首次启动 WebUI 或桌面端时提示配置文件更新)"
+            echo "    (Non-interactive terminal; config updates will be prompted on first launch of WebUI or Desktop.)"
         fi
     fi
 
@@ -740,7 +740,7 @@ install_desktop_package() {
             echo "Error: could not download desktop manifest ($DESKTOP_MANIFEST_URL); refusing an unverified desktop install." >&2
             exit 1
         fi
-        echo "Warning: 桌面端发布清单暂不可用，将回退为安装 TUI。"
+        echo "Warning: Desktop release manifest is temporarily unavailable; falling back to TUI install."
         install_cli_binary
         return 0
     fi
@@ -798,7 +798,7 @@ install_desktop_package() {
     DESKTOP_ENTRY_JSON=$(printf '%s' "$DESKTOP_COMPACT" | sed -n "s/.*\"${DESKTOP_KEY}\"[[:space:]]*:[[:space:]]*{\([^}]*\)}.*/\1/p")
     if [ -z "$DESKTOP_ENTRY_JSON" ]; then
         if [ "$DESKTOP_EXPLICIT" = "0" ] && [ "$INSTALL_TUI" = "0" ]; then
-            echo "Warning: 当前版本未提供 ${DESKTOP_KEY} 桌面端安装包，将回退为安装 TUI。"
+            echo "Warning: No desktop installer for ${DESKTOP_KEY} in this release; falling back to TUI install."
             install_cli_binary
             return 0
         fi
@@ -924,7 +924,7 @@ install_desktop_package() {
                 fi
                 post_install_cli "$TARGET"
             else
-                echo "Note: 未在桌面端包内找到内置 CLI，继续独立安装 TUI 二进制..."
+                echo "Note: Bundled CLI was not found inside the desktop app; installing standalone TUI binary..."
                 install_cli_binary
             fi
             ;;

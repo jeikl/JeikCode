@@ -1,4 +1,4 @@
-﻿# JeikCode installer for Windows — PowerShell
+# JeikCode installer for Windows -- PowerShell
 #
 #   irm https://jeikcode.top/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y   # non-interactive (Desktop)
@@ -24,6 +24,8 @@ param(
     [Alias("h")][switch]$Help
 )
 
+# __JEIKCODE_MIRROR_DEFAULT__
+
 $ErrorActionPreference = "Stop"
 
 if ($Help) {
@@ -39,6 +41,12 @@ try {
 try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
+
+function Invoke-DownloadFile([string]$Uri, [string]$OutFile) {
+    # Suppress PS 5.1 progress bar rendering, which throttles large binary downloads.
+    $ProgressPreference = "SilentlyContinue"
+    Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing
+}
 
 $OfficialReleasesBase = "https://github.com/jeikl/JeikCode/releases"
 
@@ -198,7 +206,7 @@ switch ($RawMode) {
             $InstallTui = $true
             $InstallDesktop = $false
         } elseif (Test-IsInteractive) {
-            $promptText = "检测到你是 Windows，推荐你安装桌面端（包括TUI），是否安装？[Y/n]（默认 y，若选择 n 则只安装 TUI）"
+            $promptText = "Detected Windows. Desktop app (includes TUI) is recommended. Install it? [Y/n] (default: y; choose n for TUI only)"
             if ($null -ne $env:JEIKCODE_TEST_PROMPT_ANSWER) {
                 $ans = if ($env:JEIKCODE_TEST_PROMPT_ANSWER -eq "<enter>") { "" } else { $env:JEIKCODE_TEST_PROMPT_ANSWER }
                 Write-Host "${promptText}: $ans"
@@ -374,13 +382,13 @@ function Install-CliBinary {
     Write-Host "==> Downloading $BinName"
     Write-Host "    from $Url"
     try {
-        Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing
+        Invoke-DownloadFile -Uri $Url -OutFile $Dest
     } catch {
         $AltName = "jeikcode-${SecondaryTag}-${os}-${arch}${ext}"
         $AltUrl = "$RepoBase/$SecondaryTag/$AltName"
         Write-Host "==> Retrying with $AltName"
         Write-Host "    from $AltUrl"
-        Invoke-WebRequest -Uri $AltUrl -OutFile $Dest -UseBasicParsing
+        Invoke-DownloadFile -Uri $AltUrl -OutFile $Dest
     }
 
     Assert-VerifiedDownload -Path $Dest -ExpectedSize $ExpectedSize -ExpectedSha $ExpectedSha -Label $TargetKey -Url $Url
@@ -403,11 +411,11 @@ function Install-CliBinary {
     $JeikcodeHome = if ($env:JEIKCODE_HOME) { $env:JEIKCODE_HOME } else { Join-Path $HOME ".jeikcode" }
     if (Test-Path $JeikcodeHome) {
         Write-Host ""
-        Write-Host "==> 检测到已有配置目录 ($JeikcodeHome)，正在检查内置配置更新..."
+        Write-Host "==> Existing config directory detected ($JeikcodeHome); checking built-in config updates..."
         try {
             & $Target __sync_config
         } catch {
-            Write-Host "    (跳过交互式配置同步：$_)"
+            Write-Host "    (Skipped interactive config sync: $_)"
         }
     }
 
@@ -438,7 +446,7 @@ function Install-DesktopPackage {
         if ($DesktopExplicit -or $InstallTui) {
             throw "Could not download desktop manifest ($DesktopManifestUrl); refusing an unverified desktop install. $($_.Exception.Message)"
         }
-        Write-Host "Warning: 桌面端发布清单暂不可用，将回退为安装 TUI。" -ForegroundColor Yellow
+        Write-Host "Warning: Desktop release manifest is temporarily unavailable; falling back to TUI install." -ForegroundColor Yellow
         Install-CliBinary
         return
     }
@@ -456,7 +464,7 @@ function Install-DesktopPackage {
     }
     if (-not $DesktopEntryProp) {
         if (-not $DesktopExplicit -and -not $InstallTui) {
-            Write-Host "Warning: 当前版本未提供 $DesktopKey 桌面端安装包，将回退为安装 TUI。" -ForegroundColor Yellow
+            Write-Host "Warning: No desktop installer for $DesktopKey in this release; falling back to TUI install." -ForegroundColor Yellow
             Install-CliBinary
             return
         }
@@ -483,11 +491,11 @@ function Install-DesktopPackage {
     Write-Host "==> Downloading desktop installer $DesktopFilename"
     Write-Host "    from $DesktopUrl"
     try {
-        Invoke-WebRequest -Uri $DesktopUrl -OutFile $DesktopDest -UseBasicParsing
+        Invoke-DownloadFile -Uri $DesktopUrl -OutFile $DesktopDest
     } catch {
         $AltDesktopUrl = "$RepoBase/$SecondaryTag/$DesktopFilename"
         Write-Host "==> Retrying with $AltDesktopUrl"
-        Invoke-WebRequest -Uri $AltDesktopUrl -OutFile $DesktopDest -UseBasicParsing
+        Invoke-DownloadFile -Uri $AltDesktopUrl -OutFile $DesktopDest
     }
 
     Assert-VerifiedDownload -Path $DesktopDest -ExpectedSize $DesktopSize -ExpectedSha $DesktopSha -Label $DesktopKey -Url $DesktopUrl
