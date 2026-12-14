@@ -23,6 +23,20 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
+**Non-interactive Installation (For Agents / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: -y accepts platform default, -n installs TUI only
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y installs Desktop, -n installs TUI only
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ### 2. Official GitHub Script
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
@@ -59,20 +73,6 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 
 # Or using a custom Releases mirror root
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
-```
-
-### 4. Non-interactive Installation (For Agents / CI)
-
-```bash
-# Linux / macOS / OpenWrt: -y accepts platform default, -n installs TUI only
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): -y installs Desktop, -n installs TUI only
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
 ```
 
 ## Manual Desktop Download

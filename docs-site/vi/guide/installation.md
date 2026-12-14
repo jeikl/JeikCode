@@ -23,6 +23,20 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
+**Cài đặt không tương tác (Phù hợp Agent / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: -y chọn mặc định theo nền tảng, -n chỉ cài TUI
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y cài Desktop, -n chỉ cài TUI
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ### 2. Script gốc từ GitHub
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
@@ -59,20 +73,6 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 
 # Hoặc dùng mirror Releases riêng
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
-```
-
-### 4. Cài đặt không tương tác (Phù hợp Agent / CI)
-
-```bash
-# Linux / macOS / OpenWrt: -y chọn mặc định theo nền tảng, -n chỉ cài TUI
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): -y cài Desktop, -n chỉ cài TUI
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
 ```
 
 ## Cài đặt thủ công bản Desktop

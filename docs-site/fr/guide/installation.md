@@ -23,6 +23,20 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
+**Installation non interactive (pour Agent / CI)**
+
+```bash
+# Linux / macOS / OpenWrt : -y accepte le choix par défaut, -n installe uniquement le TUI
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell) : -y installe Desktop, -n installe uniquement le TUI
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ### 2. Script natif GitHub
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
@@ -59,20 +73,6 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 
 # Ou avec votre propre miroir Releases
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
-```
-
-### 4. Installation non interactive (pour Agent / CI)
-
-```bash
-# Linux / macOS / OpenWrt : -y accepte le choix par défaut, -n installe uniquement le TUI
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell) : -y installe Desktop, -n installe uniquement le TUI
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
 ```
 
 ## Installation manuelle du Bureau

@@ -23,6 +23,20 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
+**التثبيت غير التفاعلي (مناسب لـ Agent / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: ‎-y يعتمد افتراضي المنصة، ‎-n يثبت TUI فقط
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): ‎-y يثبت Desktop، ‎-n يثبت TUI فقط
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ### 2. سكربت GitHub الأصلي
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
@@ -59,20 +73,6 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 
 # أو باستخدام مرآة Releases مخصّصة
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
-```
-
-### 4. التثبيت غير التفاعلي (مناسب لـ Agent / CI)
-
-```bash
-# Linux / macOS / OpenWrt: ‎-y يعتمد افتراضي المنصة، ‎-n يثبت TUI فقط
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): ‎-y يثبت Desktop، ‎-n يثبت TUI فقط
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
 ```
 
 ## تثبيت تطبيق سطح المكتب يدوياً

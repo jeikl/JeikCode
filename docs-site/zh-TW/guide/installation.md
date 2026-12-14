@@ -23,6 +23,20 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
+**非互動式安裝（適合 Agent / CI）**
+
+```bash
+# Linux / macOS / OpenWrt：-y 依平台預設安裝，-n 僅安裝 TUI
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell)：-y 安裝桌面端，-n 僅安裝 TUI
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ### 2. 原生 GitHub 安裝腳本
 
 **Linux / macOS / OpenWrt（Terminal / Shell）**
@@ -59,20 +73,6 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 
 # 或使用自訂 Releases 根鏡像
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikCode/JeikCode/main/scripts/install.ps1 | iex
-```
-
-### 4. 非互動式安裝（適合 Agent / CI）
-
-```bash
-# Linux / macOS / OpenWrt：-y 依平台預設安裝，-n 僅安裝 TUI
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell)：-y 安裝桌面端，-n 僅安裝 TUI
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
 ```
 
 ## 手動安裝桌面端
