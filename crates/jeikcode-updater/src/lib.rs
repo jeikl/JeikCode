@@ -703,9 +703,9 @@ async fn fetch_release_pages(
     client: &reqwest::Client,
     first_url: &str,
 ) -> Result<Vec<ListedRelease>> {
-    let mut url = first_url.to_string();
+    let url = first_url.to_string();
     let mut all = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..1 {
         let resp = client
             .get(&url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -819,14 +819,25 @@ pub async fn get_releases(query: ReleaseQuery) -> Result<Vec<ListedRelease>> {
                 merge_listed_releases(&mut all, pages);
             }
         } else {
-            // Targeted repair: the edge announcement for the newest release was
-            // truncated at ~10k chars (the body literally ends with `...`). Pull
-            // the complete body for those tags only; a failed repair keeps the
-            // truncated body so the dialog still opens with a scrollable note.
+            // Targeted repair: only repair the newest 1 stable + newest 1 beta if truncated
+            // (~10k chars ending with `...`). Older historical notes are lazy-loaded on demand.
+            let mut kept_stable = false;
+            let mut kept_beta = false;
             let truncated_tags: Vec<String> = all
                 .iter()
-                .filter(|r| notes_look_truncated(&r.body))
-                .take(5)
+                .filter(|r| {
+                    let is_pre = tag_is_prerelease(&r.tag_name, r.prerelease);
+                    let is_head = if is_pre {
+                        let first = !kept_beta;
+                        kept_beta = true;
+                        first
+                    } else {
+                        let first = !kept_stable;
+                        kept_stable = true;
+                        first
+                    };
+                    is_head && notes_look_truncated(&r.body)
+                })
                 .map(|r| r.tag_name.clone())
                 .collect();
             for tag in truncated_tags {

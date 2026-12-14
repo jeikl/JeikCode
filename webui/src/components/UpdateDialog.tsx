@@ -3,6 +3,7 @@ import { useState, useEffect, useRef } from 'preact/hooks';
 import {
   checkUpdate,
   executeUpdate,
+  fetchReleaseNotes,
   getUpdateStatus,
   installPreparedDesktopUpdate,
   UpdateCheckResponse,
@@ -122,6 +123,8 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
   const [selectedVersion, setSelectedVersion] = useState('');
   const [notesOpen, setNotesOpen] = useState(false);
   const [notesCopied, setNotesCopied] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const [lazyNotes, setLazyNotes] = useState<Record<string, string>>({});
+  const [notesLoading, setNotesLoading] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
 
@@ -552,7 +555,30 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     setNotesCopied('idle');
   }, [targetVersion, notesOpen]);
 
-  const notesText = (selectedEntry?.notes || '').trim();
+  useEffect(() => {
+    if (!notesOpen || !targetVersion) return;
+    if ((selectedEntry?.notes || '').trim()) return;
+    if (Object.prototype.hasOwnProperty.call(lazyNotes, targetVersion)) return;
+    let cancelled = false;
+    setNotesLoading(true);
+    fetchReleaseNotes(targetVersion)
+      .then((fetched) => {
+        if (cancelled || !isMounted.current) return;
+        setLazyNotes((prev) => ({ ...prev, [targetVersion]: fetched || '' }));
+      })
+      .catch(() => {
+        if (cancelled || !isMounted.current) return;
+        setLazyNotes((prev) => ({ ...prev, [targetVersion]: '' }));
+      })
+      .finally(() => {
+        if (!cancelled && isMounted.current) setNotesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [notesOpen, targetVersion, selectedEntry?.notes, lazyNotes]);
+
+  const notesText = (selectedEntry?.notes || lazyNotes[targetVersion] || '').trim();
   const notesReleasedAt = (() => {
     const raw = selectedEntry?.released_at;
     if (!raw) return '';
@@ -985,6 +1011,8 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
               />
             ) : notesText ? (
               <Markdown content={notesText} />
+            ) : notesLoading ? (
+              <p class="release-notes-empty">...</p>
             ) : (
               <p class="release-notes-empty">{t('update.notesEmpty')}</p>
             )}

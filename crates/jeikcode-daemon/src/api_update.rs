@@ -1621,10 +1621,41 @@ pub async fn dismiss_diffs() -> impl IntoResponse {
     }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ReleaseNotesQuery {
+    pub tag: String,
+}
+
+/// 按 tag 按需懒加载单条历史版本更新公告。
+pub async fn get_release_notes(Query(query): Query<ReleaseNotesQuery>) -> impl IntoResponse {
+    let tag = query.tag.trim();
+    if tag.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "missing tag" })),
+        )
+            .into_response();
+    }
+    match jeikcode_updater::fetch_release_by_tag(tag).await {
+        Ok(rel) => Json(serde_json::json!({
+            "tag": rel.tag_name,
+            "notes": rel.body,
+            "released_at": rel.published_at,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
 /// 注册更新与配置同步路由
 pub fn register_update_routes(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/update/check", get(check_update))
+        .route("/api/update/notes", get(get_release_notes))
         .route("/api/update/status", get(get_status))
         .route("/api/update/execute", post(execute_update))
         .route(

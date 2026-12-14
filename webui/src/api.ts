@@ -4944,6 +4944,18 @@ export async function checkUpdate(
   return resp.json();
 }
 
+export async function fetchReleaseNotes(tag: string): Promise<string | null> {
+  const resp = await apiFetch(`/api/update/notes?tag=${encodeURIComponent(tag)}`, {
+    headers: authHeaders(),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error((err as any).error || `HTTP ${resp.status}`);
+  }
+  const data = (await resp.json()) as { notes?: string | null };
+  return typeof data?.notes === 'string' ? data.notes : null;
+}
+
 export async function getUpdateStatus(): Promise<UpdateStatus> {
   const resp = await apiFetch('/api/update/status', {
     headers: authHeaders(),
