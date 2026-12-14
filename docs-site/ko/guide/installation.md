@@ -7,37 +7,9 @@ JeikCode는 동일한 Rust 코어를 기반으로 두 가지 제품 형태를 �
 
 ## 원라인 설치 (권장: 데스크톱 + TUI 자동 설치)
 
-원라인 설치 스크립트는 OS와 CPU 아키텍처를 자동 감지하고 SHA256 및 파일 크기를 검증한 뒤 플랫폼에 맞게 데스크톱 또는 TUI 설치를 안내합니다. 네트워크 환경에 따라 아래 3가지 방식 중 선택하세요:
+원라인 설치 스크립트는 OS와 CPU 아키텍처를 자동 감지하고 SHA256 및 파일 크기를 검증한 뒤 플랫폼에 맞게 데스크톱 또는 TUI 설치를 안내합니다. 네트워크 환경에 따라 기본 GitHub 스크립트 또는 사용자 지정 미러를 선택하세요:
 
-### 1. JeikCode 공식 사이트 (중국 본토 + 해외 지원, 권장)
-
-**Linux / macOS / OpenWrt (Terminal / Shell)**
-
-```bash
-curl -fsSL https://jeikcode.top/install.sh | sh
-```
-
-**Windows (PowerShell)**
-
-```powershell
-irm https://jeikcode.top/install.ps1 | iex
-```
-
-**비대화형 설치 (Agent / CI용)**
-
-```bash
-# Linux / macOS / OpenWrt: -y는 플랫폼 기본값, -n은 TUI만 설치
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): -y는 데스크톱, -n은 TUI만 설치
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
-```
-
-### 2. 기본 GitHub 설치 스크립트
+### 1. 기본 GitHub 설치 스크립트
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
@@ -51,7 +23,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-### 3. 사용자 지정 미러 / GitHub 프록시
+**비대화형 설치 (Agent / CI용)**
+
+```bash
+# Linux / macOS / OpenWrt: -y는 플랫폼 기본값, -n은 TUI만 설치
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y는 데스크톱, -n은 TUI만 설치
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n
+```
+
+### 2. 사용자 지정 미러 / GitHub 프록시
 
 `JEIKCODE_MIRROR` 하나로 GitHub 프록시 접두사, `{url}` 템플릿, Releases 미러를 모두 지원합니다:
 

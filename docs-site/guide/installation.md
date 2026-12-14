@@ -7,37 +7,9 @@ JeikCode ships two product lines from the same Rust core:
 
 ## One-Line Installation (Recommended: Auto Desktop + TUI)
 
-The one-line installer automatically detects your OS and CPU architecture, verifies SHA256 and file size, and guides you through installing Desktop or TUI. Choose any of the three channels below:
+The one-line installer automatically detects your OS and CPU architecture, verifies SHA256 and file size, and guides you through installing Desktop or TUI. Choose either the official GitHub script or a custom mirror:
 
-### 1. JeikCode Official Site (Mainland China + Global, Recommended)
-
-**Linux / macOS / OpenWrt (Terminal / Shell)**
-
-```bash
-curl -fsSL https://jeikcode.top/install.sh | sh
-```
-
-**Windows (PowerShell)**
-
-```powershell
-irm https://jeikcode.top/install.ps1 | iex
-```
-
-**Non-interactive Installation (For Agents / CI)**
-
-```bash
-# Linux / macOS / OpenWrt: -y accepts platform default, -n installs TUI only
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): -y installs Desktop, -n installs TUI only
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
-```
-
-### 2. Official GitHub Script
+### 1. Official GitHub Script
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
@@ -51,7 +23,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-### 3. Custom Mirror or GitHub Proxy
+**Non-interactive Installation (For Agents / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: -y accepts platform default, -n installs TUI only
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y installs Desktop, -n installs TUI only
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n
+```
+
+### 2. Custom Mirror or GitHub Proxy
 
 Set `JEIKCODE_MIRROR` (supports a GitHub proxy prefix, a `{url}` template, or a Releases mirror root):
 

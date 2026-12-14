@@ -4,28 +4,28 @@
 
 ## 1. 一键安装与默认更新源
 
-JeikCode 默认优先使用官方加速源 `jeikcode.top`（不可用时自动回退到 GitHub 官方仓库），并支持统一镜像环境变量：
+JeikCode 默认直接从 GitHub 官方仓库拉取安装与更新产物，并支持通过统一镜像环境变量覆盖下载源：
 
 ### 快速安装（自动检测架构与桌面端/TUI 引导）
 
 ```bash
 # Linux / macOS / OpenWrt
-curl -fsSL https://jeikcode.top/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 
 # Windows (PowerShell)
-irm https://jeikcode.top/install.ps1 | iex
+irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
 - 安装模式变量：`JEIKCODE_INSTALL_MODE=auto|desktop|tui|cli|both`（默认 `auto`）。
 
 ### 更新源与环境变量覆盖
 
-| 配置项 | 默认主源（自动回退 GitHub） | 环境变量覆盖 | 说明 |
+| 配置项 | 默认官方源 | 环境变量覆盖 | 说明 |
 | :--- | :--- | :--- | :--- |
 | **统一镜像 (Mirror)** | - | `JEIKCODE_MIRROR` | 统一覆盖清单与下载请求（支持代理前缀、`{url}` 模板或自建 `/releases` 根镜像）。 |
-| **版本清单 (Manifest)** | `https://jeikcode.top/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | 包含各平台版本号、SHA256 与文件大小。 |
-| **下载基址 (Download Base)** | `https://jeikcode.top/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | 自动拼接 `/{version}/{asset_name}` 下载二进制。 |
-| **官方代码仓** | `https://github.com/jeikl/JeikCode` | - | 官方源码与 GitHub Releases 回退源。 |
+| **版本清单 (Manifest)** | `https://github.com/jeikl/JeikCode/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | 包含各平台版本号、SHA256 与文件大小。 |
+| **下载基址 (Download Base)** | `https://github.com/jeikl/JeikCode/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | 自动拼接 `/{version}/{asset_name}` 下载二进制。 |
+| **官方代码仓** | `https://github.com/jeikl/JeikCode` | - | 官方源码与 GitHub Releases 源。 |
 
 ---
 
@@ -39,10 +39,10 @@ irm https://jeikcode.top/install.ps1 | iex
 # ==============================================================================
 
 # 自定义版本清单地址
-update_manifest_url = "https://jeikcode.top/releases/latest/download/latest.json"
+update_manifest_url = "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json"
 
 # 自定义下载基址
-update_download_base = "https://jeikcode.top/releases/download"
+update_download_base = "https://github.com/jeikl/JeikCode/releases/download"
 
 # 是否在后台自动检测并下载更新（默认 false）
 auto_update = false

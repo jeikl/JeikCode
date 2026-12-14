@@ -65,12 +65,12 @@ JeikCode هو وكيل برمجة بالذكاء الاصطناعي مبني ب�
 
 ```bash
 # Linux / macOS / OpenWrt
-curl -fsSL https://jeikcode.top/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://jeikcode.top/install.ps1 | iex
+irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
 > الأجهزة بلا واجهة (الصناديق، NAS، الموجّهات البرمجية) تحتاج فقط إلى ثنائي CLI. راجع [دليل التثبيت](https://jeikcode.top/ar/guide/installation).

@@ -755,44 +755,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 res_proxy.stdout,
             )
 
-    def _render_cf_install_ps1(self, upstream_text: str, request_url: str) -> str:
-        node = shutil.which("node")
-        if node:
-            fn_path = REPO_ROOT / "functions" / "install.ps1.js"
-            harness = (
-                "import fs from 'node:fs';\n"
-                "import { pathToFileURL } from 'node:url';\n"
-                "const fnUrl = pathToFileURL(process.env.CF_FN_PATH).href;\n"
-                "const upstreamBody = fs.readFileSync(process.env.UPSTREAM_PATH, 'utf8');\n"
-                "globalThis.fetch = async () => new Response(upstreamBody, { status: 200 });\n"
-                "const { onRequest } = await import(fnUrl);\n"
-                "const resp = await onRequest({ request: new Request(process.env.REQ_URL) });\n"
-                "if (!resp.ok) process.exit(2);\n"
-                "process.stdout.write(await resp.text());\n"
-            )
-            upstream_file = self.root / "upstream-install.ps1"
-            upstream_file.write_text(upstream_text, encoding="utf-8")
-            env = os.environ.copy()
-            env["CF_FN_PATH"] = str(fn_path)
-            env["UPSTREAM_PATH"] = str(upstream_file)
-            env["REQ_URL"] = request_url
-            res = subprocess.run(
-                [node, "--input-type=module", "-e", harness],
-                env=env,
-                text=True,
-                encoding="utf-8",
-                capture_output=True,
-                timeout=20,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            return res.stdout
-
-        origin = request_url.rsplit("/", 1)[0]
-        raw = upstream_text.lstrip("\ufeff")
-        inject_line = f'if (-not $env:JEIKCODE_MIRROR) {{ $env:JEIKCODE_MIRROR = "{origin}/releases" }}'
-        return raw.replace("# __JEIKCODE_MIRROR_DEFAULT__", inject_line, 1)
-
-    def test_windows_install_ps1_no_bom_and_cf_function_sync(self) -> None:
+    def test_windows_install_ps1_no_bom_and_pure_ascii(self) -> None:
         ps1_bytes = (REPO_ROOT / "scripts" / "install.ps1").read_bytes()
         self.assertFalse(
             ps1_bytes.startswith(b"\xef\xbb\xbf"),
@@ -800,34 +763,13 @@ class InstallerIntegrityTests(unittest.TestCase):
         )
         ps1_bytes.decode("ascii")
 
-        root_fn = (REPO_ROOT / "functions" / "install.ps1.js").read_text(encoding="utf-8")
-        docs_fn = (REPO_ROOT / "docs-site" / "functions" / "install.ps1.js").read_text(encoding="utf-8")
-        self.assertEqual(root_fn, docs_fn, "functions/install.ps1.js and docs-site/functions/install.ps1.js drifted")
-
-        rendered = self._render_cf_install_ps1(
-            (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8"),
-            "https://jeikcode.top/install.ps1",
-        )
-        self.assertFalse(rendered.startswith("\ufeff"), "rendered /install.ps1 must not emit UTF-8 BOM")
-        self.assertLess(rendered.index("param("), rendered.index("$env:JEIKCODE_MIRROR = \"https://jeikcode.top/releases\""))
-
-        # Legacy upstream (with BOM and without marker) must still strip BOM and inject after param(...)
-        legacy_upstream = "\ufeff# legacy\r\nparam(\r\n    [switch]$n\r\n)\r\n\r\n$ErrorActionPreference = \"Stop\"\r\n"
-        legacy_rendered = self._render_cf_install_ps1(legacy_upstream, "https://jeikcode.top/install.ps1")
-        self.assertFalse(legacy_rendered.startswith("\ufeff"))
-        self.assertLess(legacy_rendered.index("param("), legacy_rendered.index("$env:JEIKCODE_MIRROR"))
-
     @unittest.skipUnless(os.name == "nt", "Windows irm | iex and scriptblock parameter execution")
     def test_windows_irm_iex_and_scriptblock_preserve_params_and_mirror(self) -> None:
         self.write_fixture()
         filenames = self.write_desktop_fixture()
         ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
         with FixtureServer(self.server_root) as base:
-            served = self._render_cf_install_ps1(
-                (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8"),
-                f"{base}/install.ps1",
-            )
-            (self.server_root / "install.ps1").write_bytes(served.encode("utf-8"))
+            shutil.copyfile(REPO_ROOT / "scripts" / "install.ps1", self.server_root / "install.ps1")
 
             base_env = os.environ.copy()
             for k in (
@@ -845,6 +787,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 base_env.pop(k, None)
             base_env.update(
                 {
+                    "JEIKCODE_MIRROR": f"{base}/mirror/releases",
                     "JEIKCODE_PREFIX": str(self.prefix),
                     "JEIKCODE_HOME": str(self.root / "missing-home"),
                     "HOME": str(self.home),
@@ -867,7 +810,7 @@ class InstallerIntegrityTests(unittest.TestCase):
             self.assertEqual(res_iex.returncode, 0, res_iex.stdout + res_iex.stderr)
             self.assertNotIn("CommandNotFoundException", res_iex.stderr)
             self.assertIn("Detected Windows. Desktop app (includes TUI) is recommended.", res_iex.stdout)
-            self.assertIn(f"{base}/releases/download/{TAG}/jeikcode-{TAG}-windows-x64.exe", res_iex.stdout)
+            self.assertIn(f"{base}/mirror/releases/download/{TAG}/jeikcode-{TAG}-windows-x64.exe", res_iex.stdout)
             self.assertTrue(self.installed_path().is_file())
 
             # 2) Non-interactive `& ([scriptblock]::Create((irm ...))) -y`
@@ -888,7 +831,7 @@ class InstallerIntegrityTests(unittest.TestCase):
             )
             self.assertEqual(res_y.returncode, 0, res_y.stdout + res_y.stderr)
             self.assertNotIn("CommandNotFoundException", res_y.stderr)
-            self.assertIn(f"{base}/releases/download/{TAG}/{filenames['windows-x64']}", res_y.stdout)
+            self.assertIn(f"{base}/mirror/releases/download/{TAG}/{filenames['windows-x64']}", res_y.stdout)
             self.assertIn(f"[test] Verified desktop installer: {filenames['windows-x64']}", res_y.stdout)
 
     @unittest.skipUnless(os.name == "nt", "Windows desktop installer WaitForExit must not hang on launched GUI child")
@@ -955,11 +898,7 @@ Add-Type -TypeDefinition $code -OutputAssembly '{fake_setup_src}' -OutputType Wi
 
         try:
             with FixtureServer(self.server_root) as base:
-                served = self._render_cf_install_ps1(
-                    (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8"),
-                    f"{base}/install.ps1",
-                )
-                (self.server_root / "install.ps1").write_bytes(served.encode("utf-8"))
+                shutil.copyfile(REPO_ROOT / "scripts" / "install.ps1", self.server_root / "install.ps1")
                 env = os.environ.copy()
                 for k in (
                     "JEIKCODE_MANIFEST_URL",
@@ -976,6 +915,7 @@ Add-Type -TypeDefinition $code -OutputAssembly '{fake_setup_src}' -OutputType Wi
                     env.pop(k, None)
                 env.update(
                     {
+                        "JEIKCODE_MIRROR": f"{base}/mirror/releases",
                         "JEIKCODE_PREFIX": str(self.prefix),
                         "JEIKCODE_HOME": str(self.root / "missing-home"),
                         "HOME": str(self.home),

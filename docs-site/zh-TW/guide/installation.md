@@ -7,37 +7,9 @@ JeikCode 基於同一套 Rust 核心，提供兩種交付形態：
 
 ## 一鍵安裝（推薦：自動安裝桌面端 + TUI）
 
-一鍵安裝腳本會自動偵測作業系統與 CPU 架構，校驗 SHA256 與檔案大小，並依平台引導安裝桌面端或 TUI。可依網路環境選擇以下三檔之一：
+一鍵安裝腳本會自動偵測作業系統與 CPU 架構，校驗 SHA256 與檔案大小，並依平台引導安裝桌面端或 TUI。可依網路環境選擇原生 GitHub 腳本或自訂鏡像：
 
-### 1. JeikCode 官方站點（支援中國大陸 + 海外，推薦）
-
-**Linux / macOS / OpenWrt（Terminal / Shell）**
-
-```bash
-curl -fsSL https://jeikcode.top/install.sh | sh
-```
-
-**Windows（PowerShell）**
-
-```powershell
-irm https://jeikcode.top/install.ps1 | iex
-```
-
-**非互動式安裝（適合 Agent / CI）**
-
-```bash
-# Linux / macOS / OpenWrt：-y 依平台預設安裝，-n 僅安裝 TUI
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell)：-y 安裝桌面端，-n 僅安裝 TUI
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
-```
-
-### 2. 原生 GitHub 安裝腳本
+### 1. 原生 GitHub 安裝腳本
 
 **Linux / macOS / OpenWrt（Terminal / Shell）**
 
@@ -51,7 +23,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-### 3. 自訂鏡像設定
+**非互動式安裝（適合 Agent / CI）**
+
+```bash
+# Linux / macOS / OpenWrt：-y 依平台預設安裝，-n 僅安裝 TUI
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell)：-y 安裝桌面端，-n 僅安裝 TUI
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n
+```
+
+### 2. 自訂鏡像設定
 
 只需設定 `JEIKCODE_MIRROR`（自動相容 GitHub 代理前綴、`{url}` 範本或自建 Releases 鏡像）：
 

@@ -65,12 +65,12 @@ WebUI를 내장하고 `jeikcode` CLI를 자동으로 PATH에 추가하는 크로
 
 ```bash
 # Linux / macOS / OpenWrt
-curl -fsSL https://jeikcode.top/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://jeikcode.top/install.ps1 | iex
+irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
 > 헤드리스 장치(박스, NAS, 소프트 라우터)는 CLI 바이너리만 필요합니다. 전체 옵션은 [설치 가이드](https://jeikcode.top/ko/guide/installation)를 참고하세요.
