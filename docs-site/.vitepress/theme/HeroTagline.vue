@@ -165,14 +165,14 @@ const tokens = computed<TaglineToken[]>(() => {
 <style scoped>
 .hero-tagline-enhanced {
   width: 100%;
-  max-width: min(880px, 100%);
-  margin: 16px auto 0;
+  max-width: min(980px, 100%);
+  margin: 18px auto 0;
   padding: 0;
   color: var(--vp-c-text-2);
-  font-size: 16.5px;
+  font-size: 18px;
   font-weight: 400;
   letter-spacing: 0;
-  line-height: 1.8;
+  line-height: 1.82;
 }
 
 .tech-kw {

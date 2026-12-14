@@ -57,13 +57,13 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 14px;
-  margin-bottom: 18px;
+  gap: 16px;
+  margin-bottom: 20px;
 }
 
 .hero-top-logo {
-  width: 104px;
-  height: 104px;
+  width: 120px;
+  height: 120px;
   filter: drop-shadow(0 12px 32px rgba(56, 189, 248, 0.28));
 }
 
@@ -71,21 +71,21 @@ onMounted(async () => {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
 }
 
 .version-row a {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  min-height: 30px;
-  padding: 4px 11px;
+  gap: 8px;
+  min-height: 34px;
+  padding: 5px 14px;
   border: 1px solid var(--preview-border-strong);
   border-radius: 999px;
   background: var(--preview-raised);
   color: var(--vp-c-text-2);
   font-family: var(--vp-font-family-mono);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1;
   text-decoration: none;
   transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -120,12 +120,12 @@ onMounted(async () => {
 
 .version-label {
   color: var(--vp-c-text-3);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .version-value {
   color: var(--vp-c-text-1);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }

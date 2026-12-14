@@ -150,9 +150,9 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 
 <style scoped>
 .home-sections {
-  width: min(100%, 1200px);
+  width: min(100%, 1380px);
   margin-inline: auto;
-  padding: 40px 32px 128px;
+  padding: 48px 40px 140px;
   color: var(--vp-c-text-1);
 }
 
@@ -184,9 +184,9 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
   scroll-margin-top: calc(var(--vp-nav-height) + 24px);
   display: grid;
   grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
-  gap: 88px;
+  gap: 96px;
   align-items: center;
-  padding: 104px 0;
+  padding: 112px 0;
   border-bottom: 1px solid var(--home-border);
 }
 
@@ -195,7 +195,7 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 }
 
 .highlight-copy {
-  max-width: 560px;
+  max-width: 620px;
 }
 
 .highlight-heading {
@@ -227,7 +227,7 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 .highlight-copy h3 {
   margin: 0;
   color: var(--vp-c-text-1);
-  font-size: clamp(32px, 3.6vw, 46px);
+  font-size: clamp(34px, 3.6vw, 52px);
   font-weight: 500;
   letter-spacing: -0.025em;
   line-height: 1.1;
@@ -236,15 +236,15 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 .highlight-copy p {
   margin: 0;
   color: var(--vp-c-text-2);
-  font-size: 16px;
-  line-height: 1.95;
+  font-size: 17.5px;
+  line-height: 1.9;
 }
 
 .highlight-visual {
   position: relative;
   min-width: 0;
-  min-height: 360px;
-  padding: 56px 28px 28px;
+  min-height: 400px;
+  padding: 60px 32px 32px;
   border: 1px solid var(--home-border-strong);
   border-radius: 16px;
   background: linear-gradient(180deg, color-mix(in srgb, var(--home-surface) 94%, var(--vp-c-text-1) 6%), var(--home-surface));
@@ -394,8 +394,8 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
   position: relative;
   padding-left: 16px;
   color: var(--vp-c-text-2);
-  font-size: 14px;
-  line-height: 1.6;
+  font-size: 15px;
+  line-height: 1.65;
 }
 
 .compare-column li::before {
@@ -440,7 +440,7 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
   margin-top: 12px;
   color: var(--vp-c-text-3);
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .cache-bar {
@@ -482,13 +482,13 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 }
 
 .speed-query {
-  padding: 16px;
+  padding: 18px;
   border: 1px solid var(--home-border);
   border-radius: 9px;
   background: var(--home-raised);
   color: var(--vp-c-text-1);
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.7;
 }
 
@@ -638,7 +638,7 @@ kbd {
 
 .key-row > span {
   color: var(--vp-c-text-3);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .docs-intro .section-index {

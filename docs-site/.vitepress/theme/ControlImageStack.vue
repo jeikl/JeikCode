@@ -52,7 +52,7 @@ watch(shots, (list) => register(list), { immediate: true })
 <style scoped>
 .control-stack {
   position: relative;
-  min-height: 420px;
+  min-height: 460px;
 }
 
 .control-shot {
@@ -87,15 +87,15 @@ watch(shots, (list) => register(list), { immediate: true })
   right: 0;
   z-index: 1;
   width: 88%;
-  height: 250px;
+  height: 280px;
 }
 
 .control-shot-2 {
-  top: 150px;
+  top: 165px;
   left: 0;
   z-index: 2;
   width: 62%;
-  height: 180px;
+  height: 200px;
   border-color: var(--home-accent-border);
 }
 
@@ -104,7 +104,7 @@ watch(shots, (list) => register(list), { immediate: true })
   bottom: 0;
   z-index: 3;
   width: 58%;
-  height: 170px;
+  height: 190px;
 }
 
 .control-shot-label {
@@ -122,6 +122,8 @@ watch(shots, (list) => register(list), { immediate: true })
 }
 
 .control-shot-2 .control-shot-label {
+  right: auto;
+  left: 10px;
   color: var(--vp-c-brand-1);
 }
 
