@@ -7734,6 +7734,75 @@ html[data-keyboard-open] .chat-landing {
   opacity: 0.92;
   line-height: 1;
 }
+.sidebar-pin-badge.is-draggable {
+  cursor: grab;
+  padding: 2px;
+  margin: -2px 0;
+  border-radius: 4px;
+  transition: background-color 120ms ease, transform 120ms ease, opacity 120ms ease;
+}
+.sidebar-pin-badge.is-draggable:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 15%, transparent);
+}
+.sidebar-pin-badge.is-draggable:active {
+  cursor: grabbing;
+}
+.project-group-icon.is-pinned-draggable,
+.session-item-icon.is-pinned-draggable {
+  cursor: grab;
+}
+.sidebar-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 20px;
+  padding: 0;
+  margin-left: -4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--app-secondary-foreground, #9ca3af);
+  cursor: grab;
+  flex-shrink: 0;
+  opacity: 0.42;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+.sidebar-drag-handle.in-session {
+  margin-left: 2px;
+}
+.project-group-header:hover .sidebar-drag-handle,
+.session-item:hover .sidebar-drag-handle,
+.sidebar-drag-handle:hover,
+.sidebar-drag-handle:focus-visible {
+  opacity: 0.88;
+  color: var(--app-primary-foreground);
+  background: color-mix(in srgb, var(--app-primary-foreground) 8%, transparent);
+}
+.sidebar-drag-handle:active {
+  cursor: grabbing;
+}
+.sidebar-drag-handle.is-locked,
+.project-group-header:hover .sidebar-drag-handle.is-locked,
+.session-item:hover .sidebar-drag-handle.is-locked,
+.sidebar-drag-handle.is-locked:hover {
+  opacity: 1;
+  color: var(--app-brand, #3b82f6);
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 14%, transparent);
+}
+.project-group-header.is-dragging-row,
+.session-item.is-dragging-row {
+  opacity: 0.45;
+}
+.project-group-header.is-drop-before,
+.session-item.is-drop-before {
+  box-shadow: inset 0 2px 0 0 var(--app-brand, #3b82f6);
+}
+.project-group-header.is-drop-after,
+.session-item.is-drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--app-brand, #3b82f6);
+}
 
 .project-sessions-list {
   margin-left: 10px;
@@ -8237,6 +8306,654 @@ html[data-keyboard-open] .chat-landing {
   flex-shrink: 0;
   white-space: nowrap;
   margin-left: auto;
+}
+.search-clear-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.search-clear-btn:hover {
+  background: var(--app-hover-bg, rgba(128, 128, 128, 0.16));
+  color: var(--app-primary-foreground);
+}
+.search-filter-toggle-btn {
+  position: relative;
+  height: 28px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: var(--corner-radius-small);
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.search-filter-toggle-btn:hover {
+  background: var(--app-list-hover-background);
+  color: var(--app-primary-foreground);
+}
+.search-filter-toggle-btn.is-open {
+  background: var(--app-list-hover-background);
+  border-color: var(--app-border);
+  color: var(--app-primary-foreground);
+}
+.search-filter-toggle-btn.has-active {
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 14%, transparent);
+  border-color: color-mix(in srgb, var(--app-brand, #3b82f6) 35%, transparent);
+  color: var(--app-brand, #3b82f6);
+}
+.search-filter-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--app-brand, #3b82f6);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.search-filter-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--app-menu-border);
+  background: color-mix(in srgb, var(--app-list-hover-background) 42%, transparent);
+  flex-shrink: 0;
+}
+.search-filter-controls-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.search-filter-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.search-filter-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--app-secondary-foreground);
+  white-space: nowrap;
+}
+.search-filter-pills {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--app-menu-border) 55%, transparent);
+  border: 1px solid var(--app-border);
+  gap: 2px;
+}
+.search-filter-pill {
+  height: 23px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.search-filter-pill:hover {
+  color: var(--app-primary-foreground);
+}
+.search-filter-pill.is-selected {
+  background: var(--app-menu-background, #18181b);
+  color: var(--app-primary-foreground);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+}
+.search-filter-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--app-success-foreground, #22c55e);
+  flex-shrink: 0;
+}
+.search-filter-reset-btn {
+  margin-left: auto;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.search-filter-reset-btn:hover {
+  background: var(--app-list-hover-background);
+  color: var(--app-primary-foreground);
+}
+.search-filter-range-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.search-filter-range-inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.search-filter-range-sep {
+  color: var(--app-secondary-foreground);
+  font-size: 12px;
+  user-select: none;
+}
+.search-summary-filter-pill {
+  margin-left: auto;
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 14%, transparent);
+  color: var(--app-brand, #3b82f6);
+  font-weight: 500;
+}
+
+/* --- Second-precision DateTimePickerField & Popover --- */
+.dt-picker-field {
+  flex: 1 1 200px;
+  min-width: 188px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px 0 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 7px;
+  background: var(--app-input-background, rgba(0, 0, 0, 0.16));
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+.dt-picker-field:focus-within,
+.dt-picker-field.is-open {
+  border-color: var(--app-brand, #3b82f6);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--app-brand, #3b82f6) 35%, transparent);
+}
+.dt-picker-field.is-invalid {
+  border-color: #ef4444;
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.25);
+}
+.dt-picker-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--app-input-foreground);
+  font-family: var(--app-monospace-font-family);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  outline: none;
+}
+.dt-picker-input::placeholder {
+  font-family: inherit;
+  font-size: 11.5px;
+  color: var(--app-input-placeholder-foreground);
+}
+.dt-picker-icon-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  font-size: 14px;
+  line-height: 1;
+}
+.dt-picker-icon-btn:hover {
+  background: var(--app-list-hover-background);
+  color: var(--app-primary-foreground);
+}
+.dt-picker-popover {
+  position: fixed;
+  z-index: 12000;
+  width: min(430px, calc(100vw - 16px));
+  background: var(--app-menu-background, #18181b);
+  border: 1px solid var(--app-menu-border);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dt-picker-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 154px;
+  gap: 10px;
+}
+.dt-cal-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dt-cal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.dt-cal-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--app-primary-foreground);
+  flex: 1;
+  text-align: center;
+}
+.dt-cal-nav-btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.dt-cal-nav-btn:hover {
+  background: var(--app-list-hover-background);
+  color: var(--app-primary-foreground);
+}
+.dt-cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+  text-align: center;
+}
+.dt-cal-weekday {
+  font-size: 11px;
+  color: var(--app-secondary-foreground);
+  padding: 2px 0;
+}
+.dt-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+.dt-cal-day {
+  height: 27px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--app-primary-foreground);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.dt-cal-day.is-outside {
+  color: var(--app-secondary-foreground);
+  opacity: 0.45;
+}
+.dt-cal-day.is-today {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--app-brand, #3b82f6) 60%, transparent);
+}
+.dt-cal-day:hover {
+  background: var(--app-list-hover-background);
+}
+.dt-cal-day.is-selected {
+  background: var(--app-brand, #3b82f6);
+  color: #fff;
+  font-weight: 600;
+  opacity: 1;
+}
+.dt-time-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-left: 1px solid var(--app-border);
+  padding-left: 8px;
+  min-width: 0;
+}
+.dt-time-inputs-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 2px;
+}
+.dt-time-seg {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.dt-time-seg span {
+  font-size: 10px;
+  color: var(--app-secondary-foreground);
+}
+.dt-time-seg input {
+  width: 100%;
+  height: 24px;
+  border: 1px solid var(--app-border);
+  border-radius: 5px;
+  background: var(--app-input-background, rgba(0, 0, 0, 0.16));
+  color: var(--app-input-foreground);
+  font-family: var(--app-monospace-font-family);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  text-align: center;
+  outline: none;
+}
+.dt-time-seg input:focus {
+  border-color: var(--app-brand, #3b82f6);
+}
+.dt-time-colon {
+  font-weight: 600;
+  color: var(--app-secondary-foreground);
+  padding-bottom: 4px;
+}
+.dt-time-columns {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+  height: 174px;
+}
+.dt-time-col {
+  position: relative;
+  overflow-y: auto;
+  border: 1px solid color-mix(in srgb, var(--app-border) 65%, transparent);
+  border-radius: 6px;
+  padding: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  scrollbar-width: thin;
+}
+.dt-time-cell {
+  width: 100%;
+  height: 22px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--app-secondary-foreground);
+  font-family: var(--app-monospace-font-family);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.dt-time-cell:hover {
+  background: var(--app-list-hover-background);
+  color: var(--app-primary-foreground);
+}
+.dt-time-cell.is-selected {
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 22%, transparent);
+  color: var(--app-brand, #3b82f6);
+  font-weight: 600;
+}
+.dt-picker-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--app-border);
+  padding-top: 8px;
+}
+.dt-picker-footer-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.dt-picker-text-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--app-brand, #3b82f6);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.dt-picker-text-btn:hover {
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 12%, transparent);
+}
+.dt-picker-confirm-btn {
+  height: 25px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 6px;
+  background: var(--app-brand, #3b82f6);
+  color: #fff;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dt-picker-confirm-btn:hover {
+  filter: brightness(1.08);
+}
+@media (max-width: 480px) {
+  .dt-picker-body {
+    grid-template-columns: 1fr;
+  }
+  .dt-time-pane {
+    border-left: none;
+    border-top: 1px solid var(--app-border);
+    padding-left: 0;
+    padding-top: 8px;
+  }
+  .dt-time-columns {
+    height: 112px;
+  }
+}
+.search-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 4px;
+  font-size: 11.5px;
+  color: var(--app-secondary-foreground);
+}
+.search-summary-busy {
+  color: var(--app-brand);
+}
+.search-project-group {
+  margin: 4px 2px 6px;
+}
+.search-project-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--corner-radius-small);
+  background: transparent;
+  color: var(--app-primary-foreground);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+}
+.search-project-header:hover {
+  background: var(--app-list-hover-background);
+}
+.search-project-caret {
+  width: 12px;
+  font-size: 11px;
+  color: var(--app-secondary-foreground);
+  flex-shrink: 0;
+  text-align: center;
+}
+.search-project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+  min-width: 0;
+}
+.search-project-hidden-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--app-secondary-foreground) 14%, transparent);
+  color: var(--app-secondary-foreground);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.search-project-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--app-secondary-foreground);
+  flex-shrink: 0;
+}
+.search-project-sessions {
+  margin-left: 14px;
+  padding-left: 8px;
+  border-left: 1px solid var(--app-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.search-schedule-subgroup {
+  margin-top: 2px;
+  margin-bottom: 2px;
+}
+.search-session-entry {
+  display: flex;
+  flex-direction: column;
+}
+.search-result-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--app-secondary-foreground);
+  flex-shrink: 0;
+}
+.search-hit-badge {
+  font-size: 10.5px;
+  line-height: 1.3;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--app-brand, #2563eb) 14%, transparent);
+  color: var(--app-brand, #3b82f6);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.search-hit-badge.is-title {
+  background: color-mix(in srgb, var(--app-success-foreground, #10b981) 14%, transparent);
+  color: var(--app-success-foreground, #10b981);
+}
+.search-hit-matches {
+  margin: 0 4px 6px 26px;
+  padding-left: 8px;
+  border-left: 1px dashed var(--app-border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.search-hit-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  width: 100%;
+  padding: 4px 7px;
+  border: none;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--app-hover-bg, rgba(128, 128, 128, 0.12)) 45%, transparent);
+  color: var(--app-primary-foreground);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+.search-hit-row:hover {
+  background: var(--app-list-hover-background);
+}
+.search-hit-part-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--app-secondary-foreground) 15%, transparent);
+  color: var(--app-secondary-foreground);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.search-hit-part-badge.kind-reasoning {
+  background: color-mix(in srgb, #a855f7 16%, transparent);
+  color: #a855f7;
+}
+.search-hit-part-badge.kind-tool_name,
+.search-hit-part-badge.kind-tool_args,
+.search-hit-part-badge.kind-tool_output,
+.search-hit-part-badge.kind-tool_subtask {
+  background: color-mix(in srgb, #f59e0b 16%, transparent);
+  color: #d97706;
+}
+.search-hit-part-badge.kind-user {
+  background: color-mix(in srgb, var(--app-brand, #3b82f6) 15%, transparent);
+  color: var(--app-brand, #3b82f6);
+}
+.search-hit-snippet {
+  color: var(--app-secondary-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.search-hit-more-btn {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  color: var(--app-brand, #3b82f6);
+  font-size: 11px;
+  font-family: inherit;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.search-hit-more-btn:hover {
+  text-decoration: underline;
 }
 
 /* --- Bottom bar: account (avatar + name) + remote + settings --- */
@@ -11642,6 +12359,48 @@ html[data-keyboard-open] .chat-landing {
 
 .modal-error { color: var(--app-error-foreground); font-size: 12px; }
 .modal-loading { color: var(--app-secondary-foreground); font-size: 12px; }
+.confirm-checkbox-block {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--corner-radius-small, 6px);
+  border: 1px solid var(--app-border);
+  background: color-mix(in srgb, var(--app-hover-bg, rgba(128, 128, 128, 0.1)) 55%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.confirm-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--app-primary-foreground);
+  user-select: none;
+}
+.confirm-checkbox-row input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: #ef4444;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.confirm-checkbox-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--app-secondary-foreground);
+  padding-left: 23px;
+}
+.confirm-checkbox-warning {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--app-error-foreground, #ef4444);
+  background: color-mix(in srgb, var(--app-error-foreground, #ef4444) 10%, transparent);
+  border-radius: 5px;
+  padding: 6px 8px;
+  margin-top: 2px;
+}
 
 /* Provider card delete button */
 .provider-delete-btn {
@@ -24402,6 +25161,100 @@ select option {
   }
   .chat-stage.has-right-panel .input-footer-primary .model-trigger-icon {
     display: none;
+  }
+}
+
+/* 桌面端输入卡片自适应折叠策略：依据输入框容器实际宽度与控件占用空间自动贴合，绝不空有余量却强行折行 */
+@media (min-width: 769px) {
+  .input-box {
+    container-type: inline-size;
+    container-name: composer;
+  }
+  .input-footer {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .input-footer-primary {
+    flex: 1 1 160px;
+    min-width: 155px;
+    overflow-x: clip;
+  }
+  .input-footer-primary .composer-model-controls > .model-selector:not(.effort-selector) {
+    min-width: 36px;
+  }
+  .input-footer-actions {
+    flex: 0 0 auto;
+    max-width: 100%;
+    margin-left: auto;
+  }
+
+  /* 阶段 1（带 TTFT/TPS 且输入框 <=590px）：先收起装饰图标与令牌纯文字（保留圆环百分比），尽量守住单行 */
+  @container composer (max-width: 590px) {
+    .input-footer:has(.composer-model-perf) {
+      gap: 4px;
+    }
+    .input-footer:has(.composer-model-perf) .input-footer-primary {
+      gap: 4px;
+    }
+    .input-footer:has(.composer-model-perf) .input-footer-actions {
+      gap: 5px;
+    }
+    .input-footer:has(.composer-model-perf) .composer-meta-group {
+      gap: 4px;
+      margin-right: 0;
+    }
+    .input-footer:has(.composer-model-perf) .composer-compact-tokens .token-total {
+      display: none;
+    }
+    .input-footer:has(.composer-model-perf) .input-footer-primary .composer-model-controls .model-trigger-icon {
+      display: none;
+    }
+    .input-footer:has(.composer-model-perf) .model-perf-badge {
+      gap: 5px;
+      padding: 0 4px;
+      font-size: 11px;
+    }
+  }
+
+  /* 阶段 2（任意页面 <=420px）：同步收起次要装饰，给模型名称留出最大可读空间（仅在真放不下时由 Flexbox 自动折行） */
+  @container composer (max-width: 420px) {
+    .input-footer {
+      gap: 4px;
+    }
+    .composer-compact-tokens .token-total {
+      display: none;
+    }
+    .input-footer-primary .composer-model-controls .model-trigger-icon {
+      display: none;
+    }
+  }
+
+  /* 阶段 3（极窄分栏 <=380px）：保证折行后下行两端分布整齐且不重叠 */
+  @container composer (max-width: 380px) {
+    .input-footer:has(.composer-model-perf) .input-footer-actions {
+      width: 100%;
+      margin-left: 0;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+    .input-footer:has(.composer-model-perf) .composer-meta-group {
+      margin-right: auto;
+      min-width: 0;
+      flex-shrink: 1;
+    }
+  }
+
+  /* 阶段 4（极限窄栏 <=320px）：次级操作区再按需换行，彻底杜绝任何重叠 */
+  @container composer (max-width: 320px) {
+    .input-footer-actions {
+      flex-wrap: wrap;
+      row-gap: 4px;
+    }
+    .model-perf-badge {
+      gap: 4px;
+      padding: 0 2px;
+      font-size: 10.5px;
+    }
   }
 }
 

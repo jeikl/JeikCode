@@ -6,11 +6,20 @@ import { useEffect, useState, useRef } from 'preact/hooks';
 import { useT } from '../settings';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 
+export interface ConfirmDialogCheckbox {
+  label: string;
+  hint?: string;
+  dangerWarning?: string;
+  defaultChecked?: boolean;
+}
+
 export interface ConfirmDialogProps {
   title: string;
   /** Already-translated body text. */
   body: string;
   confirmLabel?: string;
+  /** Optional override for confirm button label when checkbox is checked. */
+  confirmLabelChecked?: string;
   cancelLabel?: string;
   /** Header glyph. Defaults to the trash icon. */
   icon?: string;
@@ -18,6 +27,10 @@ export interface ConfirmDialogProps {
   danger?: boolean;
   /** When true, only show the confirm button (alert modal). */
   alertOnly?: boolean;
+  /** Initial focused / Enter-bound button. Defaults to 'confirm'. */
+  defaultFocus?: 'confirm' | 'cancel';
+  /** Optional confirmation checkbox (e.g. cascade purge option), unchecked by default unless configured. */
+  checkbox?: ConfirmDialogCheckbox;
   /** Optional input field (replaces window.prompt). */
   input?: {
     defaultValue?: string;
@@ -25,9 +38,9 @@ export interface ConfirmDialogProps {
     type?: string;
     autoFocus?: boolean;
   };
-  /** Runs on confirm. Receives the optional input value. If it throws, the message
+  /** Runs on confirm. Receives the optional input value and checkbox state. If it throws, the message
    *  is shown inline and the dialog stays open; on success the dialog closes. */
-  onConfirm: (inputValue?: string) => Promise<void> | void;
+  onConfirm: (inputValue?: string, checked?: boolean) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -35,15 +48,19 @@ export function ConfirmDialog({
   title,
   body,
   confirmLabel,
+  confirmLabelChecked,
   cancelLabel,
   danger = true,
   alertOnly = false,
+  defaultFocus = 'confirm',
+  checkbox,
   input,
   onConfirm,
   onClose,
 }: ConfirmDialogProps) {
   const t = useT();
-  const effectiveConfirm = confirmLabel || t('common.confirm') || 'Confirm';
+  const [checked, setChecked] = useState(Boolean(checkbox?.defaultChecked));
+  const effectiveConfirm = (checked && confirmLabelChecked ? confirmLabelChecked : confirmLabel) || t('common.confirm') || 'Confirm';
   const effectiveCancel = cancelLabel || t('common.cancel') || 'Cancel';
   const modalIcon = danger ? (
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -64,7 +81,9 @@ export function ConfirmDialog({
   const inputRef = useRef<HTMLInputElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
   const confirmBtnRef = useRef<HTMLButtonElement>(null);
-  const [selectedOption, setSelectedOption] = useState<'cancel' | 'confirm'>('confirm');
+  const [selectedOption, setSelectedOption] = useState<'cancel' | 'confirm'>(
+    !alertOnly && defaultFocus === 'cancel' ? 'cancel' : 'confirm',
+  );
 
   // 遮罩空白处点击关闭：仅在「按下」与「松开」都落在遮罩本身时生效，避免拖拽划词误关。
   const backdropDismiss = useBackdropDismiss(() => {
@@ -98,7 +117,7 @@ export function ConfirmDialog({
           return;
         }
       }
-      // 回车确认当前选中的选项
+      // 回车确认当前选中的选项（若焦点落在复选框上则交给原生/默认行为或保持安全取消优先）
       if (e.key === 'Enter') {
         if (
           document.activeElement === cancelBtnRef.current ||
@@ -114,7 +133,7 @@ export function ConfirmDialog({
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [busy, onClose, alertOnly, selectedOption, input]);
+  }, [busy, onClose, alertOnly, selectedOption, input, checked]);
 
   useEffect(() => {
     if (input) {
@@ -122,18 +141,20 @@ export function ConfirmDialog({
         inputRef.current.focus();
         inputRef.current.select();
       }
+    } else if (!alertOnly && defaultFocus === 'cancel') {
+      cancelBtnRef.current?.focus();
     } else {
       // 默认聚焦在确认按钮上，用户可直接回车确认或用方向键切换到取消
       confirmBtnRef.current?.focus();
     }
-  }, [input]);
+  }, [input, alertOnly, defaultFocus]);
 
   async function handleConfirm() {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      await onConfirm(input ? inputValue : undefined);
+      await onConfirm(input ? inputValue : undefined, checkbox ? checked : undefined);
       onClose();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -156,6 +177,27 @@ export function ConfirmDialog({
         </div>
         <div class="modal-body">
           {body ? <p class="field-hint" style="margin: 0; line-height: 1.5;">{body}</p> : null}
+          {checkbox && (
+            <div class="confirm-checkbox-block">
+              <label class="confirm-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  disabled={busy}
+                  onChange={(e) => setChecked((e.target as HTMLInputElement).checked)}
+                />
+                <span class="confirm-checkbox-label">{checkbox.label}</span>
+              </label>
+              {checkbox.hint && (
+                <div class="confirm-checkbox-hint">{checkbox.hint}</div>
+              )}
+              {checked && checkbox.dangerWarning && (
+                <div class="confirm-checkbox-warning" role="alert">
+                  {checkbox.dangerWarning}
+                </div>
+              )}
+            </div>
+          )}
           {input && (
             <div class="modal-input-wrap">
               <input

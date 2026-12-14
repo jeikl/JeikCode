@@ -11,6 +11,7 @@ import {
   normalizeMaxHistoryImages,
   normalizeMaxSingleRequestImages,
 } from './src/lib/contextCompaction.ts';
+import { extractSessionSearchMatches } from './src/lib/canvasSearch.ts';
 
 const mockSettingsStore = new MockSettingsStore();
 
@@ -43,7 +44,18 @@ type MockSession = {
   project_hash: string;
   created_at: number;
   updated_at: number;
+  is_scheduled?: boolean;
+  origin?: 'manual' | 'scheduled' | 'protocol';
   messages: MockMsg[];
+};
+
+type MockProjectTask = {
+  id: string;
+  project_hash: string;
+  session_id: string;
+  kind: 'foreground' | 'background';
+  command: string;
+  pid: number;
 };
 
 const MOCK_LAN_IPS = ['192.168.5.100', '10.126.126.8', '172.19.64.1', '192.168.5.60'];
@@ -852,7 +864,33 @@ export function mockApiPlugin(): Plugin {
     return session;
   }
   const sessionQueues = new Map<string, any[]>();
-  const runningChats = new Set<string>();
+  const runningChats = new Set<string>(['sess_ag_stream']);
+  const mockProjectTasks: MockProjectTask[] = [
+    {
+      id: 'task_ag_fg_1',
+      project_hash: 'proj_antigravity',
+      session_id: 'sess_ag_stream',
+      kind: 'foreground',
+      command: 'cargo test -p antigravity-kernel --release',
+      pid: 24108,
+    },
+    {
+      id: 'task_ag_bg_1',
+      project_hash: 'proj_antigravity',
+      session_id: 'sess_ag_kvcache',
+      kind: 'background',
+      command: 'npm run dev -- --port 4173',
+      pid: 24512,
+    },
+    {
+      id: 'task_admin_bg_1',
+      project_hash: 'proj_admin',
+      session_id: 'sess_admin_audit',
+      kind: 'background',
+      command: 'python scripts/watch_metrics.py',
+      pid: 19840,
+    },
+  ];
   const sidebarHidden = new Set<string>(['proj_fetch']);
   const sidebarPinned: Array<{
     hash: string;
@@ -864,6 +902,8 @@ export function mockApiPlugin(): Plugin {
   }> = [];
   const sidebarPinnedProjects: Record<string, number> = {};
   const sidebarPinnedSessions: Record<string, number> = {};
+  const sidebarLockedProjects: Record<string, number> = {};
+  const sidebarLockedSessions: Record<string, number> = {};
   const nextMockPinTs = (map: Record<string, number>) => {
     const vals = Object.values(map);
     const maxTs = vals.length > 0 ? Math.max(...vals) : 0;
@@ -1430,7 +1470,220 @@ export function mockApiPlugin(): Plugin {
       updated_at: mockNow() - 3600000,
       messages: [],
     },
+    {
+      id: 'sess_jeikcode_sched_sync',
+      name: '每日上游安全依赖巡检',
+      working_dir: 'E:/code/jeikcode',
+      project_hash: 'proj_jeikcode',
+      created_at: mockNow() - 7200000,
+      updated_at: mockNow() - 1800000,
+      is_scheduled: true,
+      origin: 'scheduled',
+      messages: [
+        {
+          id: 'sched_jk_u1',
+          role: 'user',
+          content: '执行每日依赖安全巡检，重点核对 dompurify 与 axum 版本漏洞。',
+          created_at: mockNow() - 1800000,
+        },
+        {
+          id: 'sched_jk_a1',
+          role: 'assistant',
+          reasoning: '调用 cargo audit 与 npm audit 检查前后端依赖树，并核对 Advisory 列表。',
+          content: '已完成每日依赖安全巡检：Rust 与 WebUI 依赖树未发现高危 CVE，状态正常。',
+          created_at: mockNow() - 1785000,
+          tool_calls: [
+            {
+              id: 'sched_jk_c1',
+              name: 'run_command',
+              arguments: JSON.stringify({ command: 'npm audit --omit=dev', summary: '核对前端生产依赖安全公告' }),
+              status: 'done',
+              duration_ms: 920,
+              output: 'found 0 vulnerabilities across 248 production packages.',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'sess_ag_stream',
+      name: 'SSE 流式断线续传与并发仲裁',
+      working_dir: 'E:/code/Antigravity',
+      project_hash: 'proj_antigravity',
+      created_at: mockNow() - 950000,
+      updated_at: mockNow() - 30000,
+      messages: [
+        {
+          id: 'ag_u1',
+          role: 'user',
+          content: '排查 WebSocket 休眠唤醒后的 stream_cursor 丢帧问题，顺便检查 TaskCoordinator 的锁粒度。',
+          created_at: mockNow() - 950000,
+        },
+        {
+          id: 'ag_a1',
+          role: 'assistant',
+          reasoning: '核对 StreamMux 心跳与 TaskCoordinator.state_mutex 边界，确认绝不跨 .await 持锁。',
+          content: '已定位断线重连丢帧原因：重连后的 `after_seq` 锚点未与最后一条 tool_result 对齐。正在验证内核并发测试。',
+          created_at: mockNow() - 930000,
+          tool_calls: [
+            {
+              id: 'ag_c1',
+              name: 'grep',
+              arguments: JSON.stringify({ pattern: 'after_seq|TaskCoordinator', path: 'src/' }),
+              status: 'done',
+              duration_ms: 110,
+              output: 'src/stream_mux.rs:142: fn resume_from(after_seq: u64)\nsrc/coordinator.rs:88: pub struct TaskCoordinator',
+            },
+            {
+              id: 'ag_c2',
+              name: 'run_command',
+              arguments: JSON.stringify({ command: 'cargo test -p antigravity-kernel --release', summary: '运行内核并发仲裁全量测试' }),
+              status: 'running',
+              started_at: mockNow() - 45000,
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'sess_ag_kvcache',
+      name: 'KV-Cache 前缀稳定性与预压缩调优',
+      working_dir: 'E:/code/Antigravity',
+      project_hash: 'proj_antigravity',
+      created_at: mockNow() - 86400000,
+      updated_at: mockNow() - 5400000,
+      messages: [
+        {
+          id: 'ag_kv_u1',
+          role: 'user',
+          content: '为什么每次热重载 system prompt 后缓存命中率都掉到 10%？请帮我检查前缀排序。',
+          created_at: mockNow() - 5400000,
+        },
+        {
+          id: 'ag_kv_a1',
+          role: 'assistant',
+          reasoning: '对比 reconcile_system_block 的块顺序与 Anthropic prompt_cache ephemeral 断点位置。',
+          content: '根因已确认：`system_reminder` 被误插到了静态 `<project_instructions>` 前面，导致整个 KV-Cache 前缀失效。调整顺序后命中率恢复到 94%。',
+          created_at: mockNow() - 5380000,
+          tool_calls: [
+            {
+              id: 'ag_kv_c1',
+              name: 'read',
+              arguments: JSON.stringify({ path: 'crates/kernel/src/message.rs', offset: 1085, limit: 60 }),
+              status: 'done',
+              duration_ms: 85,
+              output: 'Block 3: Skills -> Block 4: MCP -> Block 5: Project Instructions -> Block 6: Session Baseline',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'sess_ag_sched_nightly',
+      name: '夜间构建产物与缓存回归巡检',
+      working_dir: 'E:/code/Antigravity',
+      project_hash: 'proj_antigravity',
+      created_at: mockNow() - 172800000,
+      updated_at: mockNow() - 14400000,
+      is_scheduled: true,
+      origin: 'scheduled',
+      messages: [
+        {
+          id: 'ag_sc_u1',
+          role: 'user',
+          content: '统计过去 24 小时 nightly benchmark 的首字延迟 TTFT 与输出吞吐 TPS 波动。',
+          created_at: mockNow() - 14400000,
+        },
+        {
+          id: 'ag_sc_a1',
+          role: 'assistant',
+          reasoning: '拉取 nightly benchmark 摘要并与基准 P95 做对比，检查是否存在短窗口毛刺。',
+          content: '夜间巡检完成：TTFT P95 为 410ms，TPS 均值稳定在 68.4 tok/s，未触发退化告警。',
+          created_at: mockNow() - 14380000,
+          tool_calls: [
+            {
+              id: 'ag_sc_c1',
+              name: 'task',
+              arguments: JSON.stringify({
+                tasks: [
+                  { subagent_type: 'explore', description: '聚合 TTFT 与 TPS 指标日志' },
+                  { subagent_type: 'worker', description: '生成夜间回归对比 Markdown 报告' },
+                ],
+              }),
+              status: 'done',
+              duration_ms: 1420,
+              output: 'Aggregated 128 benchmark runs; TTFT p95=410ms, avg TPS=68.4.',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'sess_admin_audit',
+      name: 'Windows 自启权限与 UAC 提权修复',
+      working_dir: 'E:/code/Administrator',
+      project_hash: 'proj_admin',
+      created_at: mockNow() - 259200000,
+      updated_at: mockNow() - 43200000,
+      messages: [
+        {
+          id: 'adm_u1',
+          role: 'user',
+          content: '排查普通用户权限下修改注册表自启键失败的弹窗提示问题。',
+          created_at: mockNow() - 43200000,
+        },
+        {
+          id: 'adm_a1',
+          role: 'assistant',
+          reasoning: '检查 PowerShell Start-Process -Verb RunAs 调用路径与错误码回传。',
+          content: '已修复 UAC 拒绝提权时的静默吞错问题，现在会透传明确错误提示。',
+          created_at: mockNow() - 43180000,
+          tool_calls: [
+            {
+              id: 'adm_c1',
+              name: 'edit',
+              arguments: JSON.stringify({
+                path: 'src/autostart_win.rs',
+                old_string: 'let _ = run_elevated();',
+                new_string: 'run_elevated().map_err(|e| ApiError::Forbidden(e.to_string()))?;',
+              }),
+              status: 'done',
+              duration_ms: 190,
+              output: 'Updated src/autostart_win.rs (+1 -1).',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      id: 'sess_fetch_antibot',
+      name: '动态 SPA 渲染与反爬探测策略',
+      working_dir: 'E:/code/Jeik-Web-Fetch',
+      project_hash: 'proj_fetch',
+      created_at: mockNow() - 345600000,
+      updated_at: mockNow() - 86400000,
+      messages: [
+        {
+          id: 'ft_u1',
+          role: 'user',
+          content: '优化动态 SPA 页面的等待就绪条件，避免正文还没水合就抓取空节点。',
+          created_at: mockNow() - 86400000,
+        },
+        {
+          id: 'ft_a1',
+          role: 'assistant',
+          reasoning: '引入 networkidle 与主容器文本稳定度双重判据。',
+          content: '已在抓取管线中加入 DOM 稳定窗口检测，动态文档完整率提升至 99.2%。',
+          created_at: mockNow() - 86380000,
+        },
+      ],
+    },
   ];
+
+  const getFirstRequestTs = (s: MockSession): number => {
+    const firstUser = s.messages.find((m) => m.role === 'user');
+    return firstUser?.created_at ?? s.created_at;
+  };
 
   const toMeta = (s: MockSession) => ({
     id: s.id,
@@ -1438,8 +1691,11 @@ export function mockApiPlugin(): Plugin {
     working_dir: s.working_dir,
     project_hash: s.project_hash,
     created_at: s.created_at,
+    first_request_at: getFirstRequestTs(s),
     updated_at: s.updated_at,
     message_count: s.messages.length,
+    ...(s.is_scheduled ? { is_scheduled: true } : {}),
+    ...(s.origin ? { origin: s.origin } : {}),
   });
 
   const expandSessionMessages = (rawMsgs: MockMsg[]) => {
@@ -1512,11 +1768,18 @@ export function mockApiPlugin(): Plugin {
   };
 
   const mockProjects = [
-    { hash: 'proj_jeikcode', name: 'jeikcode', working_dir: 'E:/code/jeikcode', session_count: 87 },
-    { hash: 'proj_antigravity', name: 'Antigravity-Engine', working_dir: 'E:/code/Antigravity', session_count: 117 },
-    { hash: 'proj_admin', name: 'Administrator-Tools', working_dir: 'E:/code/Administrator', session_count: 5 },
-    { hash: 'proj_fetch', name: 'Jeik-Web-Fetch', working_dir: 'E:/code/Jeik-Web-Fetch', session_count: 2 },
+    { hash: 'proj_jeikcode', name: 'jeikcode', working_dir: 'E:/code/jeikcode', session_count: 6 },
+    { hash: 'proj_antigravity', name: 'Antigravity-Engine', working_dir: 'E:/code/Antigravity', session_count: 3 },
+    { hash: 'proj_admin', name: 'Administrator-Tools', working_dir: 'E:/code/Administrator', session_count: 1 },
+    { hash: 'proj_fetch', name: 'Jeik-Web-Fetch', working_dir: 'E:/code/Jeik-Web-Fetch', session_count: 1 },
   ];
+
+  const syncMockProjectCounts = () => {
+    for (const p of mockProjects) {
+      p.session_count = mockSessions.filter((s) => s.project_hash === p.hash).length;
+    }
+  };
+  syncMockProjectCounts();
 
   const findSession = (id: string) => mockSessions.find((s) => s.id === id);
 
@@ -1734,6 +1997,8 @@ export function mockApiPlugin(): Plugin {
               pinned: sidebarPinned,
               pinned_projects: sidebarPinnedProjects,
               pinned_sessions: sidebarPinnedSessions,
+              locked_projects: sidebarLockedProjects,
+              locked_sessions: sidebarLockedSessions,
             },
             active_chat_ids: Array.from(runningChats),
             runtime_sessions: [],
@@ -2259,6 +2524,8 @@ export function mockApiPlugin(): Plugin {
           pinned: sidebarPinned,
           pinned_projects: { ...sidebarPinnedProjects },
           pinned_sessions: { ...sidebarPinnedSessions },
+          locked_projects: { ...sidebarLockedProjects },
+          locked_sessions: { ...sidebarLockedSessions },
         });
         const emitSidebarView = () => {
           const view = sidebarView();
@@ -2273,6 +2540,110 @@ export function mockApiPlugin(): Plugin {
           void readJsonBody(req).then((body) => {
             if (typeof body.hash === 'string' && body.hash) sidebarHidden.add(body.hash);
             sendJson(emitSidebarView());
+          });
+          return;
+        }
+        if (pathname === '/projects/sidebar/purge' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            const hash = typeof body?.hash === 'string' ? body.hash.trim() : '';
+            if (!hash) {
+              return sendJson({ error: 'project hash is required' }, 400);
+            }
+            const jobId = newMockId('purge');
+            const startedAt = Date.now();
+            // 1. 立即隐藏并解除置顶，不阻塞请求线程
+            sidebarHidden.add(hash);
+            delete sidebarPinnedProjects[hash];
+            delete sidebarLockedProjects[hash];
+            const pinnedIdx = sidebarPinned.findIndex((p) => p.hash === hash);
+            if (pinnedIdx >= 0) sidebarPinned.splice(pinnedIdx, 1);
+
+            const targetSessions = mockSessions.filter((s) => s.project_hash === hash);
+            const targetSessionIds = targetSessions.map((s) => s.id);
+            const activeTargetChats = targetSessionIds.filter((sid) => runningChats.has(sid));
+            const targetTasks = mockProjectTasks.filter((t) => t.project_hash === hash);
+            const bgTasksCount = targetTasks.filter((t) => t.kind === 'background').length;
+            const fgTasksCount = targetTasks.filter((t) => t.kind === 'foreground').length;
+
+            // 先标记活跃对话中断并下发当前视图快照，立即返回 202
+            const sidebar = emitSidebarView();
+            sendJson(
+              {
+                ok: true,
+                job_id: jobId,
+                status: 'purging',
+                queued_sessions: targetSessionIds.length,
+                stopped_chats: activeTargetChats.length,
+                stopped_bg_tasks: bgTasksCount,
+                stopped_fg_tasks: fgTasksCount,
+                sidebar,
+              },
+              202,
+            );
+
+            // 2. 模拟后端异步多线程分片并发快速清空（强制 stop 对话 + 前后台任务 + 磁盘数据）
+            const WORKER_CONCURRENCY = 4;
+            const chunks: string[][] = [];
+            for (let i = 0; i < targetSessionIds.length; i += Math.max(1, Math.ceil(targetSessionIds.length / WORKER_CONCURRENCY))) {
+              chunks.push(targetSessionIds.slice(i, i + Math.max(1, Math.ceil(targetSessionIds.length / WORKER_CONCURRENCY))));
+            }
+
+            setTimeout(() => {
+              void Promise.all(
+                chunks.map(async (chunk, workerIdx) => {
+                  await new Promise((r) => setTimeout(r, 35 + workerIdx * 20));
+                  for (const sid of chunk) {
+                    if (runningChats.has(sid)) {
+                      runningChats.delete(sid);
+                      broadcastMockGlobalEvent({
+                        type: 'runtime_activity',
+                        session_id: sid,
+                        revision: Date.now(),
+                        running: false,
+                        phase: null,
+                      });
+                      broadcastMockGlobalEvent({
+                        type: 'activity',
+                        session_id: sid,
+                        running: false,
+                        terminal: 'stopped',
+                      });
+                    }
+                    sessionQueues.delete(sid);
+                    delete sidebarPinnedSessions[sid];
+                    delete sidebarLockedSessions[sid];
+                    const idx = mockSessions.findIndex((s) => s.id === sid);
+                    if (idx >= 0) mockSessions.splice(idx, 1);
+                  }
+                }),
+              ).then(() => {
+                // 强制 stop 并清理该项目下全部前/后台任务
+                for (let i = mockProjectTasks.length - 1; i >= 0; i--) {
+                  if (mockProjectTasks[i]!.project_hash === hash) {
+                    mockProjectTasks.splice(i, 1);
+                  }
+                }
+                syncMockProjectCounts();
+                emitSidebarView();
+                for (const sid of targetSessionIds) {
+                  broadcastMockGlobalEvent({
+                    type: 'session_deleted',
+                    session_id: sid,
+                    project_hash: hash,
+                  });
+                }
+                broadcastMockGlobalEvent({
+                  type: 'project_purged',
+                  project_hash: hash,
+                  job_id: jobId,
+                  deleted_session_ids: targetSessionIds,
+                  stopped_chats: activeTargetChats.length,
+                  stopped_bg_tasks: bgTasksCount,
+                  stopped_fg_tasks: fgTasksCount,
+                  elapsed_ms: Date.now() - startedAt,
+                });
+              });
+            }, 60);
           });
           return;
         }
@@ -2314,6 +2685,7 @@ export function mockApiPlugin(): Plugin {
               if (!sidebarPinnedProjects[hash]) {
                 sidebarPinnedProjects[hash] = nextMockPinTs(sidebarPinnedProjects);
               }
+              delete sidebarLockedProjects[hash];
             } else {
               delete sidebarPinnedProjects[hash];
             }
@@ -2331,8 +2703,69 @@ export function mockApiPlugin(): Plugin {
               if (!sidebarPinnedSessions[sessionId]) {
                 sidebarPinnedSessions[sessionId] = nextMockPinTs(sidebarPinnedSessions);
               }
+              delete sidebarLockedSessions[sessionId];
             } else {
               delete sidebarPinnedSessions[sessionId];
+            }
+            sendJson(emitSidebarView());
+          });
+          return;
+        }
+        if (pathname === '/projects/sidebar/reorder-pins' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            if (body?.pinned_projects && typeof body.pinned_projects === 'object') {
+              for (const [k, v] of Object.entries(body.pinned_projects)) {
+                if (k && typeof v === 'number' && Number.isFinite(v) && v > 0 && sidebarPinnedProjects[k]) {
+                  sidebarPinnedProjects[k] = v;
+                }
+              }
+            }
+            if (body?.pinned_sessions && typeof body.pinned_sessions === 'object') {
+              for (const [k, v] of Object.entries(body.pinned_sessions)) {
+                if (k && typeof v === 'number' && Number.isFinite(v) && v > 0 && sidebarPinnedSessions[k]) {
+                  sidebarPinnedSessions[k] = v;
+                }
+              }
+            }
+            sendJson(emitSidebarView());
+          });
+          return;
+        }
+        if (pathname === '/projects/sidebar/lock-slots' && req.method === 'POST') {
+          void readJsonBody(req).then((body) => {
+            if (body?.locked_projects && typeof body.locked_projects === 'object') {
+              for (const k of Object.keys(sidebarLockedProjects)) {
+                delete sidebarLockedProjects[k];
+              }
+              for (const [k, v] of Object.entries(body.locked_projects)) {
+                const key = k.trim();
+                if (
+                  key &&
+                  typeof v === 'number' &&
+                  Number.isFinite(v) &&
+                  v >= 0 &&
+                  !sidebarPinnedProjects[key]
+                ) {
+                  sidebarLockedProjects[key] = Math.trunc(v);
+                }
+              }
+            }
+            if (body?.locked_sessions && typeof body.locked_sessions === 'object') {
+              for (const k of Object.keys(sidebarLockedSessions)) {
+                delete sidebarLockedSessions[k];
+              }
+              for (const [k, v] of Object.entries(body.locked_sessions)) {
+                const key = k.trim();
+                if (
+                  key &&
+                  typeof v === 'number' &&
+                  Number.isFinite(v) &&
+                  v >= 0 &&
+                  !sidebarPinnedSessions[key]
+                ) {
+                  sidebarLockedSessions[key] = Math.trunc(v);
+                }
+              }
             }
             sendJson(emitSidebarView());
           });
@@ -2367,9 +2800,61 @@ export function mockApiPlugin(): Plugin {
         }
 
         if (pathname === '/sessions/search') {
-          const q = (parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
-          const hits = mockSessions.filter((s) => !q || s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q));
-          return sendJson(hits.map(toMeta));
+          const qRaw = (parsedUrl.searchParams.get('q') || '').trim();
+          const q = qRaw.toLowerCase();
+          const includeContent =
+            parsedUrl.searchParams.get('include_content') === '1' ||
+            parsedUrl.searchParams.get('include_content') === 'true';
+          const statusFilter = (parsedUrl.searchParams.get('status') || '').trim().toLowerCase();
+          const timeField = (parsedUrl.searchParams.get('time_field') || '').trim().toLowerCase();
+          const parseBoundMs = (raw: string | null): number | null => {
+            if (!raw) return null;
+            const n = Number(raw);
+            if (!Number.isFinite(n) || n <= 0) return null;
+            return n < 1e12 ? n * 1000 : n;
+          };
+          const startMs = parseBoundMs(parsedUrl.searchParams.get('start_at'));
+          const endMs = parseBoundMs(parsedUrl.searchParams.get('end_at'));
+          const toMs = (ts: number) => (ts < 1e12 ? ts * 1000 : ts);
+          const passesSearchFilter = (s: MockSession): boolean => {
+            const isRunning = runningChats.has(s.id);
+            if (statusFilter === 'running' && !isRunning) return false;
+            if (statusFilter === 'idle' && isRunning) return false;
+            if (startMs !== null || endMs !== null) {
+              const targetTs =
+                timeField === 'first_request' ? toMs(getFirstRequestTs(s)) : toMs(s.updated_at || s.created_at);
+              if (!targetTs) return false;
+              if (startMs !== null && targetTs < startMs) return false;
+              if (endMs !== null && targetTs > endMs) return false;
+            }
+            return true;
+          };
+
+          if (!includeContent) {
+            const hits = mockSessions.filter(
+              (s) =>
+                passesSearchFilter(s) &&
+                (!q || s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)),
+            );
+            return sendJson(hits.map(toMeta));
+          }
+          const deepHits: any[] = [];
+          for (const s of mockSessions) {
+            if (!passesSearchFilter(s)) continue;
+            const titleMatch = !q || s.name.toLowerCase().includes(q) || s.id.toLowerCase().includes(q);
+            const contentRes = q
+              ? extractSessionSearchMatches(expandSessionMessages(s.messages), qRaw, 24)
+              : { total: 0, matches: [] };
+            if (!q || titleMatch || contentRes.total > 0) {
+              deepHits.push({
+                ...toMeta(s),
+                title_match: Boolean(q && titleMatch),
+                match_count: contentRes.total,
+                matches: contentRes.matches,
+              });
+            }
+          }
+          return sendJson(deepHits);
         }
 
         if (pathname.startsWith('/sessions/resolve/')) {
@@ -2381,6 +2866,15 @@ export function mockApiPlugin(): Plugin {
             return;
           }
           return sendJson(toMeta(found));
+        }
+
+        {
+          const seenMatch = pathname.match(/^\/sessions\/([^/]+)\/seen$/);
+          if (seenMatch && req.method === 'POST') {
+            const sid = decodeURIComponent(seenMatch[1]);
+            broadcastMockGlobalEvent({ type: 'session_seen', session_id: sid });
+            return sendJson({ ok: true });
+          }
         }
 
         // Project sessions collection

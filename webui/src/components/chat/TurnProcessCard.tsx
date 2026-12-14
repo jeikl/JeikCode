@@ -22,6 +22,7 @@ import {
   classifyToolProcessCategory,
   latestActiveProcessItem,
   latestReasoningSingleLine,
+  shouldAutoOpenProcessGroup,
   type AssistantTurnSegment,
   type ProcessCategory,
   type ProcessGroupBlock,
@@ -313,7 +314,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   registerRef: (origIdx: number, el: HTMLElement | null) => void;
 }) {
   const { t, lang } = useSettings();
-  const autoOpenTrigger = group.summary.hasAttention || group.hasSearchHit;
+  const autoOpenTrigger = shouldAutoOpenProcessGroup(group);
   const [open, setOpen] = useState<boolean>(() => autoOpenTrigger);
   const bodyRef = useRef<HTMLDivElement>(null);
   const followBottomRef = useRef<boolean>(true);

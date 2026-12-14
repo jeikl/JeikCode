@@ -1406,8 +1406,15 @@ pub fn delete_catalog_session_in_project(project_bucket: &str, id: &str) -> anyh
 
 /// Delete a project's catalog directory under sessions root
 pub fn delete_catalog_project_in_project(project_bucket: &str) -> anyhow::Result<()> {
+    delete_catalog_project_in_root(&SessionManager::sessions_root(), project_bucket)
+}
+
+pub(crate) fn delete_catalog_project_in_root(
+    sessions_root: &std::path::Path,
+    project_bucket: &str,
+) -> anyhow::Result<()> {
     validate_project_bucket(project_bucket)?;
-    let bucket_dir = SessionManager::sessions_root().join(project_bucket);
+    let bucket_dir = sessions_root.join(project_bucket);
     if bucket_dir.exists() {
         std::fs::remove_dir_all(bucket_dir)?;
     }
@@ -1511,7 +1518,7 @@ fn append_catalog_presentation_in_root(
     Ok(count)
 }
 
-fn delete_catalog_session_in_root(
+pub(crate) fn delete_catalog_session_in_root(
     sessions_root: &std::path::Path,
     project_bucket: &str,
     id: &str,

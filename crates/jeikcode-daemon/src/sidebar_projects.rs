@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use axum::extract::Json;
 use axum::http::StatusCode;
@@ -42,6 +42,12 @@ struct SidebarFile {
     /// 独立置顶的会话表：key 为 session_id，value 为置顶时间戳（ms）。
     #[serde(default)]
     pinned_sessions: BTreeMap<String, u64>,
+    /// 未置顶项目的固定槽位索引：key 为 project_hash，value 为未置顶区索引（蓝色固定态）。
+    #[serde(default)]
+    locked_projects: BTreeMap<String, usize>,
+    /// 未置顶会话的固定槽位索引：key 为 session_id，value 为所属未置顶区索引（蓝色固定态）。
+    #[serde(default)]
+    locked_sessions: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -52,6 +58,10 @@ pub struct SidebarView {
     pub pinned_projects: BTreeMap<String, u64>,
     #[serde(default)]
     pub pinned_sessions: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub locked_projects: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub locked_sessions: BTreeMap<String, usize>,
 }
 
 fn state_path() -> PathBuf {
@@ -78,6 +88,29 @@ fn parse_pin_map(
                     v.as_u64()
                         .filter(|&ts| ts > 0)
                         .map(|ts| (trimmed.to_string(), ts))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_lock_map(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> BTreeMap<String, usize> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_object)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(k, v)| {
+                    let trimmed = k.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    v.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .map(|slot| (trimmed.to_string(), slot))
                 })
                 .collect()
         })
@@ -126,11 +159,15 @@ fn load_from_path(path: &Path) -> SidebarFile {
         .unwrap_or_default();
     let pinned_projects = parse_pin_map(obj, "pinned_projects");
     let pinned_sessions = parse_pin_map(obj, "pinned_sessions");
+    let locked_projects = parse_lock_map(obj, "locked_projects");
+    let locked_sessions = parse_lock_map(obj, "locked_sessions");
     SidebarFile {
         hidden,
         pinned,
         pinned_projects,
         pinned_sessions,
+        locked_projects,
+        locked_sessions,
     }
 }
 
@@ -151,21 +188,25 @@ fn save_to_path(path: &Path, state: &SidebarFile) {
     }
 }
 
-fn save(state: &SidebarFile) {
-    save_to_path(&state_path(), state);
-}
-
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn with_state<T>(mutate: impl FnOnce(&mut SidebarFile) -> T) -> T {
+pub(crate) fn sidebar_file_path() -> PathBuf {
+    state_path()
+}
+
+fn with_state_in_path<T>(path: &Path, mutate: impl FnOnce(&mut SidebarFile) -> T) -> T {
     let _guard = lock();
-    let mut state = load();
+    let mut state = load_from_path(path);
     let out = mutate(&mut state);
-    save(&state);
+    save_to_path(path, &state);
     out
+}
+
+fn with_state<T>(mutate: impl FnOnce(&mut SidebarFile) -> T) -> T {
+    with_state_in_path(&state_path(), mutate)
 }
 
 fn view_of(state: &SidebarFile) -> SidebarView {
@@ -174,6 +215,8 @@ fn view_of(state: &SidebarFile) -> SidebarView {
         pinned: state.pinned.clone(),
         pinned_projects: state.pinned_projects.clone(),
         pinned_sessions: state.pinned_sessions.clone(),
+        locked_projects: state.locked_projects.clone(),
+        locked_sessions: state.locked_sessions.clone(),
     }
 }
 
@@ -213,13 +256,40 @@ fn apply_pin_entry(map: &mut BTreeMap<String, u64>, key: &str, pinned: bool) -> 
     }
 }
 
-fn publish_view(view: &SidebarView) {
+pub(crate) fn publish_view(view: &SidebarView) {
     crate::publish_global(crate::GlobalWireEvent::SidebarProjects {
         hidden: view.hidden.clone(),
         pinned: view.pinned.clone(),
         pinned_projects: view.pinned_projects.clone(),
         pinned_sessions: view.pinned_sessions.clone(),
+        locked_projects: view.locked_projects.clone(),
+        locked_sessions: view.locked_sessions.clone(),
     });
+}
+
+fn in_flight_purges() -> &'static Mutex<BTreeSet<String>> {
+    static SET: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+pub(crate) struct PurgeFlightGuard {
+    hash: String,
+}
+
+impl Drop for PurgeFlightGuard {
+    fn drop(&mut self) {
+        let mut guard = in_flight_purges().lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.hash);
+    }
+}
+
+pub(crate) fn mark_project_purging(hash: &str) -> PurgeFlightGuard {
+    let trimmed = hash.trim().to_string();
+    if !trimmed.is_empty() {
+        let mut guard = in_flight_purges().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(trimmed.clone());
+    }
+    PurgeFlightGuard { hash: trimmed }
 }
 
 /// Canonical directory identity used for both the pin and the session bucket.
@@ -281,17 +351,23 @@ fn reveal_live_locked(state: &mut SidebarFile) -> bool {
             live_hashes.insert(hash_path(&binding.working_dir));
         }
     }
+    let purging = in_flight_purges()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let before = state.hidden.len();
-    state.hidden.retain(|hash| !live_hashes.contains(hash));
+    state
+        .hidden
+        .retain(|hash| purging.contains(hash) || !live_hashes.contains(hash));
     state.hidden.len() != before
 }
 
-pub fn snapshot() -> SidebarView {
+fn snapshot_in(path: &Path) -> SidebarView {
     let _guard = lock();
-    let mut state = load();
+    let mut state = load_from_path(path);
     let changed = reveal_live_locked(&mut state);
     if changed {
-        save(&state);
+        save_to_path(path, &state);
     }
     let view = view_of(&state);
     drop(_guard);
@@ -301,12 +377,16 @@ pub fn snapshot() -> SidebarView {
     view
 }
 
-pub fn hide_hash(hash: &str) -> SidebarView {
+pub fn snapshot() -> SidebarView {
+    snapshot_in(&state_path())
+}
+
+fn hide_hash_in(path: &Path, hash: &str) -> SidebarView {
     let hash = hash.trim().to_string();
     if !hash.is_empty() {
         crate::git_adapter::disable_binding_for_project(&hash);
     }
-    with_state(|state| {
+    with_state_in_path(path, |state| {
         if !hash.is_empty() {
             state.hidden.insert(hash);
         }
@@ -314,12 +394,16 @@ pub fn hide_hash(hash: &str) -> SidebarView {
     })
 }
 
-pub fn reveal_hash(hash: &str) -> SidebarView {
+pub fn hide_hash(hash: &str) -> SidebarView {
+    hide_hash_in(&state_path(), hash)
+}
+
+fn reveal_hash_in(path: &Path, hash: &str) -> SidebarView {
     let hash = hash.trim().to_string();
     if !hash.is_empty() {
         crate::git_adapter::restore_binding_for_project(&hash);
     }
-    with_state(|state| {
+    with_state_in_path(path, |state| {
         if !hash.is_empty() {
             state.hidden.remove(&hash);
         }
@@ -327,28 +411,155 @@ pub fn reveal_hash(hash: &str) -> SidebarView {
     })
 }
 
-pub fn pin_project_hash(hash: &str, pinned: bool) -> SidebarView {
-    with_state(|state| {
+pub fn reveal_hash(hash: &str) -> SidebarView {
+    reveal_hash_in(&state_path(), hash)
+}
+
+fn pin_project_hash_in(path: &Path, hash: &str, pinned: bool) -> SidebarView {
+    with_state_in_path(path, |state| {
         apply_pin_entry(&mut state.pinned_projects, hash, pinned);
+        if pinned {
+            state.locked_projects.remove(hash.trim());
+        }
+        view_of(state)
+    })
+}
+
+fn pin_session_id_in(path: &Path, session_id: &str, pinned: bool) -> SidebarView {
+    with_state_in_path(path, |state| {
+        apply_pin_entry(&mut state.pinned_sessions, session_id, pinned);
+        if pinned {
+            state.locked_sessions.remove(session_id.trim());
+        }
         view_of(state)
     })
 }
 
 pub fn pin_session_id(session_id: &str, pinned: bool) -> SidebarView {
-    with_state(|state| {
-        apply_pin_entry(&mut state.pinned_sessions, session_id, pinned);
+    pin_session_id_in(&state_path(), session_id, pinned)
+}
+
+fn reorder_pins_in_state(
+    state: &mut SidebarFile,
+    pinned_projects: Option<&BTreeMap<String, u64>>,
+    pinned_sessions: Option<&BTreeMap<String, u64>>,
+) {
+    if let Some(proj_map) = pinned_projects {
+        for (raw_key, &ts) in proj_map {
+            let key = raw_key.trim();
+            if !key.is_empty() && ts > 0 && state.pinned_projects.contains_key(key) {
+                state.pinned_projects.insert(key.to_string(), ts);
+            }
+        }
+    }
+    if let Some(sess_map) = pinned_sessions {
+        for (raw_key, &ts) in sess_map {
+            let key = raw_key.trim();
+            if !key.is_empty() && ts > 0 && state.pinned_sessions.contains_key(key) {
+                state.pinned_sessions.insert(key.to_string(), ts);
+            }
+        }
+    }
+}
+
+fn reorder_pins_in(
+    path: &Path,
+    pinned_projects: Option<BTreeMap<String, u64>>,
+    pinned_sessions: Option<BTreeMap<String, u64>>,
+) -> SidebarView {
+    with_state_in_path(path, |state| {
+        reorder_pins_in_state(state, pinned_projects.as_ref(), pinned_sessions.as_ref());
         view_of(state)
     })
 }
 
-/// 删除会话时同步清理其独立的置顶标记，避免 sidebar-projects.json 残留孤儿记录。
+fn update_lock_slots_in_state(
+    state: &mut SidebarFile,
+    locked_projects: Option<&BTreeMap<String, usize>>,
+    locked_sessions: Option<&BTreeMap<String, usize>>,
+) {
+    if let Some(proj_map) = locked_projects {
+        state.locked_projects = proj_map
+            .iter()
+            .filter_map(|(raw_key, &slot)| {
+                let key = raw_key.trim();
+                (!key.is_empty() && !state.pinned_projects.contains_key(key))
+                    .then(|| (key.to_string(), slot))
+            })
+            .collect();
+    }
+    if let Some(sess_map) = locked_sessions {
+        state.locked_sessions = sess_map
+            .iter()
+            .filter_map(|(raw_key, &slot)| {
+                let key = raw_key.trim();
+                (!key.is_empty() && !state.pinned_sessions.contains_key(key))
+                    .then(|| (key.to_string(), slot))
+            })
+            .collect();
+    }
+}
+
+fn update_lock_slots_in(
+    path: &Path,
+    locked_projects: Option<BTreeMap<String, usize>>,
+    locked_sessions: Option<BTreeMap<String, usize>>,
+) -> SidebarView {
+    with_state_in_path(path, |state| {
+        update_lock_slots_in_state(state, locked_projects.as_ref(), locked_sessions.as_ref());
+        view_of(state)
+    })
+}
+
+fn purge_project_state_in_file(
+    state: &mut SidebarFile,
+    hash: &str,
+    session_ids: &[String],
+) -> bool {
+    let trimmed = hash.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    state.hidden.insert(trimmed.to_string());
+    state.pinned.retain(|p| p.hash != trimmed);
+    state.pinned_projects.remove(trimmed);
+    state.locked_projects.remove(trimmed);
+    for sid in session_ids {
+        let s = sid.trim();
+        if !s.is_empty() {
+            state.pinned_sessions.remove(s);
+            state.locked_sessions.remove(s);
+        }
+    }
+    true
+}
+
+pub(crate) fn purge_project_state_in(
+    path: &Path,
+    hash: &str,
+    session_ids: &[String],
+) -> SidebarView {
+    let trimmed = hash.trim().to_string();
+    if !trimmed.is_empty() {
+        crate::git_adapter::disable_binding_for_project(&trimmed);
+    }
+    let sessions = session_ids.to_vec();
+    with_state_in_path(path, |state| {
+        purge_project_state_in_file(state, &trimmed, &sessions);
+        view_of(state)
+    })
+}
+
+/// 删除会话时同步清理其独立的置顶与固定槽位标记，避免 sidebar-projects.json 残留孤儿记录。
 pub fn remove_pinned_session(session_id: &str) {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return;
     }
     let view = with_state(|state| {
-        if state.pinned_sessions.remove(trimmed).is_some() {
+        let removed_pin = state.pinned_sessions.remove(trimmed).is_some();
+        let removed_lock = state.locked_sessions.remove(trimmed).is_some();
+        if removed_pin || removed_lock {
             Some(view_of(state))
         } else {
             None
@@ -380,9 +591,9 @@ pub fn show_path(raw: &str) -> Result<PinnedProject, String> {
     Ok(with_state(|state| pin_dir(state, &dir)))
 }
 
-fn show_path_with_view(raw: &str) -> Result<(PinnedProject, SidebarView), String> {
+fn show_path_with_view_in(path: &Path, raw: &str) -> Result<(PinnedProject, SidebarView), String> {
     let dir = prepare_project_dir(raw)?;
-    Ok(with_state(|state| {
+    Ok(with_state_in_path(path, |state| {
         let pinned = pin_dir(state, &dir);
         let view = view_of(state);
         (pinned, view)
@@ -390,7 +601,8 @@ fn show_path_with_view(raw: &str) -> Result<(PinnedProject, SidebarView), String
 }
 
 pub async fn get_sidebar_projects() -> impl IntoResponse {
-    let view = tokio::task::spawn_blocking(snapshot)
+    let path = state_path();
+    let view = tokio::task::spawn_blocking(move || snapshot_in(&path))
         .await
         .unwrap_or_default();
     Json(view)
@@ -402,7 +614,8 @@ pub struct HideBody {
 }
 
 pub async fn hide_sidebar_project(Json(body): Json<HideBody>) -> impl IntoResponse {
-    let view = tokio::task::spawn_blocking(move || hide_hash(&body.hash))
+    let path = state_path();
+    let view = tokio::task::spawn_blocking(move || hide_hash_in(&path, &body.hash))
         .await
         .unwrap_or_default();
     publish_view(&view);
@@ -415,7 +628,8 @@ pub struct ShowBody {
 }
 
 pub async fn show_sidebar_project(Json(body): Json<ShowBody>) -> impl IntoResponse {
-    match tokio::task::spawn_blocking(move || show_path_with_view(&body.path)).await {
+    let path = state_path();
+    match tokio::task::spawn_blocking(move || show_path_with_view_in(&path, &body.path)).await {
         Ok(Ok((pinned, view))) => {
             publish_view(&view);
             Json(pinned).into_response()
@@ -433,7 +647,8 @@ pub struct RevealBody {
 }
 
 pub async fn reveal_sidebar_project(Json(body): Json<RevealBody>) -> impl IntoResponse {
-    let view = tokio::task::spawn_blocking(move || reveal_hash(&body.hash))
+    let path = state_path();
+    let view = tokio::task::spawn_blocking(move || reveal_hash_in(&path, &body.hash))
         .await
         .unwrap_or_default();
     publish_view(&view);
@@ -450,9 +665,11 @@ pub async fn pin_sidebar_project(Json(body): Json<PinProjectBody>) -> impl IntoR
     if body.hash.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "project hash is required").into_response();
     }
-    let view = tokio::task::spawn_blocking(move || pin_project_hash(&body.hash, body.pinned))
-        .await
-        .unwrap_or_default();
+    let path = state_path();
+    let view =
+        tokio::task::spawn_blocking(move || pin_project_hash_in(&path, &body.hash, body.pinned))
+            .await
+            .unwrap_or_default();
     publish_view(&view);
     Json(view).into_response()
 }
@@ -467,9 +684,50 @@ pub async fn pin_sidebar_session(Json(body): Json<PinSessionBody>) -> impl IntoR
     if body.session_id.trim().is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "session_id is required").into_response();
     }
-    let view = tokio::task::spawn_blocking(move || pin_session_id(&body.session_id, body.pinned))
-        .await
-        .unwrap_or_default();
+    let path = state_path();
+    let view = tokio::task::spawn_blocking(move || {
+        pin_session_id_in(&path, &body.session_id, body.pinned)
+    })
+    .await
+    .unwrap_or_default();
+    publish_view(&view);
+    Json(view).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct ReorderPinsBody {
+    #[serde(default)]
+    pub pinned_projects: Option<BTreeMap<String, u64>>,
+    #[serde(default)]
+    pub pinned_sessions: Option<BTreeMap<String, u64>>,
+}
+
+pub async fn reorder_sidebar_pins(Json(body): Json<ReorderPinsBody>) -> impl IntoResponse {
+    let path = state_path();
+    let view = tokio::task::spawn_blocking(move || {
+        reorder_pins_in(&path, body.pinned_projects, body.pinned_sessions)
+    })
+    .await
+    .unwrap_or_default();
+    publish_view(&view);
+    Json(view).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct LockSlotsBody {
+    #[serde(default)]
+    pub locked_projects: Option<BTreeMap<String, usize>>,
+    #[serde(default)]
+    pub locked_sessions: Option<BTreeMap<String, usize>>,
+}
+
+pub async fn update_sidebar_lock_slots(Json(body): Json<LockSlotsBody>) -> impl IntoResponse {
+    let path = state_path();
+    let view = tokio::task::spawn_blocking(move || {
+        update_lock_slots_in(&path, body.locked_projects, body.locked_sessions)
+    })
+    .await
+    .unwrap_or_default();
     publish_view(&view);
     Json(view).into_response()
 }
@@ -565,5 +823,48 @@ mod tests {
         assert_eq!(loaded.pinned_projects.len(), 1);
         assert_eq!(loaded.pinned_projects.get("proj-ok"), Some(&12345));
         assert_eq!(loaded.pinned_sessions.get("sess-ok"), Some(&67890));
+    }
+
+    #[test]
+    fn reorder_pins_and_lock_slots_and_purge_project_state() {
+        let mut state = SidebarFile::default();
+        assert!(apply_pin_entry(&mut state.pinned_projects, "proj-a", true));
+        assert!(apply_pin_entry(&mut state.pinned_projects, "proj-b", true));
+        assert!(apply_pin_entry(&mut state.pinned_sessions, "sess-1", true));
+        assert!(apply_pin_entry(&mut state.pinned_sessions, "sess-2", true));
+
+        let mut next_proj_pins = BTreeMap::new();
+        next_proj_pins.insert("proj-a".to_string(), 9000);
+        next_proj_pins.insert("proj-b".to_string(), 8000);
+        next_proj_pins.insert("unpinned-proj".to_string(), 99999);
+        let mut next_sess_pins = BTreeMap::new();
+        next_sess_pins.insert("sess-1".to_string(), 7500);
+        next_sess_pins.insert("sess-2".to_string(), 7400);
+        reorder_pins_in_state(&mut state, Some(&next_proj_pins), Some(&next_sess_pins));
+        assert_eq!(state.pinned_projects.get("proj-a"), Some(&9000));
+        assert!(!state.pinned_projects.contains_key("unpinned-proj"));
+        assert_eq!(state.pinned_sessions.get("sess-1"), Some(&7500));
+
+        let mut proj_locks = BTreeMap::new();
+        proj_locks.insert("proj-c".to_string(), 0);
+        proj_locks.insert("proj-a".to_string(), 1); // already pinned -> ignored
+        let mut sess_locks = BTreeMap::new();
+        sess_locks.insert("sess-3".to_string(), 2);
+        update_lock_slots_in_state(&mut state, Some(&proj_locks), Some(&sess_locks));
+        assert_eq!(state.locked_projects.get("proj-c"), Some(&0));
+        assert!(!state.locked_projects.contains_key("proj-a"));
+        assert_eq!(state.locked_sessions.get("sess-3"), Some(&2));
+
+        purge_project_state_in_file(
+            &mut state,
+            "proj-a",
+            &["sess-1".to_string(), "sess-3".to_string()],
+        );
+        assert!(state.hidden.contains("proj-a"));
+        assert!(!state.pinned_projects.contains_key("proj-a"));
+        assert!(!state.pinned_sessions.contains_key("sess-1"));
+        assert!(!state.locked_sessions.contains_key("sess-3"));
+        assert_eq!(state.pinned_sessions.get("sess-2"), Some(&7400));
+        assert_eq!(state.locked_projects.get("proj-c"), Some(&0));
     }
 }

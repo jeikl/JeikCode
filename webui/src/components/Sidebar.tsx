@@ -5,7 +5,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
-import { listSessions, listProjectSessions, searchSessions, getCapabilities, toggleCapability, getConfig, getDesktopSettings, getMcpStatus, postMcpReload, postLiveMcpTrust, getSession, getBootstrap, invalidateBootstrapCache, getProjects, getSidebarProjects, hideSidebarProject, showSidebarProject, revealSidebarProject, pinSidebarProject, pinSidebarSession, resolveSession, getActiveChatSessions, getHealth, pickDirectoryWithFallback, revealInFileExplorer, listSchedules, CapabilityItem, CapScope, McpStatusInfo, SessionMetaWithProject, ProjectInfo, SidebarProjects } from '../api';
+import { listSessions, listProjectSessions, searchSessionsDeep, getCapabilities, toggleCapability, getConfig, getDesktopSettings, getMcpStatus, postMcpReload, postLiveMcpTrust, getSession, getBootstrap, invalidateBootstrapCache, getProjects, getSidebarProjects, hideSidebarProject, purgeSidebarProject, showSidebarProject, revealSidebarProject, pinSidebarProject, pinSidebarSession, reorderSidebarPins, updateSidebarLockedSlots, resolveSession, getActiveChatSessions, getHealth, pickDirectoryWithFallback, revealInFileExplorer, listSchedules, CapabilityItem, CapScope, McpStatusInfo, SessionMetaWithProject, SessionSearchHit, SearchContentMatch, SearchContentPartKind, ProjectInfo, SidebarProjects } from '../api';
 import { mergeSessionRow, onGlobalEvent, removeSessionRows } from '../lib/globalEvents';
 import { deleteSessionCache } from '../lib/sessionCache';
 import { bakedAppVersion, formatAppVersionLabel, normalizeAppVersion } from '../lib/appVersion';
@@ -14,14 +14,30 @@ import { MsgKey, Lang, languageOptions } from '../i18n';
 import { RenameDialog, DeleteDialog } from './SessionDialogs';
 import { ConfirmDialog } from './ConfirmDialog';
 import { GitWebhookDialog } from './GitWebhookDialog';
+import { DateTimePickerField } from './DateTimePickerField';
+import {
+  SearchStatusFilter,
+  SearchTimeField,
+  SearchFilterState,
+  countActiveSearchFilters,
+  formatDateTimeParts,
+  getSessionFilterTimestampMs,
+  hasActiveSearchFilters,
+  matchesSearchFilters,
+  parseFlexibleDateTime,
+} from '../lib/searchFilter';
 import { ScheduleDialog } from './ScheduleDialog';
 import { showToast } from './Toast';
 import { CwdPicker } from './CwdPicker';
 import { foldProjectSessions, mergeOptimisticSession, mergeOptimisticSessions, mergeProjectSessions, sessionIdRange, uniqueSessionsById } from '../lib/sessionList';
 import {
+  loadLockedProjectSlots,
+  loadLockedSessionSlots,
   loadSidebarMemory,
   loadSidebarSnapshot,
   saveExpandedProjects,
+  saveLockedProjectSlots,
+  saveLockedSessionSlots,
   saveManuallyCollapsedProjects,
   saveSidebarSnapshot,
   type SidebarMemory,
@@ -42,12 +58,19 @@ import { getPageZoom } from '../lib/pageZoom';
 import { anchoredMenuCoords, menuPointFromEvent, type AnchoredMenuPos } from '../lib/menuPosition';
 import { shouldDismissPopoverOnScroll } from '../lib/scrollDismiss';
 import { ForkSessionPopover, executeForkSession } from './chat/ForkSessionPopover';
+import { highlightText } from './chat/highlight';
+import type { PendingChatSearchJump } from '../lib/canvasSearch';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
+  applyLockedSlotOrder,
   computeVisibleProjectActions,
   computeVisibleSessionActions,
+  lockUnpinnedSlotInPlace,
+  reorderPinnedTimestampMap,
+  reorderUnpinnedWithSlotLock,
   sortProjectsWithPins,
   sortSessionsWithPins,
+  type DropPosition,
   type ProjectOuterAction,
   type SessionOuterAction,
 } from '../lib/sidebarActions';
@@ -66,7 +89,7 @@ interface SidebarProps {
   /** 当前会话所属项目桶。刷新恢复时它可能先于会话列表就绪，
    *  用它立即展开正确的项目分组，避免空闲会话的分组一直保持折叠。 */
   activeProjectHash?: string;
-  onSelect: (session: SessionMetaWithProject) => void;
+  onSelect: (session: SessionMetaWithProject, searchJump?: Omit<PendingChatSearchJump, 'seq'>) => void;
   onNew: (targetDir?: string, projectHash?: string) => void;
   /** Open a specific settings dialog (theme / language / model). */
   onOpenSettings: (section: SettingsSection) => void;
@@ -97,6 +120,8 @@ interface SidebarProps {
   onSessionRenamed?: (id: string, name: string) => void;
   /** Called after a session is deleted. */
   onSessionDeleted?: (id: string) => void;
+  /** Called immediately when a project purge clears all sessions in that project. */
+  onProjectPurged?: (projectHash: string, deletedSessionIds: string[]) => void;
   /** Pick a skill from the sidebar Skills menu → insert `/name ` into the chat input. */
   onPickSkill?: (name: string) => void;
   /** Open the working-directory picker (to switch to / start a project in any dir). */
@@ -236,11 +261,11 @@ function FolderIcon() {
   );
 }
 
-function PlusIcon() {
+function PlusIcon({ size = 16 }: { size?: number }) {
   return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <line x1="8" y1="3" x2="8" y2="13" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-      <line x1="3" y1="8" x2="13" y2="8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <line x1="8" y1="3" x2="8" y2="13" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+      <line x1="3" y1="8" x2="13" y2="8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
     </svg>
   );
 }
@@ -279,6 +304,20 @@ function KebabIcon() {
       <circle cx="8" cy="3" r="1.4" />
       <circle cx="8" cy="8" r="1.4" />
       <circle cx="8" cy="13" r="1.4" />
+    </svg>
+  );
+}
+
+/** 自由拖拽手柄图标（对齐 PromptsSettingsPane 的竖向 6 点拖拽把手）。 */
+function GripGlyph() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <circle cx="5.5" cy="3.5" r="1.2" />
+      <circle cx="10.5" cy="3.5" r="1.2" />
+      <circle cx="5.5" cy="8" r="1.2" />
+      <circle cx="10.5" cy="8" r="1.2" />
+      <circle cx="5.5" cy="12.5" r="1.2" />
+      <circle cx="10.5" cy="12.5" r="1.2" />
     </svg>
   );
 }
@@ -519,6 +558,20 @@ function SearchIcon() {
   );
 }
 
+/** Funnel filter glyph for search filter drawer toggle. */
+function FilterIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path
+        d="M2.2 3.2H13.8L9.5 8.1V12.2L6.5 13.6V8.1L2.2 3.2Z"
+        stroke="currentColor"
+        stroke-width="1.25"
+        stroke-linejoin="round"
+      />
+    </svg>
+  );
+}
+
 /** Gear / settings glyph. */
 function GearIcon() {
   return (
@@ -640,6 +693,7 @@ export function Sidebar({
   projectHash,
   onSessionRenamed,
   onSessionDeleted,
+  onProjectPurged,
   onPickSkill,
   onOpenCwd,
   onSwitchProject,
@@ -763,6 +817,140 @@ export function Sidebar({
   const [pinnedSessionsMap, setPinnedSessionsMap] = useState<Record<string, number>>(
     () => initialSidebarSnapshot?.pinnedSessionsMap ?? {},
   );
+  // 自由拖拽排序后的槽位锁定表：存在映射即表示该条目已手动移动锁定，手柄变蓝；双击解锁后移除即回到自然 MRU 位置。
+  const [lockedProjectSlots, setLockedProjectSlots] = useState<Record<string, number>>(
+    () => loadLockedProjectSlots(),
+  );
+  const [lockedSessionSlots, setLockedSessionSlots] = useState<Record<string, number>>(
+    () => loadLockedSessionSlots(),
+  );
+  const lockedProjectSlotsRef = useRef(lockedProjectSlots);
+  lockedProjectSlotsRef.current = lockedProjectSlots;
+  const lockedSessionSlotsRef = useRef(lockedSessionSlots);
+  lockedSessionSlotsRef.current = lockedSessionSlots;
+  const pendingLockProjectsInFlightRef = useRef(0);
+  const pendingLockSessionsInFlightRef = useRef(0);
+  const applyLockedProjectsUpdate = useCallback(
+    (updater: (prev: Record<string, number>) => Record<string, number>) => {
+      const prev = lockedProjectSlotsRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      lockedProjectSlotsRef.current = next;
+      setLockedProjectSlots(next);
+      pendingLockProjectsInFlightRef.current += 1;
+      void updateSidebarLockedSlots({ locked_projects: next })
+        .catch(() => {})
+        .finally(() => {
+          pendingLockProjectsInFlightRef.current = Math.max(
+            0,
+            pendingLockProjectsInFlightRef.current - 1,
+          );
+        });
+    },
+    [],
+  );
+  const applyLockedSessionsUpdate = useCallback(
+    (updater: (prev: Record<string, number>) => Record<string, number>) => {
+      const prev = lockedSessionSlotsRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      lockedSessionSlotsRef.current = next;
+      setLockedSessionSlots(next);
+      pendingLockSessionsInFlightRef.current += 1;
+      void updateSidebarLockedSlots({ locked_sessions: next })
+        .catch(() => {})
+        .finally(() => {
+          pendingLockSessionsInFlightRef.current = Math.max(
+            0,
+            pendingLockSessionsInFlightRef.current - 1,
+          );
+        });
+    },
+    [],
+  );
+  type SidebarDragPayload =
+    | { kind: 'project'; id: string; zone: 'pinned' | 'unpinned' }
+    | { kind: 'session'; id: string; scopeKey: string; zone: 'pinned' | 'unpinned' };
+  const [sidebarDrag, setSidebarDrag] = useState<SidebarDragPayload | null>(null);
+  const sidebarDragRef = useRef<SidebarDragPayload | null>(null);
+  const [sidebarDropTarget, setSidebarDropTarget] = useState<{
+    kind: 'project' | 'session';
+    scopeKey?: string;
+    zone: 'pinned' | 'unpinned';
+    id: string;
+    position: DropPosition;
+  } | null>(null);
+  useEffect(() => {
+    saveLockedProjectSlots(lockedProjectSlots);
+  }, [lockedProjectSlots]);
+  useEffect(() => {
+    saveLockedSessionSlots(lockedSessionSlots);
+  }, [lockedSessionSlots]);
+  const justDraggedAtRef = useRef<number>(0);
+  const pendingClickLockRef = useRef<string | null>(null);
+
+  const handleSlotHandleClick = (
+    e: MouseEvent,
+    opts: {
+      id: string;
+      isLocked: boolean;
+      unpinnedIds: string[];
+      setLockedSlots: (updater: (prev: Record<string, number>) => Record<string, number>) => void;
+    },
+  ) => {
+    e.stopPropagation();
+    if (Date.now() - justDraggedAtRef.current < 250) return;
+    if (e.detail >= 2) return;
+    if (opts.isLocked) return;
+    if (!opts.unpinnedIds.includes(opts.id)) return;
+    pendingClickLockRef.current = opts.id;
+    opts.setLockedSlots((prev) => {
+      const { nextLockedSlots, lockedNow } = lockUnpinnedSlotInPlace(
+        opts.unpinnedIds,
+        prev,
+        opts.id,
+      );
+      return lockedNow ? nextLockedSlots : prev;
+    });
+    showToast(t('sidebar.slotLockedToast'), 'info', {
+      replaceKey: 'sidebar-order',
+    });
+  };
+
+  const handleSlotHandleDblClick = (
+    e: MouseEvent,
+    opts: {
+      id: string;
+      isLocked: boolean;
+      setLockedSlots: (updater: (prev: Record<string, number>) => Record<string, number>) => void;
+    },
+  ) => {
+    e.stopPropagation();
+    const hadPendingClickLock = pendingClickLockRef.current === opts.id;
+    pendingClickLockRef.current = null;
+    if (!opts.isLocked && !hadPendingClickLock) return;
+    opts.setLockedSlots((prev) => {
+      if (!(opts.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[opts.id];
+      return next;
+    });
+    showToast(t('sidebar.slotUnlockedToast'), 'info', {
+      replaceKey: 'sidebar-order',
+    });
+  };
+
+  const handlePinBadgeClick = (e: MouseEvent) => {
+    e.stopPropagation();
+  };
+
+  const handlePinBadgeDblClick = (e: MouseEvent, onUnpin: () => Promise<void>) => {
+    e.stopPropagation();
+    showToast(t('sidebar.unpinnedToast'), 'info', {
+      replaceKey: 'sidebar-order',
+    });
+    void onUnpin();
+  };
   const pendingPinProjectsRef = useRef<Map<string, boolean>>(new Map());
   const pendingPinSessionsRef = useRef<Map<string, boolean>>(new Map());
   const [copiedFlashKey, setCopiedFlashKey] = useState<string | null>(null);
@@ -915,14 +1103,31 @@ export function Sidebar({
   // family as the rename/delete dialogs), closes on backdrop click / Escape.
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  // Cross-project search results (the sidebar list itself is per-project, so the
-  // search modal hits the dedicated all-projects endpoint instead of filtering
-  // the loaded list — which would only ever see the current project).
-  const [searchResults, setSearchResults] = useState<SessionMetaWithProject[]>([]);
+  // Cross-project search results (deep title + content part penetration across ALL projects).
+  const [searchResults, setSearchResults] = useState<SessionSearchHit[]>([]);
   const [searchBusy, setSearchBusy] = useState(false);
+  const [modalAllProjects, setModalAllProjects] = useState<ProjectInfo[]>([]);
+  const [modalProjectSessions, setModalProjectSessions] = useState<Record<string, SessionMetaWithProject[]>>({});
+  const [modalCatalogLoading, setModalCatalogLoading] = useState(false);
+  const [searchCollapsedProjects, setSearchCollapsedProjects] = useState<Set<string>>(() => new Set());
+  const [searchCollapsedSchedules, setSearchCollapsedSchedules] = useState<Set<string>>(() => new Set());
+  const [expandedSearchHitSessions, setExpandedSearchHitSessions] = useState<Set<string>>(() => new Set());
+  const [searchFilterOpen, setSearchFilterOpen] = useState(true);
+  const [searchStatusFilter, setSearchStatusFilter] = useState<SearchStatusFilter>('all');
+  const [searchTimeField, setSearchTimeField] = useState<SearchTimeField>('last_active');
+  const [searchStartText, setSearchStartText] = useState('');
+  const [searchEndText, setSearchEndText] = useState('');
+  const [openDatePickerEdge, setOpenDatePickerEdge] = useState<'start' | 'end' | null>(null);
+  const [searchServerSynced, setSearchServerSynced] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  // 遮罩空白处点击关闭：仅在「按下」与「松开」都落在遮罩本身时生效，避免拖拽划词误关。
-  const searchBackdropDismiss = useBackdropDismiss(() => setSearchOpen(false));
+  // 遮罩空白处点击关闭：若时间选择器弹层正在展开，先关闭时间弹层；避免拖拽划词误关弹窗。
+  const searchBackdropDismiss = useBackdropDismiss(() => {
+    if (openDatePickerEdge !== null) {
+      setOpenDatePickerEdge(null);
+      return;
+    }
+    setSearchOpen(false);
+  });
   const [renameTarget, setRenameTarget] = useState<SessionMetaWithProject | null>(null);
   const [forkTarget, setForkTarget] = useState<{
     session: SessionMetaWithProject;
@@ -1027,6 +1232,21 @@ export function Sidebar({
       }
     }
     setPinnedSessionsMap(nextPinnedSessions);
+
+    if (
+      view.locked_projects !== undefined &&
+      pendingLockProjectsInFlightRef.current === 0
+    ) {
+      lockedProjectSlotsRef.current = view.locked_projects;
+      setLockedProjectSlots(view.locked_projects);
+    }
+    if (
+      view.locked_sessions !== undefined &&
+      pendingLockSessionsInFlightRef.current === 0
+    ) {
+      lockedSessionSlotsRef.current = view.locked_sessions;
+      setLockedSessionSlots(view.locked_sessions);
+    }
   }, []);
 
   const loadSidebar = useCallback(() => {
@@ -1242,6 +1462,68 @@ export function Sidebar({
         );
         // 缓存必须同步失效，否则幽灵会话会在下一次读取时复活。
         void deleteSessionCache(event.project_hash, event.session_id);
+        setLockedSessionSlots((prev) => {
+          if (!(event.session_id in prev)) return prev;
+          const next = { ...prev };
+          delete next[event.session_id];
+          return next;
+        });
+        return;
+      }
+      if (event.type === 'project_purged') {
+        const removedIds = new Set(event.deleted_session_ids || []);
+        setLockedProjectSlots((prev) => {
+          if (!(event.project_hash in prev)) return prev;
+          const next = { ...prev };
+          delete next[event.project_hash];
+          return next;
+        });
+        setLockedSessionSlots((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const sid of removedIds) {
+            if (sid in next) {
+              delete next[sid];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        setHiddenProjectHashes((prev) => {
+          const next = new Set(prev);
+          next.add(event.project_hash);
+          return next;
+        });
+        setSessions((cur) => removeSessionRows(cur, removedIds));
+        setProjectSessionsMap((prev) => {
+          if (!prev[event.project_hash]) return prev;
+          const next = { ...prev };
+          next[event.project_hash] = [];
+          return next;
+        });
+        setModalProjectSessions((prev) => {
+          if (!prev[event.project_hash]) return prev;
+          const next = { ...prev };
+          next[event.project_hash] = [];
+          return next;
+        });
+        setProjects((prev) =>
+          prev.map((proj) =>
+            proj.hash === event.project_hash ? { ...proj, session_count: 0 } : proj,
+          ),
+        );
+        setSelectedIds((cur) => {
+          const next = new Set(cur);
+          let changed = false;
+          for (const sid of removedIds) {
+            if (next.delete(sid)) changed = true;
+          }
+          return changed ? next : cur;
+        });
+        setActiveIds((cur) => cur.filter((id) => !removedIds.has(id)));
+        for (const sid of removedIds) {
+          void deleteSessionCache(event.project_hash, sid);
+        }
         return;
       }
       if (event.type === 'runtime_activity') {
@@ -1268,6 +1550,8 @@ export function Sidebar({
           pinned: event.pinned ?? [],
           pinned_projects: event.pinned_projects ?? {},
           pinned_sessions: event.pinned_sessions ?? {},
+          ...(event.locked_projects !== undefined ? { locked_projects: event.locked_projects } : {}),
+          ...(event.locked_sessions !== undefined ? { locked_sessions: event.locked_sessions } : {}),
         });
       }
     });
@@ -1815,6 +2099,14 @@ export function Sidebar({
 
   async function handleToggleProjectPin(project: ProjectInfo) {
     const nextPinned = !pinnedProjectsMap[project.hash];
+    if (nextPinned) {
+      setLockedProjectSlots((prev) => {
+        if (!(project.hash in prev)) return prev;
+        const next = { ...prev };
+        delete next[project.hash];
+        return next;
+      });
+    }
     pendingPinProjectsRef.current.set(project.hash, nextPinned);
     setPinnedProjectsMap((prev) => {
       const next = { ...prev };
@@ -1835,6 +2127,14 @@ export function Sidebar({
   async function handleToggleSessionPin(session: SessionMetaWithProject) {
     if (session.id.startsWith('optimistic-')) return;
     const nextPinned = !pinnedSessionsMap[session.id];
+    if (nextPinned) {
+      setLockedSessionSlots((prev) => {
+        if (!(session.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[session.id];
+        return next;
+      });
+    }
     pendingPinSessionsRef.current.set(session.id, nextPinned);
     setPinnedSessionsMap((prev) => {
       const next = { ...prev };
@@ -2124,6 +2424,17 @@ export function Sidebar({
       const next = new Set(current);
       for (const id of ids) next.delete(id);
       return next;
+    });
+    setLockedSessionSlots((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of ids) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
     });
     for (const id of ids) onSessionDeleted?.(id);
   }
@@ -2644,53 +2955,121 @@ export function Sidebar({
   useEffect(() => {
     if (!searchOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSearchOpen(false);
+      if (e.key === 'Escape') {
+        if (openDatePickerEdge !== null) {
+          setOpenDatePickerEdge(null);
+          return;
+        }
+        setSearchOpen(false);
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [searchOpen]);
+  }, [searchOpen, openDatePickerEdge]);
 
   // Focus the input on open; reset query/results on close so a reopen starts
   // fresh instead of flashing the previous search's stale results.
+  // 打开搜索弹窗时，并行补全全部项目及其全量会话（含定时任务），保证跨所有项目层级展示。
   useEffect(() => {
-    if (searchOpen) {
-      searchInputRef.current?.focus();
-    } else {
+    if (!searchOpen) {
       setSearchQuery('');
       setSearchResults([]);
       setSearchBusy(false);
+      setSearchServerSynced(false);
+      setSearchCollapsedProjects(new Set());
+      setSearchCollapsedSchedules(new Set());
+      setExpandedSearchHitSessions(new Set());
+      setSearchFilterOpen(true);
+      setSearchStatusFilter('all');
+      setSearchTimeField('last_active');
+      setSearchStartText('');
+      setSearchEndText('');
+      setOpenDatePickerEdge(null);
+      return;
     }
+    searchInputRef.current?.focus();
+    let cancelled = false;
+    setModalCatalogLoading(true);
+    void (async () => {
+      try {
+        const fetchedProjects = await getProjects().catch(() => []);
+        if (cancelled) return;
+        const byHash = new Map<string, ProjectInfo>();
+        for (const p of fetchedProjects) byHash.set(p.hash, p);
+        for (const p of projects) if (!byHash.has(p.hash)) byHash.set(p.hash, p);
+        for (const p of pinnedProjects) if (!byHash.has(p.hash)) byHash.set(p.hash, p);
+        const allP = Array.from(byHash.values());
+        setModalAllProjects(allP);
+
+        const entries = await Promise.allSettled(
+          allP.map(async (p) => [p.hash, await listProjectSessions(p.hash)] as const),
+        );
+        if (cancelled) return;
+        const map: Record<string, SessionMetaWithProject[]> = {};
+        for (const r of entries) {
+          if (r.status === 'fulfilled') {
+            map[r.value[0]] = r.value[1];
+          }
+        }
+        setModalProjectSessions(map);
+      } finally {
+        if (!cancelled) setModalCatalogLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [searchOpen]);
 
-  // Cross-project search: debounce the query and hit the all-projects endpoint.
-  // Empty query → clear (the modal then shows the current project's list).
+  // Cross-project deep search: debounce the query and hit the all-projects endpoint
+  // with `include_content=1` + optional status / first-request or last-active time range filters.
+  // Also fetches authoritative backend filtered hits & `first_request_at` when filters or
+  // `first_request` time axis are active with an empty search query.
   useEffect(() => {
     if (!searchOpen) return;
     const q = searchQuery.trim();
-    if (!q) {
+    const parsedStart = parseFlexibleDateTime(searchStartText, 'start');
+    const parsedEnd = parseFlexibleDateTime(searchEndText, 'end');
+    const hasFilterQuery =
+      searchStatusFilter !== 'all' || parsedStart.ok || parsedEnd.ok;
+    const needsServerSync =
+      Boolean(q) || hasFilterQuery || searchTimeField === 'first_request';
+    if (!needsServerSync) {
       setSearchResults([]);
       setSearchBusy(false);
+      setSearchServerSynced(false);
       return;
     }
     setSearchBusy(true);
     let cancelled = false;
     const timer = setTimeout(() => {
-      searchSessions(q)
+      searchSessionsDeep(q, {
+        ...(searchStatusFilter !== 'all' ? { status: searchStatusFilter } : {}),
+        timeField: searchTimeField,
+        ...(parsedStart.ok ? { startAtMs: parsedStart.ms } : {}),
+        ...(parsedEnd.ok ? { endAtMs: parsedEnd.ms } : {}),
+      })
         .then((r) => {
-          if (!cancelled) setSearchResults(r);
+          if (!cancelled) {
+            setSearchResults(r);
+            setSearchServerSynced(true);
+          }
         })
         .catch(() => {
-          if (!cancelled) setSearchResults([]);
+          if (!cancelled) {
+            setSearchResults([]);
+            setSearchServerSynced(false);
+          }
         })
         .finally(() => {
           if (!cancelled) setSearchBusy(false);
         });
-    }, 200);
+    }, 180);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [searchQuery, searchOpen]);
+  }, [searchQuery, searchOpen, searchStatusFilter, searchTimeField, searchStartText, searchEndText]);
 
   // The settings popup (3 entries). Fixed-positioned, but portaled to <body>:
   // on mobile the sidebar becomes a `transform`ed off-canvas drawer, which
@@ -2987,13 +3366,20 @@ export function Sidebar({
     ];
     return rows.some((s) => activeSet.has(s.id));
   };
-  const sortedProjects = sortProjectsWithPins(
-    allProjects,
-    pinnedProjectsMap,
-    projectIsRunning,
-    projectActivity,
-  );
-  const visibleProjects = sortedProjects.filter((p) => !hiddenProjectHashes.has(p.hash));
+  const sortProjects = (list: ProjectInfo[]) => {
+    const base = sortProjectsWithPins(
+      list,
+      pinnedProjectsMap,
+      projectIsRunning,
+      projectActivity,
+    );
+    const pinnedPart = base.filter((p) => Boolean(pinnedProjectsMap[p.hash]));
+    const unpinnedPart = base.filter((p) => !pinnedProjectsMap[p.hash]);
+    return [...pinnedPart, ...applyLockedSlotOrder(unpinnedPart, (p) => p.hash, lockedProjectSlots)];
+  };
+  const visibleProjects = sortProjects(allProjects.filter((p) => !hiddenProjectHashes.has(p.hash)));
+  const visiblePinnedProjects = visibleProjects.filter((p) => Boolean(pinnedProjectsMap[p.hash]));
+  const visibleUnpinnedProjects = visibleProjects.filter((p) => !pinnedProjectsMap[p.hash]);
   const visibleProjectsSig = visibleProjects
     .map((p) => `${p.hash}:${p.working_dir}:${p.name}`)
     .join('|');
@@ -3038,8 +3424,15 @@ export function Sidebar({
     }
   }
 
-  const sortSessions = (list: SessionMetaWithProject[]) => {
-    return sortSessionsWithPins(list, pinnedSessionsMap, activeSet);
+  const sortSessions = (list: SessionMetaWithProject[], ignoreActive = false) => {
+    const base = sortSessionsWithPins(
+      list,
+      pinnedSessionsMap,
+      ignoreActive ? new Set<string>() : activeSet,
+    );
+    const pinnedPart = base.filter((s) => !s.id.startsWith('optimistic-') && Boolean(pinnedSessionsMap[s.id]));
+    const unpinnedPart = base.filter((s) => s.id.startsWith('optimistic-') || !pinnedSessionsMap[s.id]);
+    return [...pinnedPart, ...applyLockedSlotOrder(unpinnedPart, (s) => s.id, lockedSessionSlots)];
   };
 
   const q = query.trim().toLowerCase();
@@ -3122,7 +3515,12 @@ export function Sidebar({
   // 兜底：即使上游仍送来重复行，同一个会话也只画一个完成徽标。
   const completedRendered = new Set<string>();
 
-  const renderItem = (s: SessionMetaWithProject, indented = true) => {
+  const renderItem = (
+    s: SessionMetaWithProject,
+    indented = true,
+    scopeKey?: string,
+    scopeList?: SessionMetaWithProject[],
+  ) => {
     const active = s.id === activeSessionId;
     const running = activeSet.has(s.id);
     // 圈圈消失的同一瞬间换绿勾：运行中永远优先于完成徽标。
@@ -3133,6 +3531,46 @@ export function Sidebar({
     const dir = shortDir(s.working_dir);
     const isOptimistic = s.id.startsWith('optimistic-');
     const isSessionPinned = !isOptimistic && Boolean(pinnedSessionsMap[s.id]);
+    const isSessionLocked = !isOptimistic && !isSessionPinned && lockedSessionSlots[s.id] != null;
+    const canReorderHere = Boolean(scopeKey && scopeList && !selectMode && !isOptimistic);
+    const sessionZone: 'pinned' | 'unpinned' = isSessionPinned ? 'pinned' : 'unpinned';
+    const isDraggingThis = sidebarDrag?.kind === 'session' && sidebarDrag.id === s.id;
+    const isDropBefore =
+      sidebarDropTarget?.kind === 'session' &&
+      sidebarDropTarget.scopeKey === scopeKey &&
+      sidebarDropTarget.id === s.id &&
+      sidebarDropTarget.position === 'before';
+    const isDropAfter =
+      sidebarDropTarget?.kind === 'session' &&
+      sidebarDropTarget.scopeKey === scopeKey &&
+      sidebarDropTarget.id === s.id &&
+      sidebarDropTarget.position === 'after';
+
+    const startSessionDrag = (e: DragEvent) => {
+      if (!canReorderHere || !scopeKey) return;
+      e.stopPropagation();
+      const payload: SidebarDragPayload = {
+        kind: 'session',
+        id: s.id,
+        scopeKey,
+        zone: sessionZone,
+      };
+      sidebarDragRef.current = payload;
+      setSidebarDrag(payload);
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('application/jeikcode-sidebar-item', JSON.stringify(payload));
+        const rowEl = (e.currentTarget as HTMLElement).closest('.session-item');
+        if (rowEl) e.dataTransfer.setDragImage(rowEl, 18, 16);
+      }
+    };
+    const endSessionDrag = () => {
+      justDraggedAtRef.current = Date.now();
+      sidebarDragRef.current = null;
+      setSidebarDrag(null);
+      setSidebarDropTarget(null);
+    };
+
     const sessionLayout = computeVisibleSessionActions({
       containerWidth: rowContainerWidth,
       canFork: !isOptimistic,
@@ -3155,9 +3593,88 @@ export function Sidebar({
           (menuFor === s.id || sessionCopyOpen ? ' menu-open' : '') +
           (selected ? ' selected' : '') +
           (selectionActive ? ' selecting' : '') +
-          (isSessionPinned ? ' is-pinned' : '')
+          (isSessionPinned ? ' is-pinned' : '') +
+          (isDraggingThis ? ' is-dragging-row' : '') +
+          (isDropBefore ? ' is-drop-before' : '') +
+          (isDropAfter ? ' is-drop-after' : '')
         }
         onContextMenu={(e) => openContextMenu(e as unknown as MouseEvent, s)}
+        onDragOver={(e) => {
+          const drag = sidebarDragRef.current;
+          if (!canReorderHere || !scopeKey || !drag || drag.kind !== 'session') return;
+          // 仅允许同一容器且同分区（置顶区 ↔ 置顶区 / 未置顶区 ↔ 未置顶区）重排；禁止跨会话/跨项目拖入
+          if (drag.scopeKey !== scopeKey || drag.zone !== sessionZone || drag.id === s.id) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          const position: DropPosition = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+          setSidebarDropTarget((prev) =>
+            prev &&
+            prev.kind === 'session' &&
+            prev.scopeKey === scopeKey &&
+            prev.id === s.id &&
+            prev.position === position
+              ? prev
+              : { kind: 'session', scopeKey, zone: sessionZone, id: s.id, position },
+          );
+        }}
+        onDragLeave={(e) => {
+          if (
+            sidebarDropTarget?.kind === 'session' &&
+            sidebarDropTarget.id === s.id &&
+            !(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)
+          ) {
+            setSidebarDropTarget(null);
+          }
+        }}
+        onDrop={(e) => {
+          const drag = sidebarDragRef.current;
+          if (!canReorderHere || !scopeKey || !scopeList || !drag || drag.kind !== 'session') return;
+          if (drag.scopeKey !== scopeKey || drag.zone !== sessionZone || drag.id === s.id) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          const position: DropPosition = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+          justDraggedAtRef.current = Date.now();
+          sidebarDragRef.current = null;
+          setSidebarDrag(null);
+          setSidebarDropTarget(null);
+
+          if (sessionZone === 'pinned') {
+            const pinnedIds = scopeList
+              .filter((row) => !row.id.startsWith('optimistic-') && Boolean(pinnedSessionsMap[row.id]))
+              .map((row) => row.id);
+            const { nextPinnedMap, moved } = reorderPinnedTimestampMap(
+              pinnedIds,
+              pinnedSessionsMap,
+              drag.id,
+              s.id,
+              position,
+            );
+            if (!moved) return;
+            setPinnedSessionsMap(nextPinnedMap);
+            showToast(t('sidebar.pinnedReorderedToast'), 'info', {
+              replaceKey: 'sidebar-order',
+            });
+            void reorderSidebarPins({ pinned_sessions: nextPinnedMap }).catch(() => {});
+          } else {
+            const unpinnedIds = scopeList
+              .filter((row) => row.id.startsWith('optimistic-') || !pinnedSessionsMap[row.id])
+              .map((row) => row.id);
+            const { nextLockedSlots, moved } = reorderUnpinnedWithSlotLock(
+              unpinnedIds,
+              lockedSessionSlots,
+              drag.id,
+              s.id,
+              position,
+            );
+            if (!moved) return;
+            applyLockedSessionsUpdate(() => nextLockedSlots);
+            showToast(t('sidebar.slotLockedToast'), 'info', {
+              replaceKey: 'sidebar-order',
+            });
+          }
+        }}
       >
         {selectMode && (
           <button
@@ -3173,18 +3690,80 @@ export function Sidebar({
             }}
           />
         )}
+        {canReorderHere && !isSessionPinned && (
+          <button
+            type="button"
+            class={'sidebar-drag-handle in-session' + (isSessionLocked ? ' is-locked' : '')}
+            draggable={true}
+            title={isSessionLocked ? t('sidebar.dragHandleLockedHint') : t('sidebar.dragHandleHint')}
+            aria-label={isSessionLocked ? t('sidebar.dragHandleLockedHint') : t('sidebar.dragHandleHint')}
+            onClick={(e) => {
+              const unpinnedIds = (scopeList ?? [])
+                .filter((row) => row.id.startsWith('optimistic-') || !pinnedSessionsMap[row.id])
+                .map((row) => row.id);
+              handleSlotHandleClick(e as unknown as MouseEvent, {
+                id: s.id,
+                isLocked: isSessionLocked,
+                unpinnedIds,
+                setLockedSlots: applyLockedSessionsUpdate,
+              });
+            }}
+            onDblClick={(e) =>
+              handleSlotHandleDblClick(e as unknown as MouseEvent, {
+                id: s.id,
+                isLocked: isSessionLocked,
+                setLockedSlots: applyLockedSessionsUpdate,
+              })
+            }
+            onDragStart={(e) => startSessionDrag(e as unknown as DragEvent)}
+            onDragEnd={endSessionDrag}
+          >
+            <GripGlyph />
+          </button>
+        )}
         <button
           class="session-item-main"
           onClick={(e) => handleSessionClick(e as unknown as MouseEvent, s)}
           title={dir}
         >
           <div class="session-item-header">
-            <span class="session-item-icon" aria-hidden="true"><ChatBubbleIcon /></span>
+            <span
+              class={'session-item-icon' + (canReorderHere && isSessionPinned ? ' is-pinned-draggable' : '')}
+              aria-hidden="true"
+              draggable={canReorderHere && isSessionPinned}
+              onDragStart={(e) => {
+                if (canReorderHere && isSessionPinned) startSessionDrag(e as unknown as DragEvent);
+              }}
+              onDragEnd={endSessionDrag}
+            >
+              <ChatBubbleIcon />
+            </span>
             {isSessionPinned && (
               <span
-                class="sidebar-pin-badge"
-                title={t('sidebar.pinnedBadge')}
-                aria-label={t('sidebar.pinnedBadge')}
+                role="button"
+                tabIndex={0}
+                class={'sidebar-pin-badge' + (canReorderHere ? ' is-draggable' : '')}
+                draggable={canReorderHere}
+                title={canReorderHere ? t('sidebar.pinnedDragUnpinHint') : t('sidebar.pinnedBadge')}
+                aria-label={canReorderHere ? t('sidebar.pinnedDragUnpinHint') : t('sidebar.pinnedBadge')}
+                onClick={(e) => handlePinBadgeClick(e as unknown as MouseEvent)}
+                onDblClick={(e) =>
+                  handlePinBadgeDblClick(e as unknown as MouseEvent, () =>
+                    handleToggleSessionPin(s),
+                  )
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    showToast(t('sidebar.unpinnedToast'), 'info', {
+                      replaceKey: 'sidebar-order',
+                    });
+                    void handleToggleSessionPin(s);
+                  }
+                }}
+                onDragStart={(e) => startSessionDrag(e as unknown as DragEvent)}
+                onDragEnd={endSessionDrag}
               >
                 <PinIcon filled size={11} />
               </span>
@@ -3564,6 +4143,12 @@ export function Sidebar({
                   class="sidebar-section-action-btn"
                   onClick={() => {
                     onCloseDrawer?.();
+                    setSearchFilterOpen(true);
+                    setSearchStatusFilter('all');
+                    setSearchTimeField('last_active');
+                    setSearchStartText('');
+                    setSearchEndText('');
+                    setOpenDatePickerEdge(null);
                     setSearchOpen(true);
                     setSearchQuery('');
                   }}
@@ -3615,19 +4200,19 @@ export function Sidebar({
                 return ts > 0 && ts < 1e11 ? ts * 1000 : ts;
               };
               const ownedAll = pSessions.filter((s) => projectOwnerById.get(s.id) === p.hash);
-              // 定时任务栏：置顶不受活跃度影响，未置顶按时间降序排序；普通会话保持运行优先 + 时间降序（置顶优先且免疫活跃度）
-              const scheduledSessions = sortSessionsWithPins(
+              // 定时任务栏：置顶不受活跃度影响，未置顶按时间降序并支持槽位锁定；普通会话保持运行优先 + 时间降序 + 槽位锁定
+              const scheduledSessions = sortSessions(
                 ownedAll.filter(isScheduledSession),
-                pinnedSessionsMap,
-                new Set<string>(),
+                true,
               );
               const normalSessions = sortSessions(ownedAll.filter((s) => !isScheduledSession(s)));
               const pinnedIdsInProject = Object.keys(pinnedSessionsMap);
+              const lockedSessionIds = Object.keys(lockedSessionSlots);
               const folded = foldProjectSessions(normalSessions, {
                 showAll: isShowAll,
                 activeSessionId,
-                // 折叠态永不隐藏正在运行或已置顶的会话。
-                keepIds: new Set([...activeSet, ...pinnedIdsInProject]),
+                // 折叠态永不隐藏正在运行、已置顶或手动锁定的会话。
+                keepIds: new Set([...activeSet, ...pinnedIdsInProject, ...lockedSessionIds]),
               });
               const displayList = folded.visible;
               const schedRunning = scheduledSessions.some((s) => activeSet.has(s.id));
@@ -3642,6 +4227,41 @@ export function Sidebar({
                 });
               };
               const isProjectPinned = Boolean(pinnedProjectsMap[p.hash]);
+              const isProjectLocked = !isProjectPinned && lockedProjectSlots[p.hash] != null;
+              const projectZone: 'pinned' | 'unpinned' = isProjectPinned ? 'pinned' : 'unpinned';
+              const isDraggingProject = sidebarDrag?.kind === 'project' && sidebarDrag.id === p.hash;
+              const isProjDropBefore =
+                sidebarDropTarget?.kind === 'project' &&
+                sidebarDropTarget.id === p.hash &&
+                sidebarDropTarget.position === 'before';
+              const isProjDropAfter =
+                sidebarDropTarget?.kind === 'project' &&
+                sidebarDropTarget.id === p.hash &&
+                sidebarDropTarget.position === 'after';
+
+              const startProjectDrag = (e: DragEvent) => {
+                e.stopPropagation();
+                const payload: SidebarDragPayload = {
+                  kind: 'project',
+                  id: p.hash,
+                  zone: projectZone,
+                };
+                sidebarDragRef.current = payload;
+                setSidebarDrag(payload);
+                if (e.dataTransfer) {
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('application/jeikcode-sidebar-item', JSON.stringify(payload));
+                  const rowEl = (e.currentTarget as HTMLElement).closest('.project-group-header');
+                  if (rowEl) e.dataTransfer.setDragImage(rowEl, 18, 16);
+                }
+              };
+              const endProjectDrag = () => {
+                justDraggedAtRef.current = Date.now();
+                sidebarDragRef.current = null;
+                setSidebarDrag(null);
+                setSidebarDropTarget(null);
+              };
+
               const projectLayout = computeVisibleProjectActions({
                 containerWidth: rowContainerWidth,
                 hasWorkingDir: Boolean(p.working_dir),
@@ -3657,19 +4277,142 @@ export function Sidebar({
                       'project-group-header' +
                       (p.hash === projectHash ? ' active-project' : '') +
                       (isProjectPinned ? ' is-pinned' : '') +
-                      (projectCopyOpen || projectMenuOpen ? ' menu-open' : '')
+                      (projectCopyOpen || projectMenuOpen ? ' menu-open' : '') +
+                      (isDraggingProject ? ' is-dragging-row' : '') +
+                      (isProjDropBefore ? ' is-drop-before' : '') +
+                      (isProjDropAfter ? ' is-drop-after' : '')
                     }
                     onClick={() => toggleProjectExpand(p.hash)}
                     aria-expanded={isExpanded}
+                    onDragOver={(e) => {
+                      const drag = sidebarDragRef.current;
+                      if (!drag || drag.kind !== 'project' || drag.zone !== projectZone || drag.id === p.hash) return;
+                      e.preventDefault();
+                      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                      const position: DropPosition = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                      setSidebarDropTarget((prev) =>
+                        prev && prev.kind === 'project' && prev.id === p.hash && prev.position === position
+                          ? prev
+                          : { kind: 'project', zone: projectZone, id: p.hash, position },
+                      );
+                    }}
+                    onDragLeave={(e) => {
+                      if (
+                        sidebarDropTarget?.kind === 'project' &&
+                        sidebarDropTarget.id === p.hash &&
+                        !(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node | null)
+                      ) {
+                        setSidebarDropTarget(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const drag = sidebarDragRef.current;
+                      if (!drag || drag.kind !== 'project' || drag.zone !== projectZone || drag.id === p.hash) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                      const position: DropPosition = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                      justDraggedAtRef.current = Date.now();
+                      sidebarDragRef.current = null;
+                      setSidebarDrag(null);
+                      setSidebarDropTarget(null);
+
+                      if (projectZone === 'pinned') {
+                        const { nextPinnedMap, moved } = reorderPinnedTimestampMap(
+                          visiblePinnedProjects.map((x) => x.hash),
+                          pinnedProjectsMap,
+                          drag.id,
+                          p.hash,
+                          position,
+                        );
+                        if (!moved) return;
+                        setPinnedProjectsMap(nextPinnedMap);
+                        showToast(t('sidebar.pinnedReorderedToast'), 'info', {
+                          replaceKey: 'sidebar-order',
+                        });
+                        void reorderSidebarPins({ pinned_projects: nextPinnedMap }).catch(() => {});
+                      } else {
+                        const { nextLockedSlots, moved } = reorderUnpinnedWithSlotLock(
+                          visibleUnpinnedProjects.map((x) => x.hash),
+                          lockedProjectSlots,
+                          drag.id,
+                          p.hash,
+                          position,
+                        );
+                        if (!moved) return;
+                        applyLockedProjectsUpdate(() => nextLockedSlots);
+                        showToast(t('sidebar.slotLockedToast'), 'info', {
+                          replaceKey: 'sidebar-order',
+                        });
+                      }
+                    }}
                   >
-                    <span class="project-group-icon" aria-hidden="true">
+                    {!isProjectPinned && (
+                      <button
+                        type="button"
+                        class={'sidebar-drag-handle' + (isProjectLocked ? ' is-locked' : '')}
+                        draggable={true}
+                        title={isProjectLocked ? t('sidebar.dragHandleLockedHint') : t('sidebar.dragHandleHint')}
+                        aria-label={isProjectLocked ? t('sidebar.dragHandleLockedHint') : t('sidebar.dragHandleHint')}
+                        onClick={(e) =>
+                          handleSlotHandleClick(e as unknown as MouseEvent, {
+                            id: p.hash,
+                            isLocked: isProjectLocked,
+                            unpinnedIds: visibleUnpinnedProjects.map((x) => x.hash),
+                            setLockedSlots: applyLockedProjectsUpdate,
+                          })
+                        }
+                        onDblClick={(e) =>
+                          handleSlotHandleDblClick(e as unknown as MouseEvent, {
+                            id: p.hash,
+                            isLocked: isProjectLocked,
+                            setLockedSlots: applyLockedProjectsUpdate,
+                          })
+                        }
+                        onDragStart={(e) => startProjectDrag(e as unknown as DragEvent)}
+                        onDragEnd={endProjectDrag}
+                      >
+                        <GripGlyph />
+                      </button>
+                    )}
+                    <span
+                      class={'project-group-icon' + (isProjectPinned ? ' is-pinned-draggable' : '')}
+                      aria-hidden="true"
+                      draggable={isProjectPinned}
+                      onDragStart={(e) => {
+                        if (isProjectPinned) startProjectDrag(e as unknown as DragEvent);
+                      }}
+                      onDragEnd={endProjectDrag}
+                    >
                       {isExpanded ? <ProjectFolderOpenIcon /> : <FolderIcon />}
                     </span>
                     {isProjectPinned && (
                       <span
-                        class="sidebar-pin-badge"
-                        title={t('sidebar.pinnedBadge')}
-                        aria-label={t('sidebar.pinnedBadge')}
+                        role="button"
+                        tabIndex={0}
+                        class="sidebar-pin-badge is-draggable"
+                        draggable={true}
+                        title={t('sidebar.pinnedDragUnpinHint')}
+                        aria-label={t('sidebar.pinnedDragUnpinHint')}
+                        onClick={(e) => handlePinBadgeClick(e as unknown as MouseEvent)}
+                        onDblClick={(e) =>
+                          handlePinBadgeDblClick(e as unknown as MouseEvent, () =>
+                            handleToggleProjectPin(p),
+                          )
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            showToast(t('sidebar.unpinnedToast'), 'info', {
+                              replaceKey: 'sidebar-order',
+                            });
+                            void handleToggleProjectPin(p);
+                          }
+                        }}
+                        onDragStart={(e) => startProjectDrag(e as unknown as DragEvent)}
+                        onDragEnd={endProjectDrag}
                       >
                         <PinIcon filled size={11} />
                       </span>
@@ -3722,23 +4465,7 @@ export function Sidebar({
                             title={t('sidebar.newChat')}
                             aria-label={t('sidebar.newChat')}
                           >
-                            +
-                          </button>
-                        )}
-
-                        {/* 从左侧列表清除该项目显示（保留磁盘物理文件与会话记录，再次添加时可还原） */}
-                        {projectLayout.visible.includes('remove') && (
-                          <button
-                            type="button"
-                            class="project-group-action-btn danger"
-                            onClick={() => setRemoveProjectTarget(p)}
-                            title={t('sidebar.removeProjectFromList')}
-                            aria-label={t('sidebar.removeProjectFromList')}
-                          >
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                              <polyline points="3 6 5 6 21 6" />
-                              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                            </svg>
+                            <PlusIcon size={16} />
                           </button>
                         )}
                       </div>
@@ -3803,12 +4530,16 @@ export function Sidebar({
                             </div>
                             {isScheduleExpanded && (
                               <div class="schedule-subgroup-items">
-                                {scheduledSessions.map((s) => renderItem(s, true))}
+                                {scheduledSessions.map((s) =>
+                                  renderItem(s, true, `project:${p.hash}:schedule`, scheduledSessions),
+                                )}
                               </div>
                             )}
                           </div>
                         )}
-                        {windowedSessions.map((s) => renderItem(s, true))}
+                        {windowedSessions.map((s) =>
+                          renderItem(s, true, `project:${p.hash}:normal`, normalSessions),
+                        )}
                         {hasMoreWindow && (
                           <button
                             type="button"
@@ -3845,7 +4576,9 @@ export function Sidebar({
                   <span class="sidebar-section-title">{t('sidebar.recents')}</span>
                 </div>
                 <div class="project-sessions-list" style={{ paddingLeft: 0 }}>
-                  {uniqueSessionsById(recentsList.slice(0, 10)).map((s) => renderItem(s, false))}
+                  {uniqueSessionsById(recentsList.slice(0, 10)).map((s) =>
+                    renderItem(s, false, 'recents', recentsList),
+                  )}
                 </div>
               </div>
             )}
@@ -3873,10 +4606,10 @@ export function Sidebar({
       {renderSkillsMenu()}
       {renderMcpMenu()}
 
-      {/* Session search dialog (centered modal) */}
+      {/* Session search dialog (centered modal: all projects -> scheduled subgroup & sessions + penetrating search) */}
       {searchOpen && createPortal(
         <div class="modal-overlay" {...searchBackdropDismiss}>
-          <div class="modal-card search-modal-card">
+          <div class="modal-card search-modal-card" role="dialog" aria-modal="true" aria-label={t('sidebar.search')}>
             <div class="search-input-row">
               <SearchIcon />
               <input
@@ -3884,55 +4617,697 @@ export function Sidebar({
                 class="search-input"
                 dir="auto"
                 type="text"
-                placeholder={t('sidebar.searchPlaceholder')}
+                placeholder={t('sidebar.searchAllPlaceholder')}
                 value={searchQuery}
                 onInput={(e) => setSearchQuery((e.target as HTMLInputElement).value)}
                 autofocus
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  class="search-clear-btn"
+                  onClick={() => {
+                    setSearchQuery('');
+                    searchInputRef.current?.focus();
+                  }}
+                  title={t('common.cancel')}
+                  aria-label={t('common.cancel')}
+                >
+                  ×
+                </button>
+              )}
+              {(() => {
+                const filterState: SearchFilterState = {
+                  status: searchStatusFilter,
+                  timeField: searchTimeField,
+                  startText: searchStartText,
+                  endText: searchEndText,
+                };
+                const filterCount = countActiveSearchFilters(filterState);
+                return (
+                  <button
+                    type="button"
+                    class={
+                      'search-filter-toggle-btn' +
+                      (searchFilterOpen ? ' is-open' : '') +
+                      (filterCount > 0 ? ' has-active' : '')
+                    }
+                    onClick={() => {
+                      setSearchFilterOpen((prev) => {
+                        if (prev) setOpenDatePickerEdge(null);
+                        return !prev;
+                      });
+                    }}
+                    title={t('sidebar.searchFilterToggle')}
+                    aria-label={t('sidebar.searchFilterToggle')}
+                    aria-expanded={searchFilterOpen}
+                  >
+                    <FilterIcon />
+                    {filterCount > 0 && <span class="search-filter-badge">{filterCount}</span>}
+                  </button>
+                );
+              })()}
+              <button
+                type="button"
+                class="ghost-btn modal-close"
+                onClick={() => setSearchOpen(false)}
+                title={t('preview.close')}
+                aria-label={t('preview.close')}
+              >
+                ×
+              </button>
             </div>
+            {searchFilterOpen && (
+              <div class="search-filter-panel">
+                <div class="search-filter-controls-row">
+                  <div class="search-filter-group">
+                    <span class="search-filter-label">{t('sidebar.searchFilterStatus')}</span>
+                    <div class="search-filter-pills" role="group" aria-label={t('sidebar.searchFilterStatus')}>
+                      <button
+                        type="button"
+                        class={'search-filter-pill' + (searchStatusFilter === 'all' ? ' is-selected' : '')}
+                        onClick={() => setSearchStatusFilter('all')}
+                      >
+                        {t('sidebar.searchFilterStatusAll')}
+                      </button>
+                      <button
+                        type="button"
+                        class={'search-filter-pill' + (searchStatusFilter === 'running' ? ' is-selected' : '')}
+                        onClick={() => setSearchStatusFilter('running')}
+                      >
+                        <span class="search-filter-live-dot" aria-hidden="true" />
+                        {t('sidebar.searchFilterStatusRunning')}
+                      </button>
+                      <button
+                        type="button"
+                        class={'search-filter-pill' + (searchStatusFilter === 'idle' ? ' is-selected' : '')}
+                        onClick={() => setSearchStatusFilter('idle')}
+                      >
+                        {t('sidebar.searchFilterStatusIdle')}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="search-filter-group">
+                    <span class="search-filter-label">{t('sidebar.searchFilterTimeField')}</span>
+                    <div class="search-filter-pills" role="group" aria-label={t('sidebar.searchFilterTimeField')}>
+                      <button
+                        type="button"
+                        class={'search-filter-pill' + (searchTimeField === 'first_request' ? ' is-selected' : '')}
+                        onClick={() => setSearchTimeField('first_request')}
+                      >
+                        {t('sidebar.searchFilterTimeFirstRequest')}
+                      </button>
+                      <button
+                        type="button"
+                        class={'search-filter-pill' + (searchTimeField === 'last_active' ? ' is-selected' : '')}
+                        onClick={() => setSearchTimeField('last_active')}
+                      >
+                        {t('sidebar.searchFilterTimeLastActive')}
+                      </button>
+                    </div>
+                  </div>
+
+                  {hasActiveSearchFilters({
+                    status: searchStatusFilter,
+                    timeField: searchTimeField,
+                    startText: searchStartText,
+                    endText: searchEndText,
+                  }) && (
+                    <button
+                      type="button"
+                      class="search-filter-reset-btn"
+                      onClick={() => {
+                        setSearchStatusFilter('all');
+                        setSearchStartText('');
+                        setSearchEndText('');
+                        setOpenDatePickerEdge(null);
+                      }}
+                    >
+                      {t('sidebar.searchFilterReset')}
+                    </button>
+                  )}
+                </div>
+
+                <div class="search-filter-range-row">
+                  <span class="search-filter-label">{t('sidebar.searchFilterTimeRange')}</span>
+                  <div class="search-filter-range-inputs">
+                    <DateTimePickerField
+                      value={searchStartText}
+                      edge="start"
+                      placeholder={t('sidebar.searchFilterStartPlaceholder')}
+                      ariaLabel={t('sidebar.searchFilterStartPlaceholder')}
+                      open={openDatePickerEdge === 'start'}
+                      onOpenChange={(next) => setOpenDatePickerEdge(next ? 'start' : null)}
+                      onChange={setSearchStartText}
+                      t={t}
+                    />
+                    <span class="search-filter-range-sep" aria-hidden="true">—</span>
+                    <DateTimePickerField
+                      value={searchEndText}
+                      edge="end"
+                      placeholder={t('sidebar.searchFilterEndPlaceholder')}
+                      ariaLabel={t('sidebar.searchFilterEndPlaceholder')}
+                      open={openDatePickerEdge === 'end'}
+                      onOpenChange={(next) => setOpenDatePickerEdge(next ? 'end' : null)}
+                      onChange={setSearchEndText}
+                      t={t}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
             <div class="search-results">
               {(() => {
                 const q = searchQuery.trim();
-                // Non-empty query → cross-project results from the endpoint;
-                // empty → the current project's loaded list (recent).
-                const results = q ? searchResults : sessions;
-                if (q && searchBusy && results.length === 0) {
-                  return <div class="search-empty">{t('sidebar.searching')}</div>;
+                const qLower = q.toLowerCase();
+                const isScheduled = (s: SessionMetaWithProject) =>
+                  Boolean(s.is_scheduled || s.origin === 'scheduled');
+                const isNonEmptyModalSession = (s: SessionMetaWithProject) => {
+                  if (allOptimistic.some((opt) => opt.id === s.id)) return true;
+                  if (s.id === activeSessionId) return true;
+                  if (activeSet.has(s.id)) return true;
+                  return (s.message_count ?? 0) > 0;
+                };
+                const partBadgeLabel = (hit: SearchContentMatch): string => {
+                  const tn = hit.tool_name ? ` · ${hit.tool_name}` : '';
+                  switch (hit.part_kind) {
+                    case 'user':
+                      return t('sidebar.searchPartUser');
+                    case 'text':
+                      return t('sidebar.searchPartText');
+                    case 'reasoning':
+                      return t('sidebar.searchPartReasoning');
+                    case 'tool_name':
+                      return `${t('sidebar.searchPartTool')}${tn}`;
+                    case 'tool_args':
+                      return `${t('sidebar.searchPartToolArgs')}${tn}`;
+                    case 'tool_output':
+                      return `${t('sidebar.searchPartToolOutput')}${tn}`;
+                    case 'tool_subtask':
+                      return `${t('sidebar.searchPartSubtask')}${tn}`;
+                    case 'notice':
+                      return t('sidebar.searchPartNotice');
+                  }
+                };
+                const renderHitSnippet = (snippet: string, start: number, len: number) => {
+                  if (start < 0 || len <= 0 || start + len > snippet.length) {
+                    return <span>{snippet}</span>;
+                  }
+                  return (
+                    <>
+                      <span>{snippet.slice(0, start)}</span>
+                      <mark class="msg-search-highlight">{snippet.slice(start, start + len)}</mark>
+                      <span>{snippet.slice(start + len)}</span>
+                    </>
+                  );
+                };
+
+                // 合并所有项目清单（包括隐藏项目与仅在会话中出现过的项目），确保在“全部项目”下浏览与检索。
+                const projectByHash = new Map<string, ProjectInfo>();
+                for (const p of modalAllProjects) projectByHash.set(p.hash, p);
+                for (const p of allProjects) if (!projectByHash.has(p.hash)) projectByHash.set(p.hash, p);
+
+                const openSessionFromSearch = (
+                  s: SessionSearchHit,
+                  jumpHit?: SearchContentMatch,
+                ) => {
+                  const hasContentHits = (s.match_count ?? 0) > 0 || (s.matches?.length ?? 0) > 0;
+                  const targetHit = jumpHit ?? s.matches?.[0];
+                  onSelect(
+                    s,
+                    q
+                      ? {
+                          sessionId: s.id,
+                          query: q,
+                          openCtrlF: Boolean(jumpHit || hasContentHits),
+                          messageId: targetHit?.message_id,
+                          messageIndex: targetHit?.message_index,
+                          partKind: targetHit?.part_kind,
+                        }
+                      : undefined,
+                  );
+                  setSearchOpen(false);
+                };
+
+                const renderSearchSessionCard = (s: SessionSearchHit, indented: boolean) => {
+                  const label = s.name || s.id.slice(0, 8);
+                  const running = activeSet.has(s.id);
+                  const justCompleted = !running && completedSet.has(s.id);
+                  const isPinned = !s.id.startsWith('optimistic-') && Boolean(pinnedSessionsMap[s.id]);
+                  const matches = s.matches ?? [];
+                  const matchCount = s.match_count ?? matches.length;
+                  const hitsExpanded = expandedSearchHitSessions.has(s.id);
+                  const visibleMatches = hitsExpanded ? matches : matches.slice(0, 3);
+                  const hiddenHitsCount = Math.max(0, matches.length - visibleMatches.length);
+                  const totalOmitted = Math.max(hiddenHitsCount, matchCount - visibleMatches.length);
+
+                  return (
+                    <div key={s.id} class={'search-session-entry' + (indented ? ' is-indented' : '')}>
+                      <button
+                        type="button"
+                        class={'search-result-item' + (s.id === activeSessionId ? ' active' : '')}
+                        onClick={() => openSessionFromSearch(s)}
+                      >
+                        <span class="search-result-icon" aria-hidden="true">
+                          <ChatBubbleIcon />
+                        </span>
+                        {isPinned && (
+                          <span class="sidebar-pin-badge" title={t('sidebar.pinnedBadge')}>
+                            <PinIcon filled size={11} />
+                          </span>
+                        )}
+                        <span class="search-result-name" dir="auto">
+                          {q ? highlightText(label, q) : label}
+                        </span>
+                        {q && s.title_match && (
+                          <span class="search-hit-badge is-title">{t('sidebar.searchMatchTitle')}</span>
+                        )}
+                        {q && matchCount > 0 && (
+                          <span class="search-hit-badge">
+                            {t('sidebar.searchMatchCount', { n: matchCount })}
+                          </span>
+                        )}
+                        {running ? (
+                          <span class="session-item-running" title={t('sidebar.running')} />
+                        ) : justCompleted ? (
+                          <span class="session-item-completed" title={t('sidebar.completed')}>
+                            <CompletedCheckIcon />
+                          </span>
+                        ) : null}
+                        {(() => {
+                          const rowTsMs = getSessionFilterTimestampMs(s, searchTimeField);
+                          const exactTs = rowTsMs ? formatDateTimeParts(new Date(rowTsMs)) : '';
+                          const showExactTime =
+                            Boolean(searchStartText.trim() || searchEndText.trim()) ||
+                            (searchFilterOpen && searchTimeField === 'first_request');
+                          return (
+                            <span class="search-result-time" title={exactTs}>
+                              {showExactTime && exactTs ? exactTs : formatTime(rowTsMs, t)}
+                            </span>
+                          );
+                        })()}
+                      </button>
+
+                      {q && visibleMatches.length > 0 && (
+                        <div class="search-hit-matches">
+                          {visibleMatches.map((hit, idx) => (
+                            <button
+                              key={`${s.id}:hit:${hit.message_index}:${hit.part_kind}:${idx}`}
+                              type="button"
+                              class="search-hit-row"
+                              onClick={() => openSessionFromSearch(s, hit)}
+                            >
+                              <span class={'search-hit-part-badge kind-' + hit.part_kind}>
+                                {partBadgeLabel(hit)}
+                              </span>
+                              <span class="search-hit-snippet" dir="auto">
+                                {renderHitSnippet(hit.snippet, hit.match_start, hit.match_len)}
+                              </span>
+                            </button>
+                          ))}
+                          {matches.length > 3 && (
+                            <button
+                              type="button"
+                              class="search-hit-more-btn"
+                              onClick={() => {
+                                setExpandedSearchHitSessions((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(s.id)) next.delete(s.id);
+                                  else next.add(s.id);
+                                  return next;
+                                });
+                              }}
+                            >
+                              {hitsExpanded
+                                ? t('sidebar.showLess')
+                                : t('sidebar.searchShowMoreHits', { n: totalOmitted })}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                };
+
+                const renderProjectHierarchy = (
+                  groupKey: string,
+                  title: string,
+                  dir: string,
+                  isHiddenProj: boolean,
+                  isPinnedProj: boolean,
+                  list: SessionSearchHit[],
+                  isRecentFallback = false,
+                ) => {
+                  const collapsedProj = searchCollapsedProjects.has(groupKey);
+                  const schedList = sortSessions(list.filter(isScheduled));
+                  const normalList = sortSessions(list.filter((s) => !isScheduled(s)));
+                  const schedCollapsed = searchCollapsedSchedules.has(groupKey);
+                  const schedRunning = schedList.some((s) => activeSet.has(s.id));
+                  const schedCompleted = !schedRunning && schedList.some((s) => completedSet.has(s.id));
+                  const totalContentHits = list.reduce((sum, s) => sum + (s.match_count ?? 0), 0);
+
+                  return (
+                    <div key={groupKey} class="search-project-group">
+                      <button
+                        type="button"
+                        class="search-project-header"
+                        aria-expanded={!collapsedProj}
+                        onClick={() => {
+                          setSearchCollapsedProjects((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(groupKey)) next.delete(groupKey);
+                            else next.add(groupKey);
+                            return next;
+                          });
+                        }}
+                      >
+                        <span class="search-project-caret" aria-hidden="true">
+                          {collapsedProj ? '▸' : '▾'}
+                        </span>
+                        <span class="project-group-icon" aria-hidden="true">
+                          {isRecentFallback
+                            ? <ChatBubbleIcon />
+                            : collapsedProj ? <FolderIcon /> : <ProjectFolderOpenIcon />}
+                        </span>
+                        {isPinnedProj && (
+                          <span class="sidebar-pin-badge" title={t('sidebar.pinnedBadge')}>
+                            <PinIcon filled size={11} />
+                          </span>
+                        )}
+                        <span class="search-project-name" dir="auto">
+                          {q ? highlightText(title, q) : title}
+                        </span>
+                        {dir && (
+                          <span class="search-result-dir" title={dir}>
+                            {shortDir(dir)}
+                          </span>
+                        )}
+                        {isHiddenProj && (
+                          <span class="search-project-hidden-pill">
+                            {t('sidebar.searchHiddenProject')}
+                          </span>
+                        )}
+                        <span class="search-project-count">
+                          {list.length}
+                          {q && totalContentHits > 0 ? ` · ${totalContentHits}` : ''}
+                        </span>
+                      </button>
+
+                      {!collapsedProj && (
+                        <div class="search-project-sessions">
+                          {schedList.length > 0 && (
+                            <div class="schedule-subgroup search-schedule-subgroup">
+                              <div
+                                role="button"
+                                tabIndex={0}
+                                class="schedule-subgroup-header"
+                                aria-expanded={!schedCollapsed}
+                                onClick={() => {
+                                  setSearchCollapsedSchedules((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(groupKey)) next.delete(groupKey);
+                                    else next.add(groupKey);
+                                    return next;
+                                  });
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setSearchCollapsedSchedules((prev) => {
+                                      const next = new Set(prev);
+                                      if (next.has(groupKey)) next.delete(groupKey);
+                                      else next.add(groupKey);
+                                      return next;
+                                    });
+                                  }
+                                }}
+                              >
+                                <span class="schedule-subgroup-icon"><ClockIcon /></span>
+                                <span class="schedule-subgroup-title">{t('schedules.sidebarSubgroup')}</span>
+                                <span class="schedule-subgroup-count">{schedList.length}</span>
+                                {schedRunning ? (
+                                  <span class="session-item-running" title={t('schedules.running')} />
+                                ) : schedCompleted ? (
+                                  <span class="session-item-completed schedule-subgroup-completed" title={t('schedules.completed')}>
+                                    <CompletedCheckIcon />
+                                  </span>
+                                ) : null}
+                                <span class="schedule-subgroup-caret">
+                                  {schedCollapsed ? '▸' : '▾'}
+                                </span>
+                              </div>
+                              {!schedCollapsed && (
+                                <div class="schedule-subgroup-items">
+                                  {schedList.map((s) => renderSearchSessionCard(s, true))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {normalList.map((s) => renderSearchSessionCard(s, true))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                };
+
+                const activeFilterState: SearchFilterState = {
+                  status: searchStatusFilter,
+                  timeField: searchTimeField,
+                  startText: searchStartText,
+                  endText: searchEndText,
+                };
+                const activeFilterCount = countActiveSearchFilters(activeFilterState);
+                const hasFilters = activeFilterCount > 0;
+
+                if (q) {
+                  // 合并服务端穿透命中与本地尚未落盘的乐观会话，并统一按筛选条件过滤
+                  const optimisticHits: SessionSearchHit[] = allOptimistic
+                    .filter((opt) => (opt.name || '').toLowerCase().includes(qLower) || opt.id.toLowerCase().includes(qLower))
+                    .map((opt) => ({ ...opt, title_match: true, match_count: 0, matches: [] }));
+                  const combined = uniqueSessionsById([...searchResults, ...optimisticHits]).filter((s) =>
+                    matchesSearchFilters(s, activeFilterState, activeSet),
+                  );
+
+                  if (searchBusy && combined.length === 0) {
+                    return <div class="search-empty">{t('sidebar.searching')}</div>;
+                  }
+                  if (combined.length === 0) {
+                    return <div class="search-empty">{t('sidebar.noMatch')}</div>;
+                  }
+
+                  const hitsByProj = new Map<string, SessionSearchHit[]>();
+                  const ungrouped: SessionSearchHit[] = [];
+                  for (const hit of combined) {
+                    const hash = hit.project_hash;
+                    if (hash) {
+                      if (!projectByHash.has(hash)) {
+                        const cleanDir = stripExtendedPathPrefix(hit.working_dir || '');
+                        projectByHash.set(hash, {
+                          hash,
+                          name: shortDir(cleanDir) || hash.slice(0, 8),
+                          working_dir: cleanDir,
+                          session_count: 0,
+                          created_at: hit.created_at || 0,
+                          last_updated: hit.updated_at || hit.created_at || 0,
+                        });
+                      }
+                      const arr = hitsByProj.get(hash) ?? [];
+                      arr.push(hit);
+                      hitsByProj.set(hash, arr);
+                    } else {
+                      ungrouped.push(hit);
+                    }
+                  }
+
+                  const hitProjects = sortProjectsWithPins(
+                    Array.from(hitsByProj.keys()).map((h) => projectByHash.get(h)!),
+                    pinnedProjectsMap,
+                    projectIsRunning,
+                    projectActivity,
+                  );
+                  const totalHits = combined.reduce((sum, s) => sum + (s.match_count ?? 0), 0);
+
+                  return (
+                    <>
+                      <div class="search-summary-bar">
+                        <span>
+                          {t('sidebar.searchSummaryHits', {
+                            projects: hitProjects.length + (ungrouped.length > 0 ? 1 : 0),
+                            sessions: combined.length,
+                            hits: totalHits,
+                          })}
+                        </span>
+                        {hasFilters && (
+                          <span class="search-summary-filter-pill">
+                            {t('sidebar.searchFilterSummaryActive', { n: activeFilterCount })}
+                          </span>
+                        )}
+                        {searchBusy && <span class="search-summary-busy">{t('sidebar.searching')}</span>}
+                      </div>
+                      {hitProjects.map((p) =>
+                        renderProjectHierarchy(
+                          p.hash,
+                          p.name || shortDir(p.working_dir),
+                          stripExtendedPathPrefix(p.working_dir || ''),
+                          hiddenProjectHashes.has(p.hash),
+                          Boolean(pinnedProjectsMap[p.hash]),
+                          hitsByProj.get(p.hash) ?? [],
+                        ),
+                      )}
+                      {ungrouped.length > 0 &&
+                        renderProjectHierarchy(
+                          '__recents__',
+                          t('sidebar.recents'),
+                          '',
+                          false,
+                          false,
+                          ungrouped,
+                          true,
+                        )}
+                    </>
+                  );
                 }
-                if (results.length === 0) {
-                  return <div class="search-empty">{t('sidebar.noMatch')}</div>;
-                }
-                // 日期分组
-                const groups: { key: string; items: typeof results }[] = [];
-                for (const s of results) {
-                  const key = dateKey(s.updated_at || s.created_at);
-                  const last = groups[groups.length - 1];
-                  if (last && last.key === key) {
-                    last.items.push(s);
-                  } else {
-                    groups.push({ key, items: [s] });
+
+                // 空搜索词：按“全部项目 -> 项目 / 定时任务 / 会话”层级完整展示（叠加后端/本地筛选与初次请求时间戳）
+                const firstRequestById = new Map<string, number>();
+                for (const sr of searchResults) {
+                  if (typeof sr.first_request_at === 'number' && sr.first_request_at > 0) {
+                    firstRequestById.set(sr.id, sr.first_request_at);
                   }
                 }
-                return groups.map((g) => (
-                  <div key={g.key} class="search-date-group">
-                    <div class="search-date-label">{friendlyDateLabel(g.key, t)}</div>
-                    {g.items.map((s) => {
-                      const label = s.name || s.id.slice(0, 8);
-                      const dir = shortDir(s.working_dir);
-                      return (
-                        <button
-                          key={s.id}
-                          class={'search-result-item' + (s.id === activeSessionId ? ' active' : '')}
-                          onClick={() => { onSelect(s); setSearchOpen(false); }}
-                        >
-                          <span class="search-result-name">{label}</span>
-                          <span class="search-result-dir">{dir}</span>
-                          <span class="search-result-time">{formatTime(s.updated_at || s.created_at, t)}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ));
+                const enrichSessionMeta = (s: SessionMetaWithProject): SessionSearchHit => {
+                  const enrichedTs = firstRequestById.get(s.id);
+                  if (enrichedTs && enrichedTs > 0) {
+                    return { ...s, first_request_at: enrichedTs };
+                  }
+                  return s;
+                };
+
+                const useServerFilteredEmptyQuery = hasFilters && searchServerSynced;
+                const serverFilteredHits = useServerFilteredEmptyQuery
+                  ? uniqueSessionsById([
+                      ...searchResults,
+                      ...allOptimistic.map((opt) => ({ ...opt })),
+                    ]).filter((s) => matchesSearchFilters(s, activeFilterState, activeSet))
+                  : [];
+
+                const orderedModalProjects = sortProjectsWithPins(
+                  Array.from(projectByHash.values()),
+                  pinnedProjectsMap,
+                  projectIsRunning,
+                  projectActivity,
+                );
+                const knownModalHashes = new Set(orderedModalProjects.map((p) => p.hash));
+                const projectGroups: Array<{ project: ProjectInfo; items: SessionSearchHit[] }> = [];
+                if (useServerFilteredEmptyQuery) {
+                  const hitsByProj = new Map<string, SessionSearchHit[]>();
+                  for (const hit of serverFilteredHits) {
+                    if (hit.project_hash) {
+                      if (!projectByHash.has(hit.project_hash)) {
+                        const cleanDir = stripExtendedPathPrefix(hit.working_dir || '');
+                        projectByHash.set(hit.project_hash, {
+                          hash: hit.project_hash,
+                          name: shortDir(cleanDir) || hit.project_hash.slice(0, 8),
+                          working_dir: cleanDir,
+                          session_count: 0,
+                          created_at: hit.created_at || 0,
+                          last_updated: hit.updated_at || hit.created_at || 0,
+                        });
+                      }
+                      const arr = hitsByProj.get(hit.project_hash) ?? [];
+                      arr.push(hit);
+                      hitsByProj.set(hit.project_hash, arr);
+                    }
+                  }
+                  const filteredOrderedProjects = sortProjectsWithPins(
+                    Array.from(hitsByProj.keys()).map((h) => projectByHash.get(h)!),
+                    pinnedProjectsMap,
+                    projectIsRunning,
+                    projectActivity,
+                  );
+                  for (const p of filteredOrderedProjects) {
+                    const items = hitsByProj.get(p.hash) ?? [];
+                    if (items.length > 0) {
+                      projectGroups.push({ project: p, items });
+                    }
+                  }
+                } else {
+                  for (const p of orderedModalProjects) {
+                    const bucket = modalProjectSessions[p.hash] ?? projectSessionsMap[p.hash] ?? [];
+                    const globalRows = sessions.filter((s) => s.project_hash === p.hash);
+                    const projectOpts = allOptimistic.filter(
+                      (opt) =>
+                        opt.project_hash === p.hash ||
+                        (opt.working_dir && p.working_dir && sameProjectDir(opt.working_dir, p.working_dir)),
+                    );
+                    const items = uniqueSessionsById(
+                      mergeOptimisticSessions(projectOpts, mergeProjectSessions(bucket, globalRows))
+                        .map(enrichSessionMeta)
+                        .filter(isNonEmptyModalSession)
+                        .filter((s) => matchesSearchFilters(s, activeFilterState, activeSet)),
+                    );
+                    if (items.length > 0 || (!hasFilters && !hiddenProjectHashes.has(p.hash))) {
+                      projectGroups.push({ project: p, items });
+                    }
+                  }
+                }
+                const orphanSessions = useServerFilteredEmptyQuery
+                  ? serverFilteredHits.filter((s) => !s.project_hash)
+                  : uniqueSessionsById(
+                      merged
+                        .filter((s) => (!s.project_hash || !knownModalHashes.has(s.project_hash)) && isNonEmptyModalSession(s))
+                        .map(enrichSessionMeta)
+                        .filter((s) => matchesSearchFilters(s, activeFilterState, activeSet)),
+                    );
+                const totalSessions =
+                  projectGroups.reduce((sum, g) => sum + g.items.length, 0) + orphanSessions.length;
+
+                if ((modalCatalogLoading || (hasFilters && searchBusy)) && totalSessions === 0 && projectGroups.length === 0) {
+                  return <div class="search-empty">{t('sidebar.loading')}</div>;
+                }
+                if (projectGroups.length === 0 && orphanSessions.length === 0) {
+                  return <div class="search-empty">{hasFilters ? t('sidebar.noMatch') : t('sidebar.noRecords')}</div>;
+                }
+
+                return (
+                  <>
+                    <div class="search-summary-bar">
+                      <span>
+                        {t('sidebar.searchSummaryAll', {
+                          projects: projectGroups.length + (orphanSessions.length > 0 ? 1 : 0),
+                          sessions: totalSessions,
+                        })}
+                      </span>
+                      {hasFilters && (
+                        <span class="search-summary-filter-pill">
+                          {t('sidebar.searchFilterSummaryActive', { n: activeFilterCount })}
+                        </span>
+                      )}
+                      {(modalCatalogLoading || searchBusy) && <span class="search-summary-busy">{t('sidebar.loading')}</span>}
+                    </div>
+                    {projectGroups.map(({ project: p, items }) =>
+                      renderProjectHierarchy(
+                        p.hash,
+                        p.name || shortDir(p.working_dir),
+                        stripExtendedPathPrefix(p.working_dir || ''),
+                        hiddenProjectHashes.has(p.hash),
+                        Boolean(pinnedProjectsMap[p.hash]),
+                        items,
+                      ),
+                    )}
+                    {orphanSessions.length > 0 &&
+                      renderProjectHierarchy(
+                        '__recents__',
+                        t('sidebar.recents'),
+                        '',
+                        false,
+                        false,
+                        orphanSessions,
+                        true,
+                      )}
+                  </>
+                );
               })()}
             </div>
           </div>
@@ -4197,21 +5572,19 @@ export function Sidebar({
             <GithubLogo />
             <span>{t('gitWebhook.btnTitle')}</span>
           </button>
-          {projectMenu.overflow.includes('remove') && (
-            <button
-              type="button"
-              class="item-menu-row danger"
-              role="menuitem"
-              onClick={() => {
-                const p = projectMenu.project;
-                setProjectMenu(null);
-                setRemoveProjectTarget(p);
-              }}
-            >
-              <TrashIcon />
-              <span>{t('sidebar.removeProjectFromList')}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            class="item-menu-row danger"
+            role="menuitem"
+            onClick={() => {
+              const p = projectMenu.project;
+              setProjectMenu(null);
+              setRemoveProjectTarget(p);
+            }}
+          >
+            <TrashIcon />
+            <span>{t('sidebar.removeProjectFromList')}</span>
+          </button>
         </div>,
         document.body,
       )}
@@ -4293,9 +5666,16 @@ export function Sidebar({
             name: removeProjectTarget.name || shortDir(removeProjectTarget.working_dir),
           })}
           confirmLabel={t('sidebar.removeProjectConfirm')}
+          confirmLabelChecked={t('sidebar.removeProjectPurgeConfirm')}
           cancelLabel={t('common.cancel')}
+          defaultFocus="cancel"
+          checkbox={{
+            label: t('sidebar.purgeProjectSessionsLabel'),
+            dangerWarning: t('sidebar.purgeProjectSessionsWarning'),
+            defaultChecked: false,
+          }}
           onClose={() => setRemoveProjectTarget(null)}
-          onConfirm={async () => {
+          onConfirm={async (_inputVal, purgeAll) => {
             const hash = removeProjectTarget.hash;
             // 自动停用该项目的 Git 联动并记住最后一次开启状态
             try {
@@ -4318,10 +5698,61 @@ export function Sidebar({
               next.add(hash);
               return next;
             });
+
+            if (!purgeAll) {
+              try {
+                const view = await hideSidebarProject(hash);
+                pendingHideRef.current.delete(hash);
+                applySidebarView(view);
+              } catch (err) {
+                pendingHideRef.current.delete(hash);
+                setHiddenProjectHashes((prev) => {
+                  const next = new Set(prev);
+                  next.delete(hash);
+                  return next;
+                });
+                throw err;
+              }
+              return;
+            }
+
+            // 选中“清空项目内所有会话”：立即非阻塞清理本地状态与缓存，后端多线程异步强制停止前/后台任务与磁盘会话数据
+            const knownIds = Array.from(
+              new Set([
+                ...sessions.filter((s) => s.project_hash === hash).map((s) => s.id),
+                ...(projectSessionsMap[hash] ?? []).map((s) => s.id),
+                ...allOptimistic.filter((s) => s.project_hash === hash).map((s) => s.id),
+              ]),
+            );
+            const removedSet = new Set(knownIds);
+            setSessions((cur) => removeSessionRows(cur, removedSet));
+            setProjectSessionsMap((prev) => ({ ...prev, [hash]: [] }));
+            setModalProjectSessions((prev) => ({ ...prev, [hash]: [] }));
+            setProjects((prev) =>
+              prev.map((proj) => (proj.hash === hash ? { ...proj, session_count: 0 } : proj)),
+            );
+            setActiveIds((cur) => cur.filter((id) => !removedSet.has(id)));
+            setSelectedIds((cur) => {
+              const next = new Set(cur);
+              for (const sid of knownIds) next.delete(sid);
+              return next;
+            });
+            for (const sid of knownIds) {
+              void deleteSessionCache(hash, sid);
+            }
+            onProjectPurged?.(hash, knownIds);
+
             try {
-              const view = await hideSidebarProject(hash);
+              const res = await purgeSidebarProject(hash);
               pendingHideRef.current.delete(hash);
-              applySidebarView(view);
+              applySidebarView(res.sidebar);
+              showToast(
+                t('sidebar.purgeStartedToast', {
+                  sessions: res.queued_sessions,
+                  tasks: res.stopped_chats + res.stopped_bg_tasks + res.stopped_fg_tasks,
+                }),
+                'success',
+              );
             } catch (err) {
               pendingHideRef.current.delete(hash);
               setHiddenProjectHashes((prev) => {

@@ -536,6 +536,7 @@ fn list_project_sessions(working_dir: &std::path::Path) -> Vec<(String, SessionS
             working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir),
             created_at: u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000,
             updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
+            first_request_at: Some(u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000),
             message_count: entry.message_count,
             file_size: 0,
             approval_mode: Some(

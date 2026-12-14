@@ -12,6 +12,8 @@ import type { ProjectInfo, SessionMetaWithProject } from '../api';
 const REMEMBERED_SESSION_KEY = 'jeikcode:remembered-session';
 const SIDEBAR_EXPANDED_PROJECTS_KEY = 'jeikcode:sidebar:expanded-projects';
 const SIDEBAR_COLLAPSED_PROJECTS_KEY = 'jeikcode:sidebar:manually-collapsed-projects';
+const SIDEBAR_LOCKED_PROJECT_SLOTS_KEY = 'jeikcode:sidebar:locked-project-slots:v1';
+const SIDEBAR_LOCKED_SESSION_SLOTS_KEY = 'jeikcode:sidebar:locked-session-slots:v1';
 
 /** 刷新后恢复选中会话所需的最小元数据（完整 id，不是 URL 里的 8 位短 id）。 */
 export interface RememberedSession {
@@ -329,5 +331,72 @@ export function saveSidebarSnapshot(snapshot: SidebarSnapshot): void {
     }
   } catch {
     /* 配额/权限异常：首屏退回服务端数据，不影响功能 */
+  }
+}
+
+export function parseLockedSlotsMap(raw: string | null): Record<string, number> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k && typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+        out[k] = Math.round(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function loadLockedProjectSlots(): Record<string, number> {
+  try {
+    return parseLockedSlotsMap(localStore()?.getItem(SIDEBAR_LOCKED_PROJECT_SLOTS_KEY) ?? null);
+  } catch {
+    return {};
+  }
+}
+
+export function saveLockedProjectSlots(slots: Record<string, number>): void {
+  const store = localStore();
+  if (!store) return;
+  try {
+    const serialized = JSON.stringify(slots);
+    if (serialized === '{}') {
+      store.removeItem(SIDEBAR_LOCKED_PROJECT_SLOTS_KEY);
+      return;
+    }
+    if (store.getItem(SIDEBAR_LOCKED_PROJECT_SLOTS_KEY) !== serialized) {
+      store.setItem(SIDEBAR_LOCKED_PROJECT_SLOTS_KEY, serialized);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+export function loadLockedSessionSlots(): Record<string, number> {
+  try {
+    return parseLockedSlotsMap(localStore()?.getItem(SIDEBAR_LOCKED_SESSION_SLOTS_KEY) ?? null);
+  } catch {
+    return {};
+  }
+}
+
+export function saveLockedSessionSlots(slots: Record<string, number>): void {
+  const store = localStore();
+  if (!store) return;
+  try {
+    const serialized = JSON.stringify(slots);
+    if (serialized === '{}') {
+      store.removeItem(SIDEBAR_LOCKED_SESSION_SLOTS_KEY);
+      return;
+    }
+    if (store.getItem(SIDEBAR_LOCKED_SESSION_SLOTS_KEY) !== serialized) {
+      store.setItem(SIDEBAR_LOCKED_SESSION_SLOTS_KEY, serialized);
+    }
+  } catch {
+    /* ignore */
   }
 }

@@ -26,6 +26,7 @@ import {
   shouldApplyRestoredSession,
 } from './lib/projectDraftNav';
 import { languageOptions } from './i18n';
+import type { PendingChatSearchJump } from './lib/canvasSearch';
 
 // 设置类弹窗体积小且高频直达，静态导入可彻底消除首次冷启动点击左下角齿轮时的 Suspense 骨架切换闪动。
 import { ThemeDialog, LanguageDialog, ModelConfigDialog } from './components/SettingsDialogs';
@@ -342,6 +343,10 @@ export function App() {
           handleSessionDeleted(event.session_id);
           return;
         }
+        if (event.type === 'project_purged') {
+          handleProjectPurged(event.project_hash, event.deleted_session_ids || []);
+          return;
+        }
         // 运行圈圈 / 完成对勾同源：全局 activity 广播携带内核权威终态。
         if (event.type === 'activity') {
           setLiveRunningIds((prev) => {
@@ -422,6 +427,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sessionListVersion, setSessionListVersion] = useState(0);
+  const [pendingChatSearch, setPendingChatSearch] = useState<PendingChatSearchJump | null>(null);
   const [liveRunningIds, setLiveRunningIds] = useState<Set<string>>(() => new Set());
   /** First global sync is already covered by bootstrap; later syncs are reconnects. */
   const globalSyncCountRef = useRef(0);
@@ -1407,9 +1413,17 @@ export function App() {
     markSessionSeen(session.id);
   }
 
-  function handleSelectSession(session: SessionMetaWithProject) {
+  function handleSelectSession(
+    session: SessionMetaWithProject,
+    searchJump?: Omit<PendingChatSearchJump, 'seq'>,
+  ) {
     navSeqRef.current++;
     applySessionSelection(session);
+    if (searchJump && searchJump.openCtrlF && searchJump.query.trim()) {
+      setPendingChatSearch({ ...searchJump, seq: Date.now() });
+    } else {
+      setPendingChatSearch(null);
+    }
   }
 
   // 点击系统/桌面通知跳转会话与唤醒窗口
@@ -1466,6 +1480,32 @@ export function App() {
       navSeqRef.current++;
       rememberedSessionRef.current = null;
       forgetRememberedSession();
+      setSessionId(null);
+      setActiveSession(null);
+    }
+  }
+
+  // 清空项目：若当前会话属于被清空项目，立即释放并切回落地新对话。
+  function handleProjectPurged(purgedHash: string, deletedIds: string[]) {
+    const curId = sessionIdRef.current;
+    const removedSet = new Set(deletedIds);
+    for (const id of deletedIds) clearJustCompleted(id);
+    setLiveRunningIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of deletedIds) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+    if (
+      (curId && removedSet.has(curId)) ||
+      (activeSession?.project_hash && activeSession.project_hash === purgedHash)
+    ) {
+      navSeqRef.current++;
+      rememberedSessionRef.current = null;
+      forgetRememberedSession();
+      setPendingChatSearch(null);
       setSessionId(null);
       setActiveSession(null);
     }
@@ -1539,6 +1579,7 @@ export function App() {
         projectHash={projectHash}
         onSessionRenamed={handleSessionRenamed}
         onSessionDeleted={handleSessionDeleted}
+        onProjectPurged={handleProjectPurged}
         onPickSkill={(name) => setSkillInsert({ name, seq: Date.now() })}
         onOpenCwd={() => setShowCwd(true)}
         onSwitchProject={handlePickCwd}
@@ -2216,6 +2257,8 @@ export function App() {
             onOpenModeSettings={() => setSettingsSection('agent_mode')}
             onLiveReview={onLiveReview}
             onBindReviewDismiss={onBindReviewDismiss}
+            pendingChatSearch={pendingChatSearch}
+            onConsumePendingChatSearch={() => setPendingChatSearch(null)}
           />
         </div>
       </div>

@@ -149,7 +149,7 @@ import {
   FRONTEND_COMMANDS,
   type SlashHandlers,
 } from '../lib/slashCommands';
-import { messageSearchableFullText as searchableMessageText, textMatchesSearch, toolMatchesSearch } from '../lib/canvasSearch';
+import { messageSearchableFullText as searchableMessageText, textMatchesSearch, toolMatchesSearch, type PendingChatSearchJump } from '../lib/canvasSearch';
 import { normalizeCanvas as normalizeCanvasRows, reduceCanvas, type CanvasAction } from '../lib/canvas/canvasStore';
 import { projectCanvas } from '../lib/canvas/project';
 import { isCanvasEventAction, reduceCanvasEvent, type CanvasEventAction } from '../lib/canvas/actions';
@@ -552,6 +552,9 @@ interface ChatProps {
     permission: (runtimeInstanceId: string, generation: number, requestId: number, callId: string) => void;
     userInput: (requestId?: number) => void;
   }) => void;
+  /** 从侧栏全局穿透搜索跳转进会话时自动唤起 Ctrl+F 并定位到指定消息/部件。 */
+  pendingChatSearch?: PendingChatSearchJump | null;
+  onConsumePendingChatSearch?: () => void;
 }
 
 
@@ -595,6 +598,8 @@ export function Chat({
   onOpenModeSettings,
   onLiveReview,
   onBindReviewDismiss,
+  pendingChatSearch,
+  onConsumePendingChatSearch,
 }: ChatProps) {
   const {
     t,
@@ -15329,6 +15334,151 @@ export function Chat({
       });
     }
   };
+
+  // 从全局穿透搜索点击跳转进指定会话：打开主会话 Ctrl+F、填充搜索词、自动展开命中部件并居中滚动到对应 <mark>。
+  const armedSearchJumpRef = useRef<PendingChatSearchJump | null>(null);
+  const lastConsumedJumpSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!sessionId) {
+      armedSearchJumpRef.current = null;
+      setSearch('');
+      setMatchIdx(0);
+      setSearchOpen(false);
+      return;
+    }
+    if (!pendingChatSearch || pendingChatSearch.sessionId !== sessionId) {
+      setSearch('');
+      setMatchIdx(0);
+      setSearchOpen(false);
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!pendingChatSearch) return;
+    if (pendingChatSearch.seq === lastConsumedJumpSeqRef.current) return;
+    if (!pendingChatSearch.openCtrlF || !pendingChatSearch.query.trim()) return;
+    if (sessionId !== pendingChatSearch.sessionId) return;
+    armedSearchJumpRef.current = pendingChatSearch;
+    setSearch(pendingChatSearch.query);
+    setMatchIdx(0);
+    setSearchOpen(true);
+  }, [pendingChatSearch, sessionId]);
+
+  useEffect(() => {
+    const jump = armedSearchJumpRef.current;
+    if (!jump) return;
+    if (jump.seq === lastConsumedJumpSeqRef.current) return;
+    if (sessionId !== jump.sessionId || loading || messages.length === 0) return;
+    if (!searchOpen || searchTrim !== jump.query.trim().toLowerCase()) return;
+
+    if (matchPositions.length === 0) {
+      lastConsumedJumpSeqRef.current = jump.seq;
+      armedSearchJumpRef.current = null;
+      onConsumePendingChatSearch?.();
+      requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }));
+      return;
+    }
+
+    let targetPosIdx = 0;
+    let matchedById = false;
+    if (jump.messageId) {
+      const byId = matchPositions.findIndex((origIdx) => messages[origIdx]?.id === jump.messageId);
+      if (byId >= 0) {
+        targetPosIdx = byId;
+        matchedById = true;
+      }
+    }
+    if (!matchedById && (jump.partKind || jump.messageIndex != null)) {
+      const matchesPartKind = (origIdx: number): boolean => {
+        const msg = messages[origIdx];
+        if (!msg || !jump.partKind) return false;
+        switch (jump.partKind) {
+          case 'user':
+            return msg.role === 'user' && msg.parts.some((p) => p.kind === 'text' && textMatchesSearch(p.text, searchTrim));
+          case 'text':
+            return msg.role === 'assistant' && msg.parts.some((p) => p.kind === 'text' && textMatchesSearch(p.text, searchTrim));
+          case 'reasoning':
+            return msg.parts.some((p) => p.kind === 'reasoning' && textMatchesSearch(p.text, searchTrim));
+          case 'tool_name':
+          case 'tool_args':
+          case 'tool_output':
+          case 'tool_subtask':
+            return msg.parts.some((p) => p.kind === 'tool' && toolMatchesSearch(p.tool, searchTrim));
+          case 'notice':
+            return msg.parts.some((p) => (p.kind === 'notice' || p.kind === 'rate_limited') && textMatchesSearch(p.text, searchTrim));
+        }
+      };
+      let bestScore = Number.POSITIVE_INFINITY;
+      matchPositions.forEach((origIdx, posIdx) => {
+        const kindBonus = matchesPartKind(origIdx) ? 0 : 10000;
+        const dist = jump.messageIndex != null ? Math.abs(origIdx - jump.messageIndex) : posIdx;
+        const score = kindBonus + dist;
+        if (score < bestScore) {
+          bestScore = score;
+          targetPosIdx = posIdx;
+        }
+      });
+    }
+
+    lastConsumedJumpSeqRef.current = jump.seq;
+    armedSearchJumpRef.current = null;
+    setMatchIdx(targetPosIdx);
+    onConsumePendingChatSearch?.();
+
+    const targetOrigIdx = matchPositions[targetPosIdx];
+    const scrollToTarget = () => {
+      const node = matchRefs.current[targetOrigIdx];
+      const container = scrollRef.current;
+      if (!node || !container) {
+        searchInputRef.current?.focus({ preventScroll: true });
+        return;
+      }
+      timelineFollow.pause();
+      const reasoningBtn = node.querySelector<HTMLButtonElement>('.reasoning-toggle');
+      if (reasoningBtn && reasoningBtn.getAttribute('aria-expanded') === 'false') {
+        const targetMsg = messages[targetOrigIdx];
+        if (targetMsg?.parts.some((p) => p.kind === 'reasoning' && p.text.toLowerCase().includes(searchTrim))) {
+          reasoningBtn.click();
+        }
+      }
+      let activeMark: HTMLElement | null = null;
+      if (jump.partKind === 'reasoning') {
+        activeMark = node.querySelector<HTMLElement>('.reasoning-body .msg-search-highlight');
+      } else if (jump.partKind?.startsWith('tool_')) {
+        activeMark = node.querySelector<HTMLElement>(
+          '.tool-body .msg-search-highlight, .tool-cli .msg-search-highlight, .subtask-panel .msg-search-highlight',
+        );
+      }
+      if (!activeMark) {
+        activeMark = node.querySelector<HTMLElement>('.msg-search-highlight');
+      }
+      const scrollTarget = activeMark || node;
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = scrollTarget.getBoundingClientRect();
+      const targetTop =
+        container.scrollTop +
+        (targetRect.top - containerRect.top) -
+        (container.clientHeight / 2 - targetRect.height / 2);
+      container.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+
+      const innerScroll = activeMark?.closest<HTMLElement>('.tool-terminal-out, pre, .reasoning-body, .process-group-body');
+      if (innerScroll && activeMark) {
+        const innerRect = innerScroll.getBoundingClientRect();
+        const innerTop =
+          innerScroll.scrollTop +
+          (targetRect.top - innerRect.top) -
+          (innerScroll.clientHeight / 2 - targetRect.height / 2);
+        innerScroll.scrollTo({ top: Math.max(0, innerTop), behavior: 'smooth' });
+      }
+      searchInputRef.current?.focus({ preventScroll: true });
+    };
+
+    // 双帧等待：让 ProcessGroupCard / ReasoningBlock / ToolRowView 的 searchHit useEffect 完成展开挂载
+    requestAnimationFrame(() => {
+      requestAnimationFrame(scrollToTarget);
+    });
+  }, [sessionId, loading, messages, searchOpen, searchTrim, matchPositions]);
 
   // Cmd/Ctrl+F 打开搜索并聚焦;Esc 关闭。绑定在 window 层级,焦点在输入框/按钮/
   // 消息气泡时都生效;阻止浏览器默认查找以免误触原生 UI。

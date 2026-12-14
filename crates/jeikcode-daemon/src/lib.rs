@@ -316,8 +316,24 @@ pub struct ChangeDirResponse {
 /// Search query parameters
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
-    /// Search keyword for session name
+    /// Search keyword for session name or content (optional when filter params are set)
+    #[serde(default)]
     pub q: String,
+    /// When "1" or "true", perform deep penetrating search across session messages/parts
+    #[serde(default)]
+    pub include_content: Option<String>,
+    /// Optional status filter: "running", "idle", or "all"
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Optional timestamp dimension: "first_request" or "last_active" (default)
+    #[serde(default)]
+    pub time_field: Option<String>,
+    /// Optional inclusive range start bound (Unix ms or Unix seconds)
+    #[serde(default)]
+    pub start_at: Option<String>,
+    /// Optional inclusive range end bound (Unix ms or Unix seconds)
+    #[serde(default)]
+    pub end_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5371,13 +5387,28 @@ pub(crate) enum GlobalWireEvent {
     /// 全局配置热重载（如 CLI 执行 jeikcode ghimg 或后台变更）。
     #[serde(rename = "config_reloaded")]
     ConfigReloaded,
-    /// 侧栏项目可见性与独立置顶状态变更，跨实例实时广播对齐。
+    /// 侧栏项目可见性与独立置顶/锁定排序状态变更，跨实例实时广播对齐。
     #[serde(rename = "sidebar_projects")]
     SidebarProjects {
         hidden: Vec<String>,
         pinned: Vec<crate::sidebar_projects::PinnedProject>,
         pinned_projects: std::collections::BTreeMap<String, u64>,
         pinned_sessions: std::collections::BTreeMap<String, u64>,
+        #[serde(default)]
+        locked_projects: std::collections::BTreeMap<String, usize>,
+        #[serde(default)]
+        locked_sessions: std::collections::BTreeMap<String, usize>,
+    },
+    /// 异步项目清空任务完成广播：通知所有实例立即丢弃项目及下属全部会话缓存与运行状态。
+    #[serde(rename = "project_purged")]
+    ProjectPurged {
+        project_hash: String,
+        job_id: String,
+        deleted_session_ids: Vec<String>,
+        stopped_chats: usize,
+        stopped_bg_tasks: usize,
+        stopped_fg_tasks: usize,
+        elapsed_ms: u64,
     },
     /// Git 仓库状态变更（discard / stage / commit / pull / fetch / checkout 等），跨设备全量广播。
     /// `fetch: true` 表示「分支/远端引用可能已变」：客户端除本地刷新外，还应（按自身节流）
@@ -8752,7 +8783,7 @@ pub fn find_working_dir_for_project_hash(project_hash: &str) -> Option<PathBuf> 
 }
 
 /// Session metadata with project hash for cross-project listing
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SessionMetaWithProject {
     pub project_hash: String,
     #[serde(flatten)]
@@ -8768,6 +8799,8 @@ pub struct SessionSummary {
     pub working_dir: PathBuf,
     pub created_at: u64,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_request_at: Option<u64>,
     pub message_count: usize,
     #[serde(default)]
     pub file_size: u64,
@@ -8818,6 +8851,7 @@ fn catalog_entry_to_session_summary(
         working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir),
         created_at: u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000,
         updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
+        first_request_at: Some(u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000),
         message_count: entry.message_count,
         file_size: 0,
         approval_mode: Some(approval_mode),
@@ -12544,40 +12578,774 @@ async fn append_session_messages(
     (StatusCode::OK, Json(response)).into_response()
 }
 
-/// Search sessions by name across all projects
-fn search_sessions_by_name(keyword: &str) -> std::io::Result<Vec<SessionMetaWithProject>> {
-    search_sessions_by_name_in_root(&NativeSessionManager::sessions_root(), keyword)
+const SEARCH_MAX_MATCHES_PER_SESSION: usize = 20;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SearchContentMatchWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub message_index: usize,
+    pub part_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub snippet: String,
+    pub match_start: usize,
+    pub match_len: usize,
 }
 
-fn search_sessions_by_name_in_root(
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSearchHitWire {
+    #[serde(flatten)]
+    pub base: SessionMetaWithProject,
+    pub title_match: bool,
+    pub match_count: usize,
+    pub matches: Vec<SearchContentMatchWire>,
+}
+
+fn collapse_search_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_ws = true;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn find_case_insensitive_byte_span(text: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    if needle_chars.is_empty() {
+        return None;
+    }
+    for (start_byte, _) in text.char_indices() {
+        let mut ni = 0usize;
+        let mut end_byte = start_byte;
+        let mut matched = false;
+        'outer: for (rel_idx, ch) in text[start_byte..].char_indices() {
+            let char_end = start_byte + rel_idx + ch.len_utf8();
+            for lc in ch.to_lowercase() {
+                if needle_chars.get(ni) != Some(&lc) {
+                    break 'outer;
+                }
+                ni += 1;
+                if ni == needle_chars.len() {
+                    end_byte = char_end;
+                    matched = true;
+                    break 'outer;
+                }
+            }
+        }
+        if matched {
+            return Some((start_byte, end_byte));
+        }
+    }
+    None
+}
+
+fn build_search_snippet(
+    raw_text: &str,
+    needle_lower: &str,
+    context_before: usize,
+    context_after: usize,
+) -> Option<(String, usize, usize)> {
+    if needle_lower.is_empty() || raw_text.is_empty() {
+        return None;
+    }
+    let compact = collapse_search_whitespace(raw_text);
+    if compact.is_empty() || !compact.to_lowercase().contains(needle_lower) {
+        return None;
+    }
+    let (match_byte_start, match_byte_end) =
+        find_case_insensitive_byte_span(&compact, needle_lower)?;
+    let ctx_start = compact[..match_byte_start]
+        .char_indices()
+        .rev()
+        .nth(context_before.saturating_sub(1))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let ctx_end = compact[match_byte_end..]
+        .char_indices()
+        .nth(context_after)
+        .map(|(rel, _)| match_byte_end + rel)
+        .unwrap_or(compact.len());
+    let prefix = if ctx_start > 0 { "…" } else { "" };
+    let suffix = if ctx_end < compact.len() { "…" } else { "" };
+    let slice = &compact[ctx_start..ctx_end];
+    let snippet = format!("{prefix}{slice}{suffix}");
+    let match_start =
+        prefix.encode_utf16().count() + compact[ctx_start..match_byte_start].encode_utf16().count();
+    let match_len = compact[match_byte_start..match_byte_end]
+        .encode_utf16()
+        .count();
+    Some((snippet, match_start, match_len))
+}
+
+fn collect_task_subtask_texts(tool_name: &str, arguments: &str) -> Vec<String> {
+    if tool_name != "task" || arguments.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return Vec::new();
+    };
+    let Some(tasks) = parsed.get("tasks").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(tasks.len());
+    for item in tasks {
+        let mut pieces = Vec::new();
+        for key in ["subagent_type", "description", "prompt"] {
+            if let Some(s) = item.get(key).and_then(serde_json::Value::as_str) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    pieces.push(trimmed);
+                }
+            }
+        }
+        if !pieces.is_empty() {
+            out.push(pieces.join(" · "));
+        }
+    }
+    out
+}
+
+struct SessionMatchCollector<'a> {
+    needle_lower: &'a str,
+    max_matches: usize,
+    total: usize,
+    matches: Vec<SearchContentMatchWire>,
+    seen_call_outputs: std::collections::HashSet<String>,
+    tool_owner_by_call_id: std::collections::HashMap<String, (Option<String>, usize, String)>,
+}
+
+impl<'a> SessionMatchCollector<'a> {
+    fn new(needle_lower: &'a str, max_matches: usize) -> Self {
+        Self {
+            needle_lower,
+            max_matches,
+            total: 0,
+            matches: Vec::new(),
+            seen_call_outputs: std::collections::HashSet::new(),
+            tool_owner_by_call_id: std::collections::HashMap::new(),
+        }
+    }
+
+    fn push_hit(
+        &mut self,
+        message_index: usize,
+        message_id: Option<String>,
+        part_kind: &'static str,
+        text: Option<&str>,
+        tool_name: Option<&str>,
+    ) {
+        let Some(raw) = text.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some((snippet, match_start, match_len)) =
+            build_search_snippet(raw, self.needle_lower, 28, 52)
+        else {
+            return;
+        };
+        self.total += 1;
+        if self.matches.len() < self.max_matches {
+            self.matches.push(SearchContentMatchWire {
+                message_id,
+                message_index,
+                part_kind,
+                tool_name: tool_name.map(str::to_string),
+                snippet,
+                match_start,
+                match_len,
+            });
+        }
+    }
+
+    fn process_tool_calls<'b, I>(&mut self, msg_index: usize, msg_id: Option<&str>, tool_calls: I)
+    where
+        I: Iterator<Item = (&'b str, &'b str, &'b str)>,
+    {
+        for (call_id, raw_name, raw_args) in tool_calls {
+            let t_name = if raw_name.is_empty() {
+                "tool"
+            } else {
+                raw_name
+            };
+            if !call_id.is_empty() {
+                self.tool_owner_by_call_id.insert(
+                    call_id.to_string(),
+                    (msg_id.map(str::to_string), msg_index, t_name.to_string()),
+                );
+            }
+            if !raw_name.is_empty() {
+                self.push_hit(
+                    msg_index,
+                    msg_id.map(str::to_string),
+                    "tool_name",
+                    Some(raw_name),
+                    Some(t_name),
+                );
+            }
+            let subtasks = collect_task_subtask_texts(raw_name, raw_args);
+            let mut hit_subtask = false;
+            for st_text in subtasks {
+                if st_text.to_lowercase().contains(self.needle_lower) {
+                    self.push_hit(
+                        msg_index,
+                        msg_id.map(str::to_string),
+                        "tool_subtask",
+                        Some(&st_text),
+                        Some(t_name),
+                    );
+                    hit_subtask = true;
+                }
+            }
+            if !hit_subtask && !raw_args.is_empty() {
+                self.push_hit(
+                    msg_index,
+                    msg_id.map(str::to_string),
+                    "tool_args",
+                    Some(raw_args),
+                    Some(t_name),
+                );
+            }
+        }
+    }
+
+    fn scan_display_records(&mut self, records: &[jeikcode_capabilities::session::DisplayRecord]) {
+        for (idx, record) in records.iter().enumerate() {
+            let internal =
+                record.synthetic || record.internal_origin.as_deref() == Some("verify_cadence");
+            if record.role.eq_ignore_ascii_case("system") || internal {
+                continue;
+            }
+            let msg_id = Some(display_record_identity(record));
+            let is_notice = record.internal_origin.as_deref() == Some("turn_diagnostic")
+                || record.notice_kind.is_some()
+                || record.event_id.is_some();
+            if is_notice {
+                self.push_hit(idx, msg_id, "notice", Some(record.content.as_str()), None);
+                continue;
+            }
+            if record.role.eq_ignore_ascii_case("user") {
+                let (clean_user, _) = strip_vision_marker(&record.content);
+                self.push_hit(idx, msg_id, "user", Some(clean_user.as_str()), None);
+                continue;
+            }
+            if record.role.eq_ignore_ascii_case("assistant") {
+                self.push_hit(
+                    idx,
+                    msg_id.clone(),
+                    "reasoning",
+                    record.reasoning.as_deref(),
+                    None,
+                );
+                let msg_id_ref = msg_id.as_deref();
+                self.process_tool_calls(
+                    idx,
+                    msg_id_ref,
+                    record
+                        .tool_calls
+                        .iter()
+                        .map(|tc| (tc.id.as_str(), tc.name.as_str(), tc.arguments.as_str())),
+                );
+                self.push_hit(idx, msg_id, "text", Some(record.content.as_str()), None);
+                continue;
+            }
+            if record.role.eq_ignore_ascii_case("tool") {
+                let call_id = record.tool_call_id.as_deref().unwrap_or("");
+                if !call_id.is_empty() {
+                    if !self.seen_call_outputs.insert(call_id.to_string()) {
+                        continue;
+                    }
+                }
+                let (target_id, target_idx, tool_name) = self
+                    .tool_owner_by_call_id
+                    .get(call_id)
+                    .cloned()
+                    .map(|(oid, oidx, tname)| (oid, oidx, Some(tname)))
+                    .unwrap_or_else(|| (msg_id, idx, None));
+                self.push_hit(
+                    target_idx,
+                    target_id,
+                    "tool_output",
+                    Some(record.content.as_str()),
+                    tool_name.as_deref(),
+                );
+                continue;
+            }
+            self.push_hit(idx, msg_id, "notice", Some(record.content.as_str()), None);
+        }
+    }
+
+    fn scan_message_infos(&mut self, messages: &[MessageInfo]) {
+        for (idx, msg) in messages.iter().enumerate() {
+            if msg.role.eq_ignore_ascii_case("system") || msg.internal.unwrap_or(false) {
+                continue;
+            }
+            let msg_id = msg.id.clone();
+            let is_notice =
+                msg.internal_origin.as_deref() == Some("turn_diagnostic") || msg.notice.is_some();
+            if is_notice {
+                self.push_hit(idx, msg_id, "notice", Some(msg.content.as_str()), None);
+                continue;
+            }
+            if msg.role.eq_ignore_ascii_case("user") {
+                let text = msg.display_text.as_deref().unwrap_or(msg.content.as_str());
+                self.push_hit(idx, msg_id, "user", Some(text), None);
+                continue;
+            }
+            if msg.role.eq_ignore_ascii_case("assistant") {
+                self.push_hit(
+                    idx,
+                    msg_id.clone(),
+                    "reasoning",
+                    msg.reasoning.as_deref(),
+                    None,
+                );
+                if let Some(calls) = msg.tool_calls.as_deref() {
+                    self.process_tool_calls(
+                        idx,
+                        msg_id.as_deref(),
+                        calls
+                            .iter()
+                            .map(|tc| (tc.id.as_str(), tc.name.as_str(), tc.arguments.as_str())),
+                    );
+                }
+                self.push_hit(idx, msg_id, "text", Some(msg.content.as_str()), None);
+                continue;
+            }
+            if msg.role.eq_ignore_ascii_case("tool") {
+                let call_id = msg
+                    .tool_result
+                    .as_ref()
+                    .map(|r| r.call_id.as_str())
+                    .unwrap_or("");
+                if !call_id.is_empty() && !self.seen_call_outputs.insert(call_id.to_string()) {
+                    continue;
+                }
+                let out_text = msg
+                    .tool_result
+                    .as_ref()
+                    .filter(|_| msg.content.is_empty())
+                    .map(|r| r.summary.as_str())
+                    .unwrap_or(msg.content.as_str());
+                let (target_id, target_idx, tool_name) = self
+                    .tool_owner_by_call_id
+                    .get(call_id)
+                    .cloned()
+                    .map(|(oid, oidx, tname)| (oid, oidx, Some(tname)))
+                    .unwrap_or_else(|| (msg_id, idx, None));
+                self.push_hit(
+                    target_idx,
+                    target_id,
+                    "tool_output",
+                    Some(out_text),
+                    tool_name.as_deref(),
+                );
+                continue;
+            }
+            self.push_hit(idx, msg_id, "notice", Some(msg.content.as_str()), None);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SearchStatusFilterWire {
+    #[default]
+    All,
+    Running,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SearchTimeFieldWire {
+    #[default]
+    LastActive,
+    FirstRequest,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionSearchFilters {
+    status: SearchStatusFilterWire,
+    time_field: SearchTimeFieldWire,
+    start_at_ms: Option<u64>,
+    end_at_ms: Option<u64>,
+}
+
+fn normalize_wire_ts_ms(raw: u64) -> u64 {
+    if raw > 0 && raw < 1_000_000_000_000 {
+        raw.saturating_mul(1_000)
+    } else {
+        raw
+    }
+}
+
+impl SessionSearchFilters {
+    fn has_any_filter(&self) -> bool {
+        self.status != SearchStatusFilterWire::All
+            || self.time_field == SearchTimeFieldWire::FirstRequest
+            || self.start_at_ms.is_some()
+            || self.end_at_ms.is_some()
+    }
+
+    fn has_time_bounds(&self) -> bool {
+        self.start_at_ms.is_some() || self.end_at_ms.is_some()
+    }
+
+    fn matches_status(
+        &self,
+        session_id: &str,
+        active_ids: &std::collections::HashSet<String>,
+    ) -> bool {
+        match self.status {
+            SearchStatusFilterWire::All => true,
+            SearchStatusFilterWire::Running => active_ids.contains(session_id),
+            SearchStatusFilterWire::Idle => !active_ids.contains(session_id),
+        }
+    }
+
+    fn matches_time_ms(&self, ts_ms: u64) -> bool {
+        if !self.has_time_bounds() {
+            return true;
+        }
+        if ts_ms == 0 {
+            return false;
+        }
+        if let Some(start) = self.start_at_ms {
+            if ts_ms < start {
+                return false;
+            }
+        }
+        if let Some(end) = self.end_at_ms {
+            if ts_ms > end {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn parse_search_bound_ms(raw: Option<&str>) -> Result<Option<u64>, &'static str> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parsed = trimmed
+        .parse::<u64>()
+        .map_err(|_| "Invalid timestamp filter bound")?;
+    Ok(Some(normalize_wire_ts_ms(parsed)))
+}
+
+fn parse_search_filters(query: &SearchQuery) -> Result<SessionSearchFilters, &'static str> {
+    let status = match query
+        .status
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("all") => SearchStatusFilterWire::All,
+        Some("running") => SearchStatusFilterWire::Running,
+        Some("idle") | Some("not_running") => SearchStatusFilterWire::Idle,
+        Some(_) => return Err("Invalid status filter (expected all, running, or idle)"),
+    };
+    let time_field = match query
+        .time_field
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("last_active") => SearchTimeFieldWire::LastActive,
+        Some("first_request") => SearchTimeFieldWire::FirstRequest,
+        Some(_) => return Err("Invalid time_field (expected last_active or first_request)"),
+    };
+    let start_at_ms = parse_search_bound_ms(query.start_at.as_deref())?;
+    let end_at_ms = parse_search_bound_ms(query.end_at.as_deref())?;
+    Ok(SessionSearchFilters {
+        status,
+        time_field,
+        start_at_ms,
+        end_at_ms,
+    })
+}
+
+fn first_request_ms_from_display_records(
+    records: &[jeikcode_capabilities::session::DisplayRecord],
+) -> Option<u64> {
+    for record in records {
+        let internal =
+            record.synthetic || record.internal_origin.as_deref() == Some("verify_cadence");
+        if internal || record.role.eq_ignore_ascii_case("system") {
+            continue;
+        }
+        let is_notice = record.internal_origin.as_deref() == Some("turn_diagnostic")
+            || record.notice_kind.is_some()
+            || record.event_id.is_some();
+        if is_notice {
+            continue;
+        }
+        if record.role.eq_ignore_ascii_case("user") {
+            if let Some(ts) = record.created_at.filter(|&v| v > 0) {
+                return Some(normalize_wire_ts_ms(ts));
+            }
+        }
+    }
+    None
+}
+
+fn first_request_ms_from_message_infos(messages: &[MessageInfo]) -> Option<u64> {
+    for msg in messages {
+        if msg.role.eq_ignore_ascii_case("system")
+            || msg.internal.unwrap_or(false)
+            || msg.synthetic
+            || msg.notice.is_some()
+            || msg.internal_origin.as_deref() == Some("turn_diagnostic")
+        {
+            continue;
+        }
+        if msg.role.eq_ignore_ascii_case("user") {
+            if let Some(ts) = msg.created_at.filter(|&v| v > 0) {
+                return Some(normalize_wire_ts_ms(ts));
+            }
+        }
+    }
+    None
+}
+
+fn load_first_request_ms_for_entry(
+    sessions_root: &std::path::Path,
+    entry: &jeikcode_capabilities::session::CatalogEntry,
+) -> u64 {
+    let fallback_ms = u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0);
+    let display_manager =
+        NativeSessionManager::with_root(sessions_root.join(&entry.project_bucket));
+    if let Some((_, ref records)) = read_display_cached(&display_manager, &entry.id) {
+        if let Some(ms) = first_request_ms_from_display_records(records) {
+            return ms;
+        }
+    }
+    if let Ok(Some(view)) = crate::legacy_convert::load_catalog_session_view_in_project_root(
+        sessions_root,
+        &entry.project_bucket,
+        &entry.id,
+    ) {
+        if let Ok(msgs) = merge_catalog_session_messages_for_display(&view) {
+            if let Some(ms) = first_request_ms_from_message_infos(&msgs) {
+                return ms;
+            }
+        }
+    }
+    fallback_ms
+}
+
+/// Search sessions across ALL projects by both title and message content parts
+/// using bounded multi-threaded workers over display logs / catalog snapshots,
+/// supporting status (`running`/`idle`) and timestamp range filtering.
+fn search_sessions_deep_in_root(
     sessions_root: &std::path::Path,
     keyword: &str,
-) -> std::io::Result<Vec<SessionMetaWithProject>> {
-    let keyword_lower = keyword.to_lowercase();
-    let mut entries: Vec<_> = catalog_scan_in_root(sessions_root)?
+    filters: SessionSearchFilters,
+    active_ids: &std::collections::HashSet<String>,
+) -> std::io::Result<Vec<SessionSearchHitWire>> {
+    let needle_lower = keyword.trim().to_lowercase();
+    if needle_lower.is_empty() && !filters.has_any_filter() {
+        return Ok(Vec::new());
+    }
+    let scan = catalog_scan_in_root(sessions_root)?;
+    let active = active_catalog_location(&scan.entries);
+    let mut entries: Vec<_> = scan
         .entries
         .into_iter()
-        .filter(|entry| entry.message_count > 0)
+        .filter(|entry| {
+            !is_system_temp_dir(&entry.working_dir)
+                && catalog_entry_is_visible(sessions_root, entry, active.as_ref())
+                && filters.matches_status(&entry.id, active_ids)
+                && (filters.time_field != SearchTimeFieldWire::LastActive
+                    || filters
+                        .matches_time_ms(u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0)))
+        })
         .collect();
     crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
-    Ok(entries
-        .iter()
-        .filter(|entry| {
-            entry.name.to_lowercase().contains(&keyword_lower)
-                || entry
-                    .working_dir
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains(&keyword_lower)
-                || entry.id.to_lowercase().starts_with(&keyword_lower)
-        })
-        .map(catalog_entry_with_project)
+    entries.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let n = entries.len();
+    let worker_count = n.clamp(1, 6);
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<SessionSearchHitWire>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let entry = &entries[idx];
+                let has_needle = !needle_lower.is_empty();
+                let title_match = has_needle
+                    && (entry.name.to_lowercase().contains(&needle_lower)
+                        || entry
+                            .working_dir
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .contains(&needle_lower)
+                        || entry.id.to_lowercase().starts_with(&needle_lower));
+
+                let mut collector =
+                    SessionMatchCollector::new(&needle_lower, SEARCH_MAX_MATCHES_PER_SESSION);
+                let display_manager =
+                    NativeSessionManager::with_root(sessions_root.join(&entry.project_bucket));
+                let cached_display = read_display_cached(&display_manager, &entry.id);
+                let fallback_created_ms = u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0);
+                let updated_ms = u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0);
+                let mut first_request_ms: Option<u64> = None;
+
+                if let Some((ref meta, ref records)) = cached_display {
+                    first_request_ms = first_request_ms_from_display_records(records);
+                    if meta.complete {
+                        if has_needle {
+                            collector.scan_display_records(records);
+                        }
+                    } else if let Ok(Some(view)) =
+                        crate::legacy_convert::load_catalog_session_view_in_project_root(
+                            sessions_root,
+                            &entry.project_bucket,
+                            &entry.id,
+                        )
+                    {
+                        if let Ok(msgs) = merge_catalog_session_messages_for_display(&view) {
+                            if first_request_ms.is_none() {
+                                first_request_ms = first_request_ms_from_message_infos(&msgs);
+                            }
+                            if has_needle {
+                                collector.scan_message_infos(&msgs);
+                            }
+                        } else if has_needle {
+                            collector.scan_display_records(records);
+                        }
+                    } else if has_needle {
+                        collector.scan_display_records(records);
+                    }
+                } else if let Ok(Some(view)) =
+                    crate::legacy_convert::load_catalog_session_view_in_project_root(
+                        sessions_root,
+                        &entry.project_bucket,
+                        &entry.id,
+                    )
+                {
+                    if let Ok(msgs) = merge_catalog_session_messages_for_display(&view) {
+                        first_request_ms = first_request_ms_from_message_infos(&msgs);
+                        if has_needle {
+                            collector.scan_message_infos(&msgs);
+                        }
+                    }
+                }
+
+                let resolved_first_request_ms = first_request_ms.unwrap_or(fallback_created_ms);
+                let target_ts_ms = match filters.time_field {
+                    SearchTimeFieldWire::FirstRequest => resolved_first_request_ms,
+                    SearchTimeFieldWire::LastActive => updated_ms,
+                };
+                if !filters.matches_time_ms(target_ts_ms) {
+                    continue;
+                }
+
+                if !has_needle || title_match || collector.total > 0 {
+                    let mut base = catalog_entry_with_project(entry);
+                    base.meta.first_request_at = Some(resolved_first_request_ms / 1_000);
+                    let hit = SessionSearchHitWire {
+                        base,
+                        title_match,
+                        match_count: collector.total,
+                        matches: collector.matches,
+                    };
+                    if let Ok(mut slot) = results[idx].lock() {
+                        *slot = Some(hit);
+                    }
+                }
+            });
+        }
+    });
+
+    Ok(results
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().ok().flatten())
         .collect())
 }
 
-/// GET /sessions/search?q=keyword - Search sessions by name
-async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse {
-    if query.q.trim().is_empty() {
+/// Search sessions by name across a specific sessions root
+fn search_sessions_by_name_in_root(
+    sessions_root: &std::path::Path,
+    keyword: &str,
+    filters: SessionSearchFilters,
+    active_ids: &std::collections::HashSet<String>,
+) -> std::io::Result<Vec<SessionMetaWithProject>> {
+    let keyword_lower = keyword.trim().to_lowercase();
+    let mut entries: Vec<_> = catalog_scan_in_root(sessions_root)?
+        .entries
+        .into_iter()
+        .filter(|entry| {
+            entry.message_count > 0
+                && !is_system_temp_dir(&entry.working_dir)
+                && filters.matches_status(&entry.id, active_ids)
+        })
+        .collect();
+    crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
+    let mut out = Vec::new();
+    for entry in &entries {
+        if !keyword_lower.is_empty()
+            && !entry.name.to_lowercase().contains(&keyword_lower)
+            && !entry
+                .working_dir
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(&keyword_lower)
+            && !entry.id.to_lowercase().starts_with(&keyword_lower)
+        {
+            continue;
+        }
+        let first_req_ms = if filters.time_field == SearchTimeFieldWire::FirstRequest {
+            load_first_request_ms_for_entry(sessions_root, entry)
+        } else {
+            u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0)
+        };
+        let target_ts_ms = match filters.time_field {
+            SearchTimeFieldWire::FirstRequest => first_req_ms,
+            SearchTimeFieldWire::LastActive => {
+                u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0)
+            }
+        };
+        if !filters.matches_time_ms(target_ts_ms) {
+            continue;
+        }
+        let mut meta = catalog_entry_with_project(entry);
+        meta.meta.first_request_at = Some(first_req_ms / 1_000);
+        out.push(meta);
+    }
+    Ok(out)
+}
+
+/// GET /sessions/search?q=keyword[&include_content=1&status=running|idle&time_field=first_request|last_active&start_at=...&end_at=...] - Search sessions across all projects
+async fn search_sessions(
+    State(state): State<AppState>,
+    Query(query): Query<SearchQuery>,
+) -> impl IntoResponse {
+    let filters = match parse_search_filters(&query) {
+        Ok(f) => f,
+        Err(msg) => return (StatusCode::BAD_REQUEST, Json(msg)).into_response(),
+    };
+    if query.q.trim().is_empty() && !filters.has_any_filter() {
         return (
             StatusCode::BAD_REQUEST,
             Json("Search keyword cannot be empty"),
@@ -12585,8 +13353,41 @@ async fn search_sessions(Query(query): Query<SearchQuery>) -> impl IntoResponse 
             .into_response();
     }
 
+    let include_content = query
+        .include_content
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let sessions_root = NativeSessionManager::sessions_root();
     let keyword = query.q;
-    match run_session_catalog_io(move || search_sessions_by_name(&keyword)).await {
+    let active_ids: std::collections::HashSet<String> =
+        if filters.status != SearchStatusFilterWire::All {
+            collect_active_chat_ids(&state).await.into_iter().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+    if include_content {
+        return match tokio::task::spawn_blocking(move || {
+            search_sessions_deep_in_root(&sessions_root, &keyword, filters, &active_ids)
+        })
+        .await
+        {
+            Ok(Ok(hits)) => Json(hits).into_response(),
+            Ok(Err(e)) => {
+                let msg = format!("Failed to search sessions: {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
+            }
+            Err(e) => {
+                let msg = format!("Search worker failed: {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(msg)).into_response()
+            }
+        };
+    }
+
+    match run_session_catalog_io(move || {
+        search_sessions_by_name_in_root(&sessions_root, &keyword, filters, &active_ids)
+    })
+    .await
+    {
         Ok(sessions) => Json(sessions).into_response(),
         Err(e) => {
             let msg = format!("Failed to search sessions: {}", e);
@@ -13070,6 +13871,399 @@ async fn delete_session(
         }
     })
     .await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PurgeSidebarProjectRequest {
+    pub hash: String,
+    #[serde(default)]
+    pub clear_sessions: Option<bool>,
+    #[serde(default)]
+    pub force_stop: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PurgeSidebarProjectResponse {
+    pub ok: bool,
+    pub job_id: String,
+    pub status: &'static str,
+    pub queued_sessions: usize,
+    pub stopped_chats: usize,
+    pub stopped_bg_tasks: usize,
+    pub stopped_fg_tasks: usize,
+    pub sidebar: sidebar_projects::SidebarView,
+}
+
+fn collect_project_bucket_session_ids_in_root(
+    sessions_root: &std::path::Path,
+    project_bucket: &str,
+) -> Vec<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let bucket_dir = sessions_root.join(project_bucket);
+    let Ok(entries) = std::fs::read_dir(&bucket_dir) else {
+        return Vec::new();
+    };
+    const KNOWN_EXTS: &[&str] = &[
+        ".display.idx.jsonl",
+        ".display.meta.json",
+        ".display.jsonl",
+        ".toolmetrics.jsonl",
+        ".model-switches.jsonl",
+        ".trace.jsonl.old",
+        ".trace.jsonl",
+        ".pending_permission.json",
+        ".precompact.json",
+        ".presentation.json",
+        ".ui.json",
+        ".request.json",
+        ".bashkw.json",
+        ".images.json",
+        ".rewind.txn",
+        ".snapshot",
+        ".inflight",
+        ".rewind",
+        ".jsonl",
+        ".meta",
+        ".json",
+    ];
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".lock") {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            // `artifacts/<id>` or subdirs named by session id
+            if uuid::Uuid::parse_str(&name).is_ok() {
+                ids.insert(name);
+            }
+            continue;
+        }
+        for ext in KNOWN_EXTS {
+            if let Some(stem) = name.strip_suffix(ext) {
+                let clean = stem.trim();
+                if !clean.is_empty() {
+                    ids.insert(clean.to_string());
+                }
+                break;
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn purge_project_disk_sessions_concurrent_in_root(
+    sessions_root: &std::path::Path,
+    project_bucket: &str,
+    session_ids: &[String],
+) -> Vec<String> {
+    if session_ids.is_empty() && !sessions_root.join(project_bucket).exists() {
+        return Vec::new();
+    }
+    let n = session_ids.len();
+    let deleted: Vec<std::sync::Mutex<Option<String>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    if n > 0 {
+        let worker_count = n.clamp(1, 6);
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let sid = &session_ids[idx];
+                    invalidate_display_log_cache(sid);
+                    match crate::legacy_convert::delete_catalog_session_in_root(
+                        sessions_root,
+                        project_bucket,
+                        sid,
+                    ) {
+                        Ok(()) => {
+                            if let Ok(mut slot) = deleted[idx].lock() {
+                                *slot = Some(sid.clone());
+                            }
+                        }
+                        Err(error)
+                            if error
+                                .downcast_ref::<SessionStoreError>()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                        {
+                            if let Ok(mut slot) = deleted[idx].lock() {
+                                *slot = Some(sid.clone());
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                project_bucket = %project_bucket,
+                                session_id = %sid,
+                                error = ?error,
+                                "concurrent purge failed to delete catalog session"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+    // Clean any remaining residual sidecar files / empty bucket directory.
+    let _ = crate::legacy_convert::delete_catalog_project_in_root(sessions_root, project_bucket);
+    deleted
+        .into_iter()
+        .filter_map(|slot| slot.into_inner().ok().flatten())
+        .collect()
+}
+
+async fn clear_session_queue_completely(session_id: &str) {
+    let _claim_guard = queue_claim_lock_for_session(session_id).lock().await;
+    let map = get_session_queues_map().await;
+    map.write().await.remove(session_id);
+    let claims = get_session_queue_claims_map().await;
+    claims.write().await.remove(session_id);
+    let revisions = get_session_queue_revisions_map().await;
+    revisions.write().await.remove(session_id);
+    if let Some(path) = session_queue_file_path(session_id) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    if let Some(path) = session_queue_claims_path(session_id) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    publish_global(GlobalWireEvent::QueueUpdated {
+        session_id: session_id.to_string(),
+    });
+}
+
+/// POST /projects/sidebar/purge - Hide a project and asynchronously purge all its sessions,
+/// force-stopping active chats, foreground/background tasks, and on-disk session storage.
+async fn purge_sidebar_project(
+    State(state): State<AppState>,
+    Json(body): Json<PurgeSidebarProjectRequest>,
+) -> impl IntoResponse {
+    let hash = body.hash.trim().to_string();
+    if hash.is_empty() || !valid_project_bucket(&hash) {
+        return json_error(StatusCode::BAD_REQUEST, "valid project hash is required")
+            .into_response();
+    }
+    if body.clear_sessions == Some(false) {
+        let view = tokio::task::spawn_blocking(move || sidebar_projects::hide_hash(&hash))
+            .await
+            .unwrap_or_default();
+        sidebar_projects::publish_view(&view);
+        return (
+            StatusCode::OK,
+            Json(PurgeSidebarProjectResponse {
+                ok: true,
+                job_id: String::new(),
+                status: "completed",
+                queued_sessions: 0,
+                stopped_chats: 0,
+                stopped_bg_tasks: 0,
+                stopped_fg_tasks: 0,
+                sidebar: view,
+            }),
+        )
+            .into_response();
+    }
+
+    let job_id = format!("purge_{}", uuid::Uuid::new_v4().simple());
+    let started_at = std::time::Instant::now();
+    let sessions_root = NativeSessionManager::sessions_root();
+    let sidebar_path = sidebar_projects::sidebar_file_path();
+    let flight_guard = sidebar_projects::mark_project_purging(&hash);
+
+    // 1. Collect all sessions belonging to this project bucket (on disk + in-memory registries + drafts).
+    let hash_scan = hash.clone();
+    let sessions_root_scan = sessions_root.clone();
+    let mut target_set: std::collections::BTreeSet<String> =
+        tokio::task::spawn_blocking(move || {
+            collect_project_bucket_session_ids_in_root(&sessions_root_scan, &hash_scan)
+        })
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    for entry in
+        jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global().list_all()
+    {
+        if project_bucket_for_path(&entry.working_dir) == hash
+            || hash_path(&jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                &entry.working_dir,
+            )) == hash
+        {
+            target_set.insert(entry.session_id);
+        }
+    }
+    for (draft_sid, draft_dir) in crate::native_live::all_session_drafts() {
+        if project_bucket_for_path(&draft_dir) == hash
+            || hash_path(&jeikcode_capabilities::pathnorm::strip_verbatim_path(
+                &draft_dir,
+            )) == hash
+        {
+            target_set.insert(draft_sid);
+        }
+    }
+    let target_session_ids: Vec<String> = target_set.iter().cloned().collect();
+
+    // 2. Immediately persist sidebar hide/pin/lock cleanup so UI updates cleanly without waiting.
+    let hash_for_sidebar = hash.clone();
+    let sids_for_sidebar = target_session_ids.clone();
+    let sidebar_path_init = sidebar_path.clone();
+    let sidebar = tokio::task::spawn_blocking(move || {
+        sidebar_projects::purge_project_state_in(
+            &sidebar_path_init,
+            &hash_for_sidebar,
+            &sids_for_sidebar,
+        )
+    })
+    .await
+    .unwrap_or_default();
+    sidebar_projects::publish_view(&sidebar);
+
+    // 3. Immediately force-stop active chats, foreground/background tasks, approvals, and queues (non-blocking).
+    let mut stopped_chats = 0usize;
+    let mut stopped_bg_tasks = 0usize;
+    let mut stopped_fg_tasks = 0usize;
+    let force_stop = body.force_stop.unwrap_or(true);
+    if force_stop {
+        let active_set: std::collections::HashSet<String> =
+            collect_active_chat_ids(&state).await.into_iter().collect();
+        for sid in &target_session_ids {
+            let is_active = active_set.contains(sid);
+            if is_active {
+                stopped_chats += 1;
+            }
+            let _ = state.active_chats.stop_alias_owned(sid.clone()).await;
+            let _ = crate::native_live::cancel_via_registry(sid);
+            let bg_count =
+                jeikcode_capabilities::tools::bash_runtime::active_background_tasks_for_session(
+                    sid,
+                )
+                .len();
+            let sub_count = jeikcode_capabilities::tools::task::cancel_subagents_for_session(sid);
+            let bash_killed = jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(sid);
+            stopped_bg_tasks += bg_count;
+            stopped_fg_tasks += bash_killed.saturating_sub(bg_count) + sub_count;
+
+            state.pending_permissions.deliver_all_for_session(
+                sid,
+                jeikcode_capabilities::tools::PermissionDecision::Deny,
+            );
+            state.pending_user_inputs.unregister_session(sid);
+            clear_session_queue_completely(sid).await;
+            if is_active {
+                publish_global(GlobalWireEvent::RuntimeActivity {
+                    session_id: sid.clone(),
+                    revision: u64::try_from(jeikcode_capabilities::session::now_ms()).unwrap_or(0),
+                    running: false,
+                    phase: None,
+                    phase_started_at: None,
+                    owner: None,
+                });
+                publish_global(GlobalWireEvent::Activity {
+                    session_id: sid.clone(),
+                    running: false,
+                    terminal: Some("stopped"),
+                    status: None,
+                });
+            }
+        }
+    }
+
+    let queued_sessions = target_session_ids.len();
+    let resp = PurgeSidebarProjectResponse {
+        ok: true,
+        job_id: job_id.clone(),
+        status: "purging",
+        queued_sessions,
+        stopped_chats,
+        stopped_bg_tasks,
+        stopped_fg_tasks,
+        sidebar: sidebar.clone(),
+    };
+
+    // 4. Spawn non-blocking background worker pipeline to finish runtime teardown + parallel disk wipe.
+    let bg_state = state.clone();
+    let bg_hash = hash.clone();
+    let bg_job_id = job_id.clone();
+    let bg_sids = target_session_ids.clone();
+    let working_dir_fallback = find_working_dir_for_project_hash(&bg_hash)
+        .unwrap_or_else(|| bg_state.bind_working_dir.clone());
+    tokio::spawn(async move {
+        let _guard = flight_guard;
+        // Phase A: Release active chat leases / runtimes / MCP / sidecar state concurrently.
+        let mut release_join = tokio::task::JoinSet::new();
+        for sid in bg_sids.clone() {
+            let st = bg_state.clone();
+            let wd = working_dir_fallback.clone();
+            release_join.spawn(async move {
+                let _ = st
+                    .active_chats
+                    .stop_and_wait(sid.clone(), Some(std::time::Duration::from_millis(1200)))
+                    .await;
+                crate::native_live::force_release_session_for_purge(&sid).await;
+                jeikcode_capabilities::session::inputs::clear_global(&sid);
+                jeikcode_capabilities::session::partial::clear_global(&sid);
+                let _ = jeikcode_capabilities::tools::task::cancel_subagents_for_session(&sid);
+                let _ = jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&sid);
+                jeikcode_capabilities::tools::cleanup_session_logs(&sid).await;
+                crate::live_api::live_clear_session_approval_mode(&sid);
+                let pool = jeikcode_capabilities::mcp::SessionMcpPool::global();
+                pool.retire_session(&wd, &sid).await;
+                pool.retire_session_id(&sid).await;
+                clear_session_queue_completely(&sid).await;
+                st.active_chats.clear_session(&sid).await;
+            });
+        }
+        while release_join.join_next().await.is_some() {}
+
+        // Phase B: Multi-threaded fast disk purge across bounded OS worker threads.
+        let hash_disk = bg_hash.clone();
+        let sids_disk = bg_sids.clone();
+        let sessions_root_disk = sessions_root.clone();
+        let deleted_session_ids = tokio::task::spawn_blocking(move || {
+            purge_project_disk_sessions_concurrent_in_root(
+                &sessions_root_disk,
+                &hash_disk,
+                &sids_disk,
+            )
+        })
+        .await
+        .unwrap_or(bg_sids);
+
+        // Phase C: Clean schedules pointing to deleted sessions + broadcast updates.
+        let deleted_set: std::collections::HashSet<String> =
+            deleted_session_ids.iter().cloned().collect();
+        let _ = crate::api_schedule::clear_sessions_for_purge(&deleted_set).await;
+
+        let hash_final = bg_hash.clone();
+        let sids_final = deleted_session_ids.clone();
+        let sidebar_path_final = sidebar_path.clone();
+        let final_view = tokio::task::spawn_blocking(move || {
+            sidebar_projects::purge_project_state_in(&sidebar_path_final, &hash_final, &sids_final)
+        })
+        .await
+        .unwrap_or_default();
+        sidebar_projects::publish_view(&final_view);
+
+        for sid in &deleted_session_ids {
+            publish_global(GlobalWireEvent::SessionDeleted {
+                session_id: sid.clone(),
+                project_hash: bg_hash.clone(),
+            });
+        }
+        publish_global(GlobalWireEvent::ProjectPurged {
+            project_hash: bg_hash,
+            job_id: bg_job_id,
+            deleted_session_ids,
+            stopped_chats,
+            stopped_bg_tasks,
+            stopped_fg_tasks,
+            elapsed_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    });
+
+    (StatusCode::ACCEPTED, Json(resp)).into_response()
 }
 
 /// Rename request body
@@ -28422,6 +29616,15 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             "/projects/sidebar/pin-session",
             post(sidebar_projects::pin_sidebar_session),
         )
+        .route(
+            "/projects/sidebar/reorder-pins",
+            post(sidebar_projects::reorder_sidebar_pins),
+        )
+        .route(
+            "/projects/sidebar/lock-slots",
+            post(sidebar_projects::update_sidebar_lock_slots),
+        )
+        .route("/projects/sidebar/purge", post(purge_sidebar_project))
         .route("/projects/:hash/sessions", get(get_project_sessions))
         .route("/sessions/:id/messages", post(append_session_messages))
         .route("/sessions/:id/seen", post(mark_session_seen))
@@ -28822,6 +30025,11 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         println!(
             "  POST   /projects/sidebar/pin-session   - Pin or unpin a session in the sidebar"
         );
+        println!("  POST   /projects/sidebar/reorder-pins  - Persist pinned item order in sidebar");
+        println!("  POST   /projects/sidebar/lock-slots    - Persist unpinned slot lock order");
+        println!(
+            "  POST   /projects/sidebar/purge         - Hide project and purge sessions/tasks asynchronously"
+        );
         println!("  GET    /projects/:hash/sessions        - List sessions in a project");
         println!("  GET    /projects/:hash/sessions/:id    - Get session detail");
         println!("  GET    /projects/:hash/sessions/:id/lineage - Get fork lineage and branches");
@@ -28829,7 +30037,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         println!("  PATCH  /projects/:hash/sessions/:id/rename - Rename a session");
         println!("  POST   /projects/:hash/sessions/:id/repair - Inspect or repair a session");
         println!("  GET    /sessions                       - List all sessions (cross-project)");
-        println!("  GET    /sessions/search?q=<keyword>    - Search sessions by name");
+        println!("  GET    /sessions/search?q=<keyword>[&include_content=1&status=running|idle&time_field=first_request|last_active&start_at=...&end_at=...] - Search sessions");
         println!("  GET    /models                         - List available models");
         println!("  POST   /chat                           - Stream chat response (SSE)");
         println!("  GET    /v1/models                      - OpenAI/Responses model list (id = account/model)");
@@ -32333,12 +33541,679 @@ mod tests {
         drop(lease);
 
         let global = list_all_sessions_in_root(tmp.path(), None).unwrap();
-        let search = search_sessions_by_name_in_root(tmp.path(), "可搜索").unwrap();
+        let search = search_sessions_by_name_in_root(
+            tmp.path(),
+            "可搜索",
+            SessionSearchFilters::default(),
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
 
         assert_eq!(global.len(), 1);
         assert_eq!(global[0].meta.name, "可搜索的历史标题");
         assert_eq!(search.len(), 1);
         assert_eq!(search[0].meta.id, session_id);
+    }
+
+    #[test]
+    fn deep_search_extracts_all_parts_with_utf16_offsets_and_concurrent_purge_wipes_bucket() {
+        use jeikcode_capabilities::session::{
+            DisplayRecord, DisplayToolCall, PresentationFile, SessionManager, SessionMeta,
+            SessionOrigin, StorageOwner,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bucket = "0123456789abcdef";
+        let sid = "deep-search-scheduled-1";
+        let manager = SessionManager::with_root(tmp.path().join(bucket));
+        let lease = manager.acquire_lease(sid).unwrap();
+        let mut assistant_msg = jeikcode_kernel::message::Message::assistant(
+            "已排查 TaskCoordinator 并发锁",
+            vec![jeikcode_kernel::tool::ToolCall {
+                id: "call_1".to_string(),
+                name: "grep".to_string(),
+                arguments: r#"{"pattern":"TaskCoordinator","path":"src/"}"#.to_string(),
+            }],
+        );
+        assistant_msg.reasoning = Some("正在检查 🚀 TaskCoordinator 原子状态".to_string());
+        let mut tool_msg = jeikcode_kernel::message::Message::tool_result(
+            "call_1",
+            "src/coordinator.rs:88: pub struct TaskCoordinator",
+            false,
+        );
+        tool_msg.tool_call_id = Some("call_1".to_string());
+
+        let snapshot = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            jeikcode_kernel::message::Message::user("请检查 TaskCoordinator 并发安全"),
+            assistant_msg,
+            tool_msg,
+        ]);
+        let mut meta = SessionMeta::new(sid, "/project", 10);
+        meta.name = "定时巡检任务".to_string();
+        meta.user_renamed = true;
+        meta.owner = StorageOwner::Native;
+        meta.origin = SessionOrigin::Scheduled;
+        meta.message_count = 3;
+        manager
+            .commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        let records = vec![
+            DisplayRecord {
+                turn_id: 1,
+                index: 0,
+                seq: 1,
+                role: "user".into(),
+                id: Some("u-1".into()),
+                content: "请检查 TaskCoordinator 并发安全".into(),
+                ..Default::default()
+            },
+            DisplayRecord {
+                turn_id: 1,
+                index: 1,
+                seq: 2,
+                role: "assistant".into(),
+                id: Some("a-1".into()),
+                content: "已排查 TaskCoordinator 并发锁".into(),
+                reasoning: Some("正在检查 🚀 TaskCoordinator 原子状态".into()),
+                tool_calls: vec![DisplayToolCall {
+                    id: "call_1".into(),
+                    name: "grep".into(),
+                    arguments: r#"{"pattern":"TaskCoordinator","path":"src/"}"#.into(),
+                }],
+                ..Default::default()
+            },
+            DisplayRecord {
+                turn_id: 1,
+                index: 2,
+                seq: 3,
+                role: "tool".into(),
+                id: Some("t-1".into()),
+                tool_call_id: Some("call_1".into()),
+                content: "src/coordinator.rs:88: pub struct TaskCoordinator".into(),
+                ..Default::default()
+            },
+        ];
+        manager.write_display_backfill(sid, &records, 1).unwrap();
+        drop(lease);
+
+        let hits = search_sessions_deep_in_root(
+            tmp.path(),
+            "taskcoordinator",
+            SessionSearchFilters::default(),
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].base.meta.is_scheduled, true);
+        assert_eq!(hits[0].base.meta.origin.as_deref(), Some("scheduled"));
+        assert!(!hits[0].title_match);
+        assert_eq!(hits[0].match_count, 5);
+        assert_eq!(hits[0].matches[0].part_kind, "user");
+        assert_eq!(hits[0].matches[1].part_kind, "reasoning");
+        // Verify UTF-16 slice offset accuracy after surrogate pair emoji 🚀!
+        let r_hit = &hits[0].matches[1];
+        let r_utf16: Vec<u16> = r_hit.snippet.encode_utf16().collect();
+        let r_slice =
+            String::from_utf16(&r_utf16[r_hit.match_start..r_hit.match_start + r_hit.match_len])
+                .unwrap();
+        assert_eq!(r_slice, "TaskCoordinator");
+        assert_eq!(hits[0].matches[2].part_kind, "tool_args");
+        assert_eq!(hits[0].matches[3].part_kind, "text");
+        assert_eq!(hits[0].matches[4].part_kind, "tool_output");
+        // Tool output maps back to owning assistant message_id ("a-1") for direct scroll jump
+        assert_eq!(hits[0].matches[4].message_id.as_deref(), Some("a-1"));
+
+        // Verify concurrent bucket purge wipes files + directory cleanly
+        let sids = collect_project_bucket_session_ids_in_root(tmp.path(), bucket);
+        assert_eq!(sids, vec![sid.to_string()]);
+        let deleted = purge_project_disk_sessions_concurrent_in_root(tmp.path(), bucket, &sids);
+        assert_eq!(deleted, vec![sid.to_string()]);
+        assert!(!tmp.path().join(bucket).exists());
+    }
+
+    #[tokio::test]
+    async fn sidebar_pin_lock_deep_search_and_purge_http_routes_roundtrip() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use axum::routing::{get, post};
+        use jeikcode_capabilities::session::{
+            DisplayRecord, PresentationFile, SessionManager, SessionMeta, SessionOrigin,
+            StorageOwner,
+        };
+        use tower::ServiceExt as _;
+
+        let home = ScopedChatHome::new();
+        let sessions_root = NativeSessionManager::sessions_root();
+        let bucket = "abcdef0123456789";
+        let other_bucket = "9876543210fedcba";
+        let sid = "route-deep-scheduled-1";
+        let other_sid = "route-unpinned-2";
+
+        let manager = SessionManager::with_root(sessions_root.join(bucket));
+        let lease = manager.acquire_lease(sid).unwrap();
+        let snapshot = jeikcode_kernel::message::SessionSnapshot::new(vec![
+            jeikcode_kernel::message::Message::user("check routeprobe_needle in user turn"),
+            jeikcode_kernel::message::Message::assistant(
+                "summary without needle",
+                vec![jeikcode_kernel::tool::ToolCall {
+                    id: "call_r1".into(),
+                    name: "grep".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            jeikcode_kernel::message::Message::tool_result(
+                "call_r1",
+                "output contains routeprobe_needle result",
+                false,
+            ),
+        ]);
+        let mut meta = SessionMeta::new(sid, "/route/project", 1_762_400_000_000);
+        meta.updated_at = 1_762_405_000_000;
+        meta.name = "定时航线任务".into();
+        meta.user_renamed = true;
+        meta.owner = StorageOwner::Native;
+        meta.origin = SessionOrigin::Scheduled;
+        meta.message_count = 3;
+        manager
+            .commit_native_import(
+                &lease,
+                Some(&snapshot),
+                Some(&PresentationFile::default()),
+                &meta,
+            )
+            .unwrap();
+        let records = vec![
+            DisplayRecord {
+                turn_id: 1,
+                index: 0,
+                seq: 1,
+                role: "user".into(),
+                id: Some("u-route-1".into()),
+                content: "check routeprobe_needle in user turn".into(),
+                created_at: Some(1_762_401_000_000),
+                ..Default::default()
+            },
+            DisplayRecord {
+                turn_id: 1,
+                index: 1,
+                seq: 2,
+                role: "assistant".into(),
+                id: Some("a-route-1".into()),
+                content: "summary without needle".into(),
+                tool_calls: vec![jeikcode_capabilities::session::DisplayToolCall {
+                    id: "call_r1".into(),
+                    name: "grep".into(),
+                    arguments: "{}".into(),
+                }],
+                ..Default::default()
+            },
+            DisplayRecord {
+                turn_id: 1,
+                index: 2,
+                seq: 3,
+                role: "tool".into(),
+                id: Some("t-route-1".into()),
+                tool_call_id: Some("call_r1".into()),
+                content: "output contains routeprobe_needle result".into(),
+                ..Default::default()
+            },
+        ];
+        manager.write_display_backfill(sid, &records, 1).unwrap();
+        drop(lease);
+
+        let app = Router::new()
+            .route("/sessions/search", get(search_sessions))
+            .route(
+                "/projects/sidebar/hide",
+                post(sidebar_projects::hide_sidebar_project),
+            )
+            .route(
+                "/projects/sidebar/reveal",
+                post(sidebar_projects::reveal_sidebar_project),
+            )
+            .route(
+                "/projects/sidebar/pin-project",
+                post(sidebar_projects::pin_sidebar_project),
+            )
+            .route(
+                "/projects/sidebar/pin-session",
+                post(sidebar_projects::pin_sidebar_session),
+            )
+            .route(
+                "/projects/sidebar/reorder-pins",
+                post(sidebar_projects::reorder_sidebar_pins),
+            )
+            .route(
+                "/projects/sidebar/lock-slots",
+                post(sidebar_projects::update_sidebar_lock_slots),
+            )
+            .route("/projects/sidebar/purge", post(purge_sidebar_project))
+            .with_state(chat_test_state(&home));
+
+        let post_json = |uri: &str, payload: serde_json::Value| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+
+        // 1. Hide project first, then verify deep search STILL penetrates hidden projects
+        let hide_res = app
+            .clone()
+            .oneshot(post_json(
+                "/projects/sidebar/hide",
+                serde_json::json!({ "hash": bucket }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(hide_res.status(), StatusCode::OK);
+
+        let search_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions/search?q=routeprobe_needle&include_content=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_res.status(), StatusCode::OK);
+        let search_bytes = axum::body::to_bytes(search_res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let hits: serde_json::Value = serde_json::from_slice(&search_bytes).unwrap();
+        let hits_arr = hits.as_array().expect("search response must be JSON array");
+        assert_eq!(hits_arr.len(), 1);
+        assert_eq!(hits_arr[0]["id"], sid);
+        assert_eq!(hits_arr[0]["is_scheduled"], true);
+        assert_eq!(hits_arr[0]["origin"], "scheduled");
+        assert_eq!(hits_arr[0]["title_match"], false);
+        assert_eq!(hits_arr[0]["match_count"], 2);
+        assert_eq!(hits_arr[0]["matches"][0]["part_kind"], "user");
+        assert_eq!(hits_arr[0]["matches"][1]["part_kind"], "tool_output");
+        assert_eq!(hits_arr[0]["matches"][1]["message_id"], "a-route-1");
+        assert_eq!(hits_arr[0]["first_request_at"], 1_762_401_000);
+
+        // 1b. Bare empty search without filters returns 400; empty query WITH status/time filters returns 200.
+        let bare_empty_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions/search?q=")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bare_empty_res.status(), StatusCode::BAD_REQUEST);
+
+        let filtered_empty_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions/search?q=&include_content=1&status=idle&time_field=first_request&start_at=1762401000000&end_at=1762401000999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_empty_res.status(), StatusCode::OK);
+        let filtered_empty_hits: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(filtered_empty_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filtered_empty_hits.as_array().unwrap().len(), 1);
+        assert_eq!(filtered_empty_hits[0]["id"], sid);
+        assert_eq!(filtered_empty_hits[0]["first_request_at"], 1_762_401_000);
+
+        // 1c. Running filter excludes idle session; first_request range excludes created_at-only window
+        let running_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions/search?q=routeprobe_needle&include_content=1&status=running")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(running_res.status(), StatusCode::OK);
+        let running_hits: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(running_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(running_hits.as_array().unwrap().len(), 0);
+
+        let wrong_first_req_window = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions/search?q=routeprobe_needle&include_content=1&time_field=first_request&start_at=1762400000000&end_at=1762400500999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_first_req_window.status(), StatusCode::OK);
+        let wrong_hits: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(wrong_first_req_window.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wrong_hits.as_array().unwrap().len(), 0);
+
+        let last_active_window = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sessions/search?q=routeprobe_needle&include_content=1&time_field=last_active&start_at=1762405000000&end_at=1762405000999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(last_active_window.status(), StatusCode::OK);
+        let last_active_hits: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(last_active_window.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last_active_hits.as_array().unwrap().len(), 1);
+
+        // 2. Reveal + pin + reorder-pins + lock-slots roundtrip
+        let reveal_res = app
+            .clone()
+            .oneshot(post_json(
+                "/projects/sidebar/reveal",
+                serde_json::json!({ "hash": bucket }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reveal_res.status(), StatusCode::OK);
+        let _ = app
+            .clone()
+            .oneshot(post_json(
+                "/projects/sidebar/pin-project",
+                serde_json::json!({ "hash": bucket, "pinned": true }),
+            ))
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(post_json(
+                "/projects/sidebar/pin-session",
+                serde_json::json!({ "session_id": sid, "pinned": true }),
+            ))
+            .await
+            .unwrap();
+
+        let reorder_res = app
+            .clone()
+            .oneshot(post_json(
+                "/projects/sidebar/reorder-pins",
+                serde_json::json!({
+                    "pinned_projects": { bucket: 777777 },
+                    "pinned_sessions": { sid: 888888 }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reorder_res.status(), StatusCode::OK);
+        let reorder_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(reorder_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reorder_json["pinned_projects"][bucket], 777777);
+        assert_eq!(reorder_json["pinned_sessions"][sid], 888888);
+
+        let lock_res = app
+            .clone()
+            .oneshot(post_json(
+                "/projects/sidebar/lock-slots",
+                serde_json::json!({
+                    "locked_projects": { bucket: 0, other_bucket: 0 },
+                    "locked_sessions": { sid: 1, other_sid: 5 }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lock_res.status(), StatusCode::OK);
+        let lock_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(lock_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        // Pinned items must stay excluded from locked_* maps while unpinned slot 0 & 5 persist
+        assert!(lock_json["locked_projects"].get(bucket).is_none());
+        assert!(lock_json["locked_sessions"].get(sid).is_none());
+        assert_eq!(lock_json["locked_projects"][other_bucket], 0);
+        assert_eq!(lock_json["locked_sessions"][other_sid], 5);
+
+        // 3. Purge route returns 202 Accepted immediately and completes background deletion
+        let mut global_rx = global_events().subscribe();
+        let purge_res = app
+            .oneshot(post_json(
+                "/projects/sidebar/purge",
+                serde_json::json!({
+                    "hash": bucket,
+                    "clear_sessions": true,
+                    "force_stop": true
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(purge_res.status(), StatusCode::ACCEPTED);
+        let purge_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(purge_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(purge_json["status"], "purging");
+        assert!(purge_json["sidebar"]["pinned_projects"]
+            .get(bucket)
+            .is_none());
+        assert!(purge_json["sidebar"]["pinned_sessions"].get(sid).is_none());
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut observed_purged = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, global_rx.recv()).await {
+                Ok(Ok(GlobalWireEvent::ProjectPurged {
+                    project_hash,
+                    deleted_session_ids,
+                    ..
+                })) if project_hash == bucket => {
+                    assert!(deleted_session_ids.contains(&sid.to_string()));
+                    observed_purged = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(observed_purged, "ProjectPurged wire event must fire");
+        assert!(!sessions_root.join(bucket).exists());
+    }
+
+    #[test]
+    fn deep_search_filters_by_status_and_first_request_vs_last_active_time() {
+        use jeikcode_capabilities::session::{
+            DisplayRecord, PresentationFile, SessionManager, SessionMeta, SessionOrigin,
+            StorageOwner,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bucket = "0123456789abcdef";
+        let manager = SessionManager::with_root(tmp.path().join(bucket));
+
+        let create_sess =
+            |sid: &str, name: &str, created_ms: i64, first_req_ms: u64, updated_ms: i64| {
+                let lease = manager.acquire_lease(sid).unwrap();
+                let snapshot = jeikcode_kernel::message::SessionSnapshot::new(vec![
+                    jeikcode_kernel::message::Message::user("common filterprobe body"),
+                    jeikcode_kernel::message::Message::assistant("reply", vec![]),
+                ]);
+                let mut meta = SessionMeta::new(sid, "/filter/project", created_ms);
+                meta.updated_at = updated_ms;
+                meta.name = name.into();
+                meta.user_renamed = true;
+                meta.owner = StorageOwner::Native;
+                meta.origin = SessionOrigin::Manual;
+                meta.message_count = 2;
+                manager
+                    .commit_native_import(
+                        &lease,
+                        Some(&snapshot),
+                        Some(&PresentationFile::default()),
+                        &meta,
+                    )
+                    .unwrap();
+                let records = vec![
+                    DisplayRecord {
+                        turn_id: 1,
+                        index: 0,
+                        seq: 1,
+                        role: "user".into(),
+                        id: Some(format!("u-{sid}")),
+                        content: "common filterprobe body".into(),
+                        created_at: Some(first_req_ms),
+                        ..Default::default()
+                    },
+                    DisplayRecord {
+                        turn_id: 1,
+                        index: 1,
+                        seq: 2,
+                        role: "assistant".into(),
+                        id: Some(format!("a-{sid}")),
+                        content: "reply".into(),
+                        created_at: Some(u64::try_from(updated_ms).unwrap_or(0)),
+                        ..Default::default()
+                    },
+                ];
+                manager.write_display_backfill(sid, &records, 1).unwrap();
+                drop(lease);
+            };
+
+        create_sess(
+            "s-running",
+            "运行会话 Alpha",
+            1_762_400_000_000,
+            1_762_401_000_000,
+            1_762_409_000_000,
+        );
+        create_sess(
+            "s-idle",
+            "空闲会话 Beta",
+            1_762_402_000_000,
+            1_762_403_000_000,
+            1_762_404_000_000,
+        );
+
+        let active_ids: std::collections::HashSet<String> =
+            ["s-running".to_string()].into_iter().collect();
+
+        // Running + empty keyword
+        let running_only = search_sessions_deep_in_root(
+            tmp.path(),
+            "",
+            SessionSearchFilters {
+                status: SearchStatusFilterWire::Running,
+                ..Default::default()
+            },
+            &active_ids,
+        )
+        .unwrap();
+        assert_eq!(running_only.len(), 1);
+        assert_eq!(running_only[0].base.meta.id, "s-running");
+
+        // Idle + keyword
+        let idle_only = search_sessions_deep_in_root(
+            tmp.path(),
+            "filterprobe",
+            SessionSearchFilters {
+                status: SearchStatusFilterWire::Idle,
+                ..Default::default()
+            },
+            &active_ids,
+        )
+        .unwrap();
+        assert_eq!(idle_only.len(), 1);
+        assert_eq!(idle_only[0].base.meta.id, "s-idle");
+
+        // FirstRequest time range hits ONLY s-running first user turn
+        let first_req_hits = search_sessions_deep_in_root(
+            tmp.path(),
+            "filterprobe",
+            SessionSearchFilters {
+                status: SearchStatusFilterWire::All,
+                time_field: SearchTimeFieldWire::FirstRequest,
+                start_at_ms: Some(1_762_401_000_000),
+                end_at_ms: Some(1_762_401_000_999),
+            },
+            &active_ids,
+        )
+        .unwrap();
+        assert_eq!(first_req_hits.len(), 1);
+        assert_eq!(first_req_hits[0].base.meta.id, "s-running");
+        assert_eq!(
+            first_req_hits[0].base.meta.first_request_at,
+            Some(1_762_401_000)
+        );
+
+        // LastActive range hits ONLY s-idle
+        let last_active_hits = search_sessions_deep_in_root(
+            tmp.path(),
+            "",
+            SessionSearchFilters {
+                status: SearchStatusFilterWire::All,
+                time_field: SearchTimeFieldWire::LastActive,
+                start_at_ms: Some(1_762_404_000_000),
+                end_at_ms: Some(1_762_404_000_999),
+            },
+            &active_ids,
+        )
+        .unwrap();
+        assert_eq!(last_active_hits.len(), 1);
+        assert_eq!(last_active_hits[0].base.meta.id, "s-idle");
+
+        // Non-deep search_sessions_by_name_in_root also honors FirstRequest & Status filters
+        let by_name_first_req = search_sessions_by_name_in_root(
+            tmp.path(),
+            "会话",
+            SessionSearchFilters {
+                status: SearchStatusFilterWire::Idle,
+                time_field: SearchTimeFieldWire::FirstRequest,
+                start_at_ms: Some(1_762_403_000_000),
+                end_at_ms: Some(1_762_403_000_999),
+            },
+            &active_ids,
+        )
+        .unwrap();
+        assert_eq!(by_name_first_req.len(), 1);
+        assert_eq!(by_name_first_req[0].meta.id, "s-idle");
+        assert_eq!(
+            by_name_first_req[0].meta.first_request_at,
+            Some(1_762_403_000)
+        );
     }
 
     #[test]

@@ -887,6 +887,50 @@ async fn dispatch_schedule_task_inner(
     Ok(ScheduleTaskView::from_task(task))
 }
 
+/// 项目清空后重置引用已删除会话的定时任务游标与复用会话句柄，避免后续执行引用幽灵 ID。
+pub async fn clear_sessions_for_purge(session_ids: &HashSet<String>) -> usize {
+    if session_ids.is_empty() {
+        return 0;
+    }
+    let ids = session_ids.clone();
+    let cleared = with_schedule_store(move || {
+        let mut updated = 0usize;
+        for mut task in schedule::list() {
+            let mut dirty = false;
+            if task
+                .reuse_session_id
+                .as_ref()
+                .is_some_and(|sid| ids.contains(sid))
+            {
+                task.reuse_session_id = None;
+                dirty = true;
+            }
+            if task
+                .last_session_id
+                .as_ref()
+                .is_some_and(|sid| ids.contains(sid))
+            {
+                task.last_session_id = None;
+                if task.last_status.as_deref() == Some("running")
+                    || task.last_status.as_deref() == Some("queued")
+                {
+                    task.last_status = Some("stopped".to_string());
+                }
+                dirty = true;
+            }
+            if dirty && schedule::save(&task).is_ok() {
+                updated += 1;
+            }
+        }
+        updated
+    })
+    .await;
+    if cleared > 0 {
+        publish_global(GlobalWireEvent::SchedulesUpdated);
+    }
+    cleared
+}
+
 /// 启动 daemon 后台定时任务调度循环（每 15 秒扫盘评估一次）
 pub fn start_schedule_engine(state: AppState) {
     tokio::spawn(async move {

@@ -527,6 +527,17 @@ export function buildAssistantTurnSegment(
 }
 
 /**
+ * Decide whether a collapsed Key Details process card should auto-expand.
+ * Errors and incomplete steps remain summarized on the bar pill unless an
+ * approval interaction is pending or a search match lives inside the drawer.
+ */
+export function shouldAutoOpenProcessGroup(
+  group: Pick<ProcessGroupBlock, 'summary' | 'hasSearchHit'>,
+): boolean {
+  return group.summary.waitingApprovalCount > 0 || group.hasSearchHit;
+}
+
+/**
  * Project visible canvas messages into timeline items for "Key Details" mode.
  * Breaks segments at every user message, system row, or standalone error row.
  */

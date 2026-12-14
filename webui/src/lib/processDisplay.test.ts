@@ -6,6 +6,7 @@ import {
   latestActiveProcessItem,
   latestReasoningSingleLine,
   projectTimelineForKeyDetails,
+  shouldAutoOpenProcessGroup,
   summarizeProcessItems,
 } from './processDisplay.ts';
 
@@ -482,4 +483,49 @@ test('settled compaction boundary between a closed turn and the next user stays 
   const turn = projected[1]!;
   assert.equal(turn.kind, 'assistant_turn');
   assert.deepEqual(turn.blocks.map((block) => block.kind), ['process_group', 'reply']);
+});
+
+test('shouldAutoOpenProcessGroup keeps key-details cards collapsed on errors while opening for approvals or search hits', () => {
+  const errMsgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '跑一下测试' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        { kind: 'tool', tool: { id: 'e1', name: 'run_command', args: '{"command":"cargo test"}', status: 'error' } },
+        { kind: 'tool', tool: { id: 'i1', name: 'run_command', args: '{"command":"cargo build"}', status: 'incomplete' } },
+      ]),
+      origIdx: 1,
+    },
+  ];
+  const errProj = projectTimelineForKeyDetails(errMsgs, { busy: false, lastNonSystemIdx: 1 });
+  const errTurn = errProj[1];
+  assert.equal(errTurn?.kind, 'assistant_turn');
+  if (errTurn?.kind !== 'assistant_turn') return;
+  const errGroup = errTurn.processGroups[0]!;
+  assert.equal(errGroup.summary.hasAttention, true);
+  assert.equal(shouldAutoOpenProcessGroup(errGroup), false);
+
+  const searchProj = projectTimelineForKeyDetails(errMsgs, {
+    busy: false,
+    lastNonSystemIdx: 1,
+    searchTrim: 'cargo test',
+  });
+  const searchTurn = searchProj[1];
+  assert.equal(searchTurn?.kind, 'assistant_turn');
+  if (searchTurn?.kind !== 'assistant_turn') return;
+  assert.equal(shouldAutoOpenProcessGroup(searchTurn.processGroups[0]!), true);
+
+  const approvalMsgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u2', parts: [{ kind: 'text', text: '删除旧文件' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m2', [
+        { kind: 'tool', tool: { id: 'w1', name: 'run_command', args: '{"command":"rm -f tmp.txt"}', status: 'waiting_approval' } },
+      ]),
+      origIdx: 1,
+    },
+  ];
+  const approvalProj = projectTimelineForKeyDetails(approvalMsgs, { busy: true, lastNonSystemIdx: 1 });
+  const approvalTurn = approvalProj[1];
+  assert.equal(approvalTurn?.kind, 'assistant_turn');
+  if (approvalTurn?.kind !== 'assistant_turn') return;
+  assert.equal(shouldAutoOpenProcessGroup(approvalTurn.processGroups[0]!), true);
 });

@@ -1892,6 +1892,8 @@ export interface SessionMeta {
   thinking_budget?: number | null;
   origin?: 'manual' | 'scheduled' | 'protocol' | string;
   is_scheduled?: boolean;
+  /** First user request timestamp (ms or unix sec), falls back to `created_at` when absent. */
+  first_request_at?: number;
 }
 
 export interface SessionMetaWithProject extends SessionMeta {
@@ -2100,6 +2102,15 @@ export async function postSessionSeen(sessionId: string): Promise<void> {
   if (!resp.ok) throw new Error(`mark session seen failed: ${resp.status}`);
 }
 
+import type { SearchContentMatch, SearchContentPartKind } from './lib/canvasSearch';
+export type { SearchContentMatch, SearchContentPartKind };
+
+export interface SessionSearchHit extends SessionMetaWithProject {
+  title_match?: boolean;
+  match_count?: number;
+  matches?: SearchContentMatch[];
+}
+
 // Cross-project session search by name, UNCAPPED. Backs the search modal so it
 // can find a session in ANY project (the sidebar list itself is per-project).
 export async function searchSessions(q: string): Promise<SessionMetaWithProject[]> {
@@ -2110,6 +2121,51 @@ export async function searchSessions(q: string): Promise<SessionMetaWithProject[
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('search sessions returned an invalid payload');
   return (data as SessionMetaWithProject[]).map(normalizeSessionRow);
+}
+
+export interface SearchSessionsFilterParams {
+  status?: 'running' | 'idle';
+  timeField?: 'first_request' | 'last_active';
+  startAtMs?: number;
+  endAtMs?: number;
+}
+
+/**
+ * 跨全部项目穿透搜索（同时覆盖会话标题与对话内所有部件：提问/正文/思考/工具/子任务）。
+ * 若对端为尚未升级的旧 daemon（忽略 include_content），自动兼容回落为仅标题结果。
+ */
+export async function searchSessionsDeep(
+  q: string,
+  filters?: SearchSessionsFilterParams,
+): Promise<SessionSearchHit[]> {
+  const params = new URLSearchParams({
+    q,
+    include_content: '1',
+  });
+  if (filters?.status === 'running' || filters?.status === 'idle') {
+    params.set('status', filters.status);
+  }
+  if (filters?.timeField === 'first_request' || filters?.timeField === 'last_active') {
+    params.set('time_field', filters.timeField);
+  }
+  if (typeof filters?.startAtMs === 'number' && Number.isFinite(filters.startAtMs)) {
+    params.set('start_at', String(Math.trunc(filters.startAtMs)));
+  }
+  if (typeof filters?.endAtMs === 'number' && Number.isFinite(filters.endAtMs)) {
+    params.set('end_at', String(Math.trunc(filters.endAtMs)));
+  }
+  const resp = await apiFetch(`/sessions/search?${params.toString()}`, {
+    headers: authHeaders(),
+  });
+  if (!resp.ok) throw new Error(`search sessions deep failed: ${resp.status}`);
+  const data: unknown = await resp.json();
+  if (!Array.isArray(data)) throw new Error('search sessions deep returned an invalid payload');
+  return (data as SessionSearchHit[]).map((row) => ({
+    ...normalizeSessionRow(row),
+    title_match: typeof row.title_match === 'boolean' ? row.title_match : undefined,
+    match_count: typeof row.match_count === 'number' ? row.match_count : 0,
+    matches: Array.isArray(row.matches) ? row.matches : [],
+  }));
 }
 
 // Resolve a (short) session id to its full record across all projects, UNCAPPED.
@@ -2832,6 +2888,8 @@ export interface SidebarProjects {
   pinned: ProjectInfo[];
   pinned_projects?: Record<string, number>;
   pinned_sessions?: Record<string, number>;
+  locked_projects?: Record<string, number>;
+  locked_sessions?: Record<string, number>;
 }
 
 let sidebarBroadcastChannel: BroadcastChannel | null = null;
@@ -2876,13 +2934,41 @@ function parsePinRecord(raw: unknown): Record<string, number> {
   return out;
 }
 
+function parseLockRecord(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k && typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      out[k] = Math.round(v);
+    }
+  }
+  return out;
+}
+
 function parseSidebarProjects(body: Partial<SidebarProjects> | null | undefined): SidebarProjects {
   return {
     hidden: Array.isArray(body?.hidden) ? body.hidden.filter((h) => typeof h === 'string') : [],
     pinned: Array.isArray(body?.pinned) ? body.pinned.map(normalizeProjectInfo) : [],
     pinned_projects: parsePinRecord(body?.pinned_projects),
     pinned_sessions: parsePinRecord(body?.pinned_sessions),
+    ...(body && 'locked_projects' in body
+      ? { locked_projects: parseLockRecord(body.locked_projects) ?? {} }
+      : {}),
+    ...(body && 'locked_sessions' in body
+      ? { locked_sessions: parseLockRecord(body.locked_sessions) ?? {} }
+      : {}),
   };
+}
+
+export interface PurgeSidebarProjectResponse {
+  ok: boolean;
+  job_id: string;
+  status: 'purging' | 'completed';
+  queued_sessions: number;
+  stopped_chats: number;
+  stopped_bg_tasks: number;
+  stopped_fg_tasks: number;
+  sidebar: SidebarProjects;
 }
 
 export async function hideSidebarProject(hash: string): Promise<SidebarProjects> {
@@ -2895,6 +2981,34 @@ export async function hideSidebarProject(hash: string): Promise<SidebarProjects>
   const body = await resp.json() as Partial<SidebarProjects>;
   broadcastSidebarProjects();
   return parseSidebarProjects(body);
+}
+
+/**
+ * 从侧栏移除项目并异步并发清空该项目内全部会话，强制停止与取消
+ * 关联的活跃对话、磁盘会话数据以及全部前/后台任务（非阻塞立即返回）。
+ */
+export async function purgeSidebarProject(hash: string): Promise<PurgeSidebarProjectResponse> {
+  projectSessionsEtagCache.delete(hash);
+  invalidateApiGetCache('/sessions');
+  invalidateApiGetCache('/projects');
+  const resp = await apiFetch('/projects/sidebar/purge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ hash, clear_sessions: true, force_stop: true }),
+  });
+  if (!resp.ok) throw new Error(`purge project failed: ${resp.status}`);
+  const body = await resp.json() as Partial<PurgeSidebarProjectResponse>;
+  broadcastSidebarProjects();
+  return {
+    ok: body.ok !== false,
+    job_id: typeof body.job_id === 'string' ? body.job_id : '',
+    status: body.status === 'completed' ? 'completed' : 'purging',
+    queued_sessions: Number(body.queued_sessions) || 0,
+    stopped_chats: Number(body.stopped_chats) || 0,
+    stopped_bg_tasks: Number(body.stopped_bg_tasks) || 0,
+    stopped_fg_tasks: Number(body.stopped_fg_tasks) || 0,
+    sidebar: parseSidebarProjects(body.sidebar),
+  };
 }
 
 /** Pin a directory into the shared sidebar and clear any hide flag. */
@@ -2948,6 +3062,40 @@ export async function pinSidebarSession(sessionId: string, pinned: boolean): Pro
     body: JSON.stringify({ session_id: sessionId, pinned }),
   });
   if (!resp.ok) throw new Error(`pin session failed: ${resp.status}`);
+  const body = await resp.json() as Partial<SidebarProjects>;
+  broadcastSidebarProjects();
+  return parseSidebarProjects(body);
+}
+
+/** Persist custom order within the pinned projects or pinned sessions zone. */
+export async function reorderSidebarPins(opts: {
+  pinned_projects?: Record<string, number>;
+  pinned_sessions?: Record<string, number>;
+}): Promise<SidebarProjects | null> {
+  const resp = await apiFetch('/projects/sidebar/reorder-pins', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(opts),
+  });
+  if (resp.status === 404 || resp.status === 405) return null;
+  if (!resp.ok) throw new Error(`reorder sidebar pins failed: ${resp.status}`);
+  const body = await resp.json() as Partial<SidebarProjects>;
+  broadcastSidebarProjects();
+  return parseSidebarProjects(body);
+}
+
+/** Persist locked slot positions for unpinned projects or sessions across instances. */
+export async function updateSidebarLockedSlots(opts: {
+  locked_projects?: Record<string, number>;
+  locked_sessions?: Record<string, number>;
+}): Promise<SidebarProjects | null> {
+  const resp = await apiFetch('/projects/sidebar/lock-slots', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(opts),
+  });
+  if (resp.status === 404 || resp.status === 405) return null;
+  if (!resp.ok) throw new Error(`update sidebar locked slots failed: ${resp.status}`);
   const body = await resp.json() as Partial<SidebarProjects>;
   broadcastSidebarProjects();
   return parseSidebarProjects(body);
@@ -4043,6 +4191,16 @@ export type GlobalWireEvent =
   | { type: 'sync' }
   | { type: 'session_upsert'; session: SessionMetaWithProject }
   | { type: 'session_deleted'; session_id: string; project_hash: string }
+  | {
+      type: 'project_purged';
+      project_hash: string;
+      job_id: string;
+      deleted_session_ids: string[];
+      stopped_chats: number;
+      stopped_bg_tasks: number;
+      stopped_fg_tasks: number;
+      elapsed_ms?: number;
+    }
   /** 某会话已被某个实例打开/查看：其它实例熄灭该会话的「刚完成」徽标。 */
   | { type: 'session_seen'; session_id: string }
   /**
@@ -4109,13 +4267,15 @@ export type GlobalWireEvent =
     }
   /** 全局配置热重载信号（如 CLI 执行 jeikcode ghimg 或后台配置更新）。 */
   | { type: 'config_reloaded' }
-  /** 侧栏项目可见性与独立置顶状态变更，跨实例就地对齐。 */
+  /** 侧栏项目可见性与独立置顶/锁定排序状态变更，跨实例就地对齐。 */
   | {
       type: 'sidebar_projects';
       hidden: string[];
       pinned?: ProjectInfo[];
       pinned_projects?: Record<string, number>;
       pinned_sessions?: Record<string, number>;
+      locked_projects?: Record<string, number>;
+      locked_sessions?: Record<string, number>;
     }
   /** Git 仓库变更（discard / stage / commit / pull / fetch 等），跨实例全量广播 */
   | { type: 'git_updated'; cwd: string; fetch?: boolean }
