@@ -1634,7 +1634,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-desktop"
-version = "7.6.0"
+version = "7.6.0-beta.1"
 dependencies = [
  "reqwest",
  "serde",
