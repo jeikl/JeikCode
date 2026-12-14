@@ -45,9 +45,9 @@
   --vp-button-alt-active-bg: #e2e8f0;
   --vp-button-alt-active-text: var(--vp-button-alt-text);
 
-  --vp-sidebar-width: 280px;
-  --vp-nav-height: 64px;
-  --vp-nav-logo-height: 28px;
+  --vp-sidebar-width: 312px;
+  --vp-nav-height: 70px;
+  --vp-nav-logo-height: 30px;
 
   --home-border: rgba(17, 24, 39, 0.1);
   --home-border-strong: rgba(17, 24, 39, 0.16);
@@ -170,7 +170,7 @@ button {
 .VPNavBarTitle .title {
   gap: 10px;
   border-bottom: 0;
-  font-size: 18px;
+  font-size: 20px;
   font-weight: 600;
   letter-spacing: -0.02em;
 }
@@ -182,7 +182,7 @@ button {
 
 .VPNavBarMenu .VPMenuLink,
 .VPNavBarMenu .VPNavBarMenuLink {
-  font-size: 15px;
+  font-size: 15.5px;
   font-weight: 400;
 }
 
@@ -312,7 +312,7 @@ button {
   align-items: center;
   min-height: auto;
   margin-top: calc(var(--vp-nav-height) * -1);
-  padding: calc(var(--vp-nav-height) + 44px) 32px 64px;
+  padding: calc(var(--vp-nav-height) + 52px) 40px 76px;
 }
 
 .VPHero .container {
@@ -320,10 +320,10 @@ button {
   z-index: 1;
   display: grid;
   grid-template-columns: 1fr;
-  gap: 44px;
+  gap: 52px;
   align-items: center;
   width: 100%;
-  max-width: 1120px;
+  max-width: 1360px;
   margin-inline: auto;
   text-align: center;
 }
@@ -332,7 +332,7 @@ button {
 .VPHero.has-image .container .main {
   order: 1;
   width: 100%;
-  max-width: min(960px, 100%);
+  max-width: min(1120px, 100%);
   margin-inline: auto;
   text-align: center;
 }
@@ -341,7 +341,7 @@ button {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
 }
 
 .VPHero .name,
@@ -358,27 +358,27 @@ button {
   background-clip: text;
   -webkit-text-fill-color: transparent;
   font-family: var(--vp-font-family-base);
-  font-size: 38px;
+  font-size: 44px;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.1;
 }
 
 .VPHero .text {
-  max-width: 780px;
+  max-width: 940px;
   color: var(--vp-c-text-1);
-  font-size: clamp(28px, 3.6vw, 48px);
+  font-size: clamp(32px, 3.8vw, 56px);
   font-weight: 600;
   letter-spacing: -0.03em;
-  line-height: 1.16;
+  line-height: 1.15;
 }
 
 .VPHero .tagline {
-  max-width: 640px;
-  margin: 16px auto 0;
+  max-width: 760px;
+  margin: 18px auto 0;
   padding: 0;
   color: var(--vp-c-text-2);
-  font-size: 17px;
+  font-size: 18.5px;
   font-weight: 400;
   letter-spacing: 0;
   line-height: 1.75;
@@ -389,7 +389,7 @@ button {
 }
 
 .VPHero .main .tagline.hero-tagline-enhanced {
-  max-width: min(880px, 100%);
+  max-width: min(980px, 100%);
 }
 
 .VPHero .actions {
@@ -434,12 +434,12 @@ button {
 }
 
 .VPSidebarItem .item {
-  min-height: 36px;
+  min-height: 38px;
   padding: 8px 12px;
   border-radius: 7px;
   color: var(--vp-c-text-2);
-  font-size: 14px;
-  line-height: 20px;
+  font-size: 15px;
+  line-height: 22px;
   transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -482,7 +482,7 @@ button {
 
 .vp-doc {
   color: var(--vp-c-text-2);
-  font-size: 15px;
+  font-size: 16.5px;
   line-height: 1.8;
 }
 
@@ -497,7 +497,7 @@ button {
 
 .vp-doc h1 {
   margin-bottom: 24px;
-  font-size: 36px;
+  font-size: 40px;
   line-height: 1.18;
 }
 
@@ -506,20 +506,20 @@ button {
   margin-bottom: 16px;
   border-top: 0;
   padding-top: 0;
-  font-size: 27px;
+  font-size: 30px;
   line-height: 1.3;
 }
 
 .vp-doc h3 {
   margin-top: 32px;
   margin-bottom: 12px;
-  font-size: 20px;
+  font-size: 22px;
   line-height: 1.4;
 }
 
 .vp-doc h4 {
   margin-top: 24px;
-  font-size: 17px;
+  font-size: 18px;
 }
 
 .vp-doc p,
@@ -582,7 +582,7 @@ button {
 .vp-doc div[class*="language-"] code {
   padding: 0 16px;
   font-family: var(--vp-font-family-mono);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .vp-doc div[class*="language-"] button.copy {
@@ -735,9 +735,33 @@ button {
 
 /* Responsive ----------------------------------------------------------------- */
 
+@media (min-width: 1280px) {
+  .VPContent .VPDoc.has-aside .content-container {
+    max-width: 880px;
+  }
+
+  .VPContent .VPDoc:not(.has-sidebar) .container {
+    max-width: 1240px;
+  }
+
+  .VPContent .VPDoc:not(.has-sidebar) .content {
+    max-width: 940px;
+  }
+}
+
 @media (min-width: 1440px) {
   :root {
-    --vp-sidebar-width: 296px;
+    --vp-sidebar-width: 336px;
+  }
+
+  .VPContent .VPDoc.has-aside .content-container {
+    max-width: 940px;
+  }
+}
+
+@media (min-width: 1680px) {
+  :root {
+    --vp-layout-max-width: 1680px;
   }
 }
 
@@ -831,6 +855,10 @@ button {
     padding-top: 32px;
   }
 
+  .vp-doc {
+    font-size: 15px;
+  }
+
   .vp-doc h1 {
     font-size: 30px;
   }
@@ -838,6 +866,10 @@ button {
   .vp-doc h2 {
     margin-top: 40px;
     font-size: 24px;
+  }
+
+  .vp-doc div[class*="language-"] code {
+    font-size: 13px;
   }
 
   .vp-doc div[class*="language-"] button.copy {

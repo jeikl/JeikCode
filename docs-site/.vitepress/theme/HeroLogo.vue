@@ -25,10 +25,10 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 
 <style scoped>
 .hero-showcase {
-  width: min(100%, 1040px);
+  width: min(100%, 1260px);
   margin: 0 auto;
   border: 1px solid var(--preview-border-strong);
-  border-radius: 14px;
+  border-radius: 16px;
   background: var(--preview-surface);
   box-shadow: var(--preview-shadow);
   overflow: hidden;
@@ -39,8 +39,8 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 36px;
-  padding: 0 14px;
+  height: 40px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--preview-border);
   background: var(--preview-raised);
 }
@@ -61,7 +61,7 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 .showcase-title {
   color: var(--vp-c-text-3);
   font-family: var(--vp-font-family-mono);
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.02em;
 }
 

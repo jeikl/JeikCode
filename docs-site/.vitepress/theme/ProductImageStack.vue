@@ -42,8 +42,8 @@ watch(shots, (list) => register(list), { immediate: true })
 <style scoped>
 .product-stack {
   position: relative;
-  min-height: 380px;
-  padding: 0 0 36px 28px;
+  min-height: 420px;
+  padding: 0 0 40px 32px;
 }
 
 .stack-shot {
@@ -76,7 +76,7 @@ watch(shots, (list) => register(list), { immediate: true })
   top: 0;
   right: 0;
   width: 94%;
-  height: 300px;
+  height: 340px;
 }
 
 .stack-tui {
@@ -84,7 +84,7 @@ watch(shots, (list) => register(list), { immediate: true })
   left: 0;
   z-index: 2;
   width: 62%;
-  height: 190px;
+  height: 210px;
   border-color: var(--home-accent-border);
 }
 
