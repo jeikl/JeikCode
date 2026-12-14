@@ -24,7 +24,9 @@ use super::bash_runtime::{
 use super::{err, ok};
 use async_trait::async_trait;
 use base64::Engine;
-use jeikcode_kernel::tool::{ProgressSink, RiskLevel, Tool, ToolContext, ToolResult};
+use jeikcode_kernel::tool::{
+    ProgressSink, RiskLevel, Tool, ToolContext, ToolExitStatus, ToolResult,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
@@ -197,7 +199,9 @@ impl Tool for BashTool {
                 "summary": {
                     "type": "string",
                     "description": "One sentence in the language used by the user, describing the purpose of running this command."
-                }
+                },
+                "priority": super::priority_schema_property(),
+                "require_prior_success": super::require_prior_success_schema_property()
             },
             "required": ["command"]
         })
@@ -241,6 +245,12 @@ impl Tool for BashTool {
             Err(_) => false,
         }
     }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
+    }
+    fn require_prior_success(&self, args: &str) -> bool {
+        super::parse_require_prior_success(args)
+    }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let runtime = self.runtime_state();
         let a: Args = match parse_args(args) {
@@ -257,6 +267,11 @@ impl Tool for BashTool {
             }
         };
         let bash_cfg = resolve_bash_timeout_config();
+        #[cfg(test)]
+        let max_timeout = test_max_timeout_secs()
+            .unwrap_or(bash_cfg.max_timeout_secs)
+            .max(1);
+        #[cfg(not(test))]
         let max_timeout = bash_cfg.max_timeout_secs.max(1);
 
         if let Some(reason) = check_interactive_command(&a.command) {
@@ -577,7 +592,10 @@ impl Tool for BashTool {
                         }
                         runtime.unregister_live_bash(child_pid_val);
                         let (out, errb) = snapshot();
-                        return annotate(err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)));
+                        return annotate(with_exit_status(
+                            err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)),
+                            killed_exit_status(),
+                        ));
                     }
                     status = child.wait() => {
                         #[cfg(not(target_os = "windows"))]
@@ -587,16 +605,18 @@ impl Tool for BashTool {
                         runtime.unregister_live_bash(child_pid_val);
                         let (out, errb) = snapshot();
                         return annotate(match status {
-                            Ok(st) if st.success() => {
-                                ok(format_streams(&out, &errb, Some((true, st.code())), false))
-                            }
-                            Ok(st) => {
+                            Ok(st) if st.success() => with_exit_status(
+                                ok(format_streams(&out, &errb, Some((true, st.code())), false)),
+                                tool_exit_status(&st),
+                            ),
+                            Ok(st) => with_exit_status(
                                 err(format!(
                                     "bash: background command failed during startup (exit code: {:?}):\n{}",
                                     st.code(),
                                     format_streams(&out, &errb, Some((false, st.code())), false)
-                                ))
-                            }
+                                )),
+                                tool_exit_status(&st),
+                            ),
                             Err(e) => err(format!("bash: error running command: {e}")),
                         });
                     }
@@ -748,9 +768,8 @@ impl Tool for BashTool {
                 }
             });
 
-            // Report ids a model can ACT on: the workload's WinPID (`taskkill`) plus
-            // its Git-Bash pid (`kill`) — see `render_background_pid_block` for why the
-            // wrapper shell's number alone is not enough.
+            // Collect actionable child PIDs (Git Bash pid + WinPID) alongside the outer wrapper
+            // WinPID so the `PID:` line directly aligns with `Stop:` and `[Active Background Tasks]`.
             #[cfg(target_os = "windows")]
             let workloads = if startup_observation_cancelled {
                 Vec::new()
@@ -847,6 +866,9 @@ impl Tool for BashTool {
             Yield,
         }
 
+        let hard_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(hard_deadline));
+        tokio::pin!(hard_sleep);
+
         let driven: Drive = loop {
             let promoted_now = live.promoted.load(Ordering::SeqCst);
             let second_now = live.second_level.load(Ordering::SeqCst);
@@ -869,7 +891,6 @@ impl Tool for BashTool {
             } else {
                 Duration::from_secs(86400)
             };
-            let until_hard = hard_deadline.saturating_duration_since(Instant::now());
             let until_heartbeat = heartbeat_due.saturating_duration_since(Instant::now());
 
             let elapsed_since_last_byte = last_byte
@@ -893,7 +914,10 @@ impl Tool for BashTool {
                     }
                     runtime.unregister_live_bash(child_pid_val);
                     let (out, errb) = snapshot();
-                    break Drive::Result(err(with_note(&out, &errb, "bash: cancelled before completion.")));
+                    break Drive::Result(with_exit_status(
+                        err(with_note(&out, &errb, "bash: cancelled before completion.")),
+                        killed_exit_status(),
+                    ));
                 }
                 _ = live.kill.cancelled() => {
                     #[cfg(windows)]
@@ -905,7 +929,31 @@ impl Tool for BashTool {
                     runtime.unregister_live_bash(child_pid_val);
                     progress.emit(format!("{KILLED_BY_TOOL_MARK}\n"));
                     let (out, errb) = snapshot();
-                    break Drive::Result(err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)));
+                    break Drive::Result(with_exit_status(
+                        err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)),
+                        killed_exit_status(),
+                    ));
+                }
+                // 控制面优先于数据面：硬超时必须排在 stdout/stderr 读取之前，防止高频刷屏命令在 biased select 下永久饿死 max_timeout_secs
+                _ = &mut hard_sleep => {
+                    #[cfg(windows)]
+                    crate::process_utils::kill_windows_tree(&job_guard, child_pid);
+                    #[cfg(not(target_os = "windows"))]
+                    if let Some(pgid) = child_pid {
+                        unsafe { killpg(pgid as i32, SIGKILL) };
+                    }
+                    runtime.unregister_live_bash(child_pid_val);
+                    let (out, errb) = snapshot();
+                    break Drive::Result(with_exit_status(
+                        err(with_note(
+                            &out,
+                            &errb,
+                            &format!(
+                                "bash: reached configured max_timeout_secs ({max_timeout}s); the process was stopped."
+                            ),
+                        )),
+                        killed_exit_status(),
+                    ));
                 }
                 n = stdout.read(&mut out_buf), if !stdout_done => {
                     match n {
@@ -973,14 +1021,17 @@ impl Tool for BashTool {
                             }
                             runtime.unregister_live_bash(child_pid_val);
                             let (out, errb) = snapshot();
-                            break Drive::Result(err(with_note(
-                                &out,
-                                &errb,
-                                &format!(
-                                    "bash: process stalled waiting for interactive input ({kind_str}). \
-                                     In non-interactive agent execution, please pass non-interactive flags (e.g. -y/--yes) or use dedicated tools."
-                                ),
-                            )));
+                            break Drive::Result(with_exit_status(
+                                err(with_note(
+                                    &out,
+                                    &errb,
+                                    &format!(
+                                        "bash: process stalled waiting for interactive input ({kind_str}). \
+                                         In non-interactive agent execution, please pass non-interactive flags (e.g. -y/--yes) or use dedicated tools."
+                                    ),
+                                )),
+                                killed_exit_status(),
+                            ));
                         }
                     } else if elapsed >= Duration::from_secs(15) && !is_network_or_download_workload(&effective_command) {
                         // 陌生脚本 / 阻塞式命令自适应收网：
@@ -1001,7 +1052,10 @@ impl Tool for BashTool {
                             let notice = "\n[Process finished emitting output and became idle waiting for stdin. Harvested available output.]";
                             let mut full_out = out;
                             full_out.extend_from_slice(notice.as_bytes());
-                            break Drive::Result(ok(format_streams(&full_out, &errb, Some((true, Some(0))), false)));
+                            break Drive::Result(with_exit_status(
+                                ok(format_streams(&full_out, &errb, Some((true, Some(0))), false)),
+                                killed_exit_status(),
+                            ));
                         }
                     }
                 }
@@ -1055,7 +1109,10 @@ impl Tool for BashTool {
                     break Drive::Result(match status {
                         Ok(st) => {
                             let (out, errb) = snapshot();
-                            ok(format_streams(&out, &errb, Some((st.success(), st.code())), false))
+                            with_exit_status(
+                                ok(format_streams(&out, &errb, Some((st.success(), st.code())), false)),
+                                tool_exit_status(&st),
+                            )
                         }
                         Err(e) => err(format!("bash: error running command: {e}")),
                     });
@@ -1113,14 +1170,17 @@ impl Tool for BashTool {
                                     unsafe { killpg(pgid as i32, SIGKILL) };
                                 }
                                 runtime.unregister_live_bash(child_pid_val);
-                                break Drive::Result(err(with_note(
-                                    &out,
-                                    &errb,
-                                    &format!(
-                                        "bash: process stalled waiting for interactive input ({kind_str}). \
-                                         Resident interactive sessions are not supported."
-                                    ),
-                                )));
+                                break Drive::Result(with_exit_status(
+                                    err(with_note(
+                                        &out,
+                                        &errb,
+                                        &format!(
+                                            "bash: process stalled waiting for interactive input ({kind_str}). \
+                                             Resident interactive sessions are not supported."
+                                        ),
+                                    )),
+                                    killed_exit_status(),
+                                ));
                             }
                             // Silent wait: `silent_kill_secs` is a recheck interval.
                             // No pager/REPL/TUI fingerprint → keep running until the
@@ -1136,36 +1196,22 @@ impl Tool for BashTool {
                             }
                             runtime.unregister_live_bash(child_pid_val);
                             let (out, errb) = snapshot();
-                            break Drive::Result(err(with_note(
-                                &out,
-                                &errb,
-                                "bash: this looks like a resident service (web server / proxy / compose without -d). \
-                                 Do not run it in the foreground and do not long_bash_keyword_actions. \
-                                 Start it in the background (`run_command` with `background=true`) or detached (`nohup … &`, `systemctl start`, `docker run -d`) \
-                                 then probe with ss/curl/systemctl is-active.",
-                            )));
+                            break Drive::Result(with_exit_status(
+                                err(with_note(
+                                    &out,
+                                    &errb,
+                                    "bash: this looks like a resident service (web server / proxy / compose without -d). \
+                                     Do not run it in the foreground and do not long_bash_keyword_actions. \
+                                     Start it in the background (`run_command` with `background=true`) or detached (`nohup … &`, `systemctl start`, `docker run -d`) \
+                                     then probe with ss/curl/systemctl is-active.",
+                                )),
+                                killed_exit_status(),
+                            ));
                         }
                         IdleAction::AwaitDecision => {
                             break Drive::Yield;
                         }
                     }
-                }
-                _ = tokio::time::sleep(until_hard) => {
-                    #[cfg(windows)]
-                    crate::process_utils::kill_windows_tree(&job_guard, child_pid);
-                    #[cfg(not(target_os = "windows"))]
-                    if let Some(pgid) = child_pid {
-                        unsafe { killpg(pgid as i32, SIGKILL) };
-                    }
-                    runtime.unregister_live_bash(child_pid_val);
-                    let (out, errb) = snapshot();
-                    break Drive::Result(err(with_note(
-                        &out,
-                        &errb,
-                        &format!(
-                            "bash: reached configured max_timeout_secs ({max_timeout}s); the process was stopped."
-                        ),
-                    )));
                 }
             }
         };
@@ -1196,8 +1242,10 @@ impl Tool for BashTool {
                     let mut stderr_decode = stderr_decode;
                     let mut out_buf = vec![0u8; 65536];
                     let mut err_buf = vec![0u8; 65536];
+                    let hard_sleep =
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(hard_deadline));
+                    tokio::pin!(hard_sleep);
                     loop {
-                        let until_hard = hard_deadline.saturating_duration_since(Instant::now());
                         tokio::select! {
                             biased;
                             _ = live_bg.kill.cancelled() => {
@@ -1208,6 +1256,20 @@ impl Tool for BashTool {
                                     unsafe { killpg(pgid as i32, SIGKILL) };
                                 }
                                 progress_bg.emit(format!("{KILLED_BY_TOOL_MARK}\n"));
+                                runtime_bg.unregister_live_bash(pid_bg);
+                                return;
+                            }
+                            // 后台跟踪循环同样必须优先响应硬超时，避免 yield 后刷屏任务永久占满资源
+                            _ = &mut hard_sleep => {
+                                #[cfg(windows)]
+                                crate::process_utils::kill_windows_tree(&job_guard_bg, child_pid_bg);
+                                #[cfg(not(target_os = "windows"))]
+                                if let Some(pgid) = child_pid_bg {
+                                    unsafe { killpg(pgid as i32, SIGKILL) };
+                                }
+                                progress_bg.emit(format!(
+                                    "bash: reached configured max_timeout_secs ({max_timeout}s); the process was stopped.\n"
+                                ));
                                 runtime_bg.unregister_live_bash(pid_bg);
                                 return;
                             }
@@ -1257,19 +1319,6 @@ impl Tool for BashTool {
                                 }
                                 let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
                                 progress_bg.emit(format!("[exit code {code}]\n"));
-                                runtime_bg.unregister_live_bash(pid_bg);
-                                return;
-                            }
-                            _ = tokio::time::sleep(until_hard) => {
-                                #[cfg(windows)]
-                                crate::process_utils::kill_windows_tree(&job_guard_bg, child_pid_bg);
-                                #[cfg(not(target_os = "windows"))]
-                                if let Some(pgid) = child_pid_bg {
-                                    unsafe { killpg(pgid as i32, SIGKILL) };
-                                }
-                                progress_bg.emit(format!(
-                                    "bash: reached configured max_timeout_secs ({max_timeout}s); the process was stopped.\n"
-                                ));
                                 runtime_bg.unregister_live_bash(pid_bg);
                                 return;
                             }
@@ -1327,7 +1376,6 @@ fn shell_tool_description(
         () => {
             "Run a shell command and return stdout, stderr, and exit code. \
              Use for builds, tests, package management, Git operations, binaries, and process checks. \
-             Prefer dedicated tools for files: `read` (also lists directories), `grep`, `glob`, `edit`, `write`. \
              `&&`, `||`, and `|` are supported. Use `;` only when the next command must run even if the previous failed. \
              Shell pipelines and aggregation (such as wc, sort, uniq, git log) are supported."
         };
@@ -1372,7 +1420,7 @@ fn shell_tool_description(
              syntax error. Always quote paths \
              containing spaces, e.g. `if exist \"C:\\Program Files\"` — an unquoted spaced path \
              splits into two tokens and reports a false \"not found\".\n\
-             The dedicated file tools above (read / grep / glob) also \
+             The dedicated file tools (read / grep / glob) also \
              sidestep cmd's type/find/dir and all the quoting pitfalls here."
         };
     }
@@ -1394,7 +1442,7 @@ fn shell_tool_description(
              Do NOT nest `pwsh -Command` inside Bash.\n\
              Windows-native tools (where, reg, tasklist, sc) are still callable by name. Do \
              NOT emit cmd.exe builtins (`dir`, `type`, `copy`, `%VAR%`) — use their bash \
-             equivalents (`ls`, `cat`, `cp`, `$VAR`) or the dedicated file tools above.\n\
+             equivalents (`ls`, `cat`, `cp`, `$VAR`) or dedicated file tools.\n\
              OUTPUT: discard a stream with `>/dev/null` (or `2>/dev/null`) — no special \
              spelling is needed.\n\
              PATHS & FLAGS: hand paths to native Windows programs as `$TMPDIR`/`$DESKTOP` \
@@ -1693,12 +1741,14 @@ fn parse_ps_w_ids(text: &str) -> std::collections::HashMap<u32, u32> {
 /// failure degrades to `WinPID`-only reporting, never to a wrong id.
 #[cfg(target_os = "windows")]
 async fn msys_pids_for(winpids: &[u32]) -> std::collections::HashMap<u32, u32> {
-    if winpids.is_empty() {
+    if winpids.is_empty() || detect_windows_bash().is_none() {
         return std::collections::HashMap::new();
     }
     let Ok(mut cmd) = build_command("ps -W", ShellMode::Default) else {
         return std::collections::HashMap::new();
     };
+    crate::process_utils::suppress_console_window(&mut cmd);
+    cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
     let Ok(out) = cmd.output().await else {
         return std::collections::HashMap::new();
     };
@@ -1731,9 +1781,10 @@ async fn port_accepts_loopback(port: u16) -> bool {
 ///
 /// Printing ONE number without its semantics is what made the old report
 /// untrustworthy (`kill <pid>` → "No such process"; `taskkill /F /PID` → orphan).
-/// Windows therefore prints the workload's TWO real ids with the recipe for each,
-/// and falls back to the wrapper's `WinPID` + whole-tree kill when no workload child
-/// can be attributed yet. Unix prints the process-group recipe (the wrapper leads it).
+/// Windows therefore prints the wrapper shell's `WinPID` (also shown in
+/// `[Active Background Tasks]` and used by `taskkill /F /T`) together with each
+/// workload's MSYS / Windows IDs so `PID:` and `Stop:` align directly. Unix prints
+/// the process-group recipe (the wrapper leads it).
 fn render_background_pid_block(
     wrapper_winpid: u32,
     workloads: &[(u32, Option<u32>, String)],
@@ -1746,12 +1797,12 @@ fn render_background_pid_block(
     if workloads.is_empty() {
         return format!(
             "PID: WinPID {wrapper_winpid} (wrapper shell — no child process attributed yet)\n\
-             Stop: `taskkill /F /T /PID {wrapper_winpid}` (whole process tree)"
+             Stop: `taskkill /F /T /PID {wrapper_winpid}` (wrapper shell, whole tree)"
         );
     }
     const SHOWN: usize = 3;
     let shown = &workloads[..workloads.len().min(SHOWN)];
-    let mut pid_line = String::from("PID: ");
+    let mut pid_line = format!("PID: WinPID {wrapper_winpid} (wrapper shell); workload: ");
     for (index, (winpid, msys, name)) in shown.iter().enumerate() {
         if index > 0 {
             pid_line.push_str(", ");
@@ -1771,7 +1822,7 @@ fn render_background_pid_block(
         .filter_map(|(_, msys, _)| msys.map(|m| m.to_string()))
         .collect();
     let stop_line = if kill_ids.is_empty() {
-        format!("Stop: `taskkill /F /T /PID {wrapper_winpid}` (whole process tree)")
+        format!("Stop: `taskkill /F /T /PID {wrapper_winpid}` (wrapper shell, whole tree)")
     } else {
         format!(
             "Stop: `kill {}` (Git Bash) or `taskkill /F /T /PID {wrapper_winpid}` (wrapper shell, whole tree)",
@@ -1828,9 +1879,6 @@ fn apply_shell_env(cmd: &mut tokio::process::Command) {
             cmd.env(handle, value);
         }
     }
-
-    #[cfg(windows)]
-    apply_bash_env_rc(cmd);
 }
 
 /// Name of the rc file every bash child sources (`BASH_ENV`) and of the variable carrying
@@ -1849,11 +1897,66 @@ const USER_BASH_ENV_VAR: &str = "JEIKCODE_USER_BASH_ENV";
 /// works without the model having to know any extra variable name.
 const SHELL_ENV_RC: &str = "\
 # JeikCode shell env — sourced via BASH_ENV before every `bash -c` (see bash.rs).\n\
-if [ -n \"$JEIKCODE_USER_BASH_ENV\" ] && [ -r \"$JEIKCODE_USER_BASH_ENV\" ]; then . \"$JEIKCODE_USER_BASH_ENV\"; fi\n\
+if [ -z \"${_JEIKCODE_SHELL_ENV_SOURCING:-}\" ] && [ -n \"$JEIKCODE_USER_BASH_ENV\" ] && [ -r \"$JEIKCODE_USER_BASH_ENV\" ]; then\n\
+  export _JEIKCODE_SHELL_ENV_SOURCING=1\n\
+  . \"$JEIKCODE_USER_BASH_ENV\"\n\
+  unset _JEIKCODE_SHELL_ENV_SOURCING\n\
+fi\n\
 : \"${TMPDIR_WIN:=$TMPDIR}\"\n\
 export TMPDIR=\"$TMPDIR_WIN\" TMP=\"$TMPDIR_WIN\" TEMP=\"$TMPDIR_WIN\"\n\
 if [ -n \"$DESKTOP_WIN\" ]; then export DESKTOP=\"$DESKTOP_WIN\"; fi\n\
 ";
+
+/// 判断路径是否指向 JeikCode 自动生成的 `jeikcode-shell-env.sh.<pid>` 脚本。
+/// 同时兼容 Win32 路径与 MSYS2 转换后的 POSIX 路径，避免嵌套调用时把外层 rc 误认成用户 `BASH_ENV`。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_jeikcode_shell_env_rc(path: &std::ffi::OsStr) -> bool {
+    let raw = path.to_string_lossy();
+    let basename = raw.rsplit(['\\', '/']).next().unwrap_or("");
+    let lower = basename.to_ascii_lowercase();
+    if lower == SHELL_ENV_RC_FILE {
+        return true;
+    }
+    lower
+        .strip_prefix(SHELL_ENV_RC_FILE)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// 解析应当串联执行的用户级 `BASH_ENV` 路径，剔除嵌套 JeikCode 进程遗留的 rc 路径以防自递归死循环。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_chained_user_bash_env<'a>(
+    existing_bash_env: Option<&'a std::ffi::OsStr>,
+    existing_user_bash_env: Option<&'a std::ffi::OsStr>,
+) -> Option<&'a std::ffi::OsStr> {
+    if let Some(existing) = existing_bash_env.filter(|v| !v.is_empty()) {
+        if !is_jeikcode_shell_env_rc(existing) {
+            return Some(existing);
+        }
+    }
+    existing_user_bash_env
+        .filter(|v| !v.is_empty())
+        .filter(|v| !is_jeikcode_shell_env_rc(v))
+}
+
+#[cfg(windows)]
+fn apply_bash_env_rc_with_inherited(
+    cmd: &mut tokio::process::Command,
+    rc: &std::path::Path,
+    existing_bash_env: Option<&std::ffi::OsStr>,
+    existing_user_bash_env: Option<&std::ffi::OsStr>,
+) {
+    match resolve_chained_user_bash_env(existing_bash_env, existing_user_bash_env) {
+        Some(user_rc) if user_rc != rc.as_os_str() => {
+            cmd.env(USER_BASH_ENV_VAR, user_rc);
+        }
+        _ => {
+            // 显式清理，防止继承自旧版外层进程的被污染 `JEIKCODE_USER_BASH_ENV` 继续触发自引用。
+            cmd.env_remove(USER_BASH_ENV_VAR);
+        }
+    }
+    cmd.env("BASH_ENV", rc);
+}
 
 /// Install the rc file and point `BASH_ENV` at it (best-effort: any failure degrades to the
 /// previous behavior — the MSYS view — with `$TMPDIR_WIN` still available as a handle).
@@ -1875,12 +1978,155 @@ fn apply_bash_env_rc(cmd: &mut tokio::process::Command) {
     if !rc.exists() {
         return;
     }
-    if let Some(existing) = std::env::var_os("BASH_ENV") {
-        if !existing.is_empty() && existing.as_os_str() != rc.as_os_str() {
-            cmd.env(USER_BASH_ENV_VAR, existing);
-        }
-    }
-    cmd.env("BASH_ENV", &rc);
+    let existing_bash_env = std::env::var_os("BASH_ENV");
+    let existing_user_bash_env = std::env::var_os(USER_BASH_ENV_VAR);
+    apply_bash_env_rc_with_inherited(
+        cmd,
+        &rc,
+        existing_bash_env.as_deref(),
+        existing_user_bash_env.as_deref(),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn is_jeikcode_shell_env_rc_matches_win32_msys_and_pid_files() {
+    use std::ffi::OsStr;
+
+    assert!(is_jeikcode_shell_env_rc(OsStr::new(
+        r"F:\temp\jeikcode-shell-env.sh.31380"
+    )));
+    assert!(is_jeikcode_shell_env_rc(OsStr::new(
+        "/f/temp/jeikcode-shell-env.sh.31380"
+    )));
+    assert!(is_jeikcode_shell_env_rc(OsStr::new(
+        r"C:\TMP\JEIKCODE-SHELL-ENV.SH.9"
+    )));
+    assert!(is_jeikcode_shell_env_rc(OsStr::new(
+        "jeikcode-shell-env.sh"
+    )));
+
+    assert!(!is_jeikcode_shell_env_rc(OsStr::new("")));
+    assert!(!is_jeikcode_shell_env_rc(OsStr::new(
+        r"C:\Users\me\.bashrc"
+    )));
+    assert!(!is_jeikcode_shell_env_rc(OsStr::new(
+        r"F:\temp\jeikcode-shell-env.sh.custom"
+    )));
+    assert!(!is_jeikcode_shell_env_rc(OsStr::new(
+        r"F:\temp\jeikcode-shell-env.sh."
+    )));
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_chained_user_bash_env_avoids_nested_jeikcode_recursion() {
+    use std::ffi::OsStr;
+
+    let outer_rc = OsStr::new(r"F:\temp\jeikcode-shell-env.sh.100");
+    let nested_rc = OsStr::new("/f/temp/jeikcode-shell-env.sh.200");
+    let user_rc = OsStr::new("/home/me/.bash_env");
+
+    // 1. Both None
+    assert_eq!(resolve_chained_user_bash_env(None, None), None);
+    // 2. Normal user BASH_ENV without prior JEIKCODE_USER_BASH_ENV
+    assert_eq!(
+        resolve_chained_user_bash_env(Some(user_rc), None),
+        Some(user_rc)
+    );
+    // 3. Nested JeikCode rc without user rc -> drops outer rc
+    assert_eq!(resolve_chained_user_bash_env(Some(outer_rc), None), None);
+    // 4. Nested JeikCode rc with valid user rc -> preserves user rc
+    assert_eq!(
+        resolve_chained_user_bash_env(Some(outer_rc), Some(user_rc)),
+        Some(user_rc)
+    );
+    // 5. Nested JeikCode rc with poisoned JEIKCODE_USER_BASH_ENV -> drops both
+    assert_eq!(
+        resolve_chained_user_bash_env(Some(outer_rc), Some(nested_rc)),
+        None
+    );
+    // 6. Explicit user BASH_ENV overrides stale JEIKCODE_USER_BASH_ENV
+    assert_eq!(
+        resolve_chained_user_bash_env(Some(user_rc), Some(nested_rc)),
+        Some(user_rc)
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn apply_bash_env_rc_purges_poisoned_user_bash_env_and_preserves_user_rc() {
+    use std::ffi::OsStr;
+
+    let rc = std::path::Path::new(r"F:\temp\jeikcode-shell-env.sh.999");
+    let outer_rc = OsStr::new(r"F:\temp\jeikcode-shell-env.sh.100");
+    let user_rc = OsStr::new(r"C:\Users\me\.bash_env");
+
+    let mut poisoned = tokio::process::Command::new("bash");
+    apply_bash_env_rc_with_inherited(&mut poisoned, rc, Some(outer_rc), Some(outer_rc));
+    let envs: Vec<_> = poisoned.as_std().get_envs().collect();
+    assert!(envs
+        .iter()
+        .any(|(k, v)| *k == "BASH_ENV" && *v == Some(rc.as_os_str())));
+    assert!(envs
+        .iter()
+        .any(|(k, v)| *k == USER_BASH_ENV_VAR && v.is_none()));
+
+    let mut preserved = tokio::process::Command::new("bash");
+    apply_bash_env_rc_with_inherited(&mut preserved, rc, Some(outer_rc), Some(user_rc));
+    let envs: Vec<_> = preserved.as_std().get_envs().collect();
+    assert!(envs
+        .iter()
+        .any(|(k, v)| *k == "BASH_ENV" && *v == Some(rc.as_os_str())));
+    assert!(envs
+        .iter()
+        .any(|(k, v)| *k == USER_BASH_ENV_VAR && *v == Some(user_rc)));
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn shell_env_rc_reentry_guard_prevents_self_sourcing_hang() {
+    let Some(bash) = detect_windows_bash() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let rc_path = dir.path().join("guarded-jeikcode-shell-env.sh");
+    std::fs::write(&rc_path, SHELL_ENV_RC).unwrap();
+
+    // 直接制造最坏自引用场景：BASH_ENV 与 JEIKCODE_USER_BASH_ENV 同时指向自身，验证防重入守卫立即阻断死循环
+    let mut cmd = tokio::process::Command::new(&bash);
+    crate::process_utils::suppress_console_window(&mut cmd);
+    cmd.env("BASH_ENV", &rc_path)
+        .env(USER_BASH_ENV_VAR, &rc_path)
+        .arg("-c")
+        .arg("echo ok")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+        .await
+        .expect("re-entry guard must prevent bash self-sourcing hang")
+        .expect("spawn bash");
+    assert!(out.status.success(), "{:?}", out);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+
+    // 正常用户 BASH_ENV 脚本仍能通过 JEIKCODE_USER_BASH_ENV 顺利串联执行
+    let user_rc = dir.path().join("user-env.sh");
+    std::fs::write(&user_rc, "export JEIKCODE_TEST_USER_RC=loaded\n").unwrap();
+    let mut cmd_user = tokio::process::Command::new(&bash);
+    crate::process_utils::suppress_console_window(&mut cmd_user);
+    cmd_user
+        .env("BASH_ENV", &rc_path)
+        .env(USER_BASH_ENV_VAR, &user_rc)
+        .arg("-c")
+        .arg("echo \"$JEIKCODE_TEST_USER_RC\"")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out_user = tokio::time::timeout(std::time::Duration::from_secs(5), cmd_user.output())
+        .await
+        .expect("user rc bash invocation timed out")
+        .expect("spawn bash with user rc");
+    assert!(out_user.status.success(), "{:?}", out_user);
+    assert_eq!(String::from_utf8_lossy(&out_user.stdout).trim(), "loaded");
 }
 
 /// Native forward-slash form of a directory for shell export, without a trailing
@@ -1895,6 +2141,87 @@ fn native_dir_env_value(dir: &std::path::Path) -> Option<String> {
         .filter(|rest| !rest.ends_with(':'))
         .unwrap_or(native.as_str());
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// 导出与配置存储一致的原生路径，供 Git Bash 调用 Windows 程序使用
+/// 避免把 /c/... 当作 Win32 路径
+#[cfg(windows)]
+fn apply_jeikcode_home_win(cmd: &mut tokio::process::Command) {
+    // 不沿用外部同名变量，避免解析失败时误用过期路径
+    cmd.env_remove("JEIKCODE_HOME_WIN");
+    if let Some(value) = crate::special_dirs::jeikcode_home_win()
+        .as_deref()
+        .and_then(native_dir_env_value)
+    {
+        cmd.env("JEIKCODE_HOME_WIN", value);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_uses_resolved_config_root() {
+    let home = std::env::temp_dir().join("JeikCode 测试 home");
+    let _guard = jeikcode_config::test_util::IsolatedHome::at(&home);
+    assert_eq!(
+        crate::pathutil::resolve_path(
+            "$JEIKCODE_HOME_WIN/tools/android-mcp",
+            &std::env::temp_dir()
+        ),
+        home.join("tools/android-mcp")
+    );
+    let mut cmd = tokio::process::Command::new("bash");
+    apply_jeikcode_home_win(&mut cmd);
+    let value = cmd
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| (key == "JEIKCODE_HOME_WIN").then_some(value).flatten());
+    assert_eq!(
+        value,
+        native_dir_env_value(&home)
+            .as_deref()
+            .map(std::ffi::OsStr::new)
+    );
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_rejects_rooted_non_native_override() {
+    let _guard = jeikcode_config::test_util::IsolatedHome::at("/home/user/.jeikcode");
+    let mut cmd = tokio::process::Command::new("bash");
+    apply_jeikcode_home_win(&mut cmd);
+    assert!(cmd
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == "JEIKCODE_HOME_WIN" && value.is_none()));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn jeikcode_home_win_reaches_native_node_without_path_rewriting() {
+    let home = std::env::temp_dir().join("JeikCode 测试 home");
+    let _guard = jeikcode_config::test_util::IsolatedHome::at(&home);
+    let mut cmd = build_command(
+        "node -e 'console.log(JSON.stringify([process.argv[1], process.argv[2]]))' \"$JEIKCODE_HOME_WIN/tools/android-mcp\" /DEBUG",
+        ShellMode::Default,
+    ).expect("构造 shell 命令失败");
+    let output = cmd
+        .as_std_mut()
+        .output()
+        .expect("启动 shell 和 Node.js 失败");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: Vec<String> =
+        serde_json::from_slice(&output.stdout).expect("读取 Node.js 输出失败");
+    assert_eq!(
+        actual,
+        vec![
+            format!("{}/tools/android-mcp", native_dir_env_value(&home).unwrap()),
+            "/DEBUG".to_owned()
+        ]
+    );
 }
 
 fn build_powershell_command(command: &str) -> tokio::process::Command {
@@ -1917,6 +2244,13 @@ fn build_powershell_command(command: &str) -> tokio::process::Command {
     ]);
     apply_shell_env(&mut cmd);
     cmd
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn build_powershell_command_skips_bash_env() {
+    let cmd = build_powershell_command("Write-Output ok");
+    assert!(!cmd.as_std().get_envs().any(|(k, _)| k == "BASH_ENV"));
 }
 
 /// Detect an available POSIX shell on Unix. Probes for `bash` first (on PATH or standard locations),
@@ -2836,19 +3170,36 @@ pub(crate) fn build_layered_windows_path(
 /// the command contains bash constructs that neither bash (absent) nor cmd.exe can handle
 /// safely — the caller surfaces that as a clear tool error so the model can rewrite.
 #[cfg(windows)]
+fn build_cmd_command(command: &str) -> tokio::process::Command {
+    let command = crate::process_utils::rewrite_python3_for_windows_shell(command);
+    let mut cmd = tokio::process::Command::new("cmd.exe");
+    // 禁用注册表 AutoRun，避免普通用户本机 Conda/Clink 等全局自启脚本污染输出或挂起
+    cmd.arg("/D").arg("/C");
+    cmd.as_std_mut().raw_arg(&command);
+    apply_shell_env(&mut cmd);
+    apply_jeikcode_home_win(&mut cmd);
+    cmd
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn build_cmd_command_uses_disable_autorun_and_skips_bash_env() {
+    let cmd = build_cmd_command("echo ok");
+    let args: Vec<_> = cmd.as_std().get_args().collect();
+    assert!(args.len() >= 2);
+    assert_eq!(args[0], "/D");
+    assert_eq!(args[1], "/C");
+    assert!(!cmd.as_std().get_envs().any(|(k, _)| k == "BASH_ENV"));
+}
+
+#[cfg(windows)]
 fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process::Command, String> {
     let command = command.replace("\r\n", "\n").replace('\r', "\n");
     if shell_mode == ShellMode::Powershell {
         return Ok(build_powershell_command(&command));
     }
     if shell_mode == ShellMode::Cmd {
-        use std::os::windows::process::CommandExt;
-        let command = crate::process_utils::rewrite_python3_for_windows_shell(&command);
-        let mut cmd = tokio::process::Command::new("cmd.exe");
-        cmd.arg("/C");
-        cmd.as_std_mut().raw_arg(&command);
-        apply_shell_env(&mut cmd);
-        return Ok(cmd);
+        return Ok(build_cmd_command(&command));
     }
     if let Some(bash) = detect_windows_bash() {
         // Bash available (Git Bash / WSL / MSYS2) — route through it, unifying with
@@ -2881,6 +3232,8 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
         // Shell env normalization (cross-platform helper): export native-form
         // `$TMPDIR`/`TMP`/`TEMP` and the OS-resolved `$DESKTOP`.
         apply_shell_env(&mut cmd);
+        apply_bash_env_rc(&mut cmd);
+        apply_jeikcode_home_win(&mut cmd);
         cmd.env("PYTHONUTF8", "1");
         cmd.env("PYTHONIOENCODING", "utf-8:surrogateescape");
 
@@ -2908,16 +3261,7 @@ fn build_command(command: &str, shell_mode: ShellMode) -> Result<tokio::process:
             reason
         ));
     }
-    // cmd.exe fallback — pass the command VERBATIM via `raw_arg` (preserves the pre-merge
-    // HEAD fix): std's `.arg()` applies `CommandLineToArgvW` quoting that cmd.exe does NOT
-    // follow, mangling embedded quotes (`node -e "..."`), `%VAR%`, `^`. Mirrors
-    // jeikcode-core's process_utils::shell_command / tool/bash.rs.
-    use std::os::windows::process::CommandExt;
-    let command = crate::process_utils::rewrite_python3_for_windows_shell(&command);
-    let mut cmd = tokio::process::Command::new("cmd.exe");
-    cmd.arg("/C");
-    cmd.as_std_mut().raw_arg(&command);
-    Ok(cmd)
+    Ok(build_cmd_command(&command))
 }
 
 /// Decode subprocess output to text. UTF-8 is the fast path; if that fails we first
@@ -3410,6 +3754,29 @@ fn annotate_platform_failure(
     r
 }
 
+/// 从子进程的 `ExitStatus` 构造结构化退出状态，供优先级波次门控使用。
+/// 保持 `is_error` 既有语义不变：非零退出只填写该状态，不翻转错误位。
+fn tool_exit_status(status: &std::process::ExitStatus) -> ToolExitStatus {
+    ToolExitStatus {
+        success: status.success(),
+        code: status.code(),
+    }
+}
+
+/// 标记“命令已启动并被工具终止”的失败状态（超时、交互挂起、外部停止等）。
+/// 这类路径的文本说明已标明终止原因；显式状态可避免被门控误判为成功。
+fn killed_exit_status() -> ToolExitStatus {
+    ToolExitStatus {
+        success: false,
+        code: None,
+    }
+}
+
+fn with_exit_status(mut result: ToolResult, exit_status: ToolExitStatus) -> ToolResult {
+    result.exit_status = Some(exit_status);
+    result
+}
+
 fn with_note(stdout: &[u8], stderr: &[u8], note: &str) -> String {
     let mut s = format_streams(stdout, stderr, None, false);
     if !s.is_empty() && !s.ends_with('\n') {
@@ -3619,11 +3986,16 @@ fn format_streams(
             }
         }
         Some((_, Some(code))) => {
-            if !s.is_empty() && !s.ends_with('\n') {
-                s.push('\n');
+            let marker = format!("[exit code {code}]");
+            if s.trim_end().ends_with(&marker) {
+                s
+            } else {
+                if !s.is_empty() && !s.ends_with('\n') {
+                    s.push('\n');
+                }
+                s.push_str(&marker);
+                s
             }
-            s.push_str(&format!("[exit code {code}]"));
-            s
         }
         Some((_, None)) => {
             if !s.is_empty() && !s.ends_with('\n') {
@@ -5616,6 +5988,8 @@ thread_local! {
         std::cell::Cell::new(None);
     static TEST_SILENT_HEARTBEAT_MS: std::cell::Cell<Option<u64>> =
         std::cell::Cell::new(None);
+    static TEST_MAX_TIMEOUT_SECS: std::cell::Cell<Option<u64>> =
+        std::cell::Cell::new(None);
 }
 
 /// Interval between zero-output liveness ticks (test override: milliseconds).
@@ -5677,6 +6051,35 @@ impl TestIdleGuard {
 impl Drop for TestIdleGuard {
     fn drop(&mut self) {
         TEST_AGENT_IDLE_SECS.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+fn test_max_timeout_secs() -> Option<u64> {
+    TEST_MAX_TIMEOUT_SECS.with(|c| c.get())
+}
+
+#[cfg(test)]
+struct TestMaxTimeoutGuard {
+    prev: Option<u64>,
+}
+
+#[cfg(test)]
+impl TestMaxTimeoutGuard {
+    fn set(secs: u64) -> Self {
+        let prev = TEST_MAX_TIMEOUT_SECS.with(|c| {
+            let p = c.get();
+            c.set(Some(secs));
+            p
+        });
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMaxTimeoutGuard {
+    fn drop(&mut self) {
+        TEST_MAX_TIMEOUT_SECS.with(|c| c.set(self.prev));
     }
 }
 
@@ -6003,7 +6406,7 @@ pub async fn run_shell(
     #[cfg(target_os = "windows")]
     let mut child = {
         let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/C");
+        cmd.arg("/D").arg("/C");
         cmd.as_std_mut().raw_arg(command);
         cmd.current_dir(wd)
             .stdin(std::process::Stdio::null())
@@ -6360,6 +6763,27 @@ mod tests {
                 r"C:\Windows",
             ]
         );
+    }
+
+    #[test]
+    fn format_streams_deduplicates_trailing_exit_code_marker() {
+        // 避免底层输出或嵌套包装已带 `[exit code N]` 时重复追加同一退出码行
+        let with_marker = format_streams(
+            b"error[E0308]: mismatched types\n[exit code 101]\n",
+            b"",
+            Some((false, Some(101))),
+            false,
+        );
+        assert_eq!(with_marker.matches("[exit code 101]").count(), 1);
+
+        let without_marker = format_streams(
+            b"error[E0308]: mismatched types\n",
+            b"",
+            Some((false, Some(101))),
+            false,
+        );
+        assert_eq!(without_marker.matches("[exit code 101]").count(), 1);
+        assert!(without_marker.ends_with("[exit code 101]"));
     }
 
     #[test]
@@ -7089,8 +7513,12 @@ mod tests {
         assert!(BashTool.aliases().contains(&"bash"));
         let desc = shell_tool_description(false, false, false);
         assert!(
-            desc.contains("`read`") && desc.contains("`grep`") && desc.contains("`edit`"),
-            "schema must steer file work to dedicated tools: {desc}"
+            desc.contains("Use for builds, tests"),
+            "schema must advertise shell scope: {desc}"
+        );
+        assert!(
+            !desc.contains("Prefer dedicated tools for files"),
+            "removed redundant dedicated-tools steering clause: {desc}"
         );
         assert!(
             !desc.contains("read_file"),
@@ -7717,10 +8145,10 @@ mod tests {
             win.contains(r#""C:\Program Files""#),
             "must show quoting a spaced path: {win}"
         );
-        // Prefer jeikcode's native file tools over shell file ops.
+        // Prefer jeikcode's native file tools over cmd's quoting pitfalls.
         assert!(win.contains("glob"), "must steer to glob: {win}");
         assert!(win.contains("grep"), "must steer to grep: {win}");
-        assert!(win.contains("`read`"), "must steer to read: {win}");
+        assert!(win.contains("read"), "must steer to read: {win}");
         // The unix description stays lean (no Windows shell noise).
         let unix = shell_tool_description(false, false, false);
         assert!(
@@ -7757,10 +8185,10 @@ mod tests {
             lc.contains("forward slash") || lc.contains("/c/") || lc.contains("c:/"),
             "must steer to forward-slash / POSIX paths: {d}"
         );
-        // Base steering (native file tools) still present.
+        // Base shell scope still present; redundant dedicated-tools clause removed.
         assert!(
-            d.contains("`read`") && d.contains("glob"),
-            "base steering retained: {d}"
+            d.contains("Use for builds, tests") && !d.contains("Prefer dedicated tools for files"),
+            "base scope retained: {d}"
         );
         // Must steer output-discard to /dev/null, NOT `nul`: under Git Bash `> nul`
         // creates a stray, undeletable file (we also rewrite it defensively).
@@ -7819,12 +8247,14 @@ mod tests {
     #[test]
     fn unix_description_steers_file_ops_to_native_tools() {
         let unix = shell_tool_description(false, false, false);
-        for tool in ["read", "grep", "glob"] {
-            assert!(
-                unix.contains(tool),
-                "unix desc must steer to {tool}: {unix}"
-            );
-        }
+        assert!(
+            unix.contains("Use for builds, tests"),
+            "unix desc must advertise shell scope: {unix}"
+        );
+        assert!(
+            !unix.contains("Prefer dedicated tools for files"),
+            "unix desc must omit removed dedicated-tools clause: {unix}"
+        );
         assert!(
             !unix.contains("read_file"),
             "unix desc must not advertise purged/legacy tool names: {unix}"
@@ -8234,6 +8664,32 @@ mod tests {
             r.content
         );
         assert!(r.content.contains("[exit code 3]"), "{}", r.content);
+        assert_eq!(
+            r.exit_status,
+            Some(jeikcode_kernel::tool::ToolExitStatus {
+                success: false,
+                code: Some(3),
+            }),
+            "structured exit status must carry the real status for wave gating"
+        );
+        assert!(r.failed_for_wave_gate());
+    }
+
+    #[tokio::test]
+    async fn zero_exit_carries_successful_structured_status() {
+        let d = tempfile::tempdir().unwrap();
+        let r = BashTool
+            .execute(r#"{"command":"exit 0"}"#, &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(
+            r.exit_status,
+            Some(jeikcode_kernel::tool::ToolExitStatus {
+                success: true,
+                code: Some(0),
+            })
+        );
+        assert!(!r.failed_for_wave_gate());
     }
 
     #[tokio::test]
@@ -8306,6 +8762,34 @@ mod tests {
                     .content
                     .contains(crate::tools::bash_runtime::AWAIT_DECISION_MARK),
             "must not idle-kill or await-decision a finite sleep: {}",
+            r.content
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn flooding_stdout_cannot_starve_max_timeout() {
+        let _guard = super::TestMaxTimeoutGuard::set(1);
+        let d = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        #[cfg(windows)]
+        let cmd = if super::detect_windows_bash().is_some() {
+            "while true; do printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'; done"
+        } else {
+            "for /L %i in (1,0,2) do @echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        };
+        #[cfg(not(windows))]
+        let cmd = "while true; do printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'; done";
+        let args = serde_json::json!({ "command": cmd }).to_string();
+        let r = BashTool.execute(&args, &ctx(d.path())).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "stdout flood must not starve max_timeout_secs, took {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+        assert!(r.is_error, "{}", r.content);
+        assert!(
+            r.content.contains("max_timeout_secs"),
+            "must hit max_timeout_secs: {}",
             r.content
         );
     }
@@ -8805,8 +9289,9 @@ mod background_pid_block_tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_block_reports_both_ids_then_falls_back_to_the_tree_kill() {
-        // Workload with a resolved Git-Bash pid → BOTH recipes, each named.
+        // Workload with a resolved Git-Bash pid → wrapper WinPID + workload IDs aligned with BOTH recipes.
         let one = render_background_pid_block(33596, &[(416, Some(676), "python".into())]);
+        assert!(one.contains("WinPID 33596 (wrapper shell)"), "{one}");
         assert!(
             one.contains("676 (Git Bash) / WinPID 416 (python)"),
             "{one}"
@@ -8824,11 +9309,17 @@ mod background_pid_block_tests {
             .map(|i| (400 + i, Some(700 + i), format!("w{i}")))
             .collect();
         let block = render_background_pid_block(33596, &many);
+        assert!(block.contains("WinPID 33596 (wrapper shell)"), "{block}");
         assert!(block.contains("(+2 more)"), "{block}");
         assert!(block.contains("`taskkill /F /T /PID 33596`"), "{block}");
 
         // A workload with no MSYS pid must NOT advertise a `kill` recipe.
         let winpid_only = render_background_pid_block(33596, &[(416, None, "python".into())]);
+        assert!(
+            winpid_only.contains("WinPID 33596 (wrapper shell)"),
+            "{winpid_only}"
+        );
+        assert!(winpid_only.contains("WinPID 416 (python)"), "{winpid_only}");
         assert!(!winpid_only.contains("`kill "), "{winpid_only}");
         assert!(
             winpid_only.contains("`taskkill /F /T /PID 33596`"),
@@ -8985,6 +9476,26 @@ mod msys_arg_rewrite_tests {
         assert_eq!(
             rewrite("env -i grep -f /dev/null x", Some(root)),
             "env -i grep -f /dev/null x"
+        );
+    }
+
+    #[test]
+    fn bash_schema_and_scheduling_hooks_expose_priority_and_require_prior_success() {
+        let schema = BashTool.parameters_schema();
+        let props = &schema["properties"];
+        assert_eq!(props["priority"]["type"], "integer");
+        assert_eq!(props["priority"]["default"], 0);
+        assert_eq!(props["require_prior_success"]["type"], "boolean");
+        assert_eq!(props["require_prior_success"]["default"], false);
+
+        assert_eq!(BashTool.execution_priority(r#"{"command":"echo 1"}"#), 0);
+        assert_eq!(
+            BashTool.execution_priority(r#"{"command":"echo 1","priority":15}"#),
+            15
+        );
+        assert!(!BashTool.require_prior_success(r#"{"command":"echo 1"}"#));
+        assert!(
+            BashTool.require_prior_success(r#"{"command":"echo 1","require_prior_success":true}"#)
         );
     }
 }

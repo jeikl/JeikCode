@@ -803,6 +803,7 @@ impl Tool for ScheduleWakeupTool {
                 content: "schedule_wakeup is only available inside an active /loop turn".into(),
                 is_error: true,
                 images: vec![],
+                exit_status: None,
             };
         }
         let args: WakeupArgs = match serde_json::from_str(args) {
@@ -813,6 +814,7 @@ impl Tool for ScheduleWakeupTool {
                     content: format!("schedule_wakeup: invalid arguments: {error}."),
                     is_error: true,
                     images: vec![],
+                    exit_status: None,
                 }
             }
         };
@@ -828,12 +830,14 @@ impl Tool for ScheduleWakeupTool {
                 content: format!("Will resume in {delay_seconds}s: {}", args.reason),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             },
             Err(_) => ToolResult {
                 call_id: String::new(),
                 content: "schedule_wakeup runtime channel is closed".into(),
                 is_error: true,
                 images: vec![],
+                exit_status: None,
             },
         }
     }

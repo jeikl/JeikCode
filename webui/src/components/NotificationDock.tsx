@@ -42,9 +42,18 @@ import { PermissionCard } from './PermissionCard';
 import { UserInputCard } from './UserInputCard';
 import { showToast } from './Toast';
 import {
+  clampCardDragOffset,
+  isDragIgnoredTarget,
+  type CardHeaderDragProps,
+  type DragOffset,
+  type DragRect,
+} from '../lib/cardDrag';
+import {
   PermissionRetiredError,
+  UserInputRetiredError,
   permissionRetiredInfo,
   stillPendingApproval,
+  stillPendingUserInput,
 } from '../lib/pendingPermission';
 
 export interface LiveReviewState {
@@ -112,7 +121,7 @@ export function NotificationDock({
   activeSession?: { id: string; name: string; working_dir?: string } | null;
   onDismissChatPermission: () => void;
   onDismissLivePermission: (runtimeInstanceId: string, generation: number, requestId: number, callId: string) => void;
-  onDismissLiveUserInput: () => void;
+  onDismissLiveUserInput: (requestId?: number) => void;
   onFocusSession: (sessionId: string) => void;
 }) {
   const t = useT();
@@ -178,19 +187,44 @@ export function NotificationDock({
     }));
   }, [activeSession?.id, activeSession?.name, activeSession?.working_dir]);
 
-  // Draggable dock: the whole corner stack can be repositioned by dragging its grip.
-  const [dockOffset, setDockOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const dragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null);
+  // Draggable dock & center stage: both floating interactive cards can be moved
+  // cleanly within viewport bounds (double-click header resets position).
+  const [dockOffset, setDockOffset] = useState<DragOffset>({ x: 0, y: 0 });
+  const [dockDragging, setDockDragging] = useState(false);
+  const dragRef = useRef<{
+    startX: number;
+    startY: number;
+    base: DragOffset;
+    rect: DragRect | null;
+  } | null>(null);
+
+  function captureDragRect(el: HTMLElement | null): DragRect | null {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const r = el.getBoundingClientRect();
+    return {
+      left: r.left,
+      top: r.top,
+      right: r.right,
+      bottom: r.bottom,
+      width: r.width,
+      height: r.height,
+    };
+  }
+
   function onDragStart(e: PointerEvent) {
+    if (e.button !== 0 || isDragIgnoredTarget(e.target)) return;
     e.preventDefault();
+    const handleEl = e.currentTarget as HTMLElement;
+    const dockEl = handleEl.closest('.notify-dock') as HTMLElement | null;
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      baseX: dockOffset.x,
-      baseY: dockOffset.y,
+      base: dockOffset,
+      rect: captureDragRect(dockEl),
     };
+    setDockDragging(true);
     try {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      handleEl.setPointerCapture(e.pointerId);
     } catch {
       /* capture is best-effort */
     }
@@ -198,10 +232,85 @@ export function NotificationDock({
   function onDragMove(e: PointerEvent) {
     const d = dragRef.current;
     if (!d) return;
-    setDockOffset({ x: d.baseX + (e.clientX - d.startX), y: d.baseY + (e.clientY - d.startY) });
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (d.rect && typeof window !== 'undefined') {
+      setDockOffset(
+        clampCardDragOffset({
+          baseOffset: d.base,
+          deltaX: dx,
+          deltaY: dy,
+          cardRect: d.rect,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        }),
+      );
+      return;
+    }
+    setDockOffset({ x: d.base.x + dx, y: d.base.y + dy });
   }
   function onDragEnd(e: PointerEvent) {
+    if (!dragRef.current) return;
     dragRef.current = null;
+    setDockDragging(false);
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const [centerOffset, setCenterOffset] = useState<DragOffset>({ x: 0, y: 0 });
+  const [centerDragging, setCenterDragging] = useState(false);
+  const centerDragRef = useRef<{
+    startX: number;
+    startY: number;
+    base: DragOffset;
+    rect: DragRect | null;
+  } | null>(null);
+
+  function onCenterDragStart(e: PointerEvent) {
+    if (e.button !== 0 || isDragIgnoredTarget(e.target)) return;
+    e.preventDefault();
+    const headerEl = e.currentTarget as HTMLElement;
+    const cardEl = (headerEl.closest('.center-stage-stack') ?? headerEl.closest('.modal-card')) as HTMLElement | null;
+    centerDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      base: centerOffset,
+      rect: captureDragRect(cardEl),
+    };
+    setCenterDragging(true);
+    try {
+      headerEl.setPointerCapture(e.pointerId);
+    } catch {
+      /* capture is best-effort */
+    }
+  }
+  function onCenterDragMove(e: PointerEvent) {
+    const d = centerDragRef.current;
+    if (!d) return;
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (d.rect && typeof window !== 'undefined') {
+      setCenterOffset(
+        clampCardDragOffset({
+          baseOffset: d.base,
+          deltaX: dx,
+          deltaY: dy,
+          cardRect: d.rect,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+        }),
+      );
+      return;
+    }
+    setCenterOffset({ x: d.base.x + dx, y: d.base.y + dy });
+  }
+  function onCenterDragEnd(e: PointerEvent) {
+    if (!centerDragRef.current) return;
+    centerDragRef.current = null;
+    setCenterDragging(false);
     try {
       (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
     } catch {
@@ -254,10 +363,16 @@ export function NotificationDock({
 
   function labelFor(id: string, workingDir?: string | null): string {
     const hint = hintsRef.current[id];
+    const activeFallback = activeSession?.id === id ? activeSession : null;
     return sessionNoticeLabel({
       id,
-      name: hint?.name,
-      workingDir: workingDir ?? hint?.workingDir,
+      name: hint?.name ?? activeFallback?.name,
+      workingDir:
+        workingDir ??
+        hint?.workingDir ??
+        (activeFallback?.working_dir
+          ? stripExtendedPathPrefix(activeFallback.working_dir)
+          : undefined),
     });
   }
 
@@ -525,6 +640,8 @@ export function NotificationDock({
   const allowPermission = showPermissionNotice(mode);
   const liveUserInput = liveReview?.userInput ?? null;
   const liveSessionId = liveReview?.sessionId ?? null;
+  const liveUserInputRef = useRef(liveUserInput);
+  liveUserInputRef.current = liveUserInput;
   const chatPerm = allowPermission ? chatPermission : null;
   const chatPermRef = useRef(chatPerm);
   chatPermRef.current = chatPerm;
@@ -532,6 +649,9 @@ export function NotificationDock({
   async function reconcileAuthoritativePending(opts?: { force?: boolean }) {
     if (!opts?.force && typeof document !== 'undefined' && document.hidden) return;
     if (decisionInFlight.current) return;
+
+    const currentChatPerm = chatPermRef.current;
+    const currentLiveUserInput = liveUserInputRef.current;
 
     let runtime: Awaited<ReturnType<typeof getRuntimeSessions>> = [];
     let active: string[] = [];
@@ -553,7 +673,8 @@ export function NotificationDock({
       }
     }
     if (activeSession?.id) ids.add(activeSession.id);
-    if (chatPermRef.current?.session_id) ids.add(chatPermRef.current.session_id);
+    if (currentChatPerm?.session_id) ids.add(currentChatPerm.session_id);
+    if (currentLiveUserInput?.session_id) ids.add(currentLiveUserInput.session_id);
 
     const prompts = await Promise.all(
       [...ids].map(async (sessionId) => {
@@ -571,7 +692,6 @@ export function NotificationDock({
 
     // 对前台正展示的 chatPerm 进行绝对真值校准：
     // 若服务端最新 pending 已无此 approval_id，说明已在异地端处理或已失效，就地撤卡并提示。
-    const currentChatPerm = chatPermRef.current;
     if (currentChatPerm) {
       const sid = currentChatPerm.session_id;
       const targetPrompt = validPrompts.find((p) => p.sessionId === sid);
@@ -585,6 +705,25 @@ export function NotificationDock({
         );
         onDismissChatPermission();
         showToast(tRef.current('perm.stale'), 'info');
+      }
+    }
+
+    // 同步核验前台正展示的 `/chat` 提问卡：若拉取成功且服务端已无此 request_id（或已换新），就地撤卡。
+    if (currentLiveUserInput?.session_id) {
+      const askSid = currentLiveUserInput.session_id;
+      const targetPrompt = validPrompts.find((p) => p.sessionId === askSid);
+      if (
+        targetPrompt &&
+        liveUserInputRef.current?.request_id === currentLiveUserInput.request_id &&
+        !stillPendingUserInput(targetPrompt.userInput, currentLiveUserInput.request_id)
+      ) {
+        dismissCardLocally(
+          `live-ask:${currentLiveUserInput.request_id}`,
+          askSid,
+          currentLiveUserInput.request_id,
+        );
+        onDismissLiveUserInput(currentLiveUserInput.request_id);
+        showToast(tRef.current('userInput.stale'), 'info');
       }
     }
   }
@@ -734,6 +873,14 @@ export function NotificationDock({
   const currentCard = totalDockCards > 0 ? dockEntries[safeDockIndex] : null;
   const showDock = totalDockCards > 0 || toasts.length > 0;
 
+  useEffect(() => {
+    if (!activeCenterEntry) {
+      centerDragRef.current = null;
+      setCenterDragging(false);
+      setCenterOffset({ x: 0, y: 0 });
+    }
+  }, [activeCenterEntry == null]);
+
   // 追踪移动端审批卡片的清空与切换，确保新卡片默认处于折叠状态（Notification Capsule）
   const prevTotalCardsRef = useRef(totalCards);
   useEffect(() => {
@@ -817,30 +964,75 @@ export function NotificationDock({
     );
   }
 
-  // The one interactive card (permission / question), rendered in the dock OR the
-  // centered stage. `isCenter` drops the session label (the centered card already sits
-  // in front of the active session) and switches the card to its non-blocking stage.
+  const buildHeaderDrag = (isCenter: boolean): CardHeaderDragProps | undefined => {
+    if (isMobile) return undefined;
+    if (isCenter) {
+      return {
+        onPointerDown: onCenterDragStart,
+        onPointerMove: onCenterDragMove,
+        onPointerUp: onCenterDragEnd,
+        onPointerCancel: onCenterDragEnd,
+        onDblClick: () => setCenterOffset({ x: 0, y: 0 }),
+        dragging: centerDragging,
+        title: t('notify.drag'),
+      };
+    }
+    return {
+      onPointerDown: onDragStart,
+      onPointerMove: onDragMove,
+      onPointerUp: onDragEnd,
+      onPointerCancel: onDragEnd,
+      onDblClick: () => setDockOffset({ x: 0, y: 0 }),
+      dragging: dockDragging,
+      title: t('notify.drag'),
+    };
+  };
+
+  // 无论居中还是右下角通知坞，卡片顶部统一展示高对比会话主题胶囊；
+  // 居中模式展示当前会话主题，右下角非聚焦卡片附带跳转箭头可一键切入对应会话。
+  const renderSessionPill = (sessionId: string, isCenter: boolean) => {
+    const title = labelFor(sessionId);
+    if (isCenter) {
+      return (
+        <div class="notify-session is-static" title={title}>
+          <span class="notify-session-dot" aria-hidden="true" />
+          <span class="notify-session-name">{title}</span>
+        </div>
+      );
+    }
+    return (
+      <button
+        type="button"
+        class="notify-session"
+        title={title}
+        onClick={() => onFocusSession(sessionId)}
+      >
+        <span class="notify-session-dot" aria-hidden="true" />
+        <span class="notify-session-name">{title}</span>
+        <span class="notify-session-arrow" aria-hidden="true">↗</span>
+      </button>
+    );
+  };
+
   const renderCardEntry = (
     entry: (typeof interactiveCards)[number] | null,
     mode: 'dock' | 'center',
   ) => {
     if (!entry) return null;
     const isCenter = mode === 'center';
+    const headerDrag = buildHeaderDrag(isCenter);
+    const dragOffset = isCenter && !isMobile ? centerOffset : undefined;
+    const sessionPill = renderSessionPill(entry.card.sessionId, isCenter);
     if (entry.kind === 'permission') {
       return (
         <section class="notify-item" key={entry.card.key}>
-          {!isCenter && (
-            <button
-              type="button"
-              class="notify-session"
-              onClick={() => onFocusSession(entry.card.sessionId)}
-            >
-              {labelFor(entry.card.sessionId)}
-            </button>
-          )}
+          {!isCenter && sessionPill}
           <PermissionCard
             dock={!isCenter}
             center={isCenter}
+            headerDrag={headerDrag}
+            dragOffset={dragOffset}
+            sessionBadge={isCenter ? sessionPill : undefined}
             req={{
               session_id: entry.card.sessionId,
               approval_id: entry.card.approval_id,
@@ -916,20 +1108,15 @@ export function NotificationDock({
     }
     return (
       <section class="notify-item" key={entry.card.key}>
-        {!isCenter && (
-          <button
-            type="button"
-            class="notify-session"
-            onClick={() => onFocusSession(entry.card.sessionId)}
-          >
-            {labelFor(entry.card.sessionId)}
-          </button>
-        )}
+        {!isCenter && sessionPill}
         <UserInputCard
           key={entry.card.key}
           sessionId={entry.card.sessionId}
           dock={!isCenter}
           center={isCenter}
+          headerDrag={headerDrag}
+          dragOffset={dragOffset}
+          sessionBadge={isCenter ? sessionPill : undefined}
           req={entry.card.req}
           onDone={() => {
             dismissCardLocally(
@@ -941,22 +1128,23 @@ export function NotificationDock({
               entry.card.live ||
               (liveUserInput && liveUserInput.request_id === entry.card.req.request_id)
             ) {
-              onDismissLiveUserInput();
+              onDismissLiveUserInput(entry.card.req.request_id);
             }
           }}
+          onRetired={() => showToast(tRef.current('userInput.stale'), 'info')}
           submitAnswer={async (body: UserInputAnswer) => {
-            dismissCardLocally(
-              entry.card.key,
-              entry.card.sessionId,
-              entry.card.req.request_id,
-            );
             if (!entry.card.req.session_id) {
               return postLiveUserInput(body, entry.card.sessionId);
             }
             try {
               return await postChatUserInput(entry.card.req.session_id, body);
-            } catch {
-              return postLiveUserInput(body, entry.card.sessionId);
+            } catch (err) {
+              if (err instanceof UserInputRetiredError) throw err;
+              // 仅兼容旧版无 /chat/user-input 路由（404）的降级；网络或 5xx 故障保留原错以便重试。
+              if (err instanceof Error && err.message.includes(': 404')) {
+                return postLiveUserInput(body, entry.card.sessionId);
+              }
+              throw err;
             }
           }}
         />
@@ -971,7 +1159,7 @@ export function NotificationDock({
     <div
       class={`notify-dock ${isMobile && mobileExpanded ? 'mobile-dock-expanded' : ''}`}
       aria-live="polite"
-      style={{ transform: `translate(${dockOffset.x}px, ${dockOffset.y}px)` }}
+      style={isMobile ? undefined : { transform: `translate(${dockOffset.x}px, ${dockOffset.y}px)` }}
     >
       <div
         class="notify-drag-handle"

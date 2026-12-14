@@ -22,6 +22,7 @@ import {
   classifyToolProcessCategory,
   latestActiveProcessItem,
   latestReasoningSingleLine,
+  shouldAutoOpenProcessGroup,
   type AssistantTurnSegment,
   type ProcessCategory,
   type ProcessGroupBlock,
@@ -32,6 +33,7 @@ import { subtasksFromTaskArgs } from '../../lib/subtasks';
 import {
   compactToolDisplay,
   computeToolDiffStats,
+  isShortToolDescription,
   isViewOnlyShellDiff,
   isWritingTool,
   toolRendersAsDiff,
@@ -204,6 +206,70 @@ function renderProcessItems(
       i += 1;
       continue;
     }
+    if (item.kind === 'notice') {
+      const owner = item.origIdx;
+      const isCompaction =
+        item.part.noticeKind === 'compaction' ||
+        (typeof item.part.eventId === 'string' && item.part.eventId.startsWith('compact:')) ||
+        item.key.startsWith('compact:');
+      out.push(
+        <div
+          key={item.key}
+          class="process-entry-anchor"
+          ref={(el) => registerRef(owner, el)}
+        >
+          {isCompaction ? (
+            <div class="compaction-marker-row" role="note">
+              <span class="compaction-marker-line" aria-hidden="true" />
+              <span class="compaction-marker-text">
+                {highlightText(item.part.text, search)}
+              </span>
+              <span class="compaction-marker-line" aria-hidden="true" />
+            </div>
+          ) : (
+            <NoticeCard
+              text={item.part.text}
+              kind={item.part.noticeKind}
+              severity={item.part.severity}
+              status={item.part.status}
+              search={search}
+            />
+          )}
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+    if (item.kind === 'rate_limited') {
+      const owner = item.origIdx;
+      out.push(
+        <div
+          key={item.key}
+          class="process-entry-anchor"
+          ref={(el) => registerRef(owner, el)}
+        >
+          <div class="rate-limited-notice">
+            {highlightText(item.text, search)}
+          </div>
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+    if (item.kind === 'model_switch') {
+      const owner = item.origIdx;
+      out.push(
+        <div
+          key={item.key}
+          class="process-entry-anchor"
+          ref={(el) => registerRef(owner, el)}
+        >
+          <ModelSwitchBadge model={item.model} />
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
     const groupKey = item.key;
     const owner = item.origIdx;
     const tools: ToolRow[] = [];
@@ -248,7 +314,7 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
   registerRef: (origIdx: number, el: HTMLElement | null) => void;
 }) {
   const { t, lang } = useSettings();
-  const autoOpenTrigger = group.summary.hasAttention || group.hasSearchHit;
+  const autoOpenTrigger = shouldAutoOpenProcessGroup(group);
   const [open, setOpen] = useState<boolean>(() => autoOpenTrigger);
   const bodyRef = useRef<HTMLDivElement>(null);
   const followBottomRef = useRef<boolean>(true);
@@ -266,7 +332,9 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
     latestItem
       ? latestItem.kind === 'reasoning'
         ? `r:${latestItem.text.length}`
-        : `t:${latestItem.tool.id}:${latestItem.tool.status}:${latestItem.tool.output?.length ?? 0}:${latestItem.tool.progress?.length ?? 0}:${latestItem.tool.subtasks?.length ?? 0}`
+        : latestItem.kind === 'tool'
+          ? `t:${latestItem.tool.id}:${latestItem.tool.status}:${latestItem.tool.output?.length ?? 0}:${latestItem.tool.progress?.length ?? 0}:${latestItem.tool.subtasks?.length ?? 0}`
+          : 'capsule'
       : 'empty'
   }`;
 
@@ -333,6 +401,9 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
         <span
           class={
             'process-live-tool-desc notranslate' +
+            (isShortToolDescription(compactDisplay.description)
+              ? ' is-short'
+              : '') +
             (liveTool.status === 'pending' && liveTool.started_at == null
               ? ' codex-shimmer-status'
               : '')
@@ -373,13 +444,17 @@ export const ProcessGroupCard = memo(function ProcessGroupCard({
     );
   } else if (liveReasoning) {
     const singleLine = latestReasoningSingleLine(liveReasoning.text);
+    const reasoningOnly = summary.toolCount === 0;
+    const label = reasoningOnly
+      ? t(summary.isRunning ? 'process.reasoningOnlyRunning' : 'process.reasoningOnlyClosed')
+      : t('chat.thinking');
     headerMain = (
       <>
         <span class={'process-group-label' + (summary.isRunning ? ' codex-shimmer-status' : '')}>
-          {t('chat.thinking')}
+          {label}
         </span>
         {singleLine && (
-          <span class="process-live-reasoning-preview" title={singleLine}>
+          <span class="process-live-reasoning-preview" title={liveReasoning.text}>
             {singleLine}
           </span>
         )}
@@ -471,6 +546,8 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   timeLabel,
   timeFull,
   liveAnchorMs,
+  livePausedAtMs,
+  livePausedOffsetMs,
   turnTotalMs,
   turnLastText,
   turnAllText,
@@ -488,6 +565,8 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
   timeLabel?: string;
   timeFull?: string;
   liveAnchorMs?: number;
+  livePausedAtMs?: number | null;
+  livePausedOffsetMs?: number;
   turnTotalMs?: number;
   turnLastText: string;
   turnAllText: string;
@@ -539,10 +618,6 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
 
   return (
     <div class={cls} ref={bindContainerRef}>
-      {segment.switchBadges.map((sw) => (
-        <ModelSwitchBadge key={sw.key} model={sw.model} />
-      ))}
-
       {segment.blocks.map((block) => {
         if (block.kind === 'process_group') {
           return (
@@ -593,6 +668,17 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
             </div>
           );
         }
+        if (block.kind === 'model_switch') {
+          return (
+            <div
+              key={block.key}
+              class="turn-notice-segment"
+              ref={(el) => registerItemRef(block.origIdx, el)}
+            >
+              <ModelSwitchBadge model={block.model} />
+            </div>
+          );
+        }
         return null;
       })}
 
@@ -624,6 +710,8 @@ export const TurnKeyDetailsView = memo(function TurnKeyDetailsView({
         timeFull={timeFull}
         turnTotalMs={turnTotalMs}
         liveAnchorMs={liveAnchorMs}
+        livePausedAtMs={livePausedAtMs}
+        livePausedOffsetMs={livePausedOffsetMs}
         readOnly={footerEntry.msg.readOnly === true}
         copyBtn={copyBtn}
       />

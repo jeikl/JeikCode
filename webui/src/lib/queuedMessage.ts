@@ -4,6 +4,8 @@ export interface QueuedMessage {
   /** Local/UI identity. New cards use a UUID; legacy persisted cards may be numeric. */
   id: number | string;
   text: string;
+  contextReferences?: import('../api').ContextReference[];
+  referenceLabels?: { label: string; project_hash: string; session_id?: string }[];
   images?: ImageData[];
   approvalMode: ApprovalMode;
   /** queue = send after this turn; steering = HTTP in flight; steer = folded next step. */

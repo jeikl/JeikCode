@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  extractSessionSearchMatches,
   messageSearchableFullText,
   normalizeSearchQuery,
   textMatchesSearch,
@@ -65,4 +66,51 @@ test('工具行搜索文本不重复拼接、不吞字段', () => {
   const text = toolSearchText({ name: 'read', args: '{"path":"a.md"}', output: 'ok' });
   assert.equal(text, 'read {"path":"a.md"} ok');
   assert.equal(toolSearchText({}), '');
+});
+
+test('跨会话穿透搜索提取所有部件命中并避免工具输出重复计数', () => {
+  const res = extractSessionSearchMatches(
+    [
+      { id: 'u1', role: 'user', content: '排查 DesktopSettings 广播异常' },
+      {
+        id: 'a1',
+        role: 'assistant',
+        reasoning: '先检查 CanvasRecord 中的 DesktopSettings 同步事件。',
+        content: '已修复 DesktopSettings 状态闪烁。',
+        tool_calls: [
+          {
+            id: 'c1',
+            name: 'grep',
+            arguments: '{"pattern":"DesktopSettings"}',
+            output: 'crates/jeikcode-daemon/src/lib.rs: DesktopSettingsChanged',
+          },
+          {
+            id: 'c2',
+            name: 'task',
+            arguments: JSON.stringify({
+              tasks: [{ subagent_type: 'explore', description: '核对 DesktopSettings 字典' }],
+            }),
+          },
+        ],
+      },
+      // 已配对展开的 tool_result 不应重复计数
+      {
+        role: 'tool',
+        content: 'crates/jeikcode-daemon/src/lib.rs: DesktopSettingsChanged',
+        tool_result: { call_id: 'c1', summary: 'crates/jeikcode-daemon/src/lib.rs: DesktopSettingsChanged' },
+      },
+    ],
+    'desktopsettings',
+  );
+  assert.equal(res.total, 6);
+  assert.deepEqual(
+    res.matches.map((m) => m.part_kind),
+    ['user', 'reasoning', 'tool_args', 'tool_output', 'tool_subtask', 'text'],
+  );
+  for (const m of res.matches) {
+    assert.equal(
+      m.snippet.slice(m.match_start, m.match_start + m.match_len).toLowerCase(),
+      'desktopsettings',
+    );
+  }
 });

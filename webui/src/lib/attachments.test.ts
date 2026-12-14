@@ -167,4 +167,8 @@ test('appendImagesWithinBudget enforces both 10-image cap and total base64 budge
   const resBudget = appendImagesWithinBudget([big, big], [big]);
   assert.equal(resBudget.accepted.length, 0);
   assert.equal(resBudget.skippedByteBudget, 1);
+
+  const resRaisedCap = appendImagesWithinBudget(existing, candidates, 20);
+  assert.equal(resRaisedCap.accepted.length, 3);
+  assert.equal(resRaisedCap.skippedCountLimit, 0);
 });

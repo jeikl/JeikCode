@@ -4,6 +4,7 @@ export type ToastType = 'info' | 'success' | 'warning' | 'error';
 
 export interface ToastItem {
   id: string;
+  key?: string;
   message: string;
   type: ToastType;
 }
@@ -14,10 +15,14 @@ let toastSubscriber: ToastListener | null = null;
 /**
  * 现代轻量全局 Toast 提示器（替代 window.alert，自适应亮色与暗色模式）
  */
-export function showToast(message: string, type: ToastType = 'info') {
+export function showToast(
+  message: string,
+  type: ToastType = 'info',
+  opts?: { replaceKey?: string },
+) {
   if (toastSubscriber) {
     const id = Math.random().toString(36).slice(2, 9);
-    toastSubscriber({ id, message, type });
+    toastSubscriber({ id, key: opts?.replaceKey, message, type });
   } else {
     console.log(`[Toast ${type}] ${message}`);
   }
@@ -28,7 +33,10 @@ export function ToastHost() {
 
   useEffect(() => {
     toastSubscriber = (item) => {
-      setToasts((prev) => [...prev.slice(-3), item]); // 最多同时显示 4 个
+      setToasts((prev) => {
+        const filtered = item.key ? prev.filter((t) => t.key !== item.key) : prev;
+        return [...filtered.slice(-3), item]; // 最多同时显示 4 个
+      });
       setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== item.id));
       }, 3400);

@@ -163,11 +163,14 @@ test('buildReleaseSection preserves English block, separator, and Chinese block 
   assert.match(parts2[0], /Pure English notes/);
   assert.match(parts2[1], /纯中文日志/);
 
-  // 验证生成的 Release Notes 整体格式：纯英文安装路由 -> 英文段落 -> 分割线 -> 中文段落
+  // 验证生成的 Release Notes 整体格式：下载表格 -> 交互式安装 -> 英文公告超链接 -> 分割线 -> 中文段落
   const fullNotes = renderReleaseNotes(tag, section1);
   assert.match(fullNotes, /^## 🚀 Downloads & Installation\n/);
   assert.match(fullNotes, /JeikCode\.Desktop_7\.1\.50_x64-setup\.exe/);
-  assert.match(fullNotes, /Upstream HTTP\/2/);
+  assert.match(fullNotes, /https:\/\/jeikcode\.top\/install\.sh/);
+  assert.match(fullNotes, /https:\/\/jeikcode\.top\/install\.ps1/);
+  assert.match(fullNotes, /Click here to view in CHANGELOG\.md/);
+  assert.doesNotMatch(fullNotes, /Upstream HTTP\/2/);
   assert.match(fullNotes, /---\n\n- \*\*\[上游 HTTP\/2 协议\]/);
 
   fs.rmSync(root, { recursive: true, force: true });

@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { useT } from '../settings';
 import type { TurnNavItem } from '../lib/turnNav';
 import type { GitCommitFile, GitCommitItem, GitStatusItem } from '../api';
+import { ModelPerfBadge } from './ModelPerfBadge';
 
 const GitPanel = lazy(() => import('./GitPanel').then((m) => ({ default: m.GitPanel })));
 const TerminalPanel = lazy(() => import('./TerminalPanel').then((m) => ({ default: m.TerminalPanel })));
@@ -119,6 +120,7 @@ function TurnNavList({
             key={item.id}
             type="button"
             data-turn-nav-item={item.id}
+            dir="auto"
             class={
               'turn-nav-item' +
               (item.id === activeId ? ' active' : '') +
@@ -175,6 +177,8 @@ export interface RightInspectorProps {
   collapsed: boolean;
   onCollapse: () => void;
   counts: Partial<Record<RightPanelTab, number>>;
+  /** 移动端收起栏常驻展示的模型性能指标所属会话。 */
+  modelPerfSessionId?: string | null;
   /** Panel resize handle (pointerdown on the left edge). */
   onResizeStart: (e: PointerEvent) => void;
 
@@ -219,6 +223,7 @@ export function RightInspector({
   collapsed,
   onCollapse,
   counts,
+  modelPerfSessionId,
   onResizeStart,
   turnNav,
   git,
@@ -315,6 +320,11 @@ export function RightInspector({
           </div>
 
           <span class="right-panel-title">{title}</span>
+          {modelPerfSessionId && (
+            <span class="right-panel-model-perf">
+              <ModelPerfBadge sessionId={modelPerfSessionId} />
+            </span>
+          )}
 
           <button
             type="button"
@@ -345,6 +355,7 @@ export function RightInspector({
               <div class="turn-nav-header">
                 <input
                   class="turn-nav-search"
+                  dir="auto"
                   type="text"
                   value={turnNav.query}
                   placeholder={t('turnNav.searchPlaceholder')}
@@ -487,6 +498,11 @@ export function RightInspector({
             </svg>
           </div>
           <span class="rail-summary-label">{title}</span>
+          {modelPerfSessionId && (
+            <span class="rail-model-perf">
+              <ModelPerfBadge sessionId={modelPerfSessionId} />
+            </span>
+          )}
           {RIGHT_PANEL_TABS.map((id) => {
             const active = tab === id;
             const count = counts[id] ?? 0;

@@ -893,6 +893,47 @@ function mcpDescription(name: string): ToolTextPart[] {
   return [{ text: rest || 'MCP', tone: 'name' }];
 }
 
+/**
+ * 计算显示字符串的近似半角视觉宽度（ASCII 计 1，CJK / 全角 / emoji 计 2）。
+ */
+function displayWidthUnits(text: string): number {
+  let units = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const isWide =
+      cp >= 0x1100 &&
+      (cp <= 0x115f ||
+        cp === 0x2329 ||
+        cp === 0x232a ||
+        (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe6f) ||
+        (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) ||
+        cp >= 0x1f000);
+    units += isWide ? 2 : 1;
+  }
+  return units;
+}
+
+/**
+ * 短名判定：按渲染后显示名去掉空白与分隔符（` ` `/` `·` `_` `-`）后的视觉宽度 <= 8。
+ * 覆盖所有内置短别名（Read/Grep/Bash/Edit/Write/Fetch/Skill/Config/Search/Explore/Finding/Keywords 等）
+ * 及短 MCP 名（如 `fs / read`），在折叠行内绝对优先展示完整，绝不被长参数挤压；
+ * 更长的名称（如 `CodeExplore`、带中文摘要的 `Bash · 构建项目`、长 MCP `server / tool`）
+ * 则在必要时按自然宽度让位于参数可读底线。
+ */
+export function isShortToolName(displayText: string): boolean {
+  const stripped = displayText.replace(/[\s/·_-]+/g, '');
+  const units = displayWidthUnits(stripped);
+  return units > 0 && units <= 8;
+}
+
+export function isShortToolDescription(parts: ToolTextPart[]): boolean {
+  return isShortToolName(parts.map((p) => p.text).join(''));
+}
+
 function firstLine(text: string, max = 120): string {
   const line = text.trim().split(/\r?\n/, 1)[0] ?? '';
   return line.length > max ? line.slice(0, max - 1) + '…' : line;

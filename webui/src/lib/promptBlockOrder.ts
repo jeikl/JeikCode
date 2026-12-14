@@ -40,7 +40,8 @@ export function movePromptBlock<T extends DraggablePromptBlock>(
   if (moving.kind === 'core_locked' || moving.readonly) {
     return { systemBlocks, userBlocks, moved: false };
   }
-  if (moving.kind === 'core_editable' && targetRole !== 'system') {
+  // 内置核心资产不得跨区迁移：系统区核心块不能进入用户区，用户区核心块（如 Toolcall Batch）也不能进入系统区。
+  if (moving.kind === 'core_editable' && targetRole !== moving.role) {
     return { systemBlocks, userBlocks, moved: false };
   }
 

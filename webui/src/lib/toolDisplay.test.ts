@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   jsonArgString,
   looksLikeUnifiedDiff,
@@ -21,6 +23,8 @@ import {
   compactToolDetail,
   compactToolDisplay,
   frontendToolAlias,
+  isShortToolName,
+  isShortToolDescription,
   colorizeInlineJson,
 } from './toolDisplay.ts';
 
@@ -77,6 +81,64 @@ test('frontend aliases shorten long tool names without touching backend names', 
     'brave-search / brave_web_search',
   );
   assert.equal(frontendToolAlias('mcp__lonely'), 'lonely');
+});
+
+test('isShortToolName protects built-in short aliases including Explore up to 8 visual units', () => {
+  // 短名：去空白/分隔符后视觉宽度 <= 8，覆盖全部内置短别名。
+  assert.equal(isShortToolName('Grep'), true);
+  assert.equal(isShortToolName('Read'), true);
+  assert.equal(isShortToolName('Bash'), true);
+  assert.equal(isShortToolName('Task'), true);
+  assert.equal(isShortToolName('Edit'), true);
+  assert.equal(isShortToolName('Ask'), true);
+  assert.equal(isShortToolName('Todo'), true);
+  assert.equal(isShortToolName('Write'), true);
+  assert.equal(isShortToolName('Fetch'), true);
+  assert.equal(isShortToolName('Skill'), true);
+  assert.equal(isShortToolName('Config'), true);
+  assert.equal(isShortToolName('Search'), true);
+  assert.equal(isShortToolName('Explore'), true);
+  assert.equal(isShortToolName('Finding'), true);
+  assert.equal(isShortToolName('Keywords'), true);
+  assert.equal(isShortToolName('fs / read'), true);
+  assert.equal(isShortToolName(''), false);
+  assert.equal(isShortToolName('----'), false);
+  // 长名：视觉宽度 > 8 时参与自然宽度退让，避免挤占参数底线。
+  assert.equal(isShortToolName('CodeExplore'), false);
+  assert.equal(isShortToolName('brave-search / brave_web_search'), false);
+  assert.equal(isShortToolName('playwright / browser_navigate'), false);
+  assert.equal(isShortToolName(frontendToolAlias('grep')), true);
+  assert.equal(isShortToolName(frontendToolAlias('run_command')), true);
+  assert.equal(isShortToolName(frontendToolAlias('code_explore')), true);
+  // Bash 中文摘要混排（宽字符按 2 单位计）按整体判定为长名，不触发无限防收缩。
+  assert.equal(isShortToolName('Bash · 构建项目'), false);
+  assert.equal(
+    isShortToolDescription(
+      compactToolDisplay('code_explore', JSON.stringify({ query: 'ProbeStockChecker '.repeat(12) })).description,
+    ),
+    true,
+  );
+  assert.equal(
+    isShortToolDescription(
+      compactToolDisplay('bash', JSON.stringify({ summary: '构建并验证项目', command: 'cargo build' })).description,
+    ),
+    false,
+  );
+});
+
+test('collapsed tool row CSS keeps parameter flex-basis at 0 and protects short tool names', () => {
+  const css = readFileSync(join(process.cwd(), 'src/styles/app.css'), 'utf8');
+  const toolViews = readFileSync(join(process.cwd(), 'src/components/chat/ToolViews.tsx'), 'utf8');
+  const processCard = readFileSync(join(process.cwd(), 'src/components/chat/TurnProcessCard.tsx'), 'utf8');
+
+  // .tool-key-param 必须使用 flex-basis: 0，避免超长参数触发 Flexbox 同步压缩 .tool-name。
+  assert.match(css, /\.tool-header \.tool-key-param\s*\{[^}]*flex:\s*1 1 0\s*!important;[^}]*min-width:\s*6ch\s*!important;/s);
+  assert.match(css, /\.tool-header \.tool-name\.is-short\s*\{[^}]*flex:\s*0 0 auto\s*!important;[^}]*max-width:\s*none\s*!important;/s);
+  assert.match(css, /\.tool-body\.kind-terminal \.tool-name\.is-short\s*\{[^}]*flex:\s*0 0 auto\s*!important;[^}]*max-width:\s*none\s*!important;/s);
+  assert.match(css, /\.process-live-tool-desc\s*\{[^}]*flex:\s*0 0 auto;/s);
+  assert.match(css, /\.process-live-tool-desc\.is-short\s*\{[^}]*flex:\s*0 0 auto;[^}]*max-width:\s*none;/s);
+  assert.match(toolViews, /isShortToolDescription\(compactDisplay\.description\)/);
+  assert.match(processCard, /isShortToolDescription\(compactDisplay\.description\)/);
 });
 
 test('compactToolDisplay puts description first and tones the key parameter', () => {

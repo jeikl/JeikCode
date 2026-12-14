@@ -22,6 +22,8 @@ use serde::{de::IgnoredAny, Deserialize, Serialize};
 use super::presentation::{
     DisplayAnchor, PresentationEntry, PresentationFile, PresentationRole, MAX_PRESENTATION_BYTES,
 };
+#[cfg(feature = "provider")]
+use super::request_params::{SessionRequestOverride, SESSION_REQUEST_VERSION};
 
 /// Fast-listing metadata for ONE session — read to populate a `/resume` picker WITHOUT
 /// parsing the (large) snapshot / transcript files. Persisted as `<id>.meta`.
@@ -864,6 +866,23 @@ impl DetachedUsageRecorder {
         self
     }
 
+    /// 克隆一份替换了模型与计费归属的新记账句柄（供热切换模型后同步更新 `UsageRecordingProvider`）。
+    pub fn with_model_attribution(
+        &self,
+        provider_id: impl Into<String>,
+        model_id: impl Into<String>,
+        pricing: Option<ModelPricing>,
+    ) -> Self {
+        Self {
+            manager: Arc::clone(&self.manager),
+            session_id: self.session_id.clone(),
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+            pricing,
+            persistence_status: self.persistence_status.clone(),
+        }
+    }
+
     pub fn record(&self, tokens: TokenBreakdown) -> SessionResult<()> {
         if tokens.total() == 0 {
             return Ok(());
@@ -1161,6 +1180,11 @@ impl SessionManager {
         self.path_for(id, "snapshot")
     }
 
+    /// 预压缩暂存侧文件路径：`<root>/<id>.precompact.json`（与 `<id>.snapshot` 平级）。
+    pub fn precompact_path(&self, id: &str) -> SessionResult<PathBuf> {
+        self.path_for(id, "precompact.json")
+    }
+
     pub fn trace_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.path_for(id, "trace.jsonl")
     }
@@ -1170,7 +1194,7 @@ impl SessionManager {
     }
 
     /// 会话唯一待办。完成并 stop 之后文件删掉，下次读取为空。
-    fn persist_todo_board(&self, id: &str) -> SessionResult<()> {
+    pub fn persist_todo_board(&self, id: &str) -> SessionResult<()> {
         let path = self.todo_board_path(id)?;
         if crate::tools::todo_session_is_closed(id) {
             if path.exists() {
@@ -1282,6 +1306,192 @@ impl SessionManager {
     /// snapshot so display-only entries can never enter provider context.
     pub fn presentation_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.path_for(id, "ui.json")
+    }
+
+    #[cfg(feature = "provider")]
+    /// Session-local request parameters, persisted separately from `.meta` so a
+    /// draft can remember them without becoming a catalog-visible session.
+    pub fn session_request_path(&self, id: &str) -> SessionResult<PathBuf> {
+        self.path_for(id, "request.json")
+    }
+
+    #[cfg(feature = "provider")]
+    /// Read the sparse session request table. A missing file means no overrides.
+    pub fn read_session_request_params(
+        &self,
+        id: &str,
+    ) -> SessionResult<BTreeMap<String, SessionRequestOverride>> {
+        let path = self.session_request_path(id)?;
+        let bytes = match read_regular_file_bounded(
+            &path,
+            "session request params",
+            super::request_params::MAX_SESSION_REQUEST_BYTES,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(error) => return Err(error),
+        };
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct RequestFile {
+            #[serde(default)]
+            v: u32,
+            #[serde(default)]
+            working_dir: String,
+            #[serde(default)]
+            params: BTreeMap<String, SessionRequestOverride>,
+        }
+        let file: RequestFile =
+            serde_json::from_slice(&bytes).map_err(|source| SessionStoreError::Corrupt {
+                kind: "session request params",
+                message: format!("{}: {source}", path.display()),
+            })?;
+        if file.v > SESSION_REQUEST_VERSION {
+            return Err(SessionStoreError::FutureSchema {
+                kind: "session request params",
+                found: file.v,
+                supported: SESSION_REQUEST_VERSION,
+            });
+        }
+        if file.params.len() > super::request_params::MAX_SESSION_REQUEST_PARAMS {
+            return Err(SessionStoreError::TooLarge {
+                kind: "session request params",
+                limit: super::request_params::MAX_SESSION_REQUEST_PARAMS,
+                actual: file.params.len(),
+            });
+        }
+        for (provider, params) in &file.params {
+            validate_string(
+                "session request provider",
+                provider,
+                MAX_STORED_STRING_BYTES,
+            )?;
+            validate_string(
+                "session request model",
+                &params.model,
+                MAX_STORED_STRING_BYTES,
+            )?;
+            params
+                .validate()
+                .map_err(|message| SessionStoreError::Corrupt {
+                    kind: "session request params",
+                    message,
+                })?;
+        }
+        Ok(file.params)
+    }
+
+    #[cfg(feature = "provider")]
+    /// Update the sparse session request table under the meta lock. The working
+    /// directory is stored in the sidecar so an unsubmitted draft can still be
+    /// resolved after a daemon restart, when the in-memory draft registry is gone.
+    pub fn update_session_request_params<T>(
+        &self,
+        id: &str,
+        working_dir: &Path,
+        update: impl FnOnce(&mut BTreeMap<String, SessionRequestOverride>) -> T,
+    ) -> SessionResult<T> {
+        #[derive(serde::Serialize)]
+        struct RequestFile<'a> {
+            v: u32,
+            working_dir: &'a str,
+            params: &'a BTreeMap<String, SessionRequestOverride>,
+        }
+        self.with_meta_lock(id, || {
+            let mut params = self.read_session_request_params(id)?;
+            let result = update(&mut params);
+            if params.len() > super::request_params::MAX_SESSION_REQUEST_PARAMS {
+                return Err(SessionStoreError::TooLarge {
+                    kind: "session request params",
+                    limit: super::request_params::MAX_SESSION_REQUEST_PARAMS,
+                    actual: params.len(),
+                });
+            }
+            for (provider, entry) in &params {
+                validate_string(
+                    "session request provider",
+                    provider,
+                    MAX_STORED_STRING_BYTES,
+                )?;
+                validate_string(
+                    "session request model",
+                    &entry.model,
+                    MAX_STORED_STRING_BYTES,
+                )?;
+                entry
+                    .validate()
+                    .map_err(|message| SessionStoreError::Corrupt {
+                        kind: "session request params",
+                        message,
+                    })?;
+            }
+            let path = self.session_request_path(id)?;
+            if params.is_empty() {
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_at(&path, error)),
+                }
+                return Ok(result);
+            }
+            let file = RequestFile {
+                v: SESSION_REQUEST_VERSION,
+                working_dir: &working_dir.to_string_lossy(),
+                params: &params,
+            };
+            let bytes = serialize_pretty_bounded(
+                &file,
+                "session request params",
+                super::request_params::MAX_SESSION_REQUEST_BYTES,
+            )?;
+            atomic_write(&path, &bytes)?;
+            Ok(result)
+        })
+    }
+
+    #[cfg(feature = "provider")]
+    /// Resolve a request sidecar's original working directory after the
+    /// in-memory draft registry has been lost. Only the sessions root is scanned,
+    /// and only the exact `<id>.request.json` filename is inspected per bucket.
+    pub fn find_session_request_dir(sessions_root: &Path, id: &str) -> Option<PathBuf> {
+        validate_session_id(id).ok()?;
+        let buckets = fs::read_dir(sessions_root).ok()?;
+        for bucket in buckets.flatten() {
+            let Ok(file_type) = bucket.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let bucket_name = bucket.file_name();
+            let Some(bucket_name) = bucket_name.to_str() else {
+                continue;
+            };
+            if !valid_project_bucket(bucket_name) {
+                continue;
+            }
+            let path = bucket.path().join(format!("{id}.request.json"));
+            let Ok(bytes) = read_regular_file_bounded(
+                &path,
+                "session request params",
+                super::request_params::MAX_SESSION_REQUEST_BYTES,
+            ) else {
+                continue;
+            };
+            #[derive(serde::Deserialize)]
+            struct RequestLocation {
+                #[serde(default)]
+                working_dir: String,
+            }
+            let Ok(location) = serde_json::from_slice::<RequestLocation>(&bytes) else {
+                continue;
+            };
+            if !location.working_dir.trim().is_empty() {
+                return Some(PathBuf::from(location.working_dir));
+            }
+        }
+        None
     }
 
     /// Session-scoped temporary long-bash keywords (`persist`/`global=false`).
@@ -1658,6 +1868,7 @@ impl SessionManager {
         let mut convo = Conversation {
             messages: inflight.snapshot.messages,
             cache_epoch: inflight.snapshot.cache_epoch,
+            compaction_baseline_tokens: inflight.snapshot.compaction_baseline_tokens,
         };
         let has_pending = self
             .load_pending_permission(lease.id())
@@ -1668,6 +1879,7 @@ impl SessionManager {
         }
         loaded.snapshot.messages = convo.messages;
         loaded.snapshot.cache_epoch = convo.cache_epoch;
+        loaded.snapshot.compaction_baseline_tokens = convo.compaction_baseline_tokens;
         loaded.snapshot.turn_counter = inflight.snapshot.turn_counter;
         loaded.snapshot.request_counter = inflight.snapshot.request_counter;
         Ok((loaded, None))
@@ -2281,10 +2493,37 @@ impl SessionManager {
         target_working_dir: Option<&str>,
         now_ms: i64,
     ) -> SessionResult<(LoadedSession, SessionLease)> {
+        self.fork_native_session_with_cut_into(
+            destination_manager,
+            source_id,
+            destination_id,
+            custom_messages,
+            target_message_count,
+            None,
+            target_working_dir,
+            now_ms,
+        )
+    }
+
+    /// 跨项目桶克隆原生会话，并支持传入显式展示截断点 `(target_id, inclusive)` 与自定义重构快照消息。
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_native_session_with_cut_into(
+        &self,
+        destination_manager: &SessionManager,
+        source_id: &str,
+        destination_id: &str,
+        custom_messages: Option<Vec<jeikcode_kernel::message::Message>>,
+        target_message_count: Option<usize>,
+        display_cut_target: Option<(&str, bool)>,
+        target_working_dir: Option<&str>,
+        now_ms: i64,
+    ) -> SessionResult<(LoadedSession, SessionLease)> {
         let mut source = self.load_native_session(source_id)?;
         let source_snapshot_full = source.snapshot.clone();
         self.reap_abandoned_forks(&source);
         let destination_lease = destination_manager.acquire_lease(destination_id)?;
+        let is_partial_or_custom = custom_messages.is_some() || target_message_count.is_some();
+        let has_custom_messages = custom_messages.is_some();
         if let Some(messages) = custom_messages {
             source.snapshot.messages = messages;
             if let Some(count) = target_message_count {
@@ -2363,24 +2602,114 @@ impl SessionManager {
             base_turn_count: source.meta.turn_count,
             independent: false,
         });
-        let forked = LoadedSession {
+        let mut presentation = source.presentation;
+        if is_partial_or_custom {
+            // 分叉被裁剪过上下文时，必须作废旧估算占用，并按存活快照裁剪/重建 turn_stats，
+            // 避免新分叉打开时被源会话后续轮次的 `turn_stats` 误判残缺并走回填抹历史。
+            meta.compacted_context_tokens = None;
+            if has_custom_messages {
+                meta.turn_stats =
+                    rebuild_forked_turn_stats(&source.snapshot.messages, &meta.turn_stats);
+            } else {
+                let keep_len = source.snapshot.messages.len();
+                meta.turn_stats
+                    .retain(|stat| stat.after_message <= keep_len);
+            }
+            meta.turn_count = u32::try_from(
+                meta.turn_stats
+                    .iter()
+                    .filter(|s| s.turn_id != 0)
+                    .map(|s| s.turn_id)
+                    .max()
+                    .unwrap_or(meta.turn_stats.len() as u64),
+            )
+            .unwrap_or(0);
+        }
+        let mut forked = LoadedSession {
             meta,
             snapshot: source.snapshot,
-            presentation: source.presentation,
+            presentation: presentation.clone(),
         };
+        let _ = fs::create_dir_all(destination_manager.root());
+        let display_cut = match display_cut_target {
+            Some((target_id, inclusive)) => super::display::DisplayForkCut::ByMessageId {
+                target_id,
+                inclusive,
+            },
+            None => super::display::DisplayForkCut::BySnapshot {
+                source_snapshot: &source_snapshot_full,
+            },
+        };
+        let display_last_turn = self
+            .copy_display_cut_into(
+                destination_manager,
+                source_id,
+                destination_id,
+                display_cut,
+                &forked.snapshot,
+            )
+            .ok()
+            .flatten();
+        if let Some(d_last) = display_last_turn {
+            // 从压缩后首条用户消息或 U1 分叉时 `derive_counters` 可能返 0；
+            // 必须以展示日志已有最大 turn_id 保底 `turn_counter`，防止续聊回绕回 turn_id=1 撞车。
+            if forked.snapshot.turn_counter < d_last {
+                forked.snapshot.turn_counter = d_last;
+            }
+        }
+        let effective_max_turn = display_last_turn
+            .unwrap_or(0)
+            .max(forked.snapshot.turn_counter);
+        if is_partial_or_custom {
+            let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
+            let _ = presentation.retain_turns(&surviving_turns);
+            forked.presentation = presentation;
+            let stat_max = forked
+                .meta
+                .turn_stats
+                .iter()
+                .filter(|s| s.turn_id != 0)
+                .map(|s| s.turn_id)
+                .max()
+                .unwrap_or(0);
+            forked.meta.turn_count =
+                u32::try_from(effective_max_turn.max(stat_max)).unwrap_or(forked.meta.turn_count);
+        }
         destination_manager.commit_native_import(
             &destination_lease,
             Some(&forked.snapshot),
             Some(&forked.presentation),
             &forked.meta,
         )?;
-        let _ = self.sync_display_to_snapshot_into(
-            destination_manager,
-            source_id,
-            destination_id,
-            &source_snapshot_full,
-            &forked.snapshot,
-        );
+        if let (Ok(src_art), Ok(dst_art)) = (
+            self.artifacts_dir(source_id),
+            destination_manager.artifacts_dir(destination_id),
+        ) {
+            if src_art.is_dir() {
+                copy_dir_files_best_effort(&src_art, &dst_art);
+            }
+        }
+        if let (Ok(src_img), Ok(dst_img)) = (
+            self.path_for(source_id, "images.json"),
+            destination_manager.path_for(destination_id, "images.json"),
+        ) {
+            if src_img.is_file() {
+                let _ = fs::copy(&src_img, &dst_img);
+            }
+        }
+        if let (Ok(src_jsonl), Ok(dst_jsonl)) = (
+            self.jsonl_path(source_id),
+            destination_manager.jsonl_path(destination_id),
+        ) {
+            if src_jsonl.is_file() {
+                let _ = fs::copy(&src_jsonl, &dst_jsonl);
+                if is_partial_or_custom {
+                    let surviving_turns: BTreeSet<u64> = (1..=effective_max_turn).collect();
+                    let _ = destination_manager
+                        .retain_transcript_turns(destination_id, &surviving_turns);
+                }
+            }
+        }
         if let (Ok(src), Ok(dst)) = (
             self.bashkw_path(source_id),
             destination_manager.bashkw_path(destination_id),
@@ -2389,18 +2718,28 @@ impl SessionManager {
                 let _ = fs::copy(&src, &dst);
             }
         }
-        if let (Ok(src), Ok(dst)) = (
-            self.todo_board_path(source_id),
-            destination_manager.todo_board_path(destination_id),
-        ) {
-            if src.is_file() {
-                let _ = fs::copy(&src, &dst);
+        if is_partial_or_custom {
+            let derived = crate::tools::derive_current_todos(&forked.snapshot.messages);
+            if derived.is_empty() {
+                crate::tools::clear_todo_board(destination_id);
+            } else {
+                crate::tools::commit_todo_board(destination_id, &derived);
             }
-        }
-        if let Some(board) = crate::tools::read_todo_board(source_id) {
-            crate::tools::restore_todo_board(destination_id, board);
+            let _ = destination_manager.persist_todo_board(destination_id);
         } else {
-            destination_manager.restore_todo_board(destination_id);
+            if let (Ok(src), Ok(dst)) = (
+                self.todo_board_path(source_id),
+                destination_manager.todo_board_path(destination_id),
+            ) {
+                if src.is_file() {
+                    let _ = fs::copy(&src, &dst);
+                }
+            }
+            if let Some(board) = crate::tools::read_todo_board(source_id) {
+                crate::tools::restore_todo_board(destination_id, board);
+            } else {
+                destination_manager.restore_todo_board(destination_id);
+            }
         }
         Ok((forked, destination_lease))
     }
@@ -3529,7 +3868,7 @@ impl SessionManager {
     pub fn delete(&self, lease: &SessionLease) -> SessionResult<()> {
         let id = lease.id();
         self.validate_lease(lease)?;
-        let targets = [
+        let mut targets = vec![
             self.snapshot_path(id)?,
             self.inflight_path(id)?,
             self.rewind_path(id)?,
@@ -3545,7 +3884,10 @@ impl SessionManager {
             self.bashkw_path(id)?,
             self.todo_board_path(id)?,
             self.pending_permission_path(id)?,
+            self.precompact_path(id)?,
         ];
+        #[cfg(feature = "provider")]
+        targets.push(self.session_request_path(id)?);
         for path in &targets {
             validate_delete_target(path)?;
         }
@@ -3581,7 +3923,7 @@ impl SessionManager {
     ) -> SessionResult<Vec<super::transcript::TurnRecord>> {
         let path = self.jsonl_path(id)?;
         let mut out = Vec::new();
-        match for_each_jsonl_line(&path, |line| {
+        match for_each_jsonl_line_tolerant(&path, |line| {
             if out.len() >= MAX_JSONL_LINES {
                 return Err(SessionStoreError::TooLarge {
                     kind: "transcript lines",
@@ -3589,12 +3931,17 @@ impl SessionManager {
                     actual: out.len() + 1,
                 });
             }
-            let record: super::transcript::TurnRecord =
-                serde_json::from_slice(line).map_err(|error| SessionStoreError::Corrupt {
-                    kind: "transcript record",
-                    message: error.to_string(),
-                })?;
-            out.push(record);
+            match serde_json::from_slice::<super::transcript::TurnRecord>(line) {
+                Ok(record) => out.push(record),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "jeikcode_capabilities::session::manager",
+                        session_id = id,
+                        error = %error,
+                        "skipping corrupt transcript line during recovery read"
+                    );
+                }
+            }
             Ok(())
         }) {
             Ok(_) => Ok(out),
@@ -3737,7 +4084,7 @@ struct CachedCatalog {
     checked_at: std::time::Instant,
 }
 
-const CATALOG_DISK_VERSION: u32 = 2;
+const CATALOG_DISK_VERSION: u32 = 3;
 
 /// On-disk snapshot of the same scan. It is only reused when the cheap
 /// `catalog_signature` still matches and the schema version matches, so
@@ -4040,6 +4387,8 @@ fn session_auxiliary_artifact(name: &str) -> bool {
         ".images.json",
         ".bashkw.json",
         ".pending_permission.json",
+        ".precompact.json",
+        ".request.json",
     ];
     AUXILIARY_SUFFIXES
         .iter()
@@ -5251,6 +5600,141 @@ pub(crate) fn for_each_jsonl_line(
         visit(&line)?;
     }
     Ok((total, lines))
+}
+
+/// 容错按行读取转录 JSONL：允许最高 64 MiB 单行，遇到超限或损坏单行记录警告并跳过，
+/// 防止编码长会话因单行超 `MAX_JSONL_LINE_BYTES` 导致 `read_transcript_turns` 整体返回失败并抹掉压缩前历史。
+fn for_each_jsonl_line_tolerant(
+    path: &Path,
+    mut visit: impl FnMut(&[u8]) -> SessionResult<()>,
+) -> SessionResult<()> {
+    const MAX_TOLERANT_LINE_BYTES: usize = 64 * 1024 * 1024;
+    let size = regular_file_len(path)?;
+    ensure_size("transcript", size, MAX_JSONL_BYTES)?;
+    let file = open_read_file(path)?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut lines = 0usize;
+    loop {
+        line.clear();
+        let read = reader
+            .by_ref()
+            .take((MAX_TOLERANT_LINE_BYTES as u64).saturating_add(1))
+            .read_until(b'\n', &mut line)
+            .map_err(|e| io_at(path, e))?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_TOLERANT_LINE_BYTES {
+            tracing::warn!(
+                target: "jeikcode_capabilities::session::manager",
+                path = %path.display(),
+                line_index = lines + 1,
+                "skipping oversized transcript line exceeding 64 MiB"
+            );
+            while !line.ends_with(b"\n") {
+                line.clear();
+                let skipped = reader
+                    .read_until(b'\n', &mut line)
+                    .map_err(|e| io_at(path, e))?;
+                if skipped == 0 {
+                    break;
+                }
+            }
+            lines += 1;
+            continue;
+        }
+        lines += 1;
+        if lines > MAX_JSONL_LINES {
+            return Err(SessionStoreError::TooLarge {
+                kind: "transcript lines",
+                limit: MAX_JSONL_LINES,
+                actual: lines,
+            });
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        if !line.is_empty() {
+            visit(&line)?;
+        }
+    }
+    Ok(())
+}
+
+/// 按存活消息重建分叉后的 `turn_stats`，保留源会话中对应 `turn_id` 的完整统计与耗时，
+/// 并重算精确的 `after_message` 与 `position_valid` 坐标，防止分叉或压缩前重建后触发假覆盖判废。
+pub fn rebuild_forked_turn_stats(
+    messages: &[jeikcode_kernel::message::Message],
+    source_stats: &[TurnStat],
+) -> Vec<TurnStat> {
+    let by_turn: std::collections::HashMap<u64, &TurnStat> = source_stats
+        .iter()
+        .filter(|stat| stat.turn_id != 0)
+        .map(|stat| (stat.turn_id, stat))
+        .collect();
+    let mut grouped: BTreeMap<u64, (usize, u32, u64)> = BTreeMap::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let Some(turn_id) = msg.meta.as_ref().map(|m| m.turn_id).filter(|&t| t > 0) else {
+            continue;
+        };
+        let entry = grouped.entry(turn_id).or_insert((idx + 1, 0, 0));
+        entry.0 = idx + 1;
+        entry.1 = entry
+            .1
+            .saturating_add(u32::try_from(msg.tool_calls.len()).unwrap_or(0));
+        if let Some(elapsed) = msg.meta.as_ref().map(|m| m.elapsed_ms).filter(|&e| e > 0) {
+            entry.2 = elapsed;
+        }
+    }
+    grouped
+        .into_iter()
+        .map(
+            |(turn_id, (after_message, tool_call_count, fallback_elapsed))| {
+                if let Some(existing) = by_turn.get(&turn_id) {
+                    let mut cloned = (*existing).clone();
+                    cloned.after_message = after_message;
+                    cloned.position_valid = true;
+                    cloned
+                } else {
+                    TurnStat {
+                        after_message,
+                        position_valid: true,
+                        turn_id,
+                        round_count: 1,
+                        tool_call_count,
+                        duration_ms: fallback_elapsed,
+                        total_tokens: 0,
+                        errored: false,
+                        used_tokens: 0,
+                        ctx_window: 0,
+                        model_usage: Vec::new(),
+                        stop_reason: None,
+                    }
+                }
+            },
+        )
+        .collect()
+}
+
+fn copy_dir_files_best_effort(src_dir: &Path, dst_dir: &Path) {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return;
+    };
+    if fs::create_dir_all(dst_dir).is_err() {
+        return;
+    }
+    for entry in entries.flatten() {
+        let src_path = entry.path();
+        if src_path.is_file() {
+            if let Some(name) = src_path.file_name() {
+                let _ = fs::copy(&src_path, dst_dir.join(name));
+            }
+        }
+    }
 }
 
 fn io_at(path: &Path, source: io::Error) -> SessionStoreError {
@@ -7220,6 +7704,7 @@ mod tests {
             format!("{id}.images.json"),
             format!("{id}.bashkw.json"),
             format!("{id}.pending_permission.json"),
+            format!("{id}.precompact.json"),
         ] {
             std::fs::write(bucket.join(name), b"{}").unwrap();
         }
@@ -7243,30 +7728,46 @@ mod tests {
         std::fs::write(&trace, b"{}").unwrap();
 
         let sig = catalog_signature(root.path());
-        let stale_legacy_cache = serde_json::json!({
-            "sig": sig,
-            "scan": {
-                "entries": [],
-                "diagnostics": [{
-                    "project_bucket": null,
-                    "path": root.path().join(".catalog-index.json"),
-                    "kind": "InvalidId",
-                    "message": "stale false positive"
-                }]
-            }
-        });
-        std::fs::write(
-            catalog_index_path(root.path()),
-            serde_json::to_vec(&stale_legacy_cache).unwrap(),
-        )
-        .unwrap();
+        for stale_payload in [
+            serde_json::json!({
+                "sig": sig,
+                "scan": {
+                    "entries": [],
+                    "diagnostics": [{
+                        "project_bucket": null,
+                        "path": root.path().join(".catalog-index.json"),
+                        "kind": "InvalidId",
+                        "message": "stale false positive"
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "version": 2,
+                "sig": sig,
+                "scan": {
+                    "entries": [],
+                    "diagnostics": [{
+                        "project_bucket": "0123456789abcdef",
+                        "path": bucket.join("bae75c33-b339-49cd-9e0a-f8dd3ea881a6.precompact.json"),
+                        "kind": "Corrupt",
+                        "message": "corrupt legacy session: missing field `id`"
+                    }]
+                }
+            }),
+        ] {
+            std::fs::write(
+                catalog_index_path(root.path()),
+                serde_json::to_vec(&stale_payload).unwrap(),
+            )
+            .unwrap();
 
-        let scan = SessionManager::scan_catalog(root.path());
-        assert!(
-            scan.diagnostics.is_empty(),
-            "unversioned legacy disk catalog cache must not replay stale diagnostics: {:?}",
-            scan.diagnostics
-        );
+            let scan = SessionManager::scan_catalog(root.path());
+            assert!(
+                scan.diagnostics.is_empty(),
+                "stale disk catalog cache must not replay obsolete diagnostics: {:?}",
+                scan.diagnostics
+            );
+        }
     }
 
     #[test]

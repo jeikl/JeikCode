@@ -124,9 +124,13 @@ impl Default for RetryPolicy {
 }
 
 /// Transient server-side statuses worth retrying. Includes `529 Overloaded`
-/// (Anthropic-style; some OpenAI-compatible gateways pass it through).
+/// (Anthropic-style; some OpenAI-compatible gateways pass it through) and
+/// common reverse-proxy / CDN transient 5xx codes (`520..=524`, `530`).
 pub(crate) fn is_retryable_status(code: u16) -> bool {
-    matches!(code, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529)
+    matches!(
+        code,
+        408 | 425 | 429 | 500 | 502 | 503 | 504 | 520..=524 | 529 | 530
+    )
 }
 
 /// Whether a transient status should be retried inside the provider's OPEN loop.
@@ -157,6 +161,7 @@ pub(crate) fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
         || err.is_connect()
         || is_stale_connection_error(err)
         || chain_has_tls_corruption(err)
+        || chain_has_handshake_eof(err)
 }
 
 /// True if any error in `err`'s `source()` chain is an `io::Error` whose kind
@@ -227,6 +232,32 @@ pub(crate) fn chain_has_tls_corruption(err: &(dyn std::error::Error + 'static)) 
         cur = e.source();
     }
     false
+}
+
+/// 代理 CONNECT 隧道或 TLS 握手阶段对端提前断开（EOF / close_notify），而非证书或域名校验失败。
+pub(crate) fn chain_has_handshake_eof(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut saw_eof = false;
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("invalidcertificate")
+            || msg.contains("invalid certificate")
+            || msg.contains("unknownissuer")
+            || msg.contains("unknown issuer")
+            || msg.contains("certificate verify failed")
+            || msg.contains("badcertificate")
+        {
+            return false;
+        }
+        if msg.contains("unexpected eof")
+            || msg.contains("without sending tls close_notify")
+            || msg.contains("connection closed during handshake")
+        {
+            saw_eof = true;
+        }
+        cur = e.source();
+    }
+    saw_eof
 }
 
 /// True if any error in `err`'s `source()` chain is a hyper `IncompleteMessage` —
@@ -404,12 +435,39 @@ mod tests {
 
     #[test]
     fn retryable_status_table() {
-        for c in [408, 425, 429, 500, 502, 503, 504, 529] {
+        for c in [
+            408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 529, 530,
+        ] {
             assert!(is_retryable_status(c), "{c} should be retryable");
         }
-        for c in [400, 401, 403, 404, 422] {
+        for c in [400, 401, 403, 404, 422, 501, 505] {
             assert!(!is_retryable_status(c), "{c} should be fatal");
         }
+    }
+
+    #[test]
+    fn handshake_eof_is_retryable_while_cert_errors_stay_fatal() {
+        #[derive(Debug)]
+        struct MsgErr(&'static str);
+        impl std::fmt::Display for MsgErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for MsgErr {}
+
+        assert!(chain_has_handshake_eof(&MsgErr(
+            "peer closed connection without sending TLS close_notify"
+        )));
+        assert!(chain_has_handshake_eof(&MsgErr(
+            "unexpected EOF during handshake"
+        )));
+        assert!(!chain_has_handshake_eof(&MsgErr(
+            "invalid peer certificate: UnknownIssuer"
+        )));
+        assert!(!chain_has_handshake_eof(&MsgErr(
+            "InvalidCertificate(BadEncoding)"
+        )));
     }
 
     #[test]

@@ -35,10 +35,18 @@ impl Tool for WriteFileTool {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "File path to write (relative or absolute). Parent directories are created automatically if absent." },
-                "content": { "type": "string", "description": "Content to write." }
+                "content": { "type": "string", "description": "Content to write." },
+                "priority": super::priority_schema_property(),
+                "require_prior_success": super::require_prior_success_schema_property()
             },
             "required": ["path", "content"]
         })
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
+    }
+    fn require_prior_success(&self, args: &str) -> bool {
+        super::parse_require_prior_success(args)
     }
     fn risk(&self, _args: &str) -> RiskLevel {
         RiskLevel::Risky // creates / overwrites files
@@ -683,5 +691,26 @@ mod tests {
         .expect("lock must become available once previous holder drops")
         .expect("lock reacquisition should succeed");
         drop(acquired);
+    }
+
+    #[tokio::test]
+    async fn write_schema_and_execute_accept_priority_and_require_prior_success() {
+        let schema = WriteFileTool.parameters_schema();
+        let props = &schema["properties"];
+        assert_eq!(props["priority"]["type"], "integer");
+        assert_eq!(props["require_prior_success"]["type"], "boolean");
+
+        let args =
+            r#"{"path":"out.txt","content":"ok\n","priority":7,"require_prior_success":true}"#;
+        assert_eq!(WriteFileTool.execution_priority(args), 7);
+        assert!(WriteFileTool.require_prior_success(args));
+
+        let d = tempfile::tempdir().unwrap();
+        let r = WriteFileTool.execute(args, &ctx(d.path())).await;
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("out.txt")).unwrap(),
+            "ok\n"
+        );
     }
 }

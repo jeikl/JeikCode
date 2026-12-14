@@ -2417,6 +2417,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         }));
         let deltas = openai_content_deltas(&all);
         assert!(deltas.contains("# 标题"), "{deltas}");
@@ -2450,6 +2451,7 @@ mod tests {
             message: message.map(str::to_string),
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         }
     }
 

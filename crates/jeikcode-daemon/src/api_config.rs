@@ -1872,6 +1872,18 @@ fn default_process_display_mode() -> String {
     "key_details".to_string()
 }
 
+fn default_theme() -> String {
+    "system".to_string()
+}
+
+fn default_esc_undo_enabled() -> bool {
+    true
+}
+
+fn default_chat_modified_file_action() -> String {
+    "preview".to_string()
+}
+
 fn default_toggle_shortcut() -> String {
     "Ctrl+Alt+J".to_string()
 }
@@ -1893,6 +1905,18 @@ pub struct DesktopSettingsPayload {
     /// 工作过程展示模式：`"key_details"`（关键细节，默认）或 `"full"`（完整过程）。
     #[serde(default = "default_process_display_mode")]
     pub process_display_mode: String,
+    /// 界面主题偏好：`"system"`（跟随系统，默认）、`"light"` 或 `"dark"`。
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    /// 连续按 ESC 执行撤回/取消开关（默认开启）。
+    #[serde(default = "default_esc_undo_enabled")]
+    pub esc_undo_enabled: bool,
+    /// 对话中修改文件卡片点击默认动作：`"preview"`（默认）或 `"diff"`。
+    #[serde(default = "default_chat_modified_file_action")]
+    pub chat_modified_file_action: String,
+    /// 顶栏快捷操作折叠开关（默认关闭）。
+    #[serde(default)]
+    pub header_fold_enabled: bool,
     /// 仅 GitHub 仓库提交附带 JeikCode 共同署名 Trailer（默认开启）。
     #[serde(default = "default_github_coauthor")]
     pub github_coauthor: bool,
@@ -1903,6 +1927,9 @@ pub struct DesktopSettingsPayload {
     /// 开机自启（静默到托盘，不闪窗口）。
     #[serde(default)]
     pub autostart: bool,
+    /// 最近一次桌面端应用开机自启失败的错误信息（由桌面宿主写入、API 透传给系统设置界面）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart_error: Option<String>,
     /// 隐藏任务栏图标。
     #[serde(default)]
     pub hide_taskbar_icon: bool,
@@ -1922,9 +1949,14 @@ impl Default for DesktopSettingsPayload {
             agent_mode_policy: default_agent_mode_policy(),
             agent_global_mode: default_agent_global_mode(),
             process_display_mode: default_process_display_mode(),
+            theme: default_theme(),
+            esc_undo_enabled: default_esc_undo_enabled(),
+            chat_modified_file_action: default_chat_modified_file_action(),
+            header_fold_enabled: false,
             github_coauthor: default_github_coauthor(),
             runtime_model_switch: false,
             autostart: false,
+            autostart_error: None,
             hide_taskbar_icon: false,
             hide_taskbar_icon_supported: hide_taskbar_icon_supported(),
             toggle_shortcut: default_toggle_shortcut(),
@@ -1942,6 +1974,14 @@ pub struct DesktopSettingsUpdate {
     pub agent_global_mode: Option<String>,
     #[serde(default)]
     pub process_display_mode: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub esc_undo_enabled: Option<bool>,
+    #[serde(default)]
+    pub chat_modified_file_action: Option<String>,
+    #[serde(default)]
+    pub header_fold_enabled: Option<bool>,
     #[serde(default)]
     pub github_coauthor: Option<bool>,
     #[serde(default)]
@@ -1993,7 +2033,25 @@ pub(crate) fn normalize_desktop_settings(
     } else {
         default_process_display_mode()
     };
+    payload.theme = match payload.theme.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => default_theme(),
+    };
+    payload.chat_modified_file_action = if payload
+        .chat_modified_file_action
+        .trim()
+        .eq_ignore_ascii_case("diff")
+    {
+        "diff".to_string()
+    } else {
+        default_chat_modified_file_action()
+    };
     payload.toggle_shortcut = payload.toggle_shortcut.trim().to_string();
+    payload.autostart_error = payload
+        .autostart_error
+        .map(|err| err.trim().to_string())
+        .filter(|err| !err.is_empty());
     payload
 }
 
@@ -2058,6 +2116,24 @@ fn desktop_settings_from_object(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(default_process_display_mode),
+        theme: root
+            .get("theme")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(default_theme),
+        esc_undo_enabled: root
+            .get("esc_undo_enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or_else(default_esc_undo_enabled),
+        chat_modified_file_action: root
+            .get("chat_modified_file_action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(default_chat_modified_file_action),
+        header_fold_enabled: root
+            .get("header_fold_enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         github_coauthor: root
             .get("github_coauthor")
             .and_then(serde_json::Value::as_bool)
@@ -2070,6 +2146,12 @@ fn desktop_settings_from_object(
             .get("autostart")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        autostart_error: root
+            .get("autostart_error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         hide_taskbar_icon: root
             .get("hide_taskbar_icon")
             .and_then(serde_json::Value::as_bool)
@@ -2123,6 +2205,18 @@ pub(crate) fn merge_desktop_settings_at(
     if let Some(display_mode) = &update.process_display_mode {
         current.process_display_mode = display_mode.clone();
     }
+    if let Some(theme) = &update.theme {
+        current.theme = theme.clone();
+    }
+    if let Some(esc_undo) = update.esc_undo_enabled {
+        current.esc_undo_enabled = esc_undo;
+    }
+    if let Some(file_action) = &update.chat_modified_file_action {
+        current.chat_modified_file_action = file_action.clone();
+    }
+    if let Some(header_fold) = update.header_fold_enabled {
+        current.header_fold_enabled = header_fold;
+    }
     if let Some(enabled) = update.github_coauthor {
         current.github_coauthor = enabled;
     }
@@ -2131,6 +2225,7 @@ pub(crate) fn merge_desktop_settings_at(
     }
     if let Some(enabled) = update.autostart {
         current.autostart = enabled;
+        current.autostart_error = None;
     }
     if let Some(enabled) = update.hide_taskbar_icon {
         current.hide_taskbar_icon = enabled;
@@ -2139,6 +2234,9 @@ pub(crate) fn merge_desktop_settings_at(
         current.toggle_shortcut = shortcut.clone();
     }
     let normalized = normalize_desktop_settings(current);
+    if update.autostart.is_some() {
+        root.remove("autostart_error");
+    }
     root.insert(
         "close_action".to_string(),
         serde_json::Value::String(normalized.close_action.clone()),
@@ -2154,6 +2252,22 @@ pub(crate) fn merge_desktop_settings_at(
     root.insert(
         "process_display_mode".to_string(),
         serde_json::Value::String(normalized.process_display_mode.clone()),
+    );
+    root.insert(
+        "theme".to_string(),
+        serde_json::Value::String(normalized.theme.clone()),
+    );
+    root.insert(
+        "esc_undo_enabled".to_string(),
+        serde_json::Value::Bool(normalized.esc_undo_enabled),
+    );
+    root.insert(
+        "chat_modified_file_action".to_string(),
+        serde_json::Value::String(normalized.chat_modified_file_action.clone()),
+    );
+    root.insert(
+        "header_fold_enabled".to_string(),
+        serde_json::Value::Bool(normalized.header_fold_enabled),
     );
     root.insert(
         "github_coauthor".to_string(),
@@ -2236,6 +2350,126 @@ pub(crate) async fn post_desktop_settings(
     Json(serde_json::json!({ "success": true, "settings": payload }))
 }
 
+/// 前端 `POST /api/system/context-settings` 的部分更新请求体。
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct ContextCompactionSettingsUpdate {
+    #[serde(default)]
+    pub compaction_strategy: Option<jeikcode_config::config::CompactionStrategyMode>,
+    #[serde(default)]
+    pub compact_threshold: Option<f64>,
+    #[serde(default)]
+    pub precompact_lead_tokens: Option<u32>,
+    #[serde(default)]
+    pub precompact_max_threshold: Option<f64>,
+    #[serde(default)]
+    pub precompact_max_wait_secs: Option<u32>,
+    #[serde(default)]
+    pub fresh_keep_ratio: Option<f64>,
+    #[serde(default)]
+    pub image_clean_scope: Option<jeikcode_config::config::ImageCleanScopeMode>,
+    #[serde(default)]
+    pub max_single_request_images: Option<u32>,
+    #[serde(default)]
+    pub max_history_images: Option<u32>,
+    #[serde(default)]
+    pub max_history_image_mb: Option<u32>,
+    #[serde(default)]
+    pub image_compression_mode: Option<jeikcode_config::config::ImageCompressionMode>,
+}
+
+/// 进程级「上下文与压缩」热更新共享配置句柄：注入所有存活 `CodingRuntime` 与 `RunningAgent`，
+/// 前端点保存后 0ms 生效于全部存活会话。
+pub(crate) fn shared_context_compaction_config() -> jeikcode_kernel::message::SharedCompactionConfig
+{
+    static SHARED: std::sync::OnceLock<jeikcode_kernel::message::SharedCompactionConfig> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(SHARED.get_or_init(|| {
+        let initial = load_config()
+            .map(|cfg| cfg.coding.context_compaction_settings())
+            .unwrap_or_default();
+        std::sync::Arc::new(std::sync::RwLock::new(
+            jeikcode_coding::runtime_compaction_config_from_settings(initial),
+        ))
+    }))
+}
+
+/// 将最新的 6 项持久化配置同步写入进程级共享热配置句柄。
+pub(crate) fn sync_shared_context_compaction_config(
+    settings: jeikcode_config::config::ContextCompactionSettings,
+) -> jeikcode_kernel::message::ContextCompactionRuntimeConfig {
+    let runtime_cfg = jeikcode_coding::runtime_compaction_config_from_settings(settings);
+    let shared = shared_context_compaction_config();
+    *shared.write().unwrap_or_else(|e| e.into_inner()) = runtime_cfg;
+    runtime_cfg
+}
+
+pub(crate) async fn get_context_settings() -> impl IntoResponse {
+    let settings = load_config()
+        .map(|cfg| cfg.coding.context_compaction_settings())
+        .unwrap_or_default();
+    sync_shared_context_compaction_config(settings);
+    Json(settings)
+}
+
+pub(crate) async fn post_context_settings(
+    Json(update): Json<ContextCompactionSettingsUpdate>,
+) -> impl IntoResponse {
+    let saved = match ConfigStore::default_store().update(|cfg| {
+        let mut merged = cfg.coding.context_compaction_settings();
+        if let Some(strategy) = update.compaction_strategy {
+            merged.compaction_strategy = strategy;
+        }
+        if let Some(threshold) = update.compact_threshold {
+            merged.compact_threshold = threshold;
+        }
+        if let Some(lead) = update.precompact_lead_tokens {
+            merged.precompact_lead_tokens = lead;
+        }
+        if let Some(max_threshold) = update.precompact_max_threshold {
+            merged.precompact_max_threshold = max_threshold;
+        }
+        if let Some(max_wait_secs) = update.precompact_max_wait_secs {
+            merged.precompact_max_wait_secs = max_wait_secs;
+        }
+        if let Some(fresh_keep) = update.fresh_keep_ratio {
+            merged.fresh_keep_ratio = fresh_keep;
+        }
+        if let Some(scope) = update.image_clean_scope {
+            merged.image_clean_scope = scope;
+        }
+        if let Some(max_single) = update.max_single_request_images {
+            merged.max_single_request_images = max_single;
+        }
+        if let Some(max_hist) = update.max_history_images {
+            merged.max_history_images = max_hist;
+        }
+        if let Some(max_mb) = update.max_history_image_mb {
+            merged.max_history_image_mb = max_mb;
+        }
+        if let Some(comp_mode) = update.image_compression_mode {
+            merged.image_compression_mode = comp_mode;
+        }
+        cfg.coding.apply_context_compaction_settings(merged);
+        Ok(())
+    }) {
+        Ok(commit) => commit.snapshot.config.coding.context_compaction_settings(),
+        Err(error) => {
+            return json_error(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to persist context compaction settings: {error:#}"),
+            )
+            .into_response();
+        }
+    };
+    let runtime_cfg = sync_shared_context_compaction_config(saved);
+    if !runtime_cfg.is_precompute() {
+        // 严格模式隔离：运行中切换至 `legacy` 策略时，立刻取消所有存活会话的在飞预压缩并清理侧文件。
+        jeikcode_capabilities::compaction::cancel_all_active_precomputes_and_purge();
+    }
+    crate::publish_global(crate::GlobalWireEvent::ContextSettingsChanged { settings: saved });
+    Json(serde_json::json!({ "success": true, "settings": saved })).into_response()
+}
+
 /// POST /config/reload - Reloads config.toml from disk, remounts MCP/skills on
 /// the live runtime, and returns the sanitized config view.
 pub(crate) async fn reload_config(State(state): State<AppState>) -> impl IntoResponse {
@@ -2245,8 +2479,16 @@ pub(crate) async fn reload_config(State(state): State<AppState>) -> impl IntoRes
             return json_error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
         }
     };
+    let context_settings = config.coding.context_compaction_settings();
+    let runtime_cfg = sync_shared_context_compaction_config(context_settings);
+    if !runtime_cfg.is_precompute() {
+        jeikcode_capabilities::compaction::cancel_all_active_precomputes_and_purge();
+    }
     let _ = crate::reload_mcp_and_live_runtime(&state, true, None).await;
     crate::publish_global(crate::GlobalWireEvent::ConfigReloaded);
+    crate::publish_global(crate::GlobalWireEvent::ContextSettingsChanged {
+        settings: context_settings,
+    });
     crate::publish_global(crate::GlobalWireEvent::CapabilitiesChanged { working_dir: None });
     Json(config_response(&config)).into_response()
 }
@@ -2886,6 +3128,45 @@ mod tests {
     }
 
     #[test]
+    fn desktop_settings_autostart_error_round_trip_and_clears_on_toggle() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"autostart":true,"autostart_error":"Elevated autostart task requires running JeikCode as Administrator to disable"}"#,
+        )
+        .unwrap();
+        let loaded = super::load_desktop_settings_payload_at(&path);
+        assert_eq!(
+            loaded.autostart_error.as_deref(),
+            Some("Elevated autostart task requires running JeikCode as Administrator to disable")
+        );
+
+        // Saving an unrelated setting preserves autostart_error written by the desktop host.
+        let preserved = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                close_action: Some("tray".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(preserved.autostart_error, loaded.autostart_error);
+
+        // Toggling autostart clears any stale error so the host can report the new attempt cleanly.
+        let cleared = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                autostart: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(cleared.autostart_error.is_none());
+        assert!(super::load_desktop_settings_payload_at(&path)
+            .autostart_error
+            .is_none());
+    }
+
+    #[test]
     fn desktop_settings_hide_taskbar_icon_round_trip() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("desktop-settings.json");
@@ -3071,5 +3352,92 @@ mod tests {
         assert!(validate_provider_name("..").is_err());
         assert!(validate_provider_name("bad\nname").is_err());
         assert!(validate_provider_name("bad\0name").is_err());
+    }
+
+    #[test]
+    #[serial_test::serial(context_settings)]
+    fn context_settings_sync_and_strategy_switch_updates_shared_handle() {
+        use jeikcode_config::config::{CompactionStrategyMode, ContextCompactionSettings};
+        use jeikcode_kernel::message::CompactionStrategyKind;
+
+        let initial = sync_shared_context_compaction_config(ContextCompactionSettings::default());
+        assert_eq!(
+            initial.compaction_strategy,
+            CompactionStrategyKind::Precompute
+        );
+        assert!((initial.compact_threshold - 0.88).abs() < 1e-6);
+        assert_eq!(initial.precompact_lead_tokens, 0);
+        assert_eq!(initial.precompact_max_wait_secs, 10);
+
+        let updated = ContextCompactionSettings {
+            compaction_strategy: CompactionStrategyMode::Legacy,
+            compact_threshold: 0.80,
+            precompact_lead_tokens: 60_000,
+            precompact_max_threshold: 0.92,
+            precompact_max_wait_secs: 25,
+            fresh_keep_ratio: 0.30,
+            image_clean_scope: jeikcode_config::config::ImageCleanScopeMode::All,
+            max_single_request_images: 20,
+            max_history_images: 40,
+            max_history_image_mb: 64,
+            image_compression_mode: jeikcode_config::config::ImageCompressionMode::None,
+        };
+        let rt = sync_shared_context_compaction_config(updated);
+        assert_eq!(
+            rt.image_clean_scope,
+            jeikcode_kernel::message::ImageCleanScopeKind::All
+        );
+        assert_eq!(rt.max_single_request_images, 20);
+        assert_eq!(rt.max_history_images, 40);
+        assert_eq!(rt.max_history_image_mb, 64);
+        assert_eq!(
+            rt.image_compression_mode,
+            jeikcode_kernel::message::ImageCompressionModeKind::None
+        );
+        assert_eq!(rt.compaction_strategy, CompactionStrategyKind::Legacy);
+        assert_eq!(rt.precompact_lead_tokens, 60_000);
+        let shared = shared_context_compaction_config();
+        let guard = shared.read().expect("shared lock");
+        assert_eq!(guard.compaction_strategy, CompactionStrategyKind::Legacy);
+        assert!((guard.compact_threshold - 0.80).abs() < 1e-6);
+        assert_eq!(guard.precompact_max_wait_secs, 25);
+        assert!((guard.fresh_keep_ratio - 0.30).abs() < 1e-6);
+        drop(guard);
+
+        // 恢复默认值，避免污染同进程其余 Daemon 单测。
+        let _ = sync_shared_context_compaction_config(ContextCompactionSettings::default());
+    }
+
+    #[test]
+    fn desktop_settings_syncs_ui_preferences_with_validation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("desktop-settings.json");
+
+        let defaults = super::load_desktop_settings_payload_at(&path);
+        assert_eq!(defaults.theme, "system");
+        assert!(defaults.esc_undo_enabled);
+        assert_eq!(defaults.chat_modified_file_action, "preview");
+        assert!(!defaults.header_fold_enabled);
+
+        let saved = super::merge_desktop_settings_at(
+            &path,
+            &super::DesktopSettingsUpdate {
+                theme: Some("DARK".into()),
+                esc_undo_enabled: Some(false),
+                chat_modified_file_action: Some("DIFF".into()),
+                header_fold_enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(saved.theme, "dark");
+        assert!(!saved.esc_undo_enabled);
+        assert_eq!(saved.chat_modified_file_action, "diff");
+        assert!(saved.header_fold_enabled);
+
+        let reloaded = super::load_desktop_settings_payload_at(&path);
+        assert_eq!(reloaded.theme, "dark");
+        assert!(!reloaded.esc_undo_enabled);
+        assert_eq!(reloaded.chat_modified_file_action, "diff");
+        assert!(reloaded.header_fold_enabled);
     }
 }

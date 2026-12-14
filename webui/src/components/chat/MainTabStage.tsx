@@ -3,6 +3,7 @@ import { useT } from '../../settings';
 import { mainEditorStateKey } from '../../lib/editorTabState';
 import type { OpenDiffTab } from '../../lib/openDiffTab';
 import { CodeEditorTab } from '../CodeEditorTab';
+import { CommitDiffViewer } from '../CommitDiffViewer';
 
 const DiffViewer = lazy(() => import('../DiffViewer').then((m) => ({ default: m.DiffViewer })));
 
@@ -44,7 +45,12 @@ export function MainTabStage({
         );
       })}
 
-      {activeTabId !== 'chat' && currentDiffTab && currentDiffTab.type !== 'editor' && (
+      {activeTabId !== 'chat' && currentDiffTab?.type === 'commit' && (
+        <div class="vscode-diff-view-stage" key={currentDiffTab.id}>
+          <CommitDiffViewer hash={currentDiffTab.commitHash} cwd={currentDiffTab.commitCwd} />
+        </div>
+      )}
+      {activeTabId !== 'chat' && currentDiffTab && currentDiffTab.type !== 'editor' && currentDiffTab.type !== 'commit' && (
         <div class="vscode-diff-view-stage">
           {currentDiffTab.loading ? (
             <div class="diff-loading-wrap">

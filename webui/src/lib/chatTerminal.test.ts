@@ -11,6 +11,8 @@ import {
   resolveUserInputRequest,
   resolveTokenCache,
   formatCacheHitRate,
+  contextRingModel,
+  buildComposerContextMeter,
   estimatePrefixCached,
   estimateLocalCached,
   estimateCacheFromHistoryPrompt,
@@ -804,6 +806,70 @@ test('cache hit rate follows provider cached over total prompt tokens', () => {
   assert.equal(formatCacheHitRate(10_000, 10_000), '100%');
   assert.equal(formatCacheHitRate(10_000, 10_000, true), '99%');
   assert.equal(formatCacheHitRate(199_000, 200_000), '99%');
+});
+
+test('context ring model maps used/cached ratios and center label', () => {
+  assert.deepEqual(
+    contextRingModel({ total: 500_000, limit: 1_000_000, cached: 240_000, prompt: 400_000 }),
+    { usedRatio: 0.5, cachedRatio: 0.6, centerLabel: '60' },
+  );
+  // 超窗钳在 1；全缓存命中中心为 100。
+  assert.deepEqual(
+    contextRingModel({ total: 1_200_000, limit: 1_000_000, cached: 400_000, prompt: 400_000 }),
+    { usedRatio: 1, cachedRatio: 1, centerLabel: '100' },
+  );
+  // 估算缓存封顶 99。
+  assert.equal(
+    contextRingModel({ total: 400_000, limit: 1_000_000, cached: 400_000, prompt: 400_000, estimated: true }).centerLabel,
+    '99',
+  );
+  // 无缓存：绿弧为 0，中心回退占位。
+  assert.deepEqual(
+    contextRingModel({ total: 400_000, limit: 1_000_000, cached: 0, prompt: 400_000 }),
+    { usedRatio: 0.4, cachedRatio: 0, centerLabel: '—' },
+  );
+  // limit 未知：不画白弧（usedRatio 为 null），但缓存比例仍可算。
+  assert.deepEqual(
+    contextRingModel({ total: 400_000, limit: null, cached: 200_000, prompt: 400_000 }),
+    { usedRatio: null, cachedRatio: 0.5, centerLabel: '50' },
+  );
+});
+
+test('composer context meter falls back to 0/limit before first turn', () => {
+  const fmt = (n: number | undefined | null) => {
+    if (n == null || n <= 0) return '0';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 10_000) return `${(n / 1_000).toFixed(0)}k`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return String(n);
+  };
+
+  // 首轮未发送时：已知当前临时/模型上限 -> 保底显示 0/1.0M，且可交互查看详情。
+  const baseline = buildComposerContextMeter(null, 1_048_576, fmt);
+  assert.equal(baseline.hasUsage, false);
+  assert.equal(baseline.hasData, true);
+  assert.equal(baseline.pctOfLimit, 0);
+  assert.equal(baseline.pillLabel, '0/1.0M');
+  assert.equal(baseline.ringCenterLabel, '—');
+
+  // 上限未知且无 usage -> 回退单横线且不可点击。
+  const unknown = buildComposerContextMeter(null, null, fmt);
+  assert.equal(unknown.hasUsage, false);
+  assert.equal(unknown.hasData, false);
+  assert.equal(unknown.pctOfLimit, null);
+  assert.equal(unknown.pillLabel, '—');
+
+  // 对话过程中：按 total/limit 展示实时占用与缓存命中率中心数字。
+  const active = buildComposerContextMeter(
+    { prompt: 12_000, completion: 300, total: 12_300, cached: 6_000 },
+    1_048_576,
+    fmt,
+  );
+  assert.equal(active.hasUsage, true);
+  assert.equal(active.hasData, true);
+  assert.equal(active.pillLabel, '12k/1.0M');
+  assert.equal(active.pctOfLimit, 1);
+  assert.equal(active.ringCenterLabel, '50');
 });
 
 test('clampCachedToPrompt never exceeds occupancy', () => {

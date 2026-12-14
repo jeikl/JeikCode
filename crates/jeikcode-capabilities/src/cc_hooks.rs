@@ -1627,6 +1627,7 @@ sys.exit(2)
             content: "orig".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         };
         cc.after(&mut result, None).await;
         assert_eq!(
@@ -1646,6 +1647,7 @@ sys.exit(2)
             content: "orig".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         };
         cc.after(&mut result, None).await;
         assert_eq!(

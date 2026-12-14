@@ -8,11 +8,14 @@ import { messages, ensureLocaleLoaded, Lang, MsgKey } from './i18n';
 import {
   getBootstrap,
   getConfig,
+  getContextCompactionSettings,
   getDesktopSettings,
   postAutoGitSync,
   postDesktopSettings,
   postLanguage,
+  type ContextCompactionSettings,
   type DesktopSettings,
+  type ImageCompressionMode,
   type ProcessDisplayMode,
 } from './api';
 import { Theme, EffectiveTheme, resolveEffectiveTheme } from './lib/theme';
@@ -24,7 +27,7 @@ export { resolveEffectiveTheme };
 export type ChatModifiedFileAction = 'preview' | 'diff';
 
 /** Which settings dialog to open from the sidebar settings menu. */
-export type SettingsSection = 'theme' | 'language' | 'model' | 'system' | 'agent_mode';
+export type SettingsSection = 'theme' | 'language' | 'model' | 'context' | 'system' | 'agent_mode';
 
 export type TParams = Record<string, string | number>;
 
@@ -52,6 +55,22 @@ interface SettingsCtx {
   /** 工作过程展示模式：'key_details'（关键细节）或 'full'（完整过程）。 */
   processDisplayMode: ProcessDisplayMode;
   setProcessDisplayMode: (mode: ProcessDisplayMode) => Promise<void>;
+  /** 单次请求最大图片张数（粘贴/编辑/交互提问同步读取）。 */
+  maxSingleRequestImages: number;
+  /** 图片压缩模式（'auto' | 'none'）。 */
+  imageCompressionMode: ImageCompressionMode;
+}
+
+const DEFAULT_MAX_SINGLE_REQUEST_IMAGES = 10;
+
+function normalizeSingleImagesPref(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_MAX_SINGLE_REQUEST_IMAGES;
+  const n = Math.round(raw);
+  return n <= 0 ? DEFAULT_MAX_SINGLE_REQUEST_IMAGES : Math.min(100, Math.max(1, n));
+}
+
+function normalizeCompressionPref(raw: unknown): ImageCompressionMode {
+  return raw === 'none' ? 'none' : 'auto';
 }
 
 const Ctx = createContext<SettingsCtx | null>(null);
@@ -195,6 +214,8 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
   const [chatModifiedFileAction, setChatModifiedFileActionState] = useState<ChatModifiedFileAction>(readChatModifiedFileAction);
   const [headerFoldEnabled, setHeaderFoldEnabledState] = useState<boolean>(readHeaderFold);
   const [processDisplayMode, setProcessDisplayModeState] = useState<ProcessDisplayMode>(readProcessDisplayMode);
+  const [maxSingleRequestImages, setMaxSingleRequestImages] = useState<number>(DEFAULT_MAX_SINGLE_REQUEST_IMAGES);
+  const [imageCompressionMode, setImageCompressionMode] = useState<ImageCompressionMode>('auto');
   const [, setLocaleRevision] = useState<number>(0);
 
   // 若选用按需拆分的非默认语种，后台拉取对应分包并在到达后平滑刷新文案
@@ -214,6 +235,10 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
 
   const selectionVersion = useRef(0);
   const processDisplayVersion = useRef(0);
+  const themeVersion = useRef(0);
+  const escUndoVersion = useRef(0);
+  const modifiedFileActionVersion = useRef(0);
+  const headerFoldVersion = useRef(0);
   const pendingSave = useRef(Promise.resolve());
 
   // The config file is the global switch. A missing choice stays English.
@@ -238,10 +263,12 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
       .catch(() => {});
 
     const handleReload = () => {
+      const reloadVersion = selectionVersion.current;
       getConfig().then((cfg) => {
+        if (cancelled) return;
         // 语言（小地球）是全局设置：别的实例改了要立刻跟随；
-        // 本端刚点过（版本已推进）则以本地选择为准，避免慢请求回写旧值。
-        if (version === selectionVersion.current) {
+        // 仅当本次拉取期间本端又触发了新的本地切换时，才保留本端选择，避免慢请求回写旧值。
+        if (reloadVersion === selectionVersion.current) {
           const next = normalizeServerLang(cfg.language);
           if (next) setLangState(next);
         }
@@ -277,8 +304,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     return save;
   }
 
-  // ESC 撤销是浏览器本地快捷键偏好：立即持久化，跨标签页通过 storage 事件同步。
-  function setEscUndoEnabled(next: boolean): void {
+  function applyEscUndoMirror(next: boolean): void {
     setEscUndoEnabledState(next);
     try {
       localStorage.setItem(ESC_UNDO_KEY, next ? '1' : '0');
@@ -287,7 +313,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }
 
-  function setChatModifiedFileAction(next: ChatModifiedFileAction): void {
+  function applyChatModifiedFileActionMirror(next: ChatModifiedFileAction): void {
     setChatModifiedFileActionState(next);
     try {
       localStorage.setItem(CHAT_MODIFIED_FILE_ACTION_KEY, next);
@@ -296,7 +322,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }
 
-  function setHeaderFoldEnabled(next: boolean): void {
+  function applyHeaderFoldMirror(next: boolean): void {
     setHeaderFoldEnabledState(next);
     try {
       localStorage.setItem(HEADER_FOLD_KEY, next ? '1' : '0');
@@ -314,42 +340,116 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     }
   }
 
-  // 全局工作过程展示模式：冷启动从 bootstrap/desktop-settings 对齐，变更后写盘并广播全端。
+  function persistDesktopPreference(update: Partial<DesktopSettings>): Promise<void> {
+    if (typeof postDesktopSettings !== 'function') {
+      return Promise.resolve();
+    }
+    const save = pendingSave.current
+      .then(() => postDesktopSettings(update))
+      .then((saved) => {
+        if (typeof window !== 'undefined' && saved) {
+          window.dispatchEvent(
+            new CustomEvent('jeikcode:desktop_settings_changed', {
+              detail: { settings: saved },
+            }),
+          );
+        }
+      });
+    pendingSave.current = save.catch(() => {});
+    return save;
+  }
+
+  function setTheme(next: Theme): void {
+    themeVersion.current += 1;
+    setThemeState(next);
+    void persistDesktopPreference({ theme: next });
+  }
+
+  function setEscUndoEnabled(next: boolean): void {
+    escUndoVersion.current += 1;
+    applyEscUndoMirror(next);
+    void persistDesktopPreference({ esc_undo_enabled: next });
+  }
+
+  function setChatModifiedFileAction(next: ChatModifiedFileAction): void {
+    modifiedFileActionVersion.current += 1;
+    applyChatModifiedFileActionMirror(next);
+    void persistDesktopPreference({ chat_modified_file_action: next });
+  }
+
+  function setHeaderFoldEnabled(next: boolean): void {
+    headerFoldVersion.current += 1;
+    applyHeaderFoldMirror(next);
+    void persistDesktopPreference({ header_fold_enabled: next });
+  }
+
+  // 全局 UI 偏好（过程展示 / 主题 / ESC 撤销 / 修改文件动作 / 顶栏折叠）：
+  // 冷启动从 bootstrap/desktop-settings 对齐，变更后写盘并广播全端。
   useEffect(() => {
     let cancelled = false;
-    const version = processDisplayVersion.current;
+    const initialVersions = {
+      process: processDisplayVersion.current,
+      theme: themeVersion.current,
+      escUndo: escUndoVersion.current,
+      fileAction: modifiedFileActionVersion.current,
+      headerFold: headerFoldVersion.current,
+    };
 
-    const applyRemoteSettings = (settings?: Partial<DesktopSettings> | null) => {
+    const applyRemoteSettings = (
+      settings: Partial<DesktopSettings> | null | undefined,
+      versions: typeof initialVersions,
+    ) => {
       if (cancelled || !settings) return;
-      const normalized = normalizeProcessDisplayMode(settings.process_display_mode);
-      if (!normalized) return;
-      applyProcessDisplayMirror(normalized);
+      if (versions.process === processDisplayVersion.current) {
+        const normalized = normalizeProcessDisplayMode(settings.process_display_mode);
+        if (normalized) applyProcessDisplayMirror(normalized);
+      }
+      if (
+        versions.theme === themeVersion.current &&
+        (settings.theme === 'light' || settings.theme === 'dark' || settings.theme === 'system')
+      ) {
+        setThemeState(settings.theme);
+      }
+      if (
+        versions.escUndo === escUndoVersion.current &&
+        typeof settings.esc_undo_enabled === 'boolean'
+      ) {
+        applyEscUndoMirror(settings.esc_undo_enabled);
+      }
+      if (
+        versions.fileAction === modifiedFileActionVersion.current &&
+        (settings.chat_modified_file_action === 'preview' || settings.chat_modified_file_action === 'diff')
+      ) {
+        applyChatModifiedFileActionMirror(settings.chat_modified_file_action);
+      }
+      if (
+        versions.headerFold === headerFoldVersion.current &&
+        typeof settings.header_fold_enabled === 'boolean'
+      ) {
+        applyHeaderFoldMirror(settings.header_fold_enabled);
+      }
     };
 
     if (typeof getBootstrap === 'function') {
       getBootstrap()
         .then((boot) => {
-          if (cancelled || version !== processDisplayVersion.current) return;
+          if (cancelled) return;
           if (boot?.desktop_settings) {
-            applyRemoteSettings(boot.desktop_settings);
+            applyRemoteSettings(boot.desktop_settings, initialVersions);
             return;
           }
           if (typeof getDesktopSettings === 'function') {
             return getDesktopSettings().then((settings) => {
-              if (!cancelled && version === processDisplayVersion.current) {
-                applyRemoteSettings(settings);
-              }
+              if (!cancelled) applyRemoteSettings(settings, initialVersions);
             });
           }
         })
         .catch(() => {
-          if (cancelled || version !== processDisplayVersion.current) return;
+          if (cancelled) return;
           if (typeof getDesktopSettings === 'function') {
             void getDesktopSettings()
               .then((settings) => {
-                if (!cancelled && version === processDisplayVersion.current) {
-                  applyRemoteSettings(settings);
-                }
+                if (!cancelled) applyRemoteSettings(settings, initialVersions);
               })
               .catch(() => {});
           }
@@ -357,9 +457,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     } else if (typeof getDesktopSettings === 'function') {
       getDesktopSettings()
         .then((settings) => {
-          if (!cancelled && version === processDisplayVersion.current) {
-            applyRemoteSettings(settings);
-          }
+          if (!cancelled) applyRemoteSettings(settings, initialVersions);
         })
         .catch(() => {});
     }
@@ -367,8 +465,14 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     const onDesktopSettings = (event: Event) => {
       const settings = (event as CustomEvent<{ settings?: Partial<DesktopSettings> }>).detail?.settings;
       if (!settings) return;
-      processDisplayVersion.current += 1;
-      applyRemoteSettings(settings);
+      const currentVersions = {
+        process: processDisplayVersion.current,
+        theme: themeVersion.current,
+        escUndo: escUndoVersion.current,
+        fileAction: modifiedFileActionVersion.current,
+        headerFold: headerFoldVersion.current,
+      };
+      applyRemoteSettings(settings, currentVersions);
     };
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('jeikcode:desktop_settings_changed', onDesktopSettings);
@@ -381,25 +485,38 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     };
   }, []);
 
+  // 同步多模态单次上限与压缩开关，确保主对话框、气泡编辑重发与交互提问卡片即时生效
+  useEffect(() => {
+    let cancelled = false;
+    const applyContextPrefs = (settings: Partial<ContextCompactionSettings> | null | undefined) => {
+      if (cancelled || !settings) return;
+      setMaxSingleRequestImages(normalizeSingleImagesPref(settings.max_single_request_images));
+      setImageCompressionMode(normalizeCompressionPref(settings.image_compression_mode));
+    };
+    if (typeof getContextCompactionSettings === 'function') {
+      void getContextCompactionSettings()
+        .then(applyContextPrefs)
+        .catch(() => {});
+    }
+    const onContextSettings = (event: Event) => {
+      const settings = (event as CustomEvent<{ settings?: Partial<ContextCompactionSettings> }>).detail?.settings;
+      applyContextPrefs(settings);
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('jeikcode:context_settings_changed', onContextSettings);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('jeikcode:context_settings_changed', onContextSettings);
+      }
+    };
+  }, []);
+
   function setProcessDisplayMode(next: ProcessDisplayMode): Promise<void> {
     processDisplayVersion.current += 1;
     applyProcessDisplayMirror(next);
-    if (typeof postDesktopSettings !== 'function') {
-      return Promise.resolve();
-    }
-    const save = pendingSave.current
-      .then(() => postDesktopSettings({ process_display_mode: next }))
-      .then((saved) => {
-        if (typeof window !== 'undefined' && saved) {
-          window.dispatchEvent(
-            new CustomEvent('jeikcode:desktop_settings_changed', {
-              detail: { settings: saved },
-            }),
-          );
-        }
-      });
-    pendingSave.current = save.catch(() => {});
-    return save;
+    return persistDesktopPreference({ process_display_mode: next });
   }
 
   useEffect(() => {
@@ -523,7 +640,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
 
   return (
     <Ctx.Provider
-      value={{ theme, effectiveTheme, setTheme: setThemeState, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction, headerFoldEnabled, setHeaderFoldEnabled, processDisplayMode, setProcessDisplayMode }}
+      value={{ theme, effectiveTheme, setTheme, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction, headerFoldEnabled, setHeaderFoldEnabled, processDisplayMode, setProcessDisplayMode, maxSingleRequestImages, imageCompressionMode }}
     >
       {children}
     </Ctx.Provider>
@@ -534,6 +651,18 @@ export function useSettings(): SettingsCtx {
   const c = useContext(Ctx);
   if (!c) throw new Error('useSettings must be used within <SettingsProvider>');
   return c;
+}
+
+/** 读取多模态粘贴上限与压缩偏好；在独立测试/未挂载 Provider 时安全回退默认值。 */
+export function useContextCompactionPrefs(): {
+  maxSingleRequestImages: number;
+  imageCompressionMode: ImageCompressionMode;
+} {
+  const c = useContext(Ctx);
+  return {
+    maxSingleRequestImages: c?.maxSingleRequestImages ?? DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+    imageCompressionMode: c?.imageCompressionMode ?? 'auto',
+  };
 }
 
 /** Convenience hook when a component only needs the translator. */

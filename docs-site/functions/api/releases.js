@@ -111,7 +111,7 @@ function parseReleasesFromHtml(html) {
 async function fetchAllHtmlReleases() {
   const all = [];
   const seen = new Set();
-  for (let page = 1; page <= 30; page++) {
+  for (let page = 1; page <= 3; page++) {
     const url = page === 1
       ? 'https://github.com/jeikl/JeikCode/releases'
       : `https://github.com/jeikl/JeikCode/releases?page=${page}`;
@@ -196,6 +196,16 @@ async function fetchAllGithubReleases() {
   return all;
 }
 
+function trimHistoricalBodies(releases) {
+  let keptStable = false;
+  let keptBeta = false;
+  return releases.map((rel) => {
+    const isPre = Boolean(rel && rel.prerelease);
+    const keep = isPre ? (!keptBeta && (keptBeta = true)) : (!keptStable && (keptStable = true));
+    return keep ? rel : { ...rel, body: null };
+  });
+}
+
 export async function onRequest(context) {
   const cacheUrl = new URL(context.request.url);
   const cacheKey = new Request(cacheUrl.toString(), context.request);
@@ -234,7 +244,8 @@ export async function onRequest(context) {
     });
   }
 
-  const response = new Response(JSON.stringify(releases), {
+  const trimmed = trimHistoricalBodies(releases);
+  const response = new Response(JSON.stringify(trimmed), {
     status: 200,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',

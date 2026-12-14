@@ -44,6 +44,7 @@ impl Tool for HugeTool {
             content: "a".repeat(self.size),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

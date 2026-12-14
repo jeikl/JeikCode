@@ -30,7 +30,7 @@ API keys entered in the JetBrains plugin are sent to the local JeikCode daemon s
 
 The JetBrains plugin UI does not implement its own telemetry pipeline. The local JeikCode daemon shares JeikCode's anonymous usage telemetry system, which is enabled by default unless you opt out.
 
-JeikCode telemetry is documented in `../../docs/telemetry.md`. It is designed to avoid collecting prompt text, response text, file contents, full file paths, git remote URLs, tool argument values, environment variable values, and local paths in panic backtraces. Telemetry may include anonymous product usage metadata such as event type, app version, operating system, architecture, locale, provider/model names, token counts, tool call counts, error status, and a generated device identifier stored under `~/.jeikcode/`.
+JeikCode telemetry is designed to avoid collecting prompt text, response text, file contents, full file paths, git remote URLs, tool argument values, environment variable values, and local paths in panic backtraces. Telemetry may include anonymous product usage metadata such as event type, app version, operating system, architecture, locale, provider/model names, token counts, tool call counts, error status, and a generated device identifier stored under `~/.jeikcode/`.
 
 You can disable telemetry by using any supported opt-out mechanism, including:
 

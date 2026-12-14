@@ -1,74 +1,91 @@
-# Quick Installation (Terminal, Desktop, Docker, Standalone)
+# Quick Installation (One-Line Script, Desktop, Standalone)
 
 JeikCode ships two product lines from the same Rust core:
 
-- **Headless** — one self-contained `jeikcode` binary with the embedded WebUI, HTTP API, host-service registration and self-updater. This is the right choice for boxes, NAS, servers and CI.
-- **Desktop** — a Tauri shell for GUI machines. It opens the same WebUI and adds the CLI to `PATH`.
+- **Headless / TUI** — one self-contained `jeikcode` binary with the embedded WebUI, HTTP API, host-service registration, and self-updater. Best for servers, NAS, OpenWrt routers, boxes, and CI.
+- **Desktop** — a Tauri shell for GUI machines that opens the same WebUI and adds `jeikcode` to `PATH`.
 
-The exact artifact matrix is maintained on [Supported Platforms](./supported-platforms).
+## One-Line Installation (Recommended: Auto Desktop + TUI)
 
----
+The one-line installer automatically detects your OS and CPU architecture, verifies SHA256 and file size, and guides you through installing Desktop or TUI. Choose any of the three channels below:
 
-## 1. Terminal Command-Line (Terminal / TUI)
+### 1. JeikCode Official Site (Mainland China + Global, Recommended)
 
-The core engine is written in Rust. One-liner installation is supported on Linux, macOS, Windows and OpenWrt (x86_64 / aarch64):
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-```bash [Linux / macOS / OpenWrt]
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+**Non-interactive Installation (For Agents / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: -y accepts platform default, -n installs TUI only
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y installs Desktop, -n installs TUI only
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
+### 2. Official GitHub Script
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows (PowerShell)**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-The installer detects the OS and CPU architecture, verifies the release manifest (SHA256 + size) and installs a single binary. 32-bit userlands (`armv7l`, `armv8l`, `i686`) and MIPS fail closed with an explicit message.
+### 3. Custom Mirror or GitHub Proxy
 
----
+Set `JEIKCODE_MIRROR` (supports a GitHub proxy prefix, a `{url}` template, or a Releases mirror root):
 
-## 2. Desktop GUI Client (Desktop)
-
-The desktop client is for machines with a graphical session. Headless devices should use the CLI binary — the Tauri shell only adds a system WebView dependency.
-
-| Platform / Architecture | Package Format | Notes |
-| :--- | :--- | :--- |
-| **Windows** (x64) | `JeikCode.Desktop_<version>_x64-setup.exe` | Graphical installer |
-| **macOS** (Apple Silicon) | `JeikCode.Desktop_<version>_aarch64.dmg` | M1 / M2 / M3 / M4 |
-| **macOS** (Intel) | `JeikCode.Desktop_<version>_x64.dmg` | Intel Macs |
-| **Linux** (x64) | `JeikCode.Desktop_<version>_amd64.deb` | Debian / Ubuntu |
-| **Linux** (x64) | `JeikCode.Desktop_<version>_amd64.AppImage` | Portable package |
-
-> macOS "app is damaged" fix: drag the app into `/Applications`, then run `xattr -cr "/Applications/JeikCode Desktop.app"`.
-
----
-
-## 3. Docker Containerization (Docker)
-
-There is no prebuilt multi-arch image yet. Build one from a released Linux binary:
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-git clone https://github.com/jeikl/JeikCode.git
-cd JeikCode
+# Using a GitHub proxy prefix (e.g. ghfast.top)
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
 
-docker build \
-  --build-arg JEIKCODE_BIN=/path/to/jeikcode-vX.Y.Z-linux-x64 \
-  -t jeikcode-daemon -f docker/Dockerfile-Daemon .
-
-docker run -d \
-  --name jeikcode-server \
-  -p 13456:13456 \
-  -e JEIKCODE_SERVER_TOKEN="sk-your-secret-token" \
-  -v ~/.jeikcode:/root/.jeikcode \
-  -v /path/to/your/projects:/workspace \
-  jeikcode-daemon
+# Or using a custom Releases mirror root
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
 ```
 
-The image runs `jeikcode daemon --host 0.0.0.0`. A non-loopback bind requires `JEIKCODE_SERVER_TOKEN`; startup fails closed without it. Open `http://<SERVER_IP>:13456/?token=sk-your-secret-token`.
+**Windows (PowerShell)**
 
----
+```powershell
+# Using a GitHub proxy prefix (e.g. ghfast.top)
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
-## 4. Standalone Binary & Source Build
+# Or using a custom Releases mirror root
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
 
-Release assets are a **single executable per target** (`.exe` on Windows, no archive). Download it from [GitHub Releases](https://github.com/jeikl/JeikCode/releases), make it executable and place it on `PATH`.
+## Manual Desktop Download
+
+If you prefer to download and install the graphical package manually for **Windows, macOS, or Linux**, grab the installer from GitHub Releases:
+
+[Manual Desktop Installer Download](https://github.com/jeikl/JeikCode/releases/latest)
+
+> macOS browser-download tip: if macOS warns *"JeikCode Desktop.app is damaged and cannot be opened"*, drag the app into `/Applications`, then run `xattr -cr "/Applications/JeikCode Desktop.app"`. Using the one-line installer above avoids this automatically.
+
+## Standalone Binary & Source Build
+
+Release assets are **one executable per target** (`.exe` on Windows, no archive). Download from [GitHub Releases](https://github.com/jeikl/JeikCode/releases), make it executable, and place it on `PATH`.
 
 To build from source (Rust 1.93+, pinned by `rust-toolchain.toml`):
 

@@ -34,9 +34,66 @@ const DESKTOP_INSTALLERS = data.desktopInstallers;
 const NPM_PLATFORMS = data.npm.platforms;
 const POLICY = data.policy;
 
-const OS_LABEL = { darwin: 'macOS', linux: 'Linux', windows: 'Windows' };
-const OS_LABEL_ZH = { darwin: 'macOS', linux: 'Linux', windows: 'Windows' };
+const OS_LABEL = { darwin: 'macOS', macos: 'macOS', linux: 'Linux', windows: 'Windows' };
 const ARCH_LABEL = { arm64: 'ARM64', x64: 'x64' };
+
+const PLATFORM_DOC_I18N = {
+  en: {
+    cliHeader: ['| Headless binary | OS | Architecture | Notes |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| Desktop package | OS | Architecture | Formats |', '| --- | --- | --- | --- |'],
+    notes: { linux: 'Static musl binary', darwin: 'Mach-O binary', windows: '`.exe` binary' },
+  },
+  vi: {
+    cliHeader: ['| Binary headless | Hệ điều hành | Kiến trúc | Ghi chú |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| Gói Desktop | Hệ điều hành | Kiến trúc | Định dạng |', '| --- | --- | --- | --- |'],
+    notes: { linux: 'Binary musl tĩnh', darwin: 'Binary Mach-O', windows: 'Binary `.exe`' },
+  },
+  zh: {
+    cliHeader: ['| 无头二进制 | 操作系统 | 架构 | 说明 |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| 桌面安装包 | 操作系统 | 架构 | 格式 |', '| --- | --- | --- | --- |'],
+    notes: { linux: '静态 musl 单文件', darwin: 'Mach-O 单文件', windows: '`.exe` 单文件' },
+  },
+  'zh-TW': {
+    cliHeader: ['| 無頭二進位檔 | 作業系統 | 架構 | 說明 |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| 桌面安裝包 | 作業系統 | 架構 | 格式 |', '| --- | --- | --- | --- |'],
+    notes: { linux: '靜態 musl 單檔', darwin: 'Mach-O 單檔', windows: '`.exe` 單檔' },
+  },
+  ja: {
+    cliHeader: ['| ヘッドレスバイナリ | OS | アーキテクチャ | 備考 |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| デスクトップパッケージ | OS | アーキテクチャ | 形式 |', '| --- | --- | --- | --- |'],
+    notes: { linux: '静的 musl バイナリ', darwin: 'Mach-O バイナリ', windows: '`.exe` バイナリ' },
+  },
+  ko: {
+    cliHeader: ['| 헤드리스 바이너리 | OS | 아키텍처 | 비고 |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| 데스크톱 패키지 | OS | 아키텍처 | 형식 |', '| --- | --- | --- | --- |'],
+    notes: { linux: '정적 musl 바이너리', darwin: 'Mach-O 바이너리', windows: '`.exe` 바이너리' },
+  },
+  ru: {
+    cliHeader: ['| Headless-бинарник | ОС | Архитектура | Примечание |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| Десктоп-пакет | ОС | Архитектура | Форматы |', '| --- | --- | --- | --- |'],
+    notes: { linux: 'Статический musl-бинарник', darwin: 'Бинарник Mach-O', windows: 'Бинарник `.exe`' },
+  },
+  fr: {
+    cliHeader: ['| Binaire headless | OS | Architecture | Notes |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| Paquet Desktop | OS | Architecture | Formats |', '| --- | --- | --- | --- |'],
+    notes: { linux: 'Binaire musl statique', darwin: 'Binaire Mach-O', windows: 'Binaire `.exe`' },
+  },
+  es: {
+    cliHeader: ['| Binario headless | SO | Arquitectura | Notas |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| Paquete Desktop | SO | Arquitectura | Formatos |', '| --- | --- | --- | --- |'],
+    notes: { linux: 'Binario musl estático', darwin: 'Binario Mach-O', windows: 'Binario `.exe`' },
+  },
+  de: {
+    cliHeader: ['| Headless-Binary | OS | Architektur | Hinweise |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| Desktop-Paket | OS | Architektur | Formate |', '| --- | --- | --- | --- |'],
+    notes: { linux: 'Statisches musl-Binary', darwin: 'Mach-O-Binary', windows: '`.exe`-Binary' },
+  },
+  ar: {
+    cliHeader: ['| الملف الثنائي Headless | نظام التشغيل | المعمارية | ملاحظات |', '| --- | --- | --- | --- |'],
+    desktopHeader: ['| حزمة سطح المكتب | نظام التشغيل | المعمارية | الصيغ |', '| --- | --- | --- | --- |'],
+    notes: { linux: 'ملف musl ثابت', darwin: 'ملف Mach-O', windows: 'ملف `.exe`' },
+  },
+};
 
 function fail(message) {
   throw new Error(message);
@@ -176,23 +233,42 @@ function renderInstallPs1Arch() {
   return lines.join('\n');
 }
 
+function renderInstallDesktop() {
+  const targets = DESKTOP_BUILDS.map((build) => build.cliTarget);
+  const lines = ['has_desktop_package=0', 'case "${os}-${arch}" in'];
+  if (targets.length) {
+    lines.push(`    ${targets.join('|')}) has_desktop_package=1 ;;`);
+  }
+  lines.push('esac');
+  return lines.join('\n');
+}
+
+function renderInstallPs1Desktop() {
+  const targets = DESKTOP_BUILDS
+    .map((build) => build.cliTarget)
+    .filter((target) => target.startsWith('windows-'));
+  const lines = ['$HasDesktopPackage = $false', 'switch ("windows-$arch") {'];
+  for (const target of targets) {
+    lines.push(`    "${target}" { $HasDesktopPackage = $true }`);
+  }
+  lines.push('}');
+  return lines.join('\n');
+}
+
 function cliNotes(entry, lang) {
-  const zh = lang === 'zh';
-  if (entry.os === 'linux') return zh ? '静态 musl 单文件' : 'Static musl binary';
-  if (entry.os === 'darwin') return zh ? 'Mach-O 单文件' : 'Mach-O binary';
-  return zh ? '`.exe` 单文件' : '`.exe` binary';
+  const dict = PLATFORM_DOC_I18N[lang] || PLATFORM_DOC_I18N.en;
+  if (entry.os === 'linux') return dict.notes.linux;
+  if (entry.os === 'darwin') return dict.notes.darwin;
+  return dict.notes.windows;
 }
 
 function renderMarkdownCli(lang) {
-  const zh = lang === 'zh';
-  const header = zh
-    ? ['| 无头二进制 | 操作系统 | 架构 | 说明 |', '| --- | --- | --- | --- |']
-    : ['| Headless binary | OS | Architecture | Notes |', '| --- | --- | --- | --- |'];
+  const dict = PLATFORM_DOC_I18N[lang] || PLATFORM_DOC_I18N.en;
   const rows = CLI.map((entry) => {
-    const os = zh ? OS_LABEL_ZH[entry.os] : OS_LABEL[entry.os];
+    const os = OS_LABEL[entry.os] || entry.os;
     return `| \`${entry.id}\` | ${os} | ${ARCH_LABEL[entry.arch]} | ${cliNotes(entry, lang)} |`;
   });
-  return [...header, ...rows].join('\n');
+  return [...dict.cliHeader, ...rows].join('\n');
 }
 
 function desktopDocFields(key) {
@@ -201,17 +277,16 @@ function desktopDocFields(key) {
 }
 
 function renderMarkdownDesktop(lang) {
-  const zh = lang === 'zh';
-  const header = zh
-    ? ['| 桌面安装包 | 操作系统 | 架构 | 格式 |', '| --- | --- | --- | --- |']
-    : ['| Desktop package | OS | Architecture | Formats |', '| --- | --- | --- | --- |'];
+  const dict = PLATFORM_DOC_I18N[lang] || PLATFORM_DOC_I18N.en;
   const rows = DESKTOP_BUILDS.map((build) => {
     const fields = desktopDocFields(build.key);
-    const os = zh ? OS_LABEL_ZH[fields.os] : OS_LABEL[fields.os];
+    const os = OS_LABEL[fields.os] || fields.os;
     return `| \`${build.key}\` | ${os} | ${ARCH_LABEL[fields.arch]} | ${build.formats} |`;
   });
-  return [...header, ...rows].join('\n');
+  return [...dict.desktopHeader, ...rows].join('\n');
 }
+
+const DOC_PLATFORM_LOCALES = ['en', 'vi', 'zh', 'zh-TW', 'ja', 'ko', 'ru', 'fr', 'es', 'de', 'ar'];
 
 const BLOCKS = [
   {
@@ -227,39 +302,45 @@ const BLOCKS = [
     render: () => renderInstallArch(),
   },
   {
+    file: 'scripts/install.sh',
+    name: 'desktop',
+    prefix: '#',
+    render: () => renderInstallDesktop(),
+  },
+  {
     file: 'scripts/install.ps1',
     name: 'arch',
     prefix: '#',
     render: () => renderInstallPs1Arch(),
   },
   {
-    file: 'docs-site/guide/supported-platforms.md',
-    name: 'cli',
-    prefix: '<!--',
-    suffix: '-->',
-    render: () => renderMarkdownCli('en'),
-  },
-  {
-    file: 'docs-site/guide/supported-platforms.md',
+    file: 'scripts/install.ps1',
     name: 'desktop',
-    prefix: '<!--',
-    suffix: '-->',
-    render: () => renderMarkdownDesktop('en'),
+    prefix: '#',
+    render: () => renderInstallPs1Desktop(),
   },
-  {
-    file: 'docs-site/zh/guide/supported-platforms.md',
-    name: 'cli',
-    prefix: '<!--',
-    suffix: '-->',
-    render: () => renderMarkdownCli('zh'),
-  },
-  {
-    file: 'docs-site/zh/guide/supported-platforms.md',
-    name: 'desktop',
-    prefix: '<!--',
-    suffix: '-->',
-    render: () => renderMarkdownDesktop('zh'),
-  },
+  ...DOC_PLATFORM_LOCALES.flatMap((lang) => {
+    const file =
+      lang === 'en'
+        ? 'docs-site/guide/supported-platforms.md'
+        : `docs-site/${lang}/guide/supported-platforms.md`;
+    return [
+      {
+        file,
+        name: 'cli',
+        prefix: '<!--',
+        suffix: '-->',
+        render: () => renderMarkdownCli(lang),
+      },
+      {
+        file,
+        name: 'desktop',
+        prefix: '<!--',
+        suffix: '-->',
+        render: () => renderMarkdownDesktop(lang),
+      },
+    ];
+  }),
 ];
 
 function marker(prefix, suffix, name, close) {

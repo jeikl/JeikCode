@@ -22,6 +22,119 @@ export interface SubtaskItem {
   status: SubtaskStatus;
 }
 
+const TERMINAL_SUBTASK_STATUSES = new Set<SubtaskStatus>(['completed', 'failed']);
+
+function isTerminalSubtask(status: SubtaskStatus): boolean {
+  return TERMINAL_SUBTASK_STATUSES.has(status);
+}
+
+function hasDetailedActivity(activity: string): boolean {
+  return activity.length > 0
+    && activity !== 'waiting'
+    && activity !== 'running'
+    && activity !== 'completed'
+    && activity !== 'failed';
+}
+
+function sameSubtask(a: SubtaskItem, b: SubtaskItem): boolean {
+  return a.label === b.label
+    && a.description === b.description
+    && a.model === b.model
+    && a.activity === b.activity
+    && a.outputTokens === b.outputTokens
+    && a.status === b.status;
+}
+
+/**
+ * Merge one subtask without moving its lifecycle backwards.
+ *
+ * `pending -> running -> completed/failed` is monotonic. Replayed `queued`
+ * events and freshly seeded task arguments must never erase a running child's
+ * activity or tokens. A persisted `<task state="failed">` block is
+ * authoritative and may correct an already-terminal live row.
+ */
+function mergeSubtaskItem(
+  previous: SubtaskItem,
+  incoming: SubtaskItem,
+  authoritative = false,
+): SubtaskItem {
+  if (isTerminalSubtask(previous.status)) {
+    if (!authoritative || !isTerminalSubtask(incoming.status)) return previous;
+    const keepDetailedActivity = incoming.status === previous.status
+      && !hasDetailedActivity(incoming.activity)
+      && hasDetailedActivity(previous.activity);
+    const merged: SubtaskItem = {
+      label: previous.label,
+      description: incoming.description || previous.description,
+      model: incoming.model || previous.model,
+      activity: keepDetailedActivity
+        ? previous.activity
+        : incoming.activity || previous.activity || incoming.status,
+      outputTokens: Math.max(previous.outputTokens, incoming.outputTokens),
+      status: incoming.status,
+    };
+    return sameSubtask(previous, merged) ? previous : merged;
+  }
+
+  let status = previous.status;
+  if (isTerminalSubtask(incoming.status)) status = incoming.status;
+  else if (previous.status === 'pending' && incoming.status === 'running') status = 'running';
+
+  let activity: string;
+  if (status === 'completed') {
+    activity = 'completed';
+  } else if (status === 'failed') {
+    activity = hasDetailedActivity(incoming.activity) ? incoming.activity : 'failed';
+  } else if (status === 'running') {
+    activity = hasDetailedActivity(incoming.activity)
+      ? incoming.activity
+      : hasDetailedActivity(previous.activity)
+        ? previous.activity
+        : 'running';
+  } else {
+    activity = incoming.activity || previous.activity;
+  }
+
+  const merged: SubtaskItem = {
+    label: previous.label,
+    description: incoming.description || previous.description,
+    model: incoming.model || previous.model,
+    activity,
+    outputTokens: Math.max(previous.outputTokens, incoming.outputTokens),
+    status,
+  };
+  return sameSubtask(previous, merged) ? previous : merged;
+}
+
+/**
+ * Merge subtask panels by stable label, preserving existing order and any
+ * live-only rows. Missing rows are appended; existing rows can only advance.
+ */
+export function mergeSubtaskItems(
+  current: SubtaskItem[] | undefined,
+  incoming: SubtaskItem[] | undefined,
+  opts?: { authoritative?: boolean },
+): SubtaskItem[] | undefined {
+  if (!incoming) return current;
+  if (!current || current.length === 0) return incoming;
+
+  let result = current;
+  for (const next of incoming) {
+    const index = result.findIndex((item) => item.label === next.label);
+    if (index < 0) {
+      if (result === current) result = current.slice();
+      result.push(next);
+      continue;
+    }
+    const merged = mergeSubtaskItem(result[index]!, next, opts?.authoritative === true);
+    if (merged !== result[index]) {
+      if (result === current) result = current.slice();
+      result[index] = merged;
+    }
+  }
+  return result;
+}
+
 /** Seed the panel from `task` tool arguments (`{ tasks: [...] }`). */
 export function subtasksFromTaskArgs(argsJson: string): SubtaskItem[] | null {
   let value: unknown;
@@ -109,11 +222,6 @@ export function applySubtaskProgress(
   if (idx < 0) return items;
 
   const prev = items[idx]!;
-  if (prev.status === 'completed' || prev.status === 'failed') {
-    // Terminal states are sticky (TUI idempotency).
-    return items;
-  }
-
   let outputTokens = prev.outputTokens;
   for (const part of parts) {
     if (part.startsWith('tokens=')) {
@@ -122,22 +230,15 @@ export function applySubtaskProgress(
     }
   }
 
-  const next: SubtaskItem = {
-    ...prev,
-    status,
-    activity: activity && activity.length ? activity : prev.activity,
-    model: model && model.length ? model : prev.model,
+  const next = mergeSubtaskItem(prev, {
+    label,
+    description: prev.description,
+    model: model ?? '',
+    activity: activity ?? '',
     outputTokens,
-  };
-
-  if (
-    next.status === prev.status &&
-    next.activity === prev.activity &&
-    next.model === prev.model &&
-    next.outputTokens === prev.outputTokens
-  ) {
-    return items;
-  }
+    status,
+  });
+  if (next === prev) return items;
 
   const copy = items.slice();
   copy[idx] = next;
@@ -218,28 +319,17 @@ export function applySubtaskResultsFromOutput(
     if (idx < 0) continue;
 
     const prev = copy[idx]!;
-    const activity =
-      status === 'completed'
-        ? 'completed'
-        : status === 'failed'
-          ? 'failed'
-          : status === 'running'
-            ? 'running'
-            : prev.activity;
-    if (
-      prev.status === status &&
-      (model ? prev.model === model : true) &&
-      prev.activity === activity
-    ) {
-      continue;
-    }
-    if (copy === items) copy = items.slice();
-    copy[idx] = {
-      ...prev,
+    const merged = mergeSubtaskItem(prev, {
+      label: prev.label,
+      description: prev.description,
+      model,
+      activity: status === 'running' ? 'running' : status,
+      outputTokens: prev.outputTokens,
       status,
-      model: model || prev.model,
-      activity,
-    };
+    }, true);
+    if (merged === prev) continue;
+    if (copy === items) copy = items.slice();
+    copy[idx] = merged;
     changed = true;
   }
 

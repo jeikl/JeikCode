@@ -146,7 +146,7 @@ pub struct HostServiceSetupOptions<'a> {
 /// service for this platform. `Ok(true)` means the background service was
 /// installed and the foreground process should exit.
 pub fn prompt_host_service_setup(opts: &HostServiceSetupOptions<'_>) -> Result<bool> {
-    if !io::stdin().is_terminal() {
+    if !io::stdin().is_terminal() || jeikcode_updater::is_managed_service_process() {
         return Ok(false);
     }
 
@@ -748,6 +748,18 @@ fn render_windows_launcher(
     body
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn render_windows_vbs_launcher() -> String {
+    // 使用纯 ASCII 脚本并由 WScript.ScriptFullName 推导同目录同名 .cmd，避免任意 Unicode 路径受 Windows 代码页影响；
+    // 窗口参数 0 (SW_HIDE) 可在登录自启时彻底隐藏 cmd.exe 控制台窗口。
+    "cmdPath = Left(WScript.ScriptFullName, Len(WScript.ScriptFullName) - 4) & \".cmd\"\r\nCreateObject(\"WScript.Shell\").Run \"\"\"\" & cmdPath & \"\"\"\", 0, False\r\n".to_string()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_run_value(vbs_path: &Path) -> String {
+    format!("wscript.exe //B //Nologo \"{}\"", vbs_path.display())
+}
+
 #[cfg(target_os = "windows")]
 fn windows_service_dir() -> std::path::PathBuf {
     jeikcode_config::Config::config_dir().join("services")
@@ -762,42 +774,24 @@ fn parse_run_key_entry(line: &str) -> Option<(String, Option<std::path::PathBuf>
     if name.is_empty() || !name.to_ascii_lowercase().starts_with("jeikcode-") {
         return None;
     }
-    let raw_cmd = right.trim().trim_matches('"').trim();
+    let raw = right.trim();
+    let extracted = if let Some(end) = raw.rfind('"') {
+        raw[..end]
+            .rfind('"')
+            .map(|start| raw[start + 1..end].trim())
+    } else {
+        None
+    };
+    let raw_cmd = extracted
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| raw.trim_matches('"').trim());
     let path = (!raw_cmd.is_empty()).then(|| std::path::PathBuf::from(raw_cmd));
     Some((name.to_string(), path))
 }
 
-/// Logon autostart that actually runs for a normal user.
-///
-/// `schtasks /SC ONLOGON` without `/RU` + `/IT`, and with the whole command
-/// stuffed into `/TR` (261-character limit), creates a task that never starts.
-/// A short `.cmd` plus `HKCU\...\Run` starts the same binary at the next logon
-/// without an admin password. Any old schtasks entry of the same name is removed
-/// so two copies do not fight over the port.
 #[cfg(target_os = "windows")]
-fn install_windows_logon(
-    task_name: &str,
-    opts: &HostServiceSetupOptions<'_>,
-) -> Result<std::path::PathBuf> {
-    let dir = windows_service_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let cmd_path = dir.join(format!("{task_name}.cmd"));
-    let executable = crate::systemd::resolve_service_exe();
-    let body = render_windows_launcher(
-        &executable,
-        opts.workdir,
-        &serve_args(opts),
-        Some(task_name),
-    );
-    std::fs::write(&cmd_path, body).with_context(|| format!("writing {}", cmd_path.display()))?;
-
-    // Drop a previous Task Scheduler entry. It did not start on logon, and
-    // leaving it would race the Run key for the same port.
-    let _ = std::process::Command::new("schtasks")
-        .args(["/Delete", "/TN", task_name, "/F"])
-        .output();
-
-    let quoted = format!("\"{}\"", cmd_path.display());
+fn write_windows_run_entry(task_name: &str, vbs_path: &Path) -> Result<()> {
+    let run_value = windows_run_value(vbs_path);
     let add = std::process::Command::new("reg")
         .args([
             "add",
@@ -807,7 +801,7 @@ fn install_windows_logon(
             "/t",
             "REG_SZ",
             "/d",
-            &quoted,
+            &run_value,
             "/f",
         ])
         .output()
@@ -824,12 +818,96 @@ fn install_windows_logon(
                 .unwrap_or(stderr.trim())
         );
     }
+    Ok(())
+}
 
-    let script = cmd_path.display().to_string();
-    std::process::Command::new("cmd.exe")
-        .args(["/c", "start", "/min", "JeikCode", &script])
-        .spawn()
-        .context("starting the logon service now")?;
+/// 若历史版本的登录自启注册表项仍直接指向 `.cmd`（会在登录时弹出 cmd 黑窗），
+/// 自动补生成同名 `.vbs` 并切换为 `wscript.exe //B //Nologo "<vbs>"` 静默启动。
+#[cfg(target_os = "windows")]
+pub fn ensure_windows_hidden_run_entry(task_name: &str) {
+    let query = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            task_name,
+        ])
+        .output();
+    let Ok(out) = query else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Some((_, Some(current_path))) = stdout.lines().find_map(parse_run_key_entry) else {
+        return;
+    };
+    if current_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vbs"))
+    {
+        return;
+    }
+    let cmd_path = if current_path.is_file() {
+        current_path
+    } else {
+        windows_service_dir().join(format!("{task_name}.cmd"))
+    };
+    if !cmd_path.is_file() {
+        return;
+    }
+    let vbs_path = cmd_path.with_extension("vbs");
+    if std::fs::write(&vbs_path, render_windows_vbs_launcher()).is_ok() {
+        let _ = write_windows_run_entry(task_name, &vbs_path);
+    }
+}
+
+/// Logon autostart that actually runs for a normal user without popping up a console window.
+///
+/// `schtasks /SC ONLOGON` without `/RU` + `/IT`, and with the whole command
+/// stuffed into `/TR` (261-character limit), creates a task that never starts.
+/// Keeping `.cmd` as the canonical command launcher (for `jeikcode-updater`)
+/// while pointing `HKCU\...\Run` at `wscript.exe //B //Nologo "<task>.vbs"`
+/// starts the service hidden (`SW_HIDE`) at logon with zero `cmd` popup.
+#[cfg(target_os = "windows")]
+fn install_windows_logon(
+    task_name: &str,
+    opts: &HostServiceSetupOptions<'_>,
+) -> Result<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let dir = windows_service_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let cmd_path = dir.join(format!("{task_name}.cmd"));
+    let vbs_path = dir.join(format!("{task_name}.vbs"));
+    let executable = crate::systemd::resolve_service_exe();
+    let args = serve_args(opts);
+    let body = render_windows_launcher(&executable, opts.workdir, &args, Some(task_name));
+    std::fs::write(&cmd_path, body).with_context(|| format!("writing {}", cmd_path.display()))?;
+    std::fs::write(&vbs_path, render_windows_vbs_launcher())
+        .with_context(|| format!("writing {}", vbs_path.display()))?;
+
+    // Drop a previous Task Scheduler entry. It did not start on logon, and
+    // leaving it would race the Run key for the same port.
+    let _ = std::process::Command::new("schtasks")
+        .args(["/Delete", "/TN", task_name, "/F"])
+        .output();
+
+    write_windows_run_entry(task_name, &vbs_path)?;
+
+    let mut cmd = std::process::Command::new(&executable);
+    cmd.args(&args)
+        .current_dir(opts.workdir)
+        .env(jeikcode_updater::HOST_SERVICE_ENV, task_name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    cmd.spawn().context("starting the logon service now")?;
     Ok(cmd_path)
 }
 
@@ -1070,10 +1148,18 @@ fn uninstall_run_key(task_name: &str) -> Result<()> {
             stderr.trim()
         );
     }
-    let cmd_path =
+    let reg_path =
         reg_cmd_path.unwrap_or_else(|| windows_service_dir().join(format!("{task_name}.cmd")));
-    if cmd_path.exists() {
-        let _ = std::fs::remove_file(&cmd_path);
+    for candidate in [
+        reg_path.clone(),
+        reg_path.with_extension("cmd"),
+        reg_path.with_extension("vbs"),
+        windows_service_dir().join(format!("{task_name}.cmd")),
+        windows_service_dir().join(format!("{task_name}.vbs")),
+    ] {
+        if candidate.exists() {
+            let _ = std::fs::remove_file(&candidate);
+        }
     }
     let _ = std::process::Command::new("schtasks")
         .args(["/Delete", "/TN", task_name, "/F"])
@@ -1254,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_run_key_entry_extracts_name_and_cmd_path() {
+    fn parse_run_key_entry_extracts_name_and_cmd_or_vbs_path() {
         let line = r#"    JeikCode-4096    REG_SZ    "C:\Users\Alice Smith\.jeikcode\services\JeikCode-4096.cmd""#;
         let (name, path) = parse_run_key_entry(line).unwrap();
         assert_eq!(name, "JeikCode-4096");
@@ -1264,7 +1350,32 @@ mod tests {
                 r"C:\Users\Alice Smith\.jeikcode\services\JeikCode-4096.cmd"
             ))
         );
+
+        let vbs_line = r#"    JeikCode-4096    REG_SZ    wscript.exe //B //Nologo "C:\Users\Alice Smith\.jeikcode\services\JeikCode-4096.vbs""#;
+        let (vbs_name, vbs_path) = parse_run_key_entry(vbs_line).unwrap();
+        assert_eq!(vbs_name, "JeikCode-4096");
+        assert_eq!(
+            vbs_path.as_deref(),
+            Some(Path::new(
+                r"C:\Users\Alice Smith\.jeikcode\services\JeikCode-4096.vbs"
+            ))
+        );
+
         assert!(parse_run_key_entry("    OneDrive    REG_SZ    C:\\OneDrive.exe").is_none());
+    }
+
+    #[test]
+    fn windows_vbs_launcher_uses_hidden_window_and_ascii_script() {
+        let vbs = render_windows_vbs_launcher();
+        assert!(vbs.is_ascii());
+        assert!(vbs.contains("WScript.ScriptFullName"));
+        assert!(vbs.contains("\", 0, False"));
+        assert_eq!(
+            windows_run_value(Path::new(
+                r"C:\Users\Alice\.jeikcode\services\JeikCode-4096.vbs"
+            )),
+            r#"wscript.exe //B //Nologo "C:\Users\Alice\.jeikcode\services\JeikCode-4096.vbs""#
+        );
     }
 
     #[test]

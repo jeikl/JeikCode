@@ -2,7 +2,11 @@
 
 import type { Lang } from './i18n';
 import { stripExtendedPathPrefix } from './lib/displayPath.ts';
-import type { PermissionDecisionResult } from './lib/pendingPermission.ts';
+import {
+  UserInputRetiredError,
+  type PermissionDecisionResult,
+  type UserInputSubmitResult,
+} from './lib/pendingPermission.ts';
 import type { ServerChatRuntime } from './lib/serverRuntime.ts';
 import { observeServerTime } from './lib/serverClock.ts';
 import { normalizeSessionTodoSnapshot } from './lib/todoWire.ts';
@@ -442,8 +446,7 @@ function getCacheTtlMs(input: RequestInfo | URL): number {
   if (path === '/config') return 10_000;
   if (path === '/capabilities' || path === '/mcp/status') return 5_000;
   if (path === '/runtime/sessions') return 3_000;
-  // /chat/runtime 与 /chat/active 是停/走权威判定接口，绝不能返回陈旧缓存（仍由 inFlightGets 合并同帧并发请求）。
-  if (path === '/chat/queue') return 1_000;
+  // /chat/runtime、/chat/active、/chat/queue 是权威状态接口，绝不能返回陈旧缓存（仍由 inFlightGets 合并同帧并发请求）。
   if (/^\/projects\/[^/]+\/sessions$/.test(path)) return 10_000;
   return 0;
 }
@@ -453,6 +456,7 @@ const CONFIG_MUTATION_PREFIXES = [
   '/providers',
   '/provider-accounts',
   '/config',
+  '/api/config',
   '/live/provider',
   '/live/reasoning_effort',
 ];
@@ -518,6 +522,9 @@ export function resolveAutoTimeoutMs(input: RequestInfo | URL): number {
     path.startsWith('/api/git/')
   ) {
     return 0;
+  }
+  if (path.startsWith('/api/update/')) {
+    return 30_000;
   }
   return DEFAULT_API_TIMEOUT_MS;
 }
@@ -764,7 +771,10 @@ export type SSEEvent =
       applied_at: number;
     }
   | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number }
-  | { type: 'tokens'; prompt: number; completion: number; total: number; cached?: number; cached_estimated?: boolean; reasoning?: number }
+  | { type: 'model_request_started'; request_id: number }
+  | { type: 'model_first_token'; request_id: number; message_id: string; ttft_ms: number }
+  | { type: 'model_perf_update'; request_id: number; message_id: string; ttft_ms: number; tps: number }
+  | { type: 'tokens'; prompt: number; completion: number; total: number; cached?: number; cached_estimated?: boolean; reasoning?: number; request_id?: number; message_id?: string; ttft_ms?: number; output_tps?: number }
   | { type: 'permission_request'; session_id: string; approval_id: string; tool_name: string; reason: string; call_id: string; arguments: unknown }
   | UserInputRequestEvent
   | { type: 'user_input_resolved'; request_id: number }
@@ -779,11 +789,15 @@ export type SSEEvent =
       message_id?: string;
       operation_id?: string;
       explained_by_event_id?: string;
+      /** Full agent-loop wall-clock duration from the authoritative terminal. */
+      elapsed_ms?: number;
+      server_ts?: number;
     }
   | { type: 'stopped'; session_id?: string; operation_id?: string }
   | { type: 'error'; message: string; message_id?: string; operation_id?: string; event_id?: string }
   /** 连上来的第一帧权威运行状态：不靠 replay/轮询收尾。 */
-  | { type: 'state'; running: boolean; stop_reason?: string; message?: string }
+  | { type: 'state'; running: boolean; stop_reason?: string; message?: string; server_ts?: number }
+  | { type: 'resync'; session_id?: string; skipped?: number }
   | { type: 'warning'; message: string; message_id?: string; /** Live path: committed compaction's post-context tokens. */ tokens_after?: number }
   /** Committed compaction: update the context meter immediately (no usage follows). */
   | { type: 'context_compacted'; session_id?: string; tokens: number }
@@ -846,6 +860,10 @@ export interface ModelInfo {
   reasoning_effort: string | null;
   /** Available reasoning effort levels for this model. */
   reasoning_levels?: string[];
+  /** Whether this is a reasoning model. */
+  reasoning_model?: boolean | null;
+  /** Model-level thinking history policy. */
+  reasoning_history?: 'include' | 'exclude' | null;
   context_window?: number;
   /** Configured thinking budget in tokens, if any. */
   thinking_budget?: number | null;
@@ -855,6 +873,68 @@ export interface ModelInfo {
   last_used_at?: number | null;
   /** Added/created timestamp (ms epoch), if recorded. */
   created_at?: number | null;
+}
+
+export interface SessionRequestParams {
+  model: string;
+  context_window: number;
+  reasoning_history: 'include' | 'exclude';
+  context_window_source: 'session' | 'model';
+  reasoning_history_source: 'session' | 'model';
+}
+
+export async function getSessionRequestParams(
+  sessionId: string,
+  provider?: string,
+): Promise<SessionRequestParams | Record<string, SessionRequestParams>> {
+  const query = new URLSearchParams({ session_id: sessionId });
+  if (provider) query.set('provider', provider);
+  const response = await apiFetch(`/live/session_request_params?${query.toString()}`, {
+    headers: authHeaders(),
+  });
+  if (!response.ok) throw new Error(`get session request params failed: ${response.status}`);
+  const body = await response.json() as {
+    ok?: boolean;
+    request_params: SessionRequestParams | Record<string, SessionRequestParams>;
+    error?: string;
+  };
+  if (body.ok === false) throw new Error(body.error ?? 'get session request params failed');
+  return body.request_params;
+}
+
+export interface SessionRequestParamsPatch {
+  context_window?: number;
+  reasoning_history?: 'include' | 'exclude';
+  clear_context_window?: boolean;
+  clear_reasoning_history?: boolean;
+}
+
+export interface SessionRequestParamSeed {
+  context_window?: number;
+  reasoning_history?: 'include' | 'exclude';
+}
+
+export async function patchSessionRequestParams(
+  sessionId: string,
+  provider: string,
+  patch: SessionRequestParamsPatch,
+): Promise<{ request_params: SessionRequestParams; queued?: boolean; deferred?: boolean }> {
+  const response = await apiFetch('/live/session_request_params', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ session_id: sessionId, provider, ...patch }),
+  });
+  const body = await response.json() as {
+    ok?: boolean;
+    request_params: SessionRequestParams;
+    queued?: boolean;
+    deferred?: boolean;
+    error?: string;
+  };
+  if (!response.ok || body.ok === false) {
+    throw new Error(body.error ?? `patch session request params failed: ${response.status}`);
+  }
+  return body;
 }
 
 export async function getModels(): Promise<ModelInfo[]> {
@@ -887,7 +967,10 @@ export interface SessionMutationEvent {
   ts?: number;
 }
 
+export interface ContextReference { project_hash: string; session_id?: string }
+
 export interface StreamChatBody {
+  context_references?: ContextReference[];
   message: string;
   session_id?: string;
   request_id?: string;
@@ -895,6 +978,7 @@ export interface StreamChatBody {
   provider?: string;
   images?: ImageData[];
   approval_mode?: ApprovalMode;
+  session_request_params?: Record<string, SessionRequestParamSeed>;
 }
 
 export interface PromptAck {
@@ -993,6 +1077,8 @@ export async function admitChatSteer(
   clientInputId?: string,
   createdAt?: number,
   approvalMode?: ApprovalMode,
+  contextReferences?: ContextReference[],
+  referenceLabels?: (ContextReference & { label: string })[],
 ): Promise<void> {
   await postChatSteerEndpoint(
     '/chat/steer/admit',
@@ -1002,6 +1088,8 @@ export async function admitChatSteer(
     clientInputId,
     createdAt,
     approvalMode,
+    contextReferences,
+    referenceLabels,
   );
 }
 
@@ -1013,6 +1101,8 @@ export async function postChatSteer(
   clientInputId?: string,
   createdAt?: number,
   approvalMode?: ApprovalMode,
+  contextReferences?: ContextReference[],
+  referenceLabels?: (ContextReference & { label: string })[],
 ): Promise<void> {
   await postChatSteerEndpoint(
     '/chat/steer',
@@ -1022,6 +1112,8 @@ export async function postChatSteer(
     clientInputId,
     createdAt,
     approvalMode,
+    contextReferences,
+    referenceLabels,
   );
 }
 
@@ -1033,6 +1125,8 @@ async function postChatSteerEndpoint(
   clientInputId?: string,
   createdAt?: number,
   approvalMode?: ApprovalMode,
+  contextReferences?: ContextReference[],
+  referenceLabels?: (ContextReference & { label: string })[],
 ): Promise<void> {
   const resp = await apiFetch(path, {
     method: 'POST',
@@ -1041,6 +1135,12 @@ async function postChatSteerEndpoint(
       session_id: sessionId,
       message,
       ...(images && images.length ? { images } : {}),
+      ...(contextReferences && contextReferences.length
+        ? { context_references: contextReferences }
+        : {}),
+      ...(referenceLabels && referenceLabels.length
+        ? { reference_labels: referenceLabels }
+        : {}),
       ...(clientInputId ? { client_input_id: clientInputId } : {}),
       ...(createdAt ? { created_at: createdAt } : {}),
       ...(approvalMode ? { approval_mode: approvalMode } : {}),
@@ -1153,6 +1253,8 @@ export interface QueuedMessageApiItem {
    *  prompt id. Minted when the card is created; absent on legacy cards. */
   client_input_id?: string;
   text: string;
+  context_references?: ContextReference[];
+  reference_labels?: (ContextReference & { label: string })[];
   images?: ImageData[];
   kind: 'queue' | 'steering' | 'steer';
   approval_mode?: ApprovalMode;
@@ -1358,7 +1460,9 @@ export async function getChatRuntime(sessionId: string): Promise<ServerChatRunti
     { headers: authHeaders() },
   );
   if (!resp.ok) throw new Error(`chat runtime failed: ${resp.status}`);
-  return (await resp.json()) as ServerChatRuntime;
+  const data = (await resp.json()) as ServerChatRuntime;
+  observeServerTime(data.server_ts);
+  return data;
 }
 
 /** Unanswered interactive prompts for an active turn (Build / AcceptEdits / Plan).
@@ -1507,9 +1611,14 @@ export async function watchChatSession(
       const decoder = new TextDecoder();
       let buffer = '';
       let terminalSeen = false;
+      let resyncRequested = false;
 
       const emit = (event: SSEEvent & SeqTaggedFrame) => {
         observeServerTime(event.server_ts);
+        if (event.type === 'resync') {
+          resyncRequested = true;
+          return;
+        }
         if (event.type === 'done' || event.type === 'stopped' || event.type === 'error') {
           terminalSeen = true;
         }
@@ -1557,6 +1666,9 @@ export async function watchChatSession(
       }
       if (hiddenPaused) {
         continue;
+      }
+      if (resyncRequested && !terminalSeen) {
+        throw new Error('watch_resync');
       }
       if (!terminalSeen) {
         onEvent({
@@ -1780,6 +1892,8 @@ export interface SessionMeta {
   thinking_budget?: number | null;
   origin?: 'manual' | 'scheduled' | 'protocol' | string;
   is_scheduled?: boolean;
+  /** First user request timestamp (ms or unix sec), falls back to `created_at` when absent. */
+  first_request_at?: number;
 }
 
 export interface SessionMetaWithProject extends SessionMeta {
@@ -1839,6 +1953,7 @@ export interface SessionMessage {
   synthetic?: boolean;
   internal_origin?: string;
   internalOrigin?: string;
+  is_steer?: boolean;
   tool_calls?: ToolCallInfo[];
   tool_result?: ToolResultInfo;
   artifacts?: unknown;
@@ -1850,6 +1965,8 @@ export interface SessionMessage {
   /** Whole user-turn wall-clock duration in ms (user send → final answer).
    *  Survives refresh / session switch. Not a single LLM round. */
   elapsed_ms?: number;
+  /** True when `elapsed_ms` came from persisted server TurnStat (already pause-adjusted). */
+  elapsed_authoritative?: boolean;
   /** Display-only `Switch to <model>` marker for this assistant round. */
   switch_to?: string;
   /** v5 结构化显示通知元数据（事件 id / 因果锚点 / 状态与修订号）。 */
@@ -1932,6 +2049,8 @@ export interface SessionTokenUsage {
   cached: number;
   cached_estimated?: boolean;
   ctx_window?: number;
+  ttft_ms?: number;
+  output_tps?: number;
 }
 
 // NOTE: `/sessions` caps at the 50 most-recent sessions ACROSS ALL projects.
@@ -1983,16 +2102,76 @@ export async function postSessionSeen(sessionId: string): Promise<void> {
   if (!resp.ok) throw new Error(`mark session seen failed: ${resp.status}`);
 }
 
+import type { SearchContentMatch, SearchContentPartKind } from './lib/canvasSearch';
+export type { SearchContentMatch, SearchContentPartKind };
+
+export interface SessionSearchHit extends SessionMetaWithProject {
+  title_match?: boolean;
+  match_count?: number;
+  matches?: SearchContentMatch[];
+}
+
 // Cross-project session search by name, UNCAPPED. Backs the search modal so it
 // can find a session in ANY project (the sidebar list itself is per-project).
-export async function searchSessions(q: string): Promise<SessionMetaWithProject[]> {
+export async function searchSessions(
+  q: string,
+  signal?: AbortSignal,
+): Promise<SessionMetaWithProject[]> {
   const resp = await apiFetch(`/sessions/search?q=${encodeURIComponent(q)}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) throw new Error(`search sessions failed: ${resp.status}`);
   const data: unknown = await resp.json();
   if (!Array.isArray(data)) throw new Error('search sessions returned an invalid payload');
   return (data as SessionMetaWithProject[]).map(normalizeSessionRow);
+}
+
+export interface SearchSessionsFilterParams {
+  status?: 'running' | 'idle';
+  timeField?: 'first_request' | 'last_active';
+  startAtMs?: number;
+  endAtMs?: number;
+}
+
+/**
+ * 跨全部项目穿透搜索（同时覆盖会话标题与对话内所有部件：提问/正文/思考/工具/子任务）。
+ * 若对端为尚未升级的旧 daemon（忽略 include_content），自动兼容回落为仅标题结果。
+ */
+export async function searchSessionsDeep(
+  q: string,
+  filters?: SearchSessionsFilterParams,
+  signal?: AbortSignal,
+): Promise<SessionSearchHit[]> {
+  const params = new URLSearchParams({
+    q,
+    include_content: '1',
+  });
+  if (filters?.status === 'running' || filters?.status === 'idle') {
+    params.set('status', filters.status);
+  }
+  if (filters?.timeField === 'first_request' || filters?.timeField === 'last_active') {
+    params.set('time_field', filters.timeField);
+  }
+  if (typeof filters?.startAtMs === 'number' && Number.isFinite(filters.startAtMs)) {
+    params.set('start_at', String(Math.trunc(filters.startAtMs)));
+  }
+  if (typeof filters?.endAtMs === 'number' && Number.isFinite(filters.endAtMs)) {
+    params.set('end_at', String(Math.trunc(filters.endAtMs)));
+  }
+  const resp = await apiFetch(`/sessions/search?${params.toString()}`, {
+    headers: authHeaders(),
+    signal,
+  });
+  if (!resp.ok) throw new Error(`search sessions deep failed: ${resp.status}`);
+  const data: unknown = await resp.json();
+  if (!Array.isArray(data)) throw new Error('search sessions deep returned an invalid payload');
+  return (data as SessionSearchHit[]).map((row) => ({
+    ...normalizeSessionRow(row),
+    title_match: typeof row.title_match === 'boolean' ? row.title_match : undefined,
+    match_count: typeof row.match_count === 'number' ? row.match_count : 0,
+    matches: Array.isArray(row.matches) ? row.matches : [],
+  }));
 }
 
 // Resolve a (short) session id to its full record across all projects, UNCAPPED.
@@ -2448,9 +2627,14 @@ export interface DesktopSettings {
   agent_mode_policy?: 'memory' | 'global';
   agent_global_mode?: ApprovalMode;
   process_display_mode?: ProcessDisplayMode;
+  theme?: 'light' | 'dark' | 'system';
+  esc_undo_enabled?: boolean;
+  chat_modified_file_action?: 'preview' | 'diff';
+  header_fold_enabled?: boolean;
   github_coauthor?: boolean;
   runtime_model_switch?: boolean;
   autostart?: boolean;
+  autostart_error?: string;
   hide_taskbar_icon?: boolean;
   /** Host platform exposes a taskbar that can be hidden (Windows/Linux). */
   hide_taskbar_icon_supported?: boolean;
@@ -2467,6 +2651,10 @@ export async function getDesktopSettings(): Promise<DesktopSettings> {
       agent_mode_policy: 'memory',
       agent_global_mode: 'build',
       process_display_mode: 'key_details',
+      theme: 'system',
+      esc_undo_enabled: true,
+      chat_modified_file_action: 'preview',
+      header_fold_enabled: false,
       github_coauthor: true,
       runtime_model_switch: false,
       autostart: false,
@@ -2496,6 +2684,143 @@ export async function postDesktopSettings(settings: DesktopSettingsUpdate): Prom
   }
 }
 
+import {
+  DEFAULT_MAX_HISTORY_IMAGE_MB,
+  DEFAULT_MAX_HISTORY_IMAGES,
+  DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+  normalizeImageCleanScope,
+  normalizeImageCompressionMode,
+  normalizeMaxHistoryImageMb,
+  normalizeMaxHistoryImages,
+  normalizeMaxSingleRequestImages,
+  normalizePrecompactLeadTokens,
+  type ImageCleanScope,
+  type ImageCompressionMode,
+} from './lib/contextCompaction.ts';
+
+export type CompactionStrategyMode = 'precompute' | 'legacy';
+export type { ImageCleanScope, ImageCompressionMode };
+
+export interface ContextCompactionSettings {
+  /** 压缩策略：预压缩（内置智能折叠协同、热缓存保护、持久化、巨型单轮切分与静默后台）或传统（自然对话同步压缩）。 */
+  compaction_strategy: CompactionStrategyMode;
+  /** 标准压缩水位（0.50 ~ 0.95，支持 80% / 88% / 92% 与自定义百分比）。 */
+  compact_threshold: number;
+  /** 预压缩提前量（单位 Token；`0` 表示自动按模型窗口动态调整且封顶 48K，非 0 可自定义 5K ~ 200K）。 */
+  precompact_lead_tokens: number;
+  /** 预压缩期间的最大压缩水位（不小于标准压缩水位，上限 0.99，默认 0.95）。 */
+  precompact_max_threshold: number;
+  /** 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，0 ~ 180，默认 10）。 */
+  precompact_max_wait_secs: number;
+  /** 新鲜会话保底比例（0.00 ~ 0.50，默认 0.25；最新完整轮次无条件保留，不足则往前取至首个累计比例 >= 设定值的轮次）。 */
+  fresh_keep_ratio: number;
+  /** 历史清理范围：仅工具图（`synthetic_only`）或同时清理工具图与历史用户图（`all`，首轮需求图始终保留）。 */
+  image_clean_scope: ImageCleanScope;
+  /** 单次请求最大图片张数（单条输入或单次发送请求最多携带的图片数量，默认 10，范围 1 ~ 100）。 */
+  max_single_request_images: number;
+  /** 历史最大图片张数（发给模型的整段历史最多累计的图片张数，`0` 表示不限，默认 0，范围 1 ~ 500）。 */
+  max_history_images: number;
+  /** 历史累积图片内存上限（MB，`0` 表示不限，默认 32，范围 1 ~ 512）。 */
+  max_history_image_mb: number;
+  /** 图片压缩模式：自研按比例高质压缩（`auto`）或原始不压缩（`none`）。 */
+  image_compression_mode: ImageCompressionMode;
+}
+
+export type ContextCompactionSettingsUpdate = Partial<ContextCompactionSettings>;
+
+export const DEFAULT_CONTEXT_COMPACTION_SETTINGS: ContextCompactionSettings = {
+  compaction_strategy: 'precompute',
+  compact_threshold: 0.88,
+  precompact_lead_tokens: 0,
+  precompact_max_threshold: 0.95,
+  precompact_max_wait_secs: 10,
+  fresh_keep_ratio: 0.25,
+  image_clean_scope: 'synthetic_only',
+  max_single_request_images: DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+  max_history_images: DEFAULT_MAX_HISTORY_IMAGES,
+  max_history_image_mb: DEFAULT_MAX_HISTORY_IMAGE_MB,
+  image_compression_mode: 'auto',
+};
+
+function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSettings {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const compactThreshold =
+    typeof obj.compact_threshold === 'number' && Number.isFinite(obj.compact_threshold)
+      ? Math.min(0.95, Math.max(0.5, Number(obj.compact_threshold.toFixed(2))))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.compact_threshold;
+  const precompactLeadTokens = normalizePrecompactLeadTokens(
+    obj.precompact_lead_tokens,
+    DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_lead_tokens,
+  );
+  const rawMaxThreshold =
+    typeof obj.precompact_max_threshold === 'number' && Number.isFinite(obj.precompact_max_threshold)
+      ? Number(obj.precompact_max_threshold.toFixed(2))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_threshold;
+  const precompactMaxThreshold = Math.min(0.99, Math.max(compactThreshold, rawMaxThreshold));
+  const precompactMaxWaitSecs =
+    typeof obj.precompact_max_wait_secs === 'number' && Number.isFinite(obj.precompact_max_wait_secs)
+      ? Math.min(180, Math.max(0, Math.round(obj.precompact_max_wait_secs)))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_wait_secs;
+  const maxFreshRatio = Math.min(0.5, Number(Math.max(0.1, compactThreshold - 0.1).toFixed(2)));
+  const freshKeepRatio =
+    typeof obj.fresh_keep_ratio === 'number' && Number.isFinite(obj.fresh_keep_ratio)
+      ? Math.min(maxFreshRatio, Math.max(0, Number(obj.fresh_keep_ratio.toFixed(2))))
+      : DEFAULT_CONTEXT_COMPACTION_SETTINGS.fresh_keep_ratio;
+  return {
+    compaction_strategy:
+      obj.compaction_strategy === 'legacy' || obj.compaction_strategy === 'precompute'
+        ? obj.compaction_strategy
+        : DEFAULT_CONTEXT_COMPACTION_SETTINGS.compaction_strategy,
+    compact_threshold: compactThreshold,
+    precompact_lead_tokens: precompactLeadTokens,
+    precompact_max_threshold: precompactMaxThreshold,
+    precompact_max_wait_secs: precompactMaxWaitSecs,
+    fresh_keep_ratio: freshKeepRatio,
+    image_clean_scope: normalizeImageCleanScope(
+      obj.image_clean_scope,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.image_clean_scope,
+    ),
+    max_single_request_images: normalizeMaxSingleRequestImages(
+      obj.max_single_request_images,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.max_single_request_images,
+    ),
+    max_history_images: normalizeMaxHistoryImages(
+      obj.max_history_images,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.max_history_images,
+    ),
+    max_history_image_mb: normalizeMaxHistoryImageMb(
+      obj.max_history_image_mb,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.max_history_image_mb,
+    ),
+    image_compression_mode: normalizeImageCompressionMode(
+      obj.image_compression_mode,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.image_compression_mode,
+    ),
+  };
+}
+
+export async function getContextCompactionSettings(): Promise<ContextCompactionSettings> {
+  const resp = await apiFetch('/api/system/context-settings', { headers: authHeaders() });
+  if (!resp.ok) {
+    return { ...DEFAULT_CONTEXT_COMPACTION_SETTINGS };
+  }
+  return normalizeContextCompactionSettings(await resp.json());
+}
+
+export async function postContextCompactionSettings(
+  settings: ContextCompactionSettingsUpdate,
+): Promise<ContextCompactionSettings> {
+  const resp = await apiFetch('/api/system/context-settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(settings),
+  });
+  if (!resp.ok) throw new Error('failed to save context compaction settings');
+  invalidateBootstrapCache();
+  const body = (await resp.json()) as { settings?: ContextCompactionSettings };
+  return normalizeContextCompactionSettings(body?.settings ?? settings);
+}
+
 /** Trigger a hot-reload of config from disk (POST /config/reload). */
 export async function postConfigReload(): Promise<void> {
   const resp = await apiFetch('/config/reload', {
@@ -2503,6 +2828,45 @@ export async function postConfigReload(): Promise<void> {
     headers: authHeaders(),
   });
   if (!resp.ok) throw new Error(`config reload failed: ${resp.status}`);
+}
+
+export type NetworkSecurityMode = 'strict' | 'local' | 'custom';
+
+export interface NetworkPolicyConfig {
+  mode: NetworkSecurityMode;
+  allow_loopback: boolean;
+  allow_private: boolean;
+  allow_link_local: boolean;
+  allow_cgnat: boolean;
+}
+
+export interface NetworkSecurityConfig {
+  web_fetch: NetworkPolicyConfig;
+  upstream_models: NetworkPolicyConfig;
+}
+
+export async function getNetworkSecurity(): Promise<NetworkSecurityConfig> {
+  const resp = await apiFetch('/api/config/security/network', { headers: authHeaders() });
+  if (!resp.ok) {
+    throw new Error(`failed to load network security policy: ${resp.status}`);
+  }
+  return resp.json();
+}
+
+export async function postNetworkSecurity(
+  payload: NetworkSecurityConfig,
+): Promise<NetworkSecurityConfig> {
+  const resp = await apiFetch('/api/config/security/network', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    throw new Error(text || `failed to save network security policy: ${resp.status}`);
+  }
+  invalidateConfigCache();
+  return resp.json();
 }
 
 // --- Projects types ---
@@ -2530,6 +2894,8 @@ export interface SidebarProjects {
   pinned: ProjectInfo[];
   pinned_projects?: Record<string, number>;
   pinned_sessions?: Record<string, number>;
+  locked_projects?: Record<string, number>;
+  locked_sessions?: Record<string, number>;
 }
 
 let sidebarBroadcastChannel: BroadcastChannel | null = null;
@@ -2574,13 +2940,41 @@ function parsePinRecord(raw: unknown): Record<string, number> {
   return out;
 }
 
+function parseLockRecord(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (k && typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+      out[k] = Math.round(v);
+    }
+  }
+  return out;
+}
+
 function parseSidebarProjects(body: Partial<SidebarProjects> | null | undefined): SidebarProjects {
   return {
     hidden: Array.isArray(body?.hidden) ? body.hidden.filter((h) => typeof h === 'string') : [],
     pinned: Array.isArray(body?.pinned) ? body.pinned.map(normalizeProjectInfo) : [],
     pinned_projects: parsePinRecord(body?.pinned_projects),
     pinned_sessions: parsePinRecord(body?.pinned_sessions),
+    ...(body && 'locked_projects' in body
+      ? { locked_projects: parseLockRecord(body.locked_projects) ?? {} }
+      : {}),
+    ...(body && 'locked_sessions' in body
+      ? { locked_sessions: parseLockRecord(body.locked_sessions) ?? {} }
+      : {}),
   };
+}
+
+export interface PurgeSidebarProjectResponse {
+  ok: boolean;
+  job_id: string;
+  status: 'purging' | 'completed';
+  queued_sessions: number;
+  stopped_chats: number;
+  stopped_bg_tasks: number;
+  stopped_fg_tasks: number;
+  sidebar: SidebarProjects;
 }
 
 export async function hideSidebarProject(hash: string): Promise<SidebarProjects> {
@@ -2593,6 +2987,34 @@ export async function hideSidebarProject(hash: string): Promise<SidebarProjects>
   const body = await resp.json() as Partial<SidebarProjects>;
   broadcastSidebarProjects();
   return parseSidebarProjects(body);
+}
+
+/**
+ * 从侧栏移除项目并异步并发清空该项目内全部会话，强制停止与取消
+ * 关联的活跃对话、磁盘会话数据以及全部前/后台任务（非阻塞立即返回）。
+ */
+export async function purgeSidebarProject(hash: string): Promise<PurgeSidebarProjectResponse> {
+  projectSessionsEtagCache.delete(hash);
+  invalidateApiGetCache('/sessions');
+  invalidateApiGetCache('/projects');
+  const resp = await apiFetch('/projects/sidebar/purge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify({ hash, clear_sessions: true, force_stop: true }),
+  });
+  if (!resp.ok) throw new Error(`purge project failed: ${resp.status}`);
+  const body = await resp.json() as Partial<PurgeSidebarProjectResponse>;
+  broadcastSidebarProjects();
+  return {
+    ok: body.ok !== false,
+    job_id: typeof body.job_id === 'string' ? body.job_id : '',
+    status: body.status === 'completed' ? 'completed' : 'purging',
+    queued_sessions: Number(body.queued_sessions) || 0,
+    stopped_chats: Number(body.stopped_chats) || 0,
+    stopped_bg_tasks: Number(body.stopped_bg_tasks) || 0,
+    stopped_fg_tasks: Number(body.stopped_fg_tasks) || 0,
+    sidebar: parseSidebarProjects(body.sidebar),
+  };
 }
 
 /** Pin a directory into the shared sidebar and clear any hide flag. */
@@ -2646,6 +3068,40 @@ export async function pinSidebarSession(sessionId: string, pinned: boolean): Pro
     body: JSON.stringify({ session_id: sessionId, pinned }),
   });
   if (!resp.ok) throw new Error(`pin session failed: ${resp.status}`);
+  const body = await resp.json() as Partial<SidebarProjects>;
+  broadcastSidebarProjects();
+  return parseSidebarProjects(body);
+}
+
+/** Persist custom order within the pinned projects or pinned sessions zone. */
+export async function reorderSidebarPins(opts: {
+  pinned_projects?: Record<string, number>;
+  pinned_sessions?: Record<string, number>;
+}): Promise<SidebarProjects | null> {
+  const resp = await apiFetch('/projects/sidebar/reorder-pins', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(opts),
+  });
+  if (resp.status === 404 || resp.status === 405) return null;
+  if (!resp.ok) throw new Error(`reorder sidebar pins failed: ${resp.status}`);
+  const body = await resp.json() as Partial<SidebarProjects>;
+  broadcastSidebarProjects();
+  return parseSidebarProjects(body);
+}
+
+/** Persist locked slot positions for unpinned projects or sessions across instances. */
+export async function updateSidebarLockedSlots(opts: {
+  locked_projects?: Record<string, number>;
+  locked_sessions?: Record<string, number>;
+}): Promise<SidebarProjects | null> {
+  const resp = await apiFetch('/projects/sidebar/lock-slots', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(opts),
+  });
+  if (resp.status === 404 || resp.status === 405) return null;
+  if (!resp.ok) throw new Error(`update sidebar locked slots failed: ${resp.status}`);
   const body = await resp.json() as Partial<SidebarProjects>;
   broadcastSidebarProjects();
   return parseSidebarProjects(body);
@@ -3179,6 +3635,7 @@ export interface CreateProviderBody {
   reasoning_effort?: string | null;
   reasoning_history?: string | null;
   thinking_enabled?: boolean | null;
+  thinking_type?: string | null;
   thinking_budget?: number | null;
   set_default?: boolean;
 }
@@ -3214,6 +3671,7 @@ export interface UpdateProviderBody {
   reasoning_effort?: string | null;
   reasoning_history?: string | null;
   thinking_enabled?: boolean | null;
+  thinking_type?: string | null;
   thinking_budget?: number | null;
 }
 
@@ -3280,6 +3738,36 @@ export async function deleteAccount(id: string): Promise<void> {
   }
 }
 
+export type CapabilitySource =
+  | 'vendor_list'
+  | 'models_dev'
+  | 'name_inference'
+  | 'unknown';
+
+export interface UpstreamModel {
+  id: string;
+  name?: string;
+  context_window?: number;
+  max_output_tokens?: number;
+  input_modalities?: string[];
+  output_modalities?: string[];
+  reasoning_levels?: string[];
+  reasoning_model?: boolean;
+}
+
+export interface ModelCapabilities {
+  context_window: number | null;
+  max_output_tokens: number | null;
+  supports_vision: boolean | null;
+  reasoning_model: boolean | null;
+  reasoning_levels: string[] | null;
+  context_window_source: CapabilitySource;
+  max_output_tokens_source: CapabilitySource;
+  supports_vision_source: CapabilitySource;
+  reasoning_model_source: CapabilitySource;
+  reasoning_levels_source: CapabilitySource;
+}
+
 /** POST /providers/upstream-models — 拉取 chat-completions/responses/anthropic/gemini 上游模型列表。 */
 export async function fetchUpstreamModels(body: {
   protocol?: string;
@@ -3289,7 +3777,7 @@ export async function fetchUpstreamModels(body: {
   account?: string;
   provider_name?: string;
   skip_tls_verify?: boolean;
-}): Promise<string[]> {
+}): Promise<UpstreamModel[]> {
   const r = await apiFetch('/providers/upstream-models', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -3300,7 +3788,31 @@ export async function fetchUpstreamModels(body: {
     throw new Error((e as any).error || `HTTP ${r.status}`);
   }
   const data = await r.json();
-  return Array.isArray(data?.models) ? data.models.filter((id: unknown) => typeof id === 'string') : [];
+  if (Array.isArray(data?.entries)) return data.entries as UpstreamModel[];
+  return Array.isArray(data?.models)
+    ? (data.models as unknown[]).filter((id): id is string => typeof id === 'string').map((id) => ({ id }))
+    : [];
+}
+
+/** POST /providers/model-capabilities — 纯本地查询选中模型的能力推荐，不发额外网络请求。 */
+export async function fetchModelCapabilities(body: {
+  protocol?: string;
+  base_url?: string;
+  account?: string;
+  provider_name?: string;
+  skip_tls_verify?: boolean;
+  model: string;
+}): Promise<ModelCapabilities> {
+  const r = await apiFetch('/providers/model-capabilities', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    throw new Error((data as any)?.error || `HTTP ${r.status}`);
+  }
+  return data as ModelCapabilities;
 }
 
 export interface UpstreamProbeResult {
@@ -3685,6 +4197,16 @@ export type GlobalWireEvent =
   | { type: 'sync' }
   | { type: 'session_upsert'; session: SessionMetaWithProject }
   | { type: 'session_deleted'; session_id: string; project_hash: string }
+  | {
+      type: 'project_purged';
+      project_hash: string;
+      job_id: string;
+      deleted_session_ids: string[];
+      stopped_chats: number;
+      stopped_bg_tasks: number;
+      stopped_fg_tasks: number;
+      elapsed_ms?: number;
+    }
   /** 某会话已被某个实例打开/查看：其它实例熄灭该会话的「刚完成」徽标。 */
   | { type: 'session_seen'; session_id: string }
   /**
@@ -3744,17 +4266,22 @@ export type GlobalWireEvent =
       session_id?: string | null;
       provider?: string;
       effort?: { reasoning_effort: string | null; thinking_budget: number | null };
+      request_params?: SessionRequestParams;
+      /** Only request parameters changed; do not switch the active model. */
+      request_params_only?: boolean;
       deferred?: boolean;
     }
   /** 全局配置热重载信号（如 CLI 执行 jeikcode ghimg 或后台配置更新）。 */
   | { type: 'config_reloaded' }
-  /** 侧栏项目可见性与独立置顶状态变更，跨实例就地对齐。 */
+  /** 侧栏项目可见性与独立置顶/锁定排序状态变更，跨实例就地对齐。 */
   | {
       type: 'sidebar_projects';
       hidden: string[];
       pinned?: ProjectInfo[];
       pinned_projects?: Record<string, number>;
       pinned_sessions?: Record<string, number>;
+      locked_projects?: Record<string, number>;
+      locked_sessions?: Record<string, number>;
     }
   /** Git 仓库变更（discard / stage / commit / pull / fetch 等），跨实例全量广播 */
   | { type: 'git_updated'; cwd: string; fetch?: boolean }
@@ -3770,6 +4297,8 @@ export type GlobalWireEvent =
   | { type: 'prompts_changed'; scope: string; working_dir?: string | null }
   /** Desktop/runtime settings changed in another instance. */
   | { type: 'desktop_settings'; settings: DesktopSettings }
+  /** 上下文与压缩设置在其他端保存后广播同步。 */
+  | { type: 'context_settings'; settings: ContextCompactionSettings }
   /** Scheduled task configs/status changed, notify all clients to refresh schedules. */
   | { type: 'schedules_updated' }
   /** Remote access configuration or TLS provisioning state changed across instances. */
@@ -4040,7 +4569,7 @@ export async function postLiveReasoningEffort(
   thinkingBudget?: number | null,
   clearThinkingBudget?: boolean,
   sessionId?: string | null,
-): Promise<{ deferred?: boolean }> {
+): Promise<{ deferred?: boolean; queued?: boolean }> {
   const resp = await apiFetch('/live/reasoning_effort', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -4053,9 +4582,14 @@ export async function postLiveReasoningEffort(
     }),
   });
   if (!resp.ok) throw new Error(`set live reasoning effort failed: ${resp.status}`);
-  const body = await resp.json() as { ok?: boolean; error?: string; deferred?: boolean };
+  const body = await resp.json() as {
+    ok?: boolean;
+    error?: string;
+    deferred?: boolean;
+    queued?: boolean;
+  };
   if (!body.ok) throw new Error(body.error ?? 'live runtime rejected reasoning effort');
-  return { deferred: body.deferred };
+  return { deferred: body.deferred, queued: body.queued };
 }
 
 export interface UserInputQuestion {
@@ -4101,7 +4635,7 @@ export type UserInputAnswer =
 export async function postLiveUserInput(
   body: UserInputAnswer,
   sessionId?: string | null,
-): Promise<{ accepted: boolean }> {
+): Promise<UserInputSubmitResult> {
   const resp = await apiFetch('/live/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -4111,8 +4645,13 @@ export async function postLiveUserInput(
     }),
   });
   if (!resp.ok) throw new Error(`answer live user input failed: ${resp.status}`);
-  const result = await resp.json() as { accepted: boolean; error?: string };
+  const result = await resp.json() as UserInputSubmitResult;
   if (!result.accepted) {
+    if (result.expired) {
+      throw new UserInputRetiredError(
+        result.error ?? 'live runtime did not accept the user input answer (expired)',
+      );
+    }
     throw new Error(result.error ?? 'live runtime did not accept the user input answer');
   }
   return result;
@@ -4121,15 +4660,20 @@ export async function postLiveUserInput(
 export async function postChatUserInput(
   sessionId: string,
   body: UserInputAnswer,
-): Promise<{ accepted: boolean }> {
+): Promise<UserInputSubmitResult> {
   const resp = await apiFetch('/chat/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ session_id: sessionId, ...body }),
   });
   if (!resp.ok) throw new Error(`answer chat user input failed: ${resp.status}`);
-  const result = await resp.json() as { accepted: boolean; error?: string };
+  const result = await resp.json() as UserInputSubmitResult;
   if (!result.accepted) {
+    if (result.expired) {
+      throw new UserInputRetiredError(
+        result.error ?? 'chat runtime did not accept the user input answer (expired)',
+      );
+    }
     throw new Error(result.error ?? 'chat runtime did not accept the user input answer');
   }
   return result;
@@ -4612,6 +5156,18 @@ export async function checkUpdate(
     throw new Error((err as any).error || `HTTP ${resp.status}`);
   }
   return resp.json();
+}
+
+export async function fetchReleaseNotes(tag: string): Promise<string | null> {
+  const resp = await apiFetch(`/api/update/notes?tag=${encodeURIComponent(tag)}`, {
+    headers: authHeaders(),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error((err as any).error || `HTTP ${resp.status}`);
+  }
+  const data = (await resp.json()) as { notes?: string | null };
+  return typeof data?.notes === 'string' ? data.notes : null;
 }
 
 export async function getUpdateStatus(): Promise<UpdateStatus> {

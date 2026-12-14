@@ -12,7 +12,13 @@
  * and a live event may only extend what is not already painted.
  */
 
-import { appendReasoningPart, type MsgPart, type NoticeMeta, type PartSegment } from './toolRows.ts';
+import {
+  appendReasoningPart,
+  mergeToolStateIntoDiskRows,
+  type MsgPart,
+  type NoticeMeta,
+  type PartSegment,
+} from './toolRows.ts';
 import { normalizeCanvas } from './canvas/canvasStore.ts';
 import { isSteerUserMessage } from './turnTimer.ts';
 import {
@@ -1766,15 +1772,13 @@ export function stripTransientNoticeRows<
 const LOCAL_ONLY_PART_KINDS = new Set(['notice', 'rate_limited']);
 
 /** 把画布上同一条消息的本地部件补回权威行（保持原有相对顺序，磁盘行不动）。 */
-function withLocalOnlyParts<T extends { id?: string }>(row: T, canvasById: Map<string, T>): T {
-  if (!row.id) return row;
-  const local = canvasById.get(row.id);
+function withLocalOnlyParts<T extends { id?: string; parts?: MsgPart[] }>(row: T, local: T | undefined): T {
   if (!local || local === row) return row;
-  const localParts = ((local as { parts?: MsgPart[] }).parts ?? []).filter((part) =>
+  const localParts = (local.parts ?? []).filter((part) =>
     LOCAL_ONLY_PART_KINDS.has(part.kind),
   );
   if (localParts.length === 0) return row;
-  const diskParts = ((row as { parts?: MsgPart[] }).parts ?? []) as MsgPart[];
+  const diskParts = (row.parts ?? []) as MsgPart[];
   const alreadyThere = (part: MsgPart): boolean =>
     diskParts.some(
       (existing) =>
@@ -1958,13 +1962,17 @@ export function spliceAuthoritativeDiskTail<
   if (!canvas || canvas.length === 0) return diskTail;
   if (!diskTail || diskTail.length === 0) return canvas;
 
+  // 实时子代理状态不属于磁盘转录，但工具调用 ID 是稳定身份；先统一收敛，
+  // 再执行权威尾部拼接，避免行 ID 尚未落盘时丢失运行中状态。
+  diskTail = mergeToolStateIntoDiskRows(diskTail, canvas);
   const canvasById = new Map<string, T>();
   for (const row of canvas) {
     if (row.id) canvasById.set(row.id, row);
   }
 
   // 权威行替换画布行时，把本地 UI 部件（通知 / 限流）接回同一条消息。
-  const withLocalParts = (row: T): T => withLocalOnlyParts(row, canvasById);
+  const withLocalParts = (row: T): T =>
+    withLocalOnlyParts(row, row.id ? canvasById.get(row.id) : undefined);
 
   const actualTail: T[] = [];
   const pinnedInTail: T[] = [];

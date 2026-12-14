@@ -89,6 +89,7 @@ impl Tool for EmptyNameTool {
             content: "x".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -111,6 +112,7 @@ impl Tool for EmptyDescriptionTool {
             content: "x".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -136,6 +138,7 @@ impl Tool for UnstableSchemaTool {
             content: "x".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -167,6 +170,7 @@ impl Tool for FlakyRiskTool {
             content: "x".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

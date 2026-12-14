@@ -293,6 +293,7 @@ fn legacy_image_to_kernel(image: &LegacyImagePart) -> ImageContent {
     ImageContent {
         media_type: image.media_type.clone(),
         data: image.data.clone(),
+        origin: None,
     }
 }
 
@@ -1232,7 +1233,7 @@ pub(crate) fn prepare_catalog_session_resume_in_project_root(
     }))
 }
 
-fn load_catalog_session_view_in_project_root(
+pub(crate) fn load_catalog_session_view_in_project_root(
     sessions_root: &std::path::Path,
     project_bucket: &str,
     id: &str,
@@ -1405,8 +1406,15 @@ pub fn delete_catalog_session_in_project(project_bucket: &str, id: &str) -> anyh
 
 /// Delete a project's catalog directory under sessions root
 pub fn delete_catalog_project_in_project(project_bucket: &str) -> anyhow::Result<()> {
+    delete_catalog_project_in_root(&SessionManager::sessions_root(), project_bucket)
+}
+
+pub(crate) fn delete_catalog_project_in_root(
+    sessions_root: &std::path::Path,
+    project_bucket: &str,
+) -> anyhow::Result<()> {
     validate_project_bucket(project_bucket)?;
-    let bucket_dir = SessionManager::sessions_root().join(project_bucket);
+    let bucket_dir = sessions_root.join(project_bucket);
     if bucket_dir.exists() {
         std::fs::remove_dir_all(bucket_dir)?;
     }
@@ -1510,7 +1518,7 @@ fn append_catalog_presentation_in_root(
     Ok(count)
 }
 
-fn delete_catalog_session_in_root(
+pub(crate) fn delete_catalog_session_in_root(
     sessions_root: &std::path::Path,
     project_bucket: &str,
     id: &str,
@@ -1541,7 +1549,7 @@ fn delete_catalog_session_in_root(
     Ok(())
 }
 
-fn validate_project_bucket(project_bucket: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_project_bucket(project_bucket: &str) -> anyhow::Result<()> {
     if project_bucket.len() != 16 || !project_bucket.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         anyhow::bail!("invalid project bucket {project_bucket:?}")
     }
@@ -1629,6 +1637,7 @@ fn catalog_diagnostic_session_id(path: &std::path::Path) -> Option<&str> {
         ".images.json",
         ".bashkw.json",
         ".pending_permission.json",
+        ".precompact.json",
         ".rewind.txn.json",
         ".rewind.json",
         ".snapshot",

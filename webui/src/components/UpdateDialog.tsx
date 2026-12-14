@@ -3,6 +3,7 @@ import { useState, useEffect, useRef } from 'preact/hooks';
 import {
   checkUpdate,
   executeUpdate,
+  fetchReleaseNotes,
   getUpdateStatus,
   installPreparedDesktopUpdate,
   UpdateCheckResponse,
@@ -29,7 +30,66 @@ function looksLikeHtml(text: string): boolean {
 }
 
 function sanitizeNotesHtml(text: string): string {
-  return DOMPurify.sanitize(text, { ADD_ATTR: ['target', 'rel'] });
+  const clean = DOMPurify.sanitize(text, { ADD_ATTR: ['target', 'rel'] });
+  if (typeof DOMParser === 'undefined') return clean;
+  const doc = new DOMParser().parseFromString(clean, 'text/html');
+  for (const pre of Array.from(doc.body.querySelectorAll('pre'))) {
+    if (pre.closest('.code-block-wrapper')) continue;
+    const rawCode = (pre.textContent || '').replace(/\n$/, '');
+    const highlightParent = pre.parentElement?.classList.contains('highlight')
+      ? pre.parentElement
+      : null;
+    const langMatch =
+      highlightParent?.className.match(/highlight-source-([a-z0-9_-]+)/i) ||
+      pre.querySelector('code')?.className.match(/language-([a-z0-9_-]+)/i);
+    const lang = (langMatch?.[1] || '').toLowerCase();
+
+    const wrapper = doc.createElement('div');
+    wrapper.className = `code-block-wrapper${lang ? ' has-language' : ''}`;
+    const toolbar = doc.createElement('div');
+    toolbar.className = 'code-block-toolbar';
+    const langSpan = doc.createElement('span');
+    langSpan.className = 'code-block-lang';
+    langSpan.textContent = lang;
+    const copyBtn = doc.createElement('button');
+    copyBtn.className = 'copy-button';
+    copyBtn.type = 'button';
+    copyBtn.setAttribute('data-copy', encodeURIComponent(rawCode));
+    copyBtn.textContent = 'Copy';
+    toolbar.append(langSpan, copyBtn);
+    wrapper.appendChild(toolbar);
+
+    const anchor = highlightParent ?? pre;
+    anchor.replaceWith(wrapper);
+    wrapper.appendChild(pre);
+  }
+  return doc.body.innerHTML;
+}
+
+function handleNotesHtmlClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null;
+  const btn = target?.closest('button.copy-button') as HTMLButtonElement | null;
+  if (!btn) return;
+  const encoded = btn.getAttribute('data-copy') ?? '';
+  let text = '';
+  try {
+    text = decodeURIComponent(encoded);
+  } catch {
+    text = encoded;
+  }
+  if (!text || !navigator.clipboard?.writeText) return;
+  navigator.clipboard.writeText(text).then(
+    () => {
+      const prev = btn.textContent || 'Copy';
+      btn.textContent = 'Copied!';
+      btn.classList.add('copied');
+      window.setTimeout(() => {
+        btn.textContent = prev;
+        btn.classList.remove('copied');
+      }, 1600);
+    },
+    () => {},
+  );
 }
 
 function notesPlainText(text: string): string {
@@ -63,6 +123,8 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
   const [selectedVersion, setSelectedVersion] = useState('');
   const [notesOpen, setNotesOpen] = useState(false);
   const [notesCopied, setNotesCopied] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const [lazyNotes, setLazyNotes] = useState<Record<string, string>>({});
+  const [notesLoading, setNotesLoading] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
 
@@ -493,7 +555,30 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     setNotesCopied('idle');
   }, [targetVersion, notesOpen]);
 
-  const notesText = (selectedEntry?.notes || '').trim();
+  useEffect(() => {
+    if (!notesOpen || !targetVersion) return;
+    if ((selectedEntry?.notes || '').trim()) return;
+    if (Object.prototype.hasOwnProperty.call(lazyNotes, targetVersion)) return;
+    let cancelled = false;
+    setNotesLoading(true);
+    fetchReleaseNotes(targetVersion)
+      .then((fetched) => {
+        if (cancelled || !isMounted.current) return;
+        setLazyNotes((prev) => ({ ...prev, [targetVersion]: fetched || '' }));
+      })
+      .catch(() => {
+        if (cancelled || !isMounted.current) return;
+        setLazyNotes((prev) => ({ ...prev, [targetVersion]: '' }));
+      })
+      .finally(() => {
+        if (!cancelled && isMounted.current) setNotesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [notesOpen, targetVersion, selectedEntry?.notes, lazyNotes]);
+
+  const notesText = (selectedEntry?.notes || lazyNotes[targetVersion] || '').trim();
   const notesReleasedAt = (() => {
     const raw = selectedEntry?.released_at;
     if (!raw) return '';
@@ -921,10 +1006,13 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
             {notesText && looksLikeHtml(notesText) ? (
               <div
                 class="markdown-root assistant-message-content"
+                onClick={handleNotesHtmlClick}
                 dangerouslySetInnerHTML={{ __html: sanitizeNotesHtml(notesText) }}
               />
             ) : notesText ? (
               <Markdown content={notesText} />
+            ) : notesLoading ? (
+              <p class="release-notes-empty">...</p>
             ) : (
               <p class="release-notes-empty">{t('update.notesEmpty')}</p>
             )}

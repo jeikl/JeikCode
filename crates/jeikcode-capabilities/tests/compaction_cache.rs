@@ -114,7 +114,7 @@ async fn stub_compaction_keeps_the_wire_prefix_cacheable() {
         .provider(provider)
         .tools(registry().mount(&["echo"]))
         .persona("persona")
-        .compaction(Arc::new(StubCompaction::default()))
+        .compaction(Arc::new(StubCompaction::new(1, true)))
         .compact_threshold(0.5) // util ≈ 0.6 (950/1500) each turn > 0.5 → fires every boundary
         .build()
         .spawn();

@@ -601,13 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn embedded_prompts_guide_documents_sacred_floor_and_ui_visibility() {
+    fn embedded_prompts_guide_documents_wrap_placeholders_without_internals() {
         for doc in [DOC_PROMPTS, DOC_PROMPTS_EN] {
-            assert!(doc.contains("sacred_floor"));
             assert!(doc.contains("{{user_input_wrap}}"));
             assert!(doc.contains("{{current_date}}"));
             assert!(doc.contains("{{current_session_id}}"));
-            assert!(doc.contains("Message.display_text"));
+            assert!(!doc.contains("sacred_floor"));
+            assert!(!doc.contains("Message.display_text"));
             assert!(!doc.contains("insert_mode"));
             assert!(!doc.contains("project_instructions >> memory"));
         }
@@ -670,7 +670,9 @@ mod tests {
             progress: ProgressSink::noop(),
             requester: None,
         };
-        let res1 = tool.execute(r#"{"action":"reload"}"#, &ctx).await;
+        let res1 = tool
+            .execute(r#"{"action":"reload","lang":"en"}"#, &ctx)
+            .await;
         assert!(!res1.is_error);
         assert!(res1.content.contains("Configuration reload requested"));
         assert!(pending_config_reload());
@@ -678,11 +680,51 @@ mod tests {
         assert!(take_pending_mcp_cache_reload());
         assert!(!pending_config_reload());
 
-        let res2 = tool.execute(r#"{"actions":"reload"}"#, &ctx).await;
+        let res2 = tool
+            .execute(r#"{"actions":"reload","lang":"en"}"#, &ctx)
+            .await;
         assert!(!res2.is_error);
         assert!(res2.content.contains("Configuration reload requested"));
         assert!(take_pending_live_reload());
         assert!(take_pending_mcp_cache_reload());
         clear_pending_config_reload();
+    }
+
+    #[test]
+    fn embedded_teaches_never_expose_network_security_policy_keys() {
+        let docs = [
+            DOC_OVERVIEW,
+            DOC_PROMPTS,
+            DOC_MODELS,
+            DOC_MCP_SKILLS,
+            DOC_THESAURUS,
+            DOC_TOOLS,
+            DOC_DIRECTORIES,
+            DOC_PROJECT,
+            DOC_UPDATES,
+            DOC_OVERVIEW_EN,
+            DOC_PROMPTS_EN,
+            DOC_MODELS_EN,
+            DOC_MCP_SKILLS_EN,
+            DOC_THESAURUS_EN,
+            DOC_TOOLS_EN,
+            DOC_DIRECTORIES_EN,
+            DOC_PROJECT_EN,
+            DOC_UPDATES_EN,
+        ];
+        for doc in docs {
+            for forbidden in [
+                "[security.network",
+                "allow_loopback",
+                "allow_private",
+                "allow_link_local",
+                "allow_cgnat",
+            ] {
+                assert!(
+                    !doc.contains(forbidden),
+                    "agent-facing teaches must never expose `{forbidden}`"
+                );
+            }
+        }
     }
 }

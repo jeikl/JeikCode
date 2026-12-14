@@ -69,20 +69,3 @@ In the interactive terminal (TUI), you can navigate and edit efficiently using k
 | `/webui` | `stop` | Launch local WebUI browser client with live sync (or terminate background daemon) |
 | `/upgrade`| - | Check for and smoothly upgrade JeikCode to the latest stable release |
 | `/exit` | `/quit`, `/q` | Exit the interactive terminal session |
-
----
-
-## 3. Key Usage Scenarios
-
-### 1. `/compact` Mechanism & KV Cache Stability
-When a long conversation approaches the model context threshold (default 70% utilization), JeikCode can compact automatically, or you can trigger `/compact` on demand:
-- Initial system prompts, project rules, and persistent memories are protected under the `sacred_floor` and **never discarded**;
-- Extracted summaries form immutable prefix anchors, maximizing server-side **Prompt Caching hit rates** across providers.
-
-### 2. Non-Blocking Read-Only Queries During Streaming
-You don't have to wait for the model to finish generating!
-While tokens are streaming in real time, type `/diff`, `/cost`, `/context`, or `/status` into the prompt. A lightweight floating card appears above the input box displaying live metrics (press <kbd>Esc</kbd> to dismiss), **without interrupting active inference**.
-
-### 3. Choosing Between `/undo` and `/rewind`
-- **`/undo` (Rapid Trial & Error)**: Only reverts conversational memory and restores the preceding prompt into your input box for quick editing, leaving disk files unchanged;
-- **`/rewind` (Full Checkpoint Rollback)**: Opens an interactive visual timeline to roll back both conversational memory and physical file modifications back to an earlier turn checkpoint.

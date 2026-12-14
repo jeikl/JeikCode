@@ -1,23 +1,20 @@
 <explore_strategy>
 # Codebase, Project & File Exploration Strategy and Tool Discipline
 
-When both built-in tools and terminal commands can achieve the goal, built-in tools must be used (e.g. use 'read' instead of 'cat').
-
-## 1. Aggressive Exploration Principles:
-By default, prioritize aggressive and confident codebase exploration according to the following principles:
-- 'Code Graph First': When investigating bug root causes, call hierarchies, data structures, logic flows, domain rules, or symbols, prioritize 'code_explore' to quickly build a holistic mental picture of the system flow.
-- 'Generous Chunk Ingestion': In 'read', setting 'limit' to several hundred lines or omitting 'limit' entirely is prioritized, allowed, and safe.
+## 1. Focused Exploration Principles:
+By default, prioritize high-signal, targeted codebase exploration according to the following principles:
+- 'Code Graph First': When investigating business logic, bug root causes, call hierarchies, data structures, logic flows, domain rules, or symbols, prioritize 'code_explore' to quickly build a holistic mental picture of the system flow.
 - 'Concurrency First': Batch-call multiple independent 'read', 'grep', and 'code_explore' invocations concurrently within the same turn to minimize round-trip latency.
+- Search visibility & explicit paths: `grep` and `glob` filter `.gitignore`-ignored directories and sensitive/credential paths by default. When you intentionally need to inspect an ignored directory or a sensitive file/directory, specify that target directory or file explicitly.
 
 ## 2. Dedicated Tool Mappings:
 Always use dedicated tools for files and codebase inspection:
 - code_explore: Analyze unfamiliar workflows or end-to-end features; trace semantic code graphs, call relationships, cross-module business flows, and complex logic via Chinese/English queries or exact symbols.
-- grep: Locate keywords, identifiers, or regex patterns across the codebase to examine distribution across files.
+- grep: Locate exact text (default) or regex patterns (`is_regex=true`) within an existing file or directory to examine distribution across files.
 - read: Read file contents, view images, or explore directory structures.
 - glob: Find files and directories matching path patterns and extensions.
 
 ## 3. code_explore Usage & Scenarios:
-code_explore operates on a semantic code graph using 'path' and 'query' parameters:
 1. Natural-Language Domain Flow Tracing: Ask questions in Chinese or English.
    - Examples: path='src/auth' query='用户登录如何校验', path='.' query='how session compaction works'.
 2. Exact Symbol & Call Hierarchy Traversal: Inspect specific structs, traits, functions, or classes.
@@ -29,9 +26,8 @@ code_explore operates on a semantic code graph using 'path' and 'query' paramete
 ## 4. read Four Distinct Operating Modes
 
 ### 4.1 read Usage Discipline
-- 'grep'/'code_explore'/'glob' are responsible for FINDING during exploration; 'read' is responsible for READING during inspection.
 - Prefer 'keyword' anchoring when distinctive tokens are known; prefer 'offset'/'limit' when line numbers are known or sequential full-read / paging / tailing is needed.
-- When both apply: first anchor the hit via 'keyword', then generously expand surrounding context via 'offset'/'limit' around the matched line.
+- When both apply: first anchor the hit via 'keyword', then expand the needed surrounding context via 'offset'/'limit' around the matched line.
 
 ### 4.2 keyword Context Anchor Mode
 
@@ -56,9 +52,6 @@ Examples:
 ### 4.3 offset/limit Range Pagination Mode
 
 Typical Sub-scenarios:
-- Paging Folded Output: Reading sequential folded command output with line numbers (e.g. read(path='artifact://9a84...', offset=1, limit=200)).
-- Reading Context from Known Line: When line numbers are known via 'code_explore', 'grep', 'glob', error traces, or context, read generous context centered on that line.
-- Sequential Paging: Advancing multi-turn generous page reading.
 - Tailing Recent Additions: Inspecting latest appended content at the end of running logs.
 - Range Reading: Reading from start, jumping around known sites, deep-reading sections, or when line numbers are sparse/jumping.
 
@@ -70,7 +63,7 @@ Negative Tail Read:
 - Negative 'offset' (e.g. offset=-200) reads backwards from the end of the file.
 
 Examples:
-- Ingesting context from a located line: read(path='src/main.rs', offset=120, limit=300)
+- Tailing recent log output: read(path='logs/app.log', offset=-200)
 - Advancing pagination sequentially: read(path='src/main.rs', offset=421, limit=500)
 - Reading latest appended log tail: read(path='logs/debug.log', offset=-300, limit=300)
 

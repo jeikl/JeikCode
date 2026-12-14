@@ -164,14 +164,14 @@ if "$DO_RELEASE"; then
     success "Release build OK: target/release/jeikcode"
 fi
 
-# ── 4. Optional: site (Node.js) ─────────────────────────────────────────────
-if [ -f "$PROJECT_ROOT/site/package.json" ] && command -v node &>/dev/null; then
-    step "Site dependencies (npm)"
-    cd "$PROJECT_ROOT/site"
+# ── 4. Optional: docs-site (Node.js) ────────────────────────────────────────
+if [ -f "$PROJECT_ROOT/docs-site/package.json" ] && command -v node &>/dev/null; then
+    step "Docs site dependencies (npm)"
+    cd "$PROJECT_ROOT/docs-site"
     npm install --silent
-    success "Site npm deps installed"
-elif [ -f "$PROJECT_ROOT/site/package.json" ]; then
-    warn "Node.js not found — skipping site setup. Install Node 18+ if you need to work on the site."
+    success "Docs site npm deps installed"
+elif [ -f "$PROJECT_ROOT/docs-site/package.json" ]; then
+    warn "Node.js not found — skipping docs-site setup. Install Node 18+ if you need to work on docs-site."
 fi
 
 # ── Done ─────────────────────────────────────────────────────────────────────

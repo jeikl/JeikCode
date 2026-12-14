@@ -75,8 +75,10 @@ pub struct AnthropicConfig {
     pub thinking_type: Option<String>,
     /// Explicit reasoning model flag; `Some(true)` ⇒ `ReasoningPolicy::Include`, `Some(false)` ⇒ `ReasoningPolicy::Exclude`.
     pub reasoning_model: Option<bool>,
-    /// Explicit reasoning round-trip policy; `None` ⇒ derived from the model name and base URL.
+    /// Reasoning round-trip policy (`None` -> derive from model/base_url).
     pub reasoning_policy: Option<ReasoningPolicy>,
+    /// 模型是否支持原生多模态图片输入（默认 `true`，透传自上层模型能力配置）。
+    pub supports_vision: bool,
     /// Forward sampling params (`temperature` / future `top_p` / `top_k`) on the wire.
     /// **Off by default** because the default model is a modern Claude (Opus 4.7+),
     /// which REMOVED these — sending `temperature` 400s — and extended thinking is
@@ -110,6 +112,8 @@ pub struct AnthropicConfig {
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
+    pub http_policy: crate::http_pool::ProviderHttpPolicy,
 }
 
 impl AnthropicConfig {
@@ -131,6 +135,7 @@ impl AnthropicConfig {
             thinking_type: None,
             reasoning_model: None,
             reasoning_policy: None,
+            supports_vision: true,
             send_sampling_params: false,
             idle_timeout: jeikcode_kernel::timeouts::TimeoutPolicy::production().idle_watchdog(),
             open_timeout: jeikcode_kernel::timeouts::TimeoutPolicy::production().open,
@@ -143,6 +148,7 @@ impl AnthropicConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            http_policy: Default::default(),
         }
     }
 }
@@ -189,11 +195,12 @@ impl AnthropicProvider {
         let policy = Self::resolve_policy(&cfg);
         let url = messages_endpoint_url(&cfg.base_url);
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             cfg.connect_timeout,
             cfg.skip_tls_verify,
             cfg.user_agent.clone(),
             initial_tls12,
+            cfg.http_policy.clone(),
         )?);
         Ok(Self {
             cfg,
@@ -226,6 +233,10 @@ impl LlmProvider for AnthropicProvider {
 
     fn provider_scope(&self) -> String {
         self.scope()
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
     }
 
     fn bind_session_id(&self, session_id: &str) {
@@ -315,6 +326,7 @@ impl LlmProvider for AnthropicProvider {
                         Err(_elapsed) => {
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
+                                resumable: true,
                                 message: "stream idle timeout".to_string(),
                                 ..Default::default()
                             });
@@ -337,19 +349,12 @@ impl LlmProvider for AnthropicProvider {
                             return;
                         }
                         Ok(Some(Err(e))) => {
-                            yield StreamEvent::Error(ProviderError {
-                                retryable: false,
-                                resumable: true,
-                                message: retry::stream_read_error_message(
-                                    &e,
-                                    if emitted_replay_sensitive {
-                                        retry::StreamReadRecovery::PartialResponse
-                                    } else {
-                                        retry::StreamReadRecovery::Interrupted
-                                    },
-                                ),
-                                ..Default::default()
-                            });
+                            yield StreamEvent::Error(super::build_stream_read_error(
+                                &client,
+                                &url,
+                                &e,
+                                emitted_replay_sensitive,
+                            ));
                             return;
                         }
                         Ok(Some(Ok(chunk))) => {
@@ -610,10 +615,16 @@ fn build_request_body_full(
         &target_scope,
         Some(&cfg.base_url),
         allow_same_host_raw,
+        cfg.supports_vision,
     );
 
     // 动态 4-breakpoint 缓存预算分配器（Tools -> System[最多2个] -> 末尾消息），确保总计永不超 4。
-    let mut remaining_breakpoints = 4usize;
+    // 冷态同步摘要显式开启 `disable_cache_write` 时跳过所有 `cache_control` 注入，避免 1.25x 冷写费。
+    let mut remaining_breakpoints = if options.disable_cache_write {
+        0usize
+    } else {
+        4usize
+    };
 
     let mut tools_payload: Option<Vec<Value>> = None;
     if !tools.is_empty() {
@@ -671,23 +682,26 @@ fn build_request_body_full(
             body.insert("temperature".into(), json!(t));
         }
     }
-    let forces_tool_use = matches!(
-        &options.tool_choice,
-        ToolChoice::Required | ToolChoice::Specific(_)
-    );
-    match &options.tool_choice {
-        ToolChoice::Auto => {}
-        ToolChoice::Required => {
-            body.insert("tool_choice".into(), json!({ "type": "any" }));
-        }
-        ToolChoice::Specific(name) => {
-            body.insert(
-                "tool_choice".into(),
-                json!({ "type": "tool", "name": name }),
-            );
-        }
-        ToolChoice::None => {
-            body.insert("tool_choice".into(), json!({ "type": "none" }));
+    let forces_tool_use = !tools.is_empty()
+        && matches!(
+            &options.tool_choice,
+            ToolChoice::Required | ToolChoice::Specific(_)
+        );
+    if !tools.is_empty() {
+        match &options.tool_choice {
+            ToolChoice::Auto => {}
+            ToolChoice::Required => {
+                body.insert("tool_choice".into(), json!({ "type": "any" }));
+            }
+            ToolChoice::Specific(name) => {
+                body.insert(
+                    "tool_choice".into(),
+                    json!({ "type": "tool", "name": name }),
+                );
+            }
+            ToolChoice::None => {
+                body.insert("tool_choice".into(), json!({ "type": "none" }));
+            }
         }
     }
     let is_thinking_disabled = super::thinking::is_effort_off(options.reasoning_effort.as_ref())
@@ -791,7 +805,7 @@ fn format_messages_for_scope(
     echo_thinking: bool,
     target_scope: &str,
 ) -> (Vec<String>, Vec<Value>) {
-    format_messages_for_scope_with_host(messages, echo_thinking, target_scope, None, true)
+    format_messages_for_scope_with_host(messages, echo_thinking, target_scope, None, true, true)
 }
 
 fn format_messages_for_scope_with_host(
@@ -800,6 +814,7 @@ fn format_messages_for_scope_with_host(
     target_scope: &str,
     target_base_url: Option<&str>,
     allow_same_host_raw: bool,
+    supports_vision: bool,
 ) -> (Vec<String>, Vec<Value>) {
     // 清洗全部 tool_use.id / tool_result.tool_use_id 至 `^[a-zA-Z0-9_-]+$` 并保持配对一致。
     let id_map = super::scrub_tool_call_id_map(messages, super::ToolIdScrubMode::Anthropic);
@@ -830,7 +845,7 @@ fn format_messages_for_scope_with_host(
             }
             Role::User => {
                 seen_non_system = true;
-                if let Some(user_msg) = format_user_message(m) {
+                if let Some(user_msg) = format_user_message(m, supports_vision) {
                     out.push(user_msg);
                 }
                 i += 1;
@@ -923,12 +938,20 @@ fn content_to_blocks(content: Value) -> Vec<Value> {
 }
 
 /// A `user` message. 严禁发出 `"content": ""` 空用户消息（Anthropic 必报 400）；
-/// 纯空白且无图片时返回 `None` 跳过。
-fn format_user_message(m: &Message) -> Option<Value> {
+/// 纯空白且无图片时返回 `None` 跳过；模型不支持视觉时剥离 `image` 块仅保留文本。
+fn format_user_message(m: &Message, supports_vision: bool) -> Option<Value> {
     let text = crate::reminder::unwrap_strong_reminders(&m.text);
     let has_text = !text.trim().is_empty();
-    if m.images.is_empty() {
-        return has_text.then(|| json!({ "role": "user", "content": text }));
+    if m.images.is_empty() || !supports_vision {
+        if has_text {
+            return Some(json!({ "role": "user", "content": text }));
+        }
+        return (!m.images.is_empty()).then(|| {
+            json!({
+                "role": "user",
+                "content": "[Image omitted: active model lacks vision support.]"
+            })
+        });
     }
     let mut parts: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
     if has_text {
@@ -1257,21 +1280,17 @@ impl AnthropicSseDecoder {
         if ty.is_empty() && v.get("error").is_some() {
             let detail = super::extract_http_error_detail(&v.to_string());
             let code = super::extract_provider_error_code_from_value(&v);
-            out.push(StreamEvent::Error(ProviderError {
-                retryable: false,
-                resumable: false,
-                message: format!(
-                    "provider error: {}",
-                    if detail.is_empty() {
-                        "unknown error"
-                    } else {
-                        &detail
-                    }
-                ),
-                http_status: None,
-                code,
-                retry_after_secs: None,
-            }));
+            let message = format!(
+                "provider error: {}",
+                if detail.is_empty() {
+                    "unknown error"
+                } else {
+                    &detail
+                }
+            );
+            out.push(StreamEvent::Error(super::build_stream_json_error(
+                &v, message, code,
+            )));
             self.done = true;
             return;
         }
@@ -1593,21 +1612,17 @@ impl AnthropicSseDecoder {
             "error" => {
                 let detail = super::extract_http_error_detail(&v.to_string());
                 let code = super::extract_provider_error_code_from_value(&v);
-                out.push(StreamEvent::Error(ProviderError {
-                    retryable: false,
-                    resumable: false,
-                    message: format!(
-                        "provider error: {}",
-                        if detail.is_empty() {
-                            "unknown error"
-                        } else {
-                            &detail
-                        }
-                    ),
-                    http_status: None,
-                    code,
-                    retry_after_secs: None,
-                }));
+                let message = format!(
+                    "provider error: {}",
+                    if detail.is_empty() {
+                        "unknown error"
+                    } else {
+                        &detail
+                    }
+                );
+                out.push(StreamEvent::Error(super::build_stream_json_error(
+                    &v, message, code,
+                )));
                 self.done = true;
             }
             _ => {}
@@ -2175,6 +2190,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         let (_s, out) = format_messages(&[m], false);
@@ -2184,6 +2200,27 @@ mod tests {
             c[1],
             json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}})
         );
+    }
+
+    #[test]
+    fn user_images_degrade_when_supports_vision_false() {
+        let m = Message::user_with_images(
+            "check screenshot",
+            vec![ImageContent {
+                media_type: "image/png".into(),
+                data: "QUJD".into(),
+                origin: None,
+            }],
+        );
+        let (_s, out) = super::format_messages_for_scope_with_host(
+            &[m],
+            false,
+            "anthropic:default::claude-text-only",
+            None,
+            true,
+            false,
+        );
+        assert_eq!(out[0]["content"], json!("check screenshot"));
     }
 
     #[test]
@@ -2253,6 +2290,7 @@ mod tests {
             temperature: Some(0.5),
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: Default::default(),
+            ..Default::default()
         };
         let tools = vec![ToolDef {
             name: "read".into(),
@@ -2295,7 +2333,12 @@ mod tests {
             tool_choice: ToolChoice::Specific("todowrite".into()),
             ..Default::default()
         };
-        let body = build_request_body("claude-opus-4-8", &[Message::user("hi")], &[], &opts, &c);
+        let tools = vec![ToolDef {
+            name: "todowrite".into(),
+            description: "t".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_request_body("claude-opus-4-8", &[Message::user("hi")], &tools, &opts, &c);
         assert_eq!(body["tool_choice"]["type"], "tool");
         assert_eq!(body["tool_choice"]["name"], "todowrite");
         assert!(body.get("thinking").is_none());
@@ -2355,6 +2398,27 @@ mod tests {
             tool_choice: ToolChoice::None,
             ..Default::default()
         };
+        let tools = vec![ToolDef {
+            name: "read".into(),
+            description: "r".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_request_body(
+            "claude-opus-4-8",
+            &[Message::user("hi")],
+            &tools,
+            &opts,
+            &cfg(),
+        );
+        assert_eq!(body["tool_choice"], json!({"type":"none"}));
+    }
+
+    #[test]
+    fn tool_choice_none_omitted_when_tools_empty() {
+        let opts = ChatOptions {
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
         let body = build_request_body(
             "claude-opus-4-8",
             &[Message::user("hi")],
@@ -2362,7 +2426,7 @@ mod tests {
             &opts,
             &cfg(),
         );
-        assert_eq!(body["tool_choice"], json!({"type":"none"}));
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]
@@ -2716,7 +2780,28 @@ mod tests {
         assert!(e.message.contains("overloaded_error"));
         assert!(e.message.contains("overloaded"));
         assert_eq!(e.code.as_deref(), Some("overloaded_error"));
-        assert!(!e.retryable, "mid-stream errors are non-retryable");
+        assert!(!e.retryable);
+        assert!(
+            e.resumable,
+            "transient overloaded_error should be resumable"
+        );
+
+        let mut d_bad = AnthropicSseDecoder::new();
+        let ev_bad = d_bad.feed(
+            line(
+                "error",
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"bad field"}}),
+            )
+            .as_bytes(),
+        );
+        let e_bad = ev_bad
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Error(e) => Some(e.clone()),
+                _ => None,
+            })
+            .expect("client error surfaced");
+        assert!(!e_bad.retryable && !e_bad.resumable);
     }
 
     #[test]

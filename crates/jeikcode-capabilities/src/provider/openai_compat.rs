@@ -111,10 +111,12 @@ pub struct OpenAiCompatConfig {
     pub max_tokens_field: Option<String>,
     /// 工具参数 Schema 投影方言覆盖。
     pub tool_schema_sanitizer: Option<String>,
-    /// 通用自定义 HTTP Header。
+    /// 通用自定义 Header。
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
+    pub http_policy: crate::http_pool::ProviderHttpPolicy,
 }
 
 /// Canonical native-stack heuristic for whether a model name looks vision-capable.
@@ -181,6 +183,7 @@ impl OpenAiCompatConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            http_policy: Default::default(),
         }
     }
 }
@@ -230,11 +233,12 @@ impl OpenAiCompatProvider {
         let user_agent = cfg.user_agent.clone();
         let url = super::append_endpoint_path_idempotent(&cfg.base_url, "/chat/completions");
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             connect_timeout,
             skip_tls_verify,
             user_agent,
             initial_tls12,
+            cfg.http_policy.clone(),
         )?);
         Ok(Self {
             cfg,
@@ -283,11 +287,30 @@ pub(crate) fn shared_provider_http_client(
     force_tls12: bool,
     force_rebuild: bool,
 ) -> Result<reqwest::Client, ProviderError> {
-    let spec = crate::http_pool::HttpClientSpec::provider(
+    shared_provider_http_client_with_policy(
         connect_timeout,
         skip_tls_verify,
         user_agent,
         force_tls12,
+        force_rebuild,
+        &crate::http_pool::ProviderHttpPolicy::default(),
+    )
+}
+
+pub(crate) fn shared_provider_http_client_with_policy(
+    connect_timeout: std::time::Duration,
+    skip_tls_verify: bool,
+    user_agent: Option<String>,
+    force_tls12: bool,
+    force_rebuild: bool,
+    policy: &crate::http_pool::ProviderHttpPolicy,
+) -> Result<reqwest::Client, ProviderError> {
+    let spec = crate::http_pool::HttpClientSpec::provider_with_policy(
+        connect_timeout,
+        skip_tls_verify,
+        user_agent,
+        force_tls12,
+        policy,
     );
     let res = if force_rebuild {
         crate::http_pool::rebuild_shared_http_client(&spec)
@@ -327,28 +350,47 @@ impl SwappableClient {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new_shared(
         connect_timeout: std::time::Duration,
         skip_tls_verify: bool,
         user_agent: Option<String>,
         initial_tls12: bool,
     ) -> Result<Self, ProviderError> {
-        let initial = shared_provider_http_client(
+        Self::new_shared_with_policy(
+            connect_timeout,
+            skip_tls_verify,
+            user_agent,
+            initial_tls12,
+            crate::http_pool::ProviderHttpPolicy::default(),
+        )
+    }
+
+    pub(crate) fn new_shared_with_policy(
+        connect_timeout: std::time::Duration,
+        skip_tls_verify: bool,
+        user_agent: Option<String>,
+        initial_tls12: bool,
+        policy: crate::http_pool::ProviderHttpPolicy,
+    ) -> Result<Self, ProviderError> {
+        let initial = shared_provider_http_client_with_policy(
             connect_timeout,
             skip_tls_verify,
             user_agent.clone(),
             initial_tls12,
             false,
+            &policy,
         )?;
         Ok(Self {
             current: std::sync::RwLock::new(initial),
             build: Box::new(move |tls12: bool, force_rebuild: bool| {
-                shared_provider_http_client(
+                shared_provider_http_client_with_policy(
                     connect_timeout,
                     skip_tls_verify,
                     user_agent.clone(),
                     tls12,
                     force_rebuild,
+                    &policy,
                 )
             }),
         })
@@ -390,6 +432,10 @@ impl LlmProvider for OpenAiCompatProvider {
 
     fn provider_scope(&self) -> String {
         self.scope()
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
     }
 
     fn bind_session_id(&self, session_id: &str) {
@@ -607,29 +653,12 @@ impl LlmProvider for OpenAiCompatProvider {
                             return;
                         }
                         Ok(Some(Err(e))) => {
-                            if retry::is_stale_connection_error(&e)
-                                || retry::chain_has_tls_corruption(&e)
-                            {
-                                if let Err(rebuild_error) = client.rebuild(
-                                    jeikcode_config::tls::should_cap_url(&url),
-                                ) {
-                                    yield StreamEvent::Error(rebuild_error);
-                                    return;
-                                }
-                            }
-                            yield StreamEvent::Error(ProviderError {
-                                retryable: false,
-                                resumable: true,
-                                message: retry::stream_read_error_message(
-                                    &e,
-                                    if emitted_replay_sensitive {
-                                        retry::StreamReadRecovery::PartialResponse
-                                    } else {
-                                        retry::StreamReadRecovery::Interrupted
-                                    },
-                                ),
-                                ..Default::default()
-                            });
+                            yield StreamEvent::Error(super::build_stream_read_error(
+                                &client,
+                                &url,
+                                &e,
+                                emitted_replay_sensitive,
+                            ));
                             return;
                         }
                         Ok(Some(Ok(chunk))) => {
@@ -1338,7 +1367,7 @@ fn build_request_body_with_overrides(
         };
         body.insert(field.into(), json!(max_tokens));
     }
-    if supports_tool_choice(model) {
+    if !tools.is_empty() && supports_tool_choice(model) {
         match &options.tool_choice {
             ToolChoice::Auto => {}
             ToolChoice::Required => {
@@ -1969,21 +1998,17 @@ impl SseDecoder {
             let envelope = json!({ "error": err });
             let detail = super::extract_http_error_detail(&envelope.to_string());
             let code = super::extract_provider_error_code_from_value(&envelope);
-            out.push(StreamEvent::Error(ProviderError {
-                retryable: false,
-                resumable: false,
-                message: format!(
-                    "provider error: {}",
-                    if detail.is_empty() {
-                        "unknown error"
-                    } else {
-                        &detail
-                    }
-                ),
-                http_status: None,
-                code,
-                retry_after_secs: None,
-            }));
+            let message = format!(
+                "provider error: {}",
+                if detail.is_empty() {
+                    "unknown error"
+                } else {
+                    &detail
+                }
+            );
+            out.push(StreamEvent::Error(super::build_stream_json_error(
+                &envelope, message, code,
+            )));
             self.done = true;
             return;
         }
@@ -2861,6 +2886,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         let out = format_messages(&[m], ReasoningPolicy::Exclude, true, false);
@@ -2884,6 +2910,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         let out = format_messages(&[m], ReasoningPolicy::Exclude, false, false);
@@ -2921,6 +2948,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/jpeg".into(),
                 data: "eHl6".into(),
+                origin: None,
             }],
         );
         let out = format_messages(&[m], ReasoningPolicy::Exclude, true, false);
@@ -2939,6 +2967,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "".into(),
+                origin: None,
             }],
         );
         assert_eq!(
@@ -2955,6 +2984,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         let out = format_messages(&[m], ReasoningPolicy::Exclude, true, false);
@@ -3115,10 +3145,15 @@ mod tests {
             tool_choice: ToolChoice::Specific("todowrite".into()),
             ..Default::default()
         };
+        let tools = vec![ToolDef {
+            name: "todowrite".into(),
+            description: "t".into(),
+            parameters: json!({"type": "object"}),
+        }];
         let body = build_request_body(
             "glm-5.1",
             &[Message::user("hi")],
-            &[],
+            &tools,
             &opts,
             &cfg,
             ReasoningPolicy::Exclude,
@@ -3302,6 +3337,7 @@ mod tests {
             temperature: Some(0.5),
             tool_choice: ToolChoice::Required,
             rate_limit_retry_owner: Default::default(),
+            ..Default::default()
         };
         let tools = vec![ToolDef {
             name: "read".into(),
@@ -3588,6 +3624,29 @@ mod tests {
             tool_choice: ToolChoice::None,
             ..Default::default()
         };
+        let tools = vec![ToolDef {
+            name: "read".into(),
+            description: "r".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let body = build_request_body(
+            "glm",
+            &[Message::user("hi")],
+            &tools,
+            &opts,
+            &cfg,
+            ReasoningPolicy::Exclude,
+        );
+        assert_eq!(body["tool_choice"], "none");
+    }
+
+    #[test]
+    fn tool_choice_none_omitted_when_tools_empty() {
+        let cfg = OpenAiCompatConfig::new("k", "https://x", "glm");
+        let opts = ChatOptions {
+            tool_choice: ToolChoice::None,
+            ..Default::default()
+        };
         let body = build_request_body(
             "glm",
             &[Message::user("hi")],
@@ -3596,7 +3655,7 @@ mod tests {
             &cfg,
             ReasoningPolicy::Exclude,
         );
-        assert_eq!(body["tool_choice"], "none");
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]

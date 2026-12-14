@@ -1408,6 +1408,112 @@ fn print_uninstall_human(result: &UninstallResult) {
     }
 }
 
+/// Check whether any `jeikcode` binary is currently resolvable on the
+/// system PATH (including desktop-installed copies or `~/.local/bin` already
+/// registered in the user's shell rc on Unix).
+pub fn is_cli_on_path() -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let config_dir = jeikcode_config::Config::config_dir();
+    let effective_path = fresh_effective_path_var(None);
+    is_cli_on_path_with(&home, &config_dir, effective_path.as_ref())
+}
+
+fn is_cli_on_path_with(
+    home: &Path,
+    config_dir: &Path,
+    effective_path: Option<&std::ffi::OsString>,
+) -> bool {
+    let target = target_path(home);
+    let marker = read_marker(config_dir);
+    let shell = detect_shell();
+    let rc_files: Vec<String> = marker
+        .as_ref()
+        .map(|m| m.rc_files.clone())
+        .unwrap_or_else(|| vec![rc_file_for_shell(home, &shell).display().to_string()]);
+    !resolve_effective_path_entries(&target, &rc_files, &shell, cfg!(windows), effective_path)
+        .is_empty()
+}
+
+/// Install the currently running `jeikcode` executable into the user's
+/// standard CLI location (`~/.local/bin/jeikcode[.exe]`) and register it on
+/// PATH across Windows, macOS, Linux, and OpenWrt.
+pub fn install_current_cli_to_path() -> Result<String, String> {
+    let home = dirs::home_dir().ok_or_else(|| "cannot determine home directory".to_string())?;
+    let config_dir = jeikcode_config::Config::config_dir();
+    let source =
+        std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let target = target_path(&home);
+
+    if same_path(&source, &target) {
+        #[cfg(windows)]
+        {
+            let dir = target.parent().unwrap_or(&home);
+            prepend_hkcu_path(dir).map_err(|e| format!("cannot update Windows PATH: {e}"))?;
+            return Ok(target.display().to_string());
+        }
+        #[cfg(not(windows))]
+        {
+            let marker = read_marker(&config_dir);
+            let shell = detect_shell();
+            ensure_path_block(&home, marker.as_ref(), &shell)
+                .map_err(|e| format!("cannot update PATH: {e}"))?;
+            maybe_link_openwrt_usr_bin(&target);
+            return Ok(target.display().to_string());
+        }
+    }
+
+    let result = install_for(
+        &home,
+        &config_dir,
+        &source,
+        InstallOptions {
+            replace: true,
+            ensure_path: true,
+            path_only: false,
+            verify_version: true,
+        },
+    );
+    if !result.success {
+        return Err(result
+            .error
+            .unwrap_or_else(|| "failed to install CLI into PATH".to_string()));
+    }
+
+    #[cfg(windows)]
+    {
+        let dir = target.parent().unwrap_or(&home);
+        prepend_hkcu_path(dir).map_err(|e| format!("cannot update Windows PATH: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        maybe_link_openwrt_usr_bin(&target);
+    }
+
+    Ok(result.path)
+}
+
+#[cfg(not(windows))]
+fn maybe_link_openwrt_usr_bin(target: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let is_openwrt = Path::new("/etc/openwrt_release").exists()
+            || Path::new("/etc/openwrt_version").exists()
+            || Path::new("/sbin/procd").exists();
+        let usr_bin = Path::new("/usr/bin");
+        let link = usr_bin.join("jeikcode");
+        if is_openwrt && target != link && usr_bin.is_dir() {
+            let _ = fs::remove_file(&link);
+            let _ = std::os::unix::fs::symlink(target, &link);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = target;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

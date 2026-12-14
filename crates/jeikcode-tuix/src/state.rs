@@ -2658,6 +2658,7 @@ mod tests {
             .push(jeikcode_kernel::message::ImageContent {
                 media_type: "image/png".into(),
                 data: "AAAA".into(),
+                origin: None,
             });
         s.pending_image_hashes.push(0xdead_beef);
         // Submit drains pending_images / hashes (mirrors event_loop logic).
@@ -3043,6 +3044,7 @@ mod tests {
             images: vec![jeikcode_kernel::message::ImageContent {
                 media_type: "image/png".into(),
                 data: "AAAA".into(),
+                origin: None,
             }],
             image_markers: vec![1],
         };

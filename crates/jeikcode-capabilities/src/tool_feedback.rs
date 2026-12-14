@@ -109,6 +109,7 @@ impl ParamError {
             content: self.format_for_model(),
             is_error: true,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -420,7 +421,7 @@ fn collect_path_hints(path: &Path, cwd: &Path) -> (Option<PathBuf>, Vec<PathBuf>
             return (Some(under_cwd), Vec::new());
         }
     }
-    (None, find_similar_entries(path, cwd))
+    (None, find_similar_entries(path))
 }
 
 /// If the model dropped the repo folder (`/parent/foo` while cwd is `/parent/repo`),
@@ -441,11 +442,15 @@ fn try_suggest_under_cwd(path: &Path, cwd: &Path) -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
-fn find_similar_entries(path: &Path, cwd: &Path) -> Vec<PathBuf> {
-    let parent = path
+fn find_similar_entries(path: &Path) -> Vec<PathBuf> {
+    // 仅当目标路径的父目录真实存在时才列举同级相近项；
+    // 绝不回退到 `cwd`，否则 `render_similar_entry` 会把 `cwd` 条目名拼接到不存在的外部父路径上。
+    let Some(parent) = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty() && p.exists())
-        .unwrap_or(cwd);
+    else {
+        return Vec::new();
+    };
     let base = match path.file_name().and_then(|n| n.to_str()) {
         Some(b) if b.len() >= MIN_LEAF_LEN => b.to_lowercase(),
         _ => return Vec::new(),
@@ -702,5 +707,29 @@ mod tests {
             out.contains("Did you mean ../cc-switch/src/config/appConfig.tsx?"),
             "suggestion should preserve input directory prefix and singular grammar: {out}"
         );
+    }
+
+    #[test]
+    fn format_path_not_found_never_splices_cwd_entries_onto_missing_external_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let repo_dir = root.path().join("jeikcode");
+        std::fs::create_dir_all(repo_dir.join("tools")).unwrap();
+        std::fs::write(repo_dir.join("rust-toolchain.toml"), "").unwrap();
+
+        let missing_external = root
+            .path()
+            .join("opencode")
+            .join("packages")
+            .join("opencode")
+            .join("src")
+            .join("tool");
+        let display = missing_external.to_string_lossy().replace('\\', "/");
+        let out = format_path_not_found("grep", &display, &missing_external, &repo_dir);
+
+        assert!(
+            !out.contains("Did you mean"),
+            "must NOT fabricate external paths from cwd entries when external parent is missing: {out}"
+        );
+        assert!(!out.contains("rust-toolchain.toml"), "{out}");
     }
 }

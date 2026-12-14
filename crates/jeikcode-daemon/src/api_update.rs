@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use crate::AppState;
 use jeikcode_coding::config_sync::{
-    apply_selected_diffs, get_last_seen_version, scan_jeikcode_config_diffs, set_last_seen_version,
-    ConfigDiffItem,
+    apply_selected_diffs, current_assets_marker, get_last_seen_version, scan_jeikcode_config_diffs,
+    set_last_seen_version, ConfigDiffItem,
 };
 use jeikcode_config::config::Config;
 
@@ -668,8 +668,13 @@ async fn resolve_desktop_host_info(
                 if let Some(key) = jeikcode_updater::resolve_desktop_installer_key(&rt.bundle_type)
                 {
                     if let Some(entry) = dm.installers.get(key) {
-                        if !entry.url.trim().is_empty() {
-                            installer_url = Some(entry.url.clone());
+                        let resolved_url = jeikcode_updater::resolve_asset_download_url(
+                            latest_version,
+                            &entry.filename,
+                            &entry.url,
+                        );
+                        if !resolved_url.trim().is_empty() {
+                            installer_url = Some(resolved_url);
                         }
                         if !entry.sha256.trim().is_empty() {
                             installer_sha256 = Some(entry.sha256.clone());
@@ -760,7 +765,12 @@ async fn fetch_uncached_update_check(
     };
 
     // 边缘缓存与 GitHub 分页合并后，按通道倒序给出全部历史版本。
-    if let Ok(releases) = jeikcode_updater::list_releases().await {
+    // 轻量轮询（include_desktop_detail == false）跳过耗时的正文补全回源。
+    if let Ok(releases) = jeikcode_updater::get_releases(jeikcode_updater::ReleaseQuery {
+        include_notes: include_desktop_detail,
+    })
+    .await
+    {
         let matched = jeikcode_updater::filter_channel_releases(&releases, updater_channel);
         versions = matched
             .iter()
@@ -1181,7 +1191,8 @@ async fn run_desktop_installer_download(
     *PREPARED_DESKTOP_INSTALLER.lock().unwrap() = None;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<jeikcode_updater::UpgradeEvent>();
-    let url = entry.url.clone();
+    let url =
+        jeikcode_updater::resolve_asset_download_url(&target_tag, &entry.filename, &entry.url);
     let sha256 = entry.sha256.clone();
     let size = entry.size;
     let filename = entry.filename.clone();
@@ -1487,6 +1498,7 @@ pub struct UpgradeDiffsResponse {
 pub async fn get_upgrade_diffs(Query(query): Query<UpgradeDiffsQuery>) -> impl IntoResponse {
     let home = Config::config_dir();
     let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let current_marker = current_assets_marker();
     let last_seen = get_last_seen_version(&home);
 
     if jeikcode_config::config::runtime_state::is_dead() {
@@ -1501,8 +1513,8 @@ pub async fn get_upgrade_diffs(Query(query): Query<UpgradeDiffsQuery>) -> impl I
     let diffs = scan_jeikcode_config_diffs(&home);
 
     if diffs.is_empty() {
-        // 无差异，自动对齐版本标记
-        let _ = set_last_seen_version(&home, &current_ver);
+        // 无差异，自动对齐版本+内置资产指纹标记
+        let _ = set_last_seen_version(&home, &current_marker);
         return Json(UpgradeDiffsResponse {
             should_prompt: false,
             current_version: current_ver,
@@ -1514,7 +1526,8 @@ pub async fn get_upgrade_diffs(Query(query): Query<UpgradeDiffsQuery>) -> impl I
     let should_prompt = if query.force.unwrap_or(false) {
         true
     } else if query.first_launch.unwrap_or(false) {
-        last_seen.as_deref() != Some(&current_ver)
+        // 使用 `v<version>#<assets_hash>` 比对：即便同版本号更新了提示词/默认配置，首次启动也弹窗确认
+        last_seen.as_deref() != Some(current_marker.as_str())
     } else {
         true
     };
@@ -1538,7 +1551,7 @@ pub async fn apply_diffs(
     Json(req): Json<ApplyDiffsRequest>,
 ) -> impl IntoResponse {
     let home = Config::config_dir();
-    let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let current_marker = current_assets_marker();
 
     if jeikcode_config::config::runtime_state::is_dead() {
         return Json(serde_json::json!({
@@ -1574,7 +1587,7 @@ pub async fn apply_diffs(
     }
 
     let applied_count = apply_selected_diffs(selected_items);
-    let _ = set_last_seen_version(&home, &current_ver);
+    let _ = set_last_seen_version(&home, &current_marker);
 
     if applied_count > 0 {
         if prompts_touched {
@@ -1601,18 +1614,48 @@ pub async fn apply_diffs(
 /// POST /api/config/dismiss-diffs
 pub async fn dismiss_diffs() -> impl IntoResponse {
     let home = Config::config_dir();
-    let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
-    let _ = set_last_seen_version(&home, &current_ver);
+    let _ = set_last_seen_version(&home, &current_assets_marker());
 
     Json(serde_json::json!({
         "success": true
     }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ReleaseNotesQuery {
+    pub tag: String,
+}
+
+/// 按 tag 按需懒加载单条历史版本更新公告。
+pub async fn get_release_notes(Query(query): Query<ReleaseNotesQuery>) -> impl IntoResponse {
+    let tag = query.tag.trim();
+    if tag.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "missing tag" })),
+        )
+            .into_response();
+    }
+    match jeikcode_updater::fetch_release_by_tag(tag).await {
+        Ok(rel) => Json(serde_json::json!({
+            "tag": rel.tag_name,
+            "notes": rel.body,
+            "released_at": rel.published_at,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
 /// 注册更新与配置同步路由
 pub fn register_update_routes(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/update/check", get(check_update))
+        .route("/api/update/notes", get(get_release_notes))
         .route("/api/update/status", get(get_status))
         .route("/api/update/execute", post(execute_update))
         .route(

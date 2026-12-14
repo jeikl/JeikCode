@@ -692,6 +692,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "color_quant"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1407,6 +1413,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
+dependencies = [
+ "color_quant",
+ "weezl",
+]
+
+[[package]]
 name = "globset"
 version = "0.4.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1871,10 +1887,25 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "color_quant",
+ "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -1941,7 +1972,7 @@ checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
 
 [[package]]
 name = "jeikcode"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1987,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-auth"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "fs2",
@@ -2008,7 +2039,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-capabilities"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2030,6 +2061,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "ignore",
+ "image",
  "jeikcode-auth",
  "jeikcode-config",
  "jeikcode-kernel",
@@ -2078,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-clix"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2099,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-coding"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2127,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-config"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2146,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-daemon"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2167,6 +2199,7 @@ dependencies = [
  "jeikcode-telemetry",
  "jeikcode-updater",
  "jsonwebtoken",
+ "memchr",
  "mime_guess",
  "pem",
  "portable-pty",
@@ -2201,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-kernel"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2216,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-review"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "async-trait",
  "futures",
@@ -2231,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-telemetry"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2253,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-tuix"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2299,7 +2332,7 @@ dependencies = [
 
 [[package]]
 name = "jeikcode-updater"
-version = "7.5.6"
+version = "7.6.0-beta.1"
 dependencies = [
  "anyhow",
  "chrono",

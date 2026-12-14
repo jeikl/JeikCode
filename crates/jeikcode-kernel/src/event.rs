@@ -319,6 +319,26 @@ pub enum AgentEvent {
         kind: String,
         payload: serde_json::Value,
     },
+    /// 一次 Provider 请求已打开。仅用于驱动 WebUI 的 TTFT 等待计时，
+    /// 不进入模型上下文，也不触发持久化。
+    ModelRequestStarted {
+        request_id: u64,
+    },
+    /// 本轮首个有效内容 Token（思考 / 正文 / 工具调用）已到达。
+    /// `ttft_ms` 从 Provider 请求打开时刻起算，元数据心跳不计入。
+    ModelFirstToken {
+        request_id: u64,
+        message_id: String,
+        ttft_ms: u64,
+    },
+    /// 后端按真实输出 chunk 的 3 秒滑动窗口计算的 TPS。
+    /// 所有实例共享同一值；不读取上游返回的 TPS。
+    ModelPerfUpdate {
+        request_id: u64,
+        message_id: String,
+        ttft_ms: u64,
+        tps: f32,
+    },
     /// Per-LLM-call execution stats (perception side; mirrors the message sidecar).
     Usage(MessageMeta),
     /// Whole-conversation snapshot (reply to Snapshot command). Carries the
@@ -430,6 +450,9 @@ pub enum AgentEvent {
         /// before reporting success; absent for no-op/auto/overflow attempts.
         #[serde(default)]
         snapshot: Option<SessionSnapshot>,
+        /// 全链路压缩观测指标（缓存命中、摘要/换入耗时、退化/夺权/切分标志等）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metrics: Option<crate::message::CompactionMetrics>,
     },
     /// A prepared manual compaction could not be durably checkpointed. The live
     /// conversation and cache epoch are unchanged.

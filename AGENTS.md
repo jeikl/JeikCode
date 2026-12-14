@@ -5,7 +5,7 @@
 ## 1. Core Mechanics & Knowledge Base Maintenance
 
 - **Prompt Lifecycle**: User directory `~/.jeikcode/prompts/` supports hot-reloading. Production baseline prompts are maintained exclusively in `crates/jeikcode-coding/assets/prompts/` and distributed via binaries.
-- **Teaches Sync**: `crates/jeikcode-capabilities/assets/teaches/` serves as the authoritative source for `jeikcode_config` (`action="guide"`). Always sync documentation here when adjusting model configuration logic or tool parameters.
+- **Teaches Scope & Sync**: `crates/jeikcode-capabilities/assets/teaches/` (with its `en/` mirror) serves `jeikcode_config` (`action="guide"`) strictly to document user-editable configuration files, schema fields, CLI entry points, and reload paths exposed by the packaged binary. Sync both Chinese and `en/` docs symmetrically only when user-configurable surfaces change; keep each rule canonical in one topic with one-line cross-references, and never add internal runtime mechanics, built-in tool usage tutorials, or tool parameter docs.
 
 ---
 
@@ -74,7 +74,7 @@ Prefer CI for every command below; run locally only under the CI-first exception
 
 ## 5. Automated Release Pipeline
 
-The release process strictly adheres to [`docs/release-tutorial.md`](./docs/release-tutorial.md):
+The release process strictly follows `.github/workflows/build.yml`, `scripts/platforms.json`, and the steps below:
 
 1. **Version Bump**: Run `npm run bump[:beta|patch|minor|major]` to cascade version numbers repository-wide.
 2. **Changelog**: Document updates at the top of `CHANGELOG.md` following the bilingual template (English section + single line `---` + Chinese section, direct feature and bug fix bullet points without internal technical mechanism paragraphs). The 3 README files maintain a single authoritative reference.

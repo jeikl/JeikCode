@@ -182,8 +182,8 @@ Thumbs.db
 # ------------------------------------------------------------------------------
 # 8. 构建残留/杂项（凭据类规则已移到 `.codegraphignore.graph`）
 #    (Sensitive-credential rules live in `.codegraphignore.graph`:
-#     that file is also the default search exclusion; include_sensitive=true
-#     is the approval-gated switch that can include it.)
+#     grep/glob unconditionally exclude those paths; explicit `read`
+#     goes through SensitivePathGate approval.)
 # ------------------------------------------------------------------------------
 # ------------------------------------------------------------------------------
 # 9. 凭据类规则已移至 `.codegraphignore.graph`（见上方第 8 节说明）。

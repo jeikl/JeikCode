@@ -134,10 +134,9 @@ pub fn prompt_text(req: &PromptRequest) -> (String, Vec<ImageContent>) {
     for block in &req.prompt {
         match block {
             ContentBlock::Text(t) => text.push_str(&t.text),
-            ContentBlock::Image(i) => images.push(ImageContent {
-                media_type: i.mime_type.clone(),
-                data: i.data.clone(),
-            }),
+            ContentBlock::Image(i) => {
+                images.push(ImageContent::user(i.mime_type.clone(), i.data.clone()))
+            }
             _ => {}
         }
     }

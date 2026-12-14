@@ -1,16 +1,31 @@
-# 08 - 自升级与更新源配置指南 (Updates & Releases)
+# 08 - 安装、自升级与更新源配置指南 (Updates & Releases)
 
 ---
 
-## 1. 默认更新源与环境变量覆盖
+## 1. 一键安装与默认更新源
 
-JeikCode 默认从官方 GitHub 仓库拉取更新与版本清单：
+JeikCode 默认优先使用官方加速源 `jeikcode.top`（不可用时自动回退到 GitHub 官方仓库），并支持统一镜像环境变量：
 
-| 配置项 | 默认地址 | 环境变量覆盖 | 说明 |
+### 快速安装（自动检测架构与桌面端/TUI 引导）
+
+```bash
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
+
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+- 安装模式变量：`JEIKCODE_INSTALL_MODE=auto|desktop|tui|cli|both`（默认 `auto`）。
+
+### 更新源与环境变量覆盖
+
+| 配置项 | 默认主源（自动回退 GitHub） | 环境变量覆盖 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **版本清单 (Manifest)** | `https://github.com/jeikl/JeikCode/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | 包含各平台版本号、SHA256 与文件大小。 |
-| **下载基址 (Download Base)** | `https://github.com/jeikl/JeikCode/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | 自动拼接 `/{version}/{asset_name}` 下载二进制。 |
-| **官方代码仓** | `https://github.com/jeikl/JeikCode` | - | 官方源码主页。 |
+| **统一镜像 (Mirror)** | - | `JEIKCODE_MIRROR` | 统一覆盖清单与下载请求（支持代理前缀、`{url}` 模板或自建 `/releases` 根镜像）。 |
+| **版本清单 (Manifest)** | `https://jeikcode.top/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | 包含各平台版本号、SHA256 与文件大小。 |
+| **下载基址 (Download Base)** | `https://jeikcode.top/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | 自动拼接 `/{version}/{asset_name}` 下载二进制。 |
+| **官方代码仓** | `https://github.com/jeikl/JeikCode` | - | 官方源码与 GitHub Releases 回退源。 |
 
 ---
 
@@ -24,10 +39,10 @@ JeikCode 默认从官方 GitHub 仓库拉取更新与版本清单：
 # ==============================================================================
 
 # 自定义版本清单地址
-update_manifest_url = "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json"
+update_manifest_url = "https://jeikcode.top/releases/latest/download/latest.json"
 
 # 自定义下载基址
-update_download_base = "https://github.com/jeikl/JeikCode/releases/download"
+update_download_base = "https://jeikcode.top/releases/download"
 
 # 是否在后台自动检测并下载更新（默认 false）
 auto_update = false
@@ -40,29 +55,30 @@ auto_update_mins = 30
 
 ---
 
-## 3. 升级命令与模式差异 (`/update` / `/upgrade`)
+## 3. 升级与版本维护命令 (`/update` / `/upgrade`)
 
-在 TUI 中输入 `/update` 或 `/upgrade` 与终端 CLI 等价（WebUI 通过顶部更新弹窗与配置同步向导完成）；终端另支持 `jeikcode list` / `up` / `down` / `rollback` 管理通道与版本：
+在 TUI 中输入 `/update` 或 `/upgrade` 与终端 CLI 等价（WebUI 通过顶部更新弹窗与配置同步向导完成）：
 
 ```bash
-# 交互式升级：下载新版并弹出配置差异列表（含 Unified Diff 与敏感字段脱敏），由用户逐项选择是否应用；用户 legacy rules/init 归档至 .legacy/，root 偏好移至 preferences/，已废弃种子文件直接清理（TUI 可输入 /update 或 /upgrade）
+# 交互式就地升级（update / upgrade / up 等价；支持指定通道）
 jeikcode update
-jeikcode upgrade
+jeikcode up main
+jeikcode up beta
 
-# 全自动静默升级：应用默认推荐更新（提示词/规则/teaches/词林），跳过 prompts/order.json、mcp.json、skills 与已自定义的 user-wrap.md
+# 全自动静默升级：应用默认推荐更新，保留现有 prompts/order.json、mcp.json、skills 与 user-wrap.md
 jeikcode update -y
 jeikcode upgrade --yes
 
-# 一键设置更新源并持久化写入 config.toml
-jeikcode update set https://github.com/jeikl/JeikCode
+# 列出历史版本（正式版 / 预览版）与安装指定版本（含降级）
+jeikcode list main
+jeikcode list beta
+jeikcode down main <版本号>
+jeikcode down beta <版本号>
 
-# 查看当前生效的更新源与解析地址
+# 更新源管理与快速回退（与 .bak 交换）
+jeikcode update set <镜像或仓库URL>
 jeikcode update get
-
-# 重置为官方默认更新源
 jeikcode update reset
-
-# 快速回退上一版本
 jeikcode update rollback
 ```
 
@@ -81,12 +97,8 @@ jeikcode --host 0.0.0.0 --port 13457
 - **Windows**：写入注册表当前用户启动项。
 - 非交互环境跳过服务注册向导；端口与 Token 配置持久化于 `~/.jeikcode/webui-listen.json`。
 
-更新/回退只解析发布清单中实际存在的目标（当前为 win/mac/linux 的 x64 与 arm64）。不支持的 32 位用户态与 MIPS 会明确失败，不会下载错误架构的二进制。
+仅支持发布清单中提供的目标平台与架构（Windows / macOS / Linux 的 x64 与 arm64）。
 
 ---
 
-## 5. 热生效说明
-
-- **环境变量**：设置即刻生效，优先级最高。
-- **命令行设置**：`jeikcode update set <URL>` 立即持久化写入 `config.toml`。
-- **手改 `config.toml`**：保存后调用工具 `jeikcode_config(action="reload")` 或输入 `/reload` 即刻生效，无需重启进程。
+> 环境变量优先级最高并即刻生效；`jeikcode update set <URL>` 立即写入 `config.toml`，手改 `config.toml` 后调用 `jeikcode_config(action="reload")` 或输入 `/reload` 生效（详情见 `00`）。

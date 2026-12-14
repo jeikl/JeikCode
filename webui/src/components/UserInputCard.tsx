@@ -19,7 +19,6 @@ import {
   fileToImageData,
   imageBase64Bytes,
   isImageFile,
-  MAX_IMAGES,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_MB,
   MAX_TOTAL_IMAGE_BASE64_BYTES,
@@ -47,22 +46,57 @@ import { AttachmentTray } from './chat/AttachmentTray';
 import { convertPastedImages, pasteText } from './userInputImages';
 import { showToast } from './Toast';
 import { isUserInputBatch, UserInputAnswer, UserInputQuestion, UserInputRequestEvent, UserInputResponseBody } from '../api';
-import { useT } from '../settings';
+import type { CardHeaderDragProps, DragOffset } from '../lib/cardDrag';
+import { UserInputRetiredError, type UserInputSubmitResult } from '../lib/pendingPermission';
+import { useContextCompactionPrefs, useT } from '../settings';
 
 interface UserInputCardProps {
   req: UserInputRequestEvent;
   sessionId?: string;
   onDone: () => void;
-  submitAnswer: (body: UserInputAnswer) => Promise<{ accepted: boolean }>;
+  /** 当服务端明确返回该提问已过期/已取消时触发，供外层弹出温和提示。 */
+  onRetired?: () => void;
+  submitAnswer: (body: UserInputAnswer) => Promise<UserInputSubmitResult>;
   /** Corner stack instead of a blocking overlay. */
   dock?: boolean;
   /** Non-blocking centered stage (foreground active session). */
   center?: boolean;
+  /** Optional header pointer-drag handlers (desktop/non-mobile floating stage). */
+  headerDrag?: CardHeaderDragProps;
+  /** Center-stage drag offset applied to `.center-stage-stack`. */
+  dragOffset?: DragOffset;
+  /** 居中弹窗顶部展示的会话主题胶囊徽章。 */
+  sessionBadge?: preact.ComponentChildren;
 }
 
 type AnswerState = UserInputAnswerState;
 
 const declinedAnswer = (): UserInputResponseBody => ({ declined: true, selected: [], text: null });
+
+/** 统一处理提交/跳过失败：若后端已确认请求过期失效，则直接撤卡而非死锁在弹窗上。 */
+function handleUserInputSubmitError(
+  err: unknown,
+  opts: {
+    doneRef: { current: boolean };
+    sessionId?: string;
+    req: UserInputRequestEvent;
+    onRetired?: () => void;
+    onDone: () => void;
+    setLoading: (loading: boolean) => void;
+    setError: (error: string | null) => void;
+    fallbackError: string;
+  },
+) {
+  if (err instanceof UserInputRetiredError) {
+    opts.doneRef.current = true;
+    clearUserInputDraft(opts.sessionId, opts.req);
+    opts.onRetired?.();
+    opts.onDone();
+    return;
+  }
+  opts.setLoading(false);
+  opts.setError(opts.fallbackError);
+}
 
 function shouldCardHandleKeyEvent(
   cardEl: HTMLElement | null,
@@ -212,6 +246,7 @@ function QuestionBody({
   maxTotalBase64Bytes?: number;
 }) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
   const freeTextRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const processingRef = useRef(false);
@@ -230,9 +265,9 @@ function QuestionBody({
     textInsert?: { text: string; start: number; end: number },
   ) => {
     if (disabled || processingRef.current || state.processing) return;
-    const available = Math.max(0, MAX_IMAGES - state.images.length);
+    const available = Math.max(0, maxSingleRequestImages - state.images.length);
     if (allFiles.length > available) {
-      showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
+      showToast(t('attach.maxImages', { limit: String(maxSingleRequestImages) }), 'error');
     }
     const files = allFiles.slice(0, available);
     const nextTextPatch = (prev: AnswerState) =>
@@ -248,7 +283,7 @@ function QuestionBody({
       state.images.length,
       files.length,
       maxTotalBase64Bytes,
-      MAX_IMAGES,
+      maxSingleRequestImages,
     );
     processingRef.current = true;
     setState((prev) => ({ ...prev, ...nextTextPatch(prev), processing: true }));
@@ -257,7 +292,7 @@ function QuestionBody({
         const images = await convertPastedImages(
           files,
           MAX_IMAGE_BYTES,
-          (file) => fileToImageData(file, budget),
+          (file) => fileToImageData(file, budget, { compressionMode: imageCompressionMode }),
           (kind, file) => {
             const message = kind === 'large'
               ? t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) })
@@ -271,14 +306,14 @@ function QuestionBody({
           const { accepted, skippedByteBudget, skippedCountLimit } = appendImagesWithinBudget(
             prev.images,
             images,
-            MAX_IMAGES,
+            maxSingleRequestImages,
             maxTotalBase64Bytes,
           );
           if (skippedByteBudget > 0) {
             const limitMb = Math.max(1, Math.floor(maxTotalBase64Bytes / (1024 * 1024)));
             showToast(t('attach.totalTooLarge', { mb: String(limitMb) }), 'error');
           } else if (skippedCountLimit > 0) {
-            showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
+            showToast(t('attach.maxImages', { limit: String(maxSingleRequestImages) }), 'error');
           }
           return { ...prev, images: [...prev.images, ...accepted] };
         });
@@ -354,7 +389,7 @@ function QuestionBody({
       onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
     >
-      <p class="permission-lead">{q.question}</p>
+      <p class="permission-lead" dir="auto">{q.question}</p>
 
       {q.mode === 'single' && q.options.length > 0 && (
         <div class="field-group">
@@ -383,8 +418,8 @@ function QuestionBody({
                 </kbd>
               )}
               <span class="user-input-option-body">
-                <span class="user-input-option-label">{opt.label}</span>
-                {opt.description && <span class="user-input-option-desc">{opt.description}</span>}
+                <span class="user-input-option-label" dir="auto">{opt.label}</span>
+                {opt.description && <span class="user-input-option-desc" dir="auto">{opt.description}</span>}
               </span>
             </label>
           ))}
@@ -412,7 +447,7 @@ function QuestionBody({
                 </kbd>
               )}
               <span class="user-input-option-body">
-                <span class="user-input-option-label">{t('userInput.other')}</span>
+                <span class="user-input-option-label" dir="auto">{t('userInput.other')}</span>
               </span>
             </label>
           )}
@@ -420,6 +455,7 @@ function QuestionBody({
             <textarea
               ref={freeTextRef}
               class="user-input-textarea"
+              dir="auto"
               rows={3}
               value={state.freeText}
               onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}
@@ -447,8 +483,8 @@ function QuestionBody({
                 </kbd>
               )}
               <span class="user-input-option-body">
-                <span class="user-input-option-label">{opt.label}</span>
-                {opt.description && <span class="user-input-option-desc">{opt.description}</span>}
+                <span class="user-input-option-label" dir="auto">{opt.label}</span>
+                {opt.description && <span class="user-input-option-desc" dir="auto">{opt.description}</span>}
               </span>
             </label>
           ))}
@@ -466,7 +502,7 @@ function QuestionBody({
                 </kbd>
               )}
               <span class="user-input-option-body">
-                <span class="user-input-option-label">{t('userInput.other')}</span>
+                <span class="user-input-option-label" dir="auto">{t('userInput.other')}</span>
               </span>
             </label>
           )}
@@ -474,6 +510,7 @@ function QuestionBody({
             <textarea
               ref={freeTextRef}
               class="user-input-textarea"
+              dir="auto"
               rows={3}
               value={state.freeText}
               onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}
@@ -488,6 +525,7 @@ function QuestionBody({
         <div class="field-group">
           <textarea
             class="user-input-textarea"
+            dir="auto"
             rows={4}
             value={state.freeText}
             onInput={(e) => set({ freeText: (e.target as HTMLTextAreaElement).value })}
@@ -508,7 +546,7 @@ function QuestionBody({
         <button
           type="button"
           class="user-input-attach-btn"
-          disabled={disabled || state.processing || state.images.length >= MAX_IMAGES}
+          disabled={disabled || state.processing}
           onClick={() => fileInputRef.current?.click()}
           title={`${t('attach.image')} (Ctrl+V)`}
           aria-label={t('attach.image')}
@@ -560,6 +598,9 @@ function CardShell({
   onClose,
   dock,
   center,
+  headerDrag,
+  dragOffset,
+  sessionBadge,
 }: {
   cardRef?: RefObject<HTMLDivElement>;
   title: string;
@@ -569,11 +610,43 @@ function CardShell({
   onClose: () => void;
   dock?: boolean;
   center?: boolean;
+  headerDrag?: CardHeaderDragProps;
+  dragOffset?: DragOffset;
+  sessionBadge?: preact.ComponentChildren;
 }) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
+  const centerTransform =
+    center && dragOffset && (dragOffset.x !== 0 || dragOffset.y !== 0)
+      ? { transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` }
+      : undefined;
+  const headerClass =
+    'modal-header permission-header' +
+    (headerDrag ? ' is-draggable' : '') +
+    (headerDrag?.dragging ? ' is-dragging' : '');
   const card = (
       <div class="modal-card permission-card" ref={cardRef} data-user-input-card="true">
-        <div class="modal-header permission-header">
+        <div
+          class={headerClass}
+          title={headerDrag?.title}
+          onPointerDown={headerDrag?.onPointerDown}
+          onPointerMove={headerDrag?.onPointerMove}
+          onPointerUp={headerDrag?.onPointerUp}
+          onPointerCancel={headerDrag?.onPointerCancel}
+          onDblClick={headerDrag?.onDblClick}
+        >
+          {headerDrag && (
+            <span class="card-drag-grip" aria-hidden="true">
+              <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor">
+                <circle cx="2.5" cy="2.5" r="1.25" />
+                <circle cx="7.5" cy="2.5" r="1.25" />
+                <circle cx="2.5" cy="7" r="1.25" />
+                <circle cx="7.5" cy="7" r="1.25" />
+                <circle cx="2.5" cy="11.5" r="1.25" />
+                <circle cx="7.5" cy="11.5" r="1.25" />
+              </svg>
+            </span>
+          )}
           <span class="permission-logo" aria-hidden="true">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
               <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" />
@@ -598,7 +671,16 @@ function CardShell({
       </div>
   );
   if (dock) return <div class="notify-card">{card}</div>;
-  if (center) return <div class="center-stage">{card}</div>;
+  if (center) {
+    return (
+      <div class="center-stage">
+        <div class="center-stage-stack" style={centerTransform}>
+          {sessionBadge}
+          {card}
+        </div>
+      </div>
+    );
+  }
   return (
     <div
       class="modal-overlay"
@@ -613,8 +695,20 @@ function CardShell({
   );
 }
 
-function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+function SingleCard({
+  req,
+  sessionId,
+  onDone,
+  onRetired,
+  submitAnswer,
+  dock,
+  center,
+  headerDrag,
+  dragOffset,
+  sessionBadge,
+}: UserInputCardProps) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
   const cardRef = useRef<HTMLDivElement>(null);
   const doneRef = useRef(false);
   const [loading, setLoading] = useState(false);
@@ -653,13 +747,22 @@ function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: User
         request_id: req.request_id,
         ...stepDraftToWireResponse(q, stepDraft),
       });
+      if (result.expired) throw new UserInputRetiredError();
       if (!result.accepted) throw new Error('user input response was not accepted');
       doneRef.current = true;
       clearUserInputDraft(sessionId, req);
       onDone();
-    } catch {
-      setLoading(false);
-      setError(t('userInput.error'));
+    } catch (err) {
+      handleUserInputSubmitError(err, {
+        doneRef,
+        sessionId,
+        req,
+        onRetired,
+        onDone,
+        setLoading,
+        setError,
+        fallbackError: t('userInput.error'),
+      });
     }
   }
   async function skip() {
@@ -668,13 +771,22 @@ function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: User
     setError(null);
     try {
       const result = await submitAnswer({ request_id: req.request_id, ...declinedAnswer() });
+      if (result.expired) throw new UserInputRetiredError();
       if (!result.accepted) throw new Error('user input response was not accepted');
       doneRef.current = true;
       clearUserInputDraft(sessionId, req);
       onDone();
-    } catch {
-      setLoading(false);
-      setError(t('userInput.error'));
+    } catch (err) {
+      handleUserInputSubmitError(err, {
+        doneRef,
+        sessionId,
+        req,
+        onRetired,
+        onDone,
+        setLoading,
+        setError,
+        fallbackError: t('userInput.error'),
+      });
     }
   }
 
@@ -700,6 +812,9 @@ function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: User
       title={q.header}
       dock={dock}
       center={center}
+      headerDrag={headerDrag}
+      dragOffset={dragOffset}
+      sessionBadge={sessionBadge}
       closing={loading}
       onClose={() => void skip()}
       footer={
@@ -737,8 +852,20 @@ function SingleCard({ req, sessionId, onDone, submitAnswer, dock, center }: User
   );
 }
 
-function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+function BatchCard({
+  req,
+  sessionId,
+  onDone,
+  onRetired,
+  submitAnswer,
+  dock,
+  center,
+  headerDrag,
+  dragOffset,
+  sessionBadge,
+}: UserInputCardProps) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
   const qs = req.questions as UserInputQuestion[];
   const cardRef = useRef<HTMLDivElement>(null);
   const doneRef = useRef(false);
@@ -808,13 +935,22 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
     try {
       const responses = qs.map((question, idx) => stepDraftToWireResponse(question, allSteps[idx]));
       const result = await submitAnswer({ request_id: req.request_id, responses });
+      if (result.expired) throw new UserInputRetiredError();
       if (!result.accepted) throw new Error('user input response was not accepted');
       doneRef.current = true;
       clearUserInputDraft(sessionId, req);
       onDone();
-    } catch {
-      setLoading(false);
-      setError(t('userInput.error'));
+    } catch (err) {
+      handleUserInputSubmitError(err, {
+        doneRef,
+        sessionId,
+        req,
+        onRetired,
+        onDone,
+        setLoading,
+        setError,
+        fallbackError: t('userInput.error'),
+      });
     }
   }
 
@@ -863,13 +999,22 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
     setError(null);
     try {
       const result = await submitAnswer({ request_id: req.request_id, responses: qs.map(declinedAnswer) });
+      if (result.expired) throw new UserInputRetiredError();
       if (!result.accepted) throw new Error('user input response was not accepted');
       doneRef.current = true;
       clearUserInputDraft(sessionId, req);
       onDone();
-    } catch {
-      setLoading(false);
-      setError(t('userInput.error'));
+    } catch (err) {
+      handleUserInputSubmitError(err, {
+        doneRef,
+        sessionId,
+        req,
+        onRetired,
+        onDone,
+        setLoading,
+        setError,
+        fallbackError: t('userInput.error'),
+      });
     }
   }
 
@@ -898,6 +1043,9 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
       title={`${q.header} (${step + 1}/${qs.length})`}
       dock={dock}
       center={center}
+      headerDrag={headerDrag}
+      dragOffset={dragOffset}
+      sessionBadge={sessionBadge}
       closing={loading}
       onClose={() => void skipAll()}
       footer={
@@ -961,9 +1109,46 @@ function BatchCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserI
   );
 }
 
-export function UserInputCard({ req, sessionId, onDone, submitAnswer, dock, center }: UserInputCardProps) {
+export function UserInputCard({
+  req,
+  sessionId,
+  onDone,
+  onRetired,
+  submitAnswer,
+  dock,
+  center,
+  headerDrag,
+  dragOffset,
+  sessionBadge,
+}: UserInputCardProps) {
   const isBatch = isUserInputBatch(req);
   return isBatch
-    ? <BatchCard req={req} sessionId={sessionId} onDone={onDone} submitAnswer={submitAnswer} dock={dock} center={center} />
-    : <SingleCard req={req} sessionId={sessionId} onDone={onDone} submitAnswer={submitAnswer} dock={dock} center={center} />;
+    ? (
+      <BatchCard
+        req={req}
+        sessionId={sessionId}
+        onDone={onDone}
+        onRetired={onRetired}
+        submitAnswer={submitAnswer}
+        dock={dock}
+        center={center}
+        headerDrag={headerDrag}
+        dragOffset={dragOffset}
+        sessionBadge={sessionBadge}
+      />
+    )
+    : (
+      <SingleCard
+        req={req}
+        sessionId={sessionId}
+        onDone={onDone}
+        onRetired={onRetired}
+        submitAnswer={submitAnswer}
+        dock={dock}
+        center={center}
+        headerDrag={headerDrag}
+        dragOffset={dragOffset}
+        sessionBadge={sessionBadge}
+      />
+    );
 }

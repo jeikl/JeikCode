@@ -80,7 +80,10 @@ export function isStaleProgrammaticStopFrame(
   if (frame.type === 'stopped') return true;
   return (
     frame.type === 'done' &&
-    (frame.stop_reason === 'cancelled' || frame.stop_reason === 'stopped')
+    (frame.stop_reason === 'cancelled'
+      || frame.stop_reason === 'manual_stop'
+      || frame.stop_reason === 'interrupted_by_user'
+      || frame.stop_reason === 'stopped')
   );
 }
 

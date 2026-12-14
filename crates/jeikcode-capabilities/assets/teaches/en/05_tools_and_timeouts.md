@@ -1,61 +1,29 @@
-# 05 - Tools and Timeouts Configuration Guide (Tools & Timeouts)
+# 05 - Tools and Timeouts Configuration Guide
 
 Configuration file path: `~/.jeikcode/config.toml`.
 
 ---
 
-## 1. Command Tool Hard Lifespans & Idle Detection (`[tools.bash]`)
-
-Controls execution timeouts and idle detection for subprocess-spawning tools such as `run_command`:
+## 1. Command Timeouts & Idle Detection (`[tools.bash]`)
 
 ```toml
 [tools.bash]
-max_timeout_secs = 1800         # Hard ceiling for child processes (seconds, default 1800 = 30 mins). Non-overridable by models
-default_timeout_secs = 120      # Default timeout when user omits timeout parameter in !cmd (seconds)
-silent_kill_secs = 60           # Short command check interval (seconds): checks health at interval; does not kill silent waits (0 disables)
-second_levell_secs = 120        # Idle grace window after auto-promotion to batch job (seconds)
-long_bash_command_keyword = []  # Whitelisted long-running command tokens (e.g. ["build", "test"]). Exempt from idle checks, runs up to hard cap
+max_timeout_secs = 1800         # Hard ceiling for child processes (seconds, default 1800 = 30 mins)
+default_timeout_secs = 120      # Default timeout when user omits timeout in !cmd (seconds)
+silent_kill_secs = 60           # Short command check interval (seconds; 0 disables)
+second_levell_secs = 120        # Idle grace window after auto-promotion to long task (seconds)
+long_bash_command_keyword = []  # Command keywords (e.g. ["build", "test"]) exempt from idle checks
 ```
-
-Short commands undergo health checks at every `silent_kill_secs`: pager/REPL/full-screen TUI fingerprints and foreground resident services are terminated; CPU-busy tasks are promoted to long tasks; alive processes that are CPU-idle with no new bytes and no interactive fingerprints are treated as waits, continuing until self-exit or `max_timeout_secs`.
-
-### 1.1 `run_command` Invocation Nuances
-- **Background Daemon Services (`"background": true`)**:
-  - Running resident services in foreground (`npm run dev`, `uvicorn`, etc.) is intercepted and killed by idle checks.
-  - Pass `"background": true` (optional `"settle_secs": 3` sets initial observation grace window, default 3s): If the process does not immediately crash during observation, PID and listening ports are returned, completing the current Turn while detaching the process to background supervision. Startup reports conduct **readiness checks**: probing `127.0.0.1` port availability (`Port: 8899 (accepting on 127.0.0.1)` / `(not reachable on 127.0.0.1 yet)`); when "no output and no listening port" occurs, readiness is explicitly marked **UNVERIFIED**—preventing "process is still alive" from being mistaken for "started successfully".
-  - Subsequent turns automatically report alive status in `<system-reminder>` under `[Active Background Tasks]` (including `pid` and stop commands); non-zero exits trigger a one-shot `[Background Task Alert]` in the next turn.
-  - Terminating background tasks: **Startup notices directly provide copy-paste stop commands**. Windows reports both the workload's `WinPID` (for `taskkill /F /T /PID <WinPID>`) and Git Bash PID (for `kill <GitBashPID>`); both are real process IDs, but `kill` only recognizes the latter. We recommend `taskkill /F /T /PID <WinPID>` (`/T` required to prevent orphaned children) or `kill <GitBashPID>`. If only `WinPID <wrapper shell>` is reported, use `taskkill /F /T /PID <WinPID>` to terminate the entire tree. On Unix use `kill -TERM -<pid>` (negative sign = whole process group).
-- **Windows PowerShell Mode (`"shell": "powershell"`)**:
-  - `"shell": "default"` (default): Executes via Git Bash / CMD.
-  - `"shell": "powershell"`: Executes via 64-bit native PowerShell (UTF-16LE EncodedCommand), bypassing Bash path mangling, optimal for UNC network shares (e.g. `\\192.168.1.10\share$`) or native PowerShell cmdlets.
-
-### 1.2 Path Resolution & Environment Variables (Built-in Tools)
-
-- Built-in tools (`read` / `grep` / `glob` / `edit` / `write` / `code_explore`, etc.) share the **exact same path resolver** as `run_command`: supporting `~`, `$VAR` / `${VAR}` (Windows additionally supports `%VAR%`), as well as paired quote wrapping (e.g. `"$TMPDIR/x"`).
-- Use `"$TMPDIR"` (or `"$TMP"` / `"$TEMP"`) instead of hardcoded `/tmp`, and `"$DESKTOP"` instead of assuming `~/Desktop`: both work identically inside the shell and as **arguments passed to native Windows programs** (python / node / curl). `"$TMPDIR_WIN"` / `"$DESKTOP_WIN"` are aliases for nested non-bash shell scenarios.
-- Undefined environment variables are **preserved verbatim** (never silently stripped); a typo in a variable name stays relative within the workspace and is exposed in error diagnostics rather than escaping to the filesystem drive root.
-
-### 1.3 grep / glob Search Visibility
-
-- Default search covers source, docs, tests, and ordinary config; build artifacts/caches/dependencies are ignored.
-- `glob` includes log paths by default (paths only); `grep` skips log contents by default.
-- `include_ignored=true` opens build artifacts/caches/dependencies.
-- `include_logs=true` independently opens grep log contents (default false, independent from `include_ignored`); glob includes log paths by default.
-- `include_sensitive=true` opens sensitive credential paths; Build/AcceptEdits/Plan prompt, Auto continues.
-- `read` does not apply the ignore filter to an explicit path; sensitive paths go through `SensitivePathGate`.
-- Ignore sources and precedence: global `~/.jeikcode` < project root < project `.jeikcode`; project rules override global. `.codegraphignore.graph` is a separate hard sensitive gate: `include_ignored=true` can never open it, and a project noise `!` cannot re-open a sensitive path.
-- The graph index and grep/glob share one ignore policy but use different profiles: graph indexing also follows `.gitignore`; grep/glob intentionally do **not** apply `.gitignore` to preserve comprehensive search. The graph warm/edit paths also enforce ignore rules, and editing an ignore file invalidates the graph/query cache via its fingerprint.
-- Nested `.codegraphignore` / `.graph` files are loaded by the deep policy: child rules override parent rules; search and full graph indexing use the deep policy. The hard sensitive baseline (`.env*`, keys, `.ssh`, `.jeikcode/auth.toml`, etc.) is independent of `.graph`, so it still holds when that file is missing.
 
 ---
 
-## 2. In-Process Short Timeout Budgets (`[tools.timeouts]`)
+## 2. In-Process Short Timeout Budgets (`[tools.timeouts]` & `[mcp.session]`)
 
-Controls granular timeouts for internal searches, HTTP requests, Skill templates, and lifecycle hooks (isolated from bash hard limits):
+Controls granular timeouts for internal searches, HTTP requests, Skill templates, hooks, and session-scoped MCP processes (isolated from bash hard limits):
 
 ```toml
 [tools.timeouts]
-search_secs = 72            # grep / glob file traversal timeout (seconds)
+search_secs = 20            # grep / glob traversal timeout (seconds, default 20 both inside and outside workspace unless explicitly overridden)
 web_connect_secs = 12       # HTTP connection timeout (seconds)
 web_request_secs = 72       # web_fetch / web_search request timeout (seconds)
 mcp_secs = 180              # Single MCP tool call timeout (seconds)
@@ -69,24 +37,20 @@ idle_ttl_secs = 600         # Idle reclamation timeout for scope="session" MCP p
 
 ---
 
-## 3. Tool Output Compression Policy (`[tools.tool_output]`)
+## 3. Tool Output Allowlist (`[tools.tool_output]`)
 
-Prevents massive tool outputs from exhausting context windows. Non-exempt tools exceeding the threshold are folded and saved as an `artifact`; full output is saved to disk, retrieved on demand via `read(path="artifact://<id>")`:
+Configures the tool allowlist whose outputs bypass folding and remain raw; legacy `max_bytes` / `terminal_max_bytes` have been superseded by dynamic governance and are no longer read from `config.toml`:
 
 ```toml
 [tools.tool_output]
-max_bytes = 65536               # General compression threshold (bytes, default 65536 = 64KiB; 0 disables compression completely)
-terminal_max_bytes = 24576      # Earlier compression threshold for terminal (run_command/bash) (bytes, default 24KiB; 0 follows max_bytes)
-no_fold_tools = [               # Whitelist tools: returned raw and never compressed
+# max_bytes / terminal_max_bytes are deprecated and no longer read from config.toml
+no_fold_tools = [               # Allowlist: returned raw and never folded
     "code_explore",
-    "web_fetch",
     "web_search"
 ]
 ```
 
-- Effective threshold for terminal tools = `min(max_bytes, terminal_max_bytes)`.
-- Exempt tools (`no_fold_tools` list + tools declaring `never_truncate_result()`) completely bypass folding.
-- Both thresholds support environment variable overrides: `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` / `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES` (environment variables take precedence over config.toml).
+- For debugging overrides only, env vars remain supported: `JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES` and `JEIKCODE_TOOL_OUTPUT_TERMINAL_THRESHOLD_BYTES`.
 
 ---
 
@@ -111,29 +75,11 @@ ttft_secs = 180                 # Time to first thinking/content/tool token (ali
 transition_secs = 360           # Transition timeout from thinking completion to first content/tool token
 streaming_sliding_secs = 360    # Sliding window between consecutive content tokens
 first_token_timeout_retries = 6 # Automatic retry attempts upon first token timeout
-compact_threshold = 0.9         # Auto-compaction watermark fraction (0.1–1.0; >= 1.0 disables)
+compact_threshold = 0.88        # Auto high-water compaction fraction (default 0.88; >= 1.0 disables fraction trigger)
 # compact_max_tokens = 350000   # Optional hard token cap for auto-compaction (stricter limit wins)
 ```
 
-Environment variable overrides: `JEIKCODE_CONNECT_TIMEOUT_SECS`, `JEIKCODE_OPEN_TIMEOUT_SECS`, `JEIKCODE_TTFT_SECS` (or `JEIKCODE_FIRST_TOKEN_TIMEOUT_SECS`), `JEIKCODE_TRANSITION_SECS`, `JEIKCODE_STREAMING_SECS` (or `JEIKCODE_STREAM_TIMEOUT_SECS`). Setting to `0` disables that specific timeout stage. SSE ping, `ResponseId`, and `Usage` do not reset the content sliding window.
-
-### Automatic retries (unified ladder)
-
-Every transient failure shares one backoff ladder: `0, 2, 5, 10, 15, 30, 45, 60, 90` seconds (up to 9 attempts, 257 seconds cumulative). The failure kind only decides the cap and the action:
-
-| Failure | Cap | Action |
-| :--- | :---: | :--- |
-| Connect / response-header failure (5xx, 408, 425, transport) | 9 | Resend the whole request |
-| Mid-stream drop (text/reasoning already emitted) | 9 | Keep the output and continue in a new bubble |
-| Mid-stream drop while a tool call is being assembled | 9 | Drop the unfinished call, keep the complete prefix, continue |
-| Stream idle timeout | 9 | Continue when output exists, otherwise resend |
-| First-token timeout | `first_token_timeout_retries` (default 6) | Resend the whole request |
-| Empty response / reasoning-only / malformed | 6 | Resend the whole request |
-| Rate limit 429 | 5 | Wait for the server reset window |
-| Context overflow | 3 | Compact, then resend |
-| Output truncated by length cap | 2 | Continue generating (not a failure) |
-
-One card per incident: every attempt overwrites the progress in place (`retry x/9`), and the card is rewritten with the terminal state once the budget is exhausted or the stream recovers; different incidents get their own cards. 401/403, 400, balance/moderation/model-not-found, decode failures, user cancellation, and policy denials are never retried.
+Environment variable overrides: `JEIKCODE_CONNECT_TIMEOUT_SECS`, `JEIKCODE_OPEN_TIMEOUT_SECS`, `JEIKCODE_TTFT_SECS` (or `JEIKCODE_FIRST_TOKEN_TIMEOUT_SECS`), `JEIKCODE_TRANSITION_SECS`, `JEIKCODE_STREAMING_SECS` (or `JEIKCODE_STREAM_TIMEOUT_SECS`). Setting a timeout to `0` disables that stage.
 
 ---
 
@@ -171,10 +117,4 @@ ai_session_naming = true        # Asynchronously generate session titles using A
 
 ---
 
-## 9. Reload Semantics & Triggering
-
-- **No automatic reload**: Saving edits to `~/.jeikcode/config.toml` does not trigger automatic reload.
-- **Reload Triggers**:
-  1. **Agent Side**: Invoke the built-in tool `jeikcode_config(action="reload")`; takes effect on the next turn immediately after the current turn completes.
-  2. **User Side**: Enter `/reload` in WebUI or TUI terminal to reread configuration immediately.
-- Neither method **requires restarting the JeikCode process**.
+> After editing `config.toml`, call `jeikcode_config(action="reload")` or enter `/reload` to apply changes without restarting (see `00`).

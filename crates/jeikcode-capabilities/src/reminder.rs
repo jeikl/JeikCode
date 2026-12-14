@@ -104,9 +104,10 @@ pub fn unwrap_tag_blocks(text: &str, tag: &str) -> String {
 
 const STEER_MARKER: &str = "[jeikcode-steer]";
 
-/// UI-only: extract the user query from a `<user-query>...</user-query>` + `[jeikcode-steer]`
-/// mid-turn steer envelope without altering regular messages.
-pub fn strip_steer_envelope_for_display(text: &str) -> String {
+/// Strip `[jeikcode-steer]` scheduling guidelines and `<user-query>` wrappers.
+/// When `drop_image_placeholder` is true (UI display), image-only steer envelopes
+/// collapse to empty so WebUI bubbles do not duplicate image placeholders.
+fn strip_steer_envelope(text: &str, drop_image_placeholder: bool) -> String {
     if !text.contains(STEER_MARKER) && !text.contains("<user-query>") {
         return text.to_string();
     }
@@ -115,7 +116,9 @@ pub fn strip_steer_envelope_for_display(text: &str) -> String {
             let after_open = start + "<user-query>".len();
             if let Some(rel_end) = text[after_open..].find("</user-query>") {
                 let inner = text[after_open..after_open + rel_end].trim();
-                if inner == "(The user attached image(s))" || inner == "（用户附加了新的图片）"
+                if drop_image_placeholder
+                    && (inner == "(The user attached image(s))"
+                        || inner == "（用户附加了新的图片）")
                 {
                     return String::new();
                 }
@@ -127,7 +130,8 @@ pub fn strip_steer_envelope_for_display(text: &str) -> String {
                 .replace("<user-query>", "")
                 .replace("</user-query>", "");
             let clean = clean.trim();
-            if clean == "(The user attached image(s))" || clean == "（用户附加了新的图片）"
+            if drop_image_placeholder
+                && (clean == "(The user attached image(s))" || clean == "（用户附加了新的图片）")
             {
                 return String::new();
             }
@@ -135,6 +139,12 @@ pub fn strip_steer_envelope_for_display(text: &str) -> String {
         }
     }
     text.to_string()
+}
+
+/// UI-only: extract the user query from a `<user-query>...</user-query>` + `[jeikcode-steer]`
+/// mid-turn steer envelope without altering regular messages.
+pub fn strip_steer_envelope_for_display(text: &str) -> String {
+    strip_steer_envelope(text, true)
 }
 
 /// Strip assembly-layer `<system-reminder>…</system-reminder>`, `<strong-reminder>…</strong-reminder>`,
@@ -149,6 +159,15 @@ pub fn strip_injected_reminders_for_display(text: &str) -> String {
     let without_sys = strip_tag_blocks(&without_steer, SYSTEM_REMINDER_TAG);
     let without_strong = strip_tag_blocks(&without_sys, STRONG_REMINDER_TAG);
     collapse_display_whitespace(&without_strong)
+}
+
+/// 剥离压缩前缀与摘要输入中的 `<system-reminder>` 及 `[jeikcode-steer]` 运行时调度八股文，
+/// 保留用户真实提问、`[jeikcode-steer]` 内 `<user-query>` 原话及 `<strong-reminder>` 强指令正文。
+pub fn strip_compaction_user_boilerplate(text: &str) -> String {
+    let without_steer = strip_steer_envelope(text, false);
+    let without_sys = strip_tag_blocks(&without_steer, SYSTEM_REMINDER_TAG);
+    let unwrapped_strong = unwrap_strong_reminders(&without_sys);
+    collapse_display_whitespace(&unwrapped_strong)
 }
 
 /// Unwraps `<strong-reminder>…</strong-reminder>` wrappers, keeping the interior text as
@@ -365,6 +384,42 @@ mod tests {
         assert_eq!(
             strip_injected_reminders_for_display("explain <user-query> tag in xml"),
             "explain <user-query> tag in xml"
+        );
+    }
+
+    #[test]
+    fn strip_compaction_user_boilerplate_drops_runtime_wrappers_and_keeps_core_input() {
+        let prompt_with_reminder = format!(
+            "当前仓库的tps状态栏图标算法有点偏低\n\n{}",
+            system_reminder(
+                "Current date: 2026-12-08 (Tue)\n\nCurrent session ID: sid-1 — Use ONLY..."
+            )
+        );
+        assert_eq!(
+            strip_compaction_user_boilerplate(&prompt_with_reminder),
+            "当前仓库的tps状态栏图标算法有点偏低"
+        );
+
+        let steered = "<user-query>\n读一下大众的看法\n</user-query>\n\n[jeikcode-steer]\nYou are currently in the middle of executing a task.";
+        assert_eq!(
+            strip_compaction_user_boilerplate(steered),
+            "读一下大众的看法"
+        );
+
+        let img_steered = "<user-query>\n(The user attached image(s))\n</user-query>\n\n[jeikcode-steer]\n1. Acknowledge";
+        assert_eq!(
+            strip_compaction_user_boilerplate(img_steered),
+            "(The user attached image(s))"
+        );
+
+        let with_strong = format!(
+            "检查问题\n\n{}\n\n{}",
+            strong_reminder("优先用 code_explore"),
+            system_reminder("Current date: 2026-12-08 (Tue)")
+        );
+        assert_eq!(
+            strip_compaction_user_boilerplate(&with_strong),
+            "检查问题\n\n优先用 code_explore"
         );
     }
 }

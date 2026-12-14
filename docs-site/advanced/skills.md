@@ -1,83 +1,92 @@
 # Agent Skills Ecosystem
 
-JeikCode supports modular Agent Skills. Skills package specialized domain instructions, automated workflows, API conventions, and prompt templates into reusable bundles that can be invoked on demand or discovered semantically.
+JeikCode supports modular Agent Skills. A skill packages domain rules, workflows, API conventions, and prompt templates into a reusable unit that the model can load on demand or the user can insert explicitly.
 
----
+## 1. What Is an Agent Skill?
 
-## 1. What is an Agent Skill?
+A Skill is an independent directory containing **trigger specifications, usage guidance, and workflow templates**. The model matches skills to the task, while users can invoke them from the composer or slash-command menu.
 
-Unlike simple one-line prompts, a Skill is an independent operational module with **trigger specifications, execution rules, and prompt templating**.
-When a user's prompt matches the description of an available skill, the agent autonomously activates that workflow; users can also explicitly invoke skills directly in the prompt or slash command menu.
+## 2. Skill Directories & Priority
 
----
+JeikCode scans these directories from low to high priority:
 
-## 2. Directory Hierarchy & Priority
+### Global
 
-JeikCode scans and loads skills in the following order:
+1. `~/.claude/skills`
+2. `~/.agents/skills`
+3. `~/.skills`
+4. `~/.jeikcode/skills` (or the directory configured by `JEIKCODE_HOME`)
 
-1. **Workspace Project-Level**: `<workspace>/.skills/<skill-name>/SKILL.md` (highest priority, version-controlled with the repository);
-2. **Global User-Level**: `~/.jeikcode/skills/<skill-name>/SKILL.md` (shared across all projects).
+### Workspace
 
-Project-level skills override global skills with matching names. The entry file may be named `SKILL.md` or `skill.md` (case-insensitive).
+1. `<workspace>/.claude/skills`
+2. `<workspace>/.agents/skills`
+3. `<workspace>/.skills`
+4. `<workspace>/skills`
+5. `<workspace>/.jeikcode/skills`
 
-Custom slash commands are separate: `commands/*.md` under `~/.jeikcode/commands/`, `<workspace>/.jeikcode/commands/`, `.claude/commands/`, or `.agents/commands/`. They are user-invoked templates, not model-visible skills.
+Later same-name skills override earlier ones, so workspace `.jeikcode/skills` has the highest priority. The entry file may be `SKILL.md` or `skill.md`, case-insensitively.
 
----
+Custom slash commands are not Skills. Files under `~/.jeikcode/commands/`, `<workspace>/.jeikcode/commands/`, `.claude/commands/`, and `.agents/commands/` are user-invoked templates only.
 
-## 3. WebUI Visual Management & Quick Insertion
+## 3. Visual Management in WebUI
 
-In the browser WebUI, discovering and using skills is seamless:
+Open **System Settings → MCP & Skills → Skills** to:
 
-- **Sidebar Skills Panel**: Click the **Skills** icon in the sidebar to browse all loaded skills and view their purpose;
-- **Quick Attachment Menu (`+` Button)**: Click the `+` button beside the input box and choose "Insert Skill" to automatically format and insert `/<skill-name>` into your prompt;
-- **Terminal Inspection**: In the TUI terminal, type `/skills` to list all currently loaded capabilities;
-- **Custom Slash Commands**: commands from the standard `commands/` directories appear in the slash menu; selecting one inserts `/name ` and the daemon expands it before sending.
+- Switch between Global and Workspace scope;
+- Create, edit, import, and delete local skills;
+- Inspect skill source and description;
+- Enable or disable skills;
+- Hot-reload changes immediately after saving.
 
----
+The sidebar **Skills** panel provides quick browsing and toggles. The composer `+` menu inserts `/<skill-name>`. In the terminal, use `/skills` to list active skills or `/reload` to reload them.
 
-## 4. `SKILL.md` Standard Format & Guidelines
+## 4. Disabled State
 
-Each skill is a self-contained directory whose entrypoint must be named `SKILL.md` (or `skill.md`, case-insensitive), containing YAML frontmatter metadata at the top:
+Skill disablement is stored in:
+
+- **Global**: `$JEIKCODE_HOME/skills/disabled.json`
+- **Project**: `<workspace>/.jeikcode/skills/disabled.json`
+
+A same-name skill is unavailable when either scope disables it. Remove the entry to re-enable it.
+
+## 5. `SKILL.md` Format
+
+Each skill is a self-contained directory with YAML Frontmatter at the top of its entry file:
 
 ```markdown
 ---
 name: code-review-expert
-description: Deep code security and performance audit checking for null pointers, race conditions, and resource leaks.
+description: Deep security and performance audit for null pointers, concurrency races, and resource leaks.
 ---
 
 # Code Review Expert Guide
 
-You are an expert systems architect. Review the provided code against these criteria:
+Act as a principal engineer and review the provided code:
 
-1. **Concurrency & Race Conditions**: Are locks held properly? Is there any risk of deadlocks?
-2. **Resource Leaks**: Are open file descriptors, connections, and streams cleanly disposed of?
-3. **Security Vulnerabilities**: SQL injection, unvalidated deserialization, or plaintext secrets.
-4. **Performance Bottlenecks**: Expensive object cloning or unintentional O(N^2) loops.
+1. Concurrency: lock granularity, deadlocks, and shared state;
+2. Resource lifecycle: files, connections, and streams;
+3. Security: SQL injection, deserialization, and plaintext credentials;
+4. Performance: repeated cloning and accidental O(N²) loops.
 
-## Guidelines
-- Highlight the highest severity issues first;
-- Provide exact line references and before/after diff recommendations.
+## Output Requirements
+- Lead with the highest-severity findings;
+- Include line numbers, fixes, and before/after diffs.
 ```
 
----
+## 6. Progressive Structure & Instant Reload
 
-## 5. Recommended Best Practice: Progressive Subdirectory Structure
-
-To prevent a single `SKILL.md` file from overwhelming the model context window during cold starts, adopt a tiered directory layout:
+Complex skills should split references and scripts into subdirectories to avoid loading excessive context at cold start:
 
 ```text
 .skills/my-feature-expert/
-├── SKILL.md            # Core workflow and trigger description (compact, ~100-300 tokens)
-├── references/         # In-depth technical docs and API schemas, read on-demand via read
+├── SKILL.md
+├── references/
 │   └── api-spec.md
-└── scripts/            # Helper scripts, fixtures, or verification templates
+└── scripts/
     └── verify.sh
 ```
 
----
+Skill bodies load verbatim through `use_skill`; `$ARGUMENTS`, `$N`, `${SKILL_DIR}`, and `` !`cmd` `` are not expanded at the skill layer. Custom command templates expand these placeholders before sending.
 
-## 6. Verbatim Skills, Command Templates & Instant Reload
-
-- **Skills are verbatim**: `SKILL.md` is a guide, not a template. `$ARGUMENTS`, `$N`, `${SKILL_DIR}` and `` !`cmd` `` are returned as written when the model loads it via `use_skill`;
-- **Command templates**: custom slash commands (`commands/*.md`) are the template layer. `$ARGUMENTS` / `${ARGUMENTS}`, `$1` / `${1}` (1-based), and `` !`cmd` `` are expanded before the message is sent;
-- **Instant Hot-Reload on Save**: After creating or updating `SKILL.md`, click the **Refresh button** in the WebUI sidebar or execute `/reload` in the terminal. The runtime reloads immediately, and the skill becomes active in your next turn without restarting.
+Saving a skill reloads it immediately through the WebUI settings page or `/reload`. The skill becomes available in the next turn without restarting the process.

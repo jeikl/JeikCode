@@ -11,7 +11,7 @@ use jeikcode_kernel::message::ImageContent;
 use jeikcode_kernel::tool::{Tool, ToolContext, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// Hard safety ceiling for the current in-memory decoder. Default pagination
@@ -19,16 +19,18 @@ use std::sync::Arc;
 /// UTF-8/GB18030 detection and codeintel. Refuse pathological inputs uniformly,
 /// including callers that supplied an offset/limit.
 const MAX_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
-/// Default page size when the caller omits `limit`. Midway between Grok (1000)
-/// and OpenCode (2000). Remainder is always recoverable via `offset` + omit
-/// `limit` (same continuation contract as Grok); do not dump the rest into this page.
-pub const READ_LIMIT_DEFAULT: usize = 1500;
+/// 本地源码默认分页行数（900 行，覆盖绝大多数源码文件单轮直达）。
+pub const READ_LIMIT_DEFAULT: usize = 900;
+/// `artifact://` 回读紧凑默认分页行数（250 行，优先引导 `keyword` 精准查询）。
+pub const ARTIFACT_READ_LIMIT_DEFAULT: usize = 250;
 /// Default context lines above each key_string match.
 pub const READ_UPWARD_DEFAULT: usize = 25;
 /// Default context lines below each key_string match.
 pub const READ_DOWNWARD_DEFAULT: usize = 75;
-/// Hard byte budget for read output (65 KiB = 65536 bytes).
-pub const READ_BYTE_BUDGET: usize = 65536;
+/// 本地源码单页硬字节预算（50 KiB = 51,200 B）。
+pub const READ_BYTE_BUDGET: usize = 50 * 1024;
+/// `artifact://` 回读单页紧凑字节预算（24 KiB = 24,576 B，扣 2 KiB 页脚留 ~22 KiB 正文）。
+pub const ARTIFACT_READ_BYTE_BUDGET: usize = 24 * 1024;
 
 pub const DEFAULT_READ_LIMIT: usize = READ_LIMIT_DEFAULT;
 pub const MAX_READ_OUTPUT_BYTES: usize = READ_BYTE_BUDGET;
@@ -63,21 +65,54 @@ const MAX_LINE_LEN: usize = 2000;
 #[derive(Default, Clone)]
 pub struct ReadFileTool {
     vision: Arc<AtomicBool>,
+    context_window: Arc<AtomicU32>,
     artifact_store: Option<Arc<ArtifactStore>>,
+    shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
 }
 
 impl ReadFileTool {
     pub fn new(vision: bool) -> Self {
         Self {
             vision: Arc::new(AtomicBool::new(vision)),
+            context_window: Arc::new(AtomicU32::new(0)),
             artifact_store: None,
+            shared_compaction_config: None,
         }
+    }
+
+    /// 绑定运行期共享压缩配置句柄，用于按最新用户设置控制图片压缩模式。
+    pub fn with_shared_compaction_config(
+        mut self,
+        config: jeikcode_kernel::message::SharedCompactionConfig,
+    ) -> Self {
+        self.shared_compaction_config = Some(config);
+        self
     }
 
     /// 绑定由 runtime 共享的动态视觉能力标记，使运行中热切换模型时工具立即感知新能力。
     pub fn with_shared_vision(mut self, vision: Arc<AtomicBool>) -> Self {
         self.vision = vision;
         self
+    }
+
+    /// 绑定固定模型上下文窗口（`< 256K` 时自动按窗口缩放本地源码与目录单页上限，`>= 256K` 封顶 `900 行 / 50 KiB`）。
+    pub fn with_context_window(self, context_window: u32) -> Self {
+        self.context_window.store(context_window, Ordering::Release);
+        self
+    }
+
+    /// 绑定由 runtime 共享的动态模型上下文窗口，使运行期热切换模型时单页读取预算即时刷新。
+    pub fn with_shared_context_window(mut self, context_window: Arc<AtomicU32>) -> Self {
+        self.context_window = context_window;
+        self
+    }
+
+    /// 解析当前模型窗口下的本地源码 / 目录读取默认行数与字节上限。
+    fn effective_read_limits(&self) -> (usize, usize) {
+        let budgets = crate::tools::output_artifact::adaptive_tool_output_budgets(
+            self.context_window.load(Ordering::Acquire),
+        );
+        (budgets.read_line_limit, budgets.read_byte_budget)
     }
 
     pub fn with_artifact_store(mut self, store: Arc<ArtifactStore>) -> Self {
@@ -135,8 +170,7 @@ impl RangeMeta {
                 "File: {path}\n\
                  Total Lines: {total_lines} | Total Bytes: {total_bytes}\n\
                  Showing lines {start}-{end} | Remaining: {next_offset}-{total_lines}\n\
-                 To continue: call `read` with offset={next_offset}.\n\
-                 Reading several hundred lines, or the whole file, in one call is safe and expected.\n"
+                 To continue: call `read` with offset={next_offset}.\n"
             )
         }
     }
@@ -300,19 +334,7 @@ fn finish_read_text(mut body: String, footer: &str) -> String {
     body
 }
 
-/// Cap on an image read back to a vision model: base64 inflates ~33% and every image
-/// costs ~1600 tokens, so refuse an oversized one (it would blow the result-size cap /
-/// context) and fall back to the binary-text hint. Generous enough for book covers,
-/// screenshots, diagrams (the real use cases).
-const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
-
-/// MIME type for an image file by extension, or `None` if not a recognized raster image.
-/// Gates which binaries `read_file` hands to a vision model — only true images, never a
-/// PDF / archive / executable (those keep the text recovery hint). The set matches what
-/// the providers actually accept AND the user-paste path (png/jpg/jpeg/gif/webp); BMP is
-/// deliberately EXCLUDED — neither the OpenAI nor Anthropic vision wire format accepts it,
-/// so handing one over would be a hard gateway rejection, strictly worse than the
-/// binary-text dead-end it would replace.
+/// 根据文件扩展名识别光栅图片 MIME；`bmp`/`tiff` 在自动压缩模式下会自动转码为网关兼容的 PNG/JPEG。
 fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
@@ -320,6 +342,8 @@ fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
         "png" => "image/png",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
         _ => return None,
     })
 }
@@ -470,7 +494,7 @@ impl Tool for ReadFileTool {
         &[READ_TOOL_ALIAS]
     }
     fn description(&self) -> &str {
-        "Read file content generously (reading several hundred lines or the whole file in one call is safe and expected), view images, list directories, or inspect truncated output via 'artifact://<artifact_id>'."
+        "Read local source files (default page: 900 lines / 50 KiB), view images, list directories, or inspect truncated tool outputs via 'artifact://<artifact_id>' (compact default page: 250 lines / 24 KiB; prefer `keyword` search)."
     }
     fn parameters_schema(&self) -> serde_json::Value {
         json!({
@@ -486,7 +510,7 @@ impl Tool for ReadFileTool {
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Number of lines to read from `offset` (defaults to 1500). Reading several hundred lines or the whole file in one call is safe and expected. Ignored when keyword is provided."
+                    "description": "Number of lines to read from `offset` (defaults to 900 for files, 250 for `artifact://`). Prefer `keyword` or targeted ranges for large files/artifacts. Ignored when keyword is provided."
                 },
                 "keyword": {
                     "type": "string",
@@ -503,10 +527,14 @@ impl Tool for ReadFileTool {
                 "max_matches": {
                     "type": "integer",
                     "description": "Maximum matches to show for keyword. Used only when keyword is specified; ignored otherwise. If omitted, all matches are shown."
-                }
+                },
+                "priority": super::priority_schema_property()
             },
             "required": ["path"]
         })
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        super::parse_execution_priority(args)
     }
     /// No side effects — a pure read. Makes it `parallel_safe` (concurrent
     /// execution) and allowed in plan mode.
@@ -554,7 +582,15 @@ impl Tool for ReadFileTool {
             let text = String::from_utf8_lossy(&bytes);
             let total_bytes = bytes.len() as u64;
             let display_path = format!("artifact://{artifact_id}");
-            return self.slice_text_response(&a, &text, total_bytes, &display_path, None, false);
+            return self.slice_text_response(
+                &a,
+                &text,
+                total_bytes,
+                &display_path,
+                None,
+                false,
+                true,
+            );
         }
 
         let resolved = resolve_path(&a.path, &ctx.working_dir);
@@ -613,7 +649,8 @@ impl Tool for ReadFileTool {
                 Some(pos) => (pos.max(1) as usize).saturating_sub(1),
                 None => 0,
             };
-            let count = a.limit.unwrap_or(READ_LIMIT_DEFAULT);
+            let (default_limit, dir_byte_budget) = self.effective_read_limits();
+            let count = a.limit.unwrap_or(default_limit);
             let end_idx = start_idx.saturating_add(count).min(total);
             let mut shown = 0usize;
             let mut body = String::new();
@@ -624,8 +661,7 @@ impl Tool for ReadFileTool {
                     .len()
                     .saturating_add(item.rendered.len())
                     .saturating_add(1);
-                if !body.is_empty()
-                    && next_len.saturating_add(DIR_CHROME_RESERVE) > MAX_READ_OUTPUT_BYTES
+                if !body.is_empty() && next_len.saturating_add(DIR_CHROME_RESERVE) > dir_byte_budget
                 {
                     break;
                 }
@@ -693,20 +729,48 @@ impl Tool for ReadFileTool {
             // message, instead of the "cannot display" text dead-end. Gated on
             // `self.vision` (model capability) AND a recognized image type AND a sane
             // size; anything else keeps the existing binary-text + recovery hint.
-            if self.vision.load(Ordering::Acquire) && meta.len() <= MAX_IMAGE_BYTES {
-                if let Some(media_type) = image_media_type(&path) {
-                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    return ok_with_images(
-                        format!(
-                            "[Image output: {} ({} bytes) — attached below for the vision model]",
-                            a.path,
-                            bytes.len()
-                        ),
-                        vec![ImageContent {
-                            media_type: media_type.to_string(),
-                            data,
-                        }],
-                    );
+            if self.vision.load(Ordering::Acquire)
+                && meta.len() <= crate::image_pipeline::MAX_RAW_INPUT_IMAGE_BYTES as u64
+            {
+                if let Some(source_mime) = image_media_type(&path) {
+                    let compression_mode = self
+                        .shared_compaction_config
+                        .as_ref()
+                        .map(|cfg| {
+                            cfg.read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .image_compression_mode
+                        })
+                        .unwrap_or_default();
+                    let raw_len = bytes.len();
+                    let compressed = tokio::task::spawn_blocking(move || {
+                        crate::image_pipeline::compress_image_bytes(
+                            &bytes,
+                            source_mime,
+                            compression_mode,
+                        )
+                    })
+                    .await;
+                    if let Ok(Ok((out_mime, out_bytes))) = compressed {
+                        let out_len = out_bytes.len();
+                        let data = base64::engine::general_purpose::STANDARD.encode(&out_bytes);
+                        return ok_with_images(
+                            format!(
+                                "[Image output: {} ({} bytes, compressed {} -> {}) — attached below for the vision model]",
+                                a.path, out_len, raw_len, out_len
+                            ),
+                            vec![ImageContent::tool(
+                                out_mime,
+                                data,
+                                "read",
+                                Some(display_path.clone()),
+                            )],
+                        );
+                    }
+                    return ok(format!(
+                        "Binary file ({raw_len} bytes), image could not fit multimodal budget.{}",
+                        binary_recovery_hint(&path, &a.path),
+                    ));
                 }
             }
             return ok(format!(
@@ -734,11 +798,20 @@ impl Tool for ReadFileTool {
             },
         };
         let skill_md = path.file_name().is_some_and(|n| n == "SKILL.md");
-        self.slice_text_response(&a, &text, meta.len(), &display_path, Some(&path), skill_md)
+        self.slice_text_response(
+            &a,
+            &text,
+            meta.len(),
+            &display_path,
+            Some(&path),
+            skill_md,
+            false,
+        )
     }
 }
 
 impl ReadFileTool {
+    #[allow(clippy::too_many_arguments)]
     fn slice_text_response(
         &self,
         a: &Args,
@@ -747,7 +820,13 @@ impl ReadFileTool {
         display_path: &str,
         record_path: Option<&std::path::Path>,
         skill_md: bool,
+        is_artifact: bool,
     ) -> ToolResult {
+        let (default_limit, byte_budget) = if is_artifact {
+            (ARTIFACT_READ_LIMIT_DEFAULT, ARTIFACT_READ_BYTE_BUDGET)
+        } else {
+            self.effective_read_limits()
+        };
         // Count and page with iterators instead of collecting `Vec<&str>`: a file
         // containing millions of tiny lines would otherwise spend far more memory
         // on line pointers than on the bounded source bytes themselves.
@@ -826,7 +905,7 @@ impl ReadFileTool {
                         .len()
                         .saturating_add(rendered.len())
                         .saturating_add(FOOTER_RESERVE_BYTES)
-                        > READ_BYTE_BUDGET
+                        > byte_budget
                     {
                         truncated_by_bytes = true;
                         fb_offset = Some(cur_offset);
@@ -857,7 +936,7 @@ impl ReadFileTool {
                         .len()
                         .saturating_add(match_header.len())
                         .saturating_add(FOOTER_RESERVE_BYTES)
-                        > READ_BYTE_BUDGET
+                        > byte_budget
                     {
                         truncated_by_bytes = true;
                         truncated_match_num = match_idx + 1;
@@ -888,7 +967,7 @@ impl ReadFileTool {
                             .len()
                             .saturating_add(rendered.len())
                             .saturating_add(FOOTER_RESERVE_BYTES)
-                            > READ_BYTE_BUDGET
+                            > byte_budget
                         {
                             truncated_by_bytes = true;
                             truncated_match_num = match_idx + 1;
@@ -954,7 +1033,7 @@ impl ReadFileTool {
                 }
                 None => (1, 0),
             };
-            let count = a.limit.unwrap_or(READ_LIMIT_DEFAULT);
+            let count = a.limit.unwrap_or(default_limit);
             (s, s_idx, count)
         };
 
@@ -1020,7 +1099,7 @@ impl ReadFileTool {
                     .len()
                     .saturating_add(rendered.len())
                     .saturating_add(FOOTER_RESERVE_BYTES)
-                    > READ_BYTE_BUDGET
+                    > byte_budget
             {
                 truncated_by_bytes = true;
                 break;
@@ -1592,12 +1671,12 @@ mod tests {
             .await;
 
         assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("1500→line 1500"), "{}", r.content);
-        assert!(!r.content.contains("line 1501"), "{}", r.content);
+        assert!(r.content.contains("900→line 900"), "{}", r.content);
+        assert!(!r.content.contains("line 901"), "{}", r.content);
         assert!(
             r.content
-                .contains("Showing lines 1-1500 | Remaining: 1501-3505")
-                && r.content.contains("offset=1501")
+                .contains("Showing lines 1-900 | Remaining: 901-3505")
+                && r.content.contains("offset=901")
                 && !r.content.contains("read_file("),
             "{}",
             r.content
@@ -1605,16 +1684,12 @@ mod tests {
 
         let page2 = ReadFileTool::default()
             .execute(
-                r#"{"file_path":"notes.txt","offset":1501,"limit":100}"#,
+                r#"{"file_path":"notes.txt","offset":901,"limit":100}"#,
                 &ctx(d.path()),
             )
             .await;
         assert!(!page2.is_error, "{}", page2.content);
-        assert!(
-            page2.content.contains("1501→line 1501"),
-            "{}",
-            page2.content
-        );
+        assert!(page2.content.contains("901→line 901"), "{}", page2.content);
         assert!(!page2.content.contains("read_file("), "{}", page2.content);
     }
 
@@ -1678,7 +1753,7 @@ mod tests {
             "{footer}"
         );
         assert!(
-            footer.contains("Reading several hundred lines, or the whole file, in one call is safe and expected."),
+            !footer.contains("Reading several hundred lines, or the whole file, in one call is safe and expected."),
             "{footer}"
         );
         assert!(
@@ -1958,8 +2033,8 @@ mod tests {
     #[cfg(feature = "codeintel")]
     #[tokio::test]
     async fn large_code_file_returns_the_body_not_a_skeleton() {
-        // Plan A: an unsliced read of a ~1400-line source file must dump the body
-        // in one page, not replace it with a symbol outline that forces offset/limit.
+        // An unsliced read of a ~1400-line source file must return the real numbered
+        // body across the default 900-line page, never replace it with a symbol outline.
         let d = tempfile::tempdir().unwrap();
         let mut src = String::from("fn alpha() {\n");
         for _ in 0..1400 {
@@ -1967,24 +2042,35 @@ mod tests {
         }
         src.push_str("}\nfn beta() {}\n");
         std::fs::write(d.path().join("big.rs"), &src).unwrap();
-        let r = ReadFileTool::default()
+        let page1 = ReadFileTool::default()
             .execute(r#"{"file_path":"big.rs"}"#, &ctx(d.path()))
             .await;
-        assert!(!r.is_error, "{}", r.content);
+        assert!(!page1.is_error, "{}", page1.content);
         assert!(
-            !r.content.contains("File skeleton"),
+            !page1.content.contains("File skeleton"),
             "unsliced read must not hijack into a skeleton: {}",
-            r.content
+            page1.content
         );
+        assert!(page1.content.contains("alpha"), "{}", page1.content);
         assert!(
-            r.content.contains("alpha") && r.content.contains("beta"),
-            "{}",
-            r.content
-        );
-        assert!(
-            r.content.contains("let _ = 1;"),
+            page1.content.contains("let _ = 1;"),
             "body must be present: {}",
-            r.content
+            page1.content
+        );
+        assert!(
+            page1.content.contains("Showing lines 1-900") && page1.content.contains("offset=901"),
+            "1403-line file must paginate at 900 lines: {}",
+            page1.content
+        );
+
+        let page2 = ReadFileTool::default()
+            .execute(r#"{"file_path":"big.rs","offset":901}"#, &ctx(d.path()))
+            .await;
+        assert!(!page2.is_error, "{}", page2.content);
+        assert!(
+            page2.content.contains("beta"),
+            "tail page must contain trailing symbol: {}",
+            page2.content
         );
     }
 
@@ -2116,27 +2202,26 @@ mod tests {
         assert!(!r.is_error, "{}", r.content);
         assert!(
             r.content
-                .contains("Showing lines 1-1500 | Remaining: 1501-1800")
-                && r.content.contains("offset=1501"),
+                .contains("Showing lines 1-900 | Remaining: 901-1800")
+                && r.content.contains("offset=901"),
             "{}",
             r.content
         );
         assert!(!r.content.contains("read_file("), "{}", r.content);
         assert!(r.content.contains("1→line_1"), "{}", r.content);
-        assert!(r.content.contains("1500→line_1500"), "{}", r.content);
-        assert!(!r.content.contains("line_1501"), "{}", r.content);
+        assert!(r.content.contains("900→line_900"), "{}", r.content);
+        assert!(!r.content.contains("line_901"), "{}", r.content);
 
         // Read second page to EOF
         let r2 = ReadFileTool::default()
             .execute(
-                r#"{"file_path":"giant.txt","offset":1501,"limit":500}"#,
+                r#"{"file_path":"giant.txt","offset":901,"limit":900}"#,
                 &ctx(d.path()),
             )
             .await;
         assert!(!r2.is_error, "{}", r2.content);
         assert!(
-            r2.content
-                .contains("Showing lines 1501-1800 | End of file."),
+            r2.content.contains("Showing lines 901-1800 | End of file."),
             "{}",
             r2.content
         );
@@ -2220,20 +2305,22 @@ mod tests {
 
     #[test]
     fn ci_check_keywords_and_constants_integrity() {
-        assert_eq!(READ_LIMIT_DEFAULT, 1500);
+        assert_eq!(READ_LIMIT_DEFAULT, 900);
+        assert_eq!(ARTIFACT_READ_LIMIT_DEFAULT, 250);
         assert_eq!(READ_UPWARD_DEFAULT, 25);
         assert_eq!(READ_DOWNWARD_DEFAULT, 75);
-        assert_eq!(READ_BYTE_BUDGET, 65536);
+        assert_eq!(READ_BYTE_BUDGET, 50 * 1024);
+        assert_eq!(ARTIFACT_READ_BYTE_BUDGET, 24 * 1024);
 
         let tool = ReadFileTool::default();
         let schema = tool.parameters_schema();
         let schema_str = serde_json::to_string(&schema).unwrap();
 
         let keywords = [
-            "1500",
+            "900",
+            "250",
             "25",
             "75",
-            "safe and expected",
             "Ignored when keyword",
             "\"keyword\"",
         ];
@@ -2248,28 +2335,37 @@ mod tests {
             "external schema must not expose key_string: {schema_str}"
         );
 
-        // Schema properties must not contain any "default" keys (defaults live at execution layer)
+        // Schema properties must not contain any "default" keys (defaults live at execution layer),
+        // except the shared scheduling parameter whose schema factory declares it explicitly.
         if let Some(props) = schema.get("properties").and_then(|p| p.as_object()) {
+            assert!(
+                props.get("require_prior_success").is_none(),
+                "read-only read schema must NOT expose require_prior_success: {props:?}"
+            );
             for (field, val) in props {
+                if field == "priority" {
+                    continue;
+                }
                 assert!(
                     val.get("default").is_none(),
                     "property '{field}' in parameters_schema must NOT have a default field"
                 );
             }
         }
+        let priority_args = r#"{"path":"x","priority":-2}"#;
+        assert_eq!(tool.execution_priority(priority_args), -2);
+        assert!(!tool.require_prior_success(r#"{"path":"x","require_prior_success":true}"#));
 
         // Verify cross-crate prompt files consistency when available
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let rules_path = manifest_dir.join("../jeikcode-coding/assets/prompts/System Rules.md");
-        if rules_path.exists() {
-            let rules_content = std::fs::read_to_string(&rules_path).unwrap();
+        let explore_path =
+            manifest_dir.join("../jeikcode-coding/assets/prompts/Explore Strategy.md");
+        if explore_path.exists() {
+            let explore_content = std::fs::read_to_string(&explore_path).unwrap();
             assert!(
-                rules_content.contains("safe and expected"),
-                "System Rules.md must contain 'safe and expected'"
-            );
-            assert!(
-                rules_content.contains("read it in full or read several hundred lines at a time"),
-                "System Rules.md must keep generous-reading guidance"
+                explore_content.contains(".gitignore")
+                    && explore_content.contains("specify that target directory or file explicitly"),
+                "Explore Strategy.md must declare default search filtering & explicit path policy"
             );
         }
 
@@ -2284,6 +2380,32 @@ mod tests {
                 "code_tools_first.rs must not inject a first-turn exploration tail"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn artifact_read_uses_compact_250_lines_and_24kib_budget() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArtifactStore::new(d.path()));
+        let text = (1..=600)
+            .map(|n| format!("artifact_line_{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let id = store.put(text.as_bytes()).unwrap();
+        let tool = ReadFileTool::new(false).with_artifact_store(store);
+        let r = tool
+            .execute(&format!(r#"{{"path":"artifact://{id}"}}"#), &ctx(d.path()))
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(
+            r.content
+                .contains("Showing lines 1-250 | Remaining: 251-600"),
+            "artifact:// must use compact 250-line default page: {}",
+            r.content
+        );
+        assert!(
+            r.content.len() <= ARTIFACT_READ_BYTE_BUDGET + 256,
+            "artifact:// page must stay within 24 KiB budget"
+        );
     }
 
     #[tokio::test]
@@ -2335,7 +2457,7 @@ mod tests {
         assert!(r3a
             .content
             .contains("To continue: call `read` with offset=6."));
-        assert!(r3a.content.contains("safe and expected"));
+        assert!(!r3a.content.contains("safe and expected"));
 
         // 3C: 读到末尾 (start > 1 且 end == total)
         let r3c = ReadFileTool::default()
@@ -2369,7 +2491,7 @@ mod tests {
         assert!(r3b
             .content
             .contains("To continue: call `read` with offset="));
-        assert!(r3b.content.contains("safe and expected"));
+        assert!(!r3b.content.contains("safe and expected"));
     }
 
     #[tokio::test]
@@ -2671,5 +2793,39 @@ mod tests {
                 res.content
             );
         }
+    }
+
+    #[tokio::test]
+    async fn read_page_scales_for_small_windows_and_caps_at_256k_plus() {
+        let d = tempfile::tempdir().unwrap();
+        let long_file = (1..=950)
+            .map(|i| format!("line_{i:04}_padding_text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(d.path().join("big.txt"), &long_file).unwrap();
+
+        let shared_win = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(64_000));
+        let tool = ReadFileTool::default().with_shared_context_window(shared_win.clone());
+
+        // 64K window -> default 600 lines
+        let r64 = tool.execute(r#"{"path":"big.txt"}"#, &ctx(d.path())).await;
+        assert!(!r64.is_error);
+        assert!(
+            r64.content.contains("Showing lines 1-600"),
+            "{}",
+            r64.content
+        );
+        assert!(r64.content.contains("offset=601"));
+
+        // Hot-switch to 1M -> capped at 900 lines (sweet spot ceiling)
+        shared_win.store(1_000_000, std::sync::atomic::Ordering::Release);
+        let r1m = tool.execute(r#"{"path":"big.txt"}"#, &ctx(d.path())).await;
+        assert!(!r1m.is_error);
+        assert!(
+            r1m.content.contains("Showing lines 1-900"),
+            "{}",
+            r1m.content
+        );
+        assert!(r1m.content.contains("offset=901"));
     }
 }

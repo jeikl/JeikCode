@@ -1,105 +1,102 @@
-# Introduction
+# What is JeikCode?
 
-JeikCode is a full-featured, high-performance, open-source **AI Coding Agent** built for professional software engineers. Powered by an ultra-fast Rust runtime, JeikCode combines near-instant startup and minimal memory overhead with a complete developer ecosystem covering rich terminal TUI, modern browser WebUI, lightweight desktop apps, mobile-friendly access, and headless server daemons.
+This agent belongs to you.
 
-::: tip 🚀 Rapid Iteration & Open-Source Co-Creation
-- **Hyper-Fast Updates & Rigorous Code Review**: JeikCode adheres strictly to a developer-first ethos. Whenever community members submit issues, suggest features, or open pull requests, the maintainer team promptly conducts thorough code reviews and releases verified test builds (Beta Channel).
-- **Standing on the Shoulders of Giants**: JeikCode assimilates the finest engineering patterns and real-world advantages of leading AI coding agents while re-architecting the runtime from the ground up for superior performance and execution discipline.
-- **Join the Co-Creation Movement**: We believe the next generation of autonomous coding agents should be shaped by the global developer community. We warmly invite contributors worldwide to submit PRs, share skills, and build the future of AI engineering together!
-:::
+JeikCode is a minimal, cache-obsessed, high-freedom AI coding agent built in Rust. Every prompt is shaped for lean context, aggressive caching, and clear intent. Every tool has been refined repeatedly by the author. Every interaction and design decision comes from observing nearly every agent on the market.
 
----
+It works with tool-oriented models from lightweight to frontier, including Claude, Grok, DeepSeek, and Step, as well as terminal-oriented models such as GPT and Mimo.
 
-## 1. What is JeikCode?
+## Cross-platform
 
-JeikCode is designed to provide professional developers with an ultra-lightweight, highly controllable, and end-to-end intelligent engineering experience:
+JeikCode supports Windows, Linux, macOS, OpenWrt, iStoreOS, and almost every common platform. It runs on desktop, TUI, and web, and can even run on an ordinary 512MB router, Amlogic boxes, Raspberry Pi, NAS devices, and low-end servers. Remote access supports HTTP and HTTPS.
 
-- **⚡ Native High-Performance Concurrency**: Written entirely in Rust with zero heavy runtime dependencies, booting in milliseconds and remaining silky smooth during complex multi-turn, multi-file refactoring tasks.
-- **🌐 Unified Multi-Interface Ecosystem**: Seamless workflows across a keyboard-centric terminal TUI, a full-fledged Web management workspace (WebUI), a lightweight Tauri-powered desktop client, and a headless daemon service designed for CI/CD pipelines and remote servers.
-- **🤖 Full Lifecycle Intelligent Agent**: From repository-wide AST semantic code exploration and calling topology tracking to concurrent atomic file modifications, multi-protocol model orchestration, and Git-like atomic state machines, JeikCode serves as your ultimate engineering copilot and autonomous collaborator.
+<ProductFigure
+  src="/images/product/desktop-workspace.png"
+  alt="JeikCode desktop workspace with sessions, code graph, and Git controls"
+  title="Desktop workspace"
+  description="Sessions, code graphs, Git operations, and the editor live in one workspace."
+/>
 
----
+Native SSH and a powerful Bot Team mode are on the roadmap.
 
-## 2. How Does JeikCode Differ from Other Agents?
+## Minimal
 
-JeikCode focuses on real-world engineering velocity, extreme context efficiency, rigorous tool discipline, and full-stack multi-client ergonomics:
+An AI agent is not better simply because it is smaller.
 
-### 2.1 CodeExplore: Native Tool-Level Deep Retrieval <Badge type="tip" text="Core Engine" />
-**AST Calling Topology & Domain Thesaurus Semantic Search**
+If you have built agents seriously, you know the real work is reducing wheel reinvention, useless reasoning traces, tool errors, format errors, and syntax compatibility problems that code can solve. The model should focus on the problem itself, because that is the expensive part.
 
-- **Broad Multi-Language Support**: Powered by built-in Tree-Sitter parsing engines, natively supporting **Rust, TypeScript, JavaScript, Python, Go, Java, C, C++, C#, Vue, PHP, Ruby**, and 12+ major programming languages.
-- **Repository-Wide AST Topology Mesh**: Deeply traces function definitions, call topologies, trait/interface contracts, and module dependencies, providing the Agent with a global overview of the entire codebase.
-- **Bilingual Thesaurus & Natural Language Retrieval**: While traditional tools rely solely on rigid symbol matches, JeikCode integrates domain bilingual thesauruses (`thesaurus`). **It empowers developers to query code using everyday natural language or business terminology** (e.g., "how is order timeout handled?", "where does the authentication interceptor take effect?"), and the Agent accurately locates core implementations and upstream/downstream call graphs via `code_explore`.
-- **Zero-Touch Incremental Watching**: File changes update incrementally in just 1~3ms with minimal memory footprint and zero idle CPU churn, completely eliminating manual re-indexing.
+## High cache efficiency
 
-::: info 💡 Thesaurus-Powered Exploration
-Instead of firing naive brute-force greps across your repo, CodeExplore maps high-level developer questions directly into concrete symbol topology networks.
-:::
+Every JeikCode request follows the behavior of the four major AI protocols. Cache hit rates can reach 97% or higher, preserving first-token speed and keeping costs under control.
 
----
+<ProductFigure
+  src="/images/product/cache-hit-rate.png"
+  alt="JeikCode token and cache usage panel"
+  title="Cache hits and token usage"
+  description="Inspect context, input, cache, and output usage directly after each request."
+/>
 
-### 2.2 98–99% KV-Cache Protection (Sacred Floor) <Badge type="tip" text="Core Moat" />
-**Byte-Level Prefix Stability, Zero Cache Thrashing & Slashing Token Costs**
+## Speed
 
-- **98–99% Prompt Caching Hit Rate**: Built upon strict append-only immutability and the `sacred_floor` memory preservation guarantee, keeping system prompts and repo rules byte-frozen across turns.
-- **Eliminating Cache Thrashing**: Conventional agents continually modify system prompts or inject dynamic headers, triggering frequent cloud-side KV cache invalidation and latency spikes. JeikCode guarantees rock-solid prefix stability—compaction never touches the sacred floor.
-- **Rapid Time-To-First-Token & 90%+ Cost Reduction**: Near-total cache hit rates dramatically compress TTFT to milliseconds and slash LLM token costs by over 90% in heavy production refactoring.
+We drew inspiration from CodeGraph, the open-source code-graph MCP that became hugely popular. In production, however, it did not work well for us: it favors code symbols over natural language.
 
-::: tip 🛡️ Why Cache Stability is a Productivity Lifeline
-In complex codebases with tens of thousands of lines and multi-turn sessions, robust KV Cache protection ensures refactoring remains lightning fast without escalating bills.
-:::
+So the author created CodeExplore, a local vectorized code-graph tool built around that idea. It lets you find core business code directly through natural language, with an extremely restrained tool-context design.
 
----
+## Full control
 
-### 2.3 Minimalist Prompts & Strict Discipline <Badge type="tip" text="~9–11k Initial Tokens" />
-**Extreme Context Efficiency, Fully Open-Source & Hot-Reloadable**
+We have the freedom of Pi, but with more restraint than Pi's minimalism.
 
-- **Extreme Token Efficiency**: JeikCode adheres to extreme engineering minimalism, eliminating bloated system context overhead. **A standard initial greeting requires only ~9–11k tokens**, reserving the vast majority of the valuable context window strictly for your source code.
-- **Rigorous Behavioral Discipline**: Prompt designs balance cutting-edge frontier models and lightweight smaller models, enforcing strict guidelines (concurrency-first execution, immediate error self-correction, closed-loop verification) to eliminate hallucinations and destructive behavior.
-- **Open-Source & Live-Reloadable**: All prompt assets are fully open-source and customizable at both project and global levels via Markdown and YAML. Changes take effect instantly without restarting sessions.
+You can customize every JeikCode prompt, tool, MCP server, Skill, global rule, and project scope. Pi is a good agent product, but its reasoning experience can be hostile to agents: minimal tool design and context setup turn a one-step command into five steps of wheel reinvention, while irrelevant quoting errors waste more time.
 
----
+<ProductFigureGrid
+  :items="[
+    {
+      src: '/images/product/prompt-customization.png',
+      alt: 'JeikCode prompt and rule settings',
+      title: 'Prompts and rules',
+      description: 'Configure system rules, execution strategy, and prompt wrapping globally or per workspace.',
+    },
+    {
+      src: '/images/product/mcp-configuration.png',
+      alt: 'JeikCode MCP server management',
+      title: 'MCP servers',
+      description: 'Manage external tools, connection health, and scope in one place.',
+    },
+    {
+      src: '/images/product/skills-management.png',
+      alt: 'JeikCode Skills management',
+      title: 'Skills',
+      description: 'Turn domain knowledge into reusable workflows that activate on demand.',
+    },
+  ]"
+/>
 
-### 2.4 Cross-Platform & Remote Access <Badge type="info" text="Mobile Optimized" />
-**Full Ecosystem Coverage, Mobile WebUI & Enterprise-Grade Security**
+## Interaction
 
-- **Multi-Client Unified Workflow**:
-  - **Terminal TUI**: A terminal interface featuring syntax highlighting, keybindings, and collapsible live tool execution cards.
-  - **Modern WebUI**: Built-in Git version control, multi-turn prompt history, multi-project workspace management, and drag-and-drop interactions.
-  - **Desktop Client**: Built with Tauri 2.0, providing native system notifications, tray integration, and OS-level ergonomics.
-  - **Mobile-Responsive Experience**: Specifically optimized for phone and tablet browsers with responsive touch controls, enabling on-the-go code reviews, task dispatching, and remote builds from anywhere.
-- **Security-First Remote Authentication**: Run headlessly as a background daemon with remote access. Binding to non-loopback network interfaces strictly requires a secure authentication Token, safeguarding systems against unauthorized port scanning.
+Every shortcut and design detail comes from the author's own pain points.
 
-::: warning 🔒 Security Safeguards
-When exposed over local networks or public IP addresses, the backend strictly requires token authentication (`--token` or `JEIKCODE_SERVER_TOKEN`), rejecting unauthenticated access by design.
-:::
+You can answer agent questions with number keys, go back with Esc, submit with Enter, and use terminal-like up/down command history. The editor also supports VS Code-style Ctrl+Shift+V preview editing.
 
----
+Once you get used to JeikCode, you will complain about every other agent's shortcut design.
 
-### 2.5 Rock-Solid Tooling & Concurrent Atomic Protection <Badge type="warning" text="Git-like State Machine" />
-**Safe Concurrent File Editing for Both Frontier and Smaller Models**
+<ProductFigure
+  src="/images/product/tui-session.png"
+  alt="JeikCode terminal TUI session"
+  title="Terminal TUI"
+  description="Commands, tool execution, and conversation history stay in one keyboard-first flow."
+/>
 
-- **Purpose-Built Production Tools**: Every built-in tool in JeikCode is designed as an industrial-strength instrument rather than a gimmick.
-- **Concurrent Atomic Protection**: When refactoring multiple files simultaneously, JeikCode enforces strict atomic safeguards to prevent dirty writes, race conditions, or accidental data loss.
-- **Git-like State Machine Lifecycle**: Tracks file modifications across turns using a formal state machine. Both powerful frontier models and lightweight smaller models operate safely within these defensive boundaries, backed by one-click undo/rollback checkpoints for worry-free experimentation.
+## Models and protocols
 
----
+JeikCode natively supports OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini protocols, connecting to models such as Claude, GPT, DeepSeek, Grok, Step, and Mimo through those protocols.
 
-### 2.6 Native Support for 4 Major LLM Protocols <Badge type="info" text="Decoupled Architecture" />
-**Seamless Integration Across Global Foundation Models**
+## Roadmap
 
-- **Native Compatibility with 4 Industry Protocols**:
-  1. **OpenAI Chat Completions** (industry standard)
-  2. **OpenAI Responses** (next-gen structured outputs and streaming)
-  3. **Anthropic Claude** (native Messages protocol with Prompt Caching)
-  4. **Google Gemini** (native multimodal streaming & ultra-long context)
-- **Decoupled Providers and Models**: Configure multiple distinct model variations (custom reasoning effort, context windows, vision fallback) under a single provider credential with effortless switching.
+- Native SSH access
+- Powerful Bot Team mode
 
----
+## Next steps
 
-### 2.7 Open AI Chat & Third-Party Compatibility Endpoints <Badge type="tip" text="Ecosystem Ready" />
-**Unified AI Gateway with Direct OpenClaw Integration**
-
-- **Built-in Tri-Protocol Compatibility Endpoints**: In addition to powering its own interfaces, the JeikCode server exposes standard **OpenAI Chat Completions**, **OpenAI Responses**, and **Anthropic Messages** compatible API endpoints.
-- **Interoperability with Third-Party Agents**: External developer tools, translation plugins, IDE extensions, or agent frameworks (such as **OpenClaw**) can directly connect to JeikCode as a unified AI gateway and dialog proxy.
-- **Stateful Conversation Contract**: `/v1/*` endpoints admit only the newest user message; client history, system prompts, and client tools are ignored. Sessions resume through the `user` key, and every turn runs in Auto mode without approval modals. See [API Compatibility Endpoints](/usage/api-compat) for the full contract.
+- [Install JeikCode](./installation)
+- [Quickstart](./getting-started)
+- [Configure models](./configuration)

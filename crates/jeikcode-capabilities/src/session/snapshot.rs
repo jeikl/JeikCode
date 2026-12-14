@@ -32,6 +32,8 @@ use super::{
 #[derive(Default)]
 struct TurnAccum {
     started_ms: i64,
+    paused_since_ms: Option<i64>,
+    accumulated_paused_ms: u64,
     round_count: u32,
     tool_calls: u32,
     total_tokens: u32,
@@ -251,6 +253,23 @@ impl SnapshotHook {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TurnAccum> {
         self.accum.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 暂停本轮计时（等待用户审批或回答 `request_user_input` 时调用）。
+    pub fn pause_turn_clock(&self) {
+        let mut a = self.lock();
+        if a.paused_since_ms.is_none() {
+            a.paused_since_ms = Some(now_ms());
+        }
+    }
+
+    /// 恢复本轮计时，并将本段人工等待时长并入累计扣除。
+    pub fn resume_turn_clock(&self) {
+        let mut a = self.lock();
+        if let Some(since) = a.paused_since_ms.take() {
+            let delta = u64::try_from((now_ms() - since).max(0)).unwrap_or(0);
+            a.accumulated_paused_ms = a.accumulated_paused_ms.saturating_add(delta);
+        }
     }
 
     fn enqueue_inflight_save(&self, snapshot: SessionSnapshot, replay_safe: bool) {
@@ -923,6 +942,16 @@ impl LifecycleHooks for SnapshotHook {
         {
             // 独立的块让 MutexGuard 在 await 前明确离开作用域（future 必须 Send）。
             let mut a = self.lock();
+            let preserved_paused_ms = if steer && a.started_ms > 0 {
+                let extra = a
+                    .paused_since_ms
+                    .take()
+                    .and_then(|s| u64::try_from((now_ms() - s).max(0)).ok())
+                    .unwrap_or(0);
+                a.accumulated_paused_ms.saturating_add(extra)
+            } else {
+                0
+            };
             let started_ms = if steer && a.started_ms > 0 {
                 a.started_ms
             } else {
@@ -930,6 +959,7 @@ impl LifecycleHooks for SnapshotHook {
             };
             *a = TurnAccum {
                 started_ms,
+                accumulated_paused_ms: preserved_paused_ms,
                 ..Default::default()
             };
         }
@@ -1096,6 +1126,7 @@ impl LifecycleHooks for SnapshotHook {
         let now = now_ms();
         let (
             mut duration_ms,
+            paused_ms,
             round_count,
             tool_call_count,
             total_tokens,
@@ -1103,9 +1134,16 @@ impl LifecycleHooks for SnapshotHook {
             ctx_window,
             tokens,
         ) = {
-            let a = self.lock();
+            let mut a = self.lock();
+            let active_pause = a
+                .paused_since_ms
+                .take()
+                .and_then(|s| u64::try_from((now - s).max(0)).ok())
+                .unwrap_or(0);
+            let paused_ms = a.accumulated_paused_ms.saturating_add(active_pause);
             (
                 (now - a.started_ms).max(0) as u64,
+                paused_ms,
                 a.round_count,
                 a.tool_calls,
                 a.total_tokens,
@@ -1120,6 +1158,7 @@ impl LifecycleHooks for SnapshotHook {
                 duration_ms = duration_ms.max(now_u64 - root_start_ms);
             }
         }
+        duration_ms = duration_ms.saturating_sub(paused_ms);
         let attribution = self
             .attribution
             .lock()
@@ -2376,6 +2415,49 @@ mod tests {
         assert!(
             manager.has_inflight_snapshot("inflight-save-failure"),
             "the recovery checkpoint must survive a failed canonical save"
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_turn_clock_deducts_wait_time_from_persisted_turn_stat() {
+        let (hook, manager, _dir) = hook("pause-turn-clock");
+        let mut conversation = convo_with(1);
+        hook.turn_start(&mut conversation).await;
+        {
+            let mut a = hook.lock();
+            a.started_ms = now_ms() - 5_000;
+            a.accumulated_paused_ms = 2_200;
+        }
+        hook.pause_turn_clock();
+        {
+            let mut a = hook.lock();
+            a.paused_since_ms = Some(now_ms() - 1_500);
+        }
+        hook.resume_turn_clock();
+        // 第二段尚未恢复的等待（1s）也应在 turn_complete 时自动折算扣除。
+        {
+            let mut a = hook.lock();
+            a.paused_since_ms = Some(now_ms() - 1_000);
+        }
+
+        hook.turn_complete(
+            &conversation,
+            &StopReason::Stopped,
+            &TurnCtx {
+                turn_id: 1,
+                request_id: 1,
+                ..TurnCtx::default()
+            },
+        )
+        .await;
+
+        let meta = manager.read_meta("pause-turn-clock").unwrap();
+        assert_eq!(meta.turn_stats.len(), 1);
+        // 墙钟约 5000ms，累计暂停约 2200 + 1500 + 1000 = 4700ms，持久化耗时应约 <= 800ms。
+        assert!(
+            meta.turn_stats[0].duration_ms <= 800,
+            "expected paused wait time to be deducted, got {}ms",
+            meta.turn_stats[0].duration_ms
         );
     }
 }

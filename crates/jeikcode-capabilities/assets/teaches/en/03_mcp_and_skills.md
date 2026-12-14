@@ -77,7 +77,7 @@ jeikcode mcp logout github
   - `"global"`: Application-wide shared singleton. Reused across all projects and sessions, with lifecycle spanning the entire application. Best for stateless cloud or public APIs (Brave web search, translation) for maximum resource efficiency.
   - `"project"` (default): Project-shared singleton. All sessions under the same project share one background child process, with lifecycle tied to the project. Best for stateless or workspace tools (filesystem, git, code analysis).
   - `"session"`: Isolated per session. Each session spawns an independent child process, injecting `JEIKCODE_SESSION_ID=<current_session_id>` into the child environment. Best for browsers (Playwright), stateful debuggers, or tools requiring dedicated sandboxes.
-  - **Process Idle Reclamation**: Under `scope: "session"`, when switching away from a session and no tool calls occur for longer than `[mcp.session] idle_ttl_secs` (default 600s / 10 minutes), the system automatically reaps the process to free memory; set `idle_ttl_secs = 0` in `config.toml` to disable idle reclamation.
+  - **Process Idle Reclamation**: Idle timeout for `scope: "session"` processes is configured via `[mcp.session] idle_ttl_secs` in `05`.
 - **`maxConcurrentCalls` Concurrency Cap (Per-Server Concurrency Control)**:
   - **Default Value**: `8` (Unset defaults to 8, allowing up to 8 concurrent requests simultaneously; optimal for stateless read-heavy services like filesystem or web search);
   - **Valid Range**: `1` to `64`;
@@ -87,19 +87,7 @@ jeikcode mcp logout github
 - **`disabled` Temporary Disable**:
   - Set to `true` to temporarily disable a server without removing its configuration.
 
-### 1.5 Daemon REST API
-
-The daemon provides programmatic endpoints for MCP management with automatic live-runtime reloading:
-
-- `GET /api/mcp/status`: Query active MCP servers and connection statuses.
-- `POST /api/mcp/add`: Dynamically register or update a stdio/http MCP server and reload runtime.
-  - Request body example: `{ "name": "remote-api", "url": "https://mcp.example.com/sse", "trust": true }`
-- `POST /api/mcp/remove`: Dynamically remove an MCP server from configuration and reload.
-  - Request body example: `{ "name": "remote-api", "global": false }`
-- `DELETE /api/mcp/:name`: Delete an MCP server by name.
-- `POST /api/mcp/reload`: Manually trigger an MCP runtime reload.
-
-### 1.6 Reload & Effective Semantics
+### 1.5 Reload & Effective Semantics
 
 Modifying MCP configuration **never requires restarting JeikCode**:
 
@@ -109,7 +97,7 @@ Modifying MCP configuration **never requires restarting JeikCode**:
 | **Terminal Command** | `/mcp reload` | WebUI / TUI rereads configuration and reconnects in background. |
 | **WebUI Interface** | Sidebar MCP menu "Refresh button" | Immediate remounting upon click. |
 | **Status Inspection** | `/mcp` | Displays status of all configured MCP server connections. |
-| **Trust Gate** | `/mcp trust` | Trust gate only decides "can it be loaded": project-level `.jeikcode/mcp.json` / `.mcp.json` is blocked by default in untrusted workspaces, while switches (GLOBAL/PROJECT union-disabled, with Skill toggles stored in `~/.jeikcode/skills/disabled.json` and `.jeikcode/skills/disabled.json`) remain authoritative. WebUI silently trusts when toggling and syncs bidirectionally with the Sidebar over SSE; TUI / CLI requires `/mcp trust`. |
+| **Trust Gate** | `/mcp trust` | Workspace `.jeikcode/mcp.json` / `.mcp.json` is blocked in untrusted workspaces until authorized via `/mcp trust` in TUI / CLI (WebUI trusts automatically when toggled). Server enablement uses `disabled` in `mcp.json`, while Skill toggles persist in `~/.jeikcode/skills/disabled.json` and `.jeikcode/skills/disabled.json`. |
 
 ---
 
@@ -149,13 +137,10 @@ description: Specialized in code review and architecture rule compliance. Activa
 - `scripts/`: Supporting utility scripts or templates.
 
 ### 2.4 Browsing & Reloading
-- Enter `/skills` in WebUI or TUI to browse mounted skills.
-- After adding or modifying `SKILL.md`, call `jeikcode_config(action="reload")` or enter `/reload` to activate on the next turn.
+- Enter `/skills` in WebUI or TUI to browse mounted skills; after editing, reload via any channel in section `1.5`.
 
 ---
 
 ## 3. Plugins Management
 
-- Plugins root directory: `~/.jeikcode/plugins/`.
-- Enter `/plugin` in the TUI (or run `jeikcode plugin` in the CLI) to browse, install, and uninstall plugins.
-- After installing or updating plugins, invoke `jeikcode_config(action="reload")` to apply changes immediately without restart.
+- Plugins directory: `~/.jeikcode/plugins/`. Manage plugins with `/plugin` in TUI or `jeikcode plugin` in CLI, then reload to apply without restart.

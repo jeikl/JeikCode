@@ -81,10 +81,6 @@ Read the privacy policy before configuring external model providers:
 
 `../PRIVACY.md`
 
-Telemetry details are documented here:
-
-`../../../docs/telemetry.md`
-
 ## Common workflows
 
 ### Explain selected code

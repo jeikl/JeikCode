@@ -143,6 +143,39 @@ test('postChatUserInput correlates the answer by session and native request id',
   }
 });
 
+test('postChatUserInput and postLiveUserInput throw UserInputRetiredError when expired', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(
+    JSON.stringify({ accepted: false, expired: true, error: 'user input request is no longer active' }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  )) as typeof fetch;
+
+  try {
+    const { postChatUserInput, postLiveUserInput } = await import('./api.ts');
+    const { UserInputRetiredError } = await import('./lib/pendingPermission.ts');
+    await assert.rejects(
+      () => postChatUserInput('session-1', {
+        request_id: 42,
+        declined: true,
+        selected: [],
+        text: null,
+      }),
+      (err: unknown) => err instanceof UserInputRetiredError,
+    );
+    await assert.rejects(
+      () => postLiveUserInput({
+        request_id: 42,
+        declined: true,
+        selected: [],
+        text: null,
+      }),
+      (err: unknown) => err instanceof UserInputRetiredError,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('a one-question questions payload still uses the batch response protocol', async () => {
   const { isUserInputBatch } = await import('./api.ts');
   assert.equal(isUserInputBatch({
@@ -1115,6 +1148,32 @@ test('getDesktopSettings fallback defaults process_display_mode to key_details w
       })) as typeof fetch;
     const preserved = await getDesktopSettings();
     assert.equal(preserved.process_display_mode, 'full');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('postLiveReasoningEffort forwards queued and deferred flags', async () => {
+  const bodies: any[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(
+      JSON.stringify({ ok: true, deferred: false, queued: true }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const { postLiveReasoningEffort } = await import('./api.ts');
+    const res = await postLiveReasoningEffort('high', 'provider-a', null, true, 'session-1');
+    assert.deepEqual(res, { deferred: false, queued: true });
+    assert.deepEqual(bodies[0], {
+      reasoning_effort: 'high',
+      provider: 'provider-a',
+      session_id: 'session-1',
+      clear_thinking_budget: true,
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }

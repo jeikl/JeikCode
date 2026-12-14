@@ -44,7 +44,4 @@ Create `.jeikcode/thesaurus/biz.txt`:
 
 ---
 
-## 3. Hot-Reload Semantics
-
-- **Automatic Hot-Reload**: Editing or creating `*.txt` thesaurus files triggers automatic hot-reloading based on file mtime.
-- No restart or reload command is required; changes take effect immediately on the next symbol search or `code_explore` query.
+> Saving `*.txt` thesaurus files triggers automatic mtime-based hot-reloading for the next search (see `00`).

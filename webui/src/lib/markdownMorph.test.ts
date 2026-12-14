@@ -147,3 +147,30 @@ test('morphChildren preserves existing link and badge nodes across streaming upd
   assert.equal(tail.nodeValue, ' initial streaming more');
   assert.equal((root.childNodes[1] as MockElement).tagName, 'P');
 });
+
+test('morphChildren preserves runtime dir="auto" and dir="ltr" attributes across streaming updates', () => {
+  const root = new MockElement('div');
+  const p = new MockElement('p');
+  p.setAttribute('dir', 'auto');
+  const pText = new MockText('مرحبا ');
+  const code = new MockElement('code');
+  code.setAttribute('dir', 'ltr');
+  code.appendChild(new MockText('foo()'));
+  p.appendChild(pText);
+  p.appendChild(code);
+  root.appendChild(p);
+
+  const nextRoot = new MockElement('div');
+  const nextP = new MockElement('p');
+  const nextCode = new MockElement('code');
+  nextCode.appendChild(new MockText('foo()'));
+  nextP.appendChild(new MockText('مرحبا بالعالم '));
+  nextP.appendChild(nextCode);
+  nextRoot.appendChild(nextP);
+
+  morphChildren(root as unknown as Node, nextRoot as unknown as Node, mockDoc);
+
+  assert.equal(p.getAttribute('dir'), 'auto');
+  assert.equal(code.getAttribute('dir'), 'ltr');
+  assert.equal(pText.nodeValue, 'مرحبا بالعالم ');
+});

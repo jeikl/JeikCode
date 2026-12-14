@@ -1,16 +1,31 @@
-# 08 - Updates and Releases Configuration Guide (Updates & Releases)
+# 08 - Installation, Updates, and Release Sources Guide (Updates & Releases)
 
 ---
 
-## 1. Default Update Sources & Environment Overrides
+## 1. One-Line Install & Default Update Sources
 
-JeikCode pulls updates and version manifests from the official GitHub repository by default:
+JeikCode uses the official accelerated endpoint `jeikcode.top` by default (with automatic fallback to GitHub Releases) and supports unified mirror overrides:
 
-| Item | Default Endpoint | Environment Variable Override | Description |
+### Quick Install (Auto-detects OS/Arch and Desktop/TUI Prompt)
+
+```bash
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
+
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+- Install mode override: `JEIKCODE_INSTALL_MODE=auto|desktop|tui|cli|both` (default `auto`).
+
+### Update Endpoints & Environment Overrides
+
+| Item | Default Primary (GitHub Fallback) | Environment Variable Override | Description |
 | :--- | :--- | :--- | :--- |
-| **Version Manifest** | `https://github.com/jeikl/JeikCode/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | Contains platform versions, SHA256 checksums, and asset sizes. |
-| **Download Base** | `https://github.com/jeikl/JeikCode/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | Concatenates `/{version}/{asset_name}` to download binary packages. |
-| **Official Repository** | `https://github.com/jeikl/JeikCode` | - | Official source repository. |
+| **Unified Mirror** | - | `JEIKCODE_MIRROR` | Overrides manifests and downloads uniformly (proxy prefix, `{url}` template, or `/releases` root mirror). |
+| **Version Manifest** | `https://jeikcode.top/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | Contains platform versions, SHA256 checksums, and asset sizes. |
+| **Download Base** | `https://jeikcode.top/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | Concatenates `/{version}/{asset_name}` to download binary packages. |
+| **Official Repository** | `https://github.com/jeikl/JeikCode` | - | Official source repository and GitHub Releases fallback. |
 
 ---
 
@@ -24,10 +39,10 @@ Configure at the **very top of `~/.jeikcode/config.toml` (before any `[table]`)*
 # ==============================================================================
 
 # Custom version manifest URL
-update_manifest_url = "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json"
+update_manifest_url = "https://jeikcode.top/releases/latest/download/latest.json"
 
 # Custom binary download base URL
-update_download_base = "https://github.com/jeikl/JeikCode/releases/download"
+update_download_base = "https://jeikcode.top/releases/download"
 
 # Automatically check and download updates in background (default false)
 auto_update = false
@@ -40,29 +55,30 @@ auto_update_mins = 30
 
 ---
 
-## 3. Upgrade Commands & Mode Differences (`/update` / `/upgrade`)
+## 3. Upgrade & Version Maintenance Commands (`/update` / `/upgrade`)
 
-Entering `/update` or `/upgrade` in the TUI matches the terminal CLI (WebUI uses the topbar update dialog and config-sync wizard); the CLI also provides `jeikcode list` / `up` / `down` / `rollback` for channel and version management:
+Entering `/update` or `/upgrade` in the TUI matches the terminal CLI (WebUI uses the topbar update dialog and config-sync wizard):
 
 ```bash
-# Interactive upgrade: Downloads new release and opens config diff prompt (unified diff with secrets redacted); legacy rules/init archive to .legacy/, root preference files migrate to preferences/, and obsolete seed files are removed directly
+# Interactive in-place upgrade (`update`, `upgrade`, and `up` are aliases; supports channel selection)
 jeikcode update
-jeikcode upgrade
+jeikcode up main
+jeikcode up beta
 
-# Unattended silent upgrade: Applies default updates (prompts, teaches, thesaurus) while preserving existing prompts/order.json, mcp.json, skills, and customized user-wrap.md
+# Unattended silent upgrade: Applies default updates while preserving existing prompts/order.json, mcp.json, skills, and user-wrap.md
 jeikcode update -y
 jeikcode upgrade --yes
 
-# Set custom update source and persist to config.toml
-jeikcode update set https://github.com/jeikl/JeikCode
+# List release history (stable / beta) and install a specific version (including downgrades)
+jeikcode list main
+jeikcode list beta
+jeikcode down main <version>
+jeikcode down beta <version>
 
-# Inspect currently effective update endpoints
+# Manage update sources and roll back (swap with .bak on disk)
+jeikcode update set <mirror-or-repo-URL>
 jeikcode update get
-
-# Reset to official default update sources
 jeikcode update reset
-
-# Quick rollback to previous version
 jeikcode update rollback
 ```
 
@@ -81,12 +97,8 @@ jeikcode --host 0.0.0.0 --port 13457
 - **Windows**: Writes to registry under current user Run keys.
 - Non-interactive environments skip the service wizard. Port and token configurations persist in `~/.jeikcode/webui-listen.json`.
 
-Updates and rollbacks only resolve targets published in the release manifest (currently x64/arm64 for Windows, macOS and Linux). Unsupported 32-bit userlands and MIPS fail explicitly instead of downloading a wrong-architecture binary.
+Only platform architectures published in the release manifest (x64/arm64 for Windows, macOS, and Linux) are supported.
 
 ---
 
-## 5. Reload & Effective Semantics
-
-- **Environment Variables**: Take effect immediately with highest priority.
-- **CLI Commands**: `jeikcode update set <URL>` persists immediately to `config.toml`.
-- **Manual Edits**: Modifying `config.toml` directly requires invoking `jeikcode_config(action="reload")` or entering `/reload` to apply without process restart.
+> Environment variables apply immediately with highest precedence; `jeikcode update set <URL>` persists to `config.toml` immediately, and manual `config.toml` edits take effect via `jeikcode_config(action="reload")` or `/reload` (see `00`).

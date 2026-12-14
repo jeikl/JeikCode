@@ -2,6 +2,8 @@
  * Mock 状态仓库：为 Vite mock-server 提供 MCP、Skills、Prompts 与桌面设置的完整可交互内存状态。
  */
 
+import type { ImageCleanScope, ImageCompressionMode } from './src/lib/contextCompaction';
+
 export type SettingsConfigScope = 'global' | 'workspace';
 
 export interface MockMcpServerEntry {
@@ -265,6 +267,9 @@ When both built-in tools and terminal commands can achieve the goal, built-in to
 - 'Concurrency First': Batch-call multiple independent \`read\`, \`grep\`, and \`code_explore\` invocations concurrently.
 </explore_strategy>`;
 
+const DEFAULT_TOOLCALL_BATCH = `Try your best to batch tool calls and control their sequence to improve speed.
+`;
+
 const DEFAULT_USER_INPUT_WRAP_CONTENT = `{{input}}`;
 
 const DEFAULT_FIRST_USER_QUERY_CONTENT = `{{user_input_wrap}}
@@ -321,6 +326,21 @@ export class MockSettingsStore {
     hide_taskbar_icon: false,
     hide_taskbar_icon_supported: true,
     toggle_shortcut: 'Ctrl+Alt+J',
+  };
+
+  /** 上下文与压缩设置的本地 Mock 状态（与前端 ContextCompactionSettings 字段保持一致）。 */
+  contextSettings = {
+    compaction_strategy: 'precompute' as 'precompute' | 'legacy',
+    compact_threshold: 0.88,
+    precompact_lead_tokens: 0,
+    precompact_max_threshold: 0.95,
+    precompact_max_wait_secs: 10,
+    fresh_keep_ratio: 0.25,
+    image_clean_scope: 'synthetic_only' as ImageCleanScope,
+    max_single_request_images: 10,
+    max_history_images: 0,
+    max_history_image_mb: 32,
+    image_compression_mode: 'auto' as ImageCompressionMode,
   };
 
   private globalMcp: MockMcpScopeDoc;
@@ -1066,7 +1086,22 @@ export class MockSettingsStore {
         source: 'global' as const,
         content: DEFAULT_USER_INPUT_WRAP_CONTENT,
       },
-      user_blocks: [] as MockPromptBlock[],
+      user_blocks: [
+        {
+          id: 'usr-1',
+          label: 'Toolcall Batch',
+          role: 'user' as const,
+          kind: 'core_editable' as const,
+          source: 'builtin' as const,
+          file_path: '~/.jeikcode/prompts/Toolcall Batch.md',
+          readonly: false,
+          deletable: false,
+          resettable: true,
+          enabled: true,
+          content: DEFAULT_TOOLCALL_BATCH,
+          default_content: DEFAULT_TOOLCALL_BATCH,
+        },
+      ] as MockPromptBlock[],
       first_user_query: {
         file_path: '',
         source: 'global' as const,
@@ -1199,7 +1234,7 @@ export class MockSettingsStore {
   }) {
     const scope = body.scope === 'global' ? 'global' : 'workspace';
     const dir = normDir(body.working_dir);
-    if ((body.user_blocks || []).some((b) => b.kind === 'core_editable')) {
+    if ((body.user_blocks || []).some((b) => b.kind === 'core_editable' && b.role !== 'user')) {
       return { ok: false, error: 'Built-in system blocks cannot be moved to User Prompt Area' };
     }
     const seenLabels = new Set<string>();

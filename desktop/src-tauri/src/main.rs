@@ -20,6 +20,9 @@ use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_updater::UpdaterExt;
 
+#[cfg(windows)]
+mod windows_autostart;
+
 static DESKTOP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// 与 `jeikcode_updater::RESTART_REQUESTED_EXIT_CODE` 对齐的显式重启退出码。
@@ -32,12 +35,18 @@ const RESTART_REQUESTED_EXIT_CODE: i32 = 75;
 struct WebuiOrigin {
     host: String,
     port: u16,
+    token: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinkAction {
     StayInWebview,
     OpenExternal,
+    Block,
+}
+
+fn is_allowed_external_scheme(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
 }
 
 /// Tauri 自己的页面。交给系统浏览器会去连一个不存在的 `tauri.localhost`。
@@ -78,37 +87,31 @@ fn is_launched_webui(url: &tauri::Url, origin: &WebuiOrigin) -> bool {
 
 /// 顶层导航：只有壳页面和这次的 WebUI 留在窗口里。
 /// `http://localhost:3000` 这类本机开发服务改由系统浏览器打开，避免盖掉当前界面。
+/// 非 `http`/`https` 外部协议（如 `file://`、`ms-msdt:`、`search-ms:` 等）一律拦截，
+/// 防止页面内链接触发系统任意程序或本地文件执行。
 fn navigation_action(url: &tauri::Url, origin: Option<&WebuiOrigin>) -> LinkAction {
     if is_shell_internal_url(url) {
         return LinkAction::StayInWebview;
     }
-    // 回环地址上的内部重载、端口变更或携带 desktop=1 标志的均保留在窗口内，绝不弹出到系统浏览器
-    if let Some(host) = url.host_str() {
-        if is_loopback_host(host) {
-            if url.query().is_some_and(|q| q.contains("desktop=")) {
-                return LinkAction::StayInWebview;
-            }
-            if origin.is_some() {
-                let (_h, saved_port, _t) = saved_webui_listen();
-                if url.port() == Some(saved_port) {
-                    return LinkAction::StayInWebview;
-                }
-            }
-        }
-    }
     if origin.is_some_and(|origin| is_launched_webui(url, origin)) {
         return LinkAction::StayInWebview;
     }
-    LinkAction::OpenExternal
+    if is_allowed_external_scheme(url) {
+        LinkAction::OpenExternal
+    } else {
+        LinkAction::Block
+    }
 }
 
 /// Markdown 链接带 `target="_blank"`，走新窗口而不是顶层导航。
-/// 除 Tauri 虚拟地址外一律交给系统浏览器，包括本机其它端口。
+/// 除 Tauri 虚拟地址外，仅 `http`/`https` 允许交给系统浏览器，其余协议一律拦截。
 fn new_window_action(url: &tauri::Url) -> LinkAction {
     if is_shell_internal_url(url) {
         LinkAction::StayInWebview
-    } else {
+    } else if is_allowed_external_scheme(url) {
         LinkAction::OpenExternal
+    } else {
+        LinkAction::Block
     }
 }
 
@@ -119,9 +122,20 @@ fn remember_webui_origin(slot: &Mutex<Option<WebuiOrigin>>, url: &str) {
     let (Some(host), Some(port)) = (parsed.host_str(), parsed.port()) else {
         return;
     };
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(WebuiOrigin {
+    let token = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "token")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty());
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let preserved_token = guard
+        .as_ref()
+        .filter(|prev| prev.port == port && prev.host.eq_ignore_ascii_case(host))
+        .and_then(|prev| prev.token.clone());
+    *guard = Some(WebuiOrigin {
         host: host.to_string(),
         port,
+        token: token.or(preserved_token),
     });
 }
 
@@ -335,8 +349,16 @@ fn terminate_managed_child(app: &tauri::AppHandle) {
             let _ = child.wait();
         }
     }
-    // 兜底 1：读取当前配置端口，向 /shutdown 发送优雅关停请求（即使子进程句柄丢失也能通知关停）
-    let (_host, port, token) = saved_webui_listen();
+    // 兜底 1：优先使用运行中子进程的 WebuiOriginSlot（含真实端口与临时/运行期 token），
+    // 若尚未记录再回退读取配置文件中的端口，向 /shutdown 发送优雅关停请求
+    let live_origin = app
+        .try_state::<WebuiOriginSlot>()
+        .and_then(|slot| slot.0.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let (_host, cfg_port, cfg_token) = saved_webui_listen();
+    let (port, token) = match live_origin {
+        Some(origin) if origin.port > 0 => (origin.port, origin.token.or(cfg_token)),
+        _ => (cfg_port, cfg_token),
+    };
     if port > 0 {
         send_desktop_shutdown(port, token.as_deref());
     }
@@ -426,14 +448,23 @@ fn external_browser_url(url: &tauri::Url) -> String {
     url.to_string()
 }
 
-fn open_in_external_browser(url: &str) {
-    if url.contains("tauri.localhost")
-        || url.starts_with("tauri://")
-        || url.starts_with("about:")
-        || url.starts_with("data:")
-    {
-        return;
+fn sanitize_external_browser_url(raw: &str) -> Option<String> {
+    let parsed = tauri::Url::parse(raw.trim()).ok()?;
+    if !is_allowed_external_scheme(&parsed) || is_shell_internal_url(&parsed) {
+        return None;
     }
+    let host = parsed.host_str()?;
+    if host.is_empty() || host.eq_ignore_ascii_case("tauri.localhost") {
+        return None;
+    }
+    Some(parsed.as_str().to_string())
+}
+
+fn open_in_external_browser(url: &str) {
+    let Some(safe_url) = sanitize_external_browser_url(url) else {
+        return;
+    };
+    let url = safe_url.as_str();
     #[cfg(target_os = "windows")]
     {
         use std::ffi::OsStr;
@@ -611,14 +642,8 @@ fn desktop_settings_path() -> PathBuf {
     jeikcode_dir().join("desktop-settings.json")
 }
 
-/// Persist ONE field without clobbering the rest of `desktop-settings.json`.
-///
-/// The daemon owns `agent_mode_policy` / `agent_global_mode` in the same file.
-/// The old native handler rewrote the whole document with only `close_action`,
-/// so choosing "remember my choice" on the close prompt silently erased the
-/// global Agent mode policy — the setting then snapped back after a refresh or
-/// restart. Read-modify-write keeps native and daemon writers convergent.
-fn save_close_action(action: &str) {
+/// 以读-改-写方式原子更新 `desktop-settings.json` 指定字段，避免覆盖 daemon 或其他写者持有的字段。
+fn patch_desktop_settings(mutate: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
     let path = desktop_settings_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -628,10 +653,7 @@ fn save_close_action(action: &str) {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
-    root.insert(
-        "close_action".to_string(),
-        serde_json::Value::String(action.to_string()),
-    );
+    mutate(&mut root);
     let body = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .unwrap_or_else(|_| "{}".to_string());
     // Atomic replace so the daemon never reads a half-written document.
@@ -639,6 +661,22 @@ fn save_close_action(action: &str) {
     if std::fs::write(&tmp, body).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+/// Persist ONE field without clobbering the rest of `desktop-settings.json`.
+///
+/// The daemon owns `agent_mode_policy` / `agent_global_mode` in the same file.
+/// The old native handler rewrote the whole document with only `close_action`,
+/// so choosing "remember my choice" on the close prompt silently erased the
+/// global Agent mode policy — the setting then snapped back after a refresh or
+/// restart. Read-modify-write keeps native and daemon writers convergent.
+fn save_close_action(action: &str) {
+    patch_desktop_settings(|root| {
+        root.insert(
+            "close_action".to_string(),
+            serde_json::Value::String(action.to_string()),
+        );
+    });
 }
 
 fn load_close_action() -> String {
@@ -718,7 +756,7 @@ fn windows_autostart_command_line(exe_path: &Path) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_autostart_windows(enabled: bool) -> Result<(), String> {
+fn apply_autostart_windows_registry(enabled: bool) -> Result<(), String> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     const HKEY_CURRENT_USER: isize = -2147483647i32 as isize;
@@ -895,27 +933,28 @@ fn apply_autostart_windows(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_autostart(app: &tauri::AppHandle, enabled: bool) {
+fn apply_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let _ = app;
-        if let Err(error) = apply_autostart_windows(enabled) {
-            eprintln!("[desktop] autostart apply failed: {error}");
-        }
+        let exe =
+            std::env::current_exe().map_err(|error| format!("current_exe failed: {error}"))?;
+        windows_autostart::apply(enabled, &exe, apply_autostart_windows_registry)
     }
     #[cfg(not(target_os = "windows"))]
     {
         let autolaunch = app.autolaunch();
         let current = autolaunch.is_enabled().unwrap_or(false);
-        let result = if enabled && !current {
-            autolaunch.enable()
+        if enabled && !current {
+            autolaunch
+                .enable()
+                .map_err(|error| format!("autolaunch enable failed: {error}"))
         } else if !enabled && current {
-            autolaunch.disable()
+            autolaunch
+                .disable()
+                .map_err(|error| format!("autolaunch disable failed: {error}"))
         } else {
             Ok(())
-        };
-        if let Err(error) = result {
-            eprintln!("[desktop] autostart apply failed: {error}");
         }
     }
 }
@@ -942,8 +981,10 @@ fn apply_toggle_shortcut(app: &tauri::AppHandle, accelerator: &str) {
 }
 
 /// Poll the shared settings file (saved by ANY WebUI instance via the daemon)
-/// and apply OS-level changes on the UI thread. One-second cadence, one small
-/// file — no busy loop and no cross-instance event plumbing needed.
+/// and apply OS-level changes. Autostart on Windows spawns `schtasks.exe`, so it
+/// executes on this background thread instead of blocking the WebView2 UI thread;
+/// failures revert `autostart` and record `autostart_error` so System Settings
+/// never reports a false success.
 fn watch_desktop_shell_settings(app: tauri::AppHandle, mut applied: ShellSettings) {
     std::thread::spawn(move || {
         let path = desktop_settings_path();
@@ -962,7 +1003,7 @@ fn watch_desktop_shell_settings(app: tauri::AppHandle, mut applied: ShellSetting
                 continue;
             }
             last = current;
-            let Some(settings) = load_shell_settings_opt() else {
+            let Some(mut settings) = load_shell_settings_opt() else {
                 // Transient read/parse failure: keep the last applied snapshot.
                 continue;
             };
@@ -970,23 +1011,71 @@ fn watch_desktop_shell_settings(app: tauri::AppHandle, mut applied: ShellSetting
                 continue;
             }
             let previous = applied.clone();
-            applied = settings.clone();
-            let handle = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                if settings.autostart != previous.autostart {
-                    apply_autostart(&handle, settings.autostart);
-                }
-                if settings.toggle_shortcut != previous.toggle_shortcut {
-                    apply_toggle_shortcut(&handle, &settings.toggle_shortcut);
-                }
-                if settings.hide_taskbar_icon != previous.hide_taskbar_icon {
-                    if let Some(window) = handle.get_webview_window("main") {
-                        if let Err(error) = window.set_skip_taskbar(settings.hide_taskbar_icon) {
-                            eprintln!("[desktop] skip taskbar update failed: {error}");
-                        }
+            if settings.autostart != previous.autostart {
+                #[cfg(target_os = "windows")]
+                let autostart_res = apply_autostart(&app, settings.autostart);
+                #[cfg(not(target_os = "windows"))]
+                let autostart_res = {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                    let handle = app.clone();
+                    let next_enabled = settings.autostart;
+                    if app
+                        .run_on_main_thread(move || {
+                            let _ = tx.send(apply_autostart(&handle, next_enabled));
+                        })
+                        .is_err()
+                    {
+                        Err("failed to dispatch autostart on main thread".to_string())
+                    } else {
+                        rx.recv()
+                            .unwrap_or_else(|e| Err(format!("autostart channel failed: {e}")))
+                    }
+                };
+                match autostart_res {
+                    Ok(()) => {
+                        patch_desktop_settings(|root| {
+                            root.remove("autostart_error");
+                        });
+                    }
+                    Err(error) => {
+                        eprintln!("[desktop] autostart apply failed: {error}");
+                        patch_desktop_settings(|root| {
+                            root.insert(
+                                "autostart".to_string(),
+                                serde_json::Value::Bool(previous.autostart),
+                            );
+                            root.insert(
+                                "autostart_error".to_string(),
+                                serde_json::Value::String(error),
+                            );
+                        });
+                        settings.autostart = previous.autostart;
                     }
                 }
-            });
+                // 更新 mtime，防止本次写回 `autostart_error` 或回滚标志被下一轮轮询重复触发。
+                last = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok();
+            }
+            applied = settings.clone();
+            if settings.toggle_shortcut != previous.toggle_shortcut
+                || settings.hide_taskbar_icon != previous.hide_taskbar_icon
+            {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if settings.toggle_shortcut != previous.toggle_shortcut {
+                        apply_toggle_shortcut(&handle, &settings.toggle_shortcut);
+                    }
+                    if settings.hide_taskbar_icon != previous.hide_taskbar_icon {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            if let Err(error) = window.set_skip_taskbar(settings.hide_taskbar_icon)
+                            {
+                                eprintln!("[desktop] skip taskbar update failed: {error}");
+                            }
+                        }
+                    }
+                });
+            }
         }
     });
 }
@@ -1090,16 +1179,12 @@ fn main() {
                     navigation_action(url, guard.as_ref())
                 };
                 match action {
-                    LinkAction::StayInWebview => {
-                        if !is_shell_internal_url(url) {
-                            remember_webui_origin(&nav_origin, url.as_str());
-                        }
-                        true
-                    }
+                    LinkAction::StayInWebview => true,
                     LinkAction::OpenExternal => {
                         open_in_external_browser(&external_browser_url(url));
                         false
                     }
+                    LinkAction::Block => false,
                 }
             })
             .on_new_window(move |url, _features| {
@@ -1191,7 +1276,22 @@ fn main() {
                 }
             });
             setup_system_tray(app).expect("初始化系统托盘图标失败");
-            apply_autostart(app.handle(), settings.autostart);
+            match apply_autostart(app.handle(), settings.autostart) {
+                Ok(()) => {
+                    patch_desktop_settings(|root| {
+                        root.remove("autostart_error");
+                    });
+                }
+                Err(error) => {
+                    eprintln!("[desktop] autostart apply failed: {error}");
+                    patch_desktop_settings(|root| {
+                        root.insert(
+                            "autostart_error".to_string(),
+                            serde_json::Value::String(error),
+                        );
+                    });
+                }
+            }
             apply_toggle_shortcut(app.handle(), &settings.toggle_shortcut);
             watch_desktop_shell_settings(app.handle().clone(), settings);
 
@@ -2289,11 +2389,31 @@ fn read_url(
 }
 
 pub fn extract_webui_url(text: &str) -> Option<String> {
-    let start = text.find("http://").or_else(|| text.find("https://"))?;
-    let rest = &text[start..];
-    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
-    let url = rest[..end].trim_end_matches(|c: char| matches!(c, ')' | '。' | '，' | '"' | '\''));
-    url.contains("token=").then(|| url.to_string())
+    let mut offset = 0usize;
+    while let Some(slice) = text.get(offset..) {
+        let Some(rel_start) = [slice.find("http://"), slice.find("https://")]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
+            break;
+        };
+        let abs_start = offset + rel_start;
+        let rest = &text[abs_start..];
+        let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+        let candidate =
+            rest[..end].trim_end_matches(|c: char| matches!(c, ')' | '。' | '，' | '"' | '\''));
+        if let Ok(parsed) = tauri::Url::parse(candidate) {
+            if parsed
+                .query_pairs()
+                .any(|(k, v)| k == "token" && !v.is_empty())
+            {
+                return Some(candidate.to_string());
+            }
+        }
+        offset = abs_start + 4;
+    }
+    None
 }
 
 fn health_ready(port: u16) -> bool {
@@ -2496,6 +2616,7 @@ mod tests {
         WebuiOrigin {
             host: host.to_string(),
             port,
+            token: None,
         }
     }
 
@@ -2630,6 +2751,71 @@ mod tests {
         }
         let webui = parse_url("http://127.0.0.1:13457/?token=abc");
         assert_eq!(new_window_action(&webui), LinkAction::OpenExternal);
+
+        // Non-http(s) external URI schemes must be blocked (never ShellExecuteW / open / xdg-open).
+        for dangerous in [
+            "file:///C:/Windows/System32/calc.exe",
+            "file://attacker/share/doc.pdf",
+            "ms-msdt:/id%20PCWDiagnostic",
+            "search-ms:query=secret",
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "smb://10.0.0.1/share",
+        ] {
+            let parsed = parse_url(dangerous);
+            assert_eq!(
+                navigation_action(&parsed, Some(&launched)),
+                LinkAction::Block,
+                "navigation_action must block {dangerous}"
+            );
+            assert_eq!(
+                new_window_action(&parsed),
+                LinkAction::Block,
+                "new_window_action must block {dangerous}"
+            );
+            assert_eq!(
+                super::sanitize_external_browser_url(dangerous),
+                None,
+                "sanitize_external_browser_url must reject {dangerous}"
+            );
+        }
+        assert_eq!(
+            super::sanitize_external_browser_url("https://example.com/path?q=1").as_deref(),
+            Some("https://example.com/path?q=1")
+        );
+        assert_eq!(
+            super::sanitize_external_browser_url("https://evil.example/?ref=tauri.localhost")
+                .as_deref(),
+            Some("https://evil.example/?ref=tauri.localhost")
+        );
+        assert_eq!(
+            super::sanitize_external_browser_url("http://tauri.localhost/index.html"),
+            None
+        );
+
+        // Unlaunched loopback ports (even with ?desktop=1) must NOT stay in WebView.
+        assert_eq!(
+            navigation_action(
+                &parse_url("http://127.0.0.1:13459/?desktop=1"),
+                Some(&launched)
+            ),
+            LinkAction::OpenExternal
+        );
+    }
+
+    #[test]
+    fn extract_webui_url_skips_preceding_non_token_urls() {
+        let log = "warning: proxy at https://proxy.example.local:8443/health\n\
+                   notice: docs at http://127.0.0.1:8080/\n\
+                   WebUI ready: http://127.0.0.1:13457/?token=desk-tok-123)\n";
+        assert_eq!(
+            super::extract_webui_url(log).as_deref(),
+            Some("http://127.0.0.1:13457/?token=desk-tok-123")
+        );
+        assert_eq!(
+            super::extract_webui_url("http://127.0.0.1:13457/?token="),
+            None
+        );
     }
 
     #[test]
@@ -2653,7 +2839,14 @@ mod tests {
         let slot = Mutex::new(None);
         remember_webui_origin(&slot, "http://127.0.0.1:13480/?token=abc&desktop=1");
         let stored = slot.lock().unwrap().clone().unwrap();
-        assert_eq!(stored, origin("127.0.0.1", 13480));
+        assert_eq!(stored.host, "127.0.0.1");
+        assert_eq!(stored.port, 13480);
+        assert_eq!(stored.token.as_deref(), Some("abc"));
+
+        // Subsequent navigation on the same origin without ?token= preserves the active token.
+        remember_webui_origin(&slot, "http://127.0.0.1:13480/session/123");
+        let after_nav = slot.lock().unwrap().clone().unwrap();
+        assert_eq!(after_nav.token.as_deref(), Some("abc"));
     }
 
     #[test]

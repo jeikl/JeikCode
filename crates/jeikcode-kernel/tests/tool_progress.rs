@@ -32,6 +32,7 @@ impl Tool for ProgressTool {
             content: "done".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   PermissionRetiredError,
+  UserInputRetiredError,
   decisionTookEffect,
   permissionRetiredInfo,
   resolvePendingAfterDecision,
   stillPendingApproval,
+  stillPendingUserInput,
+  userInputRetired,
   wireDecision,
 } from './pendingPermission.ts';
 
@@ -109,4 +112,19 @@ test('the retired error carries the actionable reason', () => {
   assert.ok(error instanceof Error);
   assert.equal(error.info.reason, 'already_resolved');
   assert.equal(error.info.applied, 'deny');
+});
+
+test('user-input retired helpers distinguish expired prompts from active ones', () => {
+  assert.equal(userInputRetired({ accepted: false, expired: true }), true);
+  assert.equal(userInputRetired({ accepted: false }), false);
+  assert.equal(userInputRetired({ accepted: true }), false);
+
+  assert.equal(stillPendingUserInput({ request_id: 42 }, 42), true);
+  assert.equal(stillPendingUserInput({ request_id: 43 }, 42), false);
+  assert.equal(stillPendingUserInput(null, 42), false);
+  assert.equal(stillPendingUserInput({ request_id: 42 }, null), false);
+
+  const err = new UserInputRetiredError();
+  assert.ok(err instanceof Error);
+  assert.equal(err.name, 'UserInputRetiredError');
 });

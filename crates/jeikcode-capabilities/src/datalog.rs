@@ -765,6 +765,7 @@ mod tests {
             content: "tool output".into(),
             is_error: false,
             images: Vec::new(),
+            exit_status: None,
         };
         hook.after(&mut tool_result, None).await;
         hook.on_error("sample failure").await;

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applySubtaskProgress,
   applySubtaskResultsFromOutput,
+  mergeSubtaskItems,
   settleSubtasksFromOutput,
   subtaskCounts,
   subtasksFromTaskArgs,
@@ -58,6 +59,86 @@ test('applySubtaskProgress updates rows independently (parallel view)', () => {
   assert.equal(counts.running, 2);
   assert.equal(counts.pending, 1);
   assert.equal(counts.completed, 0);
+});
+
+test('mergeSubtaskItems keeps parallel children running across repeated pending seeds', () => {
+  let items = subtasksFromTaskArgs(ARGS)!;
+  for (let index = 0; index < items.length; index += 1) {
+    items = applySubtaskProgress(
+      items,
+      `${SUBAGENT_ACTIVITY_MARKER}\u{21bb} explore#${index + 1} · model · inspect`,
+    );
+  }
+  items = applySubtaskProgress(
+    items,
+    `${SUBAGENT_ACTIVITY_MARKER}explore#2 · reading files · tokens=60398`,
+  );
+  const running = items;
+
+  const merged = mergeSubtaskItems(running, subtasksFromTaskArgs(ARGS));
+  assert.equal(merged, running, 'a fresh pending seed must be a no-op');
+  assert.equal(subtaskCounts(merged!).running, 3);
+  assert.equal(merged![1]!.activity, 'reading files');
+  assert.equal(merged![1]!.outputTokens, 60398);
+});
+
+test('subtask lifecycle is monotonic across late queued and start frames', () => {
+  const initial = subtasksFromTaskArgs(ARGS)!;
+  let items = applySubtaskProgress(
+    initial,
+    `${SUBAGENT_ACTIVITY_MARKER}\u{21bb} explore#1 · model · inspect jeikcode`,
+  );
+  const running = items;
+
+  items = applySubtaskProgress(
+    running,
+    `${SUBAGENT_ACTIVITY_MARKER}\u{25cb} queued · explore#1 · model · inspect jeikcode`,
+  );
+  assert.equal(items, running, 'a late queued frame must not reset a running child');
+
+  items = applySubtaskProgress(
+    items,
+    `${SUBAGENT_ACTIVITY_MARKER}\u{21bb} explore#1 · model · inspect jeikcode`,
+  );
+  assert.equal(items, running, 'a replayed generic start must preserve detailed activity');
+
+  items = applySubtaskProgress(
+    items,
+    `${SUBAGENT_ACTIVITY_MARKER}✓ done · explore#1 · model · inspect jeikcode`,
+  );
+  assert.equal(items[0]!.status, 'completed');
+  const completed = items;
+  items = applySubtaskProgress(items, `${SUBAGENT_ACTIVITY_MARKER}\u{25cb} queued · explore#1 · model`);
+  assert.equal(items, completed, 'a queued frame must not reset a terminal child');
+});
+
+test('authoritative results settle running children and can correct a terminal state', () => {
+  let items = subtasksFromTaskArgs(ARGS)!.map((item) => ({
+    ...item,
+    status: 'running' as const,
+    activity: 'reading files',
+    outputTokens: 42,
+  }));
+  const output = [
+    '<task id="explore#1" model="auto" state="completed">done</task>',
+    '<task id="explore#2" model="auto" state="failed">provider error</task>',
+    '<task id="explore#3" model="auto" state="running">still working</task>',
+  ].join('\n');
+
+  items = applySubtaskResultsFromOutput(items, output);
+  assert.equal(items[0]!.status, 'completed');
+  assert.equal(items[1]!.status, 'failed');
+  assert.equal(items[2]!.status, 'running');
+  assert.equal(items[0]!.outputTokens, 42, 'authoritative output must preserve live token counters');
+
+  const corrected = mergeSubtaskItems(items, [{
+    ...items[0]!,
+    status: 'failed',
+    activity: 'failed',
+  }], { authoritative: true });
+  assert.equal(corrected![0]!.status, 'failed', 'persisted terminal truth may correct live truth');
+  const unchanged = mergeSubtaskItems(items, [items[0]!]);
+  assert.equal(unchanged, items, 'merging a terminal row into itself is idempotent');
 });
 
 test('completed status is sticky', () => {

@@ -267,6 +267,7 @@ impl Tool for GetTimeTool {
             content: "12:00".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

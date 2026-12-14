@@ -104,6 +104,38 @@ export function stillPendingApproval(
   return true;
 }
 
+/** `/chat/user-input` 与 `/live/user-input` 的响应结构。 */
+export interface UserInputSubmitResult {
+  accepted: boolean;
+  expired?: boolean;
+  error?: string;
+}
+
+/** 当后端确认该 `request_id` 已失效或不再挂起时抛出，驱动前端自动撤卡而非死锁重试。 */
+export class UserInputRetiredError extends Error {
+  constructor(message = 'user input request expired; runtime did not accept the answer') {
+    super(message);
+    this.name = 'UserInputRetiredError';
+  }
+}
+
+/** 返回该结果是否明确表示交互提问已过期/被取消。 */
+export function userInputRetired(result: UserInputSubmitResult): boolean {
+  return !result.accepted && Boolean(result.expired);
+}
+
+/**
+ * 校验本地正展示的交互提问在服务端是否仍处于挂起状态，供失焦/重连对账按真实状态撤卡。
+ */
+export function stillPendingUserInput(
+  pending: { request_id?: number | null } | null | undefined,
+  currentRequestId: number | null | undefined,
+): boolean {
+  if (currentRequestId == null) return false;
+  if (!pending || pending.request_id == null) return false;
+  return pending.request_id === currentRequestId;
+}
+
 export function resolvePendingAfterDecision<T extends PendingLike>(
   current: T | null,
   decidedCallId: string,

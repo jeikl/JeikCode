@@ -448,9 +448,91 @@ fn normalized_locale_env_from_process() -> std::collections::BTreeMap<String, St
 /// - ~/.bashrc / ~/.zshrc
 /// - Any custom CLI installers, conda, pyenv, cargo, or custom virtualenv paths.
 #[cfg(unix)]
+fn run_login_env_probe(
+    shell: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const MAX_PROBE_BYTES: usize = 2 * 1024 * 1024;
+
+    let mut cmd = Command::new(shell);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // 新建独立会话与进程组（pgid == pid），既脱离 /dev/tty 防止交互阻塞，也便于超时时整组强杀清理
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let pgid = child.id() as libc::pid_t;
+    let mut stdout = child.stdout.take()?;
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let take = n.min(MAX_PROBE_BYTES.saturating_sub(buf.len()));
+                    buf.extend_from_slice(&chunk[..take]);
+                    if buf.len() >= MAX_PROBE_BYTES {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // 若 .zshrc/.bashrc 拉起了继承 stdout 的后台子进程，子 shell 已退出但管道不会 EOF；短等后整组强杀放行
+                let bytes = match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => {
+                        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                        rx.recv_timeout(Duration::from_millis(200)).ok()
+                    }
+                };
+                return status.success().then_some(bytes).flatten();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn capture_login_shell_env() -> Option<std::collections::HashMap<String, String>> {
     use std::collections::HashMap;
-    use std::process::Command;
+    use std::time::Duration;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
     let shell_name = std::path::Path::new(&shell)
@@ -472,28 +554,11 @@ pub(crate) fn capture_login_shell_env() -> Option<std::collections::HashMap<Stri
         "[ -f ~/.profile ] && . ~/.profile >/dev/null 2>&1; env"
     };
 
-    let output = match Command::new(&shell)
-        .args(["-l", "-c", script])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => out,
-        _ => Command::new(&shell)
-            .args(["-l", "-c", "env"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?,
-    };
+    // 硬限时探测，避免用户 rc 脚本阻塞或后台子进程占用管道导致 OnceLock 永久锁死全部 BashTool
+    let raw_stdout = run_login_env_probe(&shell, &["-l", "-c", script], Duration::from_secs(3))
+        .or_else(|| run_login_env_probe(&shell, &["-l", "-c", "env"], Duration::from_secs(2)))?;
 
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&raw_stdout);
     let mut map = HashMap::new();
     for line in stdout.lines() {
         if let Some((k, v)) = line.split_once('=') {
@@ -2153,6 +2218,42 @@ mod tests {
                 initial_fg, after_fg,
                 "capture_login_shell_env must not steal or alter foreground process group (TPGID)"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_login_env_probe_times_out_hanging_shell() {
+        let started = std::time::Instant::now();
+        let out = run_login_env_probe(
+            "/bin/sh",
+            &["-c", "sleep 30"],
+            std::time::Duration::from_millis(200),
+        );
+        assert!(out.is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "hanging login probe took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_login_env_probe_does_not_hang_on_background_stdout_holder() {
+        let started = std::time::Instant::now();
+        let out = run_login_env_probe(
+            "/bin/sh",
+            &["-c", "echo FOO=bar; (sleep 30) &"],
+            std::time::Duration::from_secs(2),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "background stdout holder delayed probe exit: {:?}",
+            started.elapsed()
+        );
+        if let Some(bytes) = out {
+            assert!(String::from_utf8_lossy(&bytes).contains("FOO=bar"));
         }
     }
 

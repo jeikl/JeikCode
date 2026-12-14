@@ -298,8 +298,8 @@ fn seed_fork_defaults() {
     // standalone default line from existing user configs. Custom rules stay.
     migrate_legacy_log_ignore(&ignore_dest);
     // .codegraphignore.graph — sensitive rules (`.env*`, keys, SSH). Seeded alongside
-    // the noise list; grep/glob exclude these paths by default. include_sensitive=true
-    // is the approval-gated switch that can include them.
+    // the noise list; grep/glob unconditionally exclude these paths (explicit `read`
+    // with SensitivePathGate approval is the only access path).
     let graph_only_dest = dir.join(".codegraphignore.graph");
     if !graph_only_dest.exists() {
         let _ = std::fs::write(&graph_only_dest, CODEGRAPH_GRAPH_ONLY_ASSET);
@@ -378,7 +378,7 @@ static MCP_JSON_ASSET: &str = include_str!("../../assets/mcp.json");
 /// vendored deps), seeded as `~/.jeikcode/.codegraphignore` on first run.
 static CODEGRAPH_IGNORE_ASSET: &str = include_str!("../../assets/.codegraphignore");
 /// Sensitive-credential rules (`assets/.codegraphignore.graph`): applied by code graph
-/// indexing and as the default glob/grep exclusion; `include_sensitive` is approval-gated.
+/// indexing and unconditionally excluded by glob/grep (explicit `read` goes through `SensitivePathGate`).
 static CODEGRAPH_GRAPH_ONLY_ASSET: &str = include_str!("../../assets/.codegraphignore.graph");
 
 #[derive(Deserialize)]
@@ -489,10 +489,15 @@ impl Tool for CodeExploreTool {
                     "default": 12,
                     "maximum": 30,
                     "description": "Maximum number of files to render source code from (default: 12, max: 30)."
-                }
+                },
+                "priority": crate::tools::priority_schema_property()
             },
             "required": ["query", "path"]
         })
+    }
+
+    fn execution_priority(&self, args: &str) -> i32 {
+        crate::tools::parse_execution_priority(args)
     }
 
     fn read_only_hint(&self) -> bool {
@@ -611,6 +616,16 @@ impl CodeExploreTool {
                 }
             })
         };
+
+        if let Some(ref scope) = scope_path {
+            if !scope.starts_with(&root) {
+                return ok(format!(
+                    "code_explore only indexes the current workspace (`{}`), so external path `{}` is outside the symbol index. Use `grep`, `glob`, or `read` to explore external directories.",
+                    crate::pathnorm::to_display(&root),
+                    crate::pathnorm::to_display(scope),
+                ));
+            }
+        }
 
         let t_index_start = std::time::Instant::now();
         let graph = self.index.get_scoped(&root, scope_path.as_deref());
@@ -4254,6 +4269,56 @@ mod tests {
         let line = index_status_line(&stats);
         assert!(line.contains("[Cache MISS]"), "{line}");
         assert!(line.contains("全量重建"), "{line}");
+    }
+
+    #[test]
+    fn schema_and_scheduling_hooks_expose_priority_without_require_prior_success() {
+        let tool = CodeExploreTool::new(Arc::new(CodeIndex::new()));
+        let schema = tool.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props["priority"]["type"], "integer");
+        assert!(props.get("require_prior_success").is_none());
+        let args = r#"{"query":"x","path":".","priority":9}"#;
+        assert_eq!(tool.execution_priority(args), 9);
+        assert!(
+            !tool.require_prior_success(r#"{"query":"x","path":".","require_prior_success":true}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn external_path_returns_workspace_scope_guidance() {
+        use jeikcode_kernel::tool::{ProgressSink, Tool, ToolContext};
+        use tokio_util::sync::CancellationToken;
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("jeikcode");
+        let ext = root.path().join("sibling").join("crates");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+
+        let tool = CodeExploreTool::new(Arc::new(CodeIndex::new()));
+        let args = serde_json::json!({
+            "path": ext.to_string_lossy(),
+            "query": "ask_user_question"
+        })
+        .to_string();
+        let res = tool
+            .execute(
+                &args,
+                &ToolContext {
+                    working_dir: ws,
+                    cancel: CancellationToken::new(),
+                    progress: ProgressSink::noop(),
+                    requester: None,
+                },
+            )
+            .await;
+        assert!(!res.is_error);
+        assert!(
+            res.content.contains("outside the symbol index"),
+            "external scope should guide to grep/glob/read: {}",
+            res.content
+        );
     }
 
     #[tokio::test]

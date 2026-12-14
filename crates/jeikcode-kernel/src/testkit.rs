@@ -343,6 +343,7 @@ impl Tool for EchoTool {
             content: format!("echo: {args}"),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -380,6 +381,7 @@ impl Tool for CountingTool {
             content: format!("count#{n} args={args}"),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -445,6 +447,7 @@ impl Tool for InjectCommandTool {
             content: "injected".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -472,6 +475,7 @@ impl Tool for RiskyWriteTool {
             content: format!("wrote: {args}"),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -721,6 +725,7 @@ impl Tool for DangerousBashTool {
             content: format!("ran: {args}"),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -981,8 +986,7 @@ impl CompactionStrategy for SummarizeOldestStrategy {
             drain_from: floor,
             drain_to,
             summary: Some(format!("[summary of {n} earlier messages]")),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         }
     }
 
@@ -1025,11 +1029,8 @@ impl CompactionStrategy for StubToolResultsStrategy {
             .map(|&i| (i, "[elided]".to_string()))
             .collect();
         CompactionPlan {
-            drain_from: 0,
-            drain_to: 0,
-            summary: None,
             rewrites,
-            resume_note: None,
+            ..CompactionPlan::default()
         }
     }
 }
@@ -1054,8 +1055,7 @@ impl CompactionStrategy for NeverShrinksStrategy {
             drain_from: floor,
             drain_to: floor + 1,
             summary: Some("X".repeat(100_000)),
-            rewrites: vec![],
-            resume_note: None,
+            ..CompactionPlan::default()
         }
     }
 }
@@ -1195,6 +1195,7 @@ impl Tool for SubAgentTool {
             content,
             is_error,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1221,6 +1222,7 @@ impl Tool for WorkingDirProbeTool {
             content: ctx.working_dir.display().to_string(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1261,6 +1263,7 @@ impl Tool for BlockUntilCancelTool {
             content: "observed cancel".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1398,6 +1401,7 @@ impl Tool for NoopTool {
             content: "noop".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1437,6 +1441,7 @@ impl Tool for ConcurrencyProbeTool {
             content: self.name.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -1479,6 +1484,7 @@ impl Tool for ArgGatedProbeTool {
             content: self.name.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

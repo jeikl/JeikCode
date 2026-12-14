@@ -177,6 +177,7 @@ impl WebSearchTool {
             user_agent: Some(
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)".to_string(),
             ),
+            ..Default::default()
         };
         crate::http_pool::shared_http_client(&spec)
             .map_err(|e| format!("failed to build HTTP client: {e}"))

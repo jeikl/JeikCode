@@ -182,6 +182,7 @@ impl Tool for McpToolAdapter {
                         content: format!("invalid MCP tool arguments: {e}"),
                         is_error: true,
                         images: vec![],
+                        exit_status: None,
                     };
                 }
             }
@@ -199,12 +200,14 @@ impl Tool for McpToolAdapter {
                 content,
                 is_error: false,
                 images,
+                exit_status: None,
             },
             Err(e) => ToolResult {
                 call_id: String::new(),
                 content: e.to_string(),
                 is_error: true,
                 images: vec![],
+                exit_status: None,
             },
         }
     }

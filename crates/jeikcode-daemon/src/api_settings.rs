@@ -1710,13 +1710,14 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            defaults_json["user_blocks"]
-                .as_array()
-                .map(|v| v.len())
-                .unwrap_or(99),
-            0
-        );
+        // 恢复默认必须带回随包内置的用户区资产（Toolcall Batch），而不是空列表。
+        // 见 `custom_prompts::embedded_default_prompts_dir`；用户自定义块不在默认集内。
+        let default_user_blocks = defaults_json["user_blocks"].as_array().unwrap();
+        assert_eq!(default_user_blocks.len(), 1);
+        assert_eq!(default_user_blocks[0]["label"], "Toolcall Batch");
+        assert_eq!(default_user_blocks[0]["role"], "user");
+        assert_eq!(default_user_blocks[0]["kind"], "core_editable");
+        assert_eq!(default_user_blocks[0]["enabled"], true);
     }
 
     #[tokio::test]

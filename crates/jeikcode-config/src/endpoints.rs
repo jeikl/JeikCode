@@ -36,6 +36,7 @@ pub const CODINGPLAN_API_BASE_ENV: &str = "JEIKCODE_CODINGPLAN_API_BASE";
 pub const CODINGPLAN_LLM_BASE_URL_ENV: &str = "JEIKCODE_CODINGPLAN_LLM_BASE_URL";
 pub const UPDATE_MANIFEST_URL_ENV: &str = "JEIKCODE_UPDATE_MANIFEST_URL";
 pub const UPDATE_DOWNLOAD_BASE_ENV: &str = "JEIKCODE_UPDATE_DOWNLOAD_BASE";
+pub const UPDATE_MIRROR_ENV: &str = "JEIKCODE_MIRROR";
 pub const DESKTOP_DOWNLOAD_URL_ENV: &str = "JEIKCODE_DESKTOP_DOWNLOAD_URL";
 pub const RELAY_URL_ENV: &str = "JEIKCODE_APP_RELAY";
 
@@ -70,9 +71,13 @@ const HOSTED_CODINGPLAN_API_BASE: &str = "";
 const HOSTED_CODINGPLAN_LLM_BASE_URL: &str = "";
 /// Release asset, same idea as Antigravity's `updater.json`. Not a file on
 /// `main`, so publishing does not add a commit downstream must pull.
+/// Uses `jeikcode.top` (Cloudflare R2 + CDN) as primary with GitHub fallback.
 const HOSTED_UPDATE_MANIFEST_URL: &str =
+    "https://jeikcode.top/releases/latest/download/latest.json";
+const HOSTED_UPDATE_DOWNLOAD_BASE: &str = "https://jeikcode.top/releases/download";
+const FALLBACK_UPDATE_MANIFEST_URL: &str =
     "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json";
-const HOSTED_UPDATE_DOWNLOAD_BASE: &str = "https://github.com/jeikl/JeikCode/releases/download";
+const FALLBACK_UPDATE_DOWNLOAD_BASE: &str = "https://github.com/jeikl/JeikCode/releases/download";
 const HOSTED_DESKTOP_DOWNLOAD_URL: &str = "https://github.com/jeikl/JeikCode/releases";
 const HOSTED_RELAY_URL: &str = "";
 const HOSTED_MARKETPLACES: &[&str] = &[];
@@ -185,16 +190,55 @@ pub fn codingplan_llm_base_url() -> &'static str {
     URL.get_or_init(|| resolve(CODINGPLAN_LLM_BASE_URL_ENV, HOSTED_CODINGPLAN_LLM_BASE_URL))
 }
 
+fn apply_mirror_to_url(mirror: &str, raw_url: &str) -> String {
+    let trimmed = mirror.trim().trim_end_matches('/');
+    if trimmed.contains("{url}") {
+        return trimmed.replace("{url}", raw_url);
+    }
+    if trimmed.ends_with("/releases") || trimmed.contains("/releases/") {
+        if let Some(rest) = raw_url.strip_prefix("https://github.com/jeikl/JeikCode/releases") {
+            return format!("{trimmed}{rest}");
+        }
+    }
+    format!("{trimmed}/{raw_url}")
+}
+
 /// Version manifest (`latest.json`) for self-update.
 pub fn update_manifest_url() -> &'static str {
     static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| resolve(UPDATE_MANIFEST_URL_ENV, HOSTED_UPDATE_MANIFEST_URL))
+    URL.get_or_init(|| {
+        if let Some(v) = env_url(UPDATE_MANIFEST_URL_ENV) {
+            return v;
+        }
+        if let Some(mirror) = env_url(UPDATE_MIRROR_ENV) {
+            return apply_mirror_to_url(&mirror, FALLBACK_UPDATE_MANIFEST_URL);
+        }
+        HOSTED_UPDATE_MANIFEST_URL.to_string()
+    })
 }
 
 /// Base for release binary downloads; the updater appends `/<version>/<asset>`.
 pub fn update_download_base() -> &'static str {
     static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| resolve(UPDATE_DOWNLOAD_BASE_ENV, HOSTED_UPDATE_DOWNLOAD_BASE))
+    URL.get_or_init(|| {
+        if let Some(v) = env_url(UPDATE_DOWNLOAD_BASE_ENV) {
+            return v;
+        }
+        if let Some(mirror) = env_url(UPDATE_MIRROR_ENV) {
+            return apply_mirror_to_url(&mirror, FALLBACK_UPDATE_DOWNLOAD_BASE);
+        }
+        HOSTED_UPDATE_DOWNLOAD_BASE.to_string()
+    })
+}
+
+/// Official GitHub fallback manifest URL when the primary mirror is unreachable.
+pub fn fallback_update_manifest_url() -> &'static str {
+    FALLBACK_UPDATE_MANIFEST_URL
+}
+
+/// Official GitHub fallback download base when the primary mirror is unreachable.
+pub fn fallback_update_download_base() -> &'static str {
+    FALLBACK_UPDATE_DOWNLOAD_BASE
 }
 
 /// Landing page the `/desktop` command points users at.

@@ -1,16 +1,25 @@
-MIT License
+JeikCode Commercial Authorization License
 
-Copyright (c) 2026 Yubang Xu
+Copyright (c) 2026 Yubang Xu (Jeik) <https://github.com/jeikl/JeikCode>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+of this software and associated documentation files (the "Software"), to use,
+copy, modify, merge, publish, and distribute the Software for non-commercial
+purposes without restriction, subject to the following condition:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. COMMERCIAL USE REQUIRES AUTHORIZATION
+   Any commercial use of the Software or its derivative works requires prior
+   written authorization from the copyright holder. Commercial use includes
+   commercial product integration, paid software or services, SaaS monetization,
+   commercial consulting, and any activity primarily intended for commercial
+   advantage or monetary compensation.
+
+   To request commercial authorization, contact the author through the official
+   repository: https://github.com/jeikl/JeikCode
+
+2. NON-COMMERCIAL MODIFICATION AND DISTRIBUTION
+   Non-commercial modification, derivative works, and distribution are permitted
+   without additional restrictions.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
@@ -19,3 +28,28 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+================================================================================
+中文许可说明：
+
+JeikCode 商业授权协议
+
+版权所有 (c) 2026 许宇榜 (Jeik) <https://github.com/jeikl/JeikCode>
+
+特此免费授予任何获得本软件及相关文档文件（以下简称“软件”）副本的个人，在非商业
+目的下不受限制地使用、复制、修改、合并、发布和分发本软件，但须遵守以下条件：
+
+1. 商业使用必须获得作者授权
+   本软件及其衍生版本的任何商业使用，必须事先获得版权所有者书面授权。商业使用
+   包括但不限于商业产品集成、收费软件或服务、SaaS 商业化、商业咨询，以及主要
+   用于获取商业利益或货币报酬的活动。
+
+   如需商业授权，请通过官方仓库联系作者：
+   https://github.com/jeikl/JeikCode
+
+2. 非商业修改与分发
+   允许自由进行非商业修改、二次开发和衍生分发，不附加额外限制。
+
+本软件按“原样”提供，不包含任何明示或暗示的担保，包括但不限于适销性、特定用途
+适用性和非侵权担保。在任何情况下，原作者均不对因使用本软件或其衍生版本而产生的
+任何直接、间接、连带索赔或损害承担法律责任。

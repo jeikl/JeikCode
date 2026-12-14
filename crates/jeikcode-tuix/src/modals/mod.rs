@@ -178,6 +178,12 @@ pub trait Modal: Send {
         false
     }
 
+    /// Whether a redraw triggered by `poll_background()` must clear the screen
+    /// first (used by full-screen scrollback modals like `OnboardingWizard`).
+    fn clears_screen_on_background_redraw(&self) -> bool {
+        false
+    }
+
     /// Whether this modal has requested to close. The event loop checks this
     /// to clean up the modal asynchronously.
     fn close_requested(&self) -> bool {

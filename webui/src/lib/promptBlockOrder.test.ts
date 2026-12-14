@@ -94,3 +94,20 @@ test('movePromptBlock locks core_editable system blocks inside System Prompt Are
   assert.equal(inSystem.moved, true);
   assert.deepEqual(inSystem.systemBlocks.map((b) => b.id), ['sys-1', 'sys-3', 'sys-2']);
 });
+
+test('movePromptBlock lets user-area builtin blocks reorder but never cross into System area', () => {
+  const sys = [block('sys-2', 'System Rules', 'system', { kind: 'core_editable' })];
+  const usr = [
+    block('usr-1', 'Toolcall Batch', 'user', { kind: 'core_editable' }),
+    block('user-custom-1', 'User Block 1', 'user'),
+  ];
+
+  const reordered = movePromptBlock(sys, usr, 'user', 'usr-1', 'user', 2);
+  assert.equal(reordered.moved, true);
+  assert.deepEqual(reordered.userBlocks.map((b) => b.id), ['user-custom-1', 'usr-1']);
+
+  const movedOut = movePromptBlock(sys, usr, 'user', 'usr-1', 'system', 1);
+  assert.equal(movedOut.moved, false);
+  assert.deepEqual(movedOut.userBlocks.map((b) => b.id), ['usr-1', 'user-custom-1']);
+  assert.deepEqual(movedOut.systemBlocks.map((b) => b.id), ['sys-2']);
+});

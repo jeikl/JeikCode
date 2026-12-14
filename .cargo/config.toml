@@ -4,3 +4,10 @@ rustflags = ["-C", "link-self-contained=no"]
 # 16K 页（树莓派 5 等）要求 PT_LOAD 对齐 >= 16384。4K 内核仍能加载这个二进制。
 [target.aarch64-unknown-linux-musl]
 rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+# 静态链接 MSVC CRT，避免在缺少 VC++ 运行库的旧版 Windows 10 上报找不到 vcruntime140.dll。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

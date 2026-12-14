@@ -8,9 +8,9 @@ use crate::hook::{
     Continuation, ContinuationKind, ContinuationVisibility, HookChain, LifecycleHooks, TurnCtx,
 };
 use crate::message::{
-    CompactReport, CompactTrigger, CompactionStrategy, CompactionView, Conversation, ImageContent,
-    Message, MessageMeta, MessageNoticeMeta, NoCompaction, SessionSnapshot, SNAPSHOT_VERSION,
-    TURN_DIAGNOSTIC_ORIGIN,
+    CompactReport, CompactTrigger, CompactionStage, CompactionStrategy, CompactionView,
+    Conversation, ImageContent, Message, MessageMeta, MessageNoticeMeta, NoCompaction,
+    SessionSnapshot, SNAPSHOT_VERSION, TURN_DIAGNOSTIC_ORIGIN,
 };
 use crate::middleware::{AfterOutcome, BeforeOutcome, ToolMiddleware};
 use crate::provider::{ChatOptions, LlmProvider};
@@ -25,6 +25,641 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+const MODEL_PERF_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+const MODEL_PERF_FAST_WINDOW: std::time::Duration = std::time::Duration::from_millis(3_000);
+const MODEL_PERF_SLOW_WINDOW: std::time::Duration = std::time::Duration::from_millis(8_000);
+const MODEL_PERF_MERGE_EPSILON: std::time::Duration = std::time::Duration::from_millis(1);
+const MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS: u64 = 150;
+const MODEL_PERF_FAST_STALL_MIN_MS: u64 = 600;
+const MODEL_PERF_SLOW_STALL_MIN_MS: u64 = 3_000;
+const MODEL_PERF_COLD_STALL_MS: u64 = 2_500;
+const MODEL_PERF_STALL_MEDIAN_MULTIPLIER: u64 = 4;
+const MODEL_PERF_MIN_FLOW_RATIO: f64 = 0.35;
+const MODEL_PERF_MAX_GAP_SHARE: f64 = 0.80;
+const MODEL_PERF_MULTI_FAST_MIN_MS: u64 = 150;
+const MODEL_PERF_MULTI_FAST_MIN_TOKENS_COARSE: f64 = 25.0;
+const MODEL_PERF_MULTI_FAST_MIN_TOKENS_FINE: f64 = 20.0;
+const MODEL_PERF_MULTI_SLOW_MIN_MS: u64 = 1_000;
+const MODEL_PERF_MULTI_SLOW_MIN_TOKENS_COARSE: f64 = 4.0;
+const MODEL_PERF_MULTI_SLOW_MIN_TOKENS_FINE: f64 = 2.0;
+const MODEL_PERF_PAIR_FAST_MIN_MS: u64 = 250;
+const MODEL_PERF_PAIR_FAST_MIN_TOKENS: f64 = 40.0;
+const MODEL_PERF_PAIR_SLOW_MIN_MS: u64 = 1_000;
+const MODEL_PERF_PAIR_SLOW_MIN_TOKENS: f64 = 20.0;
+const MODEL_PERF_PAIR_MIN_FIRST_TOKENS: f64 = 15.0;
+const MODEL_PERF_PAIR_MAX_RATIO: f64 = 8.0;
+const MODEL_PERF_STUTTER_MIN_MS: u64 = 1_500;
+const MODEL_PERF_STUTTER_MIN_WAVES: usize = 4;
+const MODEL_PERF_STUTTER_WAVE_GAP_MS: u64 = 100;
+const MODEL_PERF_STUTTER_MIN_TOKENS: f64 = 2.0;
+const MODEL_PERF_EMA_PREV_WEIGHT: f64 = 0.6;
+const MODEL_PERF_EMA_CURR_WEIGHT: f64 = 0.4;
+const MODEL_PERF_MAX_TPS: f64 = 10_000.0;
+const MODEL_PERF_MAX_POINTS_PER_SERIES: usize = 65_536;
+const MODEL_PERF_MEDIAN_SAMPLE_CAP: usize = 256;
+const MODEL_PERF_HELD_WINDOW_MS: u64 = 1_000;
+const MODEL_PERF_HELD_SHARE: u64 = 4;
+const MODEL_PERF_FINAL_MIN_FLOW_RATIO: f64 = 0.25;
+const MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT: f64 = 0.65;
+const MODEL_PERF_UPSTREAM_RATIO_CORE_LOW: f64 = 0.80;
+const MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH: f64 = 1.20;
+const MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT: f64 = 1.35;
+const MODEL_PERF_UPSTREAM_MAX_WEIGHT: f64 = 0.70;
+const MODEL_PERF_UPSTREAM_HIGH_QUALITY_FLOW: f64 = 0.60;
+const MODEL_PERF_UPSTREAM_HIGH_QUALITY_MS: u64 = 500;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 模型无关的三权重英文等效 Token 估算（纯客户端体感标尺）：
+/// - 非 ASCII（含 CJK 汉字）：UTF-8 字节数 * 0.25（1 汉字 = 3B * 0.25 = 0.75，与同语义英文 1:1 对齐）；
+/// - ASCII 字母或空白：0.25（约 4 字符 1 Token）；
+/// - 其余 ASCII（数字与代码/JSON/路径符号）：0.40（约 2.5 字符 1 Token，避免工具参数系统性低估）。
+fn estimate_perceived_tokens(text: &str) -> f64 {
+    let mut total = 0.0f64;
+    for ch in text.chars() {
+        if !ch.is_ascii() {
+            total += ch.len_utf8() as f64 * 0.25;
+        } else if ch.is_ascii_alphabetic() || ch.is_ascii_whitespace() {
+            total += 0.25;
+        } else {
+            total += 0.40;
+        }
+    }
+    total
+}
+
+fn stream_has_answer_content(ev: &StreamEvent) -> bool {
+    match ev {
+        StreamEvent::TextDelta(text) | StreamEvent::Reasoning(text) => !text.trim().is_empty(),
+        // 对齐 magpie timingParts：思考项（含加密/摘要块）与流式/完整工具调用均计入首 Token。
+        StreamEvent::ReasoningItem { text, opaque, .. } => {
+            text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                || opaque.as_deref().is_some_and(|s| !s.is_empty())
+        }
+        StreamEvent::ToolCallDelta {
+            id,
+            name,
+            arguments,
+            ..
+        } => {
+            id.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || name.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || !arguments.trim().is_empty()
+        }
+        StreamEvent::ToolCall(call) => {
+            !call.id.trim().is_empty()
+                || !call.name.trim().is_empty()
+                || !call.arguments.trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerfChannel {
+    Reasoning,
+    Text,
+    Tool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PerfPoint {
+    at: tokio::time::Instant,
+    tokens: f64,
+}
+
+#[derive(Clone, Debug)]
+struct PerfSeries {
+    channel: PerfChannel,
+    points: Vec<PerfPoint>,
+}
+
+/// 纯客户端体感 TPS 累加器 + 终态全轮窗口与上游一致性门控软融合：
+/// - 覆盖 `Reasoning`、`TextDelta` 与 `ToolCallDelta` 三个流式通道，按三权重英文等效 Token 计量；
+/// - 实时态按通道硬切段 + 中位间隔 `g_med` 自适应识别偶发卡顿与慢流，保持流式平滑且能测出真慢流；
+/// - 终态采用全轮真实流式窗口 `all_points`（跨通道切换不砍分母、不丢大工具块），并恢复
+///   `HeldWindow` 短窗泄洪保护（`span < 1000ms && ttft > 4 * span`）；
+/// - 仅在无密封/原子回填且上游 `usage.completion` 与本地估算满足一致性比值 `[0.65, 1.35]` 时，
+///   按本地流式质量联合软融合校准分子，否则 100% 退回纯本地结果。
+#[derive(Default)]
+struct ModelPerfAccumulator {
+    ttft_ms: Option<u64>,
+    first_token_at: Option<tokio::time::Instant>,
+    all_points: Vec<PerfPoint>,
+    active_segment: Option<PerfSeries>,
+    closed_runs: Vec<PerfSeries>,
+    active_run: Option<PerfSeries>,
+    last_emit: Option<tokio::time::Instant>,
+    ema_tps: Option<f64>,
+    total_local_tokens: f64,
+    saw_streamed_reasoning: bool,
+    saw_streamed_tool: bool,
+    saw_unstreamed_block: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SegmentEval {
+    tokens: f64,
+    span_ms: u64,
+    high_quality: bool,
+}
+
+fn is_held_short_window(ttft_ms: Option<u64>, span_ms: u64) -> bool {
+    ttft_ms.is_some_and(|ttft| {
+        span_ms < MODEL_PERF_HELD_WINDOW_MS && ttft > MODEL_PERF_HELD_SHARE.saturating_mul(span_ms)
+    })
+}
+
+fn push_merged_point(points: &mut Vec<PerfPoint>, at: tokio::time::Instant, tokens: f64) {
+    if let Some(last) = points.last_mut() {
+        if at.saturating_duration_since(last.at) < MODEL_PERF_MERGE_EPSILON {
+            last.tokens += tokens;
+            return;
+        }
+    }
+    if points.len() < MODEL_PERF_MAX_POINTS_PER_SERIES {
+        points.push(PerfPoint { at, tokens });
+    } else if let Some(last) = points.last_mut() {
+        last.at = at;
+        last.tokens += tokens;
+    }
+}
+
+fn median_gap_ms(points: &[PerfPoint]) -> Option<u64> {
+    if points.len() < 4 {
+        return None;
+    }
+    let mut gaps: Vec<u64> = points
+        .windows(2)
+        .map(|w| w[1].at.saturating_duration_since(w[0].at).as_millis() as u64)
+        .collect();
+    gaps.sort_unstable();
+    let mid = gaps.len() / 2;
+    if gaps.len() % 2 == 0 {
+        Some((gaps[mid - 1] + gaps[mid]) / 2)
+    } else {
+        Some(gaps[mid])
+    }
+}
+
+fn compute_flow_ratio(eff_points: &[PerfPoint], span_ms: u64) -> f64 {
+    if eff_points.is_empty() || span_ms == 0 {
+        return 0.0;
+    }
+    let total: f64 = eff_points.iter().map(|p| p.tokens).sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let p10_target = 0.10 * total;
+    let p90_target = 0.90 * total;
+    let mut acc = 0.0f64;
+    let mut t_p10 = None;
+    let mut t_p90 = None;
+    for p in eff_points {
+        acc += p.tokens;
+        if t_p10.is_none() && acc >= p10_target {
+            t_p10 = Some(p.at);
+        }
+        if t_p90.is_none() && acc >= p90_target {
+            t_p90 = Some(p.at);
+            break;
+        }
+    }
+    let last_at = eff_points.last().map(|p| p.at).unwrap();
+    let p10 = t_p10.unwrap_or(last_at);
+    let p90 = t_p90.unwrap_or(last_at);
+    let flow_ms = ((p90.saturating_duration_since(p10).as_millis() as f64) * 1.25).max(1.0);
+    flow_ms / span_ms as f64
+}
+
+fn eval_segment_slice(points: &[PerfPoint]) -> Option<SegmentEval> {
+    eval_segment_slice_with(points, true, MODEL_PERF_MIN_FLOW_RATIO)
+}
+
+fn eval_round_points(points: &[PerfPoint]) -> Option<SegmentEval> {
+    eval_segment_slice_with(points, false, MODEL_PERF_FINAL_MIN_FLOW_RATIO)
+}
+
+fn eval_segment_slice_with(
+    points: &[PerfPoint],
+    trim_opening_stall: bool,
+    min_flow_ratio: f64,
+) -> Option<SegmentEval> {
+    // 实时滑窗允许剥离冷启动开局离群首间隔；终态全轮评估保持真实墙钟边界，不裁掉跨通道缓冲空档。
+    let pts = if trim_opening_stall && points.len() >= 5 {
+        let g0 = points[1]
+            .at
+            .saturating_duration_since(points[0].at)
+            .as_millis() as u64;
+        if g0 >= MODEL_PERF_FAST_STALL_MIN_MS {
+            let sample_end = points.len().min(1 + MODEL_PERF_MEDIAN_SAMPLE_CAP);
+            if let Some(tail_med) = median_gap_ms(&points[1..sample_end]) {
+                if tail_med < MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS
+                    && g0 > MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(tail_med)
+                {
+                    &points[1..]
+                } else {
+                    points
+                }
+            } else {
+                points
+            }
+        } else {
+            points
+        }
+    } else {
+        points
+    };
+
+    let k = pts.len().saturating_sub(1);
+    if k == 0 {
+        return None;
+    }
+    let span_ms = pts[k].at.saturating_duration_since(pts[0].at).as_millis() as u64;
+    if span_ms == 0 {
+        return None;
+    }
+    let eff_tokens: f64 = pts[1..].iter().map(|p| p.tokens).sum();
+    if eff_tokens <= 0.0 {
+        return None;
+    }
+    let tps = eff_tokens * 1000.0 / span_ms as f64;
+    if !tps.is_finite() || tps <= 0.0 || tps > MODEL_PERF_MAX_TPS {
+        return None;
+    }
+
+    if k == 1 {
+        // 类别 3：双大段半流（共 2 个大语义块，排除 1 字占位后憋大包与微粘包）。
+        let c0 = pts[0].tokens;
+        if c0 < MODEL_PERF_PAIR_MIN_FIRST_TOKENS || eff_tokens / c0 > MODEL_PERF_PAIR_MAX_RATIO {
+            return None;
+        }
+        let fast_ok =
+            span_ms >= MODEL_PERF_PAIR_FAST_MIN_MS && eff_tokens >= MODEL_PERF_PAIR_FAST_MIN_TOKENS;
+        let slow_ok =
+            span_ms >= MODEL_PERF_PAIR_SLOW_MIN_MS && eff_tokens >= MODEL_PERF_PAIR_SLOW_MIN_TOKENS;
+        if fast_ok || slow_ok {
+            return Some(SegmentEval {
+                tokens: eff_tokens,
+                span_ms,
+                high_quality: false,
+            });
+        }
+        return None;
+    }
+
+    // 类别 1 & 2：多片连续流（K >= 2，即 3+ 个时间点），校验最大空档占比与到达均匀度。
+    let max_gap_ms = pts
+        .windows(2)
+        .map(|w| w[1].at.saturating_duration_since(w[0].at).as_millis() as u64)
+        .max()
+        .unwrap_or(0);
+    if (max_gap_ms as f64) > MODEL_PERF_MAX_GAP_SHARE * (span_ms as f64) {
+        return None;
+    }
+    let flow_ratio = compute_flow_ratio(&pts[1..], span_ms);
+    if flow_ratio < min_flow_ratio {
+        return None;
+    }
+    let fast_min_tokens = if k >= 4 {
+        MODEL_PERF_MULTI_FAST_MIN_TOKENS_FINE
+    } else {
+        MODEL_PERF_MULTI_FAST_MIN_TOKENS_COARSE
+    };
+    let slow_min_tokens = if k >= 4 {
+        MODEL_PERF_MULTI_SLOW_MIN_TOKENS_FINE
+    } else {
+        MODEL_PERF_MULTI_SLOW_MIN_TOKENS_COARSE
+    };
+    let fast_ok = span_ms >= MODEL_PERF_MULTI_FAST_MIN_MS && eff_tokens >= fast_min_tokens;
+    let slow_ok = span_ms >= MODEL_PERF_MULTI_SLOW_MIN_MS && eff_tokens >= slow_min_tokens;
+    if fast_ok || slow_ok {
+        Some(SegmentEval {
+            tokens: eff_tokens,
+            span_ms,
+            high_quality: span_ms >= MODEL_PERF_UPSTREAM_HIGH_QUALITY_MS
+                && flow_ratio >= MODEL_PERF_UPSTREAM_HIGH_QUALITY_FLOW,
+        })
+    } else {
+        None
+    }
+}
+
+fn upstream_blend_factor(
+    completion_tokens: u32,
+    total_local_tokens: f64,
+    saw_unstreamed_block: bool,
+    quality: f64,
+) -> f64 {
+    if completion_tokens == 0 || saw_unstreamed_block || total_local_tokens <= 0.0 || quality <= 0.0
+    {
+        return 1.0;
+    }
+    let ratio = f64::from(completion_tokens) / total_local_tokens;
+    let w_ratio = if ratio < MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT
+        || ratio > MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT
+    {
+        0.0
+    } else if ratio <= MODEL_PERF_UPSTREAM_RATIO_CORE_LOW {
+        MODEL_PERF_UPSTREAM_MAX_WEIGHT
+            * ((ratio - MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT)
+                / (MODEL_PERF_UPSTREAM_RATIO_CORE_LOW - MODEL_PERF_UPSTREAM_RATIO_MIN_ACCEPT))
+    } else if ratio <= MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH {
+        MODEL_PERF_UPSTREAM_MAX_WEIGHT
+    } else {
+        MODEL_PERF_UPSTREAM_MAX_WEIGHT
+            * ((MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT - ratio)
+                / (MODEL_PERF_UPSTREAM_RATIO_MAX_ACCEPT - MODEL_PERF_UPSTREAM_RATIO_CORE_HIGH))
+    };
+    let weight = (w_ratio * quality).clamp(0.0, 1.0);
+    1.0 + weight * (ratio - 1.0)
+}
+
+fn eval_stutter_run(points: &[PerfPoint]) -> Option<(f64, u64)> {
+    let k = points.len().saturating_sub(1);
+    if k < 3 {
+        return None;
+    }
+    let span_ms = points[k]
+        .at
+        .saturating_duration_since(points[0].at)
+        .as_millis() as u64;
+    if span_ms < MODEL_PERF_STUTTER_MIN_MS {
+        return None;
+    }
+    let mut waves = 1usize;
+    let mut last_wave_at = points[0].at;
+    for p in &points[1..] {
+        if p.at.saturating_duration_since(last_wave_at).as_millis() as u64
+            >= MODEL_PERF_STUTTER_WAVE_GAP_MS
+        {
+            waves += 1;
+            last_wave_at = p.at;
+        }
+    }
+    if waves < MODEL_PERF_STUTTER_MIN_WAVES {
+        return None;
+    }
+    let eff_tokens: f64 = points[1..].iter().map(|p| p.tokens).sum();
+    if eff_tokens < MODEL_PERF_STUTTER_MIN_TOKENS {
+        return None;
+    }
+    if compute_flow_ratio(&points[1..], span_ms) < MODEL_PERF_MIN_FLOW_RATIO {
+        return None;
+    }
+    let tps = eff_tokens * 1000.0 / span_ms as f64;
+    if !tps.is_finite() || tps <= 0.0 || tps > MODEL_PERF_MAX_TPS {
+        return None;
+    }
+    Some((eff_tokens, span_ms))
+}
+
+impl ModelPerfAccumulator {
+    fn start_first_token(&mut self, now: tokio::time::Instant) {
+        self.first_token_at.get_or_insert(now);
+    }
+
+    fn set_ttft_ms(&mut self, ttft_ms: u64) {
+        self.ttft_ms.get_or_insert(ttft_ms);
+    }
+
+    fn push_text(&mut self, text: &str, now: tokio::time::Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let tokens = estimate_perceived_tokens(text);
+        self.push_sample(PerfChannel::Text, tokens, now);
+    }
+
+    fn push_reasoning(&mut self, text: &str, now: tokio::time::Instant) {
+        if text.is_empty() {
+            return;
+        }
+        let tokens = estimate_perceived_tokens(text);
+        self.push_sample(PerfChannel::Reasoning, tokens, now);
+    }
+
+    fn push_tool_delta(&mut self, name: Option<&str>, arguments: &str, now: tokio::time::Instant) {
+        let mut tokens = 0.0f64;
+        if let Some(n) = name {
+            if !n.is_empty() {
+                tokens += estimate_perceived_tokens(n);
+            }
+        }
+        if !arguments.is_empty() {
+            tokens += estimate_perceived_tokens(arguments);
+        }
+        if tokens > 0.0 {
+            self.push_sample(PerfChannel::Tool, tokens, now);
+        }
+    }
+
+    fn note_reasoning_item(&mut self, has_text: bool, has_opaque: bool) {
+        if (has_opaque && !has_text) || !self.saw_streamed_reasoning {
+            self.saw_unstreamed_block = true;
+        }
+    }
+
+    fn note_complete_tool_call(&mut self) {
+        if !self.saw_streamed_tool {
+            self.saw_unstreamed_block = true;
+        }
+    }
+
+    fn push_sample(&mut self, channel: PerfChannel, tokens: f64, now: tokio::time::Instant) {
+        if tokens <= 0.0 {
+            return;
+        }
+        self.total_local_tokens += tokens;
+        match channel {
+            PerfChannel::Reasoning => self.saw_streamed_reasoning = true,
+            PerfChannel::Tool => self.saw_streamed_tool = true,
+            PerfChannel::Text => {}
+        }
+        // 规则 1：跨通道硬切段（Reasoning <-> Text <-> Tool），仅作用于实时滑窗与 ChannelRun。
+        if self
+            .active_run
+            .as_ref()
+            .is_some_and(|r| r.channel != channel)
+        {
+            self.active_segment = None;
+            if let Some(run) = self.active_run.take() {
+                self.closed_runs.push(run);
+            }
+        }
+        // 规则 2：同通道自适应离群停顿切段（仅切实时 PerfSegment，不切断 all_points 与 ChannelRun）。
+        // 所有切段分支都要求 gap >= 600ms，因此未达门槛的正常增量直接跳过中位数排序。
+        if let Some(seg) = self.active_segment.as_ref() {
+            if let Some(last) = seg.points.last() {
+                let gap_ms = now.saturating_duration_since(last.at).as_millis() as u64;
+                if gap_ms >= MODEL_PERF_FAST_STALL_MIN_MS {
+                    let med_start = seg
+                        .points
+                        .len()
+                        .saturating_sub(MODEL_PERF_MEDIAN_SAMPLE_CAP);
+                    let should_cut = match median_gap_ms(&seg.points[med_start..]) {
+                        Some(med) if med < MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS => {
+                            gap_ms >= MODEL_PERF_FAST_STALL_MIN_MS
+                                && gap_ms > MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(med)
+                        }
+                        Some(med) => {
+                            gap_ms
+                                > MODEL_PERF_SLOW_STALL_MIN_MS
+                                    .max(MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(med))
+                        }
+                        None => gap_ms >= MODEL_PERF_COLD_STALL_MS,
+                    };
+                    if should_cut {
+                        self.active_segment = None;
+                    }
+                }
+            }
+        }
+
+        push_merged_point(&mut self.all_points, now, tokens);
+
+        let seg = self.active_segment.get_or_insert_with(|| PerfSeries {
+            channel,
+            points: Vec::new(),
+        });
+        push_merged_point(&mut seg.points, now, tokens);
+
+        let run = self.active_run.get_or_insert_with(|| PerfSeries {
+            channel,
+            points: Vec::new(),
+        });
+        push_merged_point(&mut run.points, now, tokens);
+    }
+
+    fn emit_interval_elapsed(&self, now: tokio::time::Instant) -> bool {
+        self.last_emit
+            .map(|last| now.duration_since(last) >= MODEL_PERF_EMIT_INTERVAL)
+            .unwrap_or(true)
+    }
+
+    fn poll_live_tps(&mut self, now: tokio::time::Instant) -> Option<f32> {
+        if !self.emit_interval_elapsed(now) {
+            return None;
+        }
+        let raw = self.current_tps(now)? as f64;
+        let smoothed = match self.ema_tps {
+            Some(prev) => MODEL_PERF_EMA_PREV_WEIGHT * prev + MODEL_PERF_EMA_CURR_WEIGHT * raw,
+            None => raw,
+        };
+        self.ema_tps = Some(smoothed);
+        self.last_emit = Some(now);
+        Some(smoothed as f32)
+    }
+
+    fn current_tps(&self, now: tokio::time::Instant) -> Option<f32> {
+        let round_elapsed_ms = self
+            .all_points
+            .first()
+            .map(|p| now.saturating_duration_since(p.at).as_millis() as u64)
+            .unwrap_or(0);
+        if is_held_short_window(self.ttft_ms, round_elapsed_ms) {
+            return None;
+        }
+        if let Some(seg) = self.active_segment.as_ref() {
+            if let (Some(first), Some(last)) = (seg.points.first(), seg.points.last()) {
+                let slow_cutoff = now.checked_sub(MODEL_PERF_SLOW_WINDOW).unwrap_or(now);
+                let recent_start = seg.points.partition_point(|p| p.at < slow_cutoff);
+                let recent = &seg.points[recent_start..];
+                let med_slice =
+                    &recent[recent.len().saturating_sub(MODEL_PERF_MEDIAN_SAMPLE_CAP)..];
+                let med = median_gap_ms(med_slice);
+                let silence_limit_ms = match med {
+                    Some(m) if m >= MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS => {
+                        MODEL_PERF_SLOW_STALL_MIN_MS
+                            .max(MODEL_PERF_STALL_MEDIAN_MULTIPLIER.saturating_mul(m))
+                    }
+                    Some(_) => MODEL_PERF_FAST_STALL_MIN_MS,
+                    None => MODEL_PERF_COLD_STALL_MS,
+                };
+                if (now.saturating_duration_since(last.at).as_millis() as u64) < silence_limit_ms {
+                    let is_slow_window = med
+                        .is_some_and(|m| m >= MODEL_PERF_FAST_MEDIAN_THRESHOLD_MS)
+                        || (med.is_none()
+                            && last.at.saturating_duration_since(first.at).as_millis() as u64
+                                >= MODEL_PERF_MULTI_SLOW_MIN_MS);
+                    let window = if is_slow_window {
+                        MODEL_PERF_SLOW_WINDOW
+                    } else {
+                        MODEL_PERF_FAST_WINDOW
+                    };
+                    let cutoff = now.checked_sub(window).unwrap_or(now);
+                    let start_idx = seg.points.partition_point(|p| p.at < cutoff);
+                    if let Some(eval) = eval_segment_slice(&seg.points[start_idx..]) {
+                        return Some((eval.tokens * 1000.0 / eval.span_ms as f64) as f32);
+                    }
+                }
+            }
+        }
+        if let Some(run) = self.active_run.as_ref() {
+            if let Some(last) = run.points.last() {
+                if (now.saturating_duration_since(last.at).as_millis() as u64)
+                    < MODEL_PERF_SLOW_STALL_MIN_MS
+                {
+                    let cutoff = now.checked_sub(MODEL_PERF_SLOW_WINDOW).unwrap_or(now);
+                    let start_idx = run.points.partition_point(|p| p.at < cutoff);
+                    if let Some((tokens, span_ms)) = eval_stutter_run(&run.points[start_idx..]) {
+                        return Some((tokens * 1000.0 / span_ms as f64) as f32);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn final_tps(&self, completion_tokens: u32) -> Option<f32> {
+        if let Some(eval) = eval_round_points(&self.all_points) {
+            if is_held_short_window(self.ttft_ms, eval.span_ms) {
+                return None;
+            }
+            let quality = if eval.high_quality { 1.0 } else { 0.5 };
+            let blend = upstream_blend_factor(
+                completion_tokens,
+                self.total_local_tokens,
+                self.saw_unstreamed_block,
+                quality,
+            );
+            let calibrated_tokens = eval.tokens * blend;
+            let tps = calibrated_tokens * 1000.0 / eval.span_ms as f64;
+            if tps.is_finite() && tps > 0.0 && tps <= MODEL_PERF_MAX_TPS {
+                return Some(tps as f32);
+            }
+        }
+
+        // 规则 4 卡顿兜底：仅信纯本地体感，不融合上游。
+        if let Some((tokens, span_ms)) = eval_stutter_run(&self.all_points) {
+            let tps = tokens * 1000.0 / span_ms as f64;
+            if tps.is_finite() && tps > 0.0 && tps <= MODEL_PERF_MAX_TPS {
+                return Some(tps as f32);
+            }
+        }
+        let mut stutter_tokens = 0.0f64;
+        let mut stutter_ms = 0u64;
+        for run in self.closed_runs.iter().chain(self.active_run.iter()) {
+            if let Some((tokens, span_ms)) = eval_stutter_run(&run.points) {
+                stutter_tokens += tokens;
+                stutter_ms = stutter_ms.saturating_add(span_ms);
+            }
+        }
+        if stutter_ms > 0 && stutter_tokens > 0.0 {
+            let tps = stutter_tokens * 1000.0 / stutter_ms as f64;
+            if tps.is_finite() && tps > 0.0 && tps <= MODEL_PERF_MAX_TPS {
+                return Some(tps as f32);
+            }
+        }
+        None
+    }
+}
 
 /// Default kernel cap on a single tool result's `content` byte length.
 ///
@@ -750,15 +1385,22 @@ enum CallPlan {
     Result {
         result: ToolResult,
         terminate_turn: bool,
+        priority: i32,
     },
-    /// Run this tool in Phase ②. `parallel_safe` is captured at classification
-    /// time (Task 3 uses it to decide concurrency).
+    /// Run this tool in Phase ②. `parallel_safe`, `priority`, and `require_prior_success`
+    /// are captured at classification time.
     Execute {
         tool: std::sync::Arc<dyn crate::tool::Tool>,
         call: crate::tool::ToolCall,
         /// Captured from `Tool::parallel_safe()` at classification time; Phase ②
         /// uses it to pick a read-lock (concurrent) vs write-lock (barrier).
         parallel_safe: bool,
+        /// Captured from `Tool::execution_priority()` at classification time; Phase ②
+        /// groups equal priorities into waves and runs higher numbers first.
+        priority: i32,
+        /// Captured from `Tool::require_prior_success()` at classification time; Phase ②
+        /// skips this call on earlier wave failure only when `true`.
+        require_prior_success: bool,
     },
     /// Same-key sibling of an earlier `Execute` in this batch. Phase ② skips it;
     /// Phase ③ clones the leader's result onto this call_id so every model-emitted
@@ -800,13 +1442,25 @@ struct ToolLoopFingerprint {
 /// returns `None`, the calls stay independent.
 fn coalesce_same_key_executes(plans: &mut [CallPlan]) {
     use std::collections::HashMap;
-    let mut groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    let mut groups: HashMap<(String, i32, bool, String), Vec<usize>> = HashMap::new();
     for (i, plan) in plans.iter().enumerate() {
-        if let CallPlan::Execute { tool, call, .. } = plan {
+        if let CallPlan::Execute {
+            tool,
+            call,
+            priority,
+            require_prior_success,
+            ..
+        } = plan
+        {
             if let Some(key) = tool.coalesce_group_key(&call.arguments) {
                 if !key.is_empty() {
                     groups
-                        .entry((tool.name().to_string(), key))
+                        .entry((
+                            tool.name().to_string(),
+                            *priority,
+                            *require_prior_success,
+                            key,
+                        ))
                         .or_default()
                         .push(i);
                 }
@@ -851,6 +1505,33 @@ fn coalesce_same_key_executes(plans: &mut [CallPlan]) {
     }
 }
 
+/// 为同一批次内触发跳过的失败调用生成尽短且批内唯一的 `call_id` 标签：
+/// - `<= 10` 字符时直接原样返回；
+/// - 更长时从末尾取 8 字符（形如 `...0D4KNT_1`），若与同批其他 `call_id` 尾缀冲突则逐步拉长直到唯一。
+fn short_batch_call_tag(call_id: &str, all_ids: &[&str]) -> String {
+    let total_chars = call_id.chars().count();
+    if total_chars <= 10 {
+        return call_id.to_string();
+    }
+    let tail_chars = |s: &str, n: usize| -> String {
+        let len = s.chars().count();
+        let skip = len.saturating_sub(n);
+        s.chars().skip(skip).collect()
+    };
+    let mut width = 8usize;
+    while width < total_chars {
+        let suffix = tail_chars(call_id, width);
+        let collides = all_ids
+            .iter()
+            .any(|other| *other != call_id && tail_chars(other, width) == suffix);
+        if !collides {
+            return format!("...{suffix}");
+        }
+        width += 4;
+    }
+    call_id.to_string()
+}
+
 fn fan_out_coalesced_results(
     plans: &[CallPlan],
     results: &mut [Option<ExecutedCallResult>],
@@ -860,10 +1541,12 @@ fn fan_out_coalesced_results(
         let CallPlan::CoalesceInto { leader_idx, call } = plan else {
             continue;
         };
+        let mut leader_executed = false;
         results[i] = results
             .get(*leader_idx)
             .and_then(|slot| slot.as_ref())
             .map(|leader| {
+                leader_executed = leader.effective_cwd.is_some();
                 let mut cloned = leader.clone();
                 cloned.result.call_id = call.id.clone();
                 if !cloned.result.is_error {
@@ -880,7 +1563,7 @@ fn fan_out_coalesced_results(
                 }
                 cloned
             });
-        if results[i].is_some() {
+        if results[i].is_some() && leader_executed {
             rt.emit(AgentEvent::ToolStarted { call: call.clone() });
         }
     }
@@ -1235,6 +1918,8 @@ pub struct Agent {
     /// thresholds (5K/13K, coding-mode, etc.) are policy, NOT a kernel default —
     /// the neutral default is OFF.
     compact_threshold: Option<f32>,
+    /// 前端「上下文与压缩」6 项配置热更新共享句柄；注入后实时覆盖静态 `compact_threshold`。
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     /// Optional durable writer for committed manual compactions. `None` is an
     /// explicitly ephemeral agent; session-bound production assembly injects one.
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
@@ -1288,7 +1973,8 @@ pub struct Agent {
     session_id: Option<Arc<str>>,
     /// Injectable monotonic clock for the turn `elapsed_ms` sidecar — the kernel's one
     /// TIME-determinism seam (default [`SystemClock`]; a `FixedClock` makes a run's
-    /// snapshots byte-reproducible for eval/replay). See [`crate::clock`].
+    /// snapshots byte-reproducible for eval/replay). TTFT/TPS use Tokio's monotonic
+    /// clock directly and are intentionally unaffected. See [`crate::clock`].
     clock: Arc<dyn Clock>,
     /// When `true`, a cancelled turn PRESERVES its partial assistant/tool work in
     /// history (backfilled to stay API-valid) instead of rolling back. Default
@@ -1347,6 +2033,7 @@ impl Agent {
             max_parallel_tools: self.max_parallel_tools,
             compaction: self.compaction,
             compact_threshold: self.compact_threshold,
+            compaction_config: self.compaction_config,
             compaction_checkpoint: self.compaction_checkpoint,
             timeouts: self.timeouts,
             first_token_retries: self.first_token_retries,
@@ -1456,6 +2143,7 @@ struct RunningAgent {
     max_parallel_tools: Option<usize>,
     compaction: Arc<dyn CompactionStrategy>,
     compact_threshold: Option<f32>,
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
     /// LIVENESS: three-phase content clocks + transport defaults.
     timeouts: crate::timeouts::TimeoutPolicy,
@@ -1590,36 +2278,150 @@ impl RunningAgent {
         est.min(u32::MAX as u64) as u32
     }
 
+    /// 读取当前生效的 6 项「上下文与压缩」运行期配置（有热更新句柄时实时读取）。
+    fn effective_compaction_config(
+        &self,
+    ) -> Option<crate::message::ContextCompactionRuntimeConfig> {
+        self.compaction_config
+            .as_ref()
+            .map(|cfg| cfg.read().unwrap_or_else(|e| e.into_inner()).normalized())
+    }
+
+    /// 读取当前生效的标准压缩水位（优先使用热更新共享配置，未注入时回退静态 `compact_threshold`）。
+    fn effective_compact_threshold(&self) -> Option<f32> {
+        if let Some(cfg) = self.effective_compaction_config() {
+            return Some(cfg.compact_threshold);
+        }
+        self.compact_threshold
+    }
+
+    /// 当前是否处于前端「预压缩（`precompute`）」模式（`legacy` 或未启用时均为 `false`）。
+    fn is_precompute_mode(&self) -> bool {
+        self.effective_compaction_config()
+            .is_some_and(|cfg| cfg.is_precompute())
+    }
+
     fn should_compact(&self, convo: &Conversation) -> Option<CompactTrigger> {
-        let thresh = self.compact_threshold?;
+        self.should_compact_with_mode(convo, false, 0)
+    }
+
+    /// 任务边界自动压缩评估：既覆盖高水位（Tier-1.5 / Tier-2），也允许在完整 Turn 边界
+    /// 由策略只读预检唤醒 Tier-1 轻量无损脱脂或预压缩 0ms 换入。
+    fn should_compact_at_boundary_with_incoming(
+        &self,
+        convo: &Conversation,
+        incoming_user_tokens: u32,
+    ) -> Option<CompactTrigger> {
+        self.should_compact_with_mode(convo, true, incoming_user_tokens)
+    }
+
+    /// 电平触发异步预压缩起飞检查（严格受 `compaction_strategy == Precompute` 门控）。
+    /// 仅在热前缀未变更（`appended_only`）且当前槽空无在飞时起飞，单轮正常结束绝不取消后台任务。
+    fn maybe_start_precompute_now(
+        &self,
+        convo: &Conversation,
+        wire_msgs: &[Message],
+        defs: &[crate::tool::ToolDef],
+        est_used: u32,
+        appended_only: bool,
+    ) {
+        if !self.compaction.is_enabled() || !self.is_precompute_mode() || !appended_only {
+            return;
+        }
+        let Some(rt_cfg) = self.effective_compaction_config() else {
+            return;
+        };
+        let pinned = self.provider.pinned_snapshot();
+        let raw_window = pinned.context_window;
+        if raw_window == 0 {
+            return;
+        }
+        let budget = input_watermark_budget(raw_window);
+        let used = est_used.max(convo.last_pressure().1);
+        let util = if budget > 0 {
+            used as f32 / budget as f32
+        } else {
+            0.0
+        };
+        let view = CompactionView {
+            messages: &convo.messages,
+            trigger: CompactTrigger::Auto { utilization: util },
+            ctx_window: budget,
+            used_tokens: used,
+            utilization: util,
+            sacred_floor: convo.sacred_floor(),
+            at_turn_boundary: true,
+            now_ms: now_epoch_ms(),
+            compact_threshold: self.effective_compact_threshold(),
+            allow_tier15_fallback: false,
+            compaction_baseline_tokens: convo.compaction_baseline_tokens,
+            wire_messages: Some(wire_msgs),
+            tools: defs,
+            chat_options: pinned.chat_options.as_ref(),
+            model_id: &pinned.model_name,
+            provider_scope: &pinned.provider_scope,
+            raw_ctx_window: raw_window,
+            anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+            runtime_config: Some(rt_cfg),
+        };
+        let _ = self.compaction.maybe_start_precompute(&view);
+    }
+
+    fn should_compact_with_mode(
+        &self,
+        convo: &Conversation,
+        at_turn_boundary: bool,
+        incoming_user_tokens: u32,
+    ) -> Option<CompactTrigger> {
+        let thresh = self.effective_compact_threshold()?;
+        let runtime_cfg = self.effective_compaction_config();
         let include_reasoning = !self.provider.excludes_reasoning_history();
-        // Measure the context the NEXT request will carry: the provider's prompt
-        // PLUS that response's completion (the assistant output is now part of the
-        // history). `meta.used_tokens` alone is the prompt side, so a 20K response
-        // used to arrive "20K under" the real pressure. Fall back to the
-        // conservative estimator when the provider reported no usage.
-        // 跳过没有统计元数据的诊断行（如 503/限流/截断通知），防止上一轮异常收尾屏蔽自动压缩。
-        let (recorded_window, used) = convo.last_measured_meta().map(|meta| {
-            let used = if meta.used_tokens > 0 {
-                meta.used_tokens
-            } else if meta.tokens.prompt > 0 {
-                meta.tokens.prompt.saturating_add(meta.tokens.completion)
-            } else {
-                convo
-                    .messages
-                    .iter()
-                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
-                    .sum()
-            };
-            (meta.ctx_window, used)
-        })?;
+        // 以最近一次实测用量为锚点并叠加后续新增消息（如刚返回的超长工具结果），
+        // 避免长工具输出阶段仅看旧 `used_tokens` 而低估真实压力；无实测时回退保守估算。
+        let (recorded_window, mut used) = convo.anchored_context_tokens(include_reasoning)?;
+        // 仅在前端配置为 `precompute`（预压缩）模式下，任务边界计入即将入队的新用户消息估算值，
+        // 使刚好跨过标准水位时在新消息入队前 0ms 换入，紫线干净平铺在两轮之间；`legacy` 保持原生节奏。
+        if at_turn_boundary && self.is_precompute_mode() {
+            used = used.saturating_add(incoming_user_tokens);
+        }
         // Prefer the live window; fall back to the recorded one only when the live
         // window is unknown (0) — mirrors `run_compaction`, and reproduces the old
         // stored-ratio behavior for the unknown-window case (no regression there).
         let live = self.provider.context_window();
         let window = if live > 0 { live } else { recorded_window };
         let budget = input_watermark_budget(window);
-        auto_compact_trigger(used, budget, thresh)
+        if let Some(trigger) = auto_compact_trigger(used, budget, thresh) {
+            return Some(trigger);
+        }
+        // 未达大压缩线时，仅在完整 Turn 边界由策略决定是否执行一次 Tier-1 零 LLM 脱脂或预压缩换入。
+        if at_turn_boundary && self.compaction.is_enabled() && budget > 0 {
+            let utilization = used as f32 / budget as f32;
+            let trigger = CompactTrigger::Auto { utilization };
+            let view = CompactionView {
+                messages: &convo.messages,
+                trigger: trigger.clone(),
+                ctx_window: budget,
+                used_tokens: used,
+                utilization,
+                sacred_floor: convo.sacred_floor(),
+                at_turn_boundary: true,
+                now_ms: now_epoch_ms(),
+                compact_threshold: Some(thresh),
+                allow_tier15_fallback: true,
+                compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                raw_ctx_window: window,
+                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                runtime_config: runtime_cfg,
+                ..CompactionView::default()
+            };
+            if self.is_precompute_mode() && self.compaction.has_ready_precompute(&view) {
+                return Some(trigger);
+            }
+            if self.compaction.classify_stage(&view) == CompactionStage::Lightweight {
+                return Some(trigger);
+            }
+        }
+        None
     }
 
     /// Give an in-kernel continuation the same automatic-compaction opportunity as
@@ -1638,10 +2440,17 @@ impl RunningAgent {
         convo: &Conversation,
         trigger: &CompactTrigger,
     ) -> (u32, u32, f32) {
+        let include_reasoning = !self.provider.excludes_reasoning_history();
         let (recorded_window, mut used_tokens) = convo
-            .last_measured_meta()
-            .map(|meta| (meta.ctx_window, meta.used_tokens))
-            .unwrap_or((0, 0));
+            .anchored_context_tokens(include_reasoning)
+            .unwrap_or_else(|| {
+                let est = convo
+                    .messages
+                    .iter()
+                    .map(|m| m.estimate_tokens_conservative_for_wire(include_reasoning))
+                    .fold(0u32, u32::saturating_add);
+                (0, est)
+            });
         let live_window = self.provider.context_window();
         let window = if live_window > 0 {
             live_window
@@ -1670,42 +2479,74 @@ impl RunningAgent {
         (ctx_window, used_tokens, utilization)
     }
 
-    /// 返回当前触发对应的策略阶段索引：0 = 非摘要阶段（如轻量存根），1 = 摘要阶段。
-    fn compaction_trigger_stage(&self, convo: &Conversation, trigger: &CompactTrigger) -> usize {
+    /// 返回当前触发对应的策略分级阶段（0 = 非摘要阶段，1 = 摘要阶段）。
+    fn compaction_trigger_stage(
+        &self,
+        convo: &Conversation,
+        trigger: &CompactTrigger,
+        at_turn_boundary: bool,
+        allow_tier15_fallback: bool,
+    ) -> CompactionStage {
         let floor = convo.sacred_floor();
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, trigger);
-        usize::from(self.compaction.will_summarize(&CompactionView {
+        let live_window = self.provider.context_window();
+        let raw_window = if live_window > 0 {
+            live_window
+        } else {
+            convo
+                .last_measured_meta()
+                .map(|m| m.ctx_window)
+                .unwrap_or(ctx_window)
+        };
+        self.compaction.classify_stage(&CompactionView {
             messages: &convo.messages,
             trigger: trigger.clone(),
             ctx_window,
             used_tokens,
             utilization,
             sacred_floor: floor,
-        }))
+            at_turn_boundary,
+            now_ms: now_epoch_ms(),
+            compact_threshold: self.effective_compact_threshold(),
+            allow_tier15_fallback,
+            compaction_baseline_tokens: convo.compaction_baseline_tokens,
+            raw_ctx_window: raw_window,
+            anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+            runtime_config: self.effective_compaction_config(),
+            ..CompactionView::default()
+        })
     }
 
     async fn compact_before_internal_continuation(
         &self,
         convo: &mut Conversation,
         attempted_stages: &mut [bool; 2],
-        midturn_auto_attempted: &mut bool,
+        midturn_tier15_attempted: &mut bool,
+        midturn_tier2_attempted: &mut bool,
         ctx: Option<&TurnCtx>,
     ) {
         let Some(trigger) = self.should_compact(convo) else {
             return;
         };
-        let stage = self.compaction_trigger_stage(convo, &trigger);
+        let stage_kind =
+            self.compaction_trigger_stage(convo, &trigger, false, !*midturn_tier15_attempted);
+        let stage = usize::from(stage_kind == CompactionStage::Summarize);
         if attempted_stages[stage] {
             return;
         }
         attempted_stages[stage] = true;
-        let report = self.run_compaction(convo, trigger, ctx).await;
+        let report = self
+            .run_compaction(convo, trigger, ctx, false, !*midturn_tier15_attempted)
+            .await;
+        if stage_kind == CompactionStage::EngineeringFallback {
+            *midturn_tier15_attempted = true;
+        }
         // 内部续跑的 stage 1 本质上与回合内 mid-turn Auto 同一摘要阶段；
-        // 若该次尝试未实际移除历史（noop 或仅改写），同步锁存 midturn_auto，
+        // 若该次尝试未实际移除历史（noop 或仅改写），同步锁存 midturn_tier2，
         // 避免下一轮请求前紧接着重复触发一次无意义的摘要规划。
         if stage == 1 && !midturn_auto_should_rearm(report) {
-            *midturn_auto_attempted = true;
+            *midturn_tier2_attempted = true;
         }
     }
 
@@ -1729,14 +2570,33 @@ impl RunningAgent {
         convo: &mut Conversation,
         trigger: CompactTrigger,
         ctx: Option<&TurnCtx>,
+        at_turn_boundary: bool,
+        allow_tier15_fallback: bool,
     ) -> Option<CompactReport> {
         let trigger_for_event = trigger.clone(); // `trigger` is moved into the view below
         let floor = convo.sacred_floor();
         let (ctx_window, used_tokens, utilization) =
             self.resolve_compaction_pressure(convo, &trigger);
+        let pinned = self.provider.pinned_snapshot();
+        let raw_window = if pinned.context_window > 0 {
+            pinned.context_window
+        } else {
+            convo
+                .last_measured_meta()
+                .map(|m| m.ctx_window)
+                .unwrap_or(ctx_window)
+        };
+        let wire_messages = convo.model_history();
+        let tool_defs = self.tools.defs();
+        let effective_options = pinned
+            .chat_options
+            .clone()
+            .unwrap_or_else(|| self.chat_options.clone());
+        let runtime_cfg = self.effective_compaction_config();
+        let eff_threshold = self.effective_compact_threshold();
         // The view borrows `&convo.messages`; confine that borrow to this block so
         // it is released before the &mut apply below.
-        let plan = {
+        let mut plan = {
             let view = CompactionView {
                 messages: &convo.messages,
                 trigger,
@@ -1744,17 +2604,34 @@ impl RunningAgent {
                 used_tokens,
                 utilization,
                 sacred_floor: floor,
+                at_turn_boundary,
+                now_ms: now_epoch_ms(),
+                compact_threshold: eff_threshold,
+                allow_tier15_fallback,
+                compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                wire_messages: Some(&wire_messages),
+                tools: &tool_defs,
+                chat_options: Some(&effective_options),
+                model_id: &pinned.model_name,
+                provider_scope: &pinned.provider_scope,
+                raw_ctx_window: raw_window,
+                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                runtime_config: runtime_cfg,
             };
-            // Announce BEFORE the plan/summary so drivers render a live
-            // "Compacting..." status for EVERY compaction pass — stub-only passes
-            // included. (For a no-op pass the matching `Compacted`/terminal event
-            // clears the status immediately; a brief flash is preferable to the UI
-            // showing "Working..." while a stub/summary is actually running.)
-            self.rt.emit(AgentEvent::CompactionStarted {
-                trigger: trigger_for_event.clone(),
-            });
+            // 仅在前端配置为 `precompute`（预压缩）模式且命中已就绪暂存（0ms 瞬换）时
+            // 跳过 `CompactionStarted` 避免前端闪烁；`legacy` 模式完全保持原生广播。
+            let skip_started =
+                self.is_precompute_mode() && self.compaction.has_ready_precompute(&view);
+            if !skip_started {
+                self.rt.emit(AgentEvent::CompactionStarted {
+                    trigger: trigger_for_event.clone(),
+                });
+            }
             self.compaction.plan(&view).await
         };
+        let mut plan_metrics = plan.metrics.take();
+        let consumed_precompute = plan.consumed_precompute;
+        let commit_started_at = std::time::Instant::now();
         // Prepare the complete next conversation without changing the live state.
         // A committed MANUAL compaction is checkpointed while this session loop
         // still has exclusive ownership; only a successful save unlocks the final,
@@ -1793,9 +2670,14 @@ impl RunningAgent {
         }
 
         let report = convo.commit_prepared(prepared);
+        if let Some(metrics) = plan_metrics.as_mut() {
+            metrics.commit_ms = commit_started_at.elapsed().as_millis() as u64;
+        }
         let mut post_compact_notice = None;
         if report.committed {
             self.anchor_stale.store(true, Ordering::Relaxed);
+            // 断电幂等：仅在主快照落盘与 `commit_prepared` 均成功后通知策略删侧文件并重置熔断。
+            self.compaction.on_compaction_committed(consumed_precompute);
             let est_before = if used_tokens > 0 {
                 used_tokens as usize
             } else {
@@ -1832,6 +2714,7 @@ impl RunningAgent {
             bytes_after: report.bytes_after,
             committed: report.committed,
             snapshot,
+            metrics: plan_metrics,
         });
         if let Some(notice) = post_compact_notice {
             self.rt.emit(AgentEvent::SystemNotice(notice));
@@ -1848,6 +2731,7 @@ impl RunningAgent {
                 let mut c = Conversation {
                     messages: snap.messages.clone(),
                     cache_epoch: snap.cache_epoch,
+                    compaction_baseline_tokens: snap.compaction_baseline_tokens,
                 };
                 // An externally-supplied or mid-turn-persisted snapshot may be
                 // API-INVALID: a DANGLING assistant tool_call (a tool_use with no
@@ -1941,7 +2825,10 @@ impl RunningAgent {
                 // here (turn just returned) must still flush any orphaned parked request
                 // → Null (fail-closed), so a stranded approval oneshot can't linger. A
                 // no-op map (the common case) is harmless.
-                AgentCommand::Cancel => self.rt.cancel_pending(),
+                AgentCommand::Cancel => {
+                    self.compaction.cancel_inflight_precompute();
+                    self.rt.cancel_pending();
+                }
                 AgentCommand::CancelSteer { text, message_id } => {
                     cancel_pending_steers(&mut pending, text.as_deref(), message_id.as_deref());
                 }
@@ -1956,7 +2843,13 @@ impl RunningAgent {
                 // plan (no epoch burn).
                 AgentCommand::Compact { focus } => {
                     let _ = self
-                        .run_compaction(&mut convo, CompactTrigger::Manual { focus }, None)
+                        .run_compaction(
+                            &mut convo,
+                            CompactTrigger::Manual { focus },
+                            None,
+                            true,
+                            false,
+                        )
                         .await;
                 }
                 AgentCommand::SendMessage { text, images } => {
@@ -2106,6 +2999,7 @@ impl RunningAgent {
                 }
             }
         }
+        self.compaction.cancel_inflight_precompute();
         self.hooks.session_end(&convo).await;
     }
 
@@ -2156,10 +3050,21 @@ impl RunningAgent {
         // compaction opens a NEW epoch, then the fresh user message + turn run
         // append-only on the compacted history. NEVER fired inside run_turn's round
         // loop (that would reopen the within-turn cache break).
-        let boundary_summary_latched = if let Some(trigger) = self.should_compact(convo) {
-            let stage = self.compaction_trigger_stage(convo, &trigger);
-            let report = self.run_compaction(convo, trigger, None).await;
-            stage == 1 && !midturn_auto_should_rearm(report)
+        let incoming_est = if self.is_precompute_mode() {
+            let mut probe = Message::user_with_images(text.clone(), images.clone());
+            if let Some(ctx_text) = synthetic_context.as_deref() {
+                probe.text.push_str(ctx_text);
+            }
+            probe.estimate_tokens_conservative_for_wire(false)
+        } else {
+            0
+        };
+        let boundary_summary_latched = if let Some(trigger) =
+            self.should_compact_at_boundary_with_incoming(convo, incoming_est)
+        {
+            let stage = self.compaction_trigger_stage(convo, &trigger, true, true);
+            let report = self.run_compaction(convo, trigger, None, true, true).await;
+            stage == CompactionStage::Summarize && !midturn_auto_should_rearm(report)
         } else {
             false
         };
@@ -2535,7 +3440,7 @@ impl RunningAgent {
                 // cache-safe trigger point.
                 AgentCommand::Compact { focus } => {
                     let _ = self
-                        .run_compaction(convo, CompactTrigger::Manual { focus }, None)
+                        .run_compaction(convo, CompactTrigger::Manual { focus }, None, true, false)
                         .await;
                 }
                 AgentCommand::CancelSteer { text, message_id } => {
@@ -2732,6 +3637,35 @@ impl RunningAgent {
         }
     }
 
+    /// 异常收尾时复用本轮已产生的 usage / TTFT / elapsed，随 partial assistant
+    /// 一起落盘。正常路径仍由完整 `MessageMeta` 持久化，绝不按 Token 或计时器刷盘。
+    fn partial_message_meta(
+        &self,
+        started_at: u64,
+        usage: TokenUsage,
+        ttft_ms: Option<u64>,
+        reasoning_elapsed_ms: u64,
+        turn_ctx: &TurnCtx,
+        request_id: u64,
+        model_perf: &ModelPerfAccumulator,
+    ) -> MessageMeta {
+        let elapsed_ms = self.clock.now_millis().saturating_sub(started_at);
+        let output_tps = model_perf.final_tps(usage.completion);
+        MessageMeta {
+            tokens: usage,
+            elapsed_ms,
+            reasoning_elapsed_ms,
+            round: turn_ctx.round,
+            turn_id: turn_ctx.turn_id,
+            request_id,
+            session_id: self.session_id.as_deref().map(str::to_string),
+            ttft_ms,
+            output_tps,
+            finish_reason: "incomplete".into(),
+            ..Default::default()
+        }
+    }
+
     /// Persist only the replay-safe, fully assembled portion of a failed stream.
     /// `ToolCallDelta` is display-only and never enters `pending_calls`; complete calls
     /// are retained but paired with synthetic error results so resume cannot execute
@@ -2744,6 +3678,7 @@ impl RunningAgent {
         pending_calls: &[ToolCall],
         suppress_internal_stream: bool,
         message_id: Option<&str>,
+        meta: Option<MessageMeta>,
     ) {
         let partial_reasoning = strip_reasoning_filler(reasoning);
         if assistant_text.is_empty() && partial_reasoning.is_empty() && pending_calls.is_empty() {
@@ -2760,6 +3695,7 @@ impl RunningAgent {
         // Reuse the round's stable identity so the persisted partial matches the
         // live `AssistantMessage` id (no duplicate on cancel + refresh).
         partial.id = message_id.map(str::to_string);
+        partial.meta = meta;
         if suppress_internal_stream {
             partial.internal_origin = Some("verify_cadence".to_string());
             partial.text.clear();
@@ -2831,6 +3767,7 @@ impl RunningAgent {
         pending_calls: &[ToolCall],
         suppress_internal_stream: bool,
         message_id: Option<&str>,
+        meta: Option<MessageMeta>,
         diagnostic: Option<&str>,
     ) {
         Self::persist_partial_assistant(
@@ -2841,6 +3778,7 @@ impl RunningAgent {
             pending_calls,
             suppress_internal_stream,
             message_id,
+            meta,
         );
         if let Some(text) = diagnostic {
             Self::persist_turn_diagnostic(convo, text);
@@ -2940,6 +3878,7 @@ impl RunningAgent {
         // OVERFLOW recovery counter for the CURRENT round: incremented each time a hard
         // context-overflow triggers a compact-and-retry; reset to 0 on a successful open.
         let mut overflow_attempt: u8 = 0;
+        let mut media_budget_scale_shift: u8 = 0;
         let mut active_overflow_notice: Option<(String, u32, u32)> = None;
         // 跨协议/跨模型思考块与无签名工具 400/422 两阶段提交自愈状态（每逻辑轮限触发 1 次）。
         let mut reasoning_compat_retried_this_round = false;
@@ -2977,11 +3916,12 @@ impl RunningAgent {
         // both in one round (the observed q2 -> q3 -> assistant bug).
         let mut initial_prompt_round = true;
         let mut over_window_warned = false;
-        // Whether the mid-turn AUTO compaction pass has run this turn. Mainstream
-        // agents check the context threshold before every model call; we do the
-        // same, but at most ONCE per turn so a no-op pass cannot thrash. The
-        // 100%-watermark emergency block below remains the hard backstop.
-        let mut midturn_auto_attempted = boundary_summary_latched;
+        // 中回合自动压缩拆为独立双闩锁：
+        // - `midturn_tier15_attempted`：本 Turn 是否已尝试过 Tier-1.5 工程降级（无 LLM 收窄至当前 Turn 存根）；
+        // - `midturn_tier2_attempted`：本 Turn 是否已锁死 Tier-2 锚定摘要（避免无损缩减时每轮空转）。
+        // 两者解耦后，Tier-1.5 抢救成功压回水位时不会卡死同 Turn 后续真正涨到 0.88 * W 后的 Tier-2 升级。
+        let mut midturn_tier15_attempted = false;
+        let mut midturn_tier2_attempted = boundary_summary_latched;
         // Per-turn state for the always-on coarse fuse. Unlike the exact guard's
         // session-owned streak, this only describes consecutive rounds of this
         // running turn.
@@ -3000,6 +3940,11 @@ impl RunningAgent {
         let mut round_cap = self.max_rounds;
         // 轮次上限触顶后进入“仅总结、禁用工具”的软着陆状态锁，防重试重入叠加卡片与提示词。
         let mut soft_landing_active = false;
+        let init_pinned = self.provider.pinned_snapshot();
+        let mut observed_model_window =
+            (init_pinned.model_name.clone(), init_pinned.context_window);
+        let mut last_wire_est: u32;
+        let mut last_appended_only: bool;
         loop {
             round += 1;
             // 同一逻辑轮的稳定身份：重试时 `round -= 1; continue` 会回到同一个值，
@@ -3143,6 +4088,8 @@ impl RunningAgent {
                     let mut message =
                         Message::user_with_images(input.text.clone(), input.images.clone());
                     message.display_text = display_text.clone();
+                    // 标记为回合中途转向消息，压缩划定完整 Turn 边界时将其归入当前 Turn。
+                    message.is_steer = true;
                     // 身份契约：折叠的转向沿用客户端铸造的 id（若有），
                     // 否则内核照旧分配。两者都必须进 snapshot/display/事件三处。
                     message.id = input.message_id.clone();
@@ -3173,28 +4120,111 @@ impl RunningAgent {
             // provider can spuriously compact persistent conversation state, while
             // synthesized results can make the final wire larger than estimated.
             Conversation::repair_pairing(&mut messages);
-            // MID-TURN AUTO COMPACTION (mainstream timing): pi / opencode /
-            // grok-build all check the context threshold before EVERY model call,
-            // not only at task boundaries. Do the same with the gentle `Auto`
-            // strategy (recent-window kept verbatim, old span drained+summarized)
-            // instead of waiting for the 100% overflow ladder. A pass re-arms a
-            // later round ONLY when it actually removed history (drain+summary);
-            // a stub rewrite or a refused/no-op pass latches for the rest of the
-            // turn (stub-only passes exist to protect the prefix cache). If it
-            // cannot shrink (single huge input), the emergency block below still
-            // owns the hard backstop.
-            if !midturn_auto_attempted && self.compaction.is_enabled() {
+            {
+                let runtime_cfg = self.effective_compaction_config().unwrap_or_default();
+                let _ = crate::image_budget::project_outgoing_images(
+                    &mut messages,
+                    &runtime_cfg,
+                    self.provider.supports_vision(),
+                    media_budget_scale_shift,
+                );
+            }
+            let round_pinned = self.provider.pinned_snapshot();
+            if round_pinned.model_name != observed_model_window.0
+                || round_pinned.context_window != observed_model_window.1
+            {
+                self.compaction.on_model_switched(
+                    input_watermark_budget(round_pinned.context_window),
+                    &convo.messages,
+                );
+                observed_model_window =
+                    (round_pinned.model_name.clone(), round_pinned.context_window);
+            }
+            {
+                let win = round_pinned.context_window;
+                last_appended_only = appended_only;
+                last_wire_est =
+                    self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, win);
+            }
+            if self.compaction.is_enabled() && self.is_precompute_mode() {
+                let win = round_pinned.context_window;
+                let budget = input_watermark_budget(win);
+                let util = if budget > 0 {
+                    last_wire_est as f32 / budget as f32
+                } else {
+                    0.0
+                };
+                let rt_cfg_opt = self.effective_compaction_config();
+                let pre_view = CompactionView {
+                    messages: &convo.messages,
+                    trigger: CompactTrigger::Auto { utilization: util },
+                    ctx_window: budget,
+                    used_tokens: last_wire_est,
+                    utilization: util,
+                    sacred_floor: convo.sacred_floor(),
+                    at_turn_boundary: false,
+                    now_ms: now_epoch_ms(),
+                    compact_threshold: self.effective_compact_threshold(),
+                    allow_tier15_fallback: true,
+                    compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                    wire_messages: Some(&messages),
+                    tools: &defs,
+                    chat_options: round_pinned.chat_options.as_ref(),
+                    model_id: &round_pinned.model_name,
+                    provider_scope: &round_pinned.provider_scope,
+                    raw_ctx_window: win,
+                    anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                    runtime_config: rt_cfg_opt.clone(),
+                };
+                let hit_max_takeover = self.compaction.has_inflight_precompute()
+                    && rt_cfg_opt
+                        .as_ref()
+                        .is_some_and(|c| budget > 0 && last_wire_est >= c.max_mark(budget));
+                if self.compaction.has_ready_precompute(&pre_view) || hit_max_takeover {
+                    let report = self
+                        .run_compaction(
+                            convo,
+                            CompactTrigger::Auto { utilization: util },
+                            Some(&turn_ctx),
+                            false,
+                            false,
+                        )
+                        .await;
+                    if report.is_some_and(|r| r.committed) {
+                        messages = convo.model_history();
+                        self.hooks.pre_request(&mut messages, &turn_ctx).await;
+                        let stored_wire = convo.model_history();
+                        appended_only &= messages.len() >= stored_wire.len()
+                            && messages[..stored_wire.len()] == stored_wire[..];
+                        Conversation::repair_pairing(&mut messages);
+                        last_appended_only = appended_only;
+                        last_wire_est =
+                            self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, win);
+                    }
+                } else if !self.compaction.has_inflight_precompute() && appended_only {
+                    self.maybe_start_precompute_now(
+                        convo,
+                        &messages,
+                        &defs,
+                        last_wire_est,
+                        appended_only,
+                    );
+                }
+            }
+            // 中回合自动压缩检查（严格禁跑 Tier-1 破热缓存，仅在大压缩线 >= threshold 时介入）：
+            // 先按需尝试 Tier-1.5 工程降级（收窄至仅保护当前完整 Turn）；若仍超线或同 Turn 后续再涨到线，
+            // 凭借独立双闩锁平滑升级 Tier-2 锚定摘要，彻底根除单闩锁卡死升级的缺陷。
+            if (!midturn_tier15_attempted || !midturn_tier2_attempted)
+                && self.compaction.is_enabled()
+            {
                 let window = self.provider.context_window();
-                let estimated_prompt =
+                let mut estimated_prompt =
                     self.estimate_wire_prompt_tokens(convo, &messages, tool_defs_est, window);
+                let eff_thresh = self.effective_compact_threshold();
+                let runtime_cfg = self.effective_compaction_config();
                 if let Some(utilization) =
-                    midturn_auto_utilization(window, self.compact_threshold, estimated_prompt)
+                    midturn_auto_utilization(window, eff_thresh, estimated_prompt)
                 {
-                    // Only the HIGH-QUALITY drain+summary path is worth a mid-turn
-                    // cache break. A pure-stub strategy keeps the task-boundary
-                    // cadence it was designed for (the stub exists to protect the
-                    // prefix cache, and mid-turn stubbing would rewrite a prefix the
-                    // current turn already sent).
                     let view = CompactionView {
                         messages: &convo.messages,
                         trigger: CompactTrigger::Auto { utilization },
@@ -3202,30 +4232,93 @@ impl RunningAgent {
                         used_tokens: estimated_prompt,
                         utilization,
                         sacred_floor: convo.sacred_floor(),
+                        at_turn_boundary: false,
+                        now_ms: now_epoch_ms(),
+                        compact_threshold: eff_thresh,
+                        allow_tier15_fallback: !midturn_tier15_attempted,
+                        compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                        raw_ctx_window: window,
+                        anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                        runtime_config: runtime_cfg,
+                        ..CompactionView::default()
                     };
-                    if self.compaction.will_summarize(&view) {
-                        let report = self
+                    let stage = self.compaction.classify_stage(&view);
+                    if stage == CompactionStage::EngineeringFallback && !midturn_tier15_attempted {
+                        let _ = self
                             .run_compaction(
                                 convo,
                                 CompactTrigger::Auto { utilization },
                                 Some(&turn_ctx),
+                                false,
+                                true,
                             )
                             .await;
-                        // Re-arm only when the pass actually REMOVED history
-                        // (drain+summary). `cache_epoch` alone is insufficient: an
-                        // in-place stub rewrite also bumps the epoch while leaving
-                        // every message in place, so keying on it would rewrite the
-                        // prefix (and bust the provider cache) on every round.
-                        if !midturn_auto_should_rearm(report) {
-                            midturn_auto_attempted = true;
-                            internal_auto_compaction_attempted_stages[1] = true;
-                        }
+                        midturn_tier15_attempted = true;
                         messages = convo.model_history();
                         self.hooks.pre_request(&mut messages, &turn_ctx).await;
                         let stored_wire = convo.model_history();
                         appended_only &= messages.len() >= stored_wire.len()
                             && messages[..stored_wire.len()] == stored_wire[..];
                         Conversation::repair_pairing(&mut messages);
+                        estimated_prompt = self.estimate_wire_prompt_tokens(
+                            convo,
+                            &messages,
+                            tool_defs_est,
+                            window,
+                        );
+                    }
+                    // 若 Tier-1.5 未介入，或 Tier-1.5 抢救后仍未降回阈值以下，继续评估 Tier-2 锚定摘要。
+                    if !midturn_tier2_attempted {
+                        if let Some(tier2_util) =
+                            midturn_auto_utilization(window, eff_thresh, estimated_prompt)
+                        {
+                            let tier2_view = CompactionView {
+                                messages: &convo.messages,
+                                trigger: CompactTrigger::Auto {
+                                    utilization: tier2_util,
+                                },
+                                ctx_window: input_watermark_budget(window),
+                                used_tokens: estimated_prompt,
+                                utilization: tier2_util,
+                                sacred_floor: convo.sacred_floor(),
+                                at_turn_boundary: false,
+                                now_ms: now_epoch_ms(),
+                                compact_threshold: eff_thresh,
+                                allow_tier15_fallback: false,
+                                compaction_baseline_tokens: convo.compaction_baseline_tokens,
+                                raw_ctx_window: window,
+                                anchor_stale: self.anchor_stale.load(Ordering::Relaxed),
+                                runtime_config: runtime_cfg,
+                                ..CompactionView::default()
+                            };
+                            if self.compaction.classify_stage(&tier2_view)
+                                == CompactionStage::Summarize
+                            {
+                                let report = self
+                                    .run_compaction(
+                                        convo,
+                                        CompactTrigger::Auto {
+                                            utilization: tier2_util,
+                                        },
+                                        Some(&turn_ctx),
+                                        false,
+                                        false,
+                                    )
+                                    .await;
+                                if !midturn_auto_should_rearm(report) {
+                                    midturn_tier2_attempted = true;
+                                    internal_auto_compaction_attempted_stages[1] = true;
+                                } else {
+                                    midturn_tier15_attempted = false;
+                                }
+                                messages = convo.model_history();
+                                self.hooks.pre_request(&mut messages, &turn_ctx).await;
+                                let stored_wire = convo.model_history();
+                                appended_only &= messages.len() >= stored_wire.len()
+                                    && messages[..stored_wire.len()] == stored_wire[..];
+                                Conversation::repair_pairing(&mut messages);
+                            }
+                        }
                     }
                 }
             }
@@ -3261,6 +4354,8 @@ impl RunningAgent {
                             convo,
                             CompactTrigger::Overflow { attempt: attempts },
                             Some(&turn_ctx),
+                            false,
+                            false,
                         )
                         .await;
                     attempts += 1;
@@ -3296,6 +4391,26 @@ impl RunningAgent {
                     msg.filter_reasoning_for_scope(&target_scope, true);
                 }
             }
+            let outgoing_image_count = {
+                let runtime_cfg = self.effective_compaction_config().unwrap_or_default();
+                let projection = crate::image_budget::project_outgoing_images(
+                    &mut messages,
+                    &runtime_cfg,
+                    self.provider.supports_vision(),
+                    media_budget_scale_shift,
+                );
+                if projection.evicted_count > 0 {
+                    tracing::info!(
+                        target: "jeikcode_kernel::agent",
+                        evicted = projection.evicted_count,
+                        kept = projection.kept_count,
+                        kept_bytes = projection.kept_bytes,
+                        vision = self.provider.supports_vision(),
+                        "outgoing multimodal image budget projection applied"
+                    );
+                }
+                projection.kept_count
+            };
             // PRE-SEND over-window advisory (at most ONCE per turn — the
             // `over_window_warned` latch survives the empty-retry / provider-retry
             // `round -= 1` decrements that would otherwise re-trip a round-based
@@ -3412,7 +4527,9 @@ impl RunningAgent {
             self.hooks
                 .on_request(&messages, &defs, &request_options, &turn_ctx)
                 .await;
-            let open_started_at = self.clock.now_millis();
+            // TTFT 使用独立单调时钟，避免可注入的毫秒时钟截断或回拨影响首 Token 延迟。
+            let open_started_at = tokio::time::Instant::now();
+            self.rt.emit(AgentEvent::ModelRequestStarted { request_id });
             // A failed OPEN cleanly fails the turn — no bogus assistant message,
             // no empty-success illusion. The session-level `chat_options` (the
             // neutral SLOT) ride along as a sideband request param — NOT part of
@@ -3454,6 +4571,7 @@ impl RunningAgent {
                         .await;
                     }
                     overflow_attempt = 0; // a successful open resets the per-round counter
+                    media_budget_scale_shift = 0;
                     s
                 }
                 Err(e) if soft_landing_active => {
@@ -3468,6 +4586,22 @@ impl RunningAgent {
                     self.finish_turn(convo, StopReason::MaxRounds, &turn_ctx)
                         .await;
                     return;
+                }
+                Err(e)
+                    if e.is_media_limit_error()
+                        && outgoing_image_count > 1
+                        && media_budget_scale_shift < MAX_OVERFLOW_ATTEMPTS =>
+                {
+                    media_budget_scale_shift = media_budget_scale_shift.saturating_add(1);
+                    tracing::warn!(
+                        target: "jeikcode_kernel::agent",
+                        shift = media_budget_scale_shift,
+                        outgoing_image_count,
+                        error = %e.message,
+                        "upstream rejected multimodal image count/payload; shrinking outgoing image budget and retrying round"
+                    );
+                    round -= 1;
+                    continue;
                 }
                 // HARD OVERFLOW recovery (OFF the normal path): the prompt exceeded the
                 // window and was rejected wholesale. That prompt was never cached, so the
@@ -3506,6 +4640,8 @@ impl RunningAgent {
                                 attempt: overflow_attempt,
                             },
                             Some(&turn_ctx),
+                            false,
+                            false,
                         )
                         .await;
                     overflow_attempt += 1;
@@ -3804,6 +4940,7 @@ impl RunningAgent {
             let mut reasoning_started_at: Option<u64> = None;
             let mut reasoning_elapsed_ms: u64 = 0;
             let mut ttft_ms: Option<u64> = None;
+            let mut model_perf = ModelPerfAccumulator::default();
             // ACCUMULATE the model's reasoning/thinking across the stream alongside
             // the visible text. It is STORED on the assistant Message (the live
             // `AgentEvent::Reasoning` channel below is kept too) so a provider
@@ -3872,6 +5009,15 @@ impl RunningAgent {
                                 &pending_calls,
                                 suppress_internal_stream,
                                 Some(&assistant_message_id),
+                                Some(self.partial_message_meta(
+                                    start,
+                                    usage,
+                                    ttft_ms,
+                                    reasoning_elapsed_ms,
+                                    &turn_ctx,
+                                    request_id,
+                                    &model_perf,
+                                )),
                             );
                         }
                         self.finish_cancelled(convo, rollback_len, &turn_ctx).await;
@@ -3900,6 +5046,15 @@ impl RunningAgent {
                                     &pending_calls,
                                     suppress_internal_stream,
                                     Some(&assistant_message_id),
+                                    Some(self.partial_message_meta(
+                                        start,
+                                        usage,
+                                        ttft_ms,
+                                        reasoning_elapsed_ms,
+                                        &turn_ctx,
+                                        request_id,
+                                        &model_perf,
+                                    )),
                                 );
                                 self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                             }
@@ -4077,6 +5232,15 @@ impl RunningAgent {
                                 &pending_calls,
                                 suppress_internal_stream,
                                 Some(&assistant_message_id),
+                                Some(self.partial_message_meta(
+                                    start,
+                                    usage,
+                                    ttft_ms,
+                                    reasoning_elapsed_ms,
+                                    &turn_ctx,
+                                    request_id,
+                                    &model_perf,
+                                )),
                             );
                             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                             self.emit_retry_notice(
@@ -4115,6 +5279,15 @@ impl RunningAgent {
                             &pending_calls,
                             suppress_internal_stream,
                             Some(&assistant_message_id),
+                            Some(self.partial_message_meta(
+                                start,
+                                usage,
+                                ttft_ms,
+                                reasoning_elapsed_ms,
+                                &turn_ctx,
+                                request_id,
+                                &model_perf,
+                            )),
                             None,
                         );
                         self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
@@ -4153,17 +5326,59 @@ impl RunningAgent {
                         None => break,
                     },
                 };
-                if ev.is_thinking() {
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(self.clock.now_millis().saturating_sub(open_started_at));
+                let now = tokio::time::Instant::now();
+                if stream_has_answer_content(&ev) && ttft_ms.is_none() {
+                    let measured =
+                        now.saturating_duration_since(open_started_at).as_millis() as u64;
+                    ttft_ms = Some(measured);
+                    model_perf.start_first_token(now);
+                    model_perf.set_ttft_ms(measured);
+                    self.rt.emit(AgentEvent::ModelFirstToken {
+                        request_id,
+                        message_id: assistant_message_id.clone(),
+                        ttft_ms: measured,
+                    });
+                }
+                if ttft_ms.is_some() {
+                    match &ev {
+                        StreamEvent::TextDelta(text) => model_perf.push_text(text, now),
+                        StreamEvent::Reasoning(text) => model_perf.push_reasoning(text, now),
+                        StreamEvent::ToolCallDelta {
+                            name, arguments, ..
+                        } => {
+                            model_perf.push_tool_delta(name.as_deref(), arguments, now);
+                        }
+                        StreamEvent::ReasoningItem { text, opaque, .. } => {
+                            let has_text = text.as_deref().is_some_and(|t| !t.trim().is_empty());
+                            let has_opaque = opaque.as_deref().is_some_and(|s| !s.is_empty());
+                            if has_text || has_opaque {
+                                model_perf.note_reasoning_item(has_text, has_opaque);
+                            }
+                        }
+                        StreamEvent::ToolCall(call) => {
+                            if !call.id.trim().is_empty()
+                                || !call.name.trim().is_empty()
+                                || !call.arguments.trim().is_empty()
+                            {
+                                model_perf.note_complete_tool_call();
+                            }
+                        }
+                        _ => {}
                     }
+                    if let (Some(ttft_ms), Some(tps)) = (ttft_ms, model_perf.poll_live_tps(now)) {
+                        self.rt.emit(AgentEvent::ModelPerfUpdate {
+                            request_id,
+                            message_id: assistant_message_id.clone(),
+                            ttft_ms,
+                            tps,
+                        });
+                    }
+                }
+                if ev.is_thinking() {
                     saw_stream_content = true;
                     phase = crate::timeouts::StreamPhase::Thinking;
                     last_content = tokio::time::Instant::now();
                 } else if ev.is_visible_output() {
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(self.clock.now_millis().saturating_sub(open_started_at));
-                    }
                     saw_stream_content = true;
                     saw_text_or_tool = true;
                     phase = crate::timeouts::StreamPhase::Streaming;
@@ -4412,6 +5627,15 @@ impl RunningAgent {
                                 &pending_calls,
                                 suppress_internal_stream,
                                 Some(&assistant_message_id),
+                                Some(self.partial_message_meta(
+                                    start,
+                                    usage,
+                                    ttft_ms,
+                                    reasoning_elapsed_ms,
+                                    &turn_ctx,
+                                    request_id,
+                                    &model_perf,
+                                )),
                             );
                             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                             let (reset_at_display, reset_label, secs_until_reset) = match decision {
@@ -4579,6 +5803,15 @@ impl RunningAgent {
                                     &pending_calls,
                                     suppress_internal_stream,
                                     Some(&assistant_message_id),
+                                    Some(self.partial_message_meta(
+                                        start,
+                                        usage,
+                                        ttft_ms,
+                                        reasoning_elapsed_ms,
+                                        &turn_ctx,
+                                        request_id,
+                                        &model_perf,
+                                    )),
                                 );
                                 self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                             }
@@ -4629,6 +5862,8 @@ impl RunningAgent {
                                         attempt: overflow_attempt,
                                     },
                                     Some(&turn_ctx),
+                                    false,
+                                    false,
                                 )
                                 .await;
                             overflow_attempt += 1;
@@ -4721,6 +5956,15 @@ impl RunningAgent {
                                         &pending_calls,
                                         suppress_internal_stream,
                                         Some(&assistant_message_id),
+                                        Some(self.partial_message_meta(
+                                            start,
+                                            usage,
+                                            ttft_ms,
+                                            reasoning_elapsed_ms,
+                                            &turn_ctx,
+                                            request_id,
+                                            &model_perf,
+                                        )),
                                     );
                                     self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
                                 }
@@ -4759,6 +6003,15 @@ impl RunningAgent {
                             &pending_calls,
                             suppress_internal_stream,
                             Some(&assistant_message_id),
+                            Some(self.partial_message_meta(
+                                start,
+                                usage,
+                                ttft_ms,
+                                reasoning_elapsed_ms,
+                                &turn_ctx,
+                                request_id,
+                                &model_perf,
+                            )),
                             None,
                         );
                         if saw_stream_content {
@@ -5044,7 +6297,7 @@ impl RunningAgent {
                 "stop"
             }
             .to_string();
-            let meta = MessageMeta {
+            let mut meta = MessageMeta {
                 tokens: usage,
                 elapsed_ms: self.clock.now_millis().saturating_sub(start),
                 reasoning_elapsed_ms,
@@ -5059,8 +6312,10 @@ impl RunningAgent {
                 session_id: self.session_id.as_deref().map(str::to_string),
                 finish_reason,
                 ttft_ms,
+                output_tps: None,
                 anchor_stale: false,
             };
+            meta.output_tps = model_perf.final_tps(meta.tokens.completion);
             let current_internal_continuation = active_internal_continuation.take();
             let mut assistant_msg =
                 Message::assistant(assistant_text.clone(), pending_calls.clone());
@@ -5114,6 +6369,7 @@ impl RunningAgent {
             // From the next boundary on, parked steers fold normally.
             initial_prompt_round = false;
             self.hooks.on_turn_progress(convo).await;
+            self.compaction.on_main_turn_succeeded();
             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
             if pending_calls.is_empty() {
                 if soft_landing_active {
@@ -5155,7 +6411,8 @@ impl RunningAgent {
                     self.compact_before_internal_continuation(
                         convo,
                         &mut internal_auto_compaction_attempted_stages,
-                        &mut midturn_auto_attempted,
+                        &mut midturn_tier15_attempted,
+                        &mut midturn_tier2_attempted,
                         Some(&turn_ctx),
                     )
                     .await;
@@ -5200,7 +6457,8 @@ impl RunningAgent {
                     self.compact_before_internal_continuation(
                         convo,
                         &mut internal_auto_compaction_attempted_stages,
-                        &mut midturn_auto_attempted,
+                        &mut midturn_tier15_attempted,
+                        &mut midturn_tier2_attempted,
                         Some(&turn_ctx),
                     )
                     .await;
@@ -5239,6 +6497,23 @@ impl RunningAgent {
                     )
                     .await;
                 }
+                let post_reply_wire = convo.model_history();
+                let post_reply_win = self.provider.context_window();
+                let post_reply_est = self
+                    .estimate_wire_prompt_tokens(
+                        convo,
+                        &post_reply_wire,
+                        tool_defs_est,
+                        post_reply_win,
+                    )
+                    .max(last_wire_est);
+                self.maybe_start_precompute_now(
+                    convo,
+                    &post_reply_wire,
+                    &defs,
+                    post_reply_est,
+                    last_appended_only,
+                );
                 self.finish_turn(convo, StopReason::Stopped, &turn_ctx)
                     .await;
                 return;
@@ -5264,6 +6539,7 @@ impl RunningAgent {
                                 .to_string(),
                         is_error: true,
                         images: vec![],
+                        exit_status: None,
                     };
                     self.rt.emit(AgentEvent::ToolResult {
                         result: result.clone(),
@@ -5421,8 +6697,10 @@ impl RunningAgent {
                                     .into(),
                             is_error: true,
                             images: vec![],
+                            exit_status: None,
                         },
                         terminate_turn: false,
+                        priority: 0,
                     });
                     continue;
                 }
@@ -5440,11 +6718,13 @@ impl RunningAgent {
                             .to_string(),
                         is_error: false,
                         images: vec![],
+                        exit_status: None,
                     };
                     result_ids.insert(call.id.clone());
                     plans.push(CallPlan::Result {
                         result,
                         terminate_turn: false,
+                        priority: 0,
                     });
                     continue;
                 }
@@ -5461,8 +6741,10 @@ impl RunningAgent {
                                 content: format!("unknown or unmounted tool: {}", call.name),
                                 is_error: true,
                                 images: vec![],
+                                exit_status: None,
                             },
                             terminate_turn: false,
+                            priority: 0,
                         });
                     }
                     Some(tool) => {
@@ -5504,6 +6786,11 @@ impl RunningAgent {
                             // Middleware-blocked: a ready error result. Record the id
                             // (mode A) but NOT the (name,args) key — a later distinct
                             // id may legitimately RETRY a previously blocked call.
+                            let blocked_priority = if terminate_turn {
+                                0
+                            } else {
+                                tool.execution_priority(&call.arguments)
+                            };
                             result_ids.insert(call.id.clone());
                             plans.push(CallPlan::Result {
                                 result: ToolResult {
@@ -5511,14 +6798,17 @@ impl RunningAgent {
                                     content: format!("blocked: {reason}"),
                                     is_error: true,
                                     images: vec![],
+                                    exit_status: None,
                                 },
                                 terminate_turn,
+                                priority: blocked_priority,
                             });
                             if terminate_turn {
                                 terminal_policy_denial_seen = true;
                                 for prior in &mut plans {
-                                    if let CallPlan::Execute { call, .. } = prior {
+                                    if let CallPlan::Execute { call, priority, .. } = prior {
                                         let call_id = call.id.clone();
+                                        let priority = *priority;
                                         *prior = CallPlan::Result {
                                             result: ToolResult {
                                                 call_id,
@@ -5526,8 +6816,10 @@ impl RunningAgent {
                                                     .into(),
                                                 is_error: true,
                                                 images: vec![],
+                                                exit_status: None,
                                             },
                                             terminate_turn: false,
+                                            priority,
                                         };
                                     }
                                 }
@@ -5539,12 +6831,16 @@ impl RunningAgent {
                             // id classifies as the mode-B stub — mirroring the old loop's
                             // incremental update, which happened as calls ran in order.
                             let parallel_safe = tool.parallel_safe(&call.arguments);
+                            let priority = tool.execution_priority(&call.arguments);
+                            let require_prior_success = tool.require_prior_success(&call.arguments);
                             result_ids.insert(call.id.clone());
                             seen_calls.insert(dedup_key);
                             plans.push(CallPlan::Execute {
                                 tool: tool.clone(),
                                 call,
                                 parallel_safe,
+                                priority,
+                                require_prior_success,
                             });
                         }
                     }
@@ -5590,122 +6886,231 @@ impl RunningAgent {
                 }
             }
 
-            let mut ordered: FuturesOrdered<_> = FuturesOrdered::new();
+            let mut waves: std::collections::BTreeMap<std::cmp::Reverse<i32>, Vec<usize>> =
+                std::collections::BTreeMap::new();
             for (idx, plan) in plans.iter().enumerate() {
-                let CallPlan::Execute {
-                    tool,
-                    call,
-                    parallel_safe,
-                } = plan
-                else {
-                    continue;
-                };
-                // Capture OWNED clones BEFORE the `async move` so the future is
-                // self-contained — no `&self` borrow is held across an await while
-                // it is polled inside `FuturesOrdered`.
-                let gate = gate.clone();
-                let sem = sem.clone();
-                let cancel = cancel.clone();
-                // SEAM 1/1b: a per-agent working dir (when set) PINS the tool
-                // context's dir instead of the process-global `current_dir()`.
-                let cwd = self.cwd.clone();
-                // Same mpsc sender `ProgressSink`/`self.rt.emit` uses today. Emitting
-                // via `events.send` directly (rather than `self.rt.emit`) keeps the
-                // future free of any `&self` borrow.
-                let events = self.rt.events.clone();
-                let parallel_safe = *parallel_safe;
-                let tool = tool.clone();
-                let call = call.clone();
-                ordered.push_back(async move {
-                    let _permit = sem.acquire().await.expect("semaphore not closed");
-                    // Read-lock ⇒ concurrent; write-lock ⇒ exclusive barrier.
-                    let _guard = if parallel_safe {
-                        futures::future::Either::Left(gate.read().await)
-                    } else {
-                        futures::future::Either::Right(gate.write().await)
-                    };
-                    // CANCEL CHECKPOINT (concurrent analogue of the serial
-                    // between-tools checkpoint): if the turn was already cancelled by
-                    // the time this future acquired its lock (e.g. an EARLIER future
-                    // self-cancelled from inside its own execute, or an out-of-band
-                    // Cancel landed), this tool is NOT reached — it does not start,
-                    // emits no ToolStarted, and yields `None` so Phase ③ leaves its
-                    // tool_call dangling (rolled back under cancel=undo, backfilled
-                    // with `(cancelled)` under keep_interrupted_context) — exactly the
-                    // serial loop's skip-the-rest behavior.
-                    if cancel.is_cancelled() {
-                        return (idx, None);
-                    }
-                    // SNAPSHOT cwd AFTER acquiring the lock so a prior write-locked
-                    // `change_dir` (which held the exclusive barrier) is visible here.
-                    let effective_cwd = match &cwd {
-                        Some(c) => c
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default()),
-                        None => std::env::current_dir().unwrap_or_default(),
-                    };
-                    let ctx = ToolContext {
-                        working_dir: effective_cwd.clone(),
-                        cancel: cancel.clone(),
-                        // Live progress seam: a tool MAY report mid-execution status,
-                        // tagged with THIS call's id, straight to the driver.
-                        progress: {
-                            let events = events.clone();
-                            let call_id = call.id.clone();
-                            ProgressSink::new(std::sync::Arc::new(move |message| {
-                                let _ = events.send(AgentEvent::ToolProgress {
-                                    call_id: call_id.clone(),
-                                    message,
-                                });
-                            }))
-                            .with_call_id(call.id.clone())
-                        },
-                        requester: Some(self.rt.requester()),
-                    };
-                    // Emit ToolStarted as THIS tool actually starts (inside the
-                    // future, once it holds its lock) via `events.send` — NOT
-                    // `self.rt.emit`, to avoid borrowing self across the await.
-                    let _ = events.send(AgentEvent::ToolStarted { call: call.clone() });
-                    // INSIDE-EXECUTE backstop: poll cancel while the tool future
-                    // runs so a long tool is interrupted mid-flight. `biased`
-                    // execute-first: a tool that already completed deterministically
-                    // keeps its real result rather than losing a coin-flip to cancel.
-                    // A tool still PENDING when cancel fires is dropped as a backstop
-                    // (side effects unknown → the synthetic result says so).
-                    let mut r = tokio::select! {
-                        biased;
-                        r = tool.execute(&call.arguments, &ctx) => r,
-                        _ = cancel.cancelled() => ToolResult {
-                            call_id: call.id.clone(),
-                            content: "(cancelled — side effects unknown)".into(),
-                            is_error: true,
-                            images: vec![],
-                        },
-                    };
-                    r.call_id = call.id.clone();
-                    // SETTLE FIRST, RESULT LATER: Phase ③ still applies every result
-                    // in emission order (provider pairing / prefix-cache determinism),
-                    // so a fast call in a batch with a slow sibling would keep its row
-                    // spinning until the slow one returns. Announce the completion here
-                    // — the row can settle while the batch is still running.
-                    let _ = events.send(AgentEvent::ToolFinished {
-                        call_id: call.id.clone(),
-                        is_error: r.is_error,
-                    });
-                    (
-                        idx,
-                        Some(ExecutedCallResult {
-                            result: r,
-                            effective_cwd: Some(effective_cwd),
-                        }),
-                    )
-                });
+                if let CallPlan::Execute { priority, .. } = plan {
+                    waves
+                        .entry(std::cmp::Reverse(*priority))
+                        .or_default()
+                        .push(idx);
+                }
             }
-            // Drain in emission order. A future may yield `None` (cancel-skipped);
-            // that slot stays `None`, so Phase ③ applies nothing for it.
-            while let Some((idx, r)) = ordered.next().await {
-                results[idx] = r;
+
+            let batch_call_ids: Vec<&str> = call_keys_by_id.keys().map(String::as_str).collect();
+            let mut failed_in_earlier_wave = false;
+            // 首个触发门控失败的调用（plan_idx, call_id, 工具名），仅用于 skipped 文案点名与事后补尾巴。
+            let mut first_failed_call: Option<(usize, String, String)> = None;
+            // 仅当后续波次真有调用因前序波次失败而被 skipped 时，才记录触发源索引及短尾巴，
+            // 避免平时或未发生连坐跳过时往工具输出追加额外字符污染上下文。
+            let mut triggered_skip_source: Option<(usize, String)> = None;
+            for (std::cmp::Reverse(wave_priority), wave_indices) in waves {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if first_failed_call.is_none() {
+                    if let Some((plan_idx, result)) =
+                        plans.iter().enumerate().find_map(|(i, p)| match p {
+                            CallPlan::Result {
+                                result, priority, ..
+                            } if result.failed_for_wave_gate() && *priority > wave_priority => {
+                                Some((i, result))
+                            }
+                            _ => None,
+                        })
+                    {
+                        let name = call_keys_by_id
+                            .get(result.call_id.as_str())
+                            .map(|(n, _)| n.clone())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        first_failed_call = Some((plan_idx, result.call_id.clone(), name));
+                    }
+                }
+                let prior_wave_failed = failed_in_earlier_wave
+                    || plans.iter().any(|p| {
+                        matches!(
+                            p,
+                            CallPlan::Result { result, priority, .. }
+                                if result.failed_for_wave_gate() && *priority > wave_priority
+                        )
+                    });
+
+                let mut ordered: FuturesOrdered<_> = FuturesOrdered::new();
+                let mut wave_had_error = false;
+                for idx in wave_indices {
+                    let CallPlan::Execute {
+                        tool,
+                        call,
+                        parallel_safe,
+                        require_prior_success,
+                        ..
+                    } = &plans[idx]
+                    else {
+                        continue;
+                    };
+                    if prior_wave_failed && *require_prior_success {
+                        // 补齐与正常执行路径一致的生命周期事件，否则 daemon 的
+                        // live_tools 查不到名字、只能兜底为 "tool"，前端渲染出空卡片。
+                        // 顺序与 Phase ② 一致：Started → Finished → (Phase ③) ToolResult。
+                        self.rt.emit(AgentEvent::ToolStarted { call: call.clone() });
+                        self.rt.emit(AgentEvent::ToolFinished {
+                            call_id: call.id.clone(),
+                            is_error: true,
+                        });
+                        let content = match &first_failed_call {
+                            Some((failed_idx, failed_id, failed_name)) => {
+                                let short_tag = short_batch_call_tag(failed_id, &batch_call_ids);
+                                if triggered_skip_source.is_none() {
+                                    triggered_skip_source = Some((*failed_idx, short_tag.clone()));
+                                }
+                                format!(
+                                    "skipped: higher-priority call `{short_tag}` ({failed_name}) failed (require_prior_success=true)"
+                                )
+                            }
+                            None => "skipped: a higher-priority tool call in this batch failed (require_prior_success=true)".to_string(),
+                        };
+                        results[idx] = Some(ExecutedCallResult {
+                            result: ToolResult {
+                                call_id: call.id.clone(),
+                                content,
+                                is_error: true,
+                                images: vec![],
+                                exit_status: None,
+                            },
+                            effective_cwd: None,
+                        });
+                        wave_had_error = true;
+                        continue;
+                    }
+                    // Capture OWNED clones BEFORE the `async move` so the future is
+                    // self-contained — no `&self` borrow is held across an await while
+                    // it is polled inside `FuturesOrdered`.
+                    let gate = gate.clone();
+                    let sem = sem.clone();
+                    let cancel = cancel.clone();
+                    // SEAM 1/1b: a per-agent working dir (when set) PINS the tool
+                    // context's dir instead of the process-global `current_dir()`.
+                    let cwd = self.cwd.clone();
+                    // Same mpsc sender `ProgressSink`/`self.rt.emit` uses today. Emitting
+                    // via `events.send` directly (rather than `self.rt.emit`) keeps the
+                    // future free of any `&self` borrow.
+                    let events = self.rt.events.clone();
+                    let parallel_safe = *parallel_safe;
+                    let tool = tool.clone();
+                    let call = call.clone();
+                    ordered.push_back(async move {
+                        let _permit = sem.acquire().await.expect("semaphore not closed");
+                        // Read-lock ⇒ concurrent; write-lock ⇒ exclusive barrier.
+                        let _guard = if parallel_safe {
+                            futures::future::Either::Left(gate.read().await)
+                        } else {
+                            futures::future::Either::Right(gate.write().await)
+                        };
+                        // CANCEL CHECKPOINT (concurrent analogue of the serial
+                        // between-tools checkpoint): if the turn was already cancelled by
+                        // the time this future acquired its lock (e.g. an EARLIER future
+                        // self-cancelled from inside its own execute, or an out-of-band
+                        // Cancel landed), this tool is NOT reached — it does not start,
+                        // emits no ToolStarted, and yields `None` so Phase ③ leaves its
+                        // tool_call dangling (rolled back under cancel=undo, backfilled
+                        // with `(cancelled)` under keep_interrupted_context) — exactly the
+                        // serial loop's skip-the-rest behavior.
+                        if cancel.is_cancelled() {
+                            return (idx, None);
+                        }
+                        // SNAPSHOT cwd AFTER acquiring the lock so a prior write-locked
+                        // `change_dir` (which held the exclusive barrier) is visible here.
+                        let effective_cwd = match &cwd {
+                            Some(c) => c
+                                .read()
+                                .map(|g| g.clone())
+                                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default()),
+                            None => std::env::current_dir().unwrap_or_default(),
+                        };
+                        let ctx = ToolContext {
+                            working_dir: effective_cwd.clone(),
+                            cancel: cancel.clone(),
+                            // Live progress seam: a tool MAY report mid-execution status,
+                            // tagged with THIS call's id, straight to the driver.
+                            progress: {
+                                let events = events.clone();
+                                let call_id = call.id.clone();
+                                ProgressSink::new(std::sync::Arc::new(move |message| {
+                                    let _ = events.send(AgentEvent::ToolProgress {
+                                        call_id: call_id.clone(),
+                                        message,
+                                    });
+                                }))
+                                .with_call_id(call.id.clone())
+                            },
+                            requester: Some(self.rt.requester()),
+                        };
+                        // Emit ToolStarted as THIS tool actually starts (inside the
+                        // future, once it holds its lock) via `events.send` — NOT
+                        // `self.rt.emit`, to avoid borrowing self across the await.
+                        let _ = events.send(AgentEvent::ToolStarted { call: call.clone() });
+                        // INSIDE-EXECUTE backstop: poll cancel while the tool future
+                        // runs so a long tool is interrupted mid-flight. `biased`
+                        // execute-first: a tool that already completed deterministically
+                        // keeps its real result rather than losing a coin-flip to cancel.
+                        // A tool still PENDING when cancel fires is dropped as a backstop
+                        // (side effects unknown → the synthetic result says so).
+                        let mut r = tokio::select! {
+                            biased;
+                            r = tool.execute(&call.arguments, &ctx) => r,
+                            _ = cancel.cancelled() => ToolResult {
+                                call_id: call.id.clone(),
+                                content: "(cancelled — side effects unknown)".into(),
+                                is_error: true,
+                                images: vec![],
+                                exit_status: None,
+                            },
+                        };
+                        r.call_id = call.id.clone();
+                        // SETTLE FIRST, RESULT LATER: Phase ③ still applies every result
+                        // in emission order (provider pairing / prefix-cache determinism),
+                        // so a fast call in a batch with a slow sibling would keep its row
+                        // spinning until the slow one returns. Announce the completion here
+                        // — the row can settle while the batch is still running.
+                        let _ = events.send(AgentEvent::ToolFinished {
+                            call_id: call.id.clone(),
+                            is_error: r.is_error,
+                        });
+                        (
+                            idx,
+                            Some(ExecutedCallResult {
+                                result: r,
+                                effective_cwd: Some(effective_cwd),
+                            }),
+                        )
+                    });
+                }
+                // Drain this priority wave completely before starting lower-priority waves.
+                while let Some((idx, r)) = ordered.next().await {
+                    if let Some(res) = r.as_ref() {
+                        if res.result.failed_for_wave_gate() {
+                            wave_had_error = true;
+                            if first_failed_call.is_none() {
+                                if let CallPlan::Execute { tool, call, .. } = &plans[idx] {
+                                    first_failed_call =
+                                        Some((idx, call.id.clone(), tool.name().to_string()));
+                                }
+                            }
+                        }
+                    }
+                    results[idx] = r;
+                }
+                if wave_had_error {
+                    failed_in_earlier_wave = true;
+                }
+            }
+            if let Some((failed_idx, tag)) = triggered_skip_source {
+                if let Some(Some(entry)) = results.get_mut(failed_idx) {
+                    if !entry.result.content.is_empty() && !entry.result.content.ends_with('\n') {
+                        entry.result.content.push('\n');
+                    }
+                    entry.result.content.push_str(&format!("[call_id: {tag}]"));
+                }
             }
             fan_out_coalesced_results(&plans, &mut results, &self.rt);
             // If a cancel was observed during the concurrent batch, Phase ③ still
@@ -5747,6 +7152,7 @@ impl RunningAgent {
                 (String, String),
                 ToolCallOutcome,
             > = std::collections::HashMap::new();
+            // Phase ③-A：先逐个执行单工具 `mw.after` 链与单条硬顶，保留批量元信息。
             for (plan, result_slot) in plans.iter().zip(results.iter_mut()) {
                 let Some(ExecutedCallResult {
                     mut result,
@@ -5755,14 +7161,11 @@ impl RunningAgent {
                 else {
                     continue; // Skip plan (no result to apply)
                 };
-                // ToolMiddleware after-chain: transform / observe the result and
-                // collect any CONTINUATION decision. Middleware sees the RAW
-                // (uncapped) result. The first `Block` reason wins. The executing
-                // tool (when one ran) is threaded in so after-hooks can make
-                // tool-aware decisions (e.g. skip truncation for structured output).
                 let mut post_block: Option<String> = None;
                 let executed_tool: Option<Arc<dyn crate::tool::Tool>> = match plan {
-                    CallPlan::Execute { tool, .. } => Some(Arc::clone(tool)),
+                    CallPlan::Execute { tool, .. } if effective_cwd.is_some() => {
+                        Some(Arc::clone(tool))
+                    }
                     _ => None,
                 };
                 for mw in &self.middlewares {
@@ -5772,15 +7175,6 @@ impl RunningAgent {
                         post_block.get_or_insert(reason);
                     }
                 }
-                // KERNEL TOOL-RESULT SIZE CAP — the kernel's only built-in safety
-                // at this altitude (it cannot sandbox). Applied AFTER the
-                // after-chain and BEFORE the push+emit, so the stored history, the
-                // model (next round), and the driver all see the CAPPED result —
-                // keeping context bounded and history growth predictable
-                // (deterministic → prefix-cache safe). The tiny `(cancelled)`/error
-                // stubs never reach the cap, so they pass through untouched.
-                // A tool that opted its results out of truncation (e.g. code_explore's
-                // complete payload) is honored here too.
                 let tool_opted_out = executed_tool
                     .as_ref()
                     .is_some_and(|t| t.never_truncate_result());
@@ -5898,6 +7292,7 @@ impl RunningAgent {
                 ));
             }
             self.hooks.on_turn_progress(convo).await;
+            self.compaction.on_main_turn_succeeded();
             self.hooks.on_turn_checkpoint(convo, &turn_ctx).await;
             // ── Cancel during the batch: close batch + roll back the turn ──
             // Reached only when Phase ② observed a cancel. The results that DID
@@ -6179,6 +7574,7 @@ pub struct AgentBuilder {
     max_parallel_tools: Option<usize>,
     compaction: Arc<dyn CompactionStrategy>,
     compact_threshold: Option<f32>,
+    compaction_config: Option<crate::message::SharedCompactionConfig>,
     compaction_checkpoint: Option<Arc<dyn CompactionCheckpoint>>,
     timeouts: crate::timeouts::TimeoutPolicy,
     /// Max re-issues after a first-token timeout before failing the turn.
@@ -6236,6 +7632,7 @@ impl Default for AgentBuilder {
             // no threshold → the kernel NEVER auto-compacts unless an embedder opts in.
             compaction: Arc::new(NoCompaction),
             compact_threshold: None,
+            compaction_config: None,
             compaction_checkpoint: None,
             // NEUTRAL default: content clocks off. Production fills TimeoutPolicy
             // so a stalled provider cannot park a turn forever.
@@ -6402,6 +7799,11 @@ impl AgentBuilder {
         self.compact_threshold = Some(frac);
         self
     }
+    /// 注入前端「上下文与压缩」6 项配置热更新共享句柄，使存活会话实时响应前端保存。
+    pub fn compaction_config(mut self, config: crate::message::SharedCompactionConfig) -> Self {
+        self.compaction_config = Some(config);
+        self
+    }
     /// Install the full transport + three-phase content policy. Production
     /// assembly uses [`crate::timeouts::TimeoutPolicy::production`] (or the
     /// config-resolved equivalent). Tests that only need a single idle bound
@@ -6519,7 +7921,8 @@ impl AgentBuilder {
     }
     /// Inject a custom [`Clock`] — e.g. a [`FixedClock`](crate::clock::FixedClock) so the
     /// turn `elapsed_ms` sidecar (and thus snapshots) is reproducible for eval/replay.
-    /// The default is [`SystemClock`]. Nothing else in the kernel reads time.
+    /// The default is [`SystemClock`]. Only turn `elapsed_ms` reads this clock;
+    /// TTFT/TPS use Tokio's monotonic clock directly.
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
@@ -6547,6 +7950,7 @@ impl AgentBuilder {
             max_parallel_tools: self.max_parallel_tools,
             compaction: self.compaction,
             compact_threshold: self.compact_threshold,
+            compaction_config: self.compaction_config,
             compaction_checkpoint: self.compaction_checkpoint,
             timeouts: self.timeouts,
             first_token_retries: self.first_token_retries,
@@ -6864,6 +8268,7 @@ mod cap_tool_result_tests {
             content,
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 
@@ -7256,6 +8661,7 @@ mod cap_tests {
             content: content.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 
@@ -7485,6 +8891,594 @@ mod partial_stream_persistence_tests {
     use crate::message::Role;
 
     #[test]
+    fn model_perf_three_weight_estimator_parity_and_tool_weighting() {
+        let en =
+            "Commit 3/4 done. Finally commit your context settings jump button across 3 files.";
+        let zh = "提交 3/4 完成。最后提交你的上下文设置跳转按钮，含三个文件。";
+        let en_tok = estimate_perceived_tokens(en);
+        let zh_tok = estimate_perceived_tokens(zh);
+        let parity_diff = (en_tok - zh_tok).abs() / en_tok.max(zh_tok);
+        assert!(
+            parity_diff < 0.10,
+            "equivalent EN/ZH should align within 10%, got en={en_tok}, zh={zh_tok}"
+        );
+
+        let letters_only = "abcdefghij"; // 10 * 0.25 = 2.5
+        let json_symbols = r#"{"a":123}"#; // 1*0.25 + 8*0.40 = 3.45
+        assert!((estimate_perceived_tokens(letters_only) - 2.5).abs() < 1e-6);
+        assert!(
+            estimate_perceived_tokens(json_symbols) > estimate_perceived_tokens(letters_only),
+            "digits and JSON punctuation must weigh more than plain letters"
+        );
+    }
+
+    #[test]
+    fn model_perf_text_only_and_streamed_tool_calls_emit_tps() {
+        assert!(stream_has_answer_content(&StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_1".into()),
+            name: Some("bash".into()),
+            arguments: String::new(),
+        }));
+        assert!(stream_has_answer_content(&StreamEvent::ToolCall(
+            ToolCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }
+        )));
+        assert!(stream_has_answer_content(&StreamEvent::ReasoningItem {
+            text: None,
+            opaque: Some("enc".into()),
+            provider: "responses".into(),
+            id: None,
+            raw_item: None,
+        }));
+
+        // 无思考流：先吐极短正文前置语（跳过不污染），跨通道切到流式长工具调用，实时与终态均准确出数。
+        let start = tokio::time::Instant::now();
+        let mut perf = ModelPerfAccumulator::default();
+        perf.start_first_token(start);
+        perf.push_text("好的", start);
+        perf.push_text("我来查", start + std::time::Duration::from_millis(20));
+        assert_eq!(
+            perf.poll_live_tps(start + std::time::Duration::from_millis(20)),
+            None
+        );
+
+        let tool_start = start + std::time::Duration::from_millis(500);
+        perf.push_tool_delta(Some("bash"), r#"{"cmd":"git status "#, tool_start);
+        for step in 1..=5u64 {
+            perf.push_tool_delta(
+                None,
+                r#"&& git diff --stat src/agent.rs"#,
+                tool_start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        let tool_end = tool_start + std::time::Duration::from_millis(500);
+        let live = perf
+            .poll_live_tps(tool_end)
+            .expect("steady streamed ToolCallDelta must emit live TPS");
+        let settled = perf
+            .final_tps(0)
+            .expect("steady streamed ToolCallDelta must emit final TPS");
+        assert!(
+            live > 70.0 && live < 150.0,
+            "expected ~100 tok/s for live tool delta stream, got {live}"
+        );
+        assert!(
+            settled > 45.0 && settled < 80.0,
+            "expected ~59 tok/s for whole-round 1s span including Text->Tool gap, got {settled}"
+        );
+    }
+
+    #[test]
+    fn model_perf_rejects_short_noise_micro_coalescing_and_single_dumps() {
+        let start = tokio::time::Instant::now();
+
+        // 1) 短正文 + 跨通道停顿 + 短工具参数：全部被拦截，不出假 15~30 tok/s。
+        let mut short_turn = ModelPerfAccumulator::default();
+        short_turn.start_first_token(start);
+        short_turn.push_text("好的，", start);
+        short_turn.push_text("我查一下", start + std::time::Duration::from_millis(15));
+        short_turn.push_tool_delta(
+            Some("read"),
+            r#"{"path":"#,
+            start + std::time::Duration::from_millis(450),
+        );
+        short_turn.push_tool_delta(
+            None,
+            r#""a.rs"}"#,
+            start + std::time::Duration::from_millis(465),
+        );
+        assert_eq!(short_turn.final_tps(0), None);
+
+        // 2) < 1ms 微粘包合并后只剩 1~2 个短点：拦截假峰值。
+        let mut coalesced = ModelPerfAccumulator::default();
+        coalesced.start_first_token(start);
+        for sub in 0..5u64 {
+            coalesced.push_text(
+                "abcdefghij",
+                start + std::time::Duration::from_micros(sub * 100),
+            );
+        }
+        assert_eq!(coalesced.poll_live_tps(start), None);
+        assert_eq!(coalesced.final_tps(0), None);
+
+        // 3) 单包整吐（K == 0）：返回 None。
+        let mut single_dump = ModelPerfAccumulator::default();
+        single_dump.start_first_token(start);
+        single_dump.push_text(&"字".repeat(200), start);
+        assert_eq!(
+            single_dump.poll_live_tps(start + std::time::Duration::from_millis(20)),
+            None
+        );
+        assert_eq!(single_dump.final_tps(0), None);
+    }
+
+    #[test]
+    fn model_perf_measures_genuine_slow_providers_and_stutter_relays() {
+        let start = tokio::time::Instant::now();
+
+        // 1) 真 1.5 tok/s 慢流：每 1000ms 吐 2 个汉字（1.5 equiv tok），持续 4s（K=4, N=6.0）。
+        let mut slow_1 = ModelPerfAccumulator::default();
+        slow_1.start_first_token(start);
+        for step in 0..=4u64 {
+            slow_1.push_text(
+                "你好",
+                start + std::time::Duration::from_millis(step * 1_000),
+            );
+        }
+        let slow_live = slow_1
+            .poll_live_tps(start + std::time::Duration::from_millis(4_000))
+            .expect("8s slow window should report genuine ~1.5 tok/s live");
+        let slow_final = slow_1
+            .final_tps(0)
+            .expect("Category 2 slow stream should report genuine ~1.5 tok/s final");
+        assert!((slow_live - 1.5).abs() < 0.1, "got live={slow_live}");
+        assert!((slow_final - 1.5).abs() < 0.1, "got final={slow_final}");
+
+        // 2) 真 15 tok/s 慢流：每 100ms 吐 2 个汉字（1.5 equiv tok），共 1.2s（K=12, N=18.0）。
+        let mut slow_15 = ModelPerfAccumulator::default();
+        slow_15.start_first_token(start);
+        for step in 0..=12u64 {
+            slow_15.push_text("你好", start + std::time::Duration::from_millis(step * 100));
+        }
+        let tps_15 = slow_15
+            .final_tps(0)
+            .expect("genuine 15 tok/s stream must be reported");
+        assert!((tps_15 - 15.0).abs() < 0.2, "got {tps_15}");
+
+        // 3) 拥堵中转站反复卡顿慢流（规则 4 兜底）：每波 4 个 5ms 微片后卡 1200ms，共 4 波（3.6s）。
+        //    单波太短（15ms）切段后均不达标，由 ChannelRun 整体触发规则 4 卡顿慢流兜底。
+        let mut stutter = ModelPerfAccumulator::default();
+        stutter.start_first_token(start);
+        for wave in 0..4u64 {
+            let wave_at = start + std::time::Duration::from_millis(wave * 1_200);
+            for sub in 0..4u64 {
+                stutter.push_text("你好", wave_at + std::time::Duration::from_millis(sub * 5));
+            }
+        }
+        let end = start + std::time::Duration::from_millis(3 * 1_200 + 15);
+        let stutter_live = stutter
+            .poll_live_tps(end)
+            .expect("repeated stutter relay should emit live low TPS");
+        let stutter_final = stutter
+            .final_tps(0)
+            .expect("repeated stutter relay should settle low TPS via Rule 4");
+        assert!(
+            stutter_final > 4.0 && stutter_final < 10.0,
+            "expected ~6.2 tok/s for stutter relay, got live={stutter_live}, final={stutter_final}"
+        );
+    }
+
+    #[test]
+    fn model_perf_handles_coarse_paragraph_buffered_streaming() {
+        let start = tokio::time::Instant::now();
+        let make_block = |toks: usize| "aaaa".repeat(toks);
+
+        // 1) 隐藏思考 + 3 段极快弹回（0ms: 30 tok -> 90ms: 35 tok -> 190ms: 40 tok）=> ~395 tok/s
+        let mut fast_3 = ModelPerfAccumulator::default();
+        fast_3.start_first_token(start);
+        fast_3.push_text(&make_block(30), start);
+        fast_3.push_text(
+            &make_block(35),
+            start + std::time::Duration::from_millis(90),
+        );
+        fast_3.push_text(
+            &make_block(40),
+            start + std::time::Duration::from_millis(190),
+        );
+        let tps_fast_3 = fast_3
+            .final_tps(0)
+            .expect("fast 3-chunk paragraph bounce-back should pass Category 1");
+        assert!((tps_fast_3 - 75.0 / 0.19).abs() < 1.0, "got {tps_fast_3}");
+
+        // 2) 隐藏思考 + 2 大段极快弹回（0ms: 30 tok -> 260ms: 60 tok）=> ~231 tok/s
+        let mut fast_2 = ModelPerfAccumulator::default();
+        fast_2.start_first_token(start);
+        fast_2.push_text(&make_block(30), start);
+        fast_2.push_text(
+            &make_block(60),
+            start + std::time::Duration::from_millis(260),
+        );
+        let tps_fast_2 = fast_2
+            .final_tps(0)
+            .expect("fast 2-chunk paragraph bounce-back should pass Category 3");
+        assert!((tps_fast_2 - 60.0 / 0.26).abs() < 1.0, "got {tps_fast_2}");
+
+        // 3) 隐藏思考 + 篇幅不大但真慢（0ms: 15 tok -> 900ms: 18 tok -> 1900ms: 17 tok）=> ~18.4 tok/s
+        let mut slow_3 = ModelPerfAccumulator::default();
+        slow_3.start_first_token(start);
+        slow_3.push_text(&make_block(15), start);
+        slow_3.push_text(
+            &make_block(18),
+            start + std::time::Duration::from_millis(900),
+        );
+        slow_3.push_text(
+            &make_block(17),
+            start + std::time::Duration::from_millis(1_900),
+        );
+        let tps_slow_3 = slow_3
+            .final_tps(0)
+            .expect("slow 3-chunk modest reply should pass Category 2");
+        assert!((tps_slow_3 - 35.0 / 1.9).abs() < 0.2, "got {tps_slow_3}");
+
+        // 4) 反例：快模型极短正文 + 1 次孤立卡顿（0ms: 3 tok -> 20ms: 3 tok -> 1220ms: 4 tok）=> 被 80% 最大空档占比拦截
+        let mut isolated_gap = ModelPerfAccumulator::default();
+        isolated_gap.start_first_token(start);
+        isolated_gap.push_text(&make_block(3), start);
+        isolated_gap.push_text(&make_block(3), start + std::time::Duration::from_millis(20));
+        isolated_gap.push_text(
+            &make_block(4),
+            start + std::time::Duration::from_millis(1_220),
+        );
+        assert_eq!(isolated_gap.final_tps(0), None);
+
+        // 5) 反例：1 字占位 + 憋大包（0ms: 1 tok -> 1000ms: 100 tok）=> 被 c0 < 15.0 拦截
+        let mut placeholder_dump = ModelPerfAccumulator::default();
+        placeholder_dump.start_first_token(start);
+        placeholder_dump.push_text(&make_block(1), start);
+        placeholder_dump.push_text(
+            &make_block(100),
+            start + std::time::Duration::from_millis(1_000),
+        );
+        assert_eq!(placeholder_dump.final_tps(0), None);
+    }
+
+    #[test]
+    fn model_perf_isolates_mid_stream_and_opening_stalls_and_applies_ema() {
+        let start = tokio::time::Instant::now();
+        let make_block = |toks: usize| "aaaa".repeat(toks);
+
+        // 1) 快流中途偶发 900ms 停顿：实时态自适应切段维持 ~200 tok/s，终态按全轮真实墙钟封顶（不被切段翻倍）。
+        let mut mid_stall = ModelPerfAccumulator::default();
+        mid_stall.start_first_token(start);
+        for step in 0..=4u64 {
+            mid_stall.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let resume = start + std::time::Duration::from_millis(1_100);
+        for step in 0..=4u64 {
+            mid_stall.push_text(
+                &make_block(10),
+                resume + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let mid_live = mid_stall
+            .current_tps(resume + std::time::Duration::from_millis(200))
+            .expect("live TPS after stall reset should recover to ~200 tok/s");
+        assert!((mid_live - 200.0).abs() < 1.0, "got {mid_live}");
+        let settled = mid_stall
+            .final_tps(0)
+            .expect("whole round across mid stall should settle at real wall-clock speed");
+        // 全轮有效 90 tok / 1.3s = 69.2 tok/s（若按子段切掉停顿则会虚高）
+        assert!((settled - 90.0 / 1.3).abs() < 1.0, "got {settled}");
+
+        // 2) 开局首间隔 900ms 抖动，后续稳定 50ms 快流：实时态自动剥离首点还原 200 tok/s，终态受全轮墙钟约束。
+        let mut open_stall = ModelPerfAccumulator::default();
+        open_stall.start_first_token(start);
+        open_stall.push_text(&make_block(10), start);
+        let steady = start + std::time::Duration::from_millis(900);
+        for step in 0..=4u64 {
+            open_stall.push_text(
+                &make_block(10),
+                steady + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let open_live = open_stall
+            .current_tps(steady + std::time::Duration::from_millis(200))
+            .expect("live TPS should trim opening first-gap stall");
+        assert!((open_live - 200.0).abs() < 1.0, "got {open_live}");
+        // 若 82% 耗时都卡在开局停顿上，终态必须拦截成 None，绝不当作真实全轮速率。
+        assert_eq!(open_stall.final_tps(0), None);
+        // 后续稳定流继续展开（110 tok / 1.4s，有效跨度占优），终态按全轮真实墙钟 78.6 tok/s 结算。
+        for step in 5..=10u64 {
+            open_stall.push_text(
+                &make_block(10),
+                steady + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let open_settled = open_stall.final_tps(0).expect(
+            "whole round once steady portion dominates stall should settle at wall-clock speed",
+        );
+        assert!(
+            (open_settled - 110.0 / 1.4).abs() < 1.0,
+            "got {open_settled}"
+        );
+
+        // 3) 实时 250ms 节流与 EMA 平滑（0.6 * prev + 0.4 * curr）。
+        let mut ema = ModelPerfAccumulator::default();
+        ema.start_first_token(start);
+        for step in 0..=4u64 {
+            ema.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let first_emit = ema
+            .poll_live_tps(start + std::time::Duration::from_millis(200))
+            .expect("first qualified sample should emit immediately");
+        assert!((first_emit - 200.0).abs() < 1.0, "got {first_emit}");
+        ema.push_text(
+            &make_block(5),
+            start + std::time::Duration::from_millis(300),
+        );
+        assert_eq!(
+            ema.poll_live_tps(start + std::time::Duration::from_millis(300)),
+            None,
+            "must throttle live updates within 250ms"
+        );
+        // 第 450ms 时滑窗覆盖 [0..450ms]（在 250, 350, 450 各喂 5 tok，使窗口后半速率变为 100 tok/s，整体降速）。
+        ema.push_text(
+            &make_block(5),
+            start + std::time::Duration::from_millis(400),
+        );
+        ema.push_text(
+            &make_block(5),
+            start + std::time::Duration::from_millis(450),
+        );
+        let raw_now = ema
+            .current_tps(start + std::time::Duration::from_millis(450))
+            .unwrap() as f64;
+        let expected_ema = 0.6 * (first_emit as f64) + 0.4 * raw_now;
+        let second_emit = ema
+            .poll_live_tps(start + std::time::Duration::from_millis(450))
+            .expect("emit after 250ms should succeed");
+        assert!(
+            ((second_emit as f64) - expected_ema).abs() < 0.5,
+            "expected EMA={expected_ema}, got {second_emit}"
+        );
+    }
+
+    #[test]
+    fn model_perf_upstream_consistency_gate_and_soft_fusion() {
+        let start = tokio::time::Instant::now();
+        let make_block = |toks: usize| "aaaa".repeat(toks);
+
+        // 1) 高质量长流（span=1000ms >= 500ms, flow_ratio >= 0.60, q=1.0）：
+        //    总本地估算 = 11 * 10 = 110 tok，有效(去首点) = 100 tok / 1.0s = 100 tok/s。
+        let mut hq = ModelPerfAccumulator::default();
+        hq.start_first_token(start);
+        for step in 0..=10u64 {
+            hq.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        let local_hq = hq.final_tps(0).unwrap();
+        assert!((local_hq - 100.0).abs() < 0.2, "got {local_hq}");
+
+        // 核心一致区间 r = 1.20（132 / 110）=> blend = 1 + 0.70 * 0.20 = 1.14 => 114.0 tok/s。
+        let blended_core = hq.final_tps(132).unwrap();
+        assert!((blended_core - 114.0).abs() < 0.3, "got {blended_core}");
+
+        // 边界平滑衰减区间 r = 1.273（140 / 110 ≈ 1.2727，位于 [1.20, 1.35] 中点 => w ≈ 0.36）：
+        // 平滑校准至 ~109.8 tok/s。
+        let blended_edge = hq.final_tps(140).unwrap();
+        assert!(
+            blended_edge > 107.0 && blended_edge < 113.0,
+            "expected smooth edge blend around ~110, got {blended_edge}"
+        );
+
+        // 轻度/重度隐藏思考膨胀（r = 1.38、r = 1.47、r = 4.0 > 1.35）与少报（r = 0.55 < 0.65）=> w = 0，100% 退回纯本地 100.0。
+        assert!((hq.final_tps(152).unwrap() - local_hq).abs() < 1e-4);
+        assert!((hq.final_tps(162).unwrap() - local_hq).abs() < 1e-4);
+        assert!((hq.final_tps(440).unwrap() - local_hq).abs() < 1e-4);
+        assert!((hq.final_tps(60).unwrap() - local_hq).abs() < 1e-4);
+
+        // 2) 短/中质量流（span=250ms < 500ms, q=0.5）：
+        //    总本地 = 6 * 10 = 60 tok，有效 = 50 / 0.25 = 200 tok/s；r = 1.20（72 / 60）=> 权重减半 1 + 0.35 * 0.20 = 1.07 => 214.0。
+        let mut short_q = ModelPerfAccumulator::default();
+        short_q.start_first_token(start);
+        for step in 0..=5u64 {
+            short_q.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        let short_blended = short_q.final_tps(72).unwrap();
+        assert!((short_blended - 214.0).abs() < 0.5, "got {short_blended}");
+
+        // 3) 密封思考块与未流式原子 ToolCall：彻底关闭上游权重（w = 0）。
+        let mut sealed = ModelPerfAccumulator::default();
+        sealed.start_first_token(start);
+        for step in 0..=10u64 {
+            sealed.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        sealed.note_reasoning_item(false, true);
+        assert!((sealed.final_tps(132).unwrap() - 100.0).abs() < 1e-4);
+
+        let mut atomic_tool = ModelPerfAccumulator::default();
+        atomic_tool.start_first_token(start);
+        for step in 0..=10u64 {
+            atomic_tool.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        atomic_tool.note_complete_tool_call();
+        assert!((atomic_tool.final_tps(132).unwrap() - 100.0).abs() < 1e-4);
+
+        // 4) 流式 ToolCallDelta 后紧跟流末汇总 ToolCall：不触发未流式禁用，诚实上游校准正常生效。
+        let mut streamed_tool = ModelPerfAccumulator::default();
+        streamed_tool.start_first_token(start);
+        for step in 0..=10u64 {
+            streamed_tool.push_tool_delta(
+                if step == 0 { Some("bash") } else { None },
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        streamed_tool.note_complete_tool_call();
+        let tool_local = streamed_tool.final_tps(0).unwrap();
+        let expected_tool_blended =
+            tool_local * (1.0 + 0.70 * ((132.0 / streamed_tool.total_local_tokens) - 1.0)) as f32;
+        assert!(
+            (streamed_tool.final_tps(132).unwrap() - expected_tool_blended).abs() < 0.2,
+            "streamed tool round with flushed ToolCall summary must still apply honest fusion"
+        );
+
+        // 5) 规则 4 卡顿慢流兜底（例如 4 波次跨 1.8s 且含 >80% 单空档使全轮段校验回退到 Rule 4）：
+        //    忽略上游 completion_tokens（q = 0），保持纯本地卡顿速度。
+        let mut stutter = ModelPerfAccumulator::default();
+        stutter.start_first_token(start);
+        stutter.push_text("你好", start);
+        stutter.push_text(
+            &"你好".repeat(4),
+            start + std::time::Duration::from_millis(100),
+        );
+        stutter.push_text("你好", start + std::time::Duration::from_millis(200));
+        stutter.push_text("你好", start + std::time::Duration::from_millis(1_800));
+        let stutter_local = stutter.final_tps(0).unwrap();
+        assert!((stutter.final_tps(12).unwrap() - stutter_local).abs() < 1e-4);
+    }
+
+    #[test]
+    fn model_perf_long_5000_chunk_stream_with_mid_stall_settles_accurately() {
+        let start = tokio::time::Instant::now();
+        let mut perf = ModelPerfAccumulator::default();
+        perf.start_first_token(start);
+        // 前半段 2500 个 5ms 分片（每片 1 equiv tok => 200 tok/s）
+        for step in 0..2_500u64 {
+            perf.push_text("aaaa", start + std::time::Duration::from_millis(step * 5));
+        }
+        // 中途停顿 900ms（触发离群停顿切段）
+        let resume = start + std::time::Duration::from_millis(2_499 * 5 + 900);
+        // 后半段 2500 个 5ms 分片（每片 1 equiv tok => 200 tok/s）
+        for step in 0..2_500u64 {
+            perf.push_text("aaaa", resume + std::time::Duration::from_millis(step * 5));
+        }
+        let end = resume + std::time::Duration::from_millis(2_499 * 5);
+        let live = perf
+            .current_tps(end)
+            .expect("long stream should emit live TPS");
+        let settled = perf
+            .final_tps(0)
+            .expect("long 5000-chunk stream with mid stall must settle accurately");
+        assert!((live - 200.0).abs() < 2.0, "got live={live}");
+        // 终态按全轮 25s + 900ms 真实跨度结算：4999 / 25.895s ≈ 193.0 tok/s
+        assert!((settled - 193.0).abs() < 2.0, "got settled={settled}");
+    }
+
+    #[test]
+    fn model_perf_guards_held_window_bursts_and_whole_round_multi_tool() {
+        let start = tokio::time::Instant::now();
+        let make_block = |toks: usize| "aaaa".repeat(toks);
+
+        // 1) req=118 同款短窗泄洪：TTFT=4685ms 后在 797ms 内吐完 ~445 tok（r=1.47），实时与终态均应拦截返回 None。
+        let mut held_burst = ModelPerfAccumulator::default();
+        held_burst.start_first_token(start);
+        held_burst.set_ttft_ms(4_685);
+        held_burst.push_text(&make_block(19), start);
+        for step in 1..=6u64 {
+            held_burst.push_tool_delta(
+                if step == 1 { Some("edit") } else { None },
+                &make_block(71),
+                start + std::time::Duration::from_millis(step * 130),
+            );
+        }
+        let burst_end = start + std::time::Duration::from_millis(797);
+        held_burst.push_tool_delta(None, &make_block(1), burst_end);
+        assert_eq!(held_burst.current_tps(burst_end), None);
+        assert_eq!(held_burst.final_tps(655), None);
+
+        // 2) req=108 同款 Text -> 500ms 缓冲空档 -> Tool（TTFT=4066ms, 总跨度=1050ms, r=1.38）：
+        //    终态不得因跨通道切段翻倍成 887，且 r=1.38 > 1.35 不得参与上游放大，应稳定在 ~380-420 tok/s。
+        let mut buffered_tool = ModelPerfAccumulator::default();
+        buffered_tool.start_first_token(start);
+        buffered_tool.set_ttft_ms(4_066);
+        buffered_tool.push_text(&make_block(18), start);
+        buffered_tool.push_text(
+            &make_block(18),
+            start + std::time::Duration::from_millis(50),
+        );
+        for step in 0..5u64 {
+            buffered_tool.push_tool_delta(
+                if step == 0 { Some("run_command") } else { None },
+                &make_block(80),
+                start + std::time::Duration::from_millis(550 + step * 125),
+            );
+        }
+        let settled_108 = buffered_tool
+            .final_tps(600)
+            .expect("1050ms multi-tool round must settle at whole-round rate");
+        assert!(
+            settled_108 > 360.0 && settled_108 < 450.0,
+            "expected whole-round ~396 tok/s without 887 spike, got {settled_108}"
+        );
+
+        // 3) req=82 同款长多工具轮（含 600ms 停顿后的大 edit 工具块，总跨度 4748ms, r=1.09）：
+        //    终态保留全轮所有字节并正常软融合，稳定在 ~380-440 tok/s，不得丢字节掉成 193。
+        let mut multi_tool = ModelPerfAccumulator::default();
+        multi_tool.start_first_token(start);
+        multi_tool.set_ttft_ms(4_139);
+        multi_tool.push_text(&make_block(20), start);
+        for step in 1..=3u64 {
+            multi_tool.push_tool_delta(
+                if step == 1 { Some("run_command") } else { None },
+                &make_block(55),
+                start + std::time::Duration::from_millis(step * 100),
+            );
+        }
+        // 停顿 600ms 后流式吐出大 edit 工具与后续工具
+        for step in 0..16u64 {
+            multi_tool.push_tool_delta(
+                if step == 0 { Some("edit") } else { None },
+                &make_block(103),
+                start + std::time::Duration::from_millis(900 + step * 256),
+            );
+        }
+        let settled_82 = multi_tool
+            .final_tps(1999)
+            .expect("4.75s multi-tool round with large edit chunk must preserve all bytes");
+        assert!(
+            settled_82 > 360.0 && settled_82 < 460.0,
+            "expected ~400 tok/s aligned with Magpie 422, got {settled_82}"
+        );
+
+        // 4) 短等待快回复（TTFT=300ms, 200ms decode）：不被 HeldWindow 误杀。
+        let mut fast_short_ttft = ModelPerfAccumulator::default();
+        fast_short_ttft.start_first_token(start);
+        fast_short_ttft.set_ttft_ms(300);
+        for step in 0..=4u64 {
+            fast_short_ttft.push_text(
+                &make_block(10),
+                start + std::time::Duration::from_millis(step * 50),
+            );
+        }
+        assert!(fast_short_ttft
+            .current_tps(start + std::time::Duration::from_millis(200))
+            .is_some());
+        assert!(fast_short_ttft.final_tps(0).is_some());
+    }
+
+    #[test]
     fn partial_response_keeps_content_and_never_executes_dangling_tool_call() {
         let mut convo = Conversation::new();
         convo.push(Message::user("work"));
@@ -7501,6 +9495,7 @@ mod partial_stream_persistence_tests {
             &[],
             &[call.clone(), call],
             false,
+            None,
             None,
         );
 
@@ -7524,7 +9519,7 @@ mod partial_stream_persistence_tests {
     #[test]
     fn display_only_incomplete_tool_delta_cannot_create_persisted_tool_call() {
         let mut convo = Conversation::new();
-        RunningAgent::persist_partial_assistant(&mut convo, "", "", &[], &[], false, None);
+        RunningAgent::persist_partial_assistant(&mut convo, "", "", &[], &[], false, None, None);
         assert!(convo.messages.is_empty());
     }
 
@@ -7553,6 +9548,7 @@ mod partial_stream_persistence_tests {
             &[],
             &[],
             false,
+            None,
             None,
             Some("upstream 503"),
         );
@@ -8611,8 +10607,7 @@ mod output_budget_tests {
                 drain_from: 2,
                 drain_to: 4,
                 summary: Some("compacted summary".into()),
-                rewrites: Vec::new(),
-                resume_note: None,
+                ..CompactionPlan::default()
             },
             floor,
         );
@@ -9097,8 +11092,7 @@ mod synthetic_send_tests {
                             drain_from: view.sacred_floor,
                             drain_to: view.messages.len() - 1,
                             summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
-                            rewrites: vec![],
-                            resume_note: None,
+                            ..CompactionPlan::default()
                         };
                     }
                 }
@@ -9213,8 +11207,7 @@ mod synthetic_send_tests {
                         drain_from: view.sacred_floor,
                         drain_to: view.messages.len() - 1,
                         summary: Some("<!-- jeikcode:anchor v1 -->\nsummary".into()),
-                        rewrites: vec![],
-                        resume_note: None,
+                        ..CompactionPlan::default()
                     };
                 }
                 CompactionPlan::noop()

@@ -10,7 +10,7 @@
 // coalesce-by-call_id fix (commit 80d6540f).
 
 import type { NoticeKind, NoticeSeverity, NoticeStatus } from '../api.ts';
-import type { SubtaskItem } from './subtasks';
+import { mergeSubtaskItems, type SubtaskItem } from './subtasks.ts';
 import type { TodoItem } from './todos';
 
 export interface ToolRow {
@@ -105,8 +105,19 @@ function isTerminalToolStatus(status: ToolRow['status']): boolean {
   return status === 'done' || status === 'error' || status === 'incomplete';
 }
 
-function mergeToolRow(existing: ToolRow, incoming: ToolRow): ToolRow {
+function sameToolRow(a: ToolRow, b: ToolRow): boolean {
+  const keys: string[] = Array.from(new Set([...Object.keys(a), ...Object.keys(b)]));
+  return keys.every((key) => a[key as keyof ToolRow] === b[key as keyof ToolRow]);
+}
+
+/** Merge repeated tool frames without dropping live-only subtask state. */
+export function mergeToolRow(
+  existing: ToolRow,
+  incoming: ToolRow,
+  opts?: { authoritative?: boolean },
+): ToolRow {
   const merged: ToolRow = { ...existing, ...incoming };
+  merged.subtasks = mergeSubtaskItems(existing.subtasks, incoming.subtasks, opts);
   // A leaked /live or /watch replay can re-deliver `tool_start` (pending) after
   // `tool_result` already settled the row. Keep the terminal status and any
   // output that the replay event omitted.
@@ -119,6 +130,74 @@ function mergeToolRow(existing: ToolRow, incoming: ToolRow): ToolRow {
   if (incoming.finished_at === undefined) merged.finished_at = existing.finished_at;
   if (incoming.switch_ms === undefined) merged.switch_ms = existing.switch_ms;
   return merged;
+}
+
+type ToolStatePart = { kind: string; tool?: ToolRow };
+type ToolStateRow = { id?: string; parts?: ToolStatePart[] };
+
+/**
+ * Carry live-only tool state across an authoritative transcript projection.
+ * Stable call ids are the identity; text/reasoning remain disk-owned.
+ */
+export function mergeMessageToolState<T extends ToolStateRow>(diskRow: T, liveRow: T | undefined): T {
+  const diskParts = diskRow.parts ?? [];
+  const liveParts = liveRow?.parts ?? [];
+  if (diskParts.length === 0 || liveParts.length === 0) return diskRow;
+
+  let next = diskParts;
+  for (let index = 0; index < diskParts.length; index += 1) {
+    const part = diskParts[index]!;
+    if (part.kind !== 'tool' || !part.tool) continue;
+    const live = liveParts.find((candidate) =>
+      candidate.kind === 'tool' && candidate.tool?.id === part.tool!.id,
+    );
+    if (!live?.tool) continue;
+    const merged = mergeToolRow(live.tool, part.tool, { authoritative: true });
+    if (sameToolRow(merged, part.tool)) continue;
+    if (next === diskParts) next = diskParts.slice();
+    next[index] = { kind: 'tool', tool: merged };
+  }
+  return next === diskParts ? diskRow : { ...diskRow, parts: next } as T;
+}
+
+/** Carry live-only tool state into disk rows by row id or stable tool call id. */
+export function mergeToolStateIntoDiskRows<T extends ToolStateRow>(
+  diskRows: T[],
+  canvasRows: T[],
+): T[] {
+  if (diskRows.length === 0 || canvasRows.length === 0) return diskRows;
+  const canvasById = new Map<string, T>();
+  const canvasByToolCallId = new Map<string, T>();
+  for (const row of canvasRows) {
+    if (row.id) canvasById.set(row.id, row);
+    for (const part of row.parts ?? []) {
+      if (part.kind === 'tool' && part.tool?.id) {
+        canvasByToolCallId.set(part.tool.id, row);
+      }
+    }
+  }
+
+  let changed = false;
+  const mergedRows = diskRows.map((row) => {
+    let merged = mergeMessageToolState(row, row.id ? canvasById.get(row.id) : undefined);
+    const matched = new Set<T>();
+    const byRowId = row.id ? canvasById.get(row.id) : undefined;
+    if (byRowId) matched.add(byRowId);
+    for (const part of row.parts ?? []) {
+      if (part.kind !== 'tool' || !part.tool?.id) continue;
+      const live = canvasByToolCallId.get(part.tool.id);
+      if (!live || matched.has(live)) continue;
+      matched.add(live);
+      const next = mergeMessageToolState(merged, live);
+      if (next !== merged) {
+        merged = next;
+        changed = true;
+      }
+    }
+    if (merged !== row) changed = true;
+    return merged;
+  });
+  return changed ? mergedRows : diskRows;
 }
 
 /**
@@ -257,18 +336,46 @@ export function appendReasoningPart(parts: MsgPart[], delta: string, id?: string
   return [...parts, { kind: 'reasoning', text: delta, ...(id ? { id } : {}) }];
 }
 
+/** 只认 bash_runtime::decision_prompt 生成的完整协议段；测试名、日志或普通输出中的标记文本不算。 */
+function isBashAwaitDecisionOutput(output: string): boolean {
+  const lines = output.split(/\r?\n/);
+  for (let index = 0; index + 1 < lines.length; index += 1) {
+    if (lines[index] !== '[bash-await-decision]') continue;
+    if (
+      !lines[index + 1]!.startsWith(
+        'This command already printed output, then went silent through first idle ',
+      )
+    ) {
+      continue;
+    }
+    let sawRunning = false;
+    for (let tail = index + 1; tail < lines.length; tail += 1) {
+      if (
+        lines[tail] === 'It is STILL RUNNING in this pane.' ||
+        lines[tail]!.endsWith(' It is STILL RUNNING in this pane.')
+      ) {
+        sawRunning = true;
+      }
+      if (
+        sawRunning &&
+        lines[tail] === 'Do not start a replacement bash. Output of add stays on this pane.'
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function toolResultStatus(
   success: boolean,
   output: string,
   toolName?: string,
 ): ToolRow['status'] {
-  // Only a live bash pane uses this marker. Guide/docs tools quote the same
-  // string; matching any output would leave them "运行中" with a blinking caret
-  // after the call already finished.
   const name = (toolName ?? '').toLowerCase();
   if (
     (name === 'bash' || name === 'run_command') &&
-    output.includes('[bash-await-decision]')
+    isBashAwaitDecisionOutput(output)
   ) {
     return 'pending';
   }
@@ -280,7 +387,7 @@ function isBashAwaitDecision(tool: ToolRow): boolean {
   const name = tool.name.toLowerCase();
   return (
     (name === 'bash' || name === 'run_command') &&
-    (tool.output ?? '').includes('[bash-await-decision]')
+    isBashAwaitDecisionOutput(tool.output ?? '')
   );
 }
 

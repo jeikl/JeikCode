@@ -67,6 +67,8 @@ pub struct GeminiConfig {
     pub extra_headers: Option<BTreeMap<String, String>>,
     /// 通用自定义请求体顶层合并字段。
     pub extra_body: Option<Value>,
+    /// 出站 HTTP 策略（探活场景用于强制 DNS pinning 与禁用自动重定向）。
+    pub http_policy: crate::http_pool::ProviderHttpPolicy,
 }
 
 impl GeminiConfig {
@@ -98,6 +100,7 @@ impl GeminiConfig {
             tool_schema_sanitizer: None,
             extra_headers: None,
             extra_body: None,
+            http_policy: Default::default(),
         }
     }
 }
@@ -129,11 +132,12 @@ impl GeminiProvider {
         let user_agent = cfg.user_agent.clone();
         let url = stream_endpoint_url(&cfg.base_url, &cfg.model);
         let initial_tls12 = jeikcode_config::tls::should_cap_url(&url);
-        let client = std::sync::Arc::new(SwappableClient::new_shared(
+        let client = std::sync::Arc::new(SwappableClient::new_shared_with_policy(
             connect_timeout,
             skip_tls_verify,
             user_agent,
             initial_tls12,
+            cfg.http_policy.clone(),
         )?);
         let initial_bypass = default_tool_signature_bypass_mode(&cfg.model);
         Ok(Self {
@@ -223,6 +227,10 @@ impl LlmProvider for GeminiProvider {
 
     fn provider_scope(&self) -> String {
         self.scope()
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
     }
 
     fn supports_tool_signature_bypass_retry(&self) -> bool {
@@ -396,6 +404,7 @@ impl LlmProvider for GeminiProvider {
                         Err(_elapsed) => {
                             yield StreamEvent::Error(ProviderError {
                                 retryable: false,
+                                resumable: true,
                                 message: "stream idle timeout".to_string(),
                                 ..Default::default()
                             });
@@ -405,19 +414,12 @@ impl LlmProvider for GeminiProvider {
                             break;
                         }
                         Ok(Some(Err(e))) => {
-                            yield StreamEvent::Error(ProviderError {
-                                retryable: false,
-                                resumable: true,
-                                message: retry::stream_read_error_message(
-                                    &e,
-                                    if emitted_replay_sensitive {
-                                        retry::StreamReadRecovery::PartialResponse
-                                    } else {
-                                        retry::StreamReadRecovery::Interrupted
-                                    },
-                                ),
-                                ..Default::default()
-                            });
+                            yield StreamEvent::Error(super::build_stream_read_error(
+                                &client,
+                                &url,
+                                &e,
+                                emitted_replay_sensitive,
+                            ));
                             return;
                         }
                         Ok(Some(Ok(chunk))) => {
@@ -467,7 +469,15 @@ impl LlmProvider for GeminiProvider {
                                 current_resp = next_resp;
                                 continue;
                             }
-                            Err(err) => {
+                            Err(mut err) => {
+                                if err.retryable
+                                    && err.http_status != Some(429)
+                                    && !err.is_context_overflow()
+                                {
+                                    // 续拉阶段的瞬态错交还内核 `StreamDrop` 在已产出前缀基础上续写。
+                                    err.http_status = None;
+                                    err.resumable = true;
+                                }
                                 yield StreamEvent::Error(err);
                                 return;
                             }
@@ -1324,18 +1334,17 @@ impl GeminiSseDecoder {
             }
         }
         if let Some(err) = v.get("error") {
-            let detail = super::extract_http_error_detail(&json!({"error": err}).to_string());
-            let code = super::extract_provider_error_code_from_value(&json!({"error": err}));
-            out.push(StreamEvent::Error(ProviderError {
-                retryable: false,
-                message: if detail.is_empty() {
-                    "gemini stream error".to_string()
-                } else {
-                    detail
-                },
-                code,
-                ..Default::default()
-            }));
+            let envelope = json!({"error": err});
+            let detail = super::extract_http_error_detail(&envelope.to_string());
+            let code = super::extract_provider_error_code_from_value(&envelope);
+            let message = if detail.is_empty() {
+                "gemini stream error".to_string()
+            } else {
+                detail
+            };
+            out.push(StreamEvent::Error(super::build_stream_json_error(
+                &envelope, message, code,
+            )));
             self.done = true;
             return out;
         }

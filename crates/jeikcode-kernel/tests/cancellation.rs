@@ -135,6 +135,7 @@ impl Tool for SelfCancelTool {
             content: "did the work then cancelled".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -166,6 +167,7 @@ impl Tool for BlockUntilCancelTool {
             content: "observed cancel".into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }

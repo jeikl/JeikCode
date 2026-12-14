@@ -12,6 +12,8 @@ import {
   turnDurationMs,
   turnTotalElapsedMs,
 } from './turnTimer.ts';
+import { observeServerTime, resetServerClockForTest, serverNowMs } from './serverClock.ts';
+import { resolveLiveElapsedAnchor } from './compactionPhase.ts';
 
 test('formatTurnElapsed stays in seconds until 60, then rolls to m:ss', () => {
   assert.equal(formatTurnElapsed(0), '0s');
@@ -237,6 +239,16 @@ test('stampLastAssistantElapsed with overwrite updates cumulative duration at fi
   assert.equal(turnTotalElapsedMs(1_000_000, updated[1]!.ts, updated[1]!.elapsedMs), 120_000);
 });
 
+test('stampLastAssistantElapsed applies the authoritative terminal duration without a local clock', () => {
+  const msgs = [
+    { role: 'user' as const, ts: 1_000_000 },
+    { role: 'assistant' as const, parts: [{ kind: 'text' as const, text: 'review complete' }] },
+  ];
+  const updated = stampLastAssistantElapsed(msgs, 2_485_638, 3_485_638, { overwrite: true });
+  assert.equal(updated[1]!.elapsedMs, 2_485_638);
+  assert.equal(updated[1]!.ts, 3_485_638);
+});
+
 test('composeSteerWireText attaches steer marker idempotently for send-immediately steer cards', () => {
   const wire = composeSteerWireText('立即发送的转向卡片');
   assert.equal(isSteerUserMessage({ role: 'user', content: wire }), true);
@@ -373,6 +385,82 @@ test('collectTurnAssistantEnds 与 resolveDoneTurnElapsedMs 在新回合运行�
     25_000,
   );
 });
+
+test('serverClock calibration and promoted_steer isSteer penetration keep cross-device timer in sync', () => {
+  resetServerClockForTest();
+  try {
+    const serverRootTs = 1_765_000_000_000; // 00:00
+    const serverSteerTs = serverRootTs + 12 * 60_000 + 50_000; // +12m50s
+    const serverNow = serverRootTs + 25 * 60_000 + 3_000; // +25m03s (25:03)
+    const skewedPhoneLocalNow = serverNow - 12 * 60_000 - 50_000; // 手机系统时间慢 ~12m50s
+
+    // 收到服务端 server_ts 校准后，serverNowMs(skewedPhoneLocalNow) 应严格对齐 25:03
+    observeServerTime(serverNow, skewedPhoneLocalNow);
+    const msgs = [
+      { role: 'user', ts: serverRootTs, parts: [{ kind: 'text', text: '根提问' }] },
+      { role: 'assistant', ts: serverRootTs + 5_000, parts: [{ kind: 'text', text: '分析中' }] },
+      {
+        role: 'user',
+        ts: serverSteerTs,
+        isSteer: true,
+        parts: [{ kind: 'text', text: 'stripped steer without tag' }],
+      },
+      { role: 'assistant', ts: serverSteerTs + 5_000, parts: [{ kind: 'text', text: '继续执行' }] },
+    ];
+    const rootAnchor = rootTurnUserTs(msgs, msgs.length);
+    assert.equal(rootAnchor, serverRootTs);
+    const liveAnchor = resolveLiveElapsedAnchor({
+      compacting: false,
+      turnStartedAt: rootAnchor,
+      userTs: rootAnchor,
+    });
+    assert.equal(liveAnchor, serverRootTs);
+    assert.equal(formatTurnElapsed(serverNowMs(skewedPhoneLocalNow) - liveAnchor!), '25:03');
+  } finally {
+    resetServerClockForTest();
+  }
+});
+
+test('resolveDoneTurnElapsedMs trusts authoritative server duration over raw wall clock', () => {
+  assert.equal(
+    resolveDoneTurnElapsedMs({
+      isLastInTurn: true,
+      isTailNonSystem: false,
+      busy: false,
+      userTs: 1_000,
+      endTs: 68_000,
+      elapsedMs: 7_000,
+      elapsedAuthoritative: true,
+    }),
+    7_000,
+  );
+  // Without authoritative flag, falls back to legacy wall-clock max behavior.
+  assert.equal(
+    resolveDoneTurnElapsedMs({
+      isLastInTurn: true,
+      isTailNonSystem: false,
+      busy: false,
+      userTs: 1_000,
+      endTs: 68_000,
+      elapsedMs: 7_000,
+    }),
+    67_000,
+  );
+});
+
+test('stampLastAssistantElapsed authoritative overwrites larger local estimate', () => {
+  const msgs = [
+    { role: 'user' as const, ts: 1_000 },
+    { role: 'assistant' as const, ts: 68_000, elapsedMs: 67_000 },
+  ];
+  const next = stampLastAssistantElapsed(msgs, 7_000, 68_000, {
+    overwrite: true,
+    authoritative: true,
+  });
+  assert.equal(next[1]!.elapsedMs, 7_000);
+  assert.equal(next[1]!.elapsedAuthoritative, true);
+});
+
 
 
 

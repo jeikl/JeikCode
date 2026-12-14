@@ -56,6 +56,38 @@ use crate::event_loop::{run_loop, LoopCtx};
 pub use crate::event_loop::{
     RuntimeControl, RuntimeEndpoint, RuntimeSpawnOverride, SpawnedRuntime,
 };
+
+/// CLI PATH detection and self-installation hooks supplied by `jeikcode-cli`.
+#[derive(Clone, Copy)]
+pub struct CliPathInstaller {
+    /// Returns `true` when any `jeikcode` binary is already resolvable on PATH
+    /// (including desktop-installed copies).
+    pub is_on_path: fn() -> bool,
+    /// Installs the running CLI binary into the user's PATH and returns the
+    /// installed path on success.
+    pub install_to_path: fn() -> std::result::Result<String, String>,
+}
+
+static CLI_PATH_INSTALLER: std::sync::OnceLock<CliPathInstaller> = std::sync::OnceLock::new();
+
+/// Register the CLI PATH installer hooks (called once by `jeikcode-cli` before
+/// launching the TUI).
+pub fn register_cli_path_installer(installer: CliPathInstaller) {
+    let _ = CLI_PATH_INSTALLER.set(installer);
+}
+
+pub(crate) fn cli_is_on_path() -> bool {
+    CLI_PATH_INSTALLER
+        .get()
+        .map_or(true, |hooks| (hooks.is_on_path)())
+}
+
+pub(crate) fn install_cli_to_path() -> std::result::Result<String, String> {
+    match CLI_PATH_INSTALLER.get() {
+        Some(hooks) => (hooks.install_to_path)(),
+        None => Err("CLI path installer is not registered".to_string()),
+    }
+}
 use crate::input::history::History;
 use crate::input::reader;
 use crate::render::{

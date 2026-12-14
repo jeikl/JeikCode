@@ -493,11 +493,17 @@ async fn run_serve_mode(
         });
     }
 
+    #[cfg(target_os = "windows")]
+    if let Some(service_name) = jeikcode_updater::host_service_name() {
+        jeikcode::host_service::ensure_windows_hidden_run_entry(&service_name);
+    }
+
     // Native service wizard BEFORE bind and BEFORE any address/token output.
     // Linux uses systemd/procd, macOS launchd, and Windows logon autostart.
-    // Skip interactive wizard when this process is an in-place restart successor
-    // (e.g. triggered remotely via WebUI update or port/host change).
-    if !jeikcode_updater::is_restarted_process() {
+    // Skip interactive wizard when running under a registered service/desktop
+    // shell or as an in-place restart successor.
+    if !jeikcode_updater::is_restarted_process() && !jeikcode_updater::is_managed_service_process()
+    {
         let setup = jeikcode::host_service::HostServiceSetupOptions {
             host: &host,
             port,
@@ -2464,7 +2470,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 }
                 let _ = jeikcode::config_sync::set_last_seen_version(
                     &home,
-                    &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    &jeikcode::config_sync::current_assets_marker(),
                 );
                 return Ok(0);
             }
@@ -2914,6 +2920,10 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
             // A running session owns its resolved provider/model. Shared config
             // changes only define the default for sessions opened afterwards;
             // they must not retarget an already-open runtime.
+            jeikcode_tuix::register_cli_path_installer(jeikcode_tuix::CliPathInstaller {
+                is_on_path: jeikcode::self_cli::is_cli_on_path,
+                install_to_path: jeikcode::self_cli::install_current_cli_to_path,
+            });
             let provider_selection_mode = jeikcode_tuix::ProviderSelectionMode::Pinned;
             tracing::info!(
                 target: "jeikcode::startup",
@@ -4387,9 +4397,6 @@ async fn handle_hooks(cmd: HookCommands) -> Result<()> {
             println!("\nHook Configuration Files:");
             println!("─────────────────────────────────────────────");
             print_paths();
-            println!("\nDocumentation:");
-            println!("─────────────────────────────────────────────");
-            println!("  docs/hooks.md - Hook usage guide");
             println!();
             Ok(())
         }
@@ -4915,7 +4922,10 @@ fn channel_label(channel: jeikcode_updater::UpdateChannel) -> &'static str {
 async fn run_list_cli(channel_raw: String) -> Result<()> {
     let channel = parse_cli_channel(&channel_raw)?;
     let label = channel_label(channel);
-    let releases = jeikcode_updater::list_releases().await?;
+    let releases = jeikcode_updater::get_releases(jeikcode_updater::ReleaseQuery {
+        include_notes: false,
+    })
+    .await?;
     let matched = jeikcode_updater::filter_channel_releases(&releases, channel);
     if matched.is_empty() {
         println!("no {label} releases found");
@@ -5077,7 +5087,7 @@ async fn run_upgrade_cli(
                     }
                     let _ = jeikcode::config_sync::set_last_seen_version(
                         &home,
-                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        &jeikcode::config_sync::current_assets_marker(),
                     );
                 }
             }

@@ -4,7 +4,7 @@ use jeikcode_kernel::stream::StreamEvent;
 use jeikcode_kernel::testkit::{
     ApprovalMiddleware, ArgGatedProbeTool, ConcurrencyProbeTool, MockProvider, RiskyWriteTool,
 };
-use jeikcode_kernel::tool::{Tool, ToolContext, ToolRegistry, ToolResult};
+use jeikcode_kernel::tool::{Tool, ToolContext, ToolExitStatus, ToolRegistry, ToolResult};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,6 +45,7 @@ impl Tool for NamedRO {
             content: self.0.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -212,6 +213,7 @@ impl Tool for ExclusiveProbe {
             content: self.name.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -398,6 +400,7 @@ async fn approval_requests_are_sequential_not_concurrent() {
                 content: format!("wrote2: {args}"),
                 is_error: false,
                 images: vec![],
+                exit_status: None,
             }
         }
     }
@@ -661,6 +664,7 @@ impl Tool for CoalesceProbe {
             content: args.into(),
             is_error: false,
             images: vec![],
+            exit_status: None,
         }
     }
 }
@@ -848,5 +852,791 @@ async fn fast_call_finishes_before_the_slow_sibling_result() {
         results,
         vec!["1", "2"],
         "authoritative results must keep emission order: {seq:?}"
+    );
+}
+
+/// Probe tool driven by JSON args: `priority`, `require_prior_success`, `fail`, `ro`, `delay_ms`.
+struct PriorityProbeTool {
+    name: &'static str,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    inflight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Tool for PriorityProbeTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        ""
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn parallel_safe(&self, args: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| v.get("ro").and_then(|b| b.as_bool()))
+            .unwrap_or(true)
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| v.get("priority").and_then(|n| n.as_i64()))
+            .map(|n| n as i32)
+            .unwrap_or(0)
+    }
+    fn require_prior_success(&self, args: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| v.get("require_prior_success").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
+    async fn execute(&self, args: &str, _c: &ToolContext) -> ToolResult {
+        let v: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+        let delay_ms = v.get("delay_ms").and_then(|n| n.as_u64()).unwrap_or(0);
+        let fail = v.get("fail").and_then(|b| b.as_bool()).unwrap_or(false);
+        // exit_status 探针：None=无状态；Some(null)=信号终止；Some(n)=以 n 退出。
+        let exit_status = match v.get("exit_status") {
+            None => None,
+            Some(serde_json::Value::Null) => Some(ToolExitStatus {
+                success: false,
+                code: None,
+            }),
+            Some(other) => other.as_i64().map(|code| ToolExitStatus {
+                success: code == 0,
+                code: Some(code as i32),
+            }),
+        };
+        let now = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("start:{}", self.name));
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        self.log.lock().unwrap().push(format!("end:{}", self.name));
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        ToolResult {
+            call_id: String::new(),
+            content: if fail {
+                format!("fail:{}", self.name)
+            } else {
+                self.name.into()
+            },
+            is_error: fail,
+            images: vec![],
+            exit_status,
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn priority_waves_run_high_to_low_and_preserve_emission_order() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["neg", "zero_a", "zero_b", "high"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    // Emit in reverse/mixed order: neg(-1), zero_a(0), high(10), zero_b(0)
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args("1", "neg", r#"{"priority":-1,"delay_ms":10}"#)),
+            StreamEvent::ToolCall(tc_args("2", "zero_a", r#"{"delay_ms":50}"#)),
+            StreamEvent::ToolCall(tc_args("3", "high", r#"{"priority":10,"delay_ms":50}"#)),
+            StreamEvent::ToolCall(tc_args("4", "zero_b", r#"{"priority":0,"delay_ms":50}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["neg", "zero_a", "zero_b", "high"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut result_order = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolResult { result } => result_order.push(result.content),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    let seq = log.lock().unwrap().clone();
+    let end_high = seq.iter().position(|s| s == "end:high").unwrap();
+    let start_zero_a = seq.iter().position(|s| s == "start:zero_a").unwrap();
+    let start_zero_b = seq.iter().position(|s| s == "start:zero_b").unwrap();
+    let end_zero_a = seq.iter().position(|s| s == "end:zero_a").unwrap();
+    let end_zero_b = seq.iter().position(|s| s == "end:zero_b").unwrap();
+    let start_neg = seq.iter().position(|s| s == "start:neg").unwrap();
+
+    assert!(
+        end_high < start_zero_a && end_high < start_zero_b,
+        "{seq:?}"
+    );
+    assert!(end_zero_a < start_neg && end_zero_b < start_neg, "{seq:?}");
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        2,
+        "equal-priority parallel_safe calls (zero_a, zero_b) must overlap"
+    );
+    assert_eq!(
+        result_order,
+        vec!["neg", "zero_a", "high", "zero_b"],
+        "ToolResult events must preserve model emission order"
+    );
+}
+
+#[tokio::test]
+async fn higher_wave_failure_respects_require_prior_success_flag() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_fail", "lo_skip", "lo_keep", "lowest_after_skip"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args("1", "hi_fail", r#"{"priority":10,"fail":true}"#)),
+            StreamEvent::ToolCall(tc_args(
+                "2",
+                "lo_skip",
+                r#"{"priority":5,"require_prior_success":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args("3", "lo_keep", r#"{"priority":5}"#)),
+            StreamEvent::ToolCall(tc_args("4", "lowest_after_skip", r#"{"priority":1}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_fail", "lo_skip", "lo_keep", "lowest_after_skip"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut results = Vec::new();
+    let mut started = Vec::new();
+    let mut lifecycle = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolStarted { call } => {
+                    lifecycle.push(format!("started:{}", call.id));
+                    started.push(call.id)
+                }
+                AgentEvent::ToolFinished { call_id, is_error } => {
+                    lifecycle.push(format!("finished:{call_id}:{is_error}"))
+                }
+                AgentEvent::ToolResult { result } => {
+                    results.push((result.call_id, result.is_error, result.content))
+                }
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(started, vec!["1", "2", "3", "4"]);
+    assert!(
+        lifecycle.iter().any(|e| e == "finished:2:true"),
+        "gated call must still emit ToolFinished(is_error=true): {lifecycle:?}"
+    );
+    assert!(
+        !log.lock().unwrap().iter().any(|n| n == "lo_skip"),
+        "gated call must not actually execute: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(results.len(), 4);
+    assert!(results[0].1);
+    assert!(results[1].1);
+    assert!(results[1].2.contains("skipped:"), "{}", results[1].2);
+    assert!(!results[2].1);
+    assert_eq!(results[2].2, "lo_keep");
+    assert!(!results[3].1);
+    assert_eq!(results[3].2, "lowest_after_skip");
+    assert!(
+        results[1].2.contains("`1`") && results[1].2.contains("hi_fail"),
+        "skipped text must name the first failed call: {}",
+        results[1].2
+    );
+    assert!(
+        results[0].2.ends_with("[call_id: 1]"),
+        "triggering failed call must carry paired call_id tail when a downstream call was skipped: {}",
+        results[0].2
+    );
+    assert_eq!(results[2].2, "lo_keep");
+}
+
+#[tokio::test]
+async fn wave_failure_without_any_skipped_downstream_leaves_error_output_clean() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_fail", "lo_keep"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    let long_id = "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_1";
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args(
+                long_id,
+                "hi_fail",
+                r#"{"priority":10,"fail":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_2",
+                "lo_keep",
+                r#"{"priority":5}"#,
+            )),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_fail", "lo_keep"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut results = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolResult { result } => results.push((result.call_id, result.content)),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(results.len(), 2);
+    assert!(
+        !results[0].1.contains("[call_id:"),
+        "must not pollute failed output when no downstream call was skipped: {}",
+        results[0].1
+    );
+    assert_eq!(results[1].1, "lo_keep");
+}
+
+#[tokio::test]
+async fn long_call_id_uses_short_unique_paired_tail_on_wave_skip() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_fail", "lo_skip"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    let long_id = "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_1";
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args(
+                long_id,
+                "hi_fail",
+                r#"{"priority":10,"fail":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "call_req_azp114_01M9QPWFGJP8FKHYY9Q80D4KNT_2",
+                "lo_skip",
+                r#"{"priority":5,"require_prior_success":true}"#,
+            )),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_fail", "lo_skip"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut results = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolResult { result } => results.push((result.call_id, result.content)),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(results.len(), 2);
+    assert!(
+        results[0].1.ends_with("[call_id: ...0D4KNT_1]"),
+        "expected short tail tag on failed call: {}",
+        results[0].1
+    );
+    assert!(
+        results[1].1.contains("`...0D4KNT_1`"),
+        "expected matching short tail tag on skipped call: {}",
+        results[1].1
+    );
+}
+
+#[tokio::test]
+async fn structured_exit_status_failure_gates_lower_waves() {
+    // is_error=false + 非零退出状态 / 信号形态都必须触发门控；continue 节点放行。
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_exit", "hi_signal", "lo_skip", "lo_keep"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    // hi_exit(非零退出) 在最高波：它的结构化失败门控显式声明 require_prior_success=true 的低波节点；
+    // hi_signal(信号形态) 未设该标记，因此在 hi_exit 失败后仍正常执行，
+    // 其结果同样计入失败并跳过 lo_skip（is_error=false）。
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args(
+                "2",
+                "hi_exit",
+                r#"{"priority":20,"exit_status":3}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "1",
+                "hi_signal",
+                r#"{"priority":10,"exit_status":null}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "3",
+                "lo_skip",
+                r#"{"priority":5,"require_prior_success":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args("4", "lo_keep", r#"{"priority":5}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_exit", "hi_signal", "lo_skip", "lo_keep"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut results = Vec::new();
+    let mut started = Vec::new();
+    let mut lifecycle = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolStarted { call } => {
+                    lifecycle.push(format!("started:{}", call.id));
+                    started.push(call.id)
+                }
+                AgentEvent::ToolFinished { call_id, is_error } => {
+                    lifecycle.push(format!("finished:{call_id}:{is_error}"))
+                }
+                AgentEvent::ToolResult { result } => {
+                    results.push((result.call_id, result.is_error, result.content))
+                }
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(started, vec!["2", "1", "3", "4"], "{results:?}");
+    assert!(
+        lifecycle.iter().any(|e| e == "finished:3:true"),
+        "gated call must still emit ToolFinished(is_error=true): {lifecycle:?}"
+    );
+    assert!(
+        !log.lock().unwrap().iter().any(|n| n == "lo_skip"),
+        "gated call must not actually execute: {:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(results.len(), 4);
+    assert!(
+        !results[0].1 && !results[1].1,
+        "structured failures keep is_error=false: {results:?}"
+    );
+    assert!(results[2].1);
+    assert!(results[2].2.contains("skipped:"), "{}", results[2].2);
+    assert!(
+        results[2].2.contains("`2`") && results[2].2.contains("hi_exit"),
+        "{}",
+        results[2].2
+    );
+    assert!(!results[3].1);
+    assert_eq!(results[3].2, "lo_keep");
+}
+
+#[tokio::test]
+async fn structured_zero_exit_status_does_not_gate_lower_waves() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_ok", "lo_runs"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args("1", "hi_ok", r#"{"priority":10,"exit_status":0}"#)),
+            StreamEvent::ToolCall(tc_args("2", "lo_runs", r#"{"priority":5}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_ok", "lo_runs"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+
+    let mut started = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolStarted { call } => started.push(call.id),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert_eq!(started, vec!["1", "2"]);
+}
+
+#[tokio::test]
+async fn higher_wave_middleware_deny_skips_lower_when_require_prior_success() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(RiskyWriteTool));
+    for n in ["lo_skip", "lo_keep"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    struct PriorityRiskyTool;
+    #[async_trait::async_trait]
+    impl Tool for PriorityRiskyTool {
+        fn name(&self) -> &str {
+            "prio_risky"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn risk(&self, _args: &str) -> jeikcode_kernel::tool::RiskLevel {
+            jeikcode_kernel::tool::RiskLevel::Risky
+        }
+        fn execution_priority(&self, _args: &str) -> i32 {
+            10
+        }
+        async fn execute(&self, _a: &str, _c: &ToolContext) -> ToolResult {
+            ToolResult {
+                call_id: String::new(),
+                content: "ran".into(),
+                is_error: false,
+                images: vec![],
+                exit_status: None,
+            }
+        }
+    }
+    reg.register(Arc::new(PriorityRiskyTool));
+
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc("1", "prio_risky")),
+            StreamEvent::ToolCall(tc_args(
+                "2",
+                "lo_skip",
+                r#"{"priority":1,"require_prior_success":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args("3", "lo_keep", r#"{"priority":1}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["prio_risky", "lo_skip", "lo_keep"]))
+        .middleware(Arc::new(ApprovalMiddleware::new()))
+        .build()
+        .spawn();
+    let commands = handle.commands.clone();
+    let mut events = handle.events;
+    commands.send(send("go")).unwrap();
+
+    let mut results = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = events.recv().await {
+            match ev {
+                AgentEvent::Request { id, kind, .. } if kind == "approval" => {
+                    commands
+                        .send(AgentCommand::Respond {
+                            id,
+                            value: serde_json::json!({ "decision": "deny" }),
+                        })
+                        .unwrap();
+                }
+                AgentEvent::ToolResult { result } => {
+                    results.push((result.call_id, result.is_error, result.content))
+                }
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(results.len(), 3);
+    assert!(results[0].1 && results[0].2.contains("blocked:"));
+    assert!(results[1].1 && results[1].2.contains("skipped:"));
+    assert!(!results[2].1 && results[2].2 == "lo_keep");
+}
+
+struct PriorityCoalesceProbe {
+    executes: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Tool for PriorityCoalesceProbe {
+    fn name(&self) -> &str {
+        "prio_editish"
+    }
+    fn description(&self) -> &str {
+        ""
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn execution_priority(&self, args: &str) -> i32 {
+        serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| v.get("priority").and_then(|n| n.as_i64()))
+            .map(|n| n as i32)
+            .unwrap_or(0)
+    }
+    fn require_prior_success(&self, args: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| v.get("require_prior_success").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
+    fn coalesce_group_key(&self, args: &str) -> Option<String> {
+        serde_json::from_str::<serde_json::Value>(args)
+            .ok()
+            .and_then(|v| v.get("file").and_then(|x| x.as_str()).map(str::to_string))
+    }
+    fn merge_coalesced_args(&self, args_list: &[&str]) -> Option<String> {
+        let mut sum = 0i64;
+        let mut file = None;
+        for a in args_list {
+            let v: serde_json::Value = serde_json::from_str(a).ok()?;
+            sum += v.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
+            if file.is_none() {
+                file = v.get("file").cloned();
+            }
+        }
+        Some(serde_json::json!({"file": file?, "n": sum}).to_string())
+    }
+    async fn execute(&self, args: &str, _c: &ToolContext) -> ToolResult {
+        self.executes.fetch_add(1, Ordering::SeqCst);
+        ToolResult {
+            call_id: String::new(),
+            content: args.into(),
+            is_error: false,
+            images: vec![],
+            exit_status: None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn coalescing_respects_priority_and_require_prior_success_boundaries() {
+    let executes = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    reg.register(Arc::new(PriorityCoalesceProbe {
+        executes: executes.clone(),
+    }));
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args(
+                "1",
+                "prio_editish",
+                r#"{"file":"a.rs","n":1,"priority":10}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "2",
+                "prio_editish",
+                r#"{"file":"a.rs","n":2,"priority":10}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "3",
+                "prio_editish",
+                r#"{"file":"a.rs","n":4,"priority":1}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "4",
+                "prio_editish",
+                r#"{"file":"a.rs","n":8,"priority":1,"require_prior_success":true}"#,
+            )),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["prio_editish"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+    })
+    .await;
+
+    assert_eq!(
+        executes.load(Ordering::SeqCst),
+        3,
+        "equal (priority, require_prior_success) merges once; different priority or gate flag stays separate"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cancel_during_higher_wave_skips_lower_waves() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi", "lo"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args("1", "hi", r#"{"priority":10,"delay_ms":10000}"#)),
+            StreamEvent::ToolCall(tc_args("2", "lo", r#"{"priority":1,"delay_ms":10}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi", "lo"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+    tokio::task::yield_now().await;
+    handle.commands.send(AgentCommand::Cancel).unwrap();
+
+    let mut started = Vec::new();
+    let mut saw_cancelled = false;
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::ToolStarted { call } => started.push(call.id),
+                AgentEvent::Cancelled => saw_cancelled = true,
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    assert!(saw_cancelled);
+    assert_eq!(
+        started,
+        vec!["1"],
+        "lower wave must not start after cancel during higher wave"
     );
 }

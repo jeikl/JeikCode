@@ -31,6 +31,11 @@ fn hub() -> &'static Arc<LiveViewHub> {
     HUB.get_or_init(|| Arc::new(LiveViewHub::new()))
 }
 
+/// Current live binding projection, if a runtime is bound.
+pub fn live_binding() -> Option<LiveBinding> {
+    hub().binding().ok()
+}
+
 /// Live hub session currently in a turn (TUI / `--host` / `/webui` sync).
 /// `GET /chat/active` unions this so the WebUI sidebar can spin for live tasks.
 pub fn live_running_session_id() -> Option<String> {
@@ -184,6 +189,16 @@ pub fn session_draft_working_dir(session_id: &str) -> Option<PathBuf> {
         .unwrap_or_else(|e| e.into_inner())
         .get(session_id)
         .cloned()
+}
+
+/// Snapshot all staged `/sessions` drafts `(session_id, working_dir)` for project purge matching.
+pub fn all_session_drafts() -> Vec<(String, PathBuf)> {
+    session_drafts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 static SESSION_DRAFT_PROVIDERS: OnceLock<StdMutex<HashMap<String, String>>> = OnceLock::new();
@@ -905,6 +920,10 @@ pub async fn reload_provider(
         .await
 }
 
+pub(crate) fn clear_hub_provider_fingerprint(expected: &LiveBinding) {
+    hub().invalidate_provider_fingerprint(expected);
+}
+
 pub fn provider_fingerprint(
     config: &jeikcode_config::config::Config,
     provider_name: &str,
@@ -944,13 +963,18 @@ pub(crate) fn session_provider_fingerprint(
         Ok(meta) => (meta.reasoning_effort, meta.thinking_budget),
         Err(_) => get_session_draft_effort(sid).unwrap_or((None, None)),
     };
-    if effort.is_none() && budget.is_none() {
-        return Ok(base);
-    }
+    let request = jeikcode_capabilities::session::request_params::resolve_session_request_params(
+        config,
+        working_dir,
+        Some(sid),
+        provider_name,
+    )
+    .map_err(|error| format!("resolve session request params failed: {error}"))?;
     let payload = serde_json::json!({
         "base": base,
         "effort": effort,
         "thinking_budget": budget,
+        "request": request,
     });
     let bytes = serde_json::to_vec(&payload)
         .map_err(|error| format!("serialize session provider fingerprint failed: {error}"))?;
@@ -1154,6 +1178,48 @@ pub async fn release_idle_session_for_delete(session_id: &str) -> Result<(), Hub
         }
         SessionDeleteRelease::FilesOnly => Ok(()),
     }
+}
+
+/// 强制终止并摘除指定会话在内存中的活跃运行态与租约，用于项目并发快速清空前清除文件锁占用。
+pub async fn force_release_session_for_purge(session_id: &str) {
+    let key = session_id.to_string();
+    let reg = jeikcode_coding::session_runtime_registry::SessionRuntimeRegistry::global();
+    let _ = reg.cancel(&key);
+    if hub().execution_session_id().as_deref() == Some(session_id) {
+        let _ = hub().cancel();
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1200);
+    loop {
+        let reg_busy = reg
+            .handle(&key)
+            .and_then(|_| reg.activity(&key))
+            .is_some_and(|a| a.is_busy());
+        let hub_busy =
+            hub().execution_session_id().as_deref() == Some(session_id) && hub().turn_in_progress();
+        if (!reg_busy && !hub_busy) || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    if hub().execution_session_id().as_deref() == Some(session_id) {
+        if let Ok(binding) = hub().binding() {
+            if binding.session_id == session_id {
+                let _ = hub().fresh_session(&binding).await;
+            } else {
+                let _ = hub().fresh_execution_session().await;
+            }
+        } else {
+            let _ = hub().fresh_execution_session().await;
+        }
+    }
+    if let Some(handle) = reg.handle(&key) {
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(400), handle.shutdown()).await;
+    }
+    let _ = reg.force_remove(&key);
+    let _ = take_session_draft(session_id);
+    let _ = take_session_draft_provider(session_id);
+    let _ = take_session_draft_effort(session_id);
 }
 
 pub async fn change_directory(

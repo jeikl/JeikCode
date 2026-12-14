@@ -89,7 +89,7 @@ export function NoticeCard({
           </svg>
         )}
       </span>
-      <div class="msg-notice-content">
+      <div class="msg-notice-content" dir="auto">
         {highlightText(text, search)}
       </div>
     </div>

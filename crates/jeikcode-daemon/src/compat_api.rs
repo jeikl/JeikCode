@@ -536,6 +536,7 @@ fn list_project_sessions(working_dir: &std::path::Path) -> Vec<(String, SessionS
             working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&entry.working_dir),
             created_at: u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000,
             updated_at: u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0) / 1_000,
+            first_request_at: Some(u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0) / 1_000),
             message_count: entry.message_count,
             file_size: 0,
             approval_mode: Some(
@@ -740,6 +741,7 @@ async fn resolve_image_url(url: String) -> Result<ImageInput, String> {
             skip_tls_verify: false,
             force_tls12: false,
             user_agent: None,
+            ..Default::default()
         };
         let client = jeikcode_capabilities::http_pool::shared_http_client(&spec)?;
         let resp = client
@@ -1013,10 +1015,12 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         images: turn.images,
         approval_mode: Some(ApprovalMode::Auto),
         extra_system_append: turn.system_append,
+        context_references: Vec::new(),
         // On create, native runtime names the session exactly as this key
         // (`user_renamed=true`) so later lookups by `user` stay stable.
         session_title: Some(session_key_raw.clone()),
         is_scheduled: false,
+        session_request_params: Default::default(),
     };
 
     let occupancy = format!("compat-user:{session_key_raw}");
@@ -2113,6 +2117,7 @@ mod tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             });
             drop(tx);
 
@@ -2179,6 +2184,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         });
         drop(tx);
         let body = read_response_json(
@@ -2263,6 +2269,7 @@ mod tests {
             message: None,
             message_id: None,
             explained_by_event_id: None,
+            elapsed_ms: None,
         });
         drop(tx3);
         let body3 = read_response_json(
@@ -2334,6 +2341,7 @@ mod tests {
                 message: None,
                 message_id: None,
                 explained_by_event_id: None,
+                elapsed_ms: None,
             });
             drop(tx);
 

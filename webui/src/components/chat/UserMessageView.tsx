@@ -209,6 +209,7 @@ export const UserMessageView = memo(function UserMessageView({
     <div class={wrapperClass} id={anchorId} data-turn-nav={anchorId || undefined} data-turn-nav-idx={turnNavIdx} data-message-id={msg.id || undefined} data-client-input-id={msg.clientInputId || undefined} ref={searchRef}>
       <div
         class={'user-message-bubble' + (skillTitle ? ' is-markdown' : '')}
+        dir={skillTitle ? undefined : 'auto'}
         onCopy={handleBubbleCopy}
       >
         {images}

@@ -49,3 +49,38 @@ test('user input modal persists multi-step drafts and displays option number + a
   assert.match(card, /action === 'prev_blocked'/);
   assert.match(dock, /<UserInputCard[\s\S]*?key=\{entry\.card\.key\}[\s\S]*?sessionId=\{entry\.card\.sessionId\}/);
 });
+
+test('expired user-input cards retire cleanly without stranding on send-now or stop', () => {
+  const card = readFileSync(join(root, 'src/components/UserInputCard.tsx'), 'utf8');
+  const dock = readFileSync(join(root, 'src/components/NotificationDock.tsx'), 'utf8');
+  const chat = readFileSync(join(root, 'src/components/Chat.tsx'), 'utf8');
+
+  // Card retires via onDone() + clearUserInputDraft() when server marks request expired.
+  assert.match(card, /if \(result\.expired\) throw new UserInputRetiredError\(\)/);
+  assert.match(card, /err instanceof UserInputRetiredError/);
+  assert.match(card, /clearUserInputDraft\(opts\.sessionId, opts\.req\)/);
+
+  // NotificationDock propagates UserInputRetiredError instead of masking it with /live,
+  // and reconciles foreground liveUserInput against GET /chat/pending.
+  assert.match(dock, /if \(err instanceof UserInputRetiredError\) throw err/);
+  assert.match(dock, /stillPendingUserInput\(targetPrompt\.userInput, currentLiveUserInput\.request_id\)/);
+
+  // Send-now clears userInputReq right after stopRunningTurn (keeping continuous turn timer intact).
+  assert.match(
+    chat,
+    /await stopRunningTurn\(currentSid, requestIdRef\.current\);[\s\S]*?finalizePendingToolsOnCanvas\(\);[\s\S]*?setUserInputReq\(null\);/,
+  );
+  // Manual stop also clears userInputReq alongside onPermissionResolved.
+  assert.match(chat, /onPermissionResolved\?\.\(null\);\s*setUserInputReq\(null\);/);
+});
+
+test('both center-stage and dock interactive cards render the session pill badge', () => {
+  const dock = readFileSync(join(root, 'src/components/NotificationDock.tsx'), 'utf8');
+  const userCard = readFileSync(join(root, 'src/components/UserInputCard.tsx'), 'utf8');
+  const permCard = readFileSync(join(root, 'src/components/PermissionCard.tsx'), 'utf8');
+
+  assert.match(dock, /sessionBadge=\{isCenter \? sessionPill : undefined\}/);
+  assert.match(dock, /headerEl\.closest\('\.center-stage-stack'\)/);
+  assert.match(userCard, /class="center-stage-stack"[\s\S]*?\{sessionBadge\}[\s\S]*?\{card\}/);
+  assert.match(permCard, /class="center-stage-stack"[\s\S]*?\{sessionBadge\}[\s\S]*?\{card\}/);
+});

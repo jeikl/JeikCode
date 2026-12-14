@@ -26,6 +26,7 @@ import {
   shouldApplyRestoredSession,
 } from './lib/projectDraftNav';
 import { languageOptions } from './i18n';
+import type { PendingChatSearchJump } from './lib/canvasSearch';
 
 // 设置类弹窗体积小且高频直达，静态导入可彻底消除首次冷启动点击左下角齿轮时的 Suspense 骨架切换闪动。
 import { ThemeDialog, LanguageDialog, ModelConfigDialog } from './components/SettingsDialogs';
@@ -39,6 +40,15 @@ function MobileChatGlyph() {
   return (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M2.5 4.5A2 2 0 0 1 4.5 2.5h7a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-4.5L4 14v-2.5h-.5a2 2 0 0 1-2-2v-5z" />
+    </svg>
+  );
+}
+
+function SettingsGlyph() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
     </svg>
   );
 }
@@ -68,8 +78,12 @@ import {
   getActiveChatSessions,
   getHealth,
   getApprovalModeState,
+  getContextCompactionSettings,
+  getDesktopSettings,
   invalidateApiGetCache,
   invalidateBootstrapCache,
+  invalidateCapabilitiesCache,
+  invalidateConfigCache,
   checkUpdate,
   fetchUpgradeDiffs,
   postSessionSeen,
@@ -222,6 +236,26 @@ export function App() {
           // A reconnect may have missed activity/health while the socket was down.
           // Reconcile once on this edge; never fall back to periodic polling.
           if (reconnect) {
+            invalidateApiGetCache();
+            invalidateBootstrapCache();
+            invalidateConfigCache();
+            invalidateCapabilitiesCache();
+            window.dispatchEvent(new CustomEvent('jeikcode:config-reloaded'));
+            window.dispatchEvent(new CustomEvent('jeikcode:reload-models'));
+            void getDesktopSettings()
+              .then((settings) => {
+                window.dispatchEvent(
+                  new CustomEvent('jeikcode:desktop_settings_changed', { detail: { settings } }),
+                );
+              })
+              .catch(() => {});
+            void getContextCompactionSettings()
+              .then((settings) => {
+                window.dispatchEvent(
+                  new CustomEvent('jeikcode:context_settings_changed', { detail: { settings } }),
+                );
+              })
+              .catch(() => {});
             void getActiveChatSessions()
               .then((ids) => setLiveRunningIds(new Set(ids)))
               .catch(() => {});
@@ -291,7 +325,7 @@ export function App() {
               if (!prev || prev.id !== event.session_id) return prev;
               return {
                 ...prev,
-                ...(event.provider ? { preferred_model: event.provider } : {}),
+                ...(event.provider && !event.request_params_only ? { preferred_model: event.provider } : {}),
                 ...(event.effort
                   ? {
                       reasoning_effort: event.effort.reasoning_effort ?? null,
@@ -307,6 +341,10 @@ export function App() {
         // （本地侧栏删除走 onSessionDeleted；这里补齐异地/其它标签页的路径。）
         if (event.type === 'session_deleted') {
           handleSessionDeleted(event.session_id);
+          return;
+        }
+        if (event.type === 'project_purged') {
+          handleProjectPurged(event.project_hash, event.deleted_session_ids || []);
           return;
         }
         // 运行圈圈 / 完成对勾同源：全局 activity 广播携带内核权威终态。
@@ -361,7 +399,7 @@ export function App() {
   );
   const dismissLiveReview = useRef({
     permission: (_runtimeInstanceId: string, _generation: number, _requestId: number, _callId: string) => {},
-    userInput: () => {},
+    userInput: (_requestId?: number) => {},
   });
   const onLiveReview = useCallback((review: LiveReviewState) => {
     setLiveReview((prev) => {
@@ -380,7 +418,7 @@ export function App() {
   }, []);
   const onBindReviewDismiss = useCallback((fns: {
     permission: (runtimeInstanceId: string, generation: number, requestId: number, callId: string) => void;
-    userInput: () => void;
+    userInput: (requestId?: number) => void;
   }) => {
     dismissLiveReview.current = fns;
   }, []);
@@ -389,6 +427,7 @@ export function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sessionListVersion, setSessionListVersion] = useState(0);
+  const [pendingChatSearch, setPendingChatSearch] = useState<PendingChatSearchJump | null>(null);
   const [liveRunningIds, setLiveRunningIds] = useState<Set<string>>(() => new Set());
   /** First global sync is already covered by bootstrap; later syncs are reconnects. */
   const globalSyncCountRef = useRef(0);
@@ -1374,9 +1413,17 @@ export function App() {
     markSessionSeen(session.id);
   }
 
-  function handleSelectSession(session: SessionMetaWithProject) {
+  function handleSelectSession(
+    session: SessionMetaWithProject,
+    searchJump?: Omit<PendingChatSearchJump, 'seq'>,
+  ) {
     navSeqRef.current++;
     applySessionSelection(session);
+    if (searchJump && searchJump.openCtrlF && searchJump.query.trim()) {
+      setPendingChatSearch({ ...searchJump, seq: Date.now() });
+    } else {
+      setPendingChatSearch(null);
+    }
   }
 
   // 点击系统/桌面通知跳转会话与唤醒窗口
@@ -1433,6 +1480,32 @@ export function App() {
       navSeqRef.current++;
       rememberedSessionRef.current = null;
       forgetRememberedSession();
+      setSessionId(null);
+      setActiveSession(null);
+    }
+  }
+
+  // 清空项目：若当前会话属于被清空项目，立即释放并切回落地新对话。
+  function handleProjectPurged(purgedHash: string, deletedIds: string[]) {
+    const curId = sessionIdRef.current;
+    const removedSet = new Set(deletedIds);
+    for (const id of deletedIds) clearJustCompleted(id);
+    setLiveRunningIds((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of deletedIds) {
+        if (next.delete(id)) changed = true;
+      }
+      return changed ? next : prev;
+    });
+    if (
+      (curId && removedSet.has(curId)) ||
+      (activeSession?.project_hash && activeSession.project_hash === purgedHash)
+    ) {
+      navSeqRef.current++;
+      rememberedSessionRef.current = null;
+      forgetRememberedSession();
+      setPendingChatSearch(null);
       setSessionId(null);
       setActiveSession(null);
     }
@@ -1506,6 +1579,7 @@ export function App() {
         projectHash={projectHash}
         onSessionRenamed={handleSessionRenamed}
         onSessionDeleted={handleSessionDeleted}
+        onProjectPurged={handleProjectPurged}
         onPickSkill={(name) => setSkillInsert({ name, seq: Date.now() })}
         onOpenCwd={() => setShowCwd(true)}
         onSwitchProject={handlePickCwd}
@@ -1986,7 +2060,17 @@ export function App() {
               )}
             </div>
 
-            {/* 更多收纳菜单（桌面宽屏隐藏；缩放窄屏或手机时动态显现并承载收纳项） */}
+            {/* 设置入口常驻语言右侧：桌面和手机都保持一致的右上角位置 */}
+            <button
+              type="button"
+              class="top-nav-btn top-nav-settings-btn"
+              onClick={() => setSettingsSection('system')}
+              title={t('settings.systemSettings')}
+              aria-label={t('settings.systemSettings')}
+            >
+              <SettingsGlyph />
+            </button>
+
             <div class="top-nav-more-wrap" ref={topNavMoreRef}>
               <button
                 type="button"
@@ -2006,7 +2090,7 @@ export function App() {
                 <div class="top-nav-more-menu" role="menu">
                   <button
                     type="button"
-                    class="top-nav-more-item"
+                    class="top-nav-more-item top-nav-more-refresh-item"
                     onClick={() => {
                       setTopNavMoreOpen(false);
                       window.location.reload();
@@ -2126,6 +2210,7 @@ export function App() {
             projects={sidebarProjectsList}
             onSelectSession={handleSelectSession}
             onPermission={setPending}
+            hasPendingPermission={Boolean(pending && (!sessionId || pending.session_id === sessionId))}
             onPermissionResolved={(callId) =>
               setPending((cur: any) =>
                 callId === null ? null : resolvePendingAfterDecision(cur, callId),
@@ -2168,9 +2253,12 @@ export function App() {
             activeMainTabId={activeMainTabId}
             setActiveMainTabId={setActiveMainTabId}
             onOpenModelConfig={() => setSettingsSection('model')}
+            onOpenContextConfig={() => setSettingsSection('context')}
             onOpenModeSettings={() => setSettingsSection('agent_mode')}
             onLiveReview={onLiveReview}
             onBindReviewDismiss={onBindReviewDismiss}
+            pendingChatSearch={pendingChatSearch}
+            onConsumePendingChatSearch={() => setPendingChatSearch(null)}
           />
         </div>
       </div>
@@ -2192,6 +2280,14 @@ export function App() {
       {settingsSection === 'model' && (
         <SystemSettingsDialog
           initialTab="models"
+          projects={sidebarProjectsList}
+          currentCwd={cwd}
+          onClose={() => setSettingsSection(null)}
+        />
+      )}
+      {settingsSection === 'context' && (
+        <SystemSettingsDialog
+          initialTab="context"
           projects={sidebarProjectsList}
           currentCwd={cwd}
           onClose={() => setSettingsSection(null)}
@@ -2278,7 +2374,7 @@ export function App() {
         onDismissChatPermission={() => setPending(null)}
         onDismissLivePermission={(runtimeInstanceId, generation, requestId, callId) =>
           dismissLiveReview.current.permission(runtimeInstanceId, generation, requestId, callId)}
-        onDismissLiveUserInput={() => dismissLiveReview.current.userInput()}
+        onDismissLiveUserInput={(requestId) => dismissLiveReview.current.userInput(requestId)}
         onFocusSession={(id) => {
           if (!id || id === sessionId) return;
           resolveSession(id)

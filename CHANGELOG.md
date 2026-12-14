@@ -21,6 +21,92 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.6.0-beta.1 (2026-12-14)
+
+- **[Sidebar, Session Search & Performance] Slot Locking, Cross-Project Penetrating Search & Accelerated Scanning**:
+  - **Sidebar Slot Locks & Non-Blocking Project Purge**: Added drag-and-drop reordering and slot locking for unpinned projects and sessions (click to lock, double-click to unlock), intra-zone pinned reordering, compact three-dot menu project controls, and non-blocking background project purge with cross-instance sync.
+  - **Cross-Project Penetrating Search & Second-Precision Filters**: Search across all projects (including hidden projects and scheduled sessions) covering titles, user prompts, replies, reasoning, tool names/args/outputs/subtasks, and notices with direct Ctrl+F jump; added status (`all`/`running`/`idle`) and second-precision time range filters (`first_request`/`last_active`).
+  - **Fast Cancellable Search & UI Fixes**: Added automatic cancellation for superseded search requests, fast byte pre-screening and head-only timestamp extraction for noticeably faster history search, fixed narrow desktop composer `TTFT`/`TPS` overlap, and kept failed process cards collapsed under Key Details mode.
+
+- **[Multimodal & Context] Unified Image Compression, Tool Scanning & Hysteresis Budgets**:
+  - **Unified Image Pipeline & 5 Orthogonal Controls**: Replaced turn-based `image_keep_turns` with `image_clean_scope`, `max_single_request_images` (preserving the 24 MiB base64 budget at the default 10-image limit), `max_history_images`, `max_history_image_mb`, and `image_compression_mode` across WebUI, TUI, and daemon; unified proportional image compression and full tool-output image scanning without dropping images during text-only Tier-1 folding.
+  - **Lossless Outbound Hysteresis & Vision Fallback**: Applied outbound-only hysteresis pruning (protecting Turn-1 user images and the latest image with explicit placeholders) plus automatic half-decay retry on media limit errors and per-provider `supports_vision` fallback.
+
+- **[Tools, Updater & Docs] Strict `grep` Error Boundaries & Lazy Release Notes**:
+  - **Strict `grep` & Windows Background Task Alignment**: Made missing `grep` paths and invalid explicit regexes fail closed with clear directory/literal hints, and aligned `WinPID` reporting across Windows background task notices.
+  - **Faster Update Checks & Lazy Historical Notes**: Lazy-loaded older release notes on demand, sped up cold fallback checks, extended `/api/update/*` request timeouts to 30s, added copy buttons to release-notes code blocks, and aligned READMEs and release templates with `jeikcode.top` interactive install commands.
+
+---
+
+- **[侧栏、全局检索与性能] 未置顶槽位锁定、跨项目穿透检索与检索加速**：
+  - **侧栏槽位锁定与非阻塞清理项目**：支持未置顶项目与会话的拖拽重排及槽位锁定（单击锁定、双击解锁）、置顶区内排序、三点菜单收纳项目清理入口，以及非阻塞异步清理项目并跨端实时同步。
+  - **跨项目穿透搜索与秒级时间筛选**：支持跨全部项目（含隐藏项目与定时任务）穿透检索标题与对话全部分区（提问、正文、思考、工具名称/参数/输出/子任务、通知）并直跳主画布 Ctrl+F 高亮定位；默认展开状态（全部/运行中/未运行）与精确到秒的时间范围筛选（初次请求时间/最近活跃时间）。
+  - **检索请求取消与提速优化**：新增过期检索请求自动取消与快速预筛提速（显著降低大历史库检索卡顿），修复窄窗桌面端输入框 `TTFT`/`TPS` 重叠，并在“关键详情”模式下保持报错过程卡默认收起。
+
+- **[多模态与上下文治理] 统一图片压缩、全工具扫描与滞回预算管控**：
+  - **统一图片压缩与 5 项正交配置**：移除旧版基于轮次的 `image_keep_turns`，在 WebUI、TUI 与服务端统一接入 `image_clean_scope`、`max_single_request_images`（默认 10 张上限保持 24 MiB base64 预算）、`max_history_images`、`max_history_image_mb` 与 `image_compression_mode`；复用高质量比例压缩并扫描全部工具返回图片，纯文本折叠不再误清图片。
+  - **无损出站滞回裁剪与视觉降级**：仅在发包前临时副本执行高低水位滞回淘汰（硬保首轮用户图与最新 1 张图并附带防呆占位），支持媒体超限自动半衰重试与 `supports_vision` 视觉能力降级。
+
+- **[工具、更新器与文档] `grep` 严格报错边界与更新日志按需懒加载**：
+  - **收紧 `grep` 边界与对齐后台 `WinPID`**：对缺失路径与显式非法正则统一严格报错并给出目录/字面量提示，对齐 Windows 后台任务的 `WinPID` 展示格式。
+  - **更新检查提速与文档对齐**：历史版本更新公告改为按需懒加载并加速冷启动回退探测，将更新检查超时放宽至 30 秒，为更新弹窗代码块新增语言标签与复制按钮，并将 README 与 GitHub Release 模板统一对齐 `jeikcode.top` 交互式一键安装命令。
+
+## v7.6.0-beta.0 (2026-12-14)
+
+- **[Smart Compaction & Adaptive Context] Precompute Mode, Overhauled Prompts & Window-Scaled Tool Budgets**:
+  - **Smart Pre-Compaction Mode**: Introduced frontend-driven background precompute compaction alongside Legacy compatibility mode, complete with live-reloadable settings (`compact_threshold`, `precompact_lead_tokens` with Auto mode, `precompact_max_threshold`, `fresh_keep_ratio`), 0ms seamless swap at turn boundaries, 95% max-watermark deadlock takeover, giant single-turn step splitting, and automatic injection of the live session TODO board and `<subagents>`/`<background-work>` state upon commit—dramatically cutting wait times in long sessions.
+  - **Overhauled Compaction Prompts & Continuity**: Unified warm and cold compaction onto a structured 3-section overwrite template (`Original User Messages`, `Task Breakdown, Artifacts & Status`, `Notes & User Preferences`) with explicit `<active-edited-reads>` labeling and anchor prompt inheritance, significantly strengthening task continuity, factual accuracy, and rigor after compaction.
+  - **Window-Adaptive Tool Output & Lazy Artifacts**: Removed legacy hardcoded `64 KiB` / `24 KiB` output caps and switched `read` (`500–900` lines / `28–50 KiB`), `artifact://` virtual reads (`250` lines / `24 KiB`), and general L0 tool budgets to scale continuously around the `256K` context anchor; moved `ArtifactMiddleware` to lazy disk spilling, cleaned stale tool images and `<system-reminder>`s outside the latest 3 turns, and closed the automatic artifact eviction loop so context space is utilized far more efficiently.
+  - **Session-Local Request Params & Recovery**: Separated per-session request overrides (`<id>.request.json`) from global model configs (supporting live context-window and thinking-history switching with cold-start restore and cross-device sync), enabled forking archived sessions (#136), preserved completed-round token occupancy across cancelled turns, and fixed post-compaction display inversion and cross-device stream/steer sync.
+
+- **[Collaboration, WebUI & Live Metrics] Cross-Workspace `&` References, In-Chat Commit Diffs & Client-Perceived TPS**:
+  - **Cross-Workspace `&project` / `&project/session` Referencing (#132)**: Type `&` in the composer to inline-complete and attach up to 8 deduplicated projects or historical sessions (64 KiB aggregate budget, persisted across drafts, queues, reloads, and steering) as untrusted read-only context without switching your active workspace or permissions.
+  - **In-Chat Multi-File Commit Diff Viewer (#129)**: Click any Git commit hash mentioned in chat to open a split-pane diff viewer covering root commits, first-parent merge comparisons, renames, and literal pathspecs.
+  - **Live Performance Metrics & Stream Recovery**: Added live TTFT and client-perceived TPS metrics (with consistency-gated fusion, tool-noise filtering, and short-window spike guards), automatic WebSocket stream recovery after sleep/disconnect, cross-device turn clock alignment, and server-clock pausing during interactive waits and background review terminals.
+  - **UI, Onboarding & Interaction Fixes**: Added a dual-arc context usage ring with a compaction settings shortcut and inline custom context input, draggable prompt/approval cards with redesigned notification badges, content-level BiDi and Arabic typography support, automatic CLI `PATH` detection and guided installation in onboarding (with simplified native language labels), chronological key-details process ordering, unwrapped system notices/dividers, short tool name protection, explicit `null` vs. omitted `PATCH` field handling (#124), and resolved the user-input modal deadlock on **Send Now** (#136) by immediately clearing cancelled dialogs, broadcasting `ReviewResolved` across tabs and the notification dock, and cleanly retiring expired prompts while preserving continuous turn timing.
+
+- **[Tools, Kernel & Prompts] Priority Wave Gating, Anti-Blind-Scan Search & Subagent Default Disable**:
+  - **Priority Wave Scheduling & Gating**: Added per-call `priority` wave ordering and opt-in `require_prior_success` gating (driven by structured shell exit status) across `run_command`, `write`, `edit`, and `todo_write`, emitting lifecycle events for wave-gated skipped calls and converging tool lifecycle states to unblock read-only batches.
+  - **Anti-Blind-Scan & Search Completeness**: Unified `ScanCompleteness` (`Complete`, `TimedOut`, `WalkCap`, `Cancelled`, `MaxResultsCap`) across `grep` and `glob` so partial scans never claim absence; added parallel traversal with millisecond cooperative cancellation, binary extension skipping, `< 1ms` three-tier zero-match directory disclosure, and uncapped zero-leak sensitive path counting (completely removing the `include_sensitive` bypass); fixed `BashTool` `BASH_ENV` recursion and login hangs.
+  - **Subagents Disabled by Default & Streamlined Prompts**: Disabled the experimental subagent (`task`) tool by default pending further stabilization (retaining `JEIKCODE_SUBAGENT=1` for opt-in testing), removed subagent guidance from baseline system prompts, and lifted the legacy hardcoded concurrency cap; shipped `Toolcall Batch` as a built-in user prompt asset; consolidated `System Rules`, `Command Execution`, and `Explore Strategy`; and refined skipped-question messaging to read as deliberate user decisions.
+
+- **[Security, Providers & Protocols] Network Policies, SSRF Defense & Model Capability Recommendations**:
+  - **Network Security & Hardening**: Added shared `[security.network]` access policies, SSRF enforcement, authenticated APIs, and System Settings UI preserving unsaved edits (#128, #135); blocked custom `base_url` key exfiltration and metadata SSRF in upstream model discovery (#127); restricted desktop external URI schemes, pinned navigation origins (#126), and preferred active `WebuiOrigin` tokens on shutdown (#125).
+  - **Model Capability Recommendations & Protocol Fixes**: Refreshing model catalogs now cross-votes against a local `models.dev` index to recommend context window, max output, vision, and reasoning levels without overwriting user edits; routed same-model reasoning effort changes through runtime model switching; unified stream retry classification and transient error handling; and separated OpenAI Responses metadata from body text to eliminate duplicate replay and empty encrypted reasoning.
+
+- **[Desktop, Windows & Distribution] Static CRT, Unified R2 Mirror & 11-Locale Docs**:
+  - **Zero-Dependency Windows Experience**: Statically linked the MSVC CRT on Windows to eliminate `vcruntime140.dll` errors; preserved native Windows paths in shell tools (#133); opened directories directly in Explorer (#131); suppressed console flashes in `terminal_session` (#123) and logon CMD popups in managed host services; skipped the setup wizard in managed services; and restored elevated Windows autostart with clear apply-failure reporting (#130).
+  - **Unified `jeikcode.top` Mirror & Platform-Aware Installers**: Converged installers, CLI, daemon, and updater onto the `jeikcode.top` Cloudflare R2 mirror (`JEIKCODE_MIRROR`) with lightweight release queries and automated R2 sync; upgraded `install.sh` and `install.ps1` with guided Desktop/TUI selection, non-interactive `-y`/`-n` flags, and UTF-8 encoding.
+  - **11-Locale Docs Site & Refreshed Guides**: Replaced legacy `site/` and expanded `docs-site` to all 11 WebUI locales with 3-tier installation commands, an AI install prompt, and dark appearance, while refreshing repository and `teaches` guides.
+
+---
+
+- **[智能预压缩与上下文治理] 无感预压缩、提示词全面升级与工具预算自适应**：
+  - **新增智能预压缩模式（Precompute）**：与原生兼容模式（Legacy）双轨并行，支持前端实时热调节压缩策略、触发水位、提前量（含 Auto 自适应模式）与接管超时；支持后台异步预计算、回合边界 0ms 零闪烁替换、95% 最大水位防死锁接管、巨型单轮安全切分，并在压缩提交时自动注入实时 TODO 看板与子代理/后台任务状态，大幅消除长对话等待卡顿。
+  - **全面重构压缩提示词**：统一热态与冷态压缩为三段式覆盖模板（原始用户消息、任务拆解与产物状态、偏好与注意事项），自动标注活跃编辑/读取文件并继承锚点提示词，显著加强压缩后长任务的上下文连续性、事实准确度与执行严谨性。
+  - **根据上下文自动缩放工具输出与懒落盘**：移除旧版 `64 KiB` / `24 KiB` 硬编码上限，将 `read`（`500–900` 行 / `28–50 KiB`）、`artifact://` 虚拟读取（`250` 行 / `24 KiB`）及通用 L0 工具预算改为围绕 `256K` 锚点按模型上下文窗口连续缩放；`ArtifactMiddleware` 改为按需懒落盘，自动清理热 3 轮外的旧图片与过时提醒并完善产物自动回收闭环，让有限的上下文空间利用得更合理充分。
+  - **会话级独立请求参数与恢复加固**：将会话局部请求参数（`<id>.request.json`）与全局模型配置分离，支持独立热切换上下文窗口与思考历史并支持冷启动恢复与跨设备同步；支持已归档会话直接分叉（#136），在取消回合后保留已完成轮次的 Token 占用，并修复压缩后展示顺序倒置及跨设备流式/转向同步问题。
+
+- **[跨工作区协作与 WebUI 体验] `&` 跨项目引用、对话内提交 Diff 与实时性能指标**：
+  - **跨工作区 `&project` / `&project/session` 上下文引用（#132）**：在输入框输入 `&` 即可行内补全并引入最多 8 个其他项目或历史会话（64 KiB 统一预算，支持草稿、排队、转向与刷新保留），以只读方式安全注入参考上下文，绝不切换当前工作区或工具权限。
+  - **对话内直接查看多文件提交 Diff（#129）**：点击对话中出现的 Git 提交哈希即可打开左右分栏的多文件 Diff 视图，完整兼容根提交、Merge 首父提交对比、文件重命名及特殊路径。
+  - **实时模型性能观测与断线恢复**：新增客户端感知的实时 TTFT 与 TPS 性能指标（含一致性门控融合，剔除工具调用噪声与短窗毛刺）、WebSocket 休眠/断线后自动流式恢复、跨设备回合计时对齐，以及等待用户交互和后台终端审查期间的服务端暂停计时。
+  - **界面、引导与交互修复**：新增双弧上下文用量环（附压缩设置快捷入口）与内联自定义上下文输入、可拖拽提问/审批卡片与全新通知会话徽章、内容级双向文本（BiDi）与阿拉伯语排版支持；配置向导新增系统 `PATH` 检测并自动引导安装 CLI（同步简化原生语言选项）；修复“关键详情”模式时序错乱、系统通知误被折叠、短工具名截断、`PATCH` 显式 `null` 与省略字段区分（#124），以及在开启提问弹窗期间点击「立即发送」排队消息导致的弹窗残留死锁问题（#136，中止旧回合时立即清理并跨标签页与通知坞实时同步撤卡，过期请求自动退场且完整保留连续回合计时语义）。
+
+- **[工具调度、反盲扫与内置提示词] 优先级波次门控、搜索完整性统一与子代理默认禁用**：
+  - **工具调用优先级波次调度与门控**：为 `run_command`、`write`、`edit`、`todo_write` 等工具新增 `priority` 波次排序与按需开启的 `require_prior_success` 门控（基于结构化退出码阻断后续波次），为被跳过的调用发送生命周期事件，并收敛工具状态以解除只读批次阻塞。
+  - **反盲扫与搜索完整性统一**：在 `grep` 与 `glob` 中统一扫描完整性标记（区分完整扫描与超时、条目上限、取消、结果截断，杜绝不完整 0 命中误报“不存在”）；支持并行目录遍历与毫秒级协作取消、跳过二进制文件、`< 1ms` 零命中三档克制目录引导，并将敏感路径改为零泄露原子计数（彻底移除 `include_sensitive` 绕过参数）；修复 `BashTool` `BASH_ENV` 递归与登录环境卡死。
+  - **默认禁用实验性子代理与提示词精简**：新版默认禁用实验性子代理工具（待后续稳定后再行开放，当前保留 `JEIKCODE_SUBAGENT=1` 用于测试开启），从基线系统提示词中移除子代理引导并解除遗留硬编码并发上限；将 `Toolcall Batch` 作为内置用户提示词资产下发；精简收口 `System Rules`、`Command Execution` 与 `Explore Strategy` 提示词，并优化跳过提问的语义表达。
+
+- **[安全策略与模型接入] 网络访问控制、SSRF 防护与模型能力自动推荐**：
+  - **网络安全策略与桌面端加固**：新增共享 `[security.network]` 网络访问策略、SSRF 防护、鉴权 API 与系统设置界面（保留未保存编辑，#128, #135）；拦截上游模型拉取时的自定义 `base_url` 密钥外泄与元数据 SSRF（#127）；限制桌面端外链 URI 协议与导航源（#126），并在关闭时优先使用活跃 `WebuiOrigin` 令牌（#125）。
+  - **模型能力自动推荐与协议修复**：刷新模型列表时基于本地 `models.dev` 索引跨厂商投票推荐上下文窗口、最大输出、视觉与推理档位（不覆盖用户手动修改）；将同模型推理等级切换纳入运行时热切换；统一流式重试分类与瞬态错误处理；分离 OpenAI Responses 消息元数据与正文，消除重复回放与空加密推理块。
+
+- **[桌面端、Windows 与安装分发] 零依赖 Windows 构建、统一 R2 镜像与 11 语言文档**：
+  - **Windows 开箱即用与稳定性**：静态链接 MSVC CRT，彻底消除缺失 `vcruntime140.dll` 的运行库依赖；为 Shell 工具保留 Windows 原生路径（#133）；支持在 Explorer 中直接打开目录（#131）；消除 `terminal_session` 控制台与托管主机服务登录黑框闪烁（#123）；在托管服务中跳过安装向导；修复提权模式下的 Windows 开机自启并暴露失败原因（#130）。
+  - **统一 `jeikcode.top` 镜像源与平台感知安装器**：将安装脚本、CLI、守护进程与更新器统一收敛至 `jeikcode.top` Cloudflare R2 镜像源（支持 `JEIKCODE_MIRROR`），新增轻量版本查询与自动 R2 同步任务；升级 `install.sh` 与 `install.ps1` 提供平台感知的桌面端/TUI 引导安装、`-y`/`-n` 非交互参数及 UTF-8 输出编码。
+  - **全语种文档站与配置指南同步**：移除旧版 `site/`，将 `docs-site` 扩展至全部 11 种 WebUI 语言并提供三档安装命令、AI 安装提示词与深色外观，同步刷新仓库文档与 `teaches` 用户指南。
+
 ## v7.5.6 (2026-12-06)
 
 **v7.5.6 consolidates the entire v7.5.6-beta.1 through v7.5.6-beta.9 release line on top of v7.5.5. It introduces zero-config Remote Access HTTPS/TLS lifecycle management and lossless cross-protocol reasoning passthrough; upgrades WebUI Work Process Display Modes, multi-image attachments (#122), keyboard-driven user input cards, and visual MCP, Skills, Prompts, and Terminal Check settings; hardens multi-session isolation, overflow recovery, and workspace-strict parallel code intelligence; and unifies effective-user home discovery across CLI, daemon, desktop, and system services.**

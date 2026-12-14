@@ -51,7 +51,37 @@ long_running_keywords = ["cargo", "npm", "pnpm", "mvn", "gradle", "docker", "mak
 
 ---
 
-## 4. Dedicated Configuration Guides
+## 4. Network Security Policy (`[security.network]`)
+
+For user and administrator control over outbound SSRF and intranet access, configure `[security.network]` in `config.toml` or via **System Settings**:
+
+```toml
+[security.network.web_fetch]
+mode = "strict"           # "strict" (default) | "local" | "custom"
+allow_loopback = false
+allow_private = false
+allow_link_local = false
+allow_cgnat = false
+
+[security.network.upstream_models]
+mode = "local"            # "local" (default, supports Ollama/vLLM) | "strict" | "custom"
+allow_loopback = true
+allow_private = true
+allow_link_local = false
+allow_cgnat = true
+```
+
+| Mode | Loopback | Private (RFC1918 / ULA) | Link-Local | Non-metadata CGNAT | Cloud Metadata |
+| --- | --- | --- | --- | --- | --- |
+| `strict` | Blocked | Blocked | Blocked | Blocked | Always Blocked |
+| `local` | Allowed | Allowed | Blocked | Allowed | Always Blocked |
+| `custom` | Per-flag | Per-flag | Per-flag | Per-flag | Always Blocked |
+
+> Cloud metadata endpoints (`169.254.169.254`, `169.254.170.2`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`, `metadata.goog`, `instance-data`), credential isolation, DNS pinning, and redirect controls remain enforced regardless of mode.
+
+---
+
+## 5. Dedicated Configuration Guides
 
 JeikCode modularizes specific capabilities into dedicated documentation pages:
 

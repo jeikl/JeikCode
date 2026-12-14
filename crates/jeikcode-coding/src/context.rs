@@ -408,6 +408,7 @@ mod tests {
         let convo = Conversation {
             messages: msgs.clone(),
             cache_epoch: 0,
+            compaction_baseline_tokens: None,
         };
         let expected_wire_non_sys = convo
             .model_history()
