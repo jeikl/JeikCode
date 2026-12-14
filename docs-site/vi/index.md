@@ -4,7 +4,7 @@ layout: home
 hero:
   name: JeikCode
   text: Agent này thuộc về bạn.
-  tagline: JeikCode là một coding agent tối giản, tối ưu triệt để cho cache và tự do tùy biến, được xây dựng bằng Rust. CodeExplore đọc mã nguồn thực, bộ nhớ đệm ổn định bảo vệ tốc độ token đầu tiên và chi phí, còn mọi prompt, công cụ, máy chủ MCP, Skill và tương tác đều do bạn làm chủ.
+  tagline: JeikCode là một AI agent đa nền tảng tối giản, tối ưu cache, tự do tùy biến và chi phí thấp, được xây dựng bằng Rust. Chỉ cần lượng bộ nhớ cực nhỏ để vận hành—thậm chí chạy được trên router chỉ có 512MB RAM—kèm đồ thị mã nguồn mạnh mẽ và khả năng gọi công cụ song song cao. JeikCode có thể giúp bạn hoàn tất mọi cấu hình bên ngoài, đồng thời cho phép tùy chỉnh từng câu prompt và từng chiến lược nén ngữ cảnh để trao quyền tự do phù hợp nhất cho bạn.
   image:
     src: /logo.svg
     alt: JeikCode

@@ -3,6 +3,8 @@ import { h } from 'vue'
 import type { EnhanceAppContext } from 'vitepress'
 import './custom.css'
 import HeroLogo from './HeroLogo.vue'
+import HeroVersionBar from './HeroVersionBar.vue'
+import HeroTagline from './HeroTagline.vue'
 import HeroActions from './HeroActions.vue'
 import HomeSections from './HomeSections.vue'
 import ProductFigure from './ProductFigure.vue'
@@ -13,6 +15,8 @@ export default {
   extends: DefaultTheme,
   Layout() {
     return h(DefaultTheme.Layout, null, {
+      'home-hero-info-before': () => h(HeroVersionBar),
+      'home-hero-info-after': () => h(HeroTagline),
       'home-hero-image': () => h(HeroLogo),
       'home-hero-actions-after': () => h(HeroActions),
       'home-features-after': () => h(HomeSections),

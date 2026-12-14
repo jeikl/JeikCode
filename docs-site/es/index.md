@@ -4,7 +4,7 @@ layout: home
 hero:
   name: JeikCode
   text: Este agente te pertenece.
-  tagline: JeikCode es un agente de programación minimalista, obsesionado con la caché y de alta libertad, construido en Rust. CodeExplore lee código real, cachés estables protegen la velocidad del primer token y el costo, y cada prompt, herramienta, servidor MCP, Skill e interacción permanece bajo tu control.
+  tagline: JeikCode es un agente de IA multiplataforma minimalista, de alto caché, bajo costo y gran libertad, construido en Rust. Funciona con un consumo mínimo de memoria —incluso en un router con solo 512MB de RAM— e incluye un potente grafo de código y ejecución de herramientas altamente concurrente. JeikCode puede encargarse de toda tu configuración externa y te permite personalizar cada prompt y cada estrategia de compactación para darte la libertad ideal.
   image:
     src: /logo.svg
     alt: JeikCode

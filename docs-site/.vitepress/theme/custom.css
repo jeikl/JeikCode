@@ -163,7 +163,7 @@ button {
   -webkit-backdrop-filter: blur(16px);
 }
 
-.VPNavBar .container {
+.VPNavBar > .wrapper > .container {
   height: var(--vp-nav-height);
 }
 
@@ -284,34 +284,38 @@ button {
   isolation: isolate;
   display: flex;
   align-items: center;
-  min-height: min(820px, calc(100svh - var(--vp-nav-height)));
+  min-height: auto;
   margin-top: calc(var(--vp-nav-height) * -1);
-  padding: calc(var(--vp-nav-height) + 56px) 32px 72px;
+  padding: calc(var(--vp-nav-height) + 44px) 32px 64px;
 }
 
 .VPHero .container {
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
-  gap: 64px;
+  grid-template-columns: 1fr;
+  gap: 44px;
   align-items: center;
   width: 100%;
-  max-width: 1200px;
-  text-align: left;
+  max-width: 1120px;
+  margin-inline: auto;
+  text-align: center;
 }
 
-.VPHero .main {
+.VPHero .main,
+.VPHero.has-image .container .main {
   order: 1;
-  width: auto;
-  max-width: none;
-  text-align: left;
+  width: 100%;
+  max-width: min(960px, 100%);
+  margin-inline: auto;
+  text-align: center;
 }
 
 .VPHero .heading {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  align-items: center;
+  gap: 10px;
 }
 
 .VPHero .name,
@@ -323,43 +327,50 @@ button {
 }
 
 .VPHero .name {
-  background: none;
-  -webkit-background-clip: border-box;
-  background-clip: border-box;
-  -webkit-text-fill-color: currentColor;
-  color: var(--vp-c-brand-1);
-  font-family: var(--vp-font-family-mono);
-  font-size: 14px;
-  font-weight: 500;
-  letter-spacing: 0.02em;
-  line-height: 20px;
+  background: linear-gradient(135deg, #eef0f5 30%, #7dd3fc 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  font-family: var(--vp-font-family-base);
+  font-size: 38px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
 }
 
 .VPHero .text {
-  max-width: 680px;
+  max-width: 780px;
   color: var(--vp-c-text-1);
-  font-size: clamp(42px, 5.7vw, 76px);
-  font-weight: 500;
-  letter-spacing: -0.04em;
-  line-height: 1.04;
+  font-size: clamp(28px, 3.6vw, 48px);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.16;
 }
 
 .VPHero .tagline {
-  max-width: 600px;
-  margin: 24px 0 0;
+  max-width: 640px;
+  margin: 16px auto 0;
   padding: 0;
   color: var(--vp-c-text-2);
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 400;
   letter-spacing: 0;
-  line-height: 1.8;
+  line-height: 1.75;
+}
+
+.VPHero .main .tagline:not(.hero-tagline-enhanced) {
+  display: none;
+}
+
+.VPHero .main .tagline.hero-tagline-enhanced {
+  max-width: min(880px, 100%);
 }
 
 .VPHero .actions {
   gap: 12px;
-  justify-content: flex-start;
+  justify-content: center;
   margin: 0;
-  padding-top: 32px;
+  padding-top: 24px;
 }
 
 .VPHero .action {
@@ -712,35 +723,31 @@ button {
 
 @media (max-width: 959px) {
   .VPHero {
-    min-height: auto;
-    padding: calc(var(--vp-nav-height) + 48px) 24px 56px;
+    padding: calc(var(--vp-nav-height) + 28px) 20px 44px;
   }
 
   .VPHero .container {
-    grid-template-columns: 1fr;
-    gap: 40px;
+    gap: 32px;
   }
 
-  .VPHero .main {
-    max-width: 720px;
-  }
-
-  .VPHero .image {
-    max-width: 720px;
-    margin-inline: auto;
+  .VPHero .name {
+    font-size: 32px;
   }
 
   .VPHero .text {
-    font-size: clamp(40px, 7vw, 56px);
+    font-size: clamp(24px, 5.4vw, 34px);
+    line-height: 1.22;
   }
 
   .VPHero .tagline {
-    font-size: 17px;
+    margin: 14px auto 0;
+    font-size: 15px;
+    line-height: 1.7;
   }
 }
 
 @media (max-width: 767px) {
-  .VPNavBar .container {
+  .VPNavBar > .wrapper > .container {
     padding-inline: 16px;
   }
 
@@ -755,27 +762,32 @@ button {
   }
 
   .VPHero {
-    padding: calc(var(--vp-nav-height) + 32px) 16px 48px;
+    padding: calc(var(--vp-nav-height) + 20px) 16px 36px;
   }
 
   .VPHero .container {
-    gap: 32px;
+    gap: 24px;
+  }
+
+  .VPHero .name {
+    font-size: 28px;
   }
 
   .VPHero .text {
-    font-size: 40px;
-    line-height: 1.08;
+    font-size: clamp(21px, 5.8vw, 27px);
+    line-height: 1.26;
   }
 
   .VPHero .tagline {
-    margin-top: 16px;
-    font-size: 16px;
+    margin-top: 10px;
+    font-size: 14px;
     line-height: 1.65;
   }
 
   .VPHero .actions {
-    gap: 8px;
-    padding-top: 24px;
+    justify-content: center;
+    gap: 10px;
+    padding-top: 18px;
   }
 
   .VPButton {
@@ -831,8 +843,7 @@ button {
 }
 
 [dir="rtl"] .install-menu {
-  right: 0;
-  left: auto;
+  text-align: right;
 }
 
 [dir="rtl"] .compare-column + .compare-column {

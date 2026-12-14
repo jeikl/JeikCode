@@ -122,12 +122,13 @@ onBeforeUnmount(() => {
   z-index: 5;
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 12px;
-  margin-top: 32px;
+  margin-top: 26px;
 }
 
 .install-wrap {
-  position: relative;
+  position: static;
 }
 
 .install-trigger,
@@ -164,9 +165,11 @@ onBeforeUnmount(() => {
 }
 
 .install-chevron {
-  font-size: 16px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
   line-height: 1;
-  transform: translateY(-1px);
+  transform: translateY(-2px);
   transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -189,7 +192,8 @@ onBeforeUnmount(() => {
 .install-menu {
   position: absolute;
   top: calc(100% + 12px);
-  left: 0;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 20;
   width: min(680px, calc(100vw - 32px));
   padding: 8px;
@@ -197,6 +201,7 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   background: var(--preview-surface);
   box-shadow: var(--preview-shadow);
+  text-align: left;
 }
 
 .install-option {
@@ -337,9 +342,16 @@ onBeforeUnmount(() => {
   color: var(--vp-c-brand-1);
 }
 
+@media (max-width: 959px) {
+  .hero-actions {
+    justify-content: center;
+    margin-top: 22px;
+  }
+}
+
 @media (max-width: 640px) {
   .hero-actions {
-    margin-top: 24px;
+    margin-top: 20px;
   }
 
   .install-trigger,
@@ -349,7 +361,13 @@ onBeforeUnmount(() => {
     font-size: 14px;
   }
 
+  .install-wrap {
+    position: static;
+  }
+
   .install-menu {
+    left: 50%;
+    transform: translateX(-50%);
     width: calc(100vw - 32px);
   }
 

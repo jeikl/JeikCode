@@ -13,39 +13,6 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 <template>
   <div class="home-sections">
     <section id="highlights" class="home-section highlights-section">
-      <div class="highlight-index" :aria-label="m.highlightIndexAria">
-        <a href="#highlight-cross-platform">
-          <span>01</span>
-          <strong>{{ m.navCrossPlatform }}</strong>
-          <small>runtime</small>
-        </a>
-        <a href="#highlight-minimal">
-          <span>02</span>
-          <strong>{{ m.navMinimal }}</strong>
-          <small>focus</small>
-        </a>
-        <a href="#highlight-cache">
-          <span>03</span>
-          <strong>{{ m.navCache }}</strong>
-          <small>latency</small>
-        </a>
-        <a href="#highlight-speed">
-          <span>04</span>
-          <strong>{{ m.navSpeed }}</strong>
-          <small>CodeExplore</small>
-        </a>
-        <a href="#highlight-control">
-          <span>05</span>
-          <strong>{{ m.navControl }}</strong>
-          <small>customize</small>
-        </a>
-        <a href="#highlight-interaction">
-          <span>06</span>
-          <strong>{{ m.navInteraction }}</strong>
-          <small>keyboard</small>
-        </a>
-      </div>
-
       <div class="highlight-list">
         <article id="highlight-cross-platform" class="highlight-row">
           <div class="highlight-copy">
@@ -207,47 +174,6 @@ const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
   font-family: var(--vp-font-family-mono);
   font-size: 12px;
   letter-spacing: 0.02em;
-}
-
-.highlight-index {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px 28px;
-  padding: 24px 0;
-  border-top: 1px solid var(--home-border);
-  border-bottom: 1px solid var(--home-border);
-}
-
-.highlight-index a {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
-  color: var(--vp-c-text-2);
-  text-decoration: none;
-  transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.highlight-index a:hover {
-  color: var(--vp-c-text-1);
-}
-
-.highlight-index a > span {
-  color: var(--vp-c-brand-1);
-  font-family: var(--vp-font-family-mono);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-
-.highlight-index strong {
-  color: inherit;
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.highlight-index small {
-  color: var(--vp-c-text-3);
-  font-family: var(--vp-font-family-mono);
-  font-size: 10px;
 }
 
 .highlight-list {
@@ -752,15 +678,6 @@ kbd {
     padding-top: 24px;
   }
 
-  .highlight-index {
-    gap: 10px 24px;
-    padding: 16px 0;
-  }
-
-  .highlight-index small {
-    display: none;
-  }
-
   .highlight-row,
   .highlight-row:nth-child(even) {
     grid-template-columns: 1fr;
@@ -836,10 +753,6 @@ kbd {
     right: 16px;
   }
 
-  .highlight-index {
-    gap: 10px 20px;
-    padding-top: 12px;
-  }
 
   .visual-window,
   .compare-panel,
