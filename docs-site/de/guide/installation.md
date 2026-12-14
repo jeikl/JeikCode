@@ -61,6 +61,20 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
+### 4. Nicht-interaktive Installation (für Agent / CI)
+
+```bash
+# Linux / macOS / OpenWrt: -y übernimmt Plattformstandard, -n installiert nur TUI
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y installiert Desktop, -n installiert nur TUI
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ## Desktop manuell installieren
 
 Wenn Sie das grafische Installationspaket für **Windows, macOS oder Linux** manuell herunterladen möchten, finden Sie es unter GitHub Releases:

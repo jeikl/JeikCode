@@ -61,6 +61,20 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
+### 4. 非対話インストール（Agent / CI 向け）
+
+```bash
+# Linux / macOS / OpenWrt: -y でプラットフォーム既定、-n で TUI のみインストール
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y でデスクトップ版、-n で TUI のみインストール
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ## デスクトップを手動インストール
 
 **Windows、macOS、Linux** 向けのインストーラーを手動でダウンロードしてインストールする場合は、GitHub Releases から取得してください：

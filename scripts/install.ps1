@@ -1,6 +1,8 @@
 ﻿# JeikCode installer for Windows — PowerShell
 #
-#   irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+#   irm https://jeikcode.top/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y   # non-interactive (Desktop)
+#   & ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n   # non-interactive (TUI only)
 #
 # Env overrides:
 #   $env:JEIKCODE_VERSION              release tag (default: latest release asset latest.json)
@@ -9,9 +11,25 @@
 #                                      (GitHub proxy prefix, {url} template, or Releases root mirror)
 #   $env:JEIKCODE_INSTALL_MODE         auto (default) | tui | cli | desktop | both
 #   $env:JEIKCODE_INSTALL_DESKTOP      1/0 boolean override when JEIKCODE_INSTALL_MODE is unset
+#   $env:JEIKCODE_NONINTERACTIVE       1 = never prompt (accept non-interactive default)
 #   $env:JEIKCODE_NO_PATH_UPDATE=1     do not persist PATH changes (CI/portable installs)
 
+param(
+    [Alias("Yes")][switch]$y,
+    [Alias("No")][switch]$n,
+    [switch]$Tui,
+    [switch]$Cli,
+    [switch]$Desktop,
+    [switch]$Both,
+    [Alias("h")][switch]$Help
+)
+
 $ErrorActionPreference = "Stop"
+
+if ($Help) {
+    Write-Host "Usage: install.ps1 [-y|-Yes] [-n|-No|-Tui|-Cli] [-Desktop] [-Both] [-Help]"
+    exit 0
+}
 
 try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -103,8 +121,16 @@ switch ("windows-$arch") {
 # <<< platforms:desktop
 
 # --- decide install mode (Desktop vs TUI) ---
+$NonInteractiveFlag = $false
+if ($y -or $n -or $Tui -or $Cli -or $Desktop -or $Both) {
+    $NonInteractiveFlag = $true
+} elseif ($env:JEIKCODE_NONINTERACTIVE -and ($env:JEIKCODE_NONINTERACTIVE.Trim().ToLowerInvariant() -in @("1", "true", "yes", "y"))) {
+    $NonInteractiveFlag = $true
+}
+
 function Test-IsInteractive {
     if ($null -ne $env:JEIKCODE_TEST_PROMPT_ANSWER) { return $true }
+    if ($NonInteractiveFlag) { return $false }
     if ($env:CI) { return $false }
     if (-not [Environment]::UserInteractive) { return $false }
     try {
@@ -119,7 +145,17 @@ $InstallTui = $true
 $InstallDesktop = $false
 $DesktopExplicit = $false
 
-$RawMode = if ($env:JEIKCODE_INSTALL_MODE) { $env:JEIKCODE_INSTALL_MODE.Trim().ToLowerInvariant() } else { "" }
+$RawMode = if ($n -or $Tui -or $Cli) {
+    "tui"
+} elseif ($Desktop) {
+    "desktop"
+} elseif ($Both) {
+    "both"
+} elseif ($env:JEIKCODE_INSTALL_MODE) {
+    $env:JEIKCODE_INSTALL_MODE.Trim().ToLowerInvariant()
+} else {
+    ""
+}
 $RawDesktopFlag = if ($env:JEIKCODE_INSTALL_DESKTOP) { $env:JEIKCODE_INSTALL_DESKTOP.Trim().ToLowerInvariant() } else { "" }
 
 switch ($RawMode) {
@@ -177,8 +213,13 @@ switch ($RawMode) {
                 $InstallDesktop = $true
             }
         } else {
-            $InstallTui = $true
-            $InstallDesktop = $false
+            if ($y -and $HasDesktopPackage) {
+                $InstallTui = $false
+                $InstallDesktop = $true
+            } else {
+                $InstallTui = $true
+                $InstallDesktop = $false
+            }
         }
     }
     default {

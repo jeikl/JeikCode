@@ -1,9 +1,19 @@
 #!/bin/sh
 # JeikCode installer — curl | sh
 #
-#   curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+#   curl -fsSL https://jeikcode.top/install.sh | sh
+#   curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y   # non-interactive (platform default)
+#   curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n   # non-interactive (TUI only)
+#
+# Flags:
+#   -y, --yes                    non-interactive; accept platform default without prompting
+#   -n, --no, --tui, --cli       non-interactive; install TUI/CLI only (skip desktop)
+#   --desktop                    non-interactive; install desktop only
+#   --both                       non-interactive; install both TUI and desktop
+#   -h, --help                   show usage and exit
 #
 # Env overrides:
+#   JEIKCODE_NONINTERACTIVE=1    never prompt (use platform default or JEIKCODE_INSTALL_MODE)
 #   JEIKCODE_VERSION             release tag to install (default: latest release asset latest.json)
 #   JEIKCODE_PREFIX              CLI/TUI install dir (default: /usr/local/bin if writable, else ~/.local/bin)
 #   JEIKCODE_MIRROR              unified mirror for manifests, CLI/TUI binaries, and desktop installers.
@@ -23,6 +33,49 @@
 # also update scripts/uninstall.sh AND
 # crates/jeikcode-cli/src/uninstall/paths.rs.
 set -eu
+
+NONINTERACTIVE_YES=0
+NONINTERACTIVE_FLAG="${JEIKCODE_NONINTERACTIVE:-${NONINTERACTIVE:-}}"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -y|--yes)
+            NONINTERACTIVE_YES=1
+            NONINTERACTIVE_FLAG=1
+            ;;
+        -n|--no|--tui|--cli)
+            JEIKCODE_INSTALL_MODE=tui
+            NONINTERACTIVE_FLAG=1
+            ;;
+        --desktop)
+            JEIKCODE_INSTALL_MODE=desktop
+            NONINTERACTIVE_FLAG=1
+            ;;
+        --both)
+            JEIKCODE_INSTALL_MODE=both
+            NONINTERACTIVE_FLAG=1
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: install.sh [OPTIONS]
+  -y, --yes                 Non-interactive; accept platform default (Desktop on macOS/Windows, TUI on Linux/OpenWrt)
+  -n, --no, --tui, --cli    Non-interactive; install TUI/CLI only
+  --desktop                 Non-interactive; install Desktop only
+  --both                    Non-interactive; install both TUI and Desktop
+  -h, --help                Show this help and exit
+EOF
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "Error: unknown option '$1' (use --help for usage)." >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
 
 OFFICIAL_RELEASES_BASE="https://github.com/jeikl/JeikCode/releases"
 
@@ -153,6 +206,9 @@ fi
 is_interactive() {
     if [ "${JEIKCODE_TEST_PROMPT_ANSWER+set}" = "set" ]; then
         return 0
+    fi
+    if [ -n "${NONINTERACTIVE_FLAG:-}" ] && [ "${NONINTERACTIVE_FLAG}" != "0" ]; then
+        return 1
     fi
     if [ -n "${CI:-}" ]; then
         return 1
@@ -294,8 +350,13 @@ case "$RAW_MODE" in
                 esac
             fi
         else
-            INSTALL_TUI=1
-            INSTALL_DESKTOP=0
+            if [ "$NONINTERACTIVE_YES" = "1" ] && { [ "$os" = "darwin" ] || [ "$os" = "windows" ]; }; then
+                INSTALL_TUI=0
+                INSTALL_DESKTOP=1
+            else
+                INSTALL_TUI=1
+                INSTALL_DESKTOP=0
+            fi
         fi
         ;;
     *)

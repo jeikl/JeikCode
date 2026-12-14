@@ -61,6 +61,20 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
+### 4. 비대화형 설치 (Agent / CI용)
+
+```bash
+# Linux / macOS / OpenWrt: -y는 플랫폼 기본값, -n은 TUI만 설치
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y는 데스크톱, -n은 TUI만 설치
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ## 데스크톱 수동 설치
 
 **Windows, macOS 또는 Linux**용 데스크톱 설치 파일을 직접 내려받아 설치하려면 GitHub Releases에서 다운로드하세요:

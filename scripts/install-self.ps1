@@ -7,7 +7,7 @@ $InvocationPath = $MyInvocation.MyCommand.Path
 if ($InvocationPath) {
     $LocalInstaller = Join-Path (Split-Path -Parent $InvocationPath) "install.ps1"
     if (Test-Path -LiteralPath $LocalInstaller) {
-        & $LocalInstaller
+        & $LocalInstaller @args
         exit $LASTEXITCODE
     }
 }
@@ -25,7 +25,7 @@ if ($env:JEIKCODE_MIRROR) {
 $TempInstaller = Join-Path ([System.IO.Path]::GetTempPath()) ("jeikcode-install-" + [guid]::NewGuid().ToString("N") + ".ps1")
 try {
     Invoke-WebRequest -Uri $InstallerUrl -OutFile $TempInstaller -UseBasicParsing -TimeoutSec 15
-    & $TempInstaller
+    & $TempInstaller @args
     exit $LASTEXITCODE
 } finally {
     Remove-Item -LiteralPath $TempInstaller -Force -ErrorAction SilentlyContinue

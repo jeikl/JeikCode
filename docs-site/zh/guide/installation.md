@@ -61,6 +61,20 @@ $env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.gi
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
+### 4. 非交互式安装（适合 Agent / CI）
+
+```bash
+# Linux / macOS / OpenWrt：-y 按平台默认安装，-n 仅安装 TUI
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
+curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell)：-y 安装桌面端，-n 仅安装 TUI
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
+& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
+```
+
 ## 手动安装桌面端
 
 如果你希望手动下载并安装 **Windows、macOS 或 Linux** 桌面端图形安装包，可前往 GitHub Releases 页面获取：
