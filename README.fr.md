@@ -73,7 +73,7 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Les appareils sans interface (box, NAS, routeurs logiciels) n'ont besoin que du binaire CLI. Voir [Options d'installation](https://jeikcode.top/fr/guide/installation) et [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Les appareils sans interface (box, NAS, routeurs logiciels) n'ont besoin que du binaire CLI. Voir [Options d'installation](https://jeikcode.top/fr/guide/installation).
 
 ---
 

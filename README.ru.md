@@ -73,7 +73,7 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Для headless-устройств (боксы, NAS, софт-роутеры) нужен только CLI-бинарник. Подробнее: [Руководство по установке](https://jeikcode.top/ru/guide/installation) и [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Для headless-устройств (боксы, NAS, софт-роутеры) нужен только CLI-бинарник. Подробнее: [Руководство по установке](https://jeikcode.top/ru/guide/installation).
 
 ---
 

@@ -73,7 +73,7 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Headless devices (boxes, NAS, soft routers) only need the CLI binary. See [All Install Options](https://jeikcode.top/guide/installation) and [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Headless devices (boxes, NAS, soft routers) only need the CLI binary. See [All Install Options](https://jeikcode.top/guide/installation).
 
 ---
 

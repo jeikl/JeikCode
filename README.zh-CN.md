@@ -73,7 +73,7 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> 无头设备（盒子、NAS、软路由）只需要 CLI 二进制；更多镜像与安装方式见 [完整安装指南](https://jeikcode.top/zh/guide/installation) 与 [Supported Platforms](https://jeikcode.top/zh/guide/supported-platforms)。
+> 无头设备（盒子、NAS、软路由）只需要 CLI 二进制；更多镜像与安装方式见 [完整安装指南](https://jeikcode.top/zh/guide/installation)。
 
 ---
 

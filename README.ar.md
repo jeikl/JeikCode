@@ -73,7 +73,7 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> الأجهزة بلا واجهة (الصناديق، NAS، الموجّهات البرمجية) تحتاج فقط إلى ثنائي CLI. راجع [دليل التثبيت](https://jeikcode.top/ar/guide/installation) و[Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> الأجهزة بلا واجهة (الصناديق، NAS، الموجّهات البرمجية) تحتاج فقط إلى ثنائي CLI. راجع [دليل التثبيت](https://jeikcode.top/ar/guide/installation).
 
 ---
 

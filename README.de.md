@@ -73,7 +73,7 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Headless-Geräte (Boxen, NAS, Soft-Router) benötigen nur das CLI-Binary. Siehe [Installationsoptionen](https://jeikcode.top/de/guide/installation) und [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Headless-Geräte (Boxen, NAS, Soft-Router) benötigen nur das CLI-Binary. Siehe [Installationsoptionen](https://jeikcode.top/de/guide/installation).
 
 ---
 

@@ -73,7 +73,7 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> ヘッドレス機器（ボックス、NAS、ソフトルーター）は CLI バイナリのみで動作します。詳細は [インストールガイド](https://jeikcode.top/ja/guide/installation) と [Supported Platforms](https://jeikcode.top/guide/supported-platforms) を参照。
+> ヘッドレス機器（ボックス、NAS、ソフトルーター）は CLI バイナリのみで動作します。詳細は [インストールガイド](https://jeikcode.top/ja/guide/installation) を参照。
 
 ---
 

@@ -73,7 +73,7 @@ curl -fsSL https://jeikcode.top/install.sh | sh
 irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Los dispositivos sin interfaz (cajas, NAS, routers software) solo necesitan el binario CLI. Consulta [Todas las opciones](https://jeikcode.top/es/guide/installation) y [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Los dispositivos sin interfaz (cajas, NAS, routers software) solo necesitan el binario CLI. Consulta [Todas las opciones](https://jeikcode.top/es/guide/installation).
 
 ---
 
