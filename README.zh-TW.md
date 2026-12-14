@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> 無頭裝置（盒子、NAS、軟路由）只需要 CLI 二進位；更多鏡像與安裝方式見 [完整安裝指南](https://jeikcode.top/zh-TW/guide/installation)。
+> 更多鏡像與安裝方式見 [完整安裝指南](https://jeikcode.top/zh-TW/guide/installation)。
 
 ### 2. 手動安裝桌面端安裝包
 

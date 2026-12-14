@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> Thiết bị không giao diện (box, NAS, router phần mềm) chỉ cần binary CLI. Xem thêm [Hướng dẫn cài đặt](https://jeikcode.top/vi/guide/installation).
+> Xem thêm [Hướng dẫn cài đặt](https://jeikcode.top/vi/guide/installation).
 
 ### 2. Cài đặt thủ công ứng dụng desktop
 

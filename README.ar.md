@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> الأجهزة بلا واجهة (الصناديق، NAS، الموجّهات البرمجية) تحتاج فقط إلى ثنائي CLI. راجع [دليل التثبيت](https://jeikcode.top/ar/guide/installation).
+> راجع [دليل التثبيت](https://jeikcode.top/ar/guide/installation).
 
 ### 2. التثبيت اليدوي لتطبيق سطح المكتب
 

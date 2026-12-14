@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> Les appareils sans interface (box, NAS, routeurs logiciels) n'ont besoin que du binaire CLI. Voir [Options d'installation](https://jeikcode.top/fr/guide/installation).
+> Voir [Options d'installation](https://jeikcode.top/fr/guide/installation).
 
 ### 2. Installation manuelle de l'application de bureau
 

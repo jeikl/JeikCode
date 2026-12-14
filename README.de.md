@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> Headless-Geräte (Boxen, NAS, Soft-Router) benötigen nur das CLI-Binary. Siehe [Installationsoptionen](https://jeikcode.top/de/guide/installation).
+> Siehe [Installationsoptionen](https://jeikcode.top/de/guide/installation).
 
 ### 2. Manuelle Installation der Desktop-Anwendung
 

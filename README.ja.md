@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> ヘッドレス機器（ボックス、NAS、ソフトルーター）は CLI バイナリのみで動作します。詳細は [インストールガイド](https://jeikcode.top/ja/guide/installation) を参照。
+> 詳細は [インストールガイド](https://jeikcode.top/ja/guide/installation) を参照。
 
 ### 2. デスクトップアプリケーションの手動インストール
 

@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> Для headless-устройств (боксы, NAS, софт-роутеры) нужен только CLI-бинарник. Подробнее: [Руководство по установке](https://jeikcode.top/ru/guide/installation).
+> Подробнее: [Руководство по установке](https://jeikcode.top/ru/guide/installation).
 
 ### 2. Ручная установка десктопного приложения
 

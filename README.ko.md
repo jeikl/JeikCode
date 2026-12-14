@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> 헤드리스 장치(박스, NAS, 소프트 라우터)는 CLI 바이너리만 필요합니다. 전체 옵션은 [설치 가이드](https://jeikcode.top/ko/guide/installation)를 참고하세요.
+> 전체 옵션은 [설치 가이드](https://jeikcode.top/ko/guide/installation)를 참고하세요.
 
 ### 2. 데스크톱 애플리케이션 수동 설치
 
