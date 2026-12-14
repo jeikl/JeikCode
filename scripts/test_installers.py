@@ -765,7 +765,10 @@ class InstallerIntegrityTests(unittest.TestCase):
             cfg_text = cfg_file.read_text(encoding="utf-8")
             self.assertIn('update_region = "china"', cfg_text)
             self.assertIn(f'update_mirror = "{base}/proxy"', cfg_text)
-            self.assertIn(f'update_custom_mirrors = ["{base}/proxy"]', cfg_text)
+            self.assertIn(
+                f'update_custom_mirrors = ["{mirror}", "{base}/proxy"]',
+                cfg_text,
+            )
 
     def test_windows_install_ps1_no_bom_and_pure_ascii(self) -> None:
         ps1_bytes = (REPO_ROOT / "scripts" / "install.ps1").read_bytes()

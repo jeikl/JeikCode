@@ -1,12 +1,12 @@
 // Task 12 — API client for jeikcode webui
 
 import type { Lang } from './i18n';
-import type { UpdateRegion, UpdateSourceSettings } from './lib/updateMirrors';
+import type { UpdateRegion, UpdateSourceSettings } from './lib/updateMirrors.ts';
 import {
   loadFallbackUpdateSource,
   probeMirrorInBrowser,
   saveFallbackUpdateSource,
-} from './lib/updateMirrors';
+} from './lib/updateMirrors.ts';
 import { stripExtendedPathPrefix } from './lib/displayPath.ts';
 import {
   UserInputRetiredError,
