@@ -21,6 +21,36 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.6.0-beta.1 (2026-12-14)
+
+- **[Sidebar, Session Search & Performance] Slot Locking, Cross-Project Penetrating Search & Accelerated Scanning**:
+  - **Sidebar Slot Locks & Non-Blocking Project Purge**: Added drag-and-drop reordering and slot locking for unpinned projects and sessions (click to lock, double-click to unlock), intra-zone pinned reordering, compact three-dot menu project controls, and non-blocking background project purge with cross-instance sync.
+  - **Cross-Project Penetrating Search & Second-Precision Filters**: Search across all projects (including hidden projects and scheduled sessions) covering titles, user prompts, replies, reasoning, tool names/args/outputs/subtasks, and notices with direct Ctrl+F jump; added status (`all`/`running`/`idle`) and second-precision time range filters (`first_request`/`last_active`).
+  - **Fast Cancellable Search & UI Fixes**: Added automatic cancellation for superseded search requests, fast byte pre-screening and head-only timestamp extraction for noticeably faster history search, fixed narrow desktop composer `TTFT`/`TPS` overlap, and kept failed process cards collapsed under Key Details mode.
+
+- **[Multimodal & Context] Unified Image Compression, Tool Scanning & Hysteresis Budgets**:
+  - **Unified Image Pipeline & 5 Orthogonal Controls**: Replaced turn-based `image_keep_turns` with `image_clean_scope`, `max_single_request_images` (preserving the 24 MiB base64 budget at the default 10-image limit), `max_history_images`, `max_history_image_mb`, and `image_compression_mode` across WebUI, TUI, and daemon; unified proportional image compression and full tool-output image scanning without dropping images during text-only Tier-1 folding.
+  - **Lossless Outbound Hysteresis & Vision Fallback**: Applied outbound-only hysteresis pruning (protecting Turn-1 user images and the latest image with explicit placeholders) plus automatic half-decay retry on media limit errors and per-provider `supports_vision` fallback.
+
+- **[Tools, Updater & Docs] Strict `grep` Error Boundaries & Lazy Release Notes**:
+  - **Strict `grep` & Windows Background Task Alignment**: Made missing `grep` paths and invalid explicit regexes fail closed with clear directory/literal hints, and aligned `WinPID` reporting across Windows background task notices.
+  - **Faster Update Checks & Lazy Historical Notes**: Lazy-loaded older release notes on demand, sped up cold fallback checks, extended `/api/update/*` request timeouts to 30s, added copy buttons to release-notes code blocks, and aligned READMEs and release templates with `jeikcode.top` interactive install commands.
+
+---
+
+- **[侧栏、全局检索与性能] 未置顶槽位锁定、跨项目穿透检索与检索加速**：
+  - **侧栏槽位锁定与非阻塞清理项目**：支持未置顶项目与会话的拖拽重排及槽位锁定（单击锁定、双击解锁）、置顶区内排序、三点菜单收纳项目清理入口，以及非阻塞异步清理项目并跨端实时同步。
+  - **跨项目穿透搜索与秒级时间筛选**：支持跨全部项目（含隐藏项目与定时任务）穿透检索标题与对话全部分区（提问、正文、思考、工具名称/参数/输出/子任务、通知）并直跳主画布 Ctrl+F 高亮定位；默认展开状态（全部/运行中/未运行）与精确到秒的时间范围筛选（初次请求时间/最近活跃时间）。
+  - **检索请求取消与提速优化**：新增过期检索请求自动取消与快速预筛提速（显著降低大历史库检索卡顿），修复窄窗桌面端输入框 `TTFT`/`TPS` 重叠，并在“关键详情”模式下保持报错过程卡默认收起。
+
+- **[多模态与上下文治理] 统一图片压缩、全工具扫描与滞回预算管控**：
+  - **统一图片压缩与 5 项正交配置**：移除旧版基于轮次的 `image_keep_turns`，在 WebUI、TUI 与服务端统一接入 `image_clean_scope`、`max_single_request_images`（默认 10 张上限保持 24 MiB base64 预算）、`max_history_images`、`max_history_image_mb` 与 `image_compression_mode`；复用高质量比例压缩并扫描全部工具返回图片，纯文本折叠不再误清图片。
+  - **无损出站滞回裁剪与视觉降级**：仅在发包前临时副本执行高低水位滞回淘汰（硬保首轮用户图与最新 1 张图并附带防呆占位），支持媒体超限自动半衰重试与 `supports_vision` 视觉能力降级。
+
+- **[工具、更新器与文档] `grep` 严格报错边界与更新日志按需懒加载**：
+  - **收紧 `grep` 边界与对齐后台 `WinPID`**：对缺失路径与显式非法正则统一严格报错并给出目录/字面量提示，对齐 Windows 后台任务的 `WinPID` 展示格式。
+  - **更新检查提速与文档对齐**：历史版本更新公告改为按需懒加载并加速冷启动回退探测，将更新检查超时放宽至 30 秒，为更新弹窗代码块新增语言标签与复制按钮，并将 README 与 GitHub Release 模板统一对齐 `jeikcode.top` 交互式一键安装命令。
+
 ## v7.6.0-beta.0 (2026-12-14)
 
 - **[Smart Compaction & Adaptive Context] Precompute Mode, Overhauled Prompts & Window-Scaled Tool Budgets**:
