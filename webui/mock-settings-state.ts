@@ -2,6 +2,8 @@
  * Mock 状态仓库：为 Vite mock-server 提供 MCP、Skills、Prompts 与桌面设置的完整可交互内存状态。
  */
 
+import type { ImageCleanScope, ImageCompressionMode } from './src/lib/contextCompaction';
+
 export type SettingsConfigScope = 'global' | 'workspace';
 
 export interface MockMcpServerEntry {
@@ -334,6 +336,11 @@ export class MockSettingsStore {
     precompact_max_threshold: 0.95,
     precompact_max_wait_secs: 10,
     fresh_keep_ratio: 0.25,
+    image_clean_scope: 'synthetic_only' as ImageCleanScope,
+    max_single_request_images: 10,
+    max_history_images: 0,
+    max_history_image_mb: 32,
+    image_compression_mode: 'auto' as ImageCompressionMode,
   };
 
   private globalMcp: MockMcpScopeDoc;

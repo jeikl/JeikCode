@@ -229,6 +229,10 @@ impl LlmProvider for GeminiProvider {
         self.scope()
     }
 
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
+    }
+
     fn supports_tool_signature_bypass_retry(&self) -> bool {
         true
     }

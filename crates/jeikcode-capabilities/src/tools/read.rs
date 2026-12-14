@@ -67,6 +67,7 @@ pub struct ReadFileTool {
     vision: Arc<AtomicBool>,
     context_window: Arc<AtomicU32>,
     artifact_store: Option<Arc<ArtifactStore>>,
+    shared_compaction_config: Option<jeikcode_kernel::message::SharedCompactionConfig>,
 }
 
 impl ReadFileTool {
@@ -75,7 +76,17 @@ impl ReadFileTool {
             vision: Arc::new(AtomicBool::new(vision)),
             context_window: Arc::new(AtomicU32::new(0)),
             artifact_store: None,
+            shared_compaction_config: None,
         }
+    }
+
+    /// 绑定运行期共享压缩配置句柄，用于按最新用户设置控制图片压缩模式。
+    pub fn with_shared_compaction_config(
+        mut self,
+        config: jeikcode_kernel::message::SharedCompactionConfig,
+    ) -> Self {
+        self.shared_compaction_config = Some(config);
+        self
     }
 
     /// 绑定由 runtime 共享的动态视觉能力标记，使运行中热切换模型时工具立即感知新能力。
@@ -323,19 +334,7 @@ fn finish_read_text(mut body: String, footer: &str) -> String {
     body
 }
 
-/// Cap on an image read back to a vision model: base64 inflates ~33% and every image
-/// costs ~1600 tokens, so refuse an oversized one (it would blow the result-size cap /
-/// context) and fall back to the binary-text hint. Generous enough for book covers,
-/// screenshots, diagrams (the real use cases).
-const MAX_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
-
-/// MIME type for an image file by extension, or `None` if not a recognized raster image.
-/// Gates which binaries `read_file` hands to a vision model — only true images, never a
-/// PDF / archive / executable (those keep the text recovery hint). The set matches what
-/// the providers actually accept AND the user-paste path (png/jpg/jpeg/gif/webp); BMP is
-/// deliberately EXCLUDED — neither the OpenAI nor Anthropic vision wire format accepts it,
-/// so handing one over would be a hard gateway rejection, strictly worse than the
-/// binary-text dead-end it would replace.
+/// 根据文件扩展名识别光栅图片 MIME；`bmp`/`tiff` 在自动压缩模式下会自动转码为网关兼容的 PNG/JPEG。
 fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
@@ -343,6 +342,8 @@ fn image_media_type(path: &std::path::Path) -> Option<&'static str> {
         "png" => "image/png",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
         _ => return None,
     })
 }
@@ -728,20 +729,48 @@ impl Tool for ReadFileTool {
             // message, instead of the "cannot display" text dead-end. Gated on
             // `self.vision` (model capability) AND a recognized image type AND a sane
             // size; anything else keeps the existing binary-text + recovery hint.
-            if self.vision.load(Ordering::Acquire) && meta.len() <= MAX_IMAGE_BYTES {
-                if let Some(media_type) = image_media_type(&path) {
-                    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                    return ok_with_images(
-                        format!(
-                            "[Image output: {} ({} bytes) — attached below for the vision model]",
-                            a.path,
-                            bytes.len()
-                        ),
-                        vec![ImageContent {
-                            media_type: media_type.to_string(),
-                            data,
-                        }],
-                    );
+            if self.vision.load(Ordering::Acquire)
+                && meta.len() <= crate::image_pipeline::MAX_RAW_INPUT_IMAGE_BYTES as u64
+            {
+                if let Some(source_mime) = image_media_type(&path) {
+                    let compression_mode = self
+                        .shared_compaction_config
+                        .as_ref()
+                        .map(|cfg| {
+                            cfg.read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .image_compression_mode
+                        })
+                        .unwrap_or_default();
+                    let raw_len = bytes.len();
+                    let compressed = tokio::task::spawn_blocking(move || {
+                        crate::image_pipeline::compress_image_bytes(
+                            &bytes,
+                            source_mime,
+                            compression_mode,
+                        )
+                    })
+                    .await;
+                    if let Ok(Ok((out_mime, out_bytes))) = compressed {
+                        let out_len = out_bytes.len();
+                        let data = base64::engine::general_purpose::STANDARD.encode(&out_bytes);
+                        return ok_with_images(
+                            format!(
+                                "[Image output: {} ({} bytes, compressed {} -> {}) — attached below for the vision model]",
+                                a.path, out_len, raw_len, out_len
+                            ),
+                            vec![ImageContent::tool(
+                                out_mime,
+                                data,
+                                "read",
+                                Some(display_path.clone()),
+                            )],
+                        );
+                    }
+                    return ok(format!(
+                        "Binary file ({raw_len} bytes), image could not fit multimodal budget.{}",
+                        binary_recovery_hint(&path, &a.path),
+                    ));
                 }
             }
             return ok(format!(

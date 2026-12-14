@@ -10508,6 +10508,19 @@ html[data-keyboard-open] .chat-landing {
 }
 
 /* === 上下文与压缩设置面板（复用 .ds-* 单行极简基座） === */
+.cc-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.cc-subtab-group {
+  flex-shrink: 0;
+}
+.cc-seg-inline-input-mm {
+  width: 30px;
+}
 .cc-reset-btn {
   display: inline-flex;
   align-items: center;
@@ -14776,6 +14789,9 @@ html[data-keyboard-open] .chat-landing {
   }
   .cc-preview-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cc-header-left {
+    gap: 8px;
   }
   .cc-reset-btn span {
     display: none;

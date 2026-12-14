@@ -102,6 +102,21 @@ pub struct CodingConfig {
     /// 新鲜会话保底比例（默认 0.25，范围 `0.00～0.50` 且不高于 `max(0.10, compact_threshold - 0.10)`）。
     #[serde(default = "default_fresh_keep_ratio")]
     pub fresh_keep_ratio: f64,
+    /// 多模态超限时的历史清理范围：`synthetic_only`（默认，只清理工具图）或 `all`（含用户图）。
+    #[serde(default)]
+    pub image_clean_scope: ImageCleanScopeMode,
+    /// 单次请求最大图片张数（用于前端/TUI/提问上传拦截；默认 `10`，范围 `1..=100`）。
+    #[serde(default = "default_max_single_request_images")]
+    pub max_single_request_images: u32,
+    /// 历史最大图片张数（发送时裁剪触发线；`0` = 不限，默认 `0`，非 0 范围 `1..=500`）。
+    #[serde(default = "default_max_history_images")]
+    pub max_history_images: u32,
+    /// 历史累积图片内存上限（MB，按解码字节估算；`0` = 不限，默认 `32`，非 0 范围 `1..=512`）。
+    #[serde(default = "default_max_history_image_mb")]
+    pub max_history_image_mb: u32,
+    /// 图片压缩模式：`auto`（默认，高质量比例压缩）或 `none`（原始透传）。
+    #[serde(default)]
+    pub image_compression_mode: ImageCompressionMode,
 }
 
 /// 上下文压缩运行模式（以前端「上下文与压缩」设置为唯一基准）。
@@ -124,7 +139,25 @@ impl CompactionStrategyMode {
     }
 }
 
-/// 前端「上下文与压缩」模块的 6 项规范化设置契约（与 `webui/src/api.ts` 一一对应）。
+/// 多模态超限历史清理范围（`synthetic_only` 默认仅清理工具图，`all` 同时涵盖历史用户图）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageCleanScopeMode {
+    #[default]
+    SyntheticOnly,
+    All,
+}
+
+/// 图片压缩模式（`auto` 自动按比例高质量压缩，`none` 不压缩原始透传）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageCompressionMode {
+    #[default]
+    Auto,
+    None,
+}
+
+/// 前端「上下文与压缩 / 多模态裁剪」规范化设置契约（与 `webui/src/api.ts` 一一对应）。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextCompactionSettings {
@@ -134,6 +167,11 @@ pub struct ContextCompactionSettings {
     pub precompact_max_threshold: f64,
     pub precompact_max_wait_secs: u32,
     pub fresh_keep_ratio: f64,
+    pub image_clean_scope: ImageCleanScopeMode,
+    pub max_single_request_images: u32,
+    pub max_history_images: u32,
+    pub max_history_image_mb: u32,
+    pub image_compression_mode: ImageCompressionMode,
 }
 
 impl Default for ContextCompactionSettings {
@@ -145,12 +183,17 @@ impl Default for ContextCompactionSettings {
             precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
             precompact_max_wait_secs: DEFAULT_PRECOMPACT_MAX_WAIT_SECS,
             fresh_keep_ratio: DEFAULT_FRESH_KEEP_RATIO,
+            image_clean_scope: ImageCleanScopeMode::SyntheticOnly,
+            max_single_request_images: DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+            max_history_images: DEFAULT_MAX_HISTORY_IMAGES,
+            max_history_image_mb: DEFAULT_MAX_HISTORY_IMAGE_MB,
+            image_compression_mode: ImageCompressionMode::Auto,
         }
     }
 }
 
 impl ContextCompactionSettings {
-    /// 按前端与白皮书约束规范化全部 6 项字段，确保水位、提前量、超时与保底比例永不冲突。
+    /// 按前端与内核约束规范化全部字段，确保水位、提前量、超时、保底比例与多模态预算永不冲突。
     pub fn normalized(self) -> Self {
         let round2 = |v: f64| (v * 100.0).round() / 100.0;
         let compact_threshold = if self.compact_threshold.is_finite() {
@@ -184,6 +227,24 @@ impl ContextCompactionSettings {
         } else {
             DEFAULT_FRESH_KEEP_RATIO.min(max_fresh)
         };
+        let max_single_request_images = if self.max_single_request_images == 0 {
+            DEFAULT_MAX_SINGLE_REQUEST_IMAGES
+        } else {
+            self.max_single_request_images
+                .clamp(MIN_MAX_SINGLE_REQUEST_IMAGES, MAX_MAX_SINGLE_REQUEST_IMAGES)
+        };
+        let max_history_images = if self.max_history_images == 0 {
+            0
+        } else {
+            self.max_history_images
+                .clamp(MIN_MAX_HISTORY_IMAGES, MAX_MAX_HISTORY_IMAGES)
+        };
+        let max_history_image_mb = if self.max_history_image_mb == 0 {
+            0
+        } else {
+            self.max_history_image_mb
+                .clamp(MIN_MAX_HISTORY_IMAGE_MB, MAX_MAX_HISTORY_IMAGE_MB)
+        };
         Self {
             compaction_strategy: self.compaction_strategy,
             compact_threshold,
@@ -191,12 +252,17 @@ impl ContextCompactionSettings {
             precompact_max_threshold,
             precompact_max_wait_secs,
             fresh_keep_ratio,
+            image_clean_scope: self.image_clean_scope,
+            max_single_request_images,
+            max_history_images,
+            max_history_image_mb,
+            image_compression_mode: self.image_compression_mode,
         }
     }
 }
 
 impl CodingConfig {
-    /// 导出规范化后的 6 项「上下文与压缩」前端配置快照。
+    /// 导出规范化后的「上下文与压缩 / 多模态裁剪」前端配置快照。
     pub fn context_compaction_settings(&self) -> ContextCompactionSettings {
         ContextCompactionSettings {
             compaction_strategy: self.compaction_strategy,
@@ -205,11 +271,16 @@ impl CodingConfig {
             precompact_max_threshold: self.precompact_max_threshold,
             precompact_max_wait_secs: self.precompact_max_wait_secs,
             fresh_keep_ratio: self.fresh_keep_ratio,
+            image_clean_scope: self.image_clean_scope,
+            max_single_request_images: self.max_single_request_images,
+            max_history_images: self.max_history_images,
+            max_history_image_mb: self.max_history_image_mb,
+            image_compression_mode: self.image_compression_mode,
         }
         .normalized()
     }
 
-    /// 将前端保存的 6 项设置写回 `[coding]`，并清理历史遗留的 `compact_max_tokens`。
+    /// 将前端保存的设置写回 `[coding]`，并清理历史遗留的 `compact_max_tokens`。
     pub fn apply_context_compaction_settings(
         &mut self,
         settings: ContextCompactionSettings,
@@ -221,6 +292,11 @@ impl CodingConfig {
         self.precompact_max_threshold = norm.precompact_max_threshold;
         self.precompact_max_wait_secs = norm.precompact_max_wait_secs;
         self.fresh_keep_ratio = norm.fresh_keep_ratio;
+        self.image_clean_scope = norm.image_clean_scope;
+        self.max_single_request_images = norm.max_single_request_images;
+        self.max_history_images = norm.max_history_images;
+        self.max_history_image_mb = norm.max_history_image_mb;
+        self.image_compression_mode = norm.image_compression_mode;
         self.compact_max_tokens = None;
         norm
     }
@@ -606,6 +682,18 @@ pub const MAX_PRECOMPACT_MAX_WAIT_SECS: u32 = 180;
 pub const DEFAULT_FRESH_KEEP_RATIO: f64 = 0.25;
 pub const MAX_FRESH_KEEP_RATIO: f64 = 0.50;
 
+pub const DEFAULT_MAX_SINGLE_REQUEST_IMAGES: u32 = 10;
+pub const MIN_MAX_SINGLE_REQUEST_IMAGES: u32 = 1;
+pub const MAX_MAX_SINGLE_REQUEST_IMAGES: u32 = 100;
+
+pub const DEFAULT_MAX_HISTORY_IMAGES: u32 = 0;
+pub const MIN_MAX_HISTORY_IMAGES: u32 = 1;
+pub const MAX_MAX_HISTORY_IMAGES: u32 = 500;
+
+pub const DEFAULT_MAX_HISTORY_IMAGE_MB: u32 = 32;
+pub const MIN_MAX_HISTORY_IMAGE_MB: u32 = 1;
+pub const MAX_MAX_HISTORY_IMAGE_MB: u32 = 512;
+
 fn default_compact_threshold() -> f64 {
     DEFAULT_COMPACT_THRESHOLD
 }
@@ -624,6 +712,18 @@ fn default_precompact_max_wait_secs() -> u32 {
 
 fn default_fresh_keep_ratio() -> f64 {
     DEFAULT_FRESH_KEEP_RATIO
+}
+
+fn default_max_single_request_images() -> u32 {
+    DEFAULT_MAX_SINGLE_REQUEST_IMAGES
+}
+
+fn default_max_history_images() -> u32 {
+    DEFAULT_MAX_HISTORY_IMAGES
+}
+
+fn default_max_history_image_mb() -> u32 {
+    DEFAULT_MAX_HISTORY_IMAGE_MB
 }
 
 /// Validate a percentage/fraction threshold for auto-compaction.
@@ -671,6 +771,11 @@ impl Default for CodingConfig {
             precompact_max_threshold: DEFAULT_PRECOMPACT_MAX_THRESHOLD,
             precompact_max_wait_secs: DEFAULT_PRECOMPACT_MAX_WAIT_SECS,
             fresh_keep_ratio: DEFAULT_FRESH_KEEP_RATIO,
+            image_clean_scope: ImageCleanScopeMode::SyntheticOnly,
+            max_single_request_images: DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+            max_history_images: DEFAULT_MAX_HISTORY_IMAGES,
+            max_history_image_mb: DEFAULT_MAX_HISTORY_IMAGE_MB,
+            image_compression_mode: ImageCompressionMode::Auto,
         }
     }
 }
@@ -4333,8 +4438,21 @@ context_window = 131072
             precompact_max_threshold: 0.40,
             precompact_max_wait_secs: 999,
             fresh_keep_ratio: 0.48,
+            image_clean_scope: ImageCleanScopeMode::All,
+            max_single_request_images: 250,
+            max_history_images: 900,
+            max_history_image_mb: 900,
+            image_compression_mode: ImageCompressionMode::None,
         }
         .normalized();
+        assert_eq!(clamped.image_clean_scope, ImageCleanScopeMode::All);
+        assert_eq!(
+            clamped.max_single_request_images,
+            MAX_MAX_SINGLE_REQUEST_IMAGES
+        );
+        assert_eq!(clamped.max_history_images, MAX_MAX_HISTORY_IMAGES);
+        assert_eq!(clamped.max_history_image_mb, MAX_MAX_HISTORY_IMAGE_MB);
+        assert_eq!(clamped.image_compression_mode, ImageCompressionMode::None);
         assert_eq!(clamped.compaction_strategy, CompactionStrategyMode::Legacy);
         assert!((clamped.compact_threshold - 0.50).abs() < 1e-6);
         assert_eq!(clamped.precompact_lead_tokens, MAX_PRECOMPACT_LEAD_TOKENS);

@@ -1684,10 +1684,12 @@ impl McpRegistry {
                         mime,
                         data.len()
                     ));
-                    images.push(jeikcode_kernel::message::ImageContent {
-                        media_type: mime,
+                    images.push(jeikcode_kernel::message::ImageContent::tool(
+                        mime,
                         data,
-                    });
+                        format!("mcp:{server_name}:{tool_name}"),
+                        None,
+                    ));
                 }
                 super::types::ContentBlock::Resource { resource } => {
                     if let Some(text) = resource.text {

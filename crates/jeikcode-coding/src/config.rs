@@ -788,7 +788,7 @@ pub fn watermark_input_budget(window: u32) -> u32 {
     jeikcode_kernel::agent::input_watermark_budget(window)
 }
 
-/// 将持久化配置层（`jeikcode-config`）的 6 项设置转换为内核运行期配置。
+/// 将持久化配置层（`jeikcode-config`）的上下文压缩与多模态裁剪设置转换为内核运行期配置。
 pub fn runtime_compaction_config_from_settings(
     settings: jeikcode_config::config::ContextCompactionSettings,
 ) -> jeikcode_kernel::message::ContextCompactionRuntimeConfig {
@@ -807,11 +807,30 @@ pub fn runtime_compaction_config_from_settings(
         precompact_max_threshold: norm.precompact_max_threshold as f32,
         precompact_max_wait_secs: norm.precompact_max_wait_secs,
         fresh_keep_ratio: norm.fresh_keep_ratio as f32,
+        image_clean_scope: match norm.image_clean_scope {
+            jeikcode_config::config::ImageCleanScopeMode::SyntheticOnly => {
+                jeikcode_kernel::message::ImageCleanScopeKind::SyntheticOnly
+            }
+            jeikcode_config::config::ImageCleanScopeMode::All => {
+                jeikcode_kernel::message::ImageCleanScopeKind::All
+            }
+        },
+        max_single_request_images: norm.max_single_request_images,
+        max_history_images: norm.max_history_images,
+        max_history_image_mb: norm.max_history_image_mb,
+        image_compression_mode: match norm.image_compression_mode {
+            jeikcode_config::config::ImageCompressionMode::Auto => {
+                jeikcode_kernel::message::ImageCompressionModeKind::Auto
+            }
+            jeikcode_config::config::ImageCompressionMode::None => {
+                jeikcode_kernel::message::ImageCompressionModeKind::None
+            }
+        },
     }
     .normalized()
 }
 
-/// 将内核运行期配置转换回前端 6 项设置契约。
+/// 将内核运行期配置转换回前端设置契约。
 pub fn settings_from_runtime_compaction_config(
     cfg: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
 ) -> jeikcode_config::config::ContextCompactionSettings {
@@ -830,6 +849,25 @@ pub fn settings_from_runtime_compaction_config(
         precompact_max_threshold: norm.precompact_max_threshold as f64,
         precompact_max_wait_secs: norm.precompact_max_wait_secs,
         fresh_keep_ratio: norm.fresh_keep_ratio as f64,
+        image_clean_scope: match norm.image_clean_scope {
+            jeikcode_kernel::message::ImageCleanScopeKind::SyntheticOnly => {
+                jeikcode_config::config::ImageCleanScopeMode::SyntheticOnly
+            }
+            jeikcode_kernel::message::ImageCleanScopeKind::All => {
+                jeikcode_config::config::ImageCleanScopeMode::All
+            }
+        },
+        max_single_request_images: norm.max_single_request_images,
+        max_history_images: norm.max_history_images,
+        max_history_image_mb: norm.max_history_image_mb,
+        image_compression_mode: match norm.image_compression_mode {
+            jeikcode_kernel::message::ImageCompressionModeKind::Auto => {
+                jeikcode_config::config::ImageCompressionMode::Auto
+            }
+            jeikcode_kernel::message::ImageCompressionModeKind::None => {
+                jeikcode_config::config::ImageCompressionMode::None
+            }
+        },
     }
     .normalized()
 }

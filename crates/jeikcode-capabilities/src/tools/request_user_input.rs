@@ -262,9 +262,24 @@ pub fn format_batch_result(reqs: &[UserInputRequest], resps: &[UserInputResponse
         .iter()
         .take(reqs.len())
         .filter(|r| !r.declined)
-        .flat_map(|r| r.images.iter().cloned())
+        .flat_map(|r| tag_user_input_images(&r.images))
         .collect();
     result
+}
+
+/// 将用户通过 `request_user_input` 提交的回答图片显式标注为 `UserInput` 来源，
+/// 避免内核经由 `synthetic_user_with_images` 透传时被多模态管线误识别为工具返回图。
+fn tag_user_input_images(images: &[ImageContent]) -> Vec<ImageContent> {
+    images
+        .iter()
+        .cloned()
+        .map(|mut img| {
+            if img.origin.is_none() {
+                img.origin = Some(jeikcode_kernel::message::ImageOriginMeta::user_input());
+            }
+            img
+        })
+        .collect()
 }
 
 fn err_result(msg: impl Into<String>) -> ToolResult {
@@ -300,7 +315,7 @@ pub fn format_result(resp: &UserInputResponse) -> ToolResult {
         return ok_result(skipped_all_answer(1));
     }
     let mut result = ok_result(answer_clause(resp));
-    result.images = resp.images.clone();
+    result.images = tag_user_input_images(&resp.images);
     result
 }
 
@@ -451,10 +466,7 @@ mod tests {
 
     #[test]
     fn single_and_batch_forward_images_in_order() {
-        let image = |data: &str| ImageContent {
-            media_type: "image/png".into(),
-            data: data.into(),
-        };
+        let image = |data: &str| ImageContent::user("image/png", data);
         let first = UserInputResponse {
             images: vec![image("QUJD")],
             ..Default::default()
@@ -479,10 +491,7 @@ mod tests {
 
     #[test]
     fn batch_image_indices_follow_forwarded_response_order() {
-        let image = |data: &str| ImageContent {
-            media_type: "image/png".into(),
-            data: data.into(),
-        };
+        let image = |data: &str| ImageContent::user("image/png", data);
         let req = UserInputRequest {
             header: "H".into(),
             question: "?".into(),

@@ -206,6 +206,10 @@ impl LlmProvider for ResponsesProvider {
         self.scope()
     }
 
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         if self.session_id.set(session_id.to_string()).is_ok() {
             if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
@@ -2280,6 +2284,7 @@ mod tests {
         user.images = vec![ImageContent {
             media_type: "image/png".into(),
             data: "QUJD".into(),
+            origin: None,
         }];
         let off = format_input(&[user.clone()], false, false);
         assert_eq!(off[0]["content"], "look", "vision-off drops image bytes");

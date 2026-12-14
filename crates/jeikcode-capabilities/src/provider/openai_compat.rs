@@ -434,6 +434,10 @@ impl LlmProvider for OpenAiCompatProvider {
         self.scope()
     }
 
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
+    }
+
     fn bind_session_id(&self, session_id: &str) {
         if self.session_id.set(session_id.to_string()).is_ok() {
             if let Some(profile) = super::load_session_compat(session_id, &self.scope()) {
@@ -2882,6 +2886,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         let out = format_messages(&[m], ReasoningPolicy::Exclude, true, false);
@@ -2905,6 +2910,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         let out = format_messages(&[m], ReasoningPolicy::Exclude, false, false);
@@ -2942,6 +2948,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/jpeg".into(),
                 data: "eHl6".into(),
+                origin: None,
             }],
         );
         let out = format_messages(&[m], ReasoningPolicy::Exclude, true, false);
@@ -2960,6 +2967,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "".into(),
+                origin: None,
             }],
         );
         assert_eq!(
@@ -2976,6 +2984,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         let out = format_messages(&[m], ReasoningPolicy::Exclude, true, false);

@@ -293,6 +293,7 @@ fn legacy_image_to_kernel(image: &LegacyImagePart) -> ImageContent {
     ImageContent {
         media_type: image.media_type.clone(),
         data: image.data.clone(),
+        origin: None,
     }
 }
 

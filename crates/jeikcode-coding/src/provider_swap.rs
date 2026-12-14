@@ -282,6 +282,10 @@ impl LlmProvider for SwappableProvider {
         self.effective().provider_scope()
     }
 
+    fn supports_vision(&self) -> bool {
+        self.effective().supports_vision()
+    }
+
     fn supports_tool_signature_bypass_retry(&self) -> bool {
         self.effective().supports_tool_signature_bypass_retry()
     }

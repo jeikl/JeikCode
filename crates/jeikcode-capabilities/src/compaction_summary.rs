@@ -405,6 +405,7 @@ pub(super) fn plan_step_split_in_span(
             MIN_COLLAPSE_SIZE,
             false,
             false,
+            false,
             None,
             true,
         );
@@ -417,6 +418,7 @@ pub(super) fn plan_step_split_in_span(
                     base_split,
                     end,
                     MIN_COLLAPSE_SIZE,
+                    false,
                     false,
                     false,
                     archive,
@@ -457,6 +459,7 @@ pub(super) fn plan_step_split_in_span(
                 MIN_COLLAPSE_SIZE,
                 false,
                 false,
+                false,
                 None,
                 true,
             );
@@ -468,6 +471,7 @@ pub(super) fn plan_step_split_in_span(
                         prev_split,
                         cur_split,
                         MIN_COLLAPSE_SIZE,
+                        false,
                         false,
                         false,
                         archive,

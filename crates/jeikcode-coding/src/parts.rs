@@ -338,6 +338,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     let mut registry = ToolRegistry::new();
     let mut names: Vec<String> = Vec::new();
     let turn_execution_policy = Arc::new(TurnExecutionPolicy::new());
+    let shared_compaction_config = cfg
+        .shared_compaction_config
+        .clone()
+        .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(cfg.compaction_config.normalized())));
     // 每个 CodingRuntime 独占一个 BashRuntimeState：只有同一 runtime 的能力重载
     // （Reprepare / 同会话 reconfigure）才复用旧状态，以便后台任务与关键词继续可见。
     // 绝不能回退到进程级 `legacy_bash_runtime_state()`——那会让同进程内多个会话共享
@@ -512,6 +516,11 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                 .with_max_rounds(max_rounds)
                 .with_tool_loop_policy(cfg.tool_loop_policy)
                 .with_worker_middleware(turn_execution_policy.clone())
+                .with_worker_middleware(Arc::new(
+                    jeikcode_capabilities::tools::ToolImagePipelineMiddleware::new(Arc::clone(
+                        &shared_compaction_config,
+                    )),
+                ))
                 .with_parent_session_slot(subagent_parent_session.clone()),
             ));
             names.push("task".to_string());
@@ -909,9 +918,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         subagent_provider,
         primary_provider_swap: None,
         summary_usage_provider: None,
-        shared_compaction_config: cfg.shared_compaction_config.clone().unwrap_or_else(|| {
-            Arc::new(std::sync::RwLock::new(cfg.compaction_config.normalized()))
-        }),
+        shared_compaction_config,
         compaction_strategy: None,
         supports_vision: Arc::new(std::sync::atomic::AtomicBool::new(cfg.supports_vision)),
         context_window: Arc::new(std::sync::atomic::AtomicU32::new(cfg.context_window)),
@@ -1393,7 +1400,8 @@ pub fn assemble(
     parts.registry.register(Arc::new(
         ReadFileTool::new(cfg.supports_vision)
             .with_shared_vision(Arc::clone(&parts.supports_vision))
-            .with_shared_context_window(Arc::clone(&parts.context_window)),
+            .with_shared_context_window(Arc::clone(&parts.context_window))
+            .with_shared_compaction_config(Arc::clone(&parts.shared_compaction_config)),
     ));
 
     // Runtime model switch: the primary provider lives in a stable hot-swap slot.
@@ -1549,6 +1557,7 @@ pub fn assemble(
         ReadFileTool::new(cfg.supports_vision)
             .with_shared_vision(Arc::clone(&parts.supports_vision))
             .with_shared_context_window(Arc::clone(&parts.context_window))
+            .with_shared_compaction_config(Arc::clone(&parts.shared_compaction_config))
             .with_optional_artifact_store(artifact_store.clone()),
     ));
     parts.registry.register(Arc::new(
@@ -1829,6 +1838,12 @@ pub fn assemble(
     // Compression thresholds: `None` → window-adaptive 4-tier defaults (`16/24/32/40 KiB`
     // P0.2 工具出口预算：`general_fold_bytes` 按窗口连续缩放（16~42 KiB），`bash`/`grep` 保留旧版
     // `16/20 KiB` 双档；`Shared` 窗口句柄确保运行期热切模型立即生效，仅保留 env 显式覆盖优先。
+    // 多模态工具图统一扫描与比例压缩中间件必须在产物折叠之前执行，避免内联 data:image 被当作超大文本误折叠进产物文件。
+    builder = builder.middleware(Arc::new(
+        jeikcode_capabilities::tools::ToolImagePipelineMiddleware::new(Arc::clone(
+            &parts.shared_compaction_config,
+        )),
+    ));
     if let Some(store) = artifact_store {
         let mut mw = ArtifactMiddleware::new(store)
             .with_shared_context_window(Arc::clone(&parts.context_window))

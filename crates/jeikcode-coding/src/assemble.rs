@@ -103,12 +103,21 @@ fn build_coding_agent_from_tools(
         block_1.push_str("</system-reminder>");
     }
     let turn_execution_policy = Arc::new(TurnExecutionPolicy::new());
+    let shared_compaction_config = cfg
+        .shared_compaction_config
+        .clone()
+        .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(cfg.compaction_config.normalized())));
     let builder = Agent::builder()
         .provider(provider)
         .tools(tools)
         .personas(system_blocks)
         // Repair model-produced arguments before approval inspects them.
         .middleware(Arc::new(RepairToolArgsMiddleware))
+        .middleware(Arc::new(
+            jeikcode_capabilities::tools::ToolImagePipelineMiddleware::new(Arc::clone(
+                &shared_compaction_config,
+            )),
+        ))
         .middleware(turn_execution_policy.clone());
     let mut builder = builder
         // Workspace-aware, per-path approval for the file-mutation tools (v1 granularity):
@@ -157,9 +166,7 @@ fn build_coding_agent_from_tools(
             }
             Arc::new(strategy)
         })
-        .compaction_config(cfg.shared_compaction_config.clone().unwrap_or_else(|| {
-            Arc::new(std::sync::RwLock::new(cfg.compaction_config.normalized()))
-        }))
+        .compaction_config(shared_compaction_config)
         .timeouts(cfg.timeouts)
         .first_token_timeout_retries(cfg.first_token_timeout_retries)
         .max_continuations(cfg.max_continuations)

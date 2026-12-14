@@ -6,10 +6,18 @@ import {
   postContextCompactionSettings,
   type CompactionStrategyMode,
   type ContextCompactionSettings,
+  type ImageCleanScope,
+  type ImageCompressionMode,
 } from '../api';
 import {
   DEFAULT_PRECOMPACT_CUSTOM_LEAD_K,
+  MAX_MAX_HISTORY_IMAGES,
+  MAX_MAX_HISTORY_IMAGE_MB,
+  MAX_MAX_SINGLE_REQUEST_IMAGES,
   MAX_PRECOMPACT_LEAD_K,
+  MIN_MAX_HISTORY_IMAGES,
+  MIN_MAX_HISTORY_IMAGE_MB,
+  MIN_MAX_SINGLE_REQUEST_IMAGES,
   MIN_PRECOMPACT_LEAD_K,
   effectivePrecompactLeadTokens,
   inputWatermarkBudget,
@@ -20,6 +28,151 @@ import { onGlobalEvent } from '../lib/globalEvents';
 
 export interface ContextCompactionSettingsPaneProps {
   onRegisterDirtyCheck?: (fn: () => boolean) => void;
+}
+
+type ContextSettingsSubTab = 'strategy' | 'multimodal';
+type MultimodalCustomField = 'singleImages' | 'historyImages' | 'historyMb';
+
+const MAX_SINGLE_REQUEST_IMAGES_PRESETS = [10, 20] as const;
+const MAX_HISTORY_IMAGES_PRESETS = [0, 20] as const;
+const MAX_HISTORY_IMAGE_MB_PRESETS = [32, 64, 0] as const;
+
+const MM_CUSTOM_SPECS: Record<
+  MultimodalCustomField,
+  {
+    key:
+      | 'max_single_request_images'
+      | 'max_history_images'
+      | 'max_history_image_mb';
+    min: number;
+    max: number;
+    defaultCustom: number;
+    maxDigits: number;
+  }
+> = {
+  singleImages: {
+    key: 'max_single_request_images',
+    min: MIN_MAX_SINGLE_REQUEST_IMAGES,
+    max: MAX_MAX_SINGLE_REQUEST_IMAGES,
+    defaultCustom: 15,
+    maxDigits: 3,
+  },
+  historyImages: {
+    key: 'max_history_images',
+    min: MIN_MAX_HISTORY_IMAGES,
+    max: MAX_MAX_HISTORY_IMAGES,
+    defaultCustom: 40,
+    maxDigits: 3,
+  },
+  historyMb: {
+    key: 'max_history_image_mb',
+    min: MIN_MAX_HISTORY_IMAGE_MB,
+    max: MAX_MAX_HISTORY_IMAGE_MB,
+    defaultCustom: 48,
+    maxDigits: 3,
+  },
+};
+
+function clampMmCustom(field: MultimodalCustomField, parsed: number): number {
+  const { min, max } = MM_CUSTOM_SPECS[field];
+  return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+interface NumericPresetOption {
+  value: number;
+  label: string;
+}
+
+function MultimodalPresetControl(props: {
+  name: string;
+  ariaLabel: string;
+  options: readonly NumericPresetOption[];
+  value: number;
+  isCustom: boolean;
+  customDisplayLabel: string;
+  customButtonLabel: string;
+  customAriaLabel: string;
+  inputAriaLabel: string;
+  unitLabel: string;
+  placeholder: number;
+  maxDigits: number;
+  editing: boolean;
+  editText: string;
+  inputRef: preact.RefObject<HTMLInputElement>;
+  onSelectPreset: (value: number) => void;
+  onStartCustom: () => void;
+  onEditText: (text: string) => void;
+  onCommitCustom: () => void;
+  onCancelCustom: () => void;
+}) {
+  return (
+    <div class="ds-seg-group" role="radiogroup" aria-label={props.ariaLabel}>
+      {props.options.map((opt) => {
+        const active = !props.editing && props.value === opt.value;
+        return (
+          <label key={opt.value} class={'ds-seg-item' + (active ? ' active' : '')}>
+            <input
+              type="radio"
+              class="ds-sr-only"
+              name={props.name}
+              value={String(opt.value)}
+              checked={active}
+              onChange={() => props.onSelectPreset(opt.value)}
+            />
+            <span>{opt.label}</span>
+          </label>
+        );
+      })}
+
+      {props.editing ? (
+        <span class="ds-seg-item active cc-seg-custom-editing">
+          <input
+            ref={props.inputRef}
+            type="text"
+            inputMode="numeric"
+            class="cc-seg-inline-input cc-seg-inline-input-mm"
+            aria-label={props.inputAriaLabel}
+            placeholder={String(props.placeholder)}
+            value={props.editText}
+            onInput={(e) =>
+              props.onEditText(
+                (e.target as HTMLInputElement).value.replace(/[^\d]/g, '').slice(0, props.maxDigits),
+              )
+            }
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                props.onCommitCustom();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                props.onCancelCustom();
+              }
+            }}
+            onBlur={props.onCommitCustom}
+          />
+          <span class="cc-seg-inline-unit" aria-hidden="true">
+            {props.unitLabel}
+          </span>
+        </span>
+      ) : (
+        <button
+          type="button"
+          role="radio"
+          aria-checked={props.isCustom}
+          class={
+            'ds-seg-item cc-seg-custom-btn' + (props.isCustom ? ' active is-custom-value' : '')
+          }
+          onClick={props.onStartCustom}
+          title={props.customAriaLabel}
+        >
+          <span class="cc-seg-custom-label">
+            {props.isCustom ? props.customDisplayLabel : props.customButtonLabel}
+          </span>
+        </button>
+      )}
+    </div>
+  );
 }
 
 const STANDARD_THRESHOLD_PRESETS = [0.80, 0.88, 0.92] as const;
@@ -64,7 +217,12 @@ function settingsEqual(a: ContextCompactionSettings, b: ContextCompactionSetting
     a.precompact_lead_tokens === b.precompact_lead_tokens &&
     Math.abs(a.precompact_max_threshold - b.precompact_max_threshold) < 0.001 &&
     a.precompact_max_wait_secs === b.precompact_max_wait_secs &&
-    Math.abs(a.fresh_keep_ratio - b.fresh_keep_ratio) < 0.001
+    Math.abs(a.fresh_keep_ratio - b.fresh_keep_ratio) < 0.001 &&
+    a.image_clean_scope === b.image_clean_scope &&
+    a.max_single_request_images === b.max_single_request_images &&
+    a.max_history_images === b.max_history_images &&
+    a.max_history_image_mb === b.max_history_image_mb &&
+    a.image_compression_mode === b.image_compression_mode
   );
 }
 
@@ -72,12 +230,16 @@ export function ContextCompactionSettingsPane({
   onRegisterDirtyCheck,
 }: ContextCompactionSettingsPaneProps) {
   const { t } = useSettings();
+  const [subTab, setSubTab] = useState<ContextSettingsSubTab>('strategy');
   const [draft, setDraft] = useState<ContextCompactionSettings>(() => ({
     ...DEFAULT_CONTEXT_COMPACTION_SETTINGS,
   }));
   const [savedSnapshot, setSavedSnapshot] = useState<ContextCompactionSettings>(() => ({
     ...DEFAULT_CONTEXT_COMPACTION_SETTINGS,
   }));
+  const [editingMmField, setEditingMmField] = useState<MultimodalCustomField | null>(null);
+  const [mmCustomText, setMmCustomText] = useState('');
+  const mmCustomInputRef = useRef<HTMLInputElement>(null);
 
   // 标准压缩水位行内自定义编辑状态
   const [editingStandardCustom, setEditingStandardCustom] = useState(false);
@@ -136,6 +298,8 @@ export function ContextCompactionSettingsPane({
     setSavedSnapshot(res);
     setEditingStandardCustom(false);
     setEditingLeadCustom(false);
+    setEditingMmField(null);
+    setMmCustomText('');
     setLeadCustomText('');
     setMaxThresholdText(String(Math.round(res.precompact_max_threshold * 100)));
     setPrecompactMaxWaitText(String(res.precompact_max_wait_secs));
@@ -309,6 +473,22 @@ export function ContextCompactionSettingsPane({
       const normalizedFresh = Number((clampedFreshPct / 100).toFixed(2));
       setFreshKeepText(String(clampedFreshPct));
 
+      let resolvedMaxSingleImages = draft.max_single_request_images;
+      let resolvedMaxHistoryImages = draft.max_history_images;
+      let resolvedMaxHistoryMb = draft.max_history_image_mb;
+      if (editingMmField) {
+        const parsedMm = Number.parseInt(mmCustomText.trim(), 10);
+        const targetField = editingMmField;
+        setEditingMmField(null);
+        setMmCustomText('');
+        if (Number.isFinite(parsedMm)) {
+          const clampedMm = clampMmCustom(targetField, parsedMm);
+          if (targetField === 'singleImages') resolvedMaxSingleImages = clampedMm;
+          else if (targetField === 'historyImages') resolvedMaxHistoryImages = clampedMm;
+          else resolvedMaxHistoryMb = clampedMm;
+        }
+      }
+
       const saved = await postContextCompactionSettings({
         ...draft,
         compact_threshold: resolvedThreshold,
@@ -316,6 +496,9 @@ export function ContextCompactionSettingsPane({
         precompact_max_threshold: normalizedMax,
         precompact_max_wait_secs: normalizedMaxWaitSecs,
         fresh_keep_ratio: normalizedFresh,
+        max_single_request_images: resolvedMaxSingleImages,
+        max_history_images: resolvedMaxHistoryImages,
+        max_history_image_mb: resolvedMaxHistoryMb,
       });
       syncUiFromSettings(saved);
       window.dispatchEvent(
@@ -365,6 +548,8 @@ export function ContextCompactionSettingsPane({
     setDraft({ ...DEFAULT_CONTEXT_COMPACTION_SETTINGS });
     setEditingStandardCustom(false);
     setEditingLeadCustom(false);
+    setEditingMmField(null);
+    setMmCustomText('');
     setLeadCustomText('');
     setMaxThresholdText(
       String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.precompact_max_threshold * 100)),
@@ -375,6 +560,45 @@ export function ContextCompactionSettingsPane({
     setFreshKeepText(
       String(Math.round(DEFAULT_CONTEXT_COMPACTION_SETTINGS.fresh_keep_ratio * 100)),
     );
+  };
+
+  const selectMmPreset = (field: MultimodalCustomField, val: number) => {
+    if (editingMmField === field) {
+      setEditingMmField(null);
+      setMmCustomText('');
+    }
+    updateDraft(MM_CUSTOM_SPECS[field].key, val);
+  };
+
+  const startEditingMmCustom = (field: MultimodalCustomField) => {
+    const spec = MM_CUSTOM_SPECS[field];
+    const current = draft[spec.key];
+    const initial = current > 0 ? current : spec.defaultCustom;
+    setMmCustomText(String(initial));
+    setEditingMmField(field);
+    window.requestAnimationFrame(() => {
+      mmCustomInputRef.current?.focus();
+      mmCustomInputRef.current?.select();
+    });
+  };
+
+  const commitMmCustom = (field: MultimodalCustomField) => {
+    const parsed = Number.parseInt(mmCustomText.trim(), 10);
+    setEditingMmField((prev) => (prev === field ? null : prev));
+    if (!Number.isFinite(parsed)) return;
+    updateDraft(MM_CUSTOM_SPECS[field].key, clampMmCustom(field, parsed));
+  };
+
+  const cancelMmCustom = () => {
+    setEditingMmField(null);
+  };
+
+  const handleSubTabChange = (nextTab: ContextSettingsSubTab) => {
+    if (nextTab === subTab) return;
+    if (editingStandardCustom) commitStandardCustom();
+    if (editingLeadCustom) commitLeadCustom();
+    if (editingMmField) commitMmCustom(editingMmField);
+    setSubTab(nextTab);
   };
 
   // 行内进入标准压缩水位自定义编辑
@@ -560,13 +784,57 @@ export function ContextCompactionSettingsPane({
     updateDraft('compaction_strategy', mode);
   };
 
+  const setImageCleanScope = (scope: ImageCleanScope) => {
+    updateDraft('image_clean_scope', scope);
+  };
+
+  const setImageCompressionMode = (mode: ImageCompressionMode) => {
+    updateDraft('image_compression_mode', mode);
+  };
+
+  const isSingleImagesCustom = !MAX_SINGLE_REQUEST_IMAGES_PRESETS.some(
+    (p) => p === draft.max_single_request_images,
+  );
+  const isHistoryImagesCustom = !MAX_HISTORY_IMAGES_PRESETS.some(
+    (p) => p === draft.max_history_images,
+  );
+  const isHistoryMbCustom = !MAX_HISTORY_IMAGE_MB_PRESETS.some(
+    (p) => p === draft.max_history_image_mb,
+  );
+
   return (
     <div class="system-settings-pane ds-settings-pane cc-settings-pane">
-      {/* 顶部标题与操作栏（与系统设置页签完全对齐） */}
+      {/* 顶部标题与子菜单切换 + 操作栏 */}
       <div class="ds-pane-header">
-        <h4 class="system-settings-pane-title">
-          {t('settings.tabContext')}
-        </h4>
+        <div class="cc-header-left">
+          <h4 class="system-settings-pane-title">
+            {t('settings.tabContext')}
+          </h4>
+          <div
+            class="settings-v2-seg-group cc-subtab-group"
+            role="tablist"
+            aria-label={t('settings.tabContext')}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'strategy'}
+              class={'settings-v2-seg-btn' + (subTab === 'strategy' ? ' active' : '')}
+              onClick={() => handleSubTabChange('strategy')}
+            >
+              {t('settings.contextSubTabStrategy')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'multimodal'}
+              class={'settings-v2-seg-btn' + (subTab === 'multimodal' ? ' active' : '')}
+              onClick={() => handleSubTabChange('multimodal')}
+            >
+              {t('settings.contextSubTabMultimodal')}
+            </button>
+          </div>
+        </div>
         <div class="ds-pane-header-actions">
           {savedSuccess && (
             <span class="system-settings-saved-hint" role="status">
@@ -599,6 +867,8 @@ export function ContextCompactionSettingsPane({
         </div>
       </div>
 
+      {subTab === 'strategy' ? (
+        <>
       {/* 1. 核心压缩策略切换（预压缩 / 传统） */}
       <div class="ds-settings-list cc-strategy-block">
         <div class="ds-setting-row cc-strategy-row">
@@ -1057,6 +1327,220 @@ export function ContextCompactionSettingsPane({
           </div>
         </div>
       </div>
+        </>
+      ) : (
+        <>
+          {/* 多模态历史保鲜与单次请求上限控制 */}
+          <div class="cc-strategy-banner is-precompute">
+            <span class="cc-strategy-dot" aria-hidden="true" />
+            <span class="cc-strategy-banner-text">{t('settings.mmOverviewBanner')}</span>
+          </div>
+
+          <div class="ds-settings-list">
+            {/* 1. 历史清理范围：工具图 | 工具图+用户图 */}
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.mmCleanScopeTitle')}</span>
+                <span class="ds-setting-desc">{t('settings.mmCleanScopeDesc')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <div
+                  class="ds-seg-group"
+                  role="radiogroup"
+                  aria-label={t('settings.mmCleanScopeTitle')}
+                >
+                  <label
+                    class={
+                      'ds-seg-item' + (draft.image_clean_scope === 'synthetic_only' ? ' active' : '')
+                    }
+                  >
+                    <input
+                      type="radio"
+                      class="ds-sr-only"
+                      name="image_clean_scope"
+                      value="synthetic_only"
+                      checked={draft.image_clean_scope === 'synthetic_only'}
+                      onChange={() => setImageCleanScope('synthetic_only')}
+                    />
+                    <span>{t('settings.mmCleanScopeTools')}</span>
+                  </label>
+                  <label
+                    class={'ds-seg-item' + (draft.image_clean_scope === 'all' ? ' active' : '')}
+                  >
+                    <input
+                      type="radio"
+                      class="ds-sr-only"
+                      name="image_clean_scope"
+                      value="all"
+                      checked={draft.image_clean_scope === 'all'}
+                      onChange={() => setImageCleanScope('all')}
+                    />
+                    <span>{t('settings.mmCleanScopeAll')}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. 单次请求最大图片张数：10 张 | 20 张 | 自定义 */}
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.mmSingleMaxImagesTitle')}</span>
+                <span class="ds-setting-desc">{t('settings.mmSingleMaxImagesDesc')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <MultimodalPresetControl
+                  name="max_single_request_images"
+                  ariaLabel={t('settings.mmSingleMaxImagesTitle')}
+                  options={[
+                    { value: 10, label: t('settings.mmImagesCountPreset', { n: '10' }) },
+                    { value: 20, label: t('settings.mmImagesCountPreset', { n: '20' }) },
+                  ]}
+                  value={draft.max_single_request_images}
+                  isCustom={isSingleImagesCustom}
+                  customDisplayLabel={t('settings.mmImagesCountPreset', {
+                    n: String(draft.max_single_request_images),
+                  })}
+                  customButtonLabel={t('settings.contextThresholdCustom')}
+                  customAriaLabel={t('settings.mmSingleMaxImagesCustomAria')}
+                  inputAriaLabel={t('settings.mmSingleMaxImagesInputAria')}
+                  unitLabel={t('settings.mmUnitImages')}
+                  placeholder={MM_CUSTOM_SPECS.singleImages.defaultCustom}
+                  maxDigits={MM_CUSTOM_SPECS.singleImages.maxDigits}
+                  editing={editingMmField === 'singleImages'}
+                  editText={mmCustomText}
+                  inputRef={mmCustomInputRef}
+                  onSelectPreset={(v) => selectMmPreset('singleImages', v)}
+                  onStartCustom={() => startEditingMmCustom('singleImages')}
+                  onEditText={setMmCustomText}
+                  onCommitCustom={() => commitMmCustom('singleImages')}
+                  onCancelCustom={cancelMmCustom}
+                />
+              </div>
+            </div>
+
+            {/* 4. 历史最大图片张数：不限 | 20 张 | 自定义 */}
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.mmHistoryMaxImagesTitle')}</span>
+                <span class="ds-setting-desc">{t('settings.mmHistoryMaxImagesDesc')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <MultimodalPresetControl
+                  name="max_history_images"
+                  ariaLabel={t('settings.mmHistoryMaxImagesTitle')}
+                  options={[
+                    { value: 0, label: t('settings.mmUnlimited') },
+                    { value: 20, label: t('settings.mmImagesCountPreset', { n: '20' }) },
+                  ]}
+                  value={draft.max_history_images}
+                  isCustom={isHistoryImagesCustom}
+                  customDisplayLabel={t('settings.mmImagesCountPreset', {
+                    n: String(draft.max_history_images),
+                  })}
+                  customButtonLabel={t('settings.contextThresholdCustom')}
+                  customAriaLabel={t('settings.mmHistoryMaxImagesCustomAria')}
+                  inputAriaLabel={t('settings.mmHistoryMaxImagesInputAria')}
+                  unitLabel={t('settings.mmUnitImages')}
+                  placeholder={MM_CUSTOM_SPECS.historyImages.defaultCustom}
+                  maxDigits={MM_CUSTOM_SPECS.historyImages.maxDigits}
+                  editing={editingMmField === 'historyImages'}
+                  editText={mmCustomText}
+                  inputRef={mmCustomInputRef}
+                  onSelectPreset={(v) => selectMmPreset('historyImages', v)}
+                  onStartCustom={() => startEditingMmCustom('historyImages')}
+                  onEditText={setMmCustomText}
+                  onCommitCustom={() => commitMmCustom('historyImages')}
+                  onCancelCustom={cancelMmCustom}
+                />
+              </div>
+            </div>
+
+            {/* 5. 历史累积图片内存上限：32 MB | 64 MB | 不限 | 自定义 */}
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.mmHistoryMaxMemoryTitle')}</span>
+                <span class="ds-setting-desc">{t('settings.mmHistoryMaxMemoryDesc')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <MultimodalPresetControl
+                  name="max_history_image_mb"
+                  ariaLabel={t('settings.mmHistoryMaxMemoryTitle')}
+                  options={[
+                    { value: 32, label: t('settings.mmHistoryMaxMemoryPreset', { n: '32' }) },
+                    { value: 64, label: t('settings.mmHistoryMaxMemoryPreset', { n: '64' }) },
+                    { value: 0, label: t('settings.mmUnlimited') },
+                  ]}
+                  value={draft.max_history_image_mb}
+                  isCustom={isHistoryMbCustom}
+                  customDisplayLabel={t('settings.mmHistoryMaxMemoryPreset', {
+                    n: String(draft.max_history_image_mb),
+                  })}
+                  customButtonLabel={t('settings.contextThresholdCustom')}
+                  customAriaLabel={t('settings.mmHistoryMaxMemoryCustomAria')}
+                  inputAriaLabel={t('settings.mmHistoryMaxMemoryInputAria')}
+                  unitLabel={t('settings.mmUnitMb')}
+                  placeholder={MM_CUSTOM_SPECS.historyMb.defaultCustom}
+                  maxDigits={MM_CUSTOM_SPECS.historyMb.maxDigits}
+                  editing={editingMmField === 'historyMb'}
+                  editText={mmCustomText}
+                  inputRef={mmCustomInputRef}
+                  onSelectPreset={(v) => selectMmPreset('historyMb', v)}
+                  onStartCustom={() => startEditingMmCustom('historyMb')}
+                  onEditText={setMmCustomText}
+                  onCommitCustom={() => commitMmCustom('historyMb')}
+                  onCancelCustom={cancelMmCustom}
+                />
+              </div>
+            </div>
+
+            {/* 6. 图片压缩：自动 | 不压缩 */}
+            <div class="ds-setting-row">
+              <div class="ds-setting-info">
+                <span class="ds-setting-title">{t('settings.mmImageCompressTitle')}</span>
+                <span class="ds-setting-desc">{t('settings.mmImageCompressDesc')}</span>
+              </div>
+              <div class="ds-setting-control">
+                <div
+                  class="ds-seg-group"
+                  role="radiogroup"
+                  aria-label={t('settings.mmImageCompressTitle')}
+                >
+                  <label
+                    class={
+                      'ds-seg-item' + (draft.image_compression_mode === 'auto' ? ' active' : '')
+                    }
+                  >
+                    <input
+                      type="radio"
+                      class="ds-sr-only"
+                      name="image_compression_mode"
+                      value="auto"
+                      checked={draft.image_compression_mode === 'auto'}
+                      onChange={() => setImageCompressionMode('auto')}
+                    />
+                    <span>{t('settings.mmImageCompressAuto')}</span>
+                  </label>
+                  <label
+                    class={
+                      'ds-seg-item' + (draft.image_compression_mode === 'none' ? ' active' : '')
+                    }
+                  >
+                    <input
+                      type="radio"
+                      class="ds-sr-only"
+                      name="image_compression_mode"
+                      value="none"
+                      checked={draft.image_compression_mode === 'none'}
+                      onChange={() => setImageCompressionMode('none')}
+                    />
+                    <span>{t('settings.mmImageCompressOff')}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

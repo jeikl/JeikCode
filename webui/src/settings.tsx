@@ -8,11 +8,14 @@ import { messages, ensureLocaleLoaded, Lang, MsgKey } from './i18n';
 import {
   getBootstrap,
   getConfig,
+  getContextCompactionSettings,
   getDesktopSettings,
   postAutoGitSync,
   postDesktopSettings,
   postLanguage,
+  type ContextCompactionSettings,
   type DesktopSettings,
+  type ImageCompressionMode,
   type ProcessDisplayMode,
 } from './api';
 import { Theme, EffectiveTheme, resolveEffectiveTheme } from './lib/theme';
@@ -52,6 +55,22 @@ interface SettingsCtx {
   /** 工作过程展示模式：'key_details'（关键细节）或 'full'（完整过程）。 */
   processDisplayMode: ProcessDisplayMode;
   setProcessDisplayMode: (mode: ProcessDisplayMode) => Promise<void>;
+  /** 单次请求最大图片张数（粘贴/编辑/交互提问同步读取）。 */
+  maxSingleRequestImages: number;
+  /** 图片压缩模式（'auto' | 'none'）。 */
+  imageCompressionMode: ImageCompressionMode;
+}
+
+const DEFAULT_MAX_SINGLE_REQUEST_IMAGES = 10;
+
+function normalizeSingleImagesPref(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_MAX_SINGLE_REQUEST_IMAGES;
+  const n = Math.round(raw);
+  return n <= 0 ? DEFAULT_MAX_SINGLE_REQUEST_IMAGES : Math.min(100, Math.max(1, n));
+}
+
+function normalizeCompressionPref(raw: unknown): ImageCompressionMode {
+  return raw === 'none' ? 'none' : 'auto';
 }
 
 const Ctx = createContext<SettingsCtx | null>(null);
@@ -195,6 +214,8 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
   const [chatModifiedFileAction, setChatModifiedFileActionState] = useState<ChatModifiedFileAction>(readChatModifiedFileAction);
   const [headerFoldEnabled, setHeaderFoldEnabledState] = useState<boolean>(readHeaderFold);
   const [processDisplayMode, setProcessDisplayModeState] = useState<ProcessDisplayMode>(readProcessDisplayMode);
+  const [maxSingleRequestImages, setMaxSingleRequestImages] = useState<number>(DEFAULT_MAX_SINGLE_REQUEST_IMAGES);
+  const [imageCompressionMode, setImageCompressionMode] = useState<ImageCompressionMode>('auto');
   const [, setLocaleRevision] = useState<number>(0);
 
   // 若选用按需拆分的非默认语种，后台拉取对应分包并在到达后平滑刷新文案
@@ -464,6 +485,34 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
     };
   }, []);
 
+  // 同步多模态单次上限与压缩开关，确保主对话框、气泡编辑重发与交互提问卡片即时生效
+  useEffect(() => {
+    let cancelled = false;
+    const applyContextPrefs = (settings: Partial<ContextCompactionSettings> | null | undefined) => {
+      if (cancelled || !settings) return;
+      setMaxSingleRequestImages(normalizeSingleImagesPref(settings.max_single_request_images));
+      setImageCompressionMode(normalizeCompressionPref(settings.image_compression_mode));
+    };
+    if (typeof getContextCompactionSettings === 'function') {
+      void getContextCompactionSettings()
+        .then(applyContextPrefs)
+        .catch(() => {});
+    }
+    const onContextSettings = (event: Event) => {
+      const settings = (event as CustomEvent<{ settings?: Partial<ContextCompactionSettings> }>).detail?.settings;
+      applyContextPrefs(settings);
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('jeikcode:context_settings_changed', onContextSettings);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('jeikcode:context_settings_changed', onContextSettings);
+      }
+    };
+  }, []);
+
   function setProcessDisplayMode(next: ProcessDisplayMode): Promise<void> {
     processDisplayVersion.current += 1;
     applyProcessDisplayMirror(next);
@@ -591,7 +640,7 @@ export function SettingsProvider({ children }: { children: ComponentChildren }) 
 
   return (
     <Ctx.Provider
-      value={{ theme, effectiveTheme, setTheme, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction, headerFoldEnabled, setHeaderFoldEnabled, processDisplayMode, setProcessDisplayMode }}
+      value={{ theme, effectiveTheme, setTheme, lang, setLang, t, githubLogo, updateDead, autoGitSync, setAutoGitSync, escUndoEnabled, setEscUndoEnabled, chatModifiedFileAction, setChatModifiedFileAction, headerFoldEnabled, setHeaderFoldEnabled, processDisplayMode, setProcessDisplayMode, maxSingleRequestImages, imageCompressionMode }}
     >
       {children}
     </Ctx.Provider>
@@ -602,6 +651,18 @@ export function useSettings(): SettingsCtx {
   const c = useContext(Ctx);
   if (!c) throw new Error('useSettings must be used within <SettingsProvider>');
   return c;
+}
+
+/** 读取多模态粘贴上限与压缩偏好；在独立测试/未挂载 Provider 时安全回退默认值。 */
+export function useContextCompactionPrefs(): {
+  maxSingleRequestImages: number;
+  imageCompressionMode: ImageCompressionMode;
+} {
+  const c = useContext(Ctx);
+  return {
+    maxSingleRequestImages: c?.maxSingleRequestImages ?? DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+    imageCompressionMode: c?.imageCompressionMode ?? 'auto',
+  };
 }
 
 /** Convenience hook when a component only needs the translator. */

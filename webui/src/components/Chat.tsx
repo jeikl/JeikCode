@@ -207,9 +207,9 @@ import { lookupMarkdownGitFile } from '../lib/markdownGitFile';
 import { useSettings } from '../settings';
 import type { MsgKey } from '../i18n';
 import {
-  MAX_IMAGES,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_MB,
+  MAX_TOTAL_IMAGE_BASE64_BYTES,
   MAX_TOTAL_IMAGE_MB,
   ACCEPTED_IMAGE_INPUT_ACCEPT,
   adaptiveImageBudget,
@@ -596,7 +596,14 @@ export function Chat({
   onLiveReview,
   onBindReviewDismiss,
 }: ChatProps) {
-  const { t, escUndoEnabled, chatModifiedFileAction, processDisplayMode } = useSettings();
+  const {
+    t,
+    escUndoEnabled,
+    chatModifiedFileAction,
+    processDisplayMode,
+    maxSingleRequestImages,
+    imageCompressionMode,
+  } = useSettings();
   // Read by window-level keydown handlers that intentionally keep a stable
   // listener instead of re-subscribing on every settings change.
   const escUndoEnabledRef = useRef(escUndoEnabled);
@@ -15125,13 +15132,21 @@ export function Chat({
     const existingImages = pendingAttach
       .filter((item): item is PendingImage => item.kind === 'image')
       .map((item) => item.image);
+    const availableSlots = Math.max(0, maxSingleRequestImages - existingImages.length);
+    const countExceededOnInput = allowedImages.length > availableSlots;
+    const imagesToProcess = allowedImages.slice(0, availableSlots);
     const budget = adaptiveImageBudget(
       imageBase64Bytes(existingImages),
       existingImages.length,
-      allowedImages.length,
+      imagesToProcess.length,
+      MAX_TOTAL_IMAGE_BASE64_BYTES,
+      maxSingleRequestImages,
     );
     const parsedResults = await Promise.all(
-      allowedImages.map(async (file) => ({ file, image: await fileToImageData(file, budget) })),
+      imagesToProcess.map(async (file) => ({
+        file,
+        image: await fileToImageData(file, budget, { compressionMode: imageCompressionMode }),
+      })),
     );
     // 浏览器解不开的格式（如 Windows Chrome 上的 HEIC/TIFF）会被丢弃：必须明确告知用户，
     // 否则表现为“上传了但什么都没发生”；也绝不能把原始字节错标 MIME 发给模型（那是坏图）。
@@ -15140,6 +15155,8 @@ export function Chat({
     const { accepted: nextImages, skippedCountLimit, skippedByteBudget } = appendImagesWithinBudget(
       existingImages,
       parsed,
+      maxSingleRequestImages,
+      MAX_TOTAL_IMAGE_BASE64_BYTES,
     );
     if (oversizedImages.length > 0) {
       setAttachError(t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) }));
@@ -15147,8 +15164,8 @@ export function Chat({
       setAttachError(t('attach.undecodable', { name: undecodable[0].name }));
     } else if (skippedByteBudget > 0) {
       setAttachError(t('attach.totalTooLarge', { mb: String(MAX_TOTAL_IMAGE_MB) }));
-    } else if (skippedCountLimit > 0) {
-      setAttachError(t('attach.maxImages', { limit: String(MAX_IMAGES) }));
+    } else if (countExceededOnInput || skippedCountLimit > 0) {
+      setAttachError(t('attach.maxImages', { limit: String(maxSingleRequestImages) }));
     } else {
       setAttachError(null);
     }

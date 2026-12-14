@@ -3878,6 +3878,7 @@ impl RunningAgent {
         // OVERFLOW recovery counter for the CURRENT round: incremented each time a hard
         // context-overflow triggers a compact-and-retry; reset to 0 on a successful open.
         let mut overflow_attempt: u8 = 0;
+        let mut media_budget_scale_shift: u8 = 0;
         let mut active_overflow_notice: Option<(String, u32, u32)> = None;
         // 跨协议/跨模型思考块与无签名工具 400/422 两阶段提交自愈状态（每逻辑轮限触发 1 次）。
         let mut reasoning_compat_retried_this_round = false;
@@ -4119,6 +4120,15 @@ impl RunningAgent {
             // provider can spuriously compact persistent conversation state, while
             // synthesized results can make the final wire larger than estimated.
             Conversation::repair_pairing(&mut messages);
+            {
+                let runtime_cfg = self.effective_compaction_config().unwrap_or_default();
+                let _ = crate::image_budget::project_outgoing_images(
+                    &mut messages,
+                    &runtime_cfg,
+                    self.provider.supports_vision(),
+                    media_budget_scale_shift,
+                );
+            }
             let round_pinned = self.provider.pinned_snapshot();
             if round_pinned.model_name != observed_model_window.0
                 || round_pinned.context_window != observed_model_window.1
@@ -4381,6 +4391,26 @@ impl RunningAgent {
                     msg.filter_reasoning_for_scope(&target_scope, true);
                 }
             }
+            let outgoing_image_count = {
+                let runtime_cfg = self.effective_compaction_config().unwrap_or_default();
+                let projection = crate::image_budget::project_outgoing_images(
+                    &mut messages,
+                    &runtime_cfg,
+                    self.provider.supports_vision(),
+                    media_budget_scale_shift,
+                );
+                if projection.evicted_count > 0 {
+                    tracing::info!(
+                        target: "jeikcode_kernel::agent",
+                        evicted = projection.evicted_count,
+                        kept = projection.kept_count,
+                        kept_bytes = projection.kept_bytes,
+                        vision = self.provider.supports_vision(),
+                        "outgoing multimodal image budget projection applied"
+                    );
+                }
+                projection.kept_count
+            };
             // PRE-SEND over-window advisory (at most ONCE per turn — the
             // `over_window_warned` latch survives the empty-retry / provider-retry
             // `round -= 1` decrements that would otherwise re-trip a round-based
@@ -4541,6 +4571,7 @@ impl RunningAgent {
                         .await;
                     }
                     overflow_attempt = 0; // a successful open resets the per-round counter
+                    media_budget_scale_shift = 0;
                     s
                 }
                 Err(e) if soft_landing_active => {
@@ -4555,6 +4586,22 @@ impl RunningAgent {
                     self.finish_turn(convo, StopReason::MaxRounds, &turn_ctx)
                         .await;
                     return;
+                }
+                Err(e)
+                    if e.is_media_limit_error()
+                        && outgoing_image_count > 1
+                        && media_budget_scale_shift < MAX_OVERFLOW_ATTEMPTS =>
+                {
+                    media_budget_scale_shift = media_budget_scale_shift.saturating_add(1);
+                    tracing::warn!(
+                        target: "jeikcode_kernel::agent",
+                        shift = media_budget_scale_shift,
+                        outgoing_image_count,
+                        error = %e.message,
+                        "upstream rejected multimodal image count/payload; shrinking outgoing image budget and retrying round"
+                    );
+                    round -= 1;
+                    continue;
                 }
                 // HARD OVERFLOW recovery (OFF the normal path): the prompt exceeded the
                 // window and was rejected wholesale. That prompt was never cached, so the

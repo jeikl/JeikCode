@@ -67,6 +67,7 @@ pub mod write;
 pub mod write_approval;
 pub mod write_state;
 
+pub use crate::image_pipeline::ToolImagePipelineMiddleware;
 pub use crate::shell_names::{
     extract_shell_command, is_shell_tool_name, SHELL_COMMAND_ALIASES, SHELL_COMMAND_KEY,
     SHELL_TOOL_ALIASES, SHELL_TOOL_NAME,

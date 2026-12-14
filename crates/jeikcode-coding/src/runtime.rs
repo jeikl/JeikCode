@@ -11823,6 +11823,7 @@ mod tests {
                 images: vec![ImageContent {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
+                    origin: None,
                 }],
                 display_text: None,
             })
@@ -11896,6 +11897,7 @@ mod tests {
                 images: vec![ImageContent {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
+                    origin: None,
                 }],
                 display_text: None,
             })
@@ -11960,6 +11962,7 @@ mod tests {
                 images: vec![ImageContent {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
+                    origin: None,
                 }],
                 display_text: None,
             })
@@ -12045,6 +12048,7 @@ mod tests {
                 images: vec![ImageContent {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
+                    origin: None,
                 }],
                 display_text: None,
             })
@@ -12125,6 +12129,7 @@ mod tests {
                 images: vec![ImageContent {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
+                    origin: None,
                 }],
                 display_text: None,
             })

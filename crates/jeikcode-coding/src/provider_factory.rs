@@ -155,6 +155,7 @@ impl CodingProviderFactory for DefaultCodingProviderFactory {
                 ac.reasoning_policy =
                     ReasoningPolicy::from_config(cfg.reasoning_history.as_deref())
                         .map_err(ProviderBuildError::Adapter)?;
+                ac.supports_vision = cfg.supports_vision;
                 ac.user_agent = Some(ua.clone());
                 ac.skip_tls_verify = cfg.skip_tls_verify;
                 ac.provider_identity = provider_identity.clone();

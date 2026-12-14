@@ -4,6 +4,11 @@ import {
   effectivePrecompactLeadTokens,
   inputWatermarkBudget,
   minPrecompactRunwayTokens,
+  normalizeImageCleanScope,
+  normalizeImageCompressionMode,
+  normalizeMaxHistoryImageMb,
+  normalizeMaxHistoryImages,
+  normalizeMaxSingleRequestImages,
   normalizePrecompactLeadTokens,
   precomputeWindowEligible,
 } from './contextCompaction.ts';
@@ -57,4 +62,29 @@ test('precomputeWindowEligible unlocks 64K under Auto mode while catching 45K ma
   assert.equal(minPrecompactRunwayTokens(w64), 7_200);
   assert.equal(precomputeWindowEligible(w64, 0.88, 0), true);
   assert.equal(precomputeWindowEligible(w64, 0.88, 45_000), false);
+});
+
+test('multimodal compaction normalizers enforce sentinel and clamped positive bounds', () => {
+  assert.equal(normalizeImageCleanScope('all'), 'all');
+  assert.equal(normalizeImageCleanScope('synthetic_only'), 'synthetic_only');
+  assert.equal(normalizeImageCleanScope('unexpected'), 'synthetic_only');
+
+  assert.equal(normalizeImageCompressionMode('auto'), 'auto');
+  assert.equal(normalizeImageCompressionMode('none'), 'none');
+  assert.equal(normalizeImageCompressionMode('unexpected'), 'auto');
+
+  assert.equal(normalizeMaxSingleRequestImages(undefined), 10);
+  assert.equal(normalizeMaxSingleRequestImages(0), 10);
+  assert.equal(normalizeMaxSingleRequestImages(20), 20);
+  assert.equal(normalizeMaxSingleRequestImages(999), 100);
+
+  assert.equal(normalizeMaxHistoryImages(undefined), 0);
+  assert.equal(normalizeMaxHistoryImages(0), 0);
+  assert.equal(normalizeMaxHistoryImages(20), 20);
+  assert.equal(normalizeMaxHistoryImages(999), 500);
+
+  assert.equal(normalizeMaxHistoryImageMb(undefined), 32);
+  assert.equal(normalizeMaxHistoryImageMb(0), 0);
+  assert.equal(normalizeMaxHistoryImageMb(1024), 512);
+  assert.equal(normalizeMaxHistoryImageMb(48), 48);
 });

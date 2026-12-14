@@ -75,8 +75,10 @@ pub struct AnthropicConfig {
     pub thinking_type: Option<String>,
     /// Explicit reasoning model flag; `Some(true)` ⇒ `ReasoningPolicy::Include`, `Some(false)` ⇒ `ReasoningPolicy::Exclude`.
     pub reasoning_model: Option<bool>,
-    /// Explicit reasoning round-trip policy; `None` ⇒ derived from the model name and base URL.
+    /// Reasoning round-trip policy (`None` -> derive from model/base_url).
     pub reasoning_policy: Option<ReasoningPolicy>,
+    /// 模型是否支持原生多模态图片输入（默认 `true`，透传自上层模型能力配置）。
+    pub supports_vision: bool,
     /// Forward sampling params (`temperature` / future `top_p` / `top_k`) on the wire.
     /// **Off by default** because the default model is a modern Claude (Opus 4.7+),
     /// which REMOVED these — sending `temperature` 400s — and extended thinking is
@@ -133,6 +135,7 @@ impl AnthropicConfig {
             thinking_type: None,
             reasoning_model: None,
             reasoning_policy: None,
+            supports_vision: true,
             send_sampling_params: false,
             idle_timeout: jeikcode_kernel::timeouts::TimeoutPolicy::production().idle_watchdog(),
             open_timeout: jeikcode_kernel::timeouts::TimeoutPolicy::production().open,
@@ -230,6 +233,10 @@ impl LlmProvider for AnthropicProvider {
 
     fn provider_scope(&self) -> String {
         self.scope()
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.cfg.supports_vision
     }
 
     fn bind_session_id(&self, session_id: &str) {
@@ -608,6 +615,7 @@ fn build_request_body_full(
         &target_scope,
         Some(&cfg.base_url),
         allow_same_host_raw,
+        cfg.supports_vision,
     );
 
     // 动态 4-breakpoint 缓存预算分配器（Tools -> System[最多2个] -> 末尾消息），确保总计永不超 4。
@@ -797,7 +805,7 @@ fn format_messages_for_scope(
     echo_thinking: bool,
     target_scope: &str,
 ) -> (Vec<String>, Vec<Value>) {
-    format_messages_for_scope_with_host(messages, echo_thinking, target_scope, None, true)
+    format_messages_for_scope_with_host(messages, echo_thinking, target_scope, None, true, true)
 }
 
 fn format_messages_for_scope_with_host(
@@ -806,6 +814,7 @@ fn format_messages_for_scope_with_host(
     target_scope: &str,
     target_base_url: Option<&str>,
     allow_same_host_raw: bool,
+    supports_vision: bool,
 ) -> (Vec<String>, Vec<Value>) {
     // 清洗全部 tool_use.id / tool_result.tool_use_id 至 `^[a-zA-Z0-9_-]+$` 并保持配对一致。
     let id_map = super::scrub_tool_call_id_map(messages, super::ToolIdScrubMode::Anthropic);
@@ -836,7 +845,7 @@ fn format_messages_for_scope_with_host(
             }
             Role::User => {
                 seen_non_system = true;
-                if let Some(user_msg) = format_user_message(m) {
+                if let Some(user_msg) = format_user_message(m, supports_vision) {
                     out.push(user_msg);
                 }
                 i += 1;
@@ -929,12 +938,20 @@ fn content_to_blocks(content: Value) -> Vec<Value> {
 }
 
 /// A `user` message. 严禁发出 `"content": ""` 空用户消息（Anthropic 必报 400）；
-/// 纯空白且无图片时返回 `None` 跳过。
-fn format_user_message(m: &Message) -> Option<Value> {
+/// 纯空白且无图片时返回 `None` 跳过；模型不支持视觉时剥离 `image` 块仅保留文本。
+fn format_user_message(m: &Message, supports_vision: bool) -> Option<Value> {
     let text = crate::reminder::unwrap_strong_reminders(&m.text);
     let has_text = !text.trim().is_empty();
-    if m.images.is_empty() {
-        return has_text.then(|| json!({ "role": "user", "content": text }));
+    if m.images.is_empty() || !supports_vision {
+        if has_text {
+            return Some(json!({ "role": "user", "content": text }));
+        }
+        return (!m.images.is_empty()).then(|| {
+            json!({
+                "role": "user",
+                "content": "[Image omitted: active model lacks vision support.]"
+            })
+        });
     }
     let mut parts: Vec<Value> = Vec::with_capacity(m.images.len() + 1);
     if has_text {
@@ -2173,6 +2190,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         let (_s, out) = format_messages(&[m], false);
@@ -2182,6 +2200,27 @@ mod tests {
             c[1],
             json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}})
         );
+    }
+
+    #[test]
+    fn user_images_degrade_when_supports_vision_false() {
+        let m = Message::user_with_images(
+            "check screenshot",
+            vec![ImageContent {
+                media_type: "image/png".into(),
+                data: "QUJD".into(),
+                origin: None,
+            }],
+        );
+        let (_s, out) = super::format_messages_for_scope_with_host(
+            &[m],
+            false,
+            "anthropic:default::claude-text-only",
+            None,
+            true,
+            false,
+        );
+        assert_eq!(out[0]["content"], json!("check screenshot"));
     }
 
     #[test]

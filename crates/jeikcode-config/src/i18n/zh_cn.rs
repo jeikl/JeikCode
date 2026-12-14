@@ -1147,6 +1147,11 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             model, provider
         )
         .into(),
+        Msg::AttachMaxImagesLimit { limit } => format!(
+            "单次请求最多可添加 {} 张图片，可在系统设置调高上限。",
+            limit
+        )
+        .into(),
         // ── --dangerously-skip-permissions / -y ──
         Msg::BypassWarningBanner =>
             "\u{26a0} --dangerously-skip-permissions 已启用：所有工具调用将自动批准（无权限提示）\n".into(),

@@ -306,6 +306,8 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
             format!("✓ JeikCode CLI가 PATH에 설치되었습니다: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>
             format!("JeikCode CLI를 PATH에 설치하지 못했습니다: {error}").into(),
+        Msg::AttachMaxImagesLimit { limit } =>
+            format!("요청당 최대 {limit}장의 이미지만 첨부할 수 있습니다. 시스템 설정에서 상한을 높일 수 있습니다.").into(),
         _ => super::en::en(msg),
     }
 }

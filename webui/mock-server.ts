@@ -4,6 +4,13 @@ import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import pathMod from 'node:path';
 import { MockSettingsStore } from './mock-settings-state';
+import {
+  normalizeImageCleanScope,
+  normalizeImageCompressionMode,
+  normalizeMaxHistoryImageMb,
+  normalizeMaxHistoryImages,
+  normalizeMaxSingleRequestImages,
+} from './src/lib/contextCompaction.ts';
 
 const mockSettingsStore = new MockSettingsStore();
 
@@ -2188,6 +2195,33 @@ export function mockApiPlugin(): Plugin {
               if (typeof body?.fresh_keep_ratio === 'number' && Number.isFinite(body.fresh_keep_ratio)) {
                 const maxFresh = Math.min(0.5, Number(Math.max(0.1, next.compact_threshold - 0.1).toFixed(2)));
                 next.fresh_keep_ratio = Math.min(maxFresh, Math.max(0, Number(body.fresh_keep_ratio.toFixed(2))));
+              }
+              if (body?.image_clean_scope !== undefined) {
+                next.image_clean_scope = normalizeImageCleanScope(body.image_clean_scope, next.image_clean_scope);
+              }
+              if (body?.max_single_request_images !== undefined) {
+                next.max_single_request_images = normalizeMaxSingleRequestImages(
+                  body.max_single_request_images,
+                  next.max_single_request_images,
+                );
+              }
+              if (body?.max_history_images !== undefined) {
+                next.max_history_images = normalizeMaxHistoryImages(
+                  body.max_history_images,
+                  next.max_history_images,
+                );
+              }
+              if (body?.max_history_image_mb !== undefined) {
+                next.max_history_image_mb = normalizeMaxHistoryImageMb(
+                  body.max_history_image_mb,
+                  next.max_history_image_mb,
+                );
+              }
+              if (body?.image_compression_mode !== undefined) {
+                next.image_compression_mode = normalizeImageCompressionMode(
+                  body.image_compression_mode,
+                  next.image_compression_mode,
+                );
               }
               mockSettingsStore.contextSettings = next;
               broadcastMockGlobalEvent({

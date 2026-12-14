@@ -305,6 +305,8 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
             format!("✓ JeikCode CLI im PATH installiert: {path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>
             format!("JeikCode CLI konnte nicht im PATH installiert werden: {error}").into(),
+        Msg::AttachMaxImagesLimit { limit } =>
+            format!("Sie können pro Anfrage maximal {limit} Bilder anhängen. Sie können dieses Limit in den Systemeinstellungen erhöhen.").into(),
         _ => super::en::en(msg),
     }
 }

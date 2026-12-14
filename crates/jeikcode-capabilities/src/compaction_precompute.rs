@@ -737,6 +737,7 @@ pub(super) fn simulate_precompute_lookahead(
                 MIN_COLLAPSE_SIZE,
                 inner.exempt_read_file,
                 false,
+                false,
                 true,
             )
             .estimated_saved_tokens

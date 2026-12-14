@@ -1456,6 +1456,10 @@ pub enum Msg<'a> {
         model: &'a str,
         provider: &'a str,
     },
+    /// User attempted to attach/paste more images than configured `max_single_request_images`.
+    AttachMaxImagesLimit {
+        limit: u32,
+    },
 
     // ── --dangerously-skip-permissions / -y ──
     /// Scrollback warning banner when --dangerously-skip-permissions is active

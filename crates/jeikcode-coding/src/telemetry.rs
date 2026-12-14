@@ -521,6 +521,9 @@ impl LlmProvider for MeteredProvider {
     fn provider_scope(&self) -> String {
         self.inner.provider_scope()
     }
+    fn supports_vision(&self) -> bool {
+        self.inner.supports_vision()
+    }
     fn supports_tool_signature_bypass_retry(&self) -> bool {
         self.inner.supports_tool_signature_bypass_retry()
     }

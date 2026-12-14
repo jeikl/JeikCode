@@ -214,6 +214,11 @@ pub trait LlmProvider: Send + Sync {
     /// id in place), so adapters back it with a `OnceLock`. Default no-op: adapters
     /// that don't forward an affinity id, and test doubles, ignore it. Never called ⇒
     /// no affinity (header omitted) — the neutral default for session-less sub-agents.
+    /// 声明底层模型是否原生支持视觉图片输入（用于核出站多模态投影与适配器降级）。
+    /// 测试替身等未显式覆盖时默认 `true`，避免破坏现有文本+图片测试夹具。
+    fn supports_vision(&self) -> bool {
+        true
+    }
     fn bind_session_id(&self, _session_id: &str) {}
     /// Open the stream for one turn. `Err` = a failed OPEN (auth/connect/etc.);
     /// the stream itself may then still fail mid-flight via `StreamEvent::Error`.

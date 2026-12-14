@@ -75,6 +75,101 @@ export function minPrecompactRunwayTokens(budget: number): number {
   );
 }
 
+export type ImageCleanScope = 'synthetic_only' | 'all';
+export type ImageCompressionMode = 'auto' | 'none';
+
+export const DEFAULT_MAX_SINGLE_REQUEST_IMAGES = 10;
+export const MIN_MAX_SINGLE_REQUEST_IMAGES = 1;
+export const MAX_MAX_SINGLE_REQUEST_IMAGES = 100;
+
+export const DEFAULT_MAX_HISTORY_IMAGES = 0;
+export const MIN_MAX_HISTORY_IMAGES = 1;
+export const MAX_MAX_HISTORY_IMAGES = 500;
+
+export const DEFAULT_MAX_HISTORY_IMAGE_MB = 32;
+export const MIN_MAX_HISTORY_IMAGE_MB = 1;
+export const MAX_MAX_HISTORY_IMAGE_MB = 512;
+
+/**
+ * 规范化「0 表示关闭/不限，正数夹紧至 [min, max]」类整数设置，供多模态裁剪契约与 Mock 复用。
+ */
+export function normalizeZeroOrClampedInt(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  const rounded = Math.round(raw);
+  if (rounded <= 0) {
+    return 0;
+  }
+  return Math.min(max, Math.max(min, rounded));
+}
+
+export function normalizePositiveClampedInt(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  const rounded = Math.round(raw);
+  if (rounded <= 0) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, rounded));
+}
+
+export function normalizeImageCleanScope(
+  raw: unknown,
+  fallback: ImageCleanScope = 'synthetic_only',
+): ImageCleanScope {
+  return raw === 'all' || raw === 'synthetic_only' ? raw : fallback;
+}
+
+export function normalizeImageCompressionMode(
+  raw: unknown,
+  fallback: ImageCompressionMode = 'auto',
+): ImageCompressionMode {
+  return raw === 'auto' || raw === 'none' ? raw : fallback;
+}
+
+export function normalizeMaxSingleRequestImages(
+  raw: unknown,
+  fallback = DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+): number {
+  return normalizePositiveClampedInt(
+    raw,
+    fallback,
+    MIN_MAX_SINGLE_REQUEST_IMAGES,
+    MAX_MAX_SINGLE_REQUEST_IMAGES,
+  );
+}
+
+export function normalizeMaxHistoryImages(
+  raw: unknown,
+  fallback = DEFAULT_MAX_HISTORY_IMAGES,
+): number {
+  return normalizeZeroOrClampedInt(raw, fallback, MIN_MAX_HISTORY_IMAGES, MAX_MAX_HISTORY_IMAGES);
+}
+
+export function normalizeMaxHistoryImageMb(
+  raw: unknown,
+  fallback = DEFAULT_MAX_HISTORY_IMAGE_MB,
+): number {
+  return normalizeZeroOrClampedInt(
+    raw,
+    fallback,
+    MIN_MAX_HISTORY_IMAGE_MB,
+    MAX_MAX_HISTORY_IMAGE_MB,
+  );
+}
+
 export function precomputeWindowEligible(
   budget: number,
   compactThreshold: number,

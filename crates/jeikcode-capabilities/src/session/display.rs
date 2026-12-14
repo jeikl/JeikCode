@@ -2995,6 +2995,7 @@ mod tests {
             vec![jeikcode_kernel::message::ImageContent {
                 media_type: "image/png".into(),
                 data: "AAAA".into(),
+                origin: None,
             }],
         ));
         hook.turn_start(&mut convo).await;
@@ -3805,6 +3806,7 @@ mod tests {
             vec![jeikcode_kernel::message::ImageContent {
                 media_type: "image/png".into(),
                 data: "USERIMG".into(),
+                origin: None,
             }],
         );
         user.id = Some("u-1".into());
@@ -3820,6 +3822,7 @@ mod tests {
             vec![jeikcode_kernel::message::ImageContent {
                 media_type: "image/png".into(),
                 data: "SYNTHIMG".into(),
+                origin: None,
             }],
         ));
 

@@ -1171,6 +1171,11 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             model, provider
         )
         .into(),
+        Msg::AttachMaxImagesLimit { limit } => format!(
+            "You can attach up to {} images per request. You can raise this limit in System Settings.",
+            limit
+        )
+        .into(),
         // ── --dangerously-skip-permissions / -y ──
         Msg::BypassWarningBanner =>
             "\u{26a0} --dangerously-skip-permissions is active: all tool calls are auto-approved (no permission prompts)\n".into(),

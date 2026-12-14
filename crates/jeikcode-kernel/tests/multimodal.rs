@@ -27,6 +27,7 @@ async fn send_message_images_reach_the_provider_on_the_user_message() {
     let imgs = vec![ImageContent {
         media_type: "image/png".into(),
         data: "QUJD".into(),
+        origin: None,
     }];
     handle
         .commands
@@ -78,6 +79,7 @@ impl Tool for ImageTool {
             images: vec![ImageContent {
                 media_type: "image/jpeg".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
             exit_status: None,
         }
@@ -144,7 +146,8 @@ async fn tool_returned_images_reach_the_model_as_a_following_user_message() {
         img_user.images,
         vec![ImageContent {
             media_type: "image/jpeg".into(),
-            data: "QUJD".into()
+            data: "QUJD".into(),
+            origin: None,
         }],
         "the exact image the tool returned must be forwarded"
     );

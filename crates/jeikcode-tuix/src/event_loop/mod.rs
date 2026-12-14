@@ -322,7 +322,29 @@ fn is_paste_image_chord(
 /// bytes (not the PNG-encoded base64) — same hash function the status
 /// poll uses, so paste-side and poll-side fingerprints line up for the
 /// "is this the same image we already attached?" check.
-fn try_paste_clipboard_image() -> Option<(ImageContent, u64)> {
+fn live_multimodal_settings(
+    ctx: &LoopCtx,
+) -> (u32, jeikcode_kernel::message::ImageCompressionModeKind) {
+    let settings = ctx
+        .config_store
+        .read()
+        .map(|snap| snap.config.coding)
+        .unwrap_or_else(|_| ctx.config.coding.clone())
+        .context_compaction_settings();
+    let mode = match settings.image_compression_mode {
+        jeikcode_config::config::ImageCompressionMode::Auto => {
+            jeikcode_kernel::message::ImageCompressionModeKind::Auto
+        }
+        jeikcode_config::config::ImageCompressionMode::None => {
+            jeikcode_kernel::message::ImageCompressionModeKind::None
+        }
+    };
+    (settings.max_single_request_images, mode)
+}
+
+fn try_paste_clipboard_image_with_mode(
+    compression_mode: jeikcode_kernel::message::ImageCompressionModeKind,
+) -> Option<(ImageContent, u64)> {
     // Three-tier fallback chain for Ctrl+V → image attach. Each tier
     // covers a real-world clipboard shape Cmd+V already handled via
     // bracketed paste; Ctrl+V is intercepted at the key layer before
@@ -340,14 +362,15 @@ fn try_paste_clipboard_image() -> Option<(ImageContent, u64)> {
             if let Some(png_data) =
                 encode_rgba_to_png(img.width as u32, img.height as u32, img.bytes.as_ref())
             {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&png_data);
-                return Some((
-                    ImageContent {
-                        media_type: "image/png".into(),
-                        data: b64,
-                    },
-                    hash,
-                ));
+                let (out_mime, out_bytes) =
+                    jeikcode_capabilities::image_pipeline::compress_image_bytes(
+                        &png_data,
+                        "image/png",
+                        compression_mode,
+                    )
+                    .ok()?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&out_bytes);
+                return Some((ImageContent::user(out_mime, b64), hash));
             }
         }
         Err(_e) => {
@@ -364,14 +387,15 @@ fn try_paste_clipboard_image() -> Option<(ImageContent, u64)> {
             {
                 let hash = rgba_fingerprint(w as usize, h as usize, &rgba);
                 if let Some(png_data) = encode_rgba_to_png(w, h, &rgba) {
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png_data);
-                    return Some((
-                        ImageContent {
-                            media_type: "image/png".into(),
-                            data: b64,
-                        },
-                        hash,
-                    ));
+                    let (out_mime, out_bytes) =
+                        jeikcode_capabilities::image_pipeline::compress_image_bytes(
+                            &png_data,
+                            "image/png",
+                            compression_mode,
+                        )
+                        .ok()?;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&out_bytes);
+                    return Some((ImageContent::user(out_mime, b64), hash));
                 }
             }
         }
@@ -387,7 +411,7 @@ fn try_paste_clipboard_image() -> Option<(ImageContent, u64)> {
         let trimmed = text.trim();
         let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
         if let Ok(decoded) = urlencoding::decode(stripped) {
-            if let Some(result) = try_attach_image_from_path(&decoded) {
+            if let Some(result) = try_attach_image_from_path_with_mode(&decoded, compression_mode) {
                 return Some(result);
             }
         }
@@ -401,7 +425,7 @@ fn try_paste_clipboard_image() -> Option<(ImageContent, u64)> {
     // PTY; we read the same type via AppKit so Ctrl+V matches.
     #[cfg(target_os = "macos")]
     if let Some(path) = read_macos_clipboard_file_url() {
-        if let Some(result) = try_attach_image_from_path(&path) {
+        if let Some(result) = try_attach_image_from_path_with_mode(&path, compression_mode) {
             return Some(result);
         }
     }
@@ -673,10 +697,10 @@ pub(crate) fn hydrate_recalled_attachments(
                 let hash_u64 = u64::from_str_radix(&refed.hash, 16).unwrap_or(0);
                 state
                     .pending_images
-                    .push(jeikcode_kernel::message::ImageContent {
-                        media_type: refed.mt.clone(),
-                        data: base64::engine::general_purpose::STANDARD.encode(&raw),
-                    });
+                    .push(jeikcode_kernel::message::ImageContent::user(
+                        refed.mt.clone(),
+                        base64::engine::general_purpose::STANDARD.encode(&raw),
+                    ));
                 state.pending_image_hashes.push(hash_u64);
                 state.pending_image_markers.push(new_marker);
             }
@@ -734,7 +758,18 @@ const MAX_PATH_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 /// works; collisions with a clipboard-paste of the same image (which
 /// hashes RGBA, not file bytes) are out of scope — the hash is a
 /// per-source dedup signal, not a global content identity.
+#[cfg(test)]
 fn try_attach_image_from_path(text: &str) -> Option<(ImageContent, u64)> {
+    try_attach_image_from_path_with_mode(
+        text,
+        jeikcode_kernel::message::ImageCompressionModeKind::Auto,
+    )
+}
+
+fn try_attach_image_from_path_with_mode(
+    text: &str,
+    compression_mode: jeikcode_kernel::message::ImageCompressionModeKind,
+) -> Option<(ImageContent, u64)> {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.contains('\n') {
         return None;
@@ -769,6 +804,8 @@ fn try_attach_image_from_path(text: &str) -> Option<(ImageContent, u64)> {
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("tif") | Some("tiff") => "image/tiff",
         _ => return None,
     };
     let meta = std::fs::metadata(path).ok()?;
@@ -777,14 +814,14 @@ fn try_attach_image_from_path(text: &str) -> Option<(ImageContent, u64)> {
     }
     let bytes = std::fs::read(path).ok()?;
     let hash = rgba_fingerprint(0, 0, &bytes);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Some((
-        ImageContent {
-            media_type: media_type.into(),
-            data: b64,
-        },
-        hash,
-    ))
+    let (out_mime, out_bytes) = jeikcode_capabilities::image_pipeline::compress_image_bytes(
+        &bytes,
+        media_type,
+        compression_mode,
+    )
+    .ok()?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&out_bytes);
+    Some((ImageContent::user(out_mime, b64), hash))
 }
 
 /// Resolve an explicit `@image` reference against the same path roots users
@@ -825,8 +862,20 @@ fn try_attach_at_image_from_path(
     token: &str,
     working_dir: &std::path::Path,
 ) -> Option<(ImageContent, u64)> {
+    try_attach_at_image_from_path_with_mode(
+        token,
+        working_dir,
+        jeikcode_kernel::message::ImageCompressionModeKind::Auto,
+    )
+}
+
+fn try_attach_at_image_from_path_with_mode(
+    token: &str,
+    working_dir: &std::path::Path,
+    compression_mode: jeikcode_kernel::message::ImageCompressionModeKind,
+) -> Option<(ImageContent, u64)> {
     let path = resolve_at_image_path(token, working_dir, crate::platform::home_dir().as_deref())?;
-    try_attach_image_from_path(path.to_str()?)
+    try_attach_image_from_path_with_mode(path.to_str()?, compression_mode)
 }
 
 /// Whether the outgoing text contains an explicit `@path` that resolves to a
@@ -6516,6 +6565,7 @@ mod menu_tests {
         let img = jeikcode_kernel::message::ImageContent {
             media_type: "image/png".into(),
             data: base64::engine::general_purpose::STANDARD.encode(b"hello"),
+            origin: None,
         };
         super::cache_write_image(dir.path(), &img, 0xdead_beef_1234_5678);
         let p = dir.path().join("deadbeef12345678.png");
@@ -6593,6 +6643,7 @@ mod menu_tests {
         let img = jeikcode_kernel::message::ImageContent {
             media_type: "image/png".into(),
             data: base64::engine::general_purpose::STANDARD.encode(&raw_bytes),
+            origin: None,
         };
         let hash: u64 = 0xdead_beef_1234_5678;
         super::cache_write_image(&cache_dir, &img, hash);
@@ -10853,6 +10904,18 @@ fn attach_image_to_input(
         }
         return Ok(true);
     }
+    let (limit, _) = live_multimodal_settings(ctx);
+    let current_attached = compute_input_attachments(&app.state, &app.buf.text).len();
+    if current_attached >= limit as usize {
+        renderer.render(UiLine::Error(
+            crate::i18n::t(crate::i18n::Msg::AttachMaxImagesLimit { limit }).into_owned(),
+        ));
+        renderer.flush();
+        if matches!(app.state.phase, UiPhase::Idle) {
+            redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
+        }
+        return Ok(true);
+    }
     // N comes from `session_image_count` (monotonic across turns), NOT
     // `pending_images.len()+1` — otherwise turn 1's first paste and
     // turn 2's first paste would both render as `[Image #1]` in
@@ -10904,10 +10967,12 @@ fn attach_typed_image_paths(
     text: &mut String,
     images: &mut Vec<ImageContent>,
     kept_markers: &mut Vec<usize>,
-) {
+) -> Option<String> {
     if image_attach_reject_line(&ctx.config, &ctx.model_name).is_some() {
-        return;
+        return None;
     }
+    let (limit, comp_mode) = live_multimodal_settings(ctx);
+    let mut hit_limit = false;
     // Snapshot tokens before mutating `text`. The `/` `\` / `@` pre-filter
     // avoids a filesystem stat on every word of a long message while keeping
     // separator-free project references such as `@logo.png` discoverable.
@@ -10917,8 +10982,12 @@ fn attach_typed_image_paths(
         .map(str::to_string)
         .collect();
     for tok in tokens {
-        let attachment = try_attach_image_from_path(&tok)
-            .or_else(|| try_attach_at_image_from_path(&tok, &ctx.working_dir));
+        if images.len() >= limit as usize {
+            hit_limit = true;
+            break;
+        }
+        let attachment = try_attach_image_from_path_with_mode(&tok, comp_mode)
+            .or_else(|| try_attach_at_image_from_path_with_mode(&tok, &ctx.working_dir, comp_mode));
         let Some((img, _hash)) = attachment else {
             continue;
         };
@@ -10931,6 +11000,7 @@ fn attach_typed_image_paths(
         images.push(img);
         kept_markers.push(n);
     }
+    hit_limit.then(|| crate::i18n::t(crate::i18n::Msg::AttachMaxImagesLimit { limit }).into_owned())
 }
 
 /// `/paste` slash-command handler. Exists for Windows users whose
@@ -10975,7 +11045,8 @@ fn handle_paste_command(
     ctx: &mut LoopCtx,
     renderer: &mut dyn Renderer,
 ) -> Result<()> {
-    let img_hash = try_paste_clipboard_image();
+    let (_, comp_mode) = live_multimodal_settings(ctx);
+    let img_hash = try_paste_clipboard_image_with_mode(comp_mode);
     if img_hash.is_none() {
         // On HarmonyOS the system clipboard is unreadable (arboard has no ohos
         // backend; the `ohos-pasteboard` CLI ships only in unreleased 7.0), so the
@@ -11184,10 +11255,11 @@ fn handle_input(
                 //     string land in their input buffer — Cmd+V on iTerm2
                 //     felt broken vs. Claude Code / Aider, which all do
                 //     this same path-recognition.
+                let (_, comp_mode) = live_multimodal_settings(ctx);
                 let image_paste: Option<(ImageContent, u64)> = if text.trim().is_empty() {
-                    try_paste_clipboard_image()
+                    try_paste_clipboard_image_with_mode(comp_mode)
                 } else {
-                    try_attach_image_from_path(&text)
+                    try_attach_image_from_path_with_mode(&text, comp_mode)
                 };
                 if attach_image_to_input(app, ctx, renderer, image_paste)? {
                     return Ok(());
@@ -11410,7 +11482,8 @@ fn handle_input(
             if matches!(app.state.phase, UiPhase::Idle | UiPhase::Streaming)
                 && is_paste_image_chord(code, modifiers)
             {
-                let img_hash = try_paste_clipboard_image();
+                let (_, comp_mode) = live_multimodal_settings(ctx);
+                let img_hash = try_paste_clipboard_image_with_mode(comp_mode);
                 if attach_image_to_input(app, ctx, renderer, img_hash)? {
                     return Ok(());
                 }
@@ -12755,7 +12828,15 @@ fn handle_idle_key(
                 // `images` / `kept_markers`. `last_submitted_message` was
                 // already cached above from the raw form, so Ctrl+C edit
                 // restores the editable path, not the marker.
-                attach_typed_image_paths(app, ctx, &mut expanded, &mut images, &mut kept_markers);
+                if let Some(limit_msg) = attach_typed_image_paths(
+                    app,
+                    ctx,
+                    &mut expanded,
+                    &mut images,
+                    &mut kept_markers,
+                ) {
+                    renderer.render(UiLine::Warning(limit_msg));
+                }
                 if ctx.live_binding.is_none() {
                     // Echo the EXACT text the agent receives (`expanded`): the
                     // full pasted body with `[Pasted #N …]` placeholders expanded

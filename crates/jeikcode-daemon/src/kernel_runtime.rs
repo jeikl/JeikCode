@@ -625,6 +625,7 @@ mod tests {
                     images: vec![jeikcode_coding::ImageContent {
                         media_type: "image/png".into(),
                         data: "AAAA".into(),
+                        origin: None,
                     }],
                     display_text: None,
                 },

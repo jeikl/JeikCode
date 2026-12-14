@@ -162,6 +162,50 @@ impl ProviderError {
         false
     }
 
+    /// 识别上游网关针对图片张数、图片单包体积或媒体字段的硬性拒收错误，
+    /// 以便核出站循环在不牺牲对话文本的情况下自动缩减历史图片预算后无感重试。
+    pub fn is_media_limit_error(&self) -> bool {
+        let m = self.message.to_ascii_lowercase();
+        let c = self
+            .code
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if self.http_status == Some(413)
+            || matches!(
+                c.as_str(),
+                "image_too_large" | "too_many_images" | "invalid_image_format"
+            )
+        {
+            return true;
+        }
+        if matches!(self.http_status, Some(400) | Some(422) | None) {
+            const MEDIA_NEEDLES: [&str; 12] = [
+                "too many images",
+                "maximum number of images",
+                "max images",
+                "image limit",
+                "images per request",
+                "at most ",
+                "image exceeds",
+                "image size exceeds",
+                "image is too large",
+                "image too large",
+                "exceeds maximum image",
+                "exceeded media",
+            ];
+            if MEDIA_NEEDLES.iter().any(|n| m.contains(n))
+                && (m.contains("image") || m.contains("media") || m.contains("picture"))
+            {
+                return true;
+            }
+            if m.contains("payload too large") || m.contains("request entity too large") {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 将确定性上游错误归类为自动压缩抑制分级；瞬态错误（网络抖动、超时、429、5xx）返回 `None`。
     pub fn classify_compaction_suppression(&self) -> Option<CompactionSuppressionTier> {
         if self.retryable || self.resumable || self.http_status == Some(429) {

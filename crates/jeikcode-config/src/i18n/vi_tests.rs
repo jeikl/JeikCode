@@ -826,6 +826,7 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
             model: "THAM_SO",
             provider: "THAM_SO",
         },
+        Msg::AttachMaxImagesLimit { limit: 10 },
         Msg::BypassWarningBanner,
         Msg::BypassWarningHeadless,
         Msg::AdminWarningBanner,

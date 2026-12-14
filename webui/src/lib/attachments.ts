@@ -1,4 +1,5 @@
 import type { ImageData } from '../api';
+import type { ImageCompressionMode } from './contextCompaction';
 
 /** Max attached images per message, per-image byte cap, and per-message total base64 cap. */
 export const MAX_IMAGES = 10;
@@ -144,6 +145,10 @@ export interface ImageEncodeBudget {
   maxDimension: number;
 }
 
+export interface ImageEncodeOptions {
+  compressionMode?: ImageCompressionMode;
+}
+
 export function imageBase64Bytes(images: readonly Pick<ImageData, 'data'>[]): number {
   let total = 0;
   for (const img of images) total += img.data.length;
@@ -165,7 +170,7 @@ export function adaptiveImageBudget(
   const slots = Math.max(1, Math.min(Math.max(1, maxImages - existingCount), Math.max(1, incomingCount)));
   const perImageRaw = Math.min(
     MAX_IMAGE_BYTES,
-    Math.max(256 * 1024, Math.floor((remainingBase64 * 3) / 4 / slots)),
+    Math.max(64 * 1024, Math.floor((remainingBase64 * 3) / 4 / slots)),
   );
   if (perImageRaw >= PNG_BUDGET_BYTES) {
     return {
@@ -519,6 +524,7 @@ function transcodeToImageData(
 export async function fileToImageData(
   file: File,
   budget?: Partial<ImageEncodeBudget>,
+  options?: ImageEncodeOptions,
 ): Promise<ImageData | null> {
   if (file.size > MAX_IMAGE_BYTES) {
     return null;
@@ -528,9 +534,19 @@ export async function fileToImageData(
     return null;
   }
 
-  const passthroughLimit = budget?.passthroughBytes ?? PASSTHROUGH_IMAGE_BYTES;
-  const pngBudgetBytes = budget?.pngBudgetBytes ?? PNG_BUDGET_BYTES;
-  const lossyBudgetBytes = budget?.lossyBudgetBytes ?? MAX_IMAGE_BYTES;
+  const compressionMode = options?.compressionMode ?? 'auto';
+  const passthroughLimit =
+    compressionMode === 'none'
+      ? MAX_IMAGE_BYTES
+      : (budget?.passthroughBytes ?? PASSTHROUGH_IMAGE_BYTES);
+  const pngBudgetBytes =
+    compressionMode === 'none'
+      ? MAX_IMAGE_BYTES
+      : (budget?.pngBudgetBytes ?? PNG_BUDGET_BYTES);
+  const lossyBudgetBytes =
+    compressionMode === 'none'
+      ? MAX_IMAGE_BYTES
+      : (budget?.lossyBudgetBytes ?? MAX_IMAGE_BYTES);
   const maxDimension = budget?.maxDimension ?? MAX_IMAGE_DIMENSION;
 
   const normalizedType = normalizeMimeType(file.type);
@@ -543,6 +559,15 @@ export async function fileToImageData(
     if (!dataUrl) return null;
     const comma = dataUrl.indexOf(',');
     return comma >= 0 ? { media_type: 'image/gif', data: dataUrl.slice(comma + 1) } : null;
+  }
+
+  // 用户手动关闭自动压缩且源图已是标准格式：跳过尺寸缩放与重编码，直接原图透传
+  const isRawStandardMime =
+    !!rawMime && ACCEPTED_IMAGE_TYPES.includes(rawMime as typeof ACCEPTED_IMAGE_TYPES[number]);
+  if (compressionMode === 'none' && isRawStandardMime) {
+    const rawDataUrl = await readAsDataUrl(file);
+    const parsed = rawDataUrl ? parseImageDataUrl(rawDataUrl, rawMime) : null;
+    return parsed ? { media_type: rawMime, data: parsed.data } : null;
   }
 
   // 缺少 DOM / Canvas 环境时的无头安全回退（如 Node.js 测试环境）
@@ -571,7 +596,10 @@ export async function fileToImageData(
         return;
       }
 
-      const targetDim = calculateScaleDimensions(naturalWidth, naturalHeight, maxDimension);
+      const targetDim =
+        compressionMode === 'none'
+          ? { width: naturalWidth, height: naturalHeight }
+          : calculateScaleDimensions(naturalWidth, naturalHeight, maxDimension);
       const scaleNoop = targetDim.width === naturalWidth && targetDim.height === naturalHeight;
       const isStandardMime = !!rawMime && ACCEPTED_IMAGE_TYPES.includes(rawMime as typeof ACCEPTED_IMAGE_TYPES[number]);
 
@@ -607,7 +635,10 @@ export async function fileToImageData(
           const heif = await decodeHeifToCanvas(file);
           if (heif) {
             const { canvas, hasAlpha } = heif;
-            const heifTarget = calculateScaleDimensions(canvas.width, canvas.height, maxDimension);
+            const heifTarget =
+              compressionMode === 'none'
+                ? { width: canvas.width, height: canvas.height }
+                : calculateScaleDimensions(canvas.width, canvas.height, maxDimension);
             resolve(
               transcodeToImageData(canvas, canvas.width, canvas.height, heifTarget, 'image/heic', {
                 alphaHint: hasAlpha,

@@ -3740,6 +3740,7 @@ pub(crate) async fn live_message(
                     .map(|image| ImageContent {
                         media_type: image.media_type,
                         data: image.data,
+                        origin: Some(jeikcode_kernel::message::ImageOriginMeta::user_input()),
                     })
                     .collect();
                 let provider_name = requested_provider.unwrap_or_else(live_current_provider);
@@ -3871,6 +3872,7 @@ pub(crate) async fn live_message(
         .map(|image| ImageContent {
             media_type: image.media_type,
             data: image.data,
+            origin: Some(jeikcode_kernel::message::ImageOriginMeta::user_input()),
         })
         .collect();
     let runtime_text = preprocess_live_caption(
@@ -5802,28 +5804,43 @@ pub(crate) struct UserInputAnswerReq {
     pub session_id: Option<String>,
 }
 
-const MAX_USER_INPUT_IMAGES_PER_QUESTION: usize = 10;
 const MAX_USER_INPUT_TOTAL_BASE64_BYTES: usize = 24 * 1024 * 1024;
+const MAX_USER_INPUT_HARD_BASE64_BYTES: usize = 56 * 1024 * 1024;
 
 impl UserInputAnswerReq {
-    /// Enforce image count and base64 byte budgets before admitting the answer so
-    /// downstream session snapshots (`MAX_SNAPSHOT_BYTES` = 64 MiB) never silently drop it.
+    /// 按当前运行期「单次请求最大图片张数」与编码负载预算校验交互提问图片，防止超出前端限制或挤爆快照上限（`MAX_SNAPSHOT_BYTES` = 64 MiB）。
     pub(crate) fn validate_image_budget(&self) -> Result<(), String> {
+        let max_per_question = crate::api_config::shared_context_compaction_config()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_single_request_images
+            .max(1) as usize;
+        self.validate_image_budget_with_limit(max_per_question)
+    }
+
+    pub(crate) fn validate_image_budget_with_limit(
+        &self,
+        max_per_question: usize,
+    ) -> Result<(), String> {
+        let max_per_question = max_per_question.max(1);
+        let max_total_bytes = MAX_USER_INPUT_TOTAL_BASE64_BYTES
+            .max(max_per_question.saturating_mul(4 * 1024 * 1024))
+            .min(MAX_USER_INPUT_HARD_BASE64_BYTES);
         let mut total_bytes: usize = 0;
         let check_images = |imgs: &[jeikcode_kernel::message::ImageContent],
                             total: &mut usize|
          -> Result<(), String> {
-            if imgs.len() > MAX_USER_INPUT_IMAGES_PER_QUESTION {
+            if imgs.len() > max_per_question {
                 return Err(format!(
-                    "too many images for one question (max {MAX_USER_INPUT_IMAGES_PER_QUESTION})"
+                    "too many images for one question (max {max_per_question})"
                 ));
             }
             for img in imgs {
                 *total = total.saturating_add(img.data.len());
-                if *total > MAX_USER_INPUT_TOTAL_BASE64_BYTES {
+                if *total > max_total_bytes {
                     return Err(format!(
                         "user-input image payload exceeds {} MiB budget",
-                        MAX_USER_INPUT_TOTAL_BASE64_BYTES / (1024 * 1024)
+                        max_total_bytes / (1024 * 1024)
                     ));
                 }
             }
@@ -6061,6 +6078,7 @@ mod tests {
         jeikcode_kernel::message::ImageContent {
             media_type: "image/png".into(),
             data: tag.into(),
+            origin: None,
         }
     }
 
@@ -7411,14 +7429,12 @@ mod tests {
                 .unwrap();
         assert!(ok.validate_image_budget().is_ok());
 
-        let too_many_imgs = vec![
-            serde_json::json!({"media_type":"image/png", "data":"QUJD"});
-            MAX_USER_INPUT_IMAGES_PER_QUESTION + 1
-        ];
-        let too_many: UserInputAnswerReq =
-            serde_json::from_value(serde_json::json!({"request_id": 2, "images": too_many_imgs}))
+        let eleven_imgs = vec![serde_json::json!({"media_type":"image/png", "data":"QUJD"}); 11];
+        let eleven: UserInputAnswerReq =
+            serde_json::from_value(serde_json::json!({"request_id": 2, "images": eleven_imgs}))
                 .unwrap();
-        assert!(too_many.validate_image_budget().is_err());
+        assert!(eleven.validate_image_budget_with_limit(10).is_err());
+        assert!(eleven.validate_image_budget_with_limit(20).is_ok());
 
         let huge_data = "A".repeat(MAX_USER_INPUT_TOTAL_BASE64_BYTES + 1);
         let huge_batch: UserInputAnswerReq = serde_json::from_value(serde_json::json!({
@@ -7426,7 +7442,7 @@ mod tests {
             "responses": [{"declined": false, "images": [{"media_type":"image/png", "data": huge_data}]}]
         }))
         .unwrap();
-        assert!(huge_batch.validate_image_budget().is_err());
+        assert!(huge_batch.validate_image_budget_with_limit(10).is_err());
     }
 
     #[test]

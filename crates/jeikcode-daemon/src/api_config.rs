@@ -2365,6 +2365,16 @@ pub(crate) struct ContextCompactionSettingsUpdate {
     pub precompact_max_wait_secs: Option<u32>,
     #[serde(default)]
     pub fresh_keep_ratio: Option<f64>,
+    #[serde(default)]
+    pub image_clean_scope: Option<jeikcode_config::config::ImageCleanScopeMode>,
+    #[serde(default)]
+    pub max_single_request_images: Option<u32>,
+    #[serde(default)]
+    pub max_history_images: Option<u32>,
+    #[serde(default)]
+    pub max_history_image_mb: Option<u32>,
+    #[serde(default)]
+    pub image_compression_mode: Option<jeikcode_config::config::ImageCompressionMode>,
 }
 
 /// 进程级「上下文与压缩」热更新共享配置句柄：注入所有存活 `CodingRuntime` 与 `RunningAgent`，
@@ -2423,6 +2433,21 @@ pub(crate) async fn post_context_settings(
         }
         if let Some(fresh_keep) = update.fresh_keep_ratio {
             merged.fresh_keep_ratio = fresh_keep;
+        }
+        if let Some(scope) = update.image_clean_scope {
+            merged.image_clean_scope = scope;
+        }
+        if let Some(max_single) = update.max_single_request_images {
+            merged.max_single_request_images = max_single;
+        }
+        if let Some(max_hist) = update.max_history_images {
+            merged.max_history_images = max_hist;
+        }
+        if let Some(max_mb) = update.max_history_image_mb {
+            merged.max_history_image_mb = max_mb;
+        }
+        if let Some(comp_mode) = update.image_compression_mode {
+            merged.image_compression_mode = comp_mode;
         }
         cfg.coding.apply_context_compaction_settings(merged);
         Ok(())
@@ -3351,8 +3376,24 @@ mod tests {
             precompact_max_threshold: 0.92,
             precompact_max_wait_secs: 25,
             fresh_keep_ratio: 0.30,
+            image_clean_scope: jeikcode_config::config::ImageCleanScopeMode::All,
+            max_single_request_images: 20,
+            max_history_images: 40,
+            max_history_image_mb: 64,
+            image_compression_mode: jeikcode_config::config::ImageCompressionMode::None,
         };
         let rt = sync_shared_context_compaction_config(updated);
+        assert_eq!(
+            rt.image_clean_scope,
+            jeikcode_kernel::message::ImageCleanScopeKind::All
+        );
+        assert_eq!(rt.max_single_request_images, 20);
+        assert_eq!(rt.max_history_images, 40);
+        assert_eq!(rt.max_history_image_mb, 64);
+        assert_eq!(
+            rt.image_compression_mode,
+            jeikcode_kernel::message::ImageCompressionModeKind::None
+        );
         assert_eq!(rt.compaction_strategy, CompactionStrategyKind::Legacy);
         assert_eq!(rt.precompact_lead_tokens, 60_000);
         let shared = shared_context_compaction_config();

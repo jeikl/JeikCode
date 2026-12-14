@@ -56,10 +56,112 @@ pub enum Role {
 /// FORWARDS it — each provider ADAPTER decides the wire shape (OpenAI `image_url` data URL
 /// vs Anthropic base64 `source`). Turning an image into text for a non-vision model (VL
 /// preprocessing) is an L1/L2 concern, NEVER the kernel's.
+/// 图片来源分类（仅用于内核侧裁剪优先级、交互图隔离与防呆占位符；不直接透传给模型网关）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageOriginKind {
+    /// 用户主动粘贴/上传，或通过 `request_user_input` 交互卡片提交的图片。
+    #[default]
+    UserInput,
+    /// 工具调用（`read`、MCP、外部/自定义工具）返回的多模态图片。
+    ToolOutput,
+}
+
+/// 单张图片的来源追溯元数据（additive sidecar；缺省快照按 `Message::synthetic` 兜底识别）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageOriginMeta {
+    #[serde(default)]
+    pub kind: ImageOriginKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+}
+
+impl ImageOriginMeta {
+    pub fn user_input() -> Self {
+        Self {
+            kind: ImageOriginKind::UserInput,
+            source_tool: None,
+            source_path: None,
+        }
+    }
+
+    pub fn tool_output(tool_name: impl Into<String>, path: Option<String>) -> Self {
+        Self {
+            kind: ImageOriginKind::ToolOutput,
+            source_tool: Some(tool_name.into()),
+            source_path: path.filter(|p| !p.trim().is_empty()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageContent {
     pub media_type: String,
     pub data: String,
+    /// 图片来源元数据；旧快照缺省时反序列化为 `None`，由所属消息 `synthetic` 标志兜底判别。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ImageOriginMeta>,
+}
+
+impl ImageContent {
+    pub fn new(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: data.into(),
+            origin: None,
+        }
+    }
+
+    pub fn user(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: data.into(),
+            origin: Some(ImageOriginMeta::user_input()),
+        }
+    }
+
+    pub fn tool(
+        media_type: impl Into<String>,
+        data: impl Into<String>,
+        tool_name: impl Into<String>,
+        path: Option<String>,
+    ) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: data.into(),
+            origin: Some(ImageOriginMeta::tool_output(tool_name, path)),
+        }
+    }
+
+    /// 联合自身 `origin` 与所属消息 `synthetic` 标志判断实际来源；`request_user_input` 等显式 `UserInput` 不受 `synthetic_user_with_images` 误伤。
+    pub fn effective_origin_kind(&self, message_synthetic: bool) -> ImageOriginKind {
+        if let Some(meta) = &self.origin {
+            meta.kind
+        } else if message_synthetic {
+            ImageOriginKind::ToolOutput
+        } else {
+            ImageOriginKind::UserInput
+        }
+    }
+
+    /// 估算原始解码字节数（`data.len() * 3 / 4`，扣除 base64 尾部的 `=` 填充）。
+    pub fn decoded_byte_estimate(&self) -> usize {
+        let len = self.data.len();
+        if len == 0 {
+            return 0;
+        }
+        let pad = self
+            .data
+            .as_bytes()
+            .iter()
+            .rev()
+            .take(2)
+            .filter(|&&b| b == b'=')
+            .count();
+        (len.saturating_mul(3) / 4).saturating_sub(pad)
+    }
 }
 
 /// One unit of an assistant message's REASONING/THINKING, preserved losslessly so a
@@ -1752,7 +1854,43 @@ impl CompactionStrategyKind {
     }
 }
 
-/// 运行期「上下文与压缩」6 项配置快照（前后端热更新共享真源）。
+/// 多模态历史图片超限时的清理范围（仅在历史张数或累积内存触发超限时生效）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageCleanScopeKind {
+    #[default]
+    SyntheticOnly,
+    All,
+}
+
+impl ImageCleanScopeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SyntheticOnly => "synthetic_only",
+            Self::All => "all",
+        }
+    }
+}
+
+/// 入口图片压缩策略。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageCompressionModeKind {
+    #[default]
+    Auto,
+    None,
+}
+
+impl ImageCompressionModeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::None => "none",
+        }
+    }
+}
+
+/// 运行期「上下文与压缩 / 多模态裁剪」配置快照（前后端热更新共享真源）。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextCompactionRuntimeConfig {
@@ -1763,6 +1901,16 @@ pub struct ContextCompactionRuntimeConfig {
     /// 预压缩最大压缩水位超限后等待预压缩结果的最大超时时间（秒，默认 10s，范围 0~180s）。
     pub precompact_max_wait_secs: u32,
     pub fresh_keep_ratio: f32,
+    /// 多模态超限时的历史图片清理范围（默认仅清理工具返回图）。
+    pub image_clean_scope: ImageCleanScopeKind,
+    /// 单次请求允许附加的最大用户图片张数（默认 10，范围 1~100）。
+    pub max_single_request_images: u32,
+    /// 历史会话发包允许携带的最大图片总张数（`0` = 不限，默认 `0`，非 0 范围 1~500）。
+    pub max_history_images: u32,
+    /// 历史会话发包允许携带的累积图片解码内存上限（MB，`0` = 不限，默认 `32`，非 0 范围 1~512）。
+    pub max_history_image_mb: u32,
+    /// 入口图片压缩模式（默认 `auto` 自动高质量压缩，可选 `none` 原始透传）。
+    pub image_compression_mode: ImageCompressionModeKind,
 }
 
 pub type SharedCompactionConfig = Arc<RwLock<ContextCompactionRuntimeConfig>>;
@@ -1776,12 +1924,17 @@ impl Default for ContextCompactionRuntimeConfig {
             precompact_max_threshold: 0.95,
             precompact_max_wait_secs: 10,
             fresh_keep_ratio: 0.25,
+            image_clean_scope: ImageCleanScopeKind::SyntheticOnly,
+            max_single_request_images: 10,
+            max_history_images: 0,
+            max_history_image_mb: 32,
+            image_compression_mode: ImageCompressionModeKind::Auto,
         }
     }
 }
 
 impl ContextCompactionRuntimeConfig {
-    /// 规范化运行期配置，保证水位、提前量、超时与新鲜保底比例严格落在安全区间内。
+    /// 规范化运行期配置，保证水位、提前量、超时、新鲜保底比例与多模态预算严格落在安全区间内。
     pub fn normalized(self) -> Self {
         let round2 = |v: f32| ((v as f64) * 100.0).round() as f32 / 100.0;
         let compact_threshold = if self.compact_threshold.is_finite() {
@@ -1807,6 +1960,21 @@ impl ContextCompactionRuntimeConfig {
         } else {
             0.25f32.min(max_fresh)
         };
+        let max_single_request_images = if self.max_single_request_images == 0 {
+            10
+        } else {
+            self.max_single_request_images.clamp(1, 100)
+        };
+        let max_history_images = if self.max_history_images == 0 {
+            0
+        } else {
+            self.max_history_images.clamp(1, 500)
+        };
+        let max_history_image_mb = if self.max_history_image_mb == 0 {
+            0
+        } else {
+            self.max_history_image_mb.clamp(1, 512)
+        };
         Self {
             compaction_strategy: self.compaction_strategy,
             compact_threshold,
@@ -1814,6 +1982,11 @@ impl ContextCompactionRuntimeConfig {
             precompact_max_threshold,
             precompact_max_wait_secs,
             fresh_keep_ratio,
+            image_clean_scope: self.image_clean_scope,
+            max_single_request_images,
+            max_history_images,
+            max_history_image_mb,
+            image_compression_mode: self.image_compression_mode,
         }
     }
 
@@ -2488,6 +2661,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "QUJD".into(),
+                origin: None,
             }],
         );
         assert_eq!(m.images.len(), 1);
@@ -2513,6 +2687,7 @@ mod tests {
             vec![ImageContent {
                 media_type: "image/png".into(),
                 data: "AA".into(),
+                origin: None,
             }],
         );
         let back: Message = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();

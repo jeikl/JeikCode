@@ -1111,6 +1111,11 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             model, provider
         )
         .into(),
+        Msg::AttachMaxImagesLimit { limit } => format!(
+            "Chỉ có thể đính kèm tối đa {} ảnh cho mỗi yêu cầu. Bạn có thể tăng giới hạn trong Cài đặt hệ thống.",
+            limit
+        )
+        .into(),
 
         Msg::BypassWarningBanner =>
             "\u{26a0} --dangerously-skip-permissions đang bật: mọi lệnh gọi công cụ được tự phê duyệt (không hỏi quyền)\n".into(),

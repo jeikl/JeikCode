@@ -1,16 +1,15 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ImageData, ModelInfo } from '../api';
-import { useT } from '../settings';
+import { useContextCompactionPrefs, useT } from '../settings';
 import {
   adaptiveImageBudget,
   appendImagesWithinBudget,
-  countPending,
   fileToImageData,
   imageBase64Bytes,
   isImageFile,
-  MAX_IMAGES,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_MB,
+  MAX_TOTAL_IMAGE_BASE64_BYTES,
   MAX_TOTAL_IMAGE_MB,
   type PendingAttach,
   type PendingImage,
@@ -59,6 +58,7 @@ export function InlineBubbleEditor({
   escCancelEdit = true,
 }: InlineBubbleEditorProps) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
   const [text, setText] = useState(initialText);
   const [pendingAttach, setPendingAttach] = useState<PendingAttach[]>(() =>
     imagesToPending(initialImages),
@@ -144,35 +144,44 @@ export function InlineBubbleEditor({
     const imageFiles = Array.from(files).filter(isImageFile);
     if (!imageFiles.length) return;
     const existingImages = pendingToImageData(pendingAttach);
+    const available = Math.max(0, maxSingleRequestImages - existingImages.length);
+    const countExceededOnInput = imageFiles.length > available;
+    const filesToProcess = imageFiles.slice(0, available);
     const budget = adaptiveImageBudget(
       imageBase64Bytes(existingImages),
       existingImages.length,
-      imageFiles.length,
+      filesToProcess.length,
+      MAX_TOTAL_IMAGE_BASE64_BYTES,
+      maxSingleRequestImages,
     );
     const oversized: string[] = [];
     const undecodable: string[] = [];
     const converted: ImageData[] = [];
-    setUploading(true);
-    try {
-      for (const file of imageFiles) {
-        if (file.size > MAX_IMAGE_BYTES) {
-          oversized.push(file.name);
-          continue;
+    if (filesToProcess.length > 0) {
+      setUploading(true);
+      try {
+        for (const file of filesToProcess) {
+          if (file.size > MAX_IMAGE_BYTES) {
+            oversized.push(file.name);
+            continue;
+          }
+          const img = await fileToImageData(file, budget, { compressionMode: imageCompressionMode });
+          if (img) {
+            converted.push(img);
+          } else {
+            // 浏览器解不开的格式（HEIC/TIFF 等）不会静默丢失，明确提示用户先转格式
+            undecodable.push(file.name);
+          }
         }
-        const img = await fileToImageData(file, budget);
-        if (img) {
-          converted.push(img);
-        } else {
-          // 浏览器解不开的格式（HEIC/TIFF 等）不会静默丢失，明确提示用户先转格式
-          undecodable.push(file.name);
-        }
+      } finally {
+        setUploading(false);
       }
-    } finally {
-      setUploading(false);
     }
     const { accepted, skippedCountLimit, skippedByteBudget } = appendImagesWithinBudget(
       existingImages,
       converted,
+      maxSingleRequestImages,
+      MAX_TOTAL_IMAGE_BASE64_BYTES,
     );
     if (oversized.length > 0) {
       showToast(t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) }), 'error');
@@ -180,8 +189,8 @@ export function InlineBubbleEditor({
       showToast(t('attach.undecodable', { name: undecodable[0] }), 'error');
     } else if (skippedByteBudget > 0) {
       showToast(t('attach.totalTooLarge', { mb: String(MAX_TOTAL_IMAGE_MB) }), 'error');
-    } else if (skippedCountLimit > 0) {
-      showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
+    } else if (countExceededOnInput || skippedCountLimit > 0) {
+      showToast(t('attach.maxImages', { limit: String(maxSingleRequestImages) }), 'error');
     }
     if (accepted.length) {
       setPendingAttach((prev) => [...prev, ...imagesToPending(accepted)]);
@@ -365,7 +374,7 @@ export function InlineBubbleEditor({
             onClick={() => fileInputRef.current?.click()}
             title={t('chat.attachFiles')}
             aria-label={t('chat.attachFiles')}
-            disabled={disabled || uploading || countPending(pendingAttach).images >= MAX_IMAGES}
+            disabled={disabled || uploading}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l7.88-7.88" />

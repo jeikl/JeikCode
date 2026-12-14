@@ -2622,9 +2622,22 @@ export async function postDesktopSettings(settings: DesktopSettingsUpdate): Prom
   }
 }
 
-import { normalizePrecompactLeadTokens } from './lib/contextCompaction.ts';
+import {
+  DEFAULT_MAX_HISTORY_IMAGE_MB,
+  DEFAULT_MAX_HISTORY_IMAGES,
+  DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+  normalizeImageCleanScope,
+  normalizeImageCompressionMode,
+  normalizeMaxHistoryImageMb,
+  normalizeMaxHistoryImages,
+  normalizeMaxSingleRequestImages,
+  normalizePrecompactLeadTokens,
+  type ImageCleanScope,
+  type ImageCompressionMode,
+} from './lib/contextCompaction.ts';
 
 export type CompactionStrategyMode = 'precompute' | 'legacy';
+export type { ImageCleanScope, ImageCompressionMode };
 
 export interface ContextCompactionSettings {
   /** 压缩策略：预压缩（内置智能折叠协同、热缓存保护、持久化、巨型单轮切分与静默后台）或传统（自然对话同步压缩）。 */
@@ -2639,6 +2652,16 @@ export interface ContextCompactionSettings {
   precompact_max_wait_secs: number;
   /** 新鲜会话保底比例（0.00 ~ 0.50，默认 0.25；最新完整轮次无条件保留，不足则往前取至首个累计比例 >= 设定值的轮次）。 */
   fresh_keep_ratio: number;
+  /** 历史清理范围：仅工具图（`synthetic_only`）或同时清理工具图与历史用户图（`all`，首轮需求图始终保留）。 */
+  image_clean_scope: ImageCleanScope;
+  /** 单次请求最大图片张数（单条输入或单次发送请求最多携带的图片数量，默认 10，范围 1 ~ 100）。 */
+  max_single_request_images: number;
+  /** 历史最大图片张数（发给模型的整段历史最多累计的图片张数，`0` 表示不限，默认 0，范围 1 ~ 500）。 */
+  max_history_images: number;
+  /** 历史累积图片内存上限（MB，`0` 表示不限，默认 32，范围 1 ~ 512）。 */
+  max_history_image_mb: number;
+  /** 图片压缩模式：自研按比例高质压缩（`auto`）或原始不压缩（`none`）。 */
+  image_compression_mode: ImageCompressionMode;
 }
 
 export type ContextCompactionSettingsUpdate = Partial<ContextCompactionSettings>;
@@ -2650,6 +2673,11 @@ export const DEFAULT_CONTEXT_COMPACTION_SETTINGS: ContextCompactionSettings = {
   precompact_max_threshold: 0.95,
   precompact_max_wait_secs: 10,
   fresh_keep_ratio: 0.25,
+  image_clean_scope: 'synthetic_only',
+  max_single_request_images: DEFAULT_MAX_SINGLE_REQUEST_IMAGES,
+  max_history_images: DEFAULT_MAX_HISTORY_IMAGES,
+  max_history_image_mb: DEFAULT_MAX_HISTORY_IMAGE_MB,
+  image_compression_mode: 'auto',
 };
 
 function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSettings {
@@ -2686,6 +2714,26 @@ function normalizeContextCompactionSettings(raw: unknown): ContextCompactionSett
     precompact_max_threshold: precompactMaxThreshold,
     precompact_max_wait_secs: precompactMaxWaitSecs,
     fresh_keep_ratio: freshKeepRatio,
+    image_clean_scope: normalizeImageCleanScope(
+      obj.image_clean_scope,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.image_clean_scope,
+    ),
+    max_single_request_images: normalizeMaxSingleRequestImages(
+      obj.max_single_request_images,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.max_single_request_images,
+    ),
+    max_history_images: normalizeMaxHistoryImages(
+      obj.max_history_images,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.max_history_images,
+    ),
+    max_history_image_mb: normalizeMaxHistoryImageMb(
+      obj.max_history_image_mb,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.max_history_image_mb,
+    ),
+    image_compression_mode: normalizeImageCompressionMode(
+      obj.image_compression_mode,
+      DEFAULT_CONTEXT_COMPACTION_SETTINGS.image_compression_mode,
+    ),
   };
 }
 

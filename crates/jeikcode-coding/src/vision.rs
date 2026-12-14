@@ -169,6 +169,7 @@ mod tests {
         ImageContent {
             media_type: "image/png".into(),
             data: "AAAA".into(),
+            origin: None,
         }
     }
 

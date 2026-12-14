@@ -127,6 +127,7 @@ impl StubCompaction {
         self
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_in_range(
         &self,
         msgs: &[Message],
@@ -134,6 +135,7 @@ impl StubCompaction {
         boundary: usize,
         min_bytes: usize,
         exempt_active_reads: bool,
+        clear_images_enabled: bool,
         clear_all_old_images: bool,
         persist_artifacts: bool,
     ) -> TierRewriteResult {
@@ -143,6 +145,7 @@ impl StubCompaction {
             boundary,
             min_bytes,
             exempt_active_reads,
+            clear_images_enabled,
             clear_all_old_images,
             if persist_artifacts {
                 self.archive.as_deref()
@@ -162,12 +165,14 @@ impl CompactionStrategy for StubCompaction {
         if boundary <= view.sacred_floor {
             return CompactionPlan::noop(); // nothing older than the kept window
         }
+        // 冷/热 Tier-1 轻量折叠只处理文本型历史工具输出与过时提醒，不再清空任何图片（图片生命周期完全交由多模态出站管线管控）。
         let res = self.plan_in_range(
             msgs,
             view.sacred_floor,
             boundary,
             MIN_COLLAPSE_SIZE,
             self.exempt_read_file,
+            false,
             false,
             true,
         );
@@ -389,6 +394,7 @@ fn build_tier_rewrites(
     to: usize,
     min_bytes: usize,
     exempt_active_reads: bool,
+    clear_images_enabled: bool,
     clear_all_old_images: bool,
     store: Option<&ArtifactStore>,
     has_store_for_estimate: bool,
@@ -406,8 +412,8 @@ fn build_tier_rewrites(
     let mut cleared_image_count: usize = 0;
 
     for (i, m) in msgs.iter().enumerate().take(to).skip(from) {
-        // 1. 历史旧图片清理（保护 sacred_floor：循环起点已为 `from >= floor`）
-        if !m.images.is_empty() && (m.synthetic || clear_all_old_images) {
+        // 1. 仅硬溢出紧急兜底时清理旧图；常规冷/热 Tier-1 折叠绝不触碰图片（由内核多模态出站管线统一管控）
+        if clear_images_enabled && !m.images.is_empty() && (m.synthetic || clear_all_old_images) {
             clear_images.push(i);
             cleared_image_count += m.images.len();
             if m.synthetic && m.text != CLEARED_IMAGES_STUB {
@@ -725,7 +731,7 @@ impl OverflowCompaction {
         self
     }
 
-    /// 激进折叠 `[from, to)` 内超过 `AGGRESSIVE_STUB_MIN` 的工具结果（不豁免 read，并清理旧图）。
+    /// 激进折叠 `[from, to)` 内超过 `AGGRESSIVE_STUB_MIN` 的工具结果（不豁免 read，并允许溢出急救清理旧图）。
     fn aggressive_stub_rewrites(
         &self,
         msgs: &[Message],
@@ -739,6 +745,7 @@ impl OverflowCompaction {
             to,
             AGGRESSIVE_STUB_MIN,
             false,
+            true,
             true,
             persist_artifacts,
         )
@@ -803,6 +810,7 @@ impl OverflowCompaction {
             boundary,
             MIN_COLLAPSE_SIZE,
             self.inner.exempt_read_file,
+            false,
             false,
             false,
         );
@@ -898,7 +906,8 @@ impl OverflowCompaction {
             boundary,
             MIN_COLLAPSE_SIZE,
             false,
-            true,
+            false,
+            false,
             persist_artifacts,
         );
         if res.rewrites.is_empty() && res.clear_images.is_empty() {
@@ -1410,6 +1419,7 @@ impl OverflowCompaction {
                             MIN_COLLAPSE_SIZE,
                             false,
                             false,
+                            false,
                             true,
                         );
                         stub_plan.rewrites = res.rewrites;
@@ -1485,6 +1495,7 @@ impl OverflowCompaction {
                         MIN_COLLAPSE_SIZE,
                         self.inner.exempt_read_file,
                         false,
+                        false,
                         true,
                     );
                     if !res.rewrites.is_empty() || !res.clear_images.is_empty() {
@@ -1533,6 +1544,7 @@ impl OverflowCompaction {
                         boundary,
                         MIN_COLLAPSE_SIZE,
                         self.inner.exempt_read_file,
+                        false,
                         false,
                         true,
                     );
@@ -4511,7 +4523,7 @@ Dependencies verified.
     }
 
     #[tokio::test]
-    async fn stub_lazy_spills_unpinned_artifact_and_clears_old_images() {
+    async fn stub_lazy_spills_unpinned_artifact_and_preserves_images() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ArtifactStore::new(dir.path()));
         let strat = OverflowCompaction::new(StubCompaction::default(), None)
@@ -4542,6 +4554,7 @@ Dependencies verified.
             vec![jeikcode_kernel::message::ImageContent {
                 media_type: "image/png".into(),
                 data: "A".repeat(4096),
+                origin: None,
             }],
         );
         let mut steer_msg = Message::user(steer_body);
@@ -4574,8 +4587,8 @@ Dependencies verified.
         let floor = conv.sacred_floor();
         let plan = strat.inner.plan(&view(&conv.messages, floor)).await;
         assert!(
-            !plan.clear_images.is_empty(),
-            "old tool image must be cleared"
+            plan.clear_images.is_empty(),
+            "Tier-1 text fold must NOT clear images; image lifecycle is owned by the multimodal pipeline"
         );
         let report = conv.apply_plan(plan, floor);
         assert!(report.committed);
@@ -4602,9 +4615,8 @@ Dependencies verified.
         );
         assert!(!dir.path().join("abcdef0123456789").exists());
 
-        // 旧图片被清空
-        assert!(conv.messages[5].images.is_empty());
-        assert_eq!(conv.messages[5].text, CLEARED_IMAGES_STUB);
+        // 旧图片在冷/热 Tier-1 折叠时完整留存（交由内核多模态出站管线按配额管控）
+        assert_eq!(conv.messages[5].images.len(), 1);
 
         // 历史 Steer 保持完整包装原样不动
         assert!(conv.messages[6].text.contains("[jeikcode-steer]"));

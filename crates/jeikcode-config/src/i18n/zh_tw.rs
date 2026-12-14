@@ -324,6 +324,8 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             format!("✓ 已將 JeikCode CLI 安裝為系統命令：{path}").into(),
         Msg::OnboardingInstallCliFailed { error } =>
             format!("未能將 JeikCode CLI 安裝為系統命令：{error}").into(),
+        Msg::AttachMaxImagesLimit { limit } =>
+            format!("單次請求最多可新增 {limit} 張圖片，可在系統設定調高上限。").into(),
         _ => super::zh_cn::zh_cn(msg),
     }
 }

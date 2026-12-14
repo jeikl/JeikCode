@@ -19,7 +19,6 @@ import {
   fileToImageData,
   imageBase64Bytes,
   isImageFile,
-  MAX_IMAGES,
   MAX_IMAGE_BYTES,
   MAX_IMAGE_MB,
   MAX_TOTAL_IMAGE_BASE64_BYTES,
@@ -49,7 +48,7 @@ import { showToast } from './Toast';
 import { isUserInputBatch, UserInputAnswer, UserInputQuestion, UserInputRequestEvent, UserInputResponseBody } from '../api';
 import type { CardHeaderDragProps, DragOffset } from '../lib/cardDrag';
 import { UserInputRetiredError, type UserInputSubmitResult } from '../lib/pendingPermission';
-import { useT } from '../settings';
+import { useContextCompactionPrefs, useT } from '../settings';
 
 interface UserInputCardProps {
   req: UserInputRequestEvent;
@@ -247,6 +246,7 @@ function QuestionBody({
   maxTotalBase64Bytes?: number;
 }) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
   const freeTextRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const processingRef = useRef(false);
@@ -265,9 +265,9 @@ function QuestionBody({
     textInsert?: { text: string; start: number; end: number },
   ) => {
     if (disabled || processingRef.current || state.processing) return;
-    const available = Math.max(0, MAX_IMAGES - state.images.length);
+    const available = Math.max(0, maxSingleRequestImages - state.images.length);
     if (allFiles.length > available) {
-      showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
+      showToast(t('attach.maxImages', { limit: String(maxSingleRequestImages) }), 'error');
     }
     const files = allFiles.slice(0, available);
     const nextTextPatch = (prev: AnswerState) =>
@@ -283,7 +283,7 @@ function QuestionBody({
       state.images.length,
       files.length,
       maxTotalBase64Bytes,
-      MAX_IMAGES,
+      maxSingleRequestImages,
     );
     processingRef.current = true;
     setState((prev) => ({ ...prev, ...nextTextPatch(prev), processing: true }));
@@ -292,7 +292,7 @@ function QuestionBody({
         const images = await convertPastedImages(
           files,
           MAX_IMAGE_BYTES,
-          (file) => fileToImageData(file, budget),
+          (file) => fileToImageData(file, budget, { compressionMode: imageCompressionMode }),
           (kind, file) => {
             const message = kind === 'large'
               ? t('attach.tooLarge', { mb: String(MAX_IMAGE_MB) })
@@ -306,14 +306,14 @@ function QuestionBody({
           const { accepted, skippedByteBudget, skippedCountLimit } = appendImagesWithinBudget(
             prev.images,
             images,
-            MAX_IMAGES,
+            maxSingleRequestImages,
             maxTotalBase64Bytes,
           );
           if (skippedByteBudget > 0) {
             const limitMb = Math.max(1, Math.floor(maxTotalBase64Bytes / (1024 * 1024)));
             showToast(t('attach.totalTooLarge', { mb: String(limitMb) }), 'error');
           } else if (skippedCountLimit > 0) {
-            showToast(t('attach.maxImages', { limit: String(MAX_IMAGES) }), 'error');
+            showToast(t('attach.maxImages', { limit: String(maxSingleRequestImages) }), 'error');
           }
           return { ...prev, images: [...prev.images, ...accepted] };
         });
@@ -546,7 +546,7 @@ function QuestionBody({
         <button
           type="button"
           class="user-input-attach-btn"
-          disabled={disabled || state.processing || state.images.length >= MAX_IMAGES}
+          disabled={disabled || state.processing}
           onClick={() => fileInputRef.current?.click()}
           title={`${t('attach.image')} (Ctrl+V)`}
           aria-label={t('attach.image')}
@@ -615,6 +615,7 @@ function CardShell({
   sessionBadge?: preact.ComponentChildren;
 }) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
   const centerTransform =
     center && dragOffset && (dragOffset.x !== 0 || dragOffset.y !== 0)
       ? { transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` }
@@ -707,6 +708,7 @@ function SingleCard({
   sessionBadge,
 }: UserInputCardProps) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
   const cardRef = useRef<HTMLDivElement>(null);
   const doneRef = useRef(false);
   const [loading, setLoading] = useState(false);
@@ -863,6 +865,7 @@ function BatchCard({
   sessionBadge,
 }: UserInputCardProps) {
   const t = useT();
+  const { maxSingleRequestImages, imageCompressionMode } = useContextCompactionPrefs();
   const qs = req.questions as UserInputQuestion[];
   const cardRef = useRef<HTMLDivElement>(null);
   const doneRef = useRef(false);

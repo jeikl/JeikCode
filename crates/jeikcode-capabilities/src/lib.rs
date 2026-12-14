@@ -166,6 +166,11 @@ pub(crate) use shell_names::is_shell_tool_name;
 #[cfg(feature = "provider")]
 pub mod provider;
 
+/// 统一多模态图片管线：高保真自适应比例压缩（对齐前端 `attachments.ts`）、全工具图片扫描、
+/// `data:image` 内联提取与来源元数据标注（`read` / MCP / 自定义工具）。
+#[cfg(any(feature = "tools", feature = "mcp"))]
+pub mod image_pipeline;
+
 /// Askpass: a Unix-domain-socket server + wrapper script that redirect the password
 /// prompts of `sudo`/`ssh` children (spawned by the [`tools`] `bash` capability) to the
 /// host UI instead of the tty. Unix-only — `sudo`/`ssh`'s `*_ASKPASS` mechanism does not

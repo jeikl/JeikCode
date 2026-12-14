@@ -13558,10 +13558,10 @@ async fn patch_session_message(
         if let Some(imgs) = req.images.as_ref() {
             snapshot.messages[real_index].images = imgs
                 .iter()
-                .map(|img| jeikcode_kernel::message::ImageContent {
-                    media_type: img.media_type.clone(),
-                    data: img.data.clone(),
-                })
+                .map(|img| jeikcode_kernel::message::ImageContent::user(
+                    img.media_type.clone(),
+                    img.data.clone(),
+                ))
                 .collect();
         }
         let truncate_after = req.truncate_after.unwrap_or(false);
@@ -14152,10 +14152,7 @@ fn reconstruct_messages_from_display(
                 .images
                 .iter()
                 .filter(|img| !img.missing && !img.data.is_empty())
-                .map(|img| ImageContent {
-                    media_type: img.media_type.clone(),
-                    data: img.data.clone(),
-                })
+                .map(|img| ImageContent::user(img.media_type.clone(), img.data.clone()))
                 .collect();
             out.push(msg);
         } else if record.role.eq_ignore_ascii_case("assistant") {
@@ -14704,10 +14701,7 @@ fn select_sidebar_fork_messages(
                         admitted
                             .images
                             .iter()
-                            .map(|i| ImageContent {
-                                media_type: i.media_type.clone(),
-                                data: i.data.clone(),
-                            })
+                            .map(|i| ImageContent::user(i.media_type.clone(), i.data.clone()))
                             .collect(),
                     )
                 };
@@ -19355,9 +19349,11 @@ fn persist_admitted_user_fields(
         text: message.to_string(),
         images: images
             .iter()
-            .map(|image| jeikcode_kernel::message::ImageContent {
-                media_type: image.media_type.clone(),
-                data: image.data.clone(),
+            .map(|image| {
+                jeikcode_kernel::message::ImageContent::user(
+                    image.media_type.clone(),
+                    image.data.clone(),
+                )
             })
             .collect(),
         created_at,
@@ -20171,10 +20167,7 @@ pub(crate) async fn process_chat_request(
         let images: Vec<ImageContent> = req
             .images
             .iter()
-            .map(|i| ImageContent {
-                media_type: i.media_type.clone(),
-                data: i.data.clone(),
-            })
+            .map(|i| ImageContent::user(i.media_type.clone(), i.data.clone()))
             .collect();
         let base_message = if req.message.contains("[jeikcode-steer]")
             && !steer_prompt::is_steer_wrapped(&req.message)
@@ -22855,6 +22848,7 @@ mod chat_queue_tests {
             images: vec![jeikcode_kernel::message::ImageContent {
                 media_type: "image/png".into(),
                 data: "BASE64-BODY-SHOULD-STAY-LOCAL".into(),
+                origin: None,
             }],
             message_id: Some("m-steer".into()),
             display_text: Some("看这张图".into()),
@@ -24472,9 +24466,11 @@ async fn admit_chat_steer(
         images: req
             .images
             .iter()
-            .map(|image| jeikcode_kernel::message::ImageContent {
-                media_type: image.media_type.clone(),
-                data: image.data.clone(),
+            .map(|image| {
+                jeikcode_kernel::message::ImageContent::user(
+                    image.media_type.clone(),
+                    image.data.clone(),
+                )
             })
             .collect(),
         created_at: req.created_at.unwrap_or_else(|| {
@@ -24679,9 +24675,11 @@ async fn chat_steer(
             images: req
                 .images
                 .iter()
-                .map(|image| jeikcode_kernel::message::ImageContent {
-                    media_type: image.media_type.clone(),
-                    data: image.data.clone(),
+                .map(|image| {
+                    jeikcode_kernel::message::ImageContent::user(
+                        image.media_type.clone(),
+                        image.data.clone(),
+                    )
                 })
                 .collect(),
             created_at: req.created_at.unwrap_or_else(|| {
@@ -24730,10 +24728,7 @@ async fn chat_steer(
         images: req
             .images
             .into_iter()
-            .map(|image| jeikcode_kernel::message::ImageContent {
-                media_type: image.media_type,
-                data: image.data,
-            })
+            .map(|image| jeikcode_kernel::message::ImageContent::user(image.media_type, image.data))
             .collect(),
         client_input_id: req.client_input_id.clone(),
         done: done_tx,
