@@ -523,6 +523,9 @@ export function resolveAutoTimeoutMs(input: RequestInfo | URL): number {
   ) {
     return 0;
   }
+  if (path.startsWith('/api/update/')) {
+    return 30_000;
+  }
   return DEFAULT_API_TIMEOUT_MS;
 }
 

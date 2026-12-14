@@ -1396,9 +1396,34 @@ body {
   font-size: 14px;
   line-height: 1.65;
 }
+.release-notes-body .markdown-root .highlight {
+  margin: 10px 0;
+}
 .release-notes-body .markdown-root pre {
   overflow-x: auto;
   max-width: 100%;
+  margin: 10px 0;
+  padding: 12px 16px;
+  border-radius: 6px;
+  border: 1px solid var(--app-input-border);
+  background: color-mix(in srgb, var(--app-tool-background), var(--app-primary-background) 30%);
+  font-family: var(--app-monospace-font-family);
+  font-size: var(--app-monospace-font-size);
+  line-height: 1.55;
+}
+.release-notes-body .markdown-root .highlight pre {
+  margin: 0;
+}
+.release-notes-body .markdown-root .code-block-wrapper pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+:root[data-theme='light'] .release-notes-body .markdown-root pre {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #0f172a;
 }
 .release-notes-empty {
   margin: 24px 0;
