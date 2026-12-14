@@ -197,13 +197,18 @@ button {
 
 .VPNavBarTranslations .button,
 .VPNavBarSocialLinks .VPSocialLink {
-  border-color: var(--vp-c-divider);
-  background: var(--vp-c-bg-soft);
+  border-color: transparent;
+  background: transparent;
+}
+
+.VPNavBarTranslations .button .vpi-chevron-down {
+  display: none !important;
 }
 
 .VPNavBarTranslations .button:hover,
 .VPNavBarSocialLinks .VPSocialLink:hover {
-  border-color: var(--vp-c-brand-1);
+  border-color: transparent;
+  background: transparent;
   color: var(--vp-c-brand-1);
 }
 
@@ -212,6 +217,27 @@ button {
   border-radius: 10px;
   background: var(--vp-c-bg-elv);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.16);
+}
+
+.VPNavBarTranslations,
+.VPNavBarSocialLinks {
+  display: flex !important;
+  align-items: center;
+}
+
+.VPNavBarExtra {
+  display: none !important;
+}
+
+@media (min-width: 540px) {
+  .VPNavBarMenu {
+    display: flex !important;
+    align-items: center;
+  }
+
+  .VPNavBarHamburger {
+    display: none !important;
+  }
 }
 
 /* Buttons -------------------------------------------------------------------- */
@@ -757,8 +783,14 @@ button {
   }
 
   .VPNavBarTranslations .button {
-    width: 34px;
-    height: 34px;
+    width: 36px;
+    height: 36px;
+    padding-inline: 0;
+  }
+
+  .VPNavBarTranslations::before,
+  .VPNavBarSocialLinks::before {
+    display: none;
   }
 
   .VPHero {

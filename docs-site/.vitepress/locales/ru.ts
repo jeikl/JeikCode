@@ -67,6 +67,8 @@ const locale: DocsLocalePack = {
     "beta": "Бета",
     "quickInstall": "Быстрая установка",
     "autoInstallHint": "Автоустановка десктопа + TUI",
+    "aiInstallTitle": "Установить через AI",
+    "aiInstallPrompt": "Помогите пользователю установить JeikCode. Если не уверены, проверьте ОС и архитектуру, спросите, нужен ли Desktop + TUI или только TUI, и дайте свою рекомендацию: https://jeikcode.top/ru/guide/installation.html",
     "copy": "Копировать",
     "copied": "Скопировано",
     "desktopApp": "Ручная установка десктопа",

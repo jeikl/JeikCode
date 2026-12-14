@@ -67,6 +67,8 @@ const locale: DocsLocalePack = {
     "beta": "Thử nghiệm",
     "quickInstall": "Cài đặt nhanh",
     "autoInstallHint": "Tự động cài đặt Desktop + TUI",
+    "aiInstallTitle": "Nhờ AI cài đặt",
+    "aiInstallPrompt": "Hãy giúp người dùng cài đặt JeikCode. Nếu chưa rõ, hãy kiểm tra hệ điều hành/kiến trúc, hỏi người dùng muốn cài Desktop + TUI hay chỉ TUI và đưa ra gợi ý phù hợp: https://jeikcode.top/vi/guide/installation.html",
     "copy": "Sao chép",
     "copied": "Đã sao chép",
     "desktopApp": "Cài đặt thủ công bản Desktop",

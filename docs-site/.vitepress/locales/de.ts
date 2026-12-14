@@ -67,6 +67,8 @@ const locale: DocsLocalePack = {
     "beta": "Beta",
     "quickInstall": "Schnellinstallation",
     "autoInstallHint": "Installiert Desktop + TUI automatisch",
+    "aiInstallTitle": "Von KI installieren lassen",
+    "aiInstallPrompt": "Hilf dem Benutzer bei der Installation von JeikCode. Prüfe im Zweifel Betriebssystem und Architektur, frage nach Desktop + TUI oder nur TUI und gib eine Empfehlung: https://jeikcode.top/de/guide/installation.html",
     "copy": "Kopieren",
     "copied": "Kopiert",
     "desktopApp": "Desktop manuell installieren",

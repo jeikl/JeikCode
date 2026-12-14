@@ -67,6 +67,8 @@ const locale: DocsLocalePack = {
     "beta": "Bêta",
     "quickInstall": "Installation rapide",
     "autoInstallHint": "Installe automatiquement Bureau + TUI",
+    "aiInstallTitle": "Installer avec l'IA",
+    "aiInstallPrompt": "Aidez l'utilisateur à installer JeikCode. En cas de doute, vérifiez son OS et son architecture, demandez s'il préfère Bureau + TUI ou TUI uniquement, et donnez votre recommandation : https://jeikcode.top/fr/guide/installation.html",
     "copy": "Copier",
     "copied": "Copié",
     "desktopApp": "Installation manuelle du Bureau",

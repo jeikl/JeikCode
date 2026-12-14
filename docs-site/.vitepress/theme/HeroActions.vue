@@ -9,7 +9,7 @@ const prefix = computed(() => getLocalePrefix(localeIndex.value, lang.value))
 
 const rootRef = ref<HTMLElement | null>(null)
 const open = ref(false)
-const copied = ref<'unix' | 'windows' | null>(null)
+const copied = ref<'ai' | 'unix' | 'windows' | null>(null)
 
 const unixCommand = 'curl -fsSL https://jeikcode.top/install.sh | sh'
 const windowsCommand = 'irm https://jeikcode.top/install.ps1 | iex'
@@ -30,11 +30,16 @@ function handleKeydown(event: KeyboardEvent) {
   }
 }
 
-async function copyCommand(platform: 'unix' | 'windows') {
-  const command = platform === 'unix' ? unixCommand : windowsCommand
+async function copyCommand(target: 'ai' | 'unix' | 'windows') {
+  const command =
+    target === 'ai'
+      ? m.value.aiInstallPrompt
+      : target === 'unix'
+        ? unixCommand
+        : windowsCommand
   try {
     await navigator.clipboard.writeText(command)
-    copied.value = platform
+    copied.value = target
     window.setTimeout(() => {
       copied.value = null
     }, 1600)
@@ -69,6 +74,18 @@ onBeforeUnmount(() => {
       </button>
 
       <div v-if="open" id="hero-install-menu" class="install-menu">
+        <div class="install-option ai-install-option">
+          <div class="install-option-head">
+            <span class="install-option-title">
+              <strong>{{ m.aiInstallTitle }}</strong>
+            </span>
+            <button type="button" @click="copyCommand('ai')">
+              {{ copied === 'ai' ? m.copied : m.copy }}
+            </button>
+          </div>
+          <p class="ai-prompt-text">{{ m.aiInstallPrompt }}</p>
+        </div>
+
         <div class="install-option">
           <div class="install-option-head">
             <span class="install-option-title">
@@ -256,6 +273,15 @@ onBeforeUnmount(() => {
 .install-option-head button:hover {
   border-color: var(--vp-c-brand-1);
   color: var(--vp-c-text-1);
+}
+
+.ai-prompt-text {
+  margin: 0;
+  color: var(--vp-c-text-2);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .install-option code {

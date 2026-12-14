@@ -68,6 +68,8 @@ const locale: DocsLocalePack = {
     "beta": "تجريبي",
     "quickInstall": "تثبيت سريع",
     "autoInstallHint": "تثبيت تلقائي لتطبيق سطح المكتب + TUI",
+    "aiInstallTitle": "التثبيت عبر الذكاء الاصطناعي",
+    "aiInstallPrompt": "ساعد المستخدم في تثبيت JeikCode. عند عدم التأكد، تحقّق من نظام التشغيل والمعمارية واسأل المستخدم إن كان يفضّل Desktop + TUI أم TUI فقط وقدّم توصيتك: https://jeikcode.top/ar/guide/installation.html",
     "copy": "نسخ",
     "copied": "تم النسخ",
     "desktopApp": "تثبيت تطبيق سطح المكتب يدوياً",

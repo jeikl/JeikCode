@@ -67,6 +67,8 @@ const locale: DocsLocalePack = {
     "beta": "베타",
     "quickInstall": "빠른 설치",
     "autoInstallHint": "데스크톱 + TUI 자동 설치",
+    "aiInstallTitle": "AI로 설치하기",
+    "aiInstallPrompt": "사용자의 JeikCode 설치를 도와주세요. 확실하지 않으면 OS와 아키텍처를 확인한 뒤 데스크톱 + TUI와 TUI 전용 중 원하는 방식을 묻고 추천안을 제시하세요: https://jeikcode.top/ko/guide/installation.html",
     "copy": "복사",
     "copied": "복사됨",
     "desktopApp": "데스크톱 수동 설치",

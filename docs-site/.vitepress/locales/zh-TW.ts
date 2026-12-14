@@ -67,6 +67,8 @@ const locale: DocsLocalePack = {
     "beta": "預覽版",
     "quickInstall": "快速安裝",
     "autoInstallHint": "自動安裝桌面端 + TUI",
+    "aiInstallTitle": "AI 幫我裝",
+    "aiInstallPrompt": "幫使用者安裝 JeikCode，不確定的時候根據使用者的系統架構詢問安裝桌面端+TUI還是僅TUI，並給出你的建議：https://jeikcode.top/zh-TW/guide/installation.html",
     "copy": "複製",
     "copied": "已複製",
     "desktopApp": "手動安裝桌面端",

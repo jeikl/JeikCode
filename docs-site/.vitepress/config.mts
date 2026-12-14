@@ -137,7 +137,7 @@ for (const m of LOCALE_METAS) {
 export default defineConfig({
   title: 'JeikCode',
   base,
-  appearance: 'dark',
+  appearance: 'force-dark',
   head: [
     ['link', { rel: 'icon', href: `${base}favicon.ico` }],
     ['meta', { name: 'theme-color', content: '#0284c7' }],
