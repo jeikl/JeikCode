@@ -39,21 +39,9 @@ JeikCode là agent lập trình AI dựa trên Rust dành cho kho mã thực t�
 
 ## 🚀 Cài đặt và bắt đầu nhanh
 
-### 1. Ứng dụng desktop (khuyến nghị)
+[👉 **Người dùng tại Trung Quốc đại lục: Nhấn vào đây để tải xuống (Trang chủ & Mirror)**](https://jeikcode.top)
 
-Ứng dụng desktop đa nền tảng dùng ngay, tích hợp WebUI và tự động thêm CLI `jeikcode` vào PATH:
-
-| Hệ điều hành / kiến trúc | Bộ cài | Mô tả |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Tải bộ cài Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Trình cài đặt đồ họa |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Tải bộ cài macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Hỗ trợ Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / phổ thông) | [🐧 **Tải gói Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Gói chạy độc lập |
-
-> 🍎 **macOS: sửa lỗi «ứng dụng bị hỏng và không thể mở»**:
-> Kéo ứng dụng vào `/Applications`, sau đó chạy trong Terminal:
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. Cài đặt một dòng & Nhờ AI cài đặt
+### 1. Cài đặt một dòng & Nhờ AI cài đặt (khuyến nghị)
 
 **Nhờ AI cài đặt (sao chép prompt này gửi cho trợ lý AI)**
 
@@ -74,6 +62,20 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > Thiết bị không giao diện (box, NAS, router phần mềm) chỉ cần binary CLI. Xem thêm [Hướng dẫn cài đặt](https://jeikcode.top/vi/guide/installation).
+
+### 2. Cài đặt thủ công ứng dụng desktop
+
+Ứng dụng desktop đa nền tảng dùng ngay, tích hợp WebUI và tự động thêm CLI `jeikcode` vào PATH:
+
+| Hệ điều hành / kiến trúc | Bộ cài | Mô tả |
+| :--- | :--- | :--- |
+| **Windows** (64-bit) | [📥 **Tải bộ cài Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Trình cài đặt đồ họa |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Tải bộ cài macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Hỗ trợ Apple Mac |
+| **Linux** (x64: Debian / Ubuntu / phổ thông) | [🐧 **Tải gói Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Gói chạy độc lập |
+
+> 🍎 **macOS: sửa lỗi «ứng dụng bị hỏng và không thể mở»**:
+> Kéo ứng dụng vào `/Applications`, sau đó chạy trong Terminal:
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 

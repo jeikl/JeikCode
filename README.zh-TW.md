@@ -39,21 +39,9 @@ JeikCode 是一款基於 Rust 的 AI 程式設計智慧體，面向真實程式�
 
 ## 🚀 安裝與起步 (Installation)
 
-### 1. 桌面客戶端安裝包（首選推薦）
+[👉 **中國大陸點擊此處下載（前往官網鏡像加速頁）**](https://jeikcode.top)
 
-開箱即用的跨平台桌面應用（內嵌 WebUI，並自動將 `jeikcode` CLI 寫入系統路徑）：
-
-| 作業系統 / 晶片架構 | 推薦安裝包 | 說明 |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **下載 Windows 安裝程式 (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | 圖形化安裝精靈 |
-| **macOS** (Apple Silicon / Intel) | [🍏 **下載 macOS 安裝包 (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | 支援 Apple 電腦 |
-| **Linux** (x64：Debian / Ubuntu / 通用) | [🐧 **下載 Linux 安裝包 (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | 通用獨立執行包 |
-
-> 🍎 **macOS 提示「已損壞，無法開啟」的解決方法**：
-> 將應用拖入 `/Applications`（應用程式）資料夾後，開啟終端機執行：
-> `xattr -cr "/Applications/JeikCode Desktop.app"` 即可正常使用。
-
-### 2. 一鍵安裝與 AI 幫我裝
+### 1. 一鍵安裝與 AI 幫我裝（首選推薦）
 
 **AI 幫我裝（複製下方提示詞給你的 AI 助手）**
 
@@ -74,6 +62,20 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > 無頭裝置（盒子、NAS、軟路由）只需要 CLI 二進位；更多鏡像與安裝方式見 [完整安裝指南](https://jeikcode.top/zh-TW/guide/installation)。
+
+### 2. 手動安裝桌面端安裝包
+
+開箱即用的跨平台桌面應用（內嵌 WebUI，並自動將 `jeikcode` CLI 寫入系統路徑）：
+
+| 作業系統 / 晶片架構 | 桌面端安裝包 | 說明 |
+| :--- | :--- | :--- |
+| **Windows** (64-bit) | [📥 **下載 Windows 安裝程式 (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | 圖形化安裝精靈 |
+| **macOS** (Apple Silicon / Intel) | [🍏 **下載 macOS 安裝包 (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | 支援 Apple 電腦 |
+| **Linux** (x64：Debian / Ubuntu / 通用) | [🐧 **下載 Linux 安裝包 (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | 通用獨立執行包 |
+
+> 🍎 **macOS 提示「已損壞，無法開啟」的解決方法**：
+> 將應用拖入 `/Applications`（應用程式）資料夾後，開啟終端機執行：
+> `xattr -cr "/Applications/JeikCode Desktop.app"` 即可正常使用。
 
 ---
 

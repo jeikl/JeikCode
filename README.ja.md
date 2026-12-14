@@ -39,21 +39,9 @@ JeikCode は実際のリポジトリ向けに作られた Rust ベースの AI �
 
 ## 🚀 インストールとクイックスタート
 
-### 1. デスクトップアプリケーション（推奨）
+[👉 **中国本土からダウンロードする場合はこちらをクリック（公式サイト＆ミラー）**](https://jeikcode.top)
 
-WebUI を内蔵し、`jeikcode` CLI を自動で PATH に追加するクロスプラットフォーム・デスクトップアプリ：
-
-| OS / アーキテクチャ | インストーラー | 説明 |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Windows インストーラー (.exe) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | グラフィカルセットアップ |
-| **macOS** (Apple Silicon / Intel) | [🍏 **macOS インストーラー (.dmg) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | Apple Mac 対応 |
-| **Linux** (x64: Debian / Ubuntu / 汎用) | [🐧 **Linux パッケージ (.deb / .AppImage) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | スタンドアロン実行ファイル |
-
-> 🍎 **macOS で「壊れているため開けません」と表示された場合**：
-> アプリを `/Applications` にドラッグした後、ターミナルで次を実行：
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. ワンラインインストール＆AI おまかせ導入
+### 1. ワンラインインストール＆AI おまかせ導入（推奨）
 
 **AI に任せてインストール（下のプロンプトを AI アシスタントに送信）**
 
@@ -74,6 +62,20 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > ヘッドレス機器（ボックス、NAS、ソフトルーター）は CLI バイナリのみで動作します。詳細は [インストールガイド](https://jeikcode.top/ja/guide/installation) を参照。
+
+### 2. デスクトップアプリケーションの手動インストール
+
+WebUI を内蔵し、`jeikcode` CLI を自動で PATH に追加するクロスプラットフォーム・デスクトップアプリ：
+
+| OS / アーキテクチャ | インストーラー | 説明 |
+| :--- | :--- | :--- |
+| **Windows** (64-bit) | [📥 **Windows インストーラー (.exe) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | グラフィカルセットアップ |
+| **macOS** (Apple Silicon / Intel) | [🍏 **macOS インストーラー (.dmg) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | Apple Mac 対応 |
+| **Linux** (x64: Debian / Ubuntu / 汎用) | [🐧 **Linux パッケージ (.deb / .AppImage) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | スタンドアロン実行ファイル |
+
+> 🍎 **macOS で「壊れているため開けません」と表示された場合**：
+> アプリを `/Applications` にドラッグした後、ターミナルで次を実行：
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 

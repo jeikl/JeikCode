@@ -39,21 +39,9 @@ JeikCode는 실제 저장소를 위해 만든 Rust 기반 AI 코딩 에이전트
 
 ## 🚀 설치 및 빠른 시작
 
-### 1. 데스크톱 애플리케이션 (권장)
+[👉 **중국 본토 사용자: 여기를 클릭하여 다운로드 (공식 사이트 및 미러)**](https://jeikcode.top)
 
-WebUI를 내장하고 `jeikcode` CLI를 자동으로 PATH에 추가하는 크로스 플랫폼 데스크톱 앱:
-
-| OS / 아키텍처 | 설치 프로그램 | 설명 |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Windows 설치 프로그램 (.exe) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | 그래픽 설치 마법사 |
-| **macOS** (Apple Silicon / Intel) | [🍏 **macOS 설치 프로그램 (.dmg) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | Apple Mac 지원 |
-| **Linux** (x64: Debian / Ubuntu / 범용) | [🐧 **Linux 패키지 (.deb / .AppImage) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | 독립 실행 패키지 |
-
-> 🍎 **macOS에서 "손상되었기 때문에 열 수 없습니다"가 표시될 때**:
-> 앱을 `/Applications`로 드래그한 뒤 터미널에서 실행:
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. 원라인 설치 및 AI 자동 설치
+### 1. 원라인 설치 및 AI 자동 설치 (권장)
 
 **AI로 설치하기 (아래 프롬프트를 AI 어시스턴트에 복사)**
 
@@ -74,6 +62,20 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > 헤드리스 장치(박스, NAS, 소프트 라우터)는 CLI 바이너리만 필요합니다. 전체 옵션은 [설치 가이드](https://jeikcode.top/ko/guide/installation)를 참고하세요.
+
+### 2. 데스크톱 애플리케이션 수동 설치
+
+WebUI를 내장하고 `jeikcode` CLI를 자동으로 PATH에 추가하는 크로스 플랫폼 데스크톱 앱:
+
+| OS / 아키텍처 | 설치 프로그램 | 설명 |
+| :--- | :--- | :--- |
+| **Windows** (64-bit) | [📥 **Windows 설치 프로그램 (.exe) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | 그래픽 설치 마법사 |
+| **macOS** (Apple Silicon / Intel) | [🍏 **macOS 설치 프로그램 (.dmg) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | Apple Mac 지원 |
+| **Linux** (x64: Debian / Ubuntu / 범용) | [🐧 **Linux 패키지 (.deb / .AppImage) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | 독립 실행 패키지 |
+
+> 🍎 **macOS에서 "손상되었기 때문에 열 수 없습니다"가 표시될 때**:
+> 앱을 `/Applications`로 드래그한 뒤 터미널에서 실행:
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 

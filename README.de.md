@@ -39,21 +39,9 @@ JeikCode ist ein auf Rust basierender KI-Coding-Agent für echte Repositories. E
 
 ## 🚀 Installation und Schnellstart
 
-### 1. Desktop-Anwendung (empfohlen)
+[👉 **Nutzer auf dem chinesischen Festland: Hier zum Download klicken (Offizielle Website & Spiegel)**](https://jeikcode.top)
 
-Sofort einsatzbereite plattformübergreifende Desktop-App mit integrierter WebUI und automatischer `jeikcode`-CLI-Integration in den PATH:
-
-| OS / Architektur | Installer | Beschreibung |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Windows-Installer (.exe) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Grafischer Setup-Assistent |
-| **macOS** (Apple Silicon / Intel) | [🍏 **macOS-Installer (.dmg) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Unterstützt Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / universell) | [🐧 **Linux-Paket (.deb / .AppImage) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Eigenständiges Paket |
-
-> 🍎 **macOS: „App ist beschädigt und kann nicht geöffnet werden“ beheben**:
-> Ziehe die App nach `/Applications` und führe im Terminal aus:
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. Einzeiler-Installation & KI-gestütztes Setup
+### 1. Einzeiler-Installation & KI-gestütztes Setup (empfohlen)
 
 **Von KI installieren lassen (Prompt an deinen KI-Assistenten senden)**
 
@@ -74,6 +62,20 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > Headless-Geräte (Boxen, NAS, Soft-Router) benötigen nur das CLI-Binary. Siehe [Installationsoptionen](https://jeikcode.top/de/guide/installation).
+
+### 2. Manuelle Installation der Desktop-Anwendung
+
+Sofort einsatzbereite plattformübergreifende Desktop-App mit integrierter WebUI und automatischer `jeikcode`-CLI-Integration in den PATH:
+
+| OS / Architektur | Installer | Beschreibung |
+| :--- | :--- | :--- |
+| **Windows** (64-bit) | [📥 **Windows-Installer (.exe) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Grafischer Setup-Assistent |
+| **macOS** (Apple Silicon / Intel) | [🍏 **macOS-Installer (.dmg) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Unterstützt Apple Mac |
+| **Linux** (x64: Debian / Ubuntu / universell) | [🐧 **Linux-Paket (.deb / .AppImage) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Eigenständiges Paket |
+
+> 🍎 **macOS: „App ist beschädigt und kann nicht geöffnet werden“ beheben**:
+> Ziehe die App nach `/Applications` und führe im Terminal aus:
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 

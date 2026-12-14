@@ -39,21 +39,9 @@ JeikCode is a Rust-powered AI coding agent for real repositories. It combines na
 
 ## 🚀 Installation & Quickstart
 
-### 1. Desktop Application (Recommended)
+[👉 **Mainland China Users: Click here to download (Official Site & Mirrors)**](https://jeikcode.top)
 
-Out-of-the-box cross-platform desktop application with embedded WebUI and automatic CLI PATH integration:
-
-| OS / Architecture | Installer | Description |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Download Windows Installer (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Graphical setup wizard |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Download macOS Installer (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Supports Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / Universal) | [🐧 **Download Linux Package (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Standalone portable executable |
-
-> 🍎 **macOS: Fix for "JeikCode Desktop.app is damaged and cannot be opened"**:  
-> Drag the app into `/Applications`, then open Terminal and run:  
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. One-Line Installation & AI-Assisted Setup
+### 1. One-Line Installation & AI-Assisted Setup (Recommended)
 
 **Let AI install it (copy prompt to your AI assistant)**
 
@@ -74,6 +62,20 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > Headless devices (boxes, NAS, soft routers) only need the CLI binary. See [All Install Options](https://jeikcode.top/guide/installation).
+
+### 2. Manual Desktop Application Installation
+
+Out-of-the-box cross-platform desktop application with embedded WebUI and automatic CLI PATH integration:
+
+| OS / Architecture | Installer | Description |
+| :--- | :--- | :--- |
+| **Windows** (64-bit) | [📥 **Download Windows Installer (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Graphical setup wizard |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Download macOS Installer (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Supports Apple Mac |
+| **Linux** (x64: Debian / Ubuntu / Universal) | [🐧 **Download Linux Package (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Standalone portable executable |
+
+> 🍎 **macOS: Fix for "JeikCode Desktop.app is damaged and cannot be opened"**:  
+> Drag the app into `/Applications`, then open Terminal and run:  
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 

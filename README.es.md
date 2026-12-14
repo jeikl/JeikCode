@@ -39,21 +39,9 @@ JeikCode es un agente de programación con IA basado en Rust para repositorios r
 
 ## 🚀 Instalación y inicio rápido
 
-### 1. Aplicación de escritorio (recomendada)
+[👉 **Usuarios en China continental: haz clic aquí para descargar (Sitio oficial y espejos)**](https://jeikcode.top)
 
-Aplicación de escritorio multiplataforma lista para usar, con WebUI integrada y añadido automático del CLI `jeikcode` al PATH:
-
-| SO / arquitectura | Instalador | Descripción |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Descargar instalador de Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Asistente gráfico |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Descargar instalador de macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Compatible con Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / universal) | [🐧 **Descargar paquete de Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Paquete autónomo |
-
-> 🍎 **macOS: solución al mensaje «la aplicación está dañada y no se puede abrir»**:
-> Arrastra la aplicación a `/Applications` y ejecuta en Terminal:
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. Instalación en una línea y con IA
+### 1. Instalación en una línea y con IA (recomendada)
 
 **Instalar con IA (copia este prompt a tu asistente de IA)**
 
@@ -74,6 +62,20 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > Los dispositivos sin interfaz (cajas, NAS, routers software) solo necesitan el binario CLI. Consulta [Todas las opciones](https://jeikcode.top/es/guide/installation).
+
+### 2. Instalación manual de la aplicación de escritorio
+
+Aplicación de escritorio multiplataforma lista para usar, con WebUI integrada y añadido automático del CLI `jeikcode` al PATH:
+
+| SO / arquitectura | Instalador | Descripción |
+| :--- | :--- | :--- |
+| **Windows** (64-bit) | [📥 **Descargar instalador de Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Asistente gráfico |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Descargar instalador de macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Compatible con Apple Mac |
+| **Linux** (x64: Debian / Ubuntu / universal) | [🐧 **Descargar paquete de Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Paquete autónomo |
+
+> 🍎 **macOS: solución al mensaje «la aplicación está dañada y no se puede abrir»**:
+> Arrastra la aplicación a `/Applications` y ejecuta en Terminal:
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 

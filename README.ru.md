@@ -39,21 +39,9 @@ JeikCode — ИИ-агент для программирования на Rust, 
 
 ## 🚀 Установка и быстрый старт
 
-### 1. Десктопное приложение (рекомендуется)
+[👉 **Пользователи в материковом Китае: нажмите здесь для загрузки (официальный сайт и зеркала)**](https://jeikcode.top)
 
-Готовое кроссплатформенное десктопное приложение со встроенным WebUI и автоматической интеграцией `jeikcode` CLI в PATH:
-
-| ОС / архитектура | Установщик | Описание |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Скачать установщик Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Графический мастер установки |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Скачать установщик macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Поддержка Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / универсальный) | [🐧 **Скачать пакет Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Автономный исполняемый пакет |
-
-> 🍎 **macOS: исправление ошибки «приложение повреждено и не может быть открыто»**:
-> Перетащите приложение в `/Applications`, затем выполните в терминале:
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. Установка одной строкой и через AI
+### 1. Установка одной строкой и через AI (рекомендуется)
 
 **Установить через AI (скопируйте промпт вашему AI-ассистенту)**
 
@@ -74,6 +62,20 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 ```
 
 > Для headless-устройств (боксы, NAS, софт-роутеры) нужен только CLI-бинарник. Подробнее: [Руководство по установке](https://jeikcode.top/ru/guide/installation).
+
+### 2. Ручная установка десктопного приложения
+
+Готовое кроссплатформенное десктопное приложение со встроенным WebUI и автоматической интеграцией `jeikcode` CLI в PATH:
+
+| ОС / архитектура | Установщик | Описание |
+| :--- | :--- | :--- |
+| **Windows** (64-bit) | [📥 **Скачать установщик Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Графический мастер установки |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Скачать установщик macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Поддержка Apple Mac |
+| **Linux** (x64: Debian / Ubuntu / универсальный) | [🐧 **Скачать пакет Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Автономный исполняемый пакет |
+
+> 🍎 **macOS: исправление ошибки «приложение повреждено и не может быть открыто»**:
+> Перетащите приложение в `/Applications`, затем выполните в терминале:
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 
