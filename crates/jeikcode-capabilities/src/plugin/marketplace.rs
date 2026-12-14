@@ -102,17 +102,38 @@ fn which_git(name: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(name))
 }
 
+/// Execute `<path> --version`, retrying briefly on Linux `ETXTBSY` (`ExecutableFileBusy`)
+/// that can occur if another thread in the process `fork()`ed while a freshly written
+/// script/binary file descriptor was still closing.
+fn run_git_version_status(path: &Path) -> std::io::Result<std::process::ExitStatus> {
+    let mut last_err = None;
+    for delay_ms in [0u64, 2, 5, 10, 25, 50, 100] {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        match Command::new(path)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => return Ok(status),
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.expect("retry loop ran at least once"))
+}
+
 /// Does the git binary at `path` actually run? Runs `<path> --version` and
 /// checks it exits successfully. Distinguishes a working git from a present-
 /// but-nonfunctional stub (notably macOS's `/usr/bin/git` xcode-select shim
 /// before the Command Line Tools are installed, which exists on disk but exits
 /// non-zero on every invocation). Any spawn/exec error counts as "does not run".
 fn git_runs(path: &Path) -> bool {
-    Command::new(path)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+    run_git_version_status(path)
         .map(|s| s.success())
         .unwrap_or(false)
 }
@@ -573,21 +594,24 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn git_runs_rejects_present_but_failing_stub() {
-        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        let write_exec_script = |path: &Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
 
         // Present-but-nonfunctional stub (mirrors macOS `/usr/bin/git` with no
         // Xcode CLT: the file exists but every invocation exits non-zero). It
         // must NOT be treated as a working git — otherwise the GitNotFound hint
         // is skipped and a later `git clone` dumps a red xcode-select error.
         let stub = dir.path().join("git-stub");
-        write!(
-            std::fs::File::create(&stub).unwrap(),
-            "#!/bin/sh\necho 'No developer tools were found' >&2\nexit 1\n"
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec_script(
+            &stub,
+            "#!/bin/sh\necho 'No developer tools were found' >&2\nexit 1\n",
+        );
+        let stub_status = run_git_version_status(&stub).expect("stub script must execute");
+        assert!(!stub_status.success());
         assert!(
             !git_runs(&stub),
             "a stub that exits non-zero must not count as working git"
@@ -595,12 +619,9 @@ mod tests {
 
         // A binary that runs `--version` successfully IS accepted.
         let ok = dir.path().join("git-ok");
-        write!(
-            std::fs::File::create(&ok).unwrap(),
-            "#!/bin/sh\necho 'git version 2.40.0'\nexit 0\n"
-        )
-        .unwrap();
-        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec_script(&ok, "#!/bin/sh\necho 'git version 2.40.0'\nexit 0\n");
+        let ok_status = run_git_version_status(&ok).expect("ok script must execute");
+        assert!(ok_status.success());
         assert!(
             git_runs(&ok),
             "a binary whose --version succeeds must count as git"
