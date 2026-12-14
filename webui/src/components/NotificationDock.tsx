@@ -50,8 +50,10 @@ import {
 } from '../lib/cardDrag';
 import {
   PermissionRetiredError,
+  UserInputRetiredError,
   permissionRetiredInfo,
   stillPendingApproval,
+  stillPendingUserInput,
 } from '../lib/pendingPermission';
 
 export interface LiveReviewState {
@@ -119,7 +121,7 @@ export function NotificationDock({
   activeSession?: { id: string; name: string; working_dir?: string } | null;
   onDismissChatPermission: () => void;
   onDismissLivePermission: (runtimeInstanceId: string, generation: number, requestId: number, callId: string) => void;
-  onDismissLiveUserInput: () => void;
+  onDismissLiveUserInput: (requestId?: number) => void;
   onFocusSession: (sessionId: string) => void;
 }) {
   const t = useT();
@@ -632,6 +634,8 @@ export function NotificationDock({
   const allowPermission = showPermissionNotice(mode);
   const liveUserInput = liveReview?.userInput ?? null;
   const liveSessionId = liveReview?.sessionId ?? null;
+  const liveUserInputRef = useRef(liveUserInput);
+  liveUserInputRef.current = liveUserInput;
   const chatPerm = allowPermission ? chatPermission : null;
   const chatPermRef = useRef(chatPerm);
   chatPermRef.current = chatPerm;
@@ -639,6 +643,9 @@ export function NotificationDock({
   async function reconcileAuthoritativePending(opts?: { force?: boolean }) {
     if (!opts?.force && typeof document !== 'undefined' && document.hidden) return;
     if (decisionInFlight.current) return;
+
+    const currentChatPerm = chatPermRef.current;
+    const currentLiveUserInput = liveUserInputRef.current;
 
     let runtime: Awaited<ReturnType<typeof getRuntimeSessions>> = [];
     let active: string[] = [];
@@ -660,7 +667,8 @@ export function NotificationDock({
       }
     }
     if (activeSession?.id) ids.add(activeSession.id);
-    if (chatPermRef.current?.session_id) ids.add(chatPermRef.current.session_id);
+    if (currentChatPerm?.session_id) ids.add(currentChatPerm.session_id);
+    if (currentLiveUserInput?.session_id) ids.add(currentLiveUserInput.session_id);
 
     const prompts = await Promise.all(
       [...ids].map(async (sessionId) => {
@@ -678,7 +686,6 @@ export function NotificationDock({
 
     // 对前台正展示的 chatPerm 进行绝对真值校准：
     // 若服务端最新 pending 已无此 approval_id，说明已在异地端处理或已失效，就地撤卡并提示。
-    const currentChatPerm = chatPermRef.current;
     if (currentChatPerm) {
       const sid = currentChatPerm.session_id;
       const targetPrompt = validPrompts.find((p) => p.sessionId === sid);
@@ -692,6 +699,25 @@ export function NotificationDock({
         );
         onDismissChatPermission();
         showToast(tRef.current('perm.stale'), 'info');
+      }
+    }
+
+    // 同步核验前台正展示的 `/chat` 提问卡：若拉取成功且服务端已无此 request_id（或已换新），就地撤卡。
+    if (currentLiveUserInput?.session_id) {
+      const askSid = currentLiveUserInput.session_id;
+      const targetPrompt = validPrompts.find((p) => p.sessionId === askSid);
+      if (
+        targetPrompt &&
+        liveUserInputRef.current?.request_id === currentLiveUserInput.request_id &&
+        !stillPendingUserInput(targetPrompt.userInput, currentLiveUserInput.request_id)
+      ) {
+        dismissCardLocally(
+          `live-ask:${currentLiveUserInput.request_id}`,
+          askSid,
+          currentLiveUserInput.request_id,
+        );
+        onDismissLiveUserInput(currentLiveUserInput.request_id);
+        showToast(tRef.current('userInput.stale'), 'info');
       }
     }
   }
@@ -1092,22 +1118,23 @@ export function NotificationDock({
               entry.card.live ||
               (liveUserInput && liveUserInput.request_id === entry.card.req.request_id)
             ) {
-              onDismissLiveUserInput();
+              onDismissLiveUserInput(entry.card.req.request_id);
             }
           }}
+          onRetired={() => showToast(tRef.current('userInput.stale'), 'info')}
           submitAnswer={async (body: UserInputAnswer) => {
-            dismissCardLocally(
-              entry.card.key,
-              entry.card.sessionId,
-              entry.card.req.request_id,
-            );
             if (!entry.card.req.session_id) {
               return postLiveUserInput(body, entry.card.sessionId);
             }
             try {
               return await postChatUserInput(entry.card.req.session_id, body);
-            } catch {
-              return postLiveUserInput(body, entry.card.sessionId);
+            } catch (err) {
+              if (err instanceof UserInputRetiredError) throw err;
+              // 仅兼容旧版无 /chat/user-input 路由（404）的降级；网络或 5xx 故障保留原错以便重试。
+              if (err instanceof Error && err.message.includes(': 404')) {
+                return postLiveUserInput(body, entry.card.sessionId);
+              }
+              throw err;
             }
           }}
         />

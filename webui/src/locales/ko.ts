@@ -1307,6 +1307,7 @@ export const ko: Record<keyof typeof en, string> = {
   'userInput.skipAll': '모두 건너뛰기',
   'userInput.skipQuestion': '이 질문 건너뛰기',
   'userInput.submit': 'Submit',
+  'userInput.stale': '이 질문은 이미 처리되었거나 만료되었습니다.',
   'schedules.menuTitle': '예약 작업',
   'schedules.dialogTitle': '예약 작업 스케줄러',
   'schedules.dialogTag': '자동화',

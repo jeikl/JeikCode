@@ -1307,6 +1307,7 @@ export const de: Record<keyof typeof en, string> = {
   'userInput.skipAll': 'Alle überspringen',
   'userInput.skipQuestion': 'Frage überspringen',
   'userInput.submit': 'Submit',
+  'userInput.stale': 'Diese Frage wurde bereits bearbeitet oder ist abgelaufen.',
   'schedules.menuTitle': 'Geplante Aufgaben',
   'schedules.dialogTitle': 'Aufgabenplaner',
   'schedules.dialogTag': 'Automatisierung',

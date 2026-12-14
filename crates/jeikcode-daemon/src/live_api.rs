@@ -5899,6 +5899,7 @@ pub(crate) async fn live_user_input(
         Ok(()) => axum::Json(serde_json::json!({ "accepted": true })).into_response(),
         Err(error) => axum::Json(serde_json::json!({
             "accepted": false,
+            "expired": true,
             "error": format!("user input request was not accepted: {error}"),
         }))
         .into_response(),

@@ -159,17 +159,44 @@ impl UserInputResponders {
     }
 
     pub fn unregister(&self, session_id: &str, request_id: u64) {
-        self.inner
+        let removed = self
+            .inner
             .write()
             .unwrap()
-            .remove(&(session_id.to_owned(), request_id));
+            .remove(&(session_id.to_owned(), request_id))
+            .is_some();
+        if removed {
+            // 提问因取消/超时注销路由时，同步广播全局撤卡事件，避免前端残留无法关闭的弹窗。
+            crate::publish_global(crate::GlobalWireEvent::ReviewResolved {
+                session_id: session_id.to_owned(),
+                approval_id: None,
+                request_id: Some(request_id),
+            });
+        }
     }
 
     pub fn unregister_session(&self, session_id: &str) {
-        self.inner
-            .write()
-            .unwrap()
-            .retain(|(registered, _), _| registered != session_id);
+        let removed_ids: Vec<u64> = {
+            let mut guard = self.inner.write().unwrap();
+            let mut ids = Vec::new();
+            guard.retain(|(registered, request_id), _| {
+                if registered == session_id {
+                    ids.push(*request_id);
+                    false
+                } else {
+                    true
+                }
+            });
+            ids
+        };
+        for request_id in removed_ids {
+            // 会话清理时将仍未解决的提问逐条广播撤卡，确保多端/弹窗同步退场。
+            crate::publish_global(crate::GlobalWireEvent::ReviewResolved {
+                session_id: session_id.to_owned(),
+                approval_id: None,
+                request_id: Some(request_id),
+            });
+        }
     }
 
     /// Delivers at most one answer. Removing before send rejects duplicate/stale POSTs.
@@ -633,5 +660,44 @@ mod tests {
         assert!(reg.deliver("sess-1", 42, serde_json::json!({"text":"ok"})));
         assert!(!reg.deliver("sess-1", 42, serde_json::json!({"text":"late"})));
         assert_eq!(rx.await.unwrap(), serde_json::json!({"text":"ok"}));
+    }
+
+    #[test]
+    fn unregister_user_input_broadcasts_review_resolved_only_for_active_requests() {
+        let mut sub = crate::global_events().subscribe();
+        let reg = UserInputResponders::new();
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let (tx_other, _rx_other) = tokio::sync::oneshot::channel();
+
+        reg.register("sess-cancel".into(), 101, tx1);
+        reg.register("sess-cancel".into(), 102, tx2);
+        reg.register("sess-keep".into(), 201, tx_other);
+
+        // 单个取消注销必须发出对应的 ReviewResolved。
+        reg.unregister("sess-cancel", 101);
+        // 已不存在的 request_id 再次注销不得重复广播。
+        reg.unregister("sess-cancel", 101);
+        // 会话级注销只清理对应会话并广播剩余未决请求，不波及其他会话。
+        reg.unregister_session("sess-cancel");
+
+        let mut resolved = Vec::new();
+        while let Ok(ev) = sub.try_recv() {
+            if let crate::GlobalWireEvent::ReviewResolved {
+                session_id,
+                approval_id: None,
+                request_id: Some(req_id),
+            } = ev
+            {
+                if session_id == "sess-cancel" || session_id == "sess-keep" {
+                    resolved.push((session_id, req_id));
+                }
+            }
+        }
+        assert_eq!(
+            resolved,
+            vec![("sess-cancel".into(), 101), ("sess-cancel".into(), 102)]
+        );
+        assert!(reg.deliver("sess-keep", 201, serde_json::json!({"ok": true})));
     }
 }

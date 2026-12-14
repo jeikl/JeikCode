@@ -2,7 +2,11 @@
 
 import type { Lang } from './i18n';
 import { stripExtendedPathPrefix } from './lib/displayPath.ts';
-import type { PermissionDecisionResult } from './lib/pendingPermission.ts';
+import {
+  UserInputRetiredError,
+  type PermissionDecisionResult,
+  type UserInputSubmitResult,
+} from './lib/pendingPermission.ts';
 import type { ServerChatRuntime } from './lib/serverRuntime.ts';
 import { observeServerTime } from './lib/serverClock.ts';
 import { normalizeSessionTodoSnapshot } from './lib/todoWire.ts';
@@ -4414,7 +4418,7 @@ export type UserInputAnswer =
 export async function postLiveUserInput(
   body: UserInputAnswer,
   sessionId?: string | null,
-): Promise<{ accepted: boolean }> {
+): Promise<UserInputSubmitResult> {
   const resp = await apiFetch('/live/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
@@ -4424,8 +4428,13 @@ export async function postLiveUserInput(
     }),
   });
   if (!resp.ok) throw new Error(`answer live user input failed: ${resp.status}`);
-  const result = await resp.json() as { accepted: boolean; error?: string };
+  const result = await resp.json() as UserInputSubmitResult;
   if (!result.accepted) {
+    if (result.expired) {
+      throw new UserInputRetiredError(
+        result.error ?? 'live runtime did not accept the user input answer (expired)',
+      );
+    }
     throw new Error(result.error ?? 'live runtime did not accept the user input answer');
   }
   return result;
@@ -4434,15 +4443,20 @@ export async function postLiveUserInput(
 export async function postChatUserInput(
   sessionId: string,
   body: UserInputAnswer,
-): Promise<{ accepted: boolean }> {
+): Promise<UserInputSubmitResult> {
   const resp = await apiFetch('/chat/user-input', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ session_id: sessionId, ...body }),
   });
   if (!resp.ok) throw new Error(`answer chat user input failed: ${resp.status}`);
-  const result = await resp.json() as { accepted: boolean; error?: string };
+  const result = await resp.json() as UserInputSubmitResult;
   if (!result.accepted) {
+    if (result.expired) {
+      throw new UserInputRetiredError(
+        result.error ?? 'chat runtime did not accept the user input answer (expired)',
+      );
+    }
     throw new Error(result.error ?? 'chat runtime did not accept the user input answer');
   }
   return result;

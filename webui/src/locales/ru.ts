@@ -1307,6 +1307,7 @@ export const ru: Record<keyof typeof en, string> = {
   'userInput.skipAll': 'Пропустить все',
   'userInput.skipQuestion': 'Пропустить вопрос',
   'userInput.submit': 'Submit',
+  'userInput.stale': 'Этот вопрос уже обработан или устарел.',
   'schedules.menuTitle': 'Задачи по расписанию',
   'schedules.dialogTitle': 'Планировщик задач',
   'schedules.dialogTag': 'Автоматизация',

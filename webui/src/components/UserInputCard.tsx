@@ -48,13 +48,16 @@ import { convertPastedImages, pasteText } from './userInputImages';
 import { showToast } from './Toast';
 import { isUserInputBatch, UserInputAnswer, UserInputQuestion, UserInputRequestEvent, UserInputResponseBody } from '../api';
 import type { CardHeaderDragProps, DragOffset } from '../lib/cardDrag';
+import { UserInputRetiredError, type UserInputSubmitResult } from '../lib/pendingPermission';
 import { useT } from '../settings';
 
 interface UserInputCardProps {
   req: UserInputRequestEvent;
   sessionId?: string;
   onDone: () => void;
-  submitAnswer: (body: UserInputAnswer) => Promise<{ accepted: boolean }>;
+  /** 当服务端明确返回该提问已过期/已取消时触发，供外层弹出温和提示。 */
+  onRetired?: () => void;
+  submitAnswer: (body: UserInputAnswer) => Promise<UserInputSubmitResult>;
   /** Corner stack instead of a blocking overlay. */
   dock?: boolean;
   /** Non-blocking centered stage (foreground active session). */
@@ -68,6 +71,31 @@ interface UserInputCardProps {
 type AnswerState = UserInputAnswerState;
 
 const declinedAnswer = (): UserInputResponseBody => ({ declined: true, selected: [], text: null });
+
+/** 统一处理提交/跳过失败：若后端已确认请求过期失效，则直接撤卡而非死锁在弹窗上。 */
+function handleUserInputSubmitError(
+  err: unknown,
+  opts: {
+    doneRef: { current: boolean };
+    sessionId?: string;
+    req: UserInputRequestEvent;
+    onRetired?: () => void;
+    onDone: () => void;
+    setLoading: (loading: boolean) => void;
+    setError: (error: string | null) => void;
+    fallbackError: string;
+  },
+) {
+  if (err instanceof UserInputRetiredError) {
+    opts.doneRef.current = true;
+    clearUserInputDraft(opts.sessionId, opts.req);
+    opts.onRetired?.();
+    opts.onDone();
+    return;
+  }
+  opts.setLoading(false);
+  opts.setError(opts.fallbackError);
+}
 
 function shouldCardHandleKeyEvent(
   cardEl: HTMLElement | null,
@@ -657,6 +685,7 @@ function SingleCard({
   req,
   sessionId,
   onDone,
+  onRetired,
   submitAnswer,
   dock,
   center,
@@ -702,13 +731,22 @@ function SingleCard({
         request_id: req.request_id,
         ...stepDraftToWireResponse(q, stepDraft),
       });
+      if (result.expired) throw new UserInputRetiredError();
       if (!result.accepted) throw new Error('user input response was not accepted');
       doneRef.current = true;
       clearUserInputDraft(sessionId, req);
       onDone();
-    } catch {
-      setLoading(false);
-      setError(t('userInput.error'));
+    } catch (err) {
+      handleUserInputSubmitError(err, {
+        doneRef,
+        sessionId,
+        req,
+        onRetired,
+        onDone,
+        setLoading,
+        setError,
+        fallbackError: t('userInput.error'),
+      });
     }
   }
   async function skip() {
@@ -717,13 +755,22 @@ function SingleCard({
     setError(null);
     try {
       const result = await submitAnswer({ request_id: req.request_id, ...declinedAnswer() });
+      if (result.expired) throw new UserInputRetiredError();
       if (!result.accepted) throw new Error('user input response was not accepted');
       doneRef.current = true;
       clearUserInputDraft(sessionId, req);
       onDone();
-    } catch {
-      setLoading(false);
-      setError(t('userInput.error'));
+    } catch (err) {
+      handleUserInputSubmitError(err, {
+        doneRef,
+        sessionId,
+        req,
+        onRetired,
+        onDone,
+        setLoading,
+        setError,
+        fallbackError: t('userInput.error'),
+      });
     }
   }
 
@@ -792,6 +839,7 @@ function BatchCard({
   req,
   sessionId,
   onDone,
+  onRetired,
   submitAnswer,
   dock,
   center,
@@ -868,13 +916,22 @@ function BatchCard({
     try {
       const responses = qs.map((question, idx) => stepDraftToWireResponse(question, allSteps[idx]));
       const result = await submitAnswer({ request_id: req.request_id, responses });
+      if (result.expired) throw new UserInputRetiredError();
       if (!result.accepted) throw new Error('user input response was not accepted');
       doneRef.current = true;
       clearUserInputDraft(sessionId, req);
       onDone();
-    } catch {
-      setLoading(false);
-      setError(t('userInput.error'));
+    } catch (err) {
+      handleUserInputSubmitError(err, {
+        doneRef,
+        sessionId,
+        req,
+        onRetired,
+        onDone,
+        setLoading,
+        setError,
+        fallbackError: t('userInput.error'),
+      });
     }
   }
 
@@ -923,13 +980,22 @@ function BatchCard({
     setError(null);
     try {
       const result = await submitAnswer({ request_id: req.request_id, responses: qs.map(declinedAnswer) });
+      if (result.expired) throw new UserInputRetiredError();
       if (!result.accepted) throw new Error('user input response was not accepted');
       doneRef.current = true;
       clearUserInputDraft(sessionId, req);
       onDone();
-    } catch {
-      setLoading(false);
-      setError(t('userInput.error'));
+    } catch (err) {
+      handleUserInputSubmitError(err, {
+        doneRef,
+        sessionId,
+        req,
+        onRetired,
+        onDone,
+        setLoading,
+        setError,
+        fallbackError: t('userInput.error'),
+      });
     }
   }
 
@@ -1027,6 +1093,7 @@ export function UserInputCard({
   req,
   sessionId,
   onDone,
+  onRetired,
   submitAnswer,
   dock,
   center,
@@ -1040,6 +1107,7 @@ export function UserInputCard({
         req={req}
         sessionId={sessionId}
         onDone={onDone}
+        onRetired={onRetired}
         submitAnswer={submitAnswer}
         dock={dock}
         center={center}
@@ -1052,6 +1120,7 @@ export function UserInputCard({
         req={req}
         sessionId={sessionId}
         onDone={onDone}
+        onRetired={onRetired}
         submitAnswer={submitAnswer}
         dock={dock}
         center={center}

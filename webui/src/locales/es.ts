@@ -1307,6 +1307,7 @@ export const es: Record<keyof typeof en, string> = {
   'userInput.skipAll': 'Omitir todo',
   'userInput.skipQuestion': 'Omitir pregunta',
   'userInput.submit': 'Submit',
+  'userInput.stale': 'Esta pregunta ya se respondió o ha caducado.',
   'schedules.menuTitle': 'Tareas programadas',
   'schedules.dialogTitle': 'Programador de tareas',
   'schedules.dialogTag': 'Automatización',

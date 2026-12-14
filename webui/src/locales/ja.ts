@@ -1307,6 +1307,7 @@ export const ja: Record<keyof typeof en, string> = {
   'userInput.skipAll': 'すべてスキップ',
   'userInput.skipQuestion': 'この質問をスキップ',
   'userInput.submit': 'Submit',
+  'userInput.stale': 'この質問はすでに対応済みか、有効期限が切れています。',
   'schedules.menuTitle': 'スケジュールタスク',
   'schedules.dialogTitle': 'スケジュールタスク管理',
   'schedules.dialogTag': '自動スケジューラ',

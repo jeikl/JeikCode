@@ -25461,8 +25461,14 @@ async fn chat_user_input(
             &req.session_id,
             jeikcode_coding::session_runtime_registry::RuntimeActivity::Running,
         );
+        return Json(serde_json::json!({ "accepted": true })).into_response();
     }
-    Json(serde_json::json!({ "accepted": accepted })).into_response()
+    Json(serde_json::json!({
+        "accepted": false,
+        "expired": true,
+        "error": "user input request is no longer active",
+    }))
+    .into_response()
 }
 
 // --- MCP API handlers ---
@@ -30624,6 +30630,36 @@ mod tests {
             0,
             "inactive permission recovery must not synthesize or execute a tool result"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_chat_user_input_reports_expired_so_frontend_retires_card() {
+        let home = ScopedChatHome::new();
+        let state = chat_test_state(&home);
+
+        let resp = chat_user_input(
+            State(state),
+            Json(ChatUserInputAnswerRequest {
+                session_id: "sess-cancelled".into(),
+                answer: live_api::UserInputAnswerReq {
+                    request_id: 77,
+                    declined: true,
+                    selected: Vec::new(),
+                    text: None,
+                    images: Vec::new(),
+                    responses: None,
+                    session_id: None,
+                },
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["accepted"], false);
+        assert_eq!(body["expired"], true);
     }
 
     #[tokio::test(flavor = "current_thread")]

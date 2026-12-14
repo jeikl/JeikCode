@@ -867,6 +867,7 @@ export const vi: Record<keyof typeof en, string> = {
   'userInput.close': 'Đóng và bỏ qua',
   'userInput.other': 'Khác',
   'userInput.error': 'Gửi thất bại, vui lòng thử lại',
+  'userInput.stale': 'Câu hỏi này đã được xử lý hoặc đã hết hiệu lực.',
   'notify.done.title': 'JeikCode đã hoàn tất',
   'notify.done.body': '{session} đã hoàn tất',
   'notify.stopped.title': 'JeikCode đã dừng',

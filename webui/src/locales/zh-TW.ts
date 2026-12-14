@@ -1307,6 +1307,7 @@ export const zhTw: Record<keyof typeof en, string> = {
   'userInput.skipAll': '跳過全部',
   'userInput.skipQuestion': '跳過本題',
   'userInput.submit': '提交',
+  'userInput.stale': '該提問已處理或已失效，已自動關閉。',
   'schedules.menuTitle': '定時任務',
   'schedules.dialogTitle': '定時任務排程器',
   'schedules.dialogTag': '自動化排程',

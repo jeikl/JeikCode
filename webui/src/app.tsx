@@ -394,7 +394,7 @@ export function App() {
   );
   const dismissLiveReview = useRef({
     permission: (_runtimeInstanceId: string, _generation: number, _requestId: number, _callId: string) => {},
-    userInput: () => {},
+    userInput: (_requestId?: number) => {},
   });
   const onLiveReview = useCallback((review: LiveReviewState) => {
     setLiveReview((prev) => {
@@ -413,7 +413,7 @@ export function App() {
   }, []);
   const onBindReviewDismiss = useCallback((fns: {
     permission: (runtimeInstanceId: string, generation: number, requestId: number, callId: string) => void;
-    userInput: () => void;
+    userInput: (requestId?: number) => void;
   }) => {
     dismissLiveReview.current = fns;
   }, []);
@@ -2331,7 +2331,7 @@ export function App() {
         onDismissChatPermission={() => setPending(null)}
         onDismissLivePermission={(runtimeInstanceId, generation, requestId, callId) =>
           dismissLiveReview.current.permission(runtimeInstanceId, generation, requestId, callId)}
-        onDismissLiveUserInput={() => dismissLiveReview.current.userInput()}
+        onDismissLiveUserInput={(requestId) => dismissLiveReview.current.userInput(requestId)}
         onFocusSession={(id) => {
           if (!id || id === sessionId) return;
           resolveSession(id)

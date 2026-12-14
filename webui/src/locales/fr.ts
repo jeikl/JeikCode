@@ -1307,6 +1307,7 @@ export const fr: Record<keyof typeof en, string> = {
   'userInput.skipAll': 'Tout passer',
   'userInput.skipQuestion': 'Passer la question',
   'userInput.submit': 'Submit',
+  'userInput.stale': 'Cette question a déjà été traitée ou a expiré.',
   'schedules.menuTitle': 'Tâches planifiées',
   'schedules.dialogTitle': 'Planificateur de tâches',
   'schedules.dialogTag': 'Automatisation',

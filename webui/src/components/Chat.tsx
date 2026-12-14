@@ -550,7 +550,7 @@ interface ChatProps {
   /** 通知栈提交后清掉本会话的实时卡片。 */
   onBindReviewDismiss?: (fns: {
     permission: (runtimeInstanceId: string, generation: number, requestId: number, callId: string) => void;
-    userInput: () => void;
+    userInput: (requestId?: number) => void;
   }) => void;
 }
 
@@ -2742,7 +2742,10 @@ export function Chat({
       // /live permission cards were retired with the live transport; /chat uses
       // the `onPermission` prop and `/chat/permission` instead.
       permission: () => {},
-      userInput: () => setUserInputReq(null),
+      userInput: (requestId?: number) =>
+        setUserInputReq((cur) =>
+          requestId !== undefined ? resolveUserInputRequest(cur, requestId) : null,
+        ),
     });
   }, [onBindReviewDismiss]);
   const abortRef = useRef<AbortController | null>(null);
@@ -5121,9 +5124,14 @@ export function Chat({
           }
         }
         if (event.type !== 'review_resolved' || event.request_id == null) return;
-        setUserInputReq((cur) =>
-          cur && cur.request_id === event.request_id ? null : cur,
-        );
+        const resolvedReqId = event.request_id;
+        setUserInputReq((cur) => {
+          if (!cur) return null;
+          if (cur.session_id && event.session_id && cur.session_id !== event.session_id) {
+            return cur;
+          }
+          return resolveUserInputRequest(cur, resolvedReqId);
+        });
       }),
     [activeSession?.project_hash, onTurnRunningChange, syncSessionCacheFromDisk],
   );
@@ -13662,6 +13670,10 @@ export function Chat({
       if (!isSendNowEpochAlive(currentSid, sendNowEpoch)) return;
       closeOpenArtifactFence();
       finalizePendingToolsOnCanvas();
+      // 旧回合已被停止并由新回合接管：同步撤掉挂在旧 request_id 上的提问与审批弹窗，
+      // 防止失去后台路由的弹窗残留死锁，并让等待暂停中的连续计时器恢复计时。
+      setUserInputReq(null);
+      onPermissionResolved?.(null);
 
       // 6. 投递新回合
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -14703,6 +14715,7 @@ export function Chat({
       stopRestoringQueueRef.current = false;
     }
     onPermissionResolved?.(null);
+    setUserInputReq(null);
     if (!ownStream && (currentSid || requestAlias)) {
       // 停止确认只是输入态反馈，展示成 toast；绝不能写进转录流、粘在回答下面。
       showToast(t('chat.detachedStopped'), 'info');

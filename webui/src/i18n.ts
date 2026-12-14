@@ -927,6 +927,7 @@ const zh = {
   'userInput.close': '关闭并跳过',
   'userInput.other': 'Other',
   'userInput.error': '提交失败，请重试',
+  'userInput.stale': '该提问已处理或已失效，已自动关闭。',
 
   'notify.done.title': 'JeikCode 已完成',
   'notify.done.body': '{session} 的任务已完成',
@@ -2621,6 +2622,7 @@ export const en: Record<MsgKey, string> = {
   'userInput.close': 'Close and skip',
   'userInput.other': 'Other',
   'userInput.error': 'Submit failed, please retry',
+  'userInput.stale': 'This question was already handled or expired.',
 
   'notify.done.title': 'JeikCode done',
   'notify.done.body': '{session} finished',

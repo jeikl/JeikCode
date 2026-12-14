@@ -1307,6 +1307,7 @@ export const ar: Record<keyof typeof en, string> = {
   'userInput.skipAll': 'تخطي الكل',
   'userInput.skipQuestion': 'تخطي هذا السؤال',
   'userInput.submit': 'Submit',
+  'userInput.stale': 'تمت معالجة هذا السؤال أو انتهت صلاحيته.',
   'schedules.menuTitle': 'المهام المجدولة',
   'schedules.dialogTitle': 'مجدول المهام التلقائية',
   'schedules.dialogTag': 'أتمتة الجدولة',
