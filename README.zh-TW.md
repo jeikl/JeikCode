@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-常用 CLI 選項：
-```bash
-# 指定工程目錄啟動
-jeikcode -C /path/to/project
-
-# 啟動並在瀏覽器開啟現代 WebUI 介面
-jeikcode webui
-
-# 持續對話，恢復上一輪工作階段
-jeikcode -c
-
-# 無頭自動化批次執行任務（適合 CI/CD 與腳本排障）
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# 一鍵平滑升級至最新版本
-jeikcode update
-```
+> 遠端存取、程式碼圖譜等更多功能使用教學請進入官方頁查看教學：[https://jeikcode.top/zh-TW/guide/getting-started.html](https://jeikcode.top/zh-TW/guide/getting-started.html)
 
 ---
 

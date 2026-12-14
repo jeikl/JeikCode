@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-Opciones CLI habituales:
-```bash
-# Iniciar en un directorio concreto
-jeikcode -C /path/to/project
-
-# Abrir la WebUI en el navegador
-jeikcode webui
-
-# Continuar la sesión anterior
-jeikcode -c
-
-# Ejecución autónoma de una tarea (CI/CD y scripts)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# Actualizar a la última versión con un clic
-jeikcode update
-```
+> Para acceso remoto, grafo de código y más funciones, consulta la guía oficial: [https://jeikcode.top/es/guide/getting-started.html](https://jeikcode.top/es/guide/getting-started.html)
 
 ---
 

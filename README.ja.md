@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-よく使う CLI オプション：
-```bash
-# 指定ディレクトリで起動
-jeikcode -C /path/to/project
-
-# ブラウザで WebUI を開く
-jeikcode webui
-
-# 前回のセッションを継続
-jeikcode -c
-
-# ヘッドレス自動実行（CI/CD やスクリプト向け）
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# 最新版へワンクリック更新
-jeikcode update
-```
+> リモートアクセスやコードグラフなど詳しい使い方は公式ガイドをご覧ください：[https://jeikcode.top/ja/guide/getting-started.html](https://jeikcode.top/ja/guide/getting-started.html)
 
 ---
 

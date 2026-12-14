@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-خيارات CLI الشائعة:
-```bash
-# البدء في دليل محدد
-jeikcode -C /path/to/project
-
-# فتح WebUI في المتصفح
-jeikcode webui
-
-# متابعة الجلسة السابقة
-jeikcode -c
-
-# تنفيذ مهمة بلا واجهة (CI/CD والسكربتات)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# الترقية إلى أحدث إصدار بنقرة واحدة
-jeikcode update
-```
+> لشروحات الوصول عن بُعد ومخطط الكود والمزيد من المزايا، تفضل بزيارة الدليل الرسمي: [https://jeikcode.top/ar/guide/getting-started.html](https://jeikcode.top/ar/guide/getting-started.html)
 
 ---
 

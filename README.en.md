@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-Common CLI commands:
-```bash
-# Start in a specific project directory
-jeikcode -C /path/to/project
-
-# Launch and open the browser WebUI
-jeikcode webui
-
-# Continue / resume previous conversation session
-jeikcode -c
-
-# Headless autonomous task execution (ideal for CI/CD and scripts)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# One-click seamless upgrade to latest version
-jeikcode update
-```
+> For remote access, code graph, and more usage guides, visit the [Getting Started Guide](https://jeikcode.top/guide/getting-started.html).
 
 ---
 

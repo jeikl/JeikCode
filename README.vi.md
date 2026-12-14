@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-Tùy chọn CLI thường dùng:
-```bash
-# Khởi động trong thư mục chỉ định
-jeikcode -C /path/to/project
-
-# Mở WebUI trong trình duyệt
-jeikcode webui
-
-# Tiếp tục phiên trước
-jeikcode -c
-
-# Chạy tác vụ không giao diện (CI/CD và script)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# Nâng cấp lên bản mới nhất một chạm
-jeikcode update
-```
+> Để xem hướng dẫn truy cập từ xa, đồ thị mã và các tính năng khác, hãy truy cập trang chính thức: [https://jeikcode.top/vi/guide/getting-started.html](https://jeikcode.top/vi/guide/getting-started.html)
 
 ---
 

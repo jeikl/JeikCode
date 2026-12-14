@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-자주 쓰는 CLI 옵션:
-```bash
-# 지정 디렉터리에서 시작
-jeikcode -C /path/to/project
-
-# 브라우저에서 WebUI 열기
-jeikcode webui
-
-# 이전 세션 이어서 대화
-jeikcode -c
-
-# 헤드리스 자동 실행 (CI/CD 및 스크립트용)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# 최신 버전으로 원클릭 업그레이드
-jeikcode update
-```
+> 원격 접속, 코드 그래프 등 더 많은 기능 가이드는 공식 문서 페이지에서 확인하세요: [https://jeikcode.top/ko/guide/getting-started.html](https://jeikcode.top/ko/guide/getting-started.html)
 
 ---
 

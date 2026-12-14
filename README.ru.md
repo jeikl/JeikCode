@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-Основные опции CLI:
-```bash
-# Запуск в указанном каталоге
-jeikcode -C /path/to/project
-
-# Открыть WebUI в браузере
-jeikcode webui
-
-# Продолжить предыдущую сессию
-jeikcode -c
-
-# Автономное выполнение задачи (CI/CD и скрипты)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# Обновление до последней версии одной командой
-jeikcode update
-```
+> Подробные руководства по удалённому доступу, графу кода и другим возможностям смотрите на официальной странице: [https://jeikcode.top/ru/guide/getting-started.html](https://jeikcode.top/ru/guide/getting-started.html)
 
 ---
 

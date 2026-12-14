@@ -108,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-Häufige CLI-Optionen:
-```bash
-# In einem bestimmten Verzeichnis starten
-jeikcode -C /path/to/project
-
-# WebUI im Browser öffnen
-jeikcode webui
-
-# Vorherige Sitzung fortsetzen
-jeikcode -c
-
-# Headless-Aufgabe ausführen (CI/CD und Skripte)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# Mit einem Klick auf die neueste Version aktualisieren
-jeikcode update
-```
+> Weitere Anleitungen zu Fernzugriff, Code-Graph und allen Funktionen findest du auf der offiziellen Seite: [https://jeikcode.top/de/guide/getting-started.html](https://jeikcode.top/de/guide/getting-started.html)
 
 ---
 
