@@ -22,6 +22,24 @@ TAG = "v9.9.9"
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def _rewrite_path(self) -> None:
+        for prefix in (
+            "/proxy/https://github.com/jeikl/JeikCode/releases/",
+            "/proxy/https:/github.com/jeikl/JeikCode/releases/",
+            "/mirror/releases/",
+        ):
+            if self.path.startswith(prefix):
+                self.path = "/releases/" + self.path[len(prefix) :]
+                break
+
+    def do_GET(self) -> None:
+        self._rewrite_path()
+        super().do_GET()
+
+    def do_HEAD(self) -> None:
+        self._rewrite_path()
+        super().do_HEAD()
+
     def log_message(self, *_args: object) -> None:
         pass
 
@@ -101,11 +119,77 @@ class InstallerIntegrityTests(unittest.TestCase):
                 "size": size_override if size_override is not None else len(body),
             }
         manifest = {"version": version, "released_at": "2026-10-05", "binaries": binaries}
-        manifest_path = self.server_root / "latest.json"
-        if compact:
-            manifest_path.write_text(json.dumps(manifest, separators=(",", ":")) + "\n")
-        else:
-            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+        manifest_text = (
+            json.dumps(manifest, separators=(",", ":")) + "\n"
+            if compact
+            else json.dumps(manifest, indent=2) + "\n"
+        )
+        (self.server_root / "latest.json").write_text(manifest_text)
+        latest_mirror = self.server_root / "releases" / "latest" / "download" / "latest.json"
+        latest_mirror.parent.mkdir(parents=True, exist_ok=True)
+        latest_mirror.write_text(manifest_text)
+        tag_manifest = self.server_root / "releases" / "download" / TAG / "latest.json"
+        tag_manifest.parent.mkdir(parents=True, exist_ok=True)
+        tag_manifest.write_text(manifest_text)
+
+    def write_desktop_fixture(
+        self,
+        *,
+        version: str = TAG.lstrip("v"),
+        hash_overrides: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        specs = {
+            "windows-x64": (
+                f"JeikCode.Desktop_{version}_x64-setup.exe",
+                b"MZ-fake-nsis-installer-payload\n",
+            ),
+            "darwin-arm64-dmg": (
+                f"JeikCode.Desktop_{version}_aarch64.dmg",
+                b"fake-dmg-arm64-payload\n",
+            ),
+            "darwin-x64-dmg": (
+                f"JeikCode.Desktop_{version}_x64.dmg",
+                b"fake-dmg-x64-payload\n",
+            ),
+            "linux-x64-deb": (
+                f"JeikCode.Desktop_{version}_amd64.deb",
+                b"!<arch>\ndebian-binary\n",
+            ),
+            "linux-x64-appimage": (
+                f"JeikCode.Desktop_{version}_amd64.AppImage",
+                b"\x7fELFfake-appimage\n",
+            ),
+        }
+        overrides = hash_overrides or {}
+        installers = {}
+        filenames: dict[str, str] = {}
+        for key, (filename, body) in specs.items():
+            asset_path = self.server_root / "releases" / "download" / TAG / filename
+            asset_path.parent.mkdir(parents=True, exist_ok=True)
+            asset_path.write_bytes(body)
+            installers[key] = {
+                "url": f"https://github.com/jeikl/JeikCode/releases/download/{TAG}/{filename}",
+                "filename": filename,
+                "sha256": overrides.get(key, sha256(body)),
+                "size": len(body),
+            }
+            filenames[key] = filename
+
+        desktop_manifest = {
+            "version": version,
+            "notes": "See release page for details",
+            "pub_date": "2026-10-05T00:00:00Z",
+            "platforms": {},
+            "installers": installers,
+        }
+        text = json.dumps(desktop_manifest, indent=2) + "\n"
+        (self.server_root / "desktop-updater.json").write_text(text)
+        tag_desktop_manifest = (
+            self.server_root / "releases" / "download" / TAG / "desktop-updater.json"
+        )
+        tag_desktop_manifest.parent.mkdir(parents=True, exist_ok=True)
+        tag_desktop_manifest.write_text(text)
+        return filenames
 
     def run_installer(
         self,
@@ -114,30 +198,70 @@ class InstallerIntegrityTests(unittest.TestCase):
         manifest: str = "latest.json",
         requested_version: str | None = None,
         architecture: str | None = None,
+        uname_s: str | None = None,
         uname_m: str | None = None,
         processor_arch: str | None = None,
+        openwrt: str | None = None,
+        prompt_answer: str | None = None,
+        skip_desktop_exec: bool = False,
+        install_mode: str | None = None,
+        linux_desktop_format: str | None = None,
+        use_default_urls: bool = False,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         _target, _ext, _payload, arch = self.target()
         env = os.environ.copy()
+        for key in (
+            "JEIKCODE_MANIFEST_URL",
+            "JEIKCODE_DOWNLOAD_BASE",
+            "JEIKCODE_MIRROR",
+            "JEIKCODE_INSTALL_MODE",
+            "JEIKCODE_INSTALL_DESKTOP",
+            "JEIKCODE_LINUX_DESKTOP_FORMAT",
+            "JEIKCODE_TEST_UNAME_S",
+            "JEIKCODE_TEST_UNAME_M",
+            "JEIKCODE_TEST_OPENWRT",
+            "JEIKCODE_TEST_PROMPT_ANSWER",
+            "JEIKCODE_TEST_SKIP_DESKTOP_EXEC",
+            "JEIKCODE_TEST_PROCESSOR_ARCHITECTURE",
+        ):
+            env.pop(key, None)
+
         env.update(
             {
-                "JEIKCODE_MANIFEST_URL": f"{base_url}/{manifest}",
-                "JEIKCODE_DOWNLOAD_BASE": f"{base_url}/releases/download",
                 "JEIKCODE_PREFIX": str(self.prefix),
                 "JEIKCODE_HOME": str(self.root / "missing-home"),
                 "HOME": str(self.home),
                 "JEIKCODE_NO_PATH_UPDATE": "1",
             }
         )
+        if not use_default_urls:
+            env["JEIKCODE_MANIFEST_URL"] = f"{base_url}/{manifest}"
+            env["JEIKCODE_DOWNLOAD_BASE"] = f"{base_url}/releases/download"
+
         if requested_version is None:
             env.pop("JEIKCODE_VERSION", None)
         else:
             env["JEIKCODE_VERSION"] = requested_version
         if uname_m is not None:
             env["JEIKCODE_TEST_UNAME_M"] = uname_m
-            env["JEIKCODE_TEST_UNAME_S"] = "Linux"
+            env["JEIKCODE_TEST_UNAME_S"] = uname_s or "Linux"
+        elif uname_s is not None:
+            env["JEIKCODE_TEST_UNAME_S"] = uname_s
         if processor_arch is not None:
             env["JEIKCODE_TEST_PROCESSOR_ARCHITECTURE"] = processor_arch
+        if openwrt is not None:
+            env["JEIKCODE_TEST_OPENWRT"] = openwrt
+        if prompt_answer is not None:
+            env["JEIKCODE_TEST_PROMPT_ANSWER"] = prompt_answer
+        if skip_desktop_exec:
+            env["JEIKCODE_TEST_SKIP_DESKTOP_EXEC"] = "1"
+        if install_mode is not None:
+            env["JEIKCODE_INSTALL_MODE"] = install_mode
+        if linux_desktop_format is not None:
+            env["JEIKCODE_LINUX_DESKTOP_FORMAT"] = linux_desktop_format
+        if extra_env:
+            env.update(extra_env)
 
         if os.name == "nt":
             env["PROCESSOR_ARCHITECTURE"] = architecture or arch
@@ -351,6 +475,281 @@ class InstallerIntegrityTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(sentinel.exists(), "piped wrapper executed cwd install.sh")
+
+    @unittest.skipUnless(os.name == "nt", "Windows interactive Desktop/TUI prompt")
+    def test_windows_x64_interactive_default_installs_desktop(self) -> None:
+        self.write_fixture()
+        filenames = self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                prompt_answer="<enter>",
+                skip_desktop_exec=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("推荐你安装桌面端（包括TUI）", result.stdout)
+        self.assertIn(f"[test] Verified desktop installer: {filenames['windows-x64']}", result.stdout)
+        self.assertFalse(self.installed_path().exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows interactive Desktop/TUI prompt")
+    def test_windows_x64_interactive_no_installs_tui_only(self) -> None:
+        self.write_fixture()
+        self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(base, prompt_answer="n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("推荐你安装桌面端（包括TUI）", result.stdout)
+        self.assertIn("Verified SHA256 and size for windows-x64", result.stdout)
+        self.assertTrue(self.installed_path().is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows ARM64 has no desktop package")
+    def test_windows_arm64_skips_desktop_prompt_and_installs_tui(self) -> None:
+        arm_payload = b"MZ-fake-win-arm64\n"
+        self.write_fixture(extra_binaries={"windows-arm64": arm_payload}, include_target=False)
+        self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                processor_arch="ARM64",
+                prompt_answer="<enter>",
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("推荐你安装桌面端", result.stdout)
+        self.assertIn("Verified SHA256 and size for windows-arm64", result.stdout)
+        self.assertTrue(self.installed_path().is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows desktop SHA verification")
+    def test_windows_desktop_sha_mismatch_fails_closed(self) -> None:
+        self.write_fixture()
+        self.write_desktop_fixture(hash_overrides={"windows-x64": "0" * 64})
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                prompt_answer="y",
+                skip_desktop_exec=True,
+            )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SHA256 mismatch", result.stdout + result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows unified mirror root")
+    def test_windows_unified_mirror_root_serves_all_assets(self) -> None:
+        self.write_fixture()
+        filenames = self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            mirror = f"{base}/mirror/releases"
+            res_tui = self.run_installer(
+                base,
+                use_default_urls=True,
+                prompt_answer="n",
+                extra_env={"JEIKCODE_MIRROR": mirror},
+            )
+            self.assertEqual(res_tui.returncode, 0, res_tui.stdout + res_tui.stderr)
+            self.assertTrue(self.installed_path().is_file())
+            self.assertIn(f"{mirror}/download/{TAG}/jeikcode-{TAG}-windows-x64.exe", res_tui.stdout)
+
+            res_desktop = self.run_installer(
+                base,
+                use_default_urls=True,
+                prompt_answer="y",
+                skip_desktop_exec=True,
+                extra_env={"JEIKCODE_MIRROR": mirror},
+            )
+            self.assertEqual(res_desktop.returncode, 0, res_desktop.stdout + res_desktop.stderr)
+            self.assertIn(f"{mirror}/download/{TAG}/{filenames['windows-x64']}", res_desktop.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "Windows unified mirror template and GH proxy")
+    def test_windows_unified_mirror_template_and_gh_proxy(self) -> None:
+        self.write_fixture()
+        filenames = self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            res_tpl = self.run_installer(
+                base,
+                use_default_urls=True,
+                prompt_answer="y",
+                skip_desktop_exec=True,
+                extra_env={"JEIKCODE_MIRROR": f"{base}/proxy/{{url}}"},
+            )
+            self.assertEqual(res_tpl.returncode, 0, res_tpl.stdout + res_tpl.stderr)
+            self.assertIn(
+                f"{base}/proxy/https://github.com/jeikl/JeikCode/releases/download/{TAG}/{filenames['windows-x64']}",
+                res_tpl.stdout,
+            )
+
+            res_proxy = self.run_installer(
+                base,
+                use_default_urls=True,
+                prompt_answer="n",
+                extra_env={"JEIKCODE_MIRROR": f"{base}/proxy"},
+            )
+            self.assertEqual(res_proxy.returncode, 0, res_proxy.stdout + res_proxy.stderr)
+            self.assertIn(
+                f"{base}/proxy/https://github.com/jeikl/JeikCode/releases/download/{TAG}/jeikcode-{TAG}-windows-x64.exe",
+                res_proxy.stdout,
+            )
+
+    @unittest.skipIf(os.name == "nt", "POSIX macOS desktop prompt")
+    def test_macos_interactive_default_installs_desktop(self) -> None:
+        mac_payload = b"#!/bin/sh\necho jeikcode-mac\n"
+        self.write_fixture(extra_binaries={"darwin-arm64": mac_payload}, include_target=False)
+        filenames = self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                uname_s="Darwin",
+                uname_m="arm64",
+                prompt_answer="<enter>",
+                skip_desktop_exec=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("检测到你是 macOS，推荐你安装桌面端（包括TUI）", result.stdout)
+        self.assertIn(f"[test] Verified desktop installer: {filenames['darwin-arm64-dmg']}", result.stdout)
+        self.assertFalse(self.installed_path().exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX macOS opt-out to TUI")
+    def test_macos_interactive_no_installs_tui_only(self) -> None:
+        mac_payload = b"#!/bin/sh\necho jeikcode-mac\n"
+        self.write_fixture(extra_binaries={"darwin-arm64": mac_payload}, include_target=False)
+        self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                uname_s="Darwin",
+                uname_m="arm64",
+                prompt_answer="n",
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("检测到你是 macOS，推荐你安装桌面端（包括TUI）", result.stdout)
+        self.assertIn("Verified SHA256 and size for darwin-arm64", result.stdout)
+        self.assertTrue(self.installed_path().is_file())
+
+    @unittest.skipIf(os.name == "nt", "POSIX Linux x64 prompt defaults to TUI")
+    def test_linux_x64_interactive_default_installs_tui_only(self) -> None:
+        linux_payload = b"#!/bin/sh\necho jeikcode-linux\n"
+        self.write_fixture(extra_binaries={"linux-x64": linux_payload}, include_target=False)
+        self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                uname_s="Linux",
+                uname_m="x86_64",
+                openwrt="0",
+                prompt_answer="<enter>",
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("检测到你是 Linux，推荐你安装 TUI（可远程访问），是否另外安装桌面端？", result.stdout)
+        self.assertIn("Verified SHA256 and size for linux-x64", result.stdout)
+        self.assertNotIn("Reading desktop release manifest", result.stdout)
+        self.assertTrue(self.installed_path().is_file())
+
+    @unittest.skipIf(os.name == "nt", "POSIX Linux x64 opt-in installs TUI + desktop")
+    def test_linux_x64_interactive_yes_installs_tui_and_desktop(self) -> None:
+        linux_payload = b"#!/bin/sh\necho jeikcode-linux\n"
+        self.write_fixture(extra_binaries={"linux-x64": linux_payload}, include_target=False)
+        filenames = self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                uname_s="Linux",
+                uname_m="x86_64",
+                openwrt="0",
+                prompt_answer="y",
+                skip_desktop_exec=True,
+                linux_desktop_format="deb",
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Verified SHA256 and size for linux-x64", result.stdout)
+        self.assertIn(f"[test] Verified desktop installer: {filenames['linux-x64-deb']}", result.stdout)
+        self.assertTrue(self.installed_path().is_file())
+
+    @unittest.skipIf(os.name == "nt", "POSIX Linux arm64 has no desktop package")
+    def test_linux_arm64_skips_desktop_prompt_and_installs_tui(self) -> None:
+        arm_payload = b"#!/bin/sh\necho jeikcode-arm64\n"
+        self.write_fixture(extra_binaries={"linux-arm64": arm_payload}, include_target=False)
+        self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                uname_s="Linux",
+                uname_m="aarch64",
+                openwrt="0",
+                prompt_answer="y",
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("是否另外安装桌面端", result.stdout)
+        self.assertIn("Verified SHA256 and size for linux-arm64", result.stdout)
+        self.assertTrue(self.installed_path().is_file())
+
+    @unittest.skipIf(os.name == "nt", "POSIX OpenWrt fixed TUI")
+    def test_openwrt_x64_fixed_tui_no_desktop_prompt(self) -> None:
+        linux_payload = b"#!/bin/sh\necho jeikcode-openwrt\n"
+        self.write_fixture(extra_binaries={"linux-x64": linux_payload}, include_target=False)
+        self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                uname_s="Linux",
+                uname_m="x86_64",
+                openwrt="1",
+                prompt_answer="y",
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("检测到你是 OpenWrt，将固定安装 TUI", result.stdout)
+        self.assertNotIn("是否另外安装桌面端", result.stdout)
+        self.assertIn("Verified SHA256 and size for linux-x64", result.stdout)
+        self.assertTrue(self.installed_path().is_file())
+
+    @unittest.skipIf(os.name == "nt", "POSIX desktop SHA verification")
+    def test_posix_desktop_sha_mismatch_fails_closed(self) -> None:
+        mac_payload = b"#!/bin/sh\necho jeikcode-mac\n"
+        self.write_fixture(extra_binaries={"darwin-arm64": mac_payload}, include_target=False)
+        self.write_desktop_fixture(hash_overrides={"darwin-arm64-dmg": "0" * 64})
+        with FixtureServer(self.server_root) as base:
+            result = self.run_installer(
+                base,
+                uname_s="Darwin",
+                uname_m="arm64",
+                prompt_answer="y",
+                skip_desktop_exec=True,
+            )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SHA256 mismatch", result.stdout + result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX unified mirror root and GH proxy")
+    def test_posix_unified_mirror_root_and_gh_proxy(self) -> None:
+        linux_payload = b"#!/bin/sh\necho jeikcode-linux\n"
+        self.write_fixture(extra_binaries={"linux-x64": linux_payload}, include_target=False)
+        filenames = self.write_desktop_fixture()
+        with FixtureServer(self.server_root) as base:
+            mirror = f"{base}/mirror/releases"
+            res_mirror = self.run_installer(
+                base,
+                uname_s="Linux",
+                uname_m="x86_64",
+                openwrt="0",
+                prompt_answer="y",
+                skip_desktop_exec=True,
+                linux_desktop_format="appimage",
+                use_default_urls=True,
+                extra_env={"JEIKCODE_MIRROR": mirror},
+            )
+            self.assertEqual(res_mirror.returncode, 0, res_mirror.stdout + res_mirror.stderr)
+            self.assertIn(f"{mirror}/download/{TAG}/jeikcode-{TAG}-linux-x64", res_mirror.stdout)
+            self.assertIn(f"{mirror}/download/{TAG}/{filenames['linux-x64-appimage']}", res_mirror.stdout)
+
+            res_proxy = self.run_installer(
+                base,
+                uname_s="Linux",
+                uname_m="x86_64",
+                openwrt="0",
+                prompt_answer="<enter>",
+                use_default_urls=True,
+                extra_env={"JEIKCODE_MIRROR": f"{base}/proxy"},
+            )
+            self.assertEqual(res_proxy.returncode, 0, res_proxy.stdout + res_proxy.stderr)
+            self.assertIn(
+                f"{base}/proxy/https://github.com/jeikl/JeikCode/releases/download/{TAG}/jeikcode-{TAG}-linux-x64",
+                res_proxy.stdout,
+            )
 
 
 if __name__ == "__main__":

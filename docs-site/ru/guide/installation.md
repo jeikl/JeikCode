@@ -1,37 +1,79 @@
-# Быстрая установка (терминал, ПК, автономный бинарный файл)
+# Быстрая установка (одной командой, Десктоп, отдельный бинарник)
 
-JeikCode поставляется в двух редакциях на базе одного ядра Rust:
+JeikCode поставляется в двух вариантах на едином Rust-ядре:
 
-- **Headless** — единый автономный бинарный файл `jeikcode` со встроенным WebUI, HTTP API, регистрацией системной службы и механизмом самообновления. Оптимальный выбор для ТВ-приставок, NAS, серверов и CI.
-- **Desktop** — оболочка Tauri для систем с графическим интерфейсом. Она открывает тот же WebUI и добавляет CLI в `PATH`.
+- **Headless / TUI** — единый автономный бинарник `jeikcode` со встроенным WebUI, HTTP API, регистрацией системного сервиса и автообновлением. Оптимально для серверов, NAS, роутеров OpenWrt, микрокомпьютеров и CI.
+- **Desktop** — оболочка на базе Tauri для графических систем, открывающая тот же WebUI и добавляющая `jeikcode` в `PATH`.
 
-## Загрузка версии для ПК
+## Установка одной командой (рекомендуется: автоустановка Десктопа + TUI)
 
-Десктопное приложение поддерживает **Windows, macOS и Linux**.
+Скрипт установки автоматически определяет ОС и архитектуру CPU, проверяет SHA256 и размер файла и предлагает установку Десктопа или TUI в зависимости от платформы. Выберите подходящий источник:
 
-[Скачать установщик JeikCode для ПК](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. Официальный сайт JeikCode (материковый Китай + весь мир, рекомендуется)
 
-> Исправление ошибки «приложение повреждено» на macOS: перетащите приложение в `/Applications`, затем выполните `xattr -cr "/Applications/JeikCode Desktop.app"`.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-## Командная строка терминала (Terminal / TUI)
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-Ядро написано на Rust и поддерживает Linux, macOS, Windows и OpenWrt на архитектурах x64 / ARM64:
+**Windows (PowerShell)**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. Прямой скрипт с GitHub
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows (PowerShell)**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-Установщик автоматически определяет ОС и архитектуру процессора, считывает манифест релиза, проверяет SHA256 и размер файла и устанавливает единый бинарный файл.
+### 3. Пользовательское зеркало или GitHub-прокси
 
-## Автономный бинарный файл и сборка из исходников
+Достаточно одной переменной `JEIKCODE_MIRROR` (поддерживает префикс GitHub-прокси, шаблон `{url}` или корневое зеркало Releases):
 
-Артефакты релиза представляют собой **один исполняемый файл на платформу** (`.exe` на Windows, без архива). Скачайте нужный файл со страницы [GitHub Releases](https://github.com/jeikl/JeikCode/releases), сделайте его исполняемым и поместите в каталог из `PATH`.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-Для сборки из исходного кода (требуется Rust 1.93+, зафиксированный в `rust-toolchain.toml`):
+```bash
+# С префиксом GitHub-прокси (например, ghfast.top)
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# Или со своим корневым зеркалом Releases
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# С префиксом GitHub-прокси (например, ghfast.top)
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# Или со своим корневым зеркалом Releases
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## Ручная установка десктопа
+
+Если вы предпочитаете вручную скачать и установить графический пакет для **Windows, macOS или Linux**, перейдите на страницу GitHub Releases:
+
+[Скачать установщик JeikCode Desktop вручную](https://github.com/jeikl/JeikCode/releases/latest)
+
+> Подсказка для macOS при загрузке через браузер: если система сообщает, что приложение повреждено и не может быть открыто, перетащите его в `/Applications` и выполните `xattr -cr "/Applications/JeikCode Desktop.app"`. При установке одной командой выше это выполняется автоматически.
+
+## Отдельный бинарник и сборка из исходников
+
+Релизные артефакты — это **один исполняемый файл на каждую платформу** (`.exe` для Windows, без архивов). Скачайте файл с [GitHub Releases](https://github.com/jeikl/JeikCode/releases), сделайте его исполняемым и поместите в `PATH`.
+
+Сборка из исходного кода (Rust 1.93+, зафиксировано в `rust-toolchain.toml`):
 
 ```bash
 git clone https://github.com/jeikl/JeikCode.git

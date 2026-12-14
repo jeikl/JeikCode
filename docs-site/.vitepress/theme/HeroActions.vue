@@ -11,8 +11,8 @@ const rootRef = ref<HTMLElement | null>(null)
 const open = ref(false)
 const copied = ref<'unix' | 'windows' | null>(null)
 
-const unixCommand = 'curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh'
-const windowsCommand = 'irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex'
+const unixCommand = 'curl -fsSL https://jeikcode.top/install.sh | sh'
+const windowsCommand = 'irm https://jeikcode.top/install.ps1 | iex'
 
 function toggleOpen() {
   open.value = !open.value
@@ -71,22 +71,28 @@ onBeforeUnmount(() => {
       <div v-if="open" id="hero-install-menu" class="install-menu">
         <div class="install-option">
           <div class="install-option-head">
-            <strong>macOS / Linux / OpenWrt</strong>
+            <span class="install-option-title">
+              <strong>macOS / Linux / OpenWrt</strong>
+              <small class="install-option-note">{{ m.autoInstallHint }}</small>
+            </span>
             <button type="button" @click="copyCommand('unix')">
               {{ copied === 'unix' ? m.copied : m.copy }}
             </button>
           </div>
-          <code><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh</span> <span class="syntax-pipe">|</span> <span class="syntax-command">sh</span></code>
+          <code><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">https://jeikcode.top/install.sh</span> <span class="syntax-pipe">|</span> <span class="syntax-command">sh</span></code>
         </div>
 
         <div class="install-option">
           <div class="install-option-head">
-            <strong>Windows</strong>
+            <span class="install-option-title">
+              <strong>Windows (PowerShell)</strong>
+              <small class="install-option-note">{{ m.autoInstallHint }}</small>
+            </span>
             <button type="button" @click="copyCommand('windows')">
               {{ copied === 'windows' ? m.copied : m.copy }}
             </button>
           </div>
-          <code><span class="syntax-command">irm</span> <span class="syntax-url">https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
+          <code><span class="syntax-command">irm</span> <span class="syntax-url">https://jeikcode.top/install.ps1</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
         </div>
 
         <a class="desktop-option" href="https://github.com/jeikl/JeikCode/releases/latest" target="_blank" rel="noopener noreferrer">
@@ -206,6 +212,20 @@ onBeforeUnmount(() => {
   margin-bottom: 10px;
 }
 
+.install-option-title {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.install-option-note {
+  color: var(--vp-c-text-3);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
 .install-option-head strong,
 .desktop-option strong {
   color: var(--vp-c-text-1);
@@ -217,6 +237,7 @@ onBeforeUnmount(() => {
 }
 
 .install-option-head button {
+  flex-shrink: 0;
   min-height: 28px;
   padding: 0 8px;
   border: 1px solid var(--preview-border);
@@ -347,6 +368,10 @@ onBeforeUnmount(() => {
 
   .desktop-option small {
     font-size: 10px;
+  }
+
+  .install-option-note {
+    font-size: 11px;
   }
 
   .desktop-option {

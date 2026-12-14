@@ -15,12 +15,29 @@ case "$0" in
         ;;
 esac
 
+INSTALLER_URL="https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh"
+if [ -n "${JEIKCODE_MIRROR:-}" ]; then
+    _mirror="${JEIKCODE_MIRROR%/}"
+    case "$_mirror" in
+        *'{url}'*)
+            _pre=${_mirror%%\{url\}*}
+            _post=${_mirror#*\{url\}}
+            INSTALLER_URL="${_pre}${INSTALLER_URL}${_post}"
+            ;;
+        */releases|*/releases/*)
+            ;;
+        *)
+            INSTALLER_URL="${_mirror}/${INSTALLER_URL}"
+            ;;
+    esac
+fi
+
 TMP_INSTALLER=$(mktemp)
 trap 'rm -f "$TMP_INSTALLER"' EXIT
 if command -v curl >/dev/null 2>&1; then
-    curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh -o "$TMP_INSTALLER"
+    curl -fsSL "$INSTALLER_URL" -o "$TMP_INSTALLER"
 elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$TMP_INSTALLER" https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh
+    wget -qO "$TMP_INSTALLER" "$INSTALLER_URL"
 else
     echo "Error: need curl or wget to load the official JeikCode installer." >&2
     exit 1

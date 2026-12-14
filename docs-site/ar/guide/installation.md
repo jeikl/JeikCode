@@ -1,37 +1,79 @@
-# التثبيت السريع (الطرفية، سطح المكتب، التنفيذي المستقل)
+# التثبيت السريع (أمر واحد، سطح المكتب، ملف مستقل)
 
-يُطرح JeikCode في خطَّي منتجات من نواة Rust نفسها:
+يوفر JeikCode إصدارين مبنيين على نفس النواة المكتوبة بلغة Rust:
 
-- **Headless** — ملف تنفيذي واحد مستقل `jeikcode` يتضمن WebUI المدمج، وواجهة برمجة تطبيقات HTTP، وتسجيل خدمة المضيف، والمحدّث الذاتي. وهو الخيار الأنسب للأجهزة المصغرة وNAS والخوادم وCI.
-- **Desktop** — غلاف Tauri للأجهزة ذات الواجهة الرسومية. يفتح نفس واجهة WebUI ويضيف CLI إلى `PATH`.
+- **Headless / TUI** — ملف تنفيذي مستقل واحد `jeikcode` يتضمن WebUI المدمجة وواجهة HTTP API وتسجيل خدمة النظام والتحديث التلقائي. مثالي للخوادم و NAS وأجهزة OpenWrt وبيئات CI.
+- **Desktop** — واجهة Tauri للأجهزة الرسومية تفتح نفس WebUI وتضيف `jeikcode` إلى `PATH`.
 
-## تنزيل تطبيق سطح المكتب
+## التثبيت بأمر واحد (موصى به: تثبيت تلقائي لسطح المكتب + TUI)
 
-يدعم تطبيق سطح المكتب أنظمة **Windows وmacOS وLinux**.
+يكتشف المثبّت تلقائياً نظام التشغيل ومعمارية المعالج، ويتحقق من SHA256 وحجم الملف، ثم يوجّهك لتثبيت تطبيق سطح المكتب أو TUI حسب منصتك. اختر أياً من القنوات الثلاث التالية:
 
-[تنزيل مثبّت سطح المكتب لـ JeikCode](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. موقع JeikCode الرسمي (يدعم البر الرئيسي الصيني + العالمي، موصى به)
 
-> إصلاح رسالة “app is damaged” على macOS: اسحب التطبيق إلى `/Applications`، ثم نفّذ `xattr -cr "/Applications/JeikCode Desktop.app"`.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-## سطر أوامر الطرفية (Terminal / TUI)
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-المحرك الأساسي مكتوب بلغة Rust ويدعم Linux وmacOS وWindows وOpenWrt على معماريتي x64 / ARM64:
+**Windows (PowerShell)**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. سكربت GitHub الأصلي
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows (PowerShell)**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-يكتشف المثبّت نظام التشغيل ومعمارية المعالج تلقائيًا، ويقرأ بيان الإصدار، ويتحقق من SHA256 وحجم الملف، ثم يثبّت ملفًا تنفيذيًا واحدًا.
+### 3. مرآة مخصّصة أو وكيل GitHub
+
+يكفي متغير واحد `JEIKCODE_MIRROR` (يدعم بادئة وكيل GitHub أو قالب `{url}` أو مرآة Releases):
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
+# باستخدام بادئة وكيل GitHub (مثل ghfast.top)
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# أو باستخدام مرآة Releases مخصّصة
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# باستخدام بادئة وكيل GitHub (مثل ghfast.top)
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# أو باستخدام مرآة Releases مخصّصة
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## تثبيت تطبيق سطح المكتب يدوياً
+
+إذا كنت تفضّل تنزيل الحزمة الرسومية وتثبيتها يدوياً لأنظمة **Windows أو macOS أو Linux**، يمكنك الحصول عليها من صفحة GitHub Releases:
+
+[تنزيل مثبّت JeikCode Desktop يدوياً](https://github.com/jeikl/JeikCode/releases/latest)
+
+> ملاحظة macOS عند التنزيل عبر المتصفح: إذا ظهر تنبيه بأن التطبيق تالف ولا يمكن فتحه، اسحب التطبيق إلى `/Applications` ثم نفّذ `xattr -cr "/Applications/JeikCode Desktop.app"`. التثبيت بأمر واحد أعلاه يعالج ذلك تلقائياً.
 
 ## الملف التنفيذي المستقل والبناء من المصدر
 
-تأتي ملفات الإصدار كـ **ملف تنفيذي واحد لكل هدف** (`.exe` على Windows، دون أرشيف مضغوط). نزّله من [GitHub Releases](https://github.com/jeikl/JeikCode/releases)، واجعله قابلًا للتنفيذ، وضعه ضمن `PATH`.
+ملفات الإصدار هي **ملف تنفيذي واحد لكل منصة** (`.exe` على Windows، بدون أرشفة). نزّله من [GitHub Releases](https://github.com/jeikl/JeikCode/releases)، وامنحه صلاحية التنفيذ ثم ضعه في `PATH`.
 
-للبناء من المصدر (Rust 1.93+، مثبت عبر `rust-toolchain.toml`):
+البناء من المصدر (Rust 1.93+، محدد عبر `rust-toolchain.toml`):
 
 ```bash
 git clone https://github.com/jeikl/JeikCode.git

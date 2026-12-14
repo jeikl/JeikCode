@@ -1,37 +1,79 @@
-# クイックインストール（ターミナル / デスクトップ / スタンドアロン）
+# クイックインストール（ワンライン、デスクトップ、単一バイナリ）
 
-JeikCode は同一の Rust コアから 2 つの製品ラインを提供しています。
+JeikCode は共通の Rust コアから 2 つのエディションを提供します：
 
-- **Headless** — 組み込み WebUI、HTTP API、ホストサービス登録、自動アップデータを備えた自己完結型の単一 `jeikcode` バイナリです。組み込み機器、NAS、サーバー、CI 環境に最適です。
-- **Desktop** — GUI マシン向けの Tauri シェルです。同じ WebUI を開き、CLI を `PATH` に追加します。
+- **Headless / TUI** — WebUI、HTTP API、システムサービス登録、自己アップデータを内蔵した単一の自己完結型 `jeikcode` バイナリ。サーバー、NAS、OpenWrt ルーター、小型ボックス、CI に最適です。
+- **Desktop** — GUI 環境向けの Tauri シェル。同じ WebUI を開き、`jeikcode` CLI/TUI を `PATH` に追加します。
 
-## デスクトップ版のダウンロード
+## ワンラインインストール（推奨：デスクトップ + TUI を自動インストール）
 
-デスクトップアプリは **Windows、macOS、Linux** に対応しています。
+ワンラインインストーラーは OS と CPU アーキテクチャを自動検出し、SHA256 とファイルサイズを検証したうえで、環境に合わせてデスクトップまたは TUI のインストールを案内します。通信環境に応じて以下の 3 通りから選べます：
 
-[JeikCode デスクトップインストーラーをダウンロード](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. JeikCode 公式ミラー（中国本土 + 海外対応・推奨）
 
-> macOS で「破損しているため開けません」と表示される場合の対処法: アプリを `/Applications` にドラッグした後、`xattr -cr "/Applications/JeikCode Desktop.app"` を実行してください。
+**Linux / macOS / OpenWrt（Terminal / Shell）**
 
-## ターミナルコマンドライン（Terminal / TUI）
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-コアエンジンは Rust で記述されており、x64 / ARM64 環境の Linux、macOS、Windows、OpenWrt に対応しています。
+**Windows（PowerShell）**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. GitHub 公式スクリプト
+
+**Linux / macOS / OpenWrt（Terminal / Shell）**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows（PowerShell）**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-インストーラーは OS と CPU アーキテクチャを自動検出し、リリースマニフェストを読み取って SHA256 とファイルサイズを検証したうえで単一バイナリをインストールします。
+### 3. カスタムミラー / GitHub プロキシ
 
-## スタンドアロンバイナリ＆ソースからのビルド
+`JEIKCODE_MIRROR` 1つで GitHub プロキシ接頭辞、`{url}` テンプレート、Releases ミラーすべてに対応します：
 
-リリースアセットは**ターゲットごとに 1 つの実行ファイル**（Windows では `.exe`、アーカイブなし）です。[GitHub Releases](https://github.com/jeikl/JeikCode/releases) からダウンロードし、実行権限を付与して `PATH` の通ったディレクトリに配置してください。
+**Linux / macOS / OpenWrt（Terminal / Shell）**
 
-ソースからビルドする場合（`rust-toolchain.toml` で固定された Rust 1.93 以上が必要）：
+```bash
+# GitHub プロキシ接頭辞を使用（例: ghfast.top）
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# または独自の Releases ルートミラーを使用
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows（PowerShell）**
+
+```powershell
+# GitHub プロキシ接頭辞を使用（例: ghfast.top）
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# または独自の Releases ルートミラーを使用
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## デスクトップを手動インストール
+
+**Windows、macOS、Linux** 向けのインストーラーを手動でダウンロードしてインストールする場合は、GitHub Releases から取得してください：
+
+[JeikCode デスクトップインストーラーを手動ダウンロード](https://github.com/jeikl/JeikCode/releases/latest)
+
+> macOS ブラウザダウンロード時の補足：「破損しているため開けません」と表示された場合は、アプリを `/Applications` にドラッグしたあと `xattr -cr "/Applications/JeikCode Desktop.app"` を実行してください。上記のワンラインインストーラーでは自動的に処理されます。
+
+## 単体バイナリ・ソースからのビルド
+
+リリース資産は**ターゲットごとに 1 つの実行ファイル**（Windows は `.exe`、アーカイブなし）です。[GitHub Releases](https://github.com/jeikl/JeikCode/releases) からダウンロードして実行権限を付与し、`PATH` に配置してください。
+
+ソースからビルドする場合（Rust 1.93+、`rust-toolchain.toml` で固定）：
 
 ```bash
 git clone https://github.com/jeikl/JeikCode.git

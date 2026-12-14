@@ -12,9 +12,19 @@ if ($InvocationPath) {
     }
 }
 
+$InstallerUrl = "https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1"
+if ($env:JEIKCODE_MIRROR) {
+    $mirror = $env:JEIKCODE_MIRROR.Trim().TrimEnd('/')
+    if ($mirror.Contains("{url}")) {
+        $InstallerUrl = $mirror.Replace("{url}", $InstallerUrl)
+    } elseif (-not ($mirror.EndsWith("/releases") -or $mirror.Contains("/releases/"))) {
+        $InstallerUrl = "$mirror/$InstallerUrl"
+    }
+}
+
 $TempInstaller = Join-Path ([System.IO.Path]::GetTempPath()) ("jeikcode-install-" + [guid]::NewGuid().ToString("N") + ".ps1")
 try {
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1" -OutFile $TempInstaller -UseBasicParsing -TimeoutSec 15
+    Invoke-WebRequest -Uri $InstallerUrl -OutFile $TempInstaller -UseBasicParsing -TimeoutSec 15
     & $TempInstaller
     exit $LASTEXITCODE
 } finally {

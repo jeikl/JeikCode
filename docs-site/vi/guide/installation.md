@@ -1,37 +1,79 @@
-# Cài đặt nhanh (Terminal, Desktop, Độc lập)
+# Cài đặt nhanh (Script một dòng, Desktop, File đơn)
 
-JeikCode phát hành hai dòng sản phẩm từ cùng một lõi Rust:
+JeikCode cung cấp hai dòng sản phẩm từ cùng một lõi Rust:
 
-- **Headless** — một tệp nhị phân `jeikcode` độc lập duy nhất tích hợp sẵn WebUI, HTTP API, trình đăng ký dịch vụ máy chủ và trình tự cập nhật. Đây là lựa chọn phù hợp cho box, NAS, máy chủ và CI.
-- **Desktop** — lớp vỏ Tauri cho máy có giao diện đồ họa. Ứng dụng mở cùng WebUI đó và thêm CLI vào `PATH`.
+- **Headless / TUI** — một tệp nhị phân `jeikcode` độc lập tích hợp sẵn WebUI, HTTP API, đăng ký dịch vụ hệ thống và tự động cập nhật. Phù hợp cho máy chủ, NAS, router OpenWrt, thiết bị nhúng và CI.
+- **Desktop** — vỏ ứng dụng Tauri dành cho máy có giao diện đồ họa, mở cùng một WebUI và tự động thêm `jeikcode` vào `PATH`.
 
-## Tải bản Desktop
+## Cài đặt một dòng (Khuyên dùng: Tự động cài Desktop + TUI)
 
-Ứng dụng desktop hỗ trợ **Windows, macOS và Linux**.
+Trình cài đặt một dòng tự động nhận diện hệ điều hành và kiến trúc CPU, xác minh SHA256 và kích thước tệp, rồi hướng dẫn bạn cài đặt Desktop hoặc TUI. Chọn một trong ba kênh dưới đây:
 
-[Tải trình cài đặt JeikCode desktop](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. Trang chính thức JeikCode (Hỗ trợ Trung Quốc đại lục + Quốc tế, Khuyên dùng)
 
-> Khắc phục lỗi “app is damaged” trên macOS: kéo ứng dụng vào `/Applications`, sau đó chạy `xattr -cr "/Applications/JeikCode Desktop.app"`.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-## Dòng lệnh Terminal (Terminal / TUI)
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-Nhân lõi được viết bằng Rust và hỗ trợ Linux, macOS, Windows và OpenWrt trên kiến trúc x64 / ARM64:
+**Windows (PowerShell)**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. Script gốc từ GitHub
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows (PowerShell)**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-Trình cài đặt tự động nhận diện hệ điều hành và kiến trúc CPU, đọc manifest phát hành, xác minh mã SHA256 cùng kích thước tệp, rồi cài đặt một tệp nhị phân duy nhất.
+### 3. Tùy chỉnh Mirror hoặc GitHub Proxy
+
+Chỉ cần đặt `JEIKCODE_MIRROR` (tự động hỗ trợ tiền tố proxy GitHub, mẫu `{url}` hoặc mirror Releases):
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
+# Dùng tiền tố proxy GitHub (ví dụ ghfast.top)
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# Hoặc dùng mirror Releases riêng
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# Dùng tiền tố proxy GitHub (ví dụ ghfast.top)
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# Hoặc dùng mirror Releases riêng
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## Cài đặt thủ công bản Desktop
+
+Nếu muốn tự tải và cài đặt gói đồ họa cho **Windows, macOS hoặc Linux**, hãy tải bộ cài tại trang GitHub Releases:
+
+[Tải thủ công bộ cài JeikCode Desktop](https://github.com/jeikl/JeikCode/releases/latest)
+
+> Mẹo cho macOS khi tải qua trình duyệt: nếu macOS báo *"JeikCode Desktop.app is damaged and cannot be opened"*, hãy kéo ứng dụng vào `/Applications` rồi chạy `xattr -cr "/Applications/JeikCode Desktop.app"`. Dùng lệnh cài đặt một dòng ở trên sẽ tự động xử lý bước này.
 
 ## Tệp nhị phân độc lập & Biên dịch từ mã nguồn
 
-Tài sản phát hành là **một tệp thực thi cho mỗi nền tảng đích** (`.exe` trên Windows, không đóng gói nén). Hãy tải từ [GitHub Releases](https://github.com/jeikl/JeikCode/releases), cấp quyền thực thi và đặt vào `PATH`.
+Tài sản phát hành là **một tệp thực thi cho mỗi mục tiêu** (`.exe` trên Windows, không nén). Tải về từ [GitHub Releases](https://github.com/jeikl/JeikCode/releases), cấp quyền thực thi và đặt vào `PATH`.
 
-Để biên dịch từ mã nguồn (Rust 1.93+, được ghim bởi `rust-toolchain.toml`):
+Biên dịch từ mã nguồn (Rust 1.93+, cố định bởi `rust-toolchain.toml`):
 
 ```bash
 git clone https://github.com/jeikl/JeikCode.git

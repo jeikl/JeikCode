@@ -91,6 +91,7 @@ export interface ThemeMessages {
   stable: string
   beta: string
   quickInstall: string
+  autoInstallHint: string
   copy: string
   copied: string
   desktopApp: string

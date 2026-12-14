@@ -1,37 +1,79 @@
-# 빠른 설치 (터미널, 데스크톱, 독립 실행 파일)
+# 빠른 설치 (원라인 스크립트, 데스크톱, 단일 바이너리)
 
-JeikCode는 동일한 Rust 코어를 기반으로 두 가지 제품 라인을 제공합니다:
+JeikCode는 동일한 Rust 코어를 기반으로 두 가지 제품 형태를 제공합니다:
 
-- **Headless** — WebUI, HTTP API, 호스트 서비스 등록 및 자가 업데이터가 내장된 단일 자체 포함 `jeikcode` 바이너리입니다. 셋톱박스, NAS, 서버 및 CI 환경에 적합합니다.
-- **Desktop** — GUI 머신용 Tauri 셸입니다. 동일한 WebUI를 열고 CLI를 `PATH`에 추가합니다.
+- **Headless / TUI** — 내장 WebUI, HTTP API, 시스템 서비스 등록, 자체 업데이터를 포함한 단일 독립 실행형 `jeikcode` 바이너리입니다. 서버, NAS, OpenWrt 라우터, 셋톱박스 및 CI 환경에 적합합니다.
+- **Desktop** — GUI 환경용 Tauri 셸로, 동일한 WebUI를 열고 `jeikcode` CLI/TUI를 `PATH`에 추가합니다.
 
-## 데스크톱 다운로드
+## 원라인 설치 (권장: 데스크톱 + TUI 자동 설치)
 
-데스크톱 앱은 **Windows, macOS, Linux**를 지원합니다.
+원라인 설치 스크립트는 OS와 CPU 아키텍처를 자동 감지하고 SHA256 및 파일 크기를 검증한 뒤 플랫폼에 맞게 데스크톱 또는 TUI 설치를 안내합니다. 네트워크 환경에 따라 아래 3가지 방식 중 선택하세요:
 
-[JeikCode 데스크톱 설치 파일 다운로드](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. JeikCode 공식 사이트 (중국 본토 + 해외 지원, 권장)
 
-> macOS “앱이 손상되었습니다” 오류 해결: 앱을 `/Applications`로 드래그한 뒤 `xattr -cr "/Applications/JeikCode Desktop.app"`를 실행하세요.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-## 터미널 명령줄 (Terminal / TUI)
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-코어 엔진은 Rust로 작성되었으며 x64 / ARM64 아키텍처의 Linux, macOS, Windows 및 OpenWrt를 지원합니다:
+**Windows (PowerShell)**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. 기본 GitHub 설치 스크립트
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows (PowerShell)**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-설치 스크립트는 OS와 CPU 아키텍처를 감지하고, 릴리스 매니페스트를 읽어 SHA256과 파일 크기를 검증한 뒤 단일 바이너리를 설치합니다.
+### 3. 사용자 지정 미러 / GitHub 프록시
+
+`JEIKCODE_MIRROR` 하나로 GitHub 프록시 접두사, `{url}` 템플릿, Releases 미러를 모두 지원합니다:
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
+# GitHub 프록시 접두사 사용 (예: ghfast.top)
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# 또는 자체 Releases 루트 미러 사용
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# GitHub 프록시 접두사 사용 (예: ghfast.top)
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# 또는 자체 Releases 루트 미러 사용
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## 데스크톱 수동 설치
+
+**Windows, macOS 또는 Linux**용 데스크톱 설치 파일을 직접 내려받아 설치하려면 GitHub Releases에서 다운로드하세요:
+
+[JeikCode 데스크톱 설치 패키지 수동 다운로드](https://github.com/jeikl/JeikCode/releases/latest)
+
+> macOS 브라우저 다운로드 안내: "손상되었기 때문에 열 수 없습니다" 경고가 표시되면 앱을 `/Applications`로 옮긴 뒤 `xattr -cr "/Applications/JeikCode Desktop.app"`을 실행하세요. 위 원라인 설치 스크립트를 사용하면 이 과정이 자동으로 처리됩니다.
 
 ## 독립 실행 바이너리 및 소스 빌드
 
-릴리스 자산은 **대상 플랫폼별 단일 실행 파일**(Windows는 `.exe`, 압축 아카이브 없음)로 제공됩니다. [GitHub Releases](https://github.com/jeikl/JeikCode/releases)에서 다운로드하여 실행 권한을 부여한 뒤 `PATH`에 배치하세요.
+릴리스 자산은 **타깃당 하나의 실행 파일**(Windows는 `.exe`, 압축 없음)로 제공됩니다. [GitHub Releases](https://github.com/jeikl/JeikCode/releases)에서 다운로드한 뒤 실행 권한을 부여하고 `PATH`에 추가하세요.
 
-소스에서 직접 빌드하려면(Rust 1.93+, `rust-toolchain.toml`로 고정):
+소스에서 직접 빌드하기 (Rust 1.93+, `rust-toolchain.toml`로 고정):
 
 ```bash
 git clone https://github.com/jeikl/JeikCode.git

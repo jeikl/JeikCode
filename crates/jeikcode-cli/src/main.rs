@@ -4922,7 +4922,10 @@ fn channel_label(channel: jeikcode_updater::UpdateChannel) -> &'static str {
 async fn run_list_cli(channel_raw: String) -> Result<()> {
     let channel = parse_cli_channel(&channel_raw)?;
     let label = channel_label(channel);
-    let releases = jeikcode_updater::list_releases().await?;
+    let releases = jeikcode_updater::get_releases(jeikcode_updater::ReleaseQuery {
+        include_notes: false,
+    })
+    .await?;
     let matched = jeikcode_updater::filter_channel_releases(&releases, channel);
     if matched.is_empty() {
         println!("no {label} releases found");

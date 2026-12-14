@@ -233,6 +233,28 @@ function renderInstallPs1Arch() {
   return lines.join('\n');
 }
 
+function renderInstallDesktop() {
+  const targets = DESKTOP_BUILDS.map((build) => build.cliTarget);
+  const lines = ['has_desktop_package=0', 'case "${os}-${arch}" in'];
+  if (targets.length) {
+    lines.push(`    ${targets.join('|')}) has_desktop_package=1 ;;`);
+  }
+  lines.push('esac');
+  return lines.join('\n');
+}
+
+function renderInstallPs1Desktop() {
+  const targets = DESKTOP_BUILDS
+    .map((build) => build.cliTarget)
+    .filter((target) => target.startsWith('windows-'));
+  const lines = ['$HasDesktopPackage = $false', 'switch ("windows-$arch") {'];
+  for (const target of targets) {
+    lines.push(`    "${target}" { $HasDesktopPackage = $true }`);
+  }
+  lines.push('}');
+  return lines.join('\n');
+}
+
 function cliNotes(entry, lang) {
   const dict = PLATFORM_DOC_I18N[lang] || PLATFORM_DOC_I18N.en;
   if (entry.os === 'linux') return dict.notes.linux;
@@ -280,10 +302,22 @@ const BLOCKS = [
     render: () => renderInstallArch(),
   },
   {
+    file: 'scripts/install.sh',
+    name: 'desktop',
+    prefix: '#',
+    render: () => renderInstallDesktop(),
+  },
+  {
     file: 'scripts/install.ps1',
     name: 'arch',
     prefix: '#',
     render: () => renderInstallPs1Arch(),
+  },
+  {
+    file: 'scripts/install.ps1',
+    name: 'desktop',
+    prefix: '#',
+    render: () => renderInstallPs1Desktop(),
   },
   ...DOC_PLATFORM_LOCALES.flatMap((lang) => {
     const file =

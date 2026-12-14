@@ -1,31 +1,73 @@
-# Quick Installation (Terminal, Desktop, Standalone)
+# Quick Installation (One-Line Script, Desktop, Standalone)
 
 JeikCode ships two product lines from the same Rust core:
 
-- **Headless** — one self-contained `jeikcode` binary with the embedded WebUI, HTTP API, host-service registration, and self-updater. This is the right choice for boxes, NAS, servers, and CI.
-- **Desktop** — a Tauri shell for GUI machines. It opens the same WebUI and adds the CLI to `PATH`.
+- **Headless / TUI** — one self-contained `jeikcode` binary with the embedded WebUI, HTTP API, host-service registration, and self-updater. Best for servers, NAS, OpenWrt routers, boxes, and CI.
+- **Desktop** — a Tauri shell for GUI machines that opens the same WebUI and adds `jeikcode` to `PATH`.
 
-## Desktop Download
+## One-Line Installation (Recommended: Auto Desktop + TUI)
 
-The desktop app supports **Windows, macOS, and Linux**.
+The one-line installer automatically detects your OS and CPU architecture, verifies SHA256 and file size, and guides you through installing Desktop or TUI. Choose any of the three channels below:
 
-[Download the JeikCode desktop installer](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. JeikCode Official Site (Mainland China + Global, Recommended)
 
-> macOS “app is damaged” fix: drag the app into `/Applications`, then run `xattr -cr "/Applications/JeikCode Desktop.app"`.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-## Terminal Command-Line (Terminal / TUI)
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-The core engine is written in Rust and supports Linux, macOS, Windows, and OpenWrt on x64 / ARM64:
+**Windows (PowerShell)**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. Official GitHub Script
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows (PowerShell)**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-The installer detects your OS and CPU architecture, reads the release manifest, verifies SHA256 and file size, and installs a single binary.
+### 3. Custom Mirror or GitHub Proxy
+
+Set `JEIKCODE_MIRROR` (supports a GitHub proxy prefix, a `{url}` template, or a Releases mirror root):
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
+# Using a GitHub proxy prefix (e.g. ghfast.top)
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# Or using a custom Releases mirror root
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# Using a GitHub proxy prefix (e.g. ghfast.top)
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# Or using a custom Releases mirror root
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## Manual Desktop Download
+
+If you prefer to download and install the graphical package manually for **Windows, macOS, or Linux**, grab the installer from GitHub Releases:
+
+[Manual Desktop Installer Download](https://github.com/jeikl/JeikCode/releases/latest)
+
+> macOS browser-download tip: if macOS warns *"JeikCode Desktop.app is damaged and cannot be opened"*, drag the app into `/Applications`, then run `xattr -cr "/Applications/JeikCode Desktop.app"`. Using the one-line installer above avoids this automatically.
 
 ## Standalone Binary & Source Build
 

@@ -668,8 +668,13 @@ async fn resolve_desktop_host_info(
                 if let Some(key) = jeikcode_updater::resolve_desktop_installer_key(&rt.bundle_type)
                 {
                     if let Some(entry) = dm.installers.get(key) {
-                        if !entry.url.trim().is_empty() {
-                            installer_url = Some(entry.url.clone());
+                        let resolved_url = jeikcode_updater::resolve_asset_download_url(
+                            latest_version,
+                            &entry.filename,
+                            &entry.url,
+                        );
+                        if !resolved_url.trim().is_empty() {
+                            installer_url = Some(resolved_url);
                         }
                         if !entry.sha256.trim().is_empty() {
                             installer_sha256 = Some(entry.sha256.clone());
@@ -760,7 +765,12 @@ async fn fetch_uncached_update_check(
     };
 
     // 边缘缓存与 GitHub 分页合并后，按通道倒序给出全部历史版本。
-    if let Ok(releases) = jeikcode_updater::list_releases().await {
+    // 轻量轮询（include_desktop_detail == false）跳过耗时的正文补全回源。
+    if let Ok(releases) = jeikcode_updater::get_releases(jeikcode_updater::ReleaseQuery {
+        include_notes: include_desktop_detail,
+    })
+    .await
+    {
         let matched = jeikcode_updater::filter_channel_releases(&releases, updater_channel);
         versions = matched
             .iter()
@@ -1181,7 +1191,8 @@ async fn run_desktop_installer_download(
     *PREPARED_DESKTOP_INSTALLER.lock().unwrap() = None;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<jeikcode_updater::UpgradeEvent>();
-    let url = entry.url.clone();
+    let url =
+        jeikcode_updater::resolve_asset_download_url(&target_tag, &entry.filename, &entry.url);
     let sha256 = entry.sha256.clone();
     let size = entry.size;
     let filename = entry.filename.clone();

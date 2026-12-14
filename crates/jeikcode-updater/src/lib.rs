@@ -268,6 +268,39 @@ pub struct DesktopUpdaterManifest {
     pub installers: std::collections::BTreeMap<String, DesktopInstallerEntry>,
 }
 
+/// Resolve primary URL + official GitHub fallback when the URL targets the
+/// hosted `jeikcode.top` mirror, so users seamlessly fall back to GitHub if
+/// the mirror is unreachable or has not yet synced a brand-new asset.
+pub fn resolve_candidate_urls(primary_url: &str) -> Vec<String> {
+    const HOSTED_MIRROR_PREFIX: &str = "https://jeikcode.top/releases/";
+    const GITHUB_RELEASES_PREFIX: &str = "https://github.com/jeikl/JeikCode/releases/";
+    if let Some(rest) = primary_url.strip_prefix(HOSTED_MIRROR_PREFIX) {
+        vec![
+            primary_url.to_string(),
+            format!("{GITHUB_RELEASES_PREFIX}{rest}"),
+        ]
+    } else {
+        vec![primary_url.to_string()]
+    }
+}
+
+/// Build an asset download URL aligned with [`download_base()`] so desktop
+/// installers and CLI binaries honor the active mirror instead of hardcoded
+/// upstream `github.com` URLs inside `desktop-updater.json`.
+pub fn resolve_asset_download_url(tag: &str, filename: &str, upstream_url: &str) -> String {
+    let clean_name = filename.trim();
+    if !clean_name.is_empty() {
+        let norm_tag = normalize_version_tag(tag);
+        return format!(
+            "{}/{}/{}",
+            download_base().trim_end_matches('/'),
+            norm_tag,
+            clean_name
+        );
+    }
+    upstream_url.to_string()
+}
+
 pub fn desktop_updater_url_for_tag(tag: &str) -> String {
     let norm = normalize_version_tag(tag);
     format!("{}/{}/desktop-updater.json", download_base(), norm)
@@ -740,13 +773,17 @@ async fn fetch_release_by_tag_with_client(
         .context("parsing release row")
 }
 
-/// Releases from the edge cache at `jeikcode.top/api/releases`.
-///
-/// GitHub's REST API is used when the edge returns nothing, when it returns
-/// tags whose announcement `body` is still empty, or when the edge truncated a
-/// long announcement. Truncated tags are repaired individually by tag so a
-/// long changelog does not force a full release-page download.
-pub async fn list_releases() -> Result<Vec<ListedRelease>> {
+/// Query options for [`get_releases`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReleaseQuery {
+    /// When `false`, skip the serial `api.github.com` repair loop for truncated
+    /// release notes so channel/tag lookups return immediately from the edge cache.
+    pub include_notes: bool,
+}
+
+/// Releases from the edge cache at `jeikcode.top/api/releases`, with optional
+/// GitHub REST note repair.
+pub async fn get_releases(query: ReleaseQuery) -> Result<Vec<ListedRelease>> {
     if updates_disabled() {
         return Ok(vec![]);
     }
@@ -769,26 +806,33 @@ pub async fn list_releases() -> Result<Vec<ListedRelease>> {
             }
         }
     }
-    let edge_has_notes = all.iter().any(|r| !notes_missing(&r.body));
-    if all.is_empty() || !edge_has_notes {
+    if all.is_empty() {
         let gh = "https://api.github.com/repos/jeikl/JeikCode/releases?per_page=100";
         if let Ok(pages) = fetch_release_pages(&client, gh).await {
             merge_listed_releases(&mut all, pages);
         }
-    } else {
-        // Targeted repair: the edge announcement for the newest release was
-        // truncated at ~10k chars (the body literally ends with `...`). Pull
-        // the complete body for those tags only; a failed repair keeps the
-        // truncated body so the dialog still opens with a scrollable note.
-        let truncated_tags: Vec<String> = all
-            .iter()
-            .filter(|r| notes_look_truncated(&r.body))
-            .take(5)
-            .map(|r| r.tag_name.clone())
-            .collect();
-        for tag in truncated_tags {
-            if let Ok(full) = fetch_release_by_tag_with_client(&client, &tag).await {
-                merge_listed_releases(&mut all, vec![full]);
+    } else if query.include_notes {
+        let edge_has_notes = all.iter().any(|r| !notes_missing(&r.body));
+        if !edge_has_notes {
+            let gh = "https://api.github.com/repos/jeikl/JeikCode/releases?per_page=100";
+            if let Ok(pages) = fetch_release_pages(&client, gh).await {
+                merge_listed_releases(&mut all, pages);
+            }
+        } else {
+            // Targeted repair: the edge announcement for the newest release was
+            // truncated at ~10k chars (the body literally ends with `...`). Pull
+            // the complete body for those tags only; a failed repair keeps the
+            // truncated body so the dialog still opens with a scrollable note.
+            let truncated_tags: Vec<String> = all
+                .iter()
+                .filter(|r| notes_look_truncated(&r.body))
+                .take(5)
+                .map(|r| r.tag_name.clone())
+                .collect();
+            for tag in truncated_tags {
+                if let Ok(full) = fetch_release_by_tag_with_client(&client, &tag).await {
+                    merge_listed_releases(&mut all, vec![full]);
+                }
             }
         }
     }
@@ -796,6 +840,14 @@ pub async fn list_releases() -> Result<Vec<ListedRelease>> {
         return Err(anyhow!("no releases found"));
     }
     Ok(all)
+}
+
+/// Releases from the edge cache at `jeikcode.top/api/releases` with full notes.
+pub async fn list_releases() -> Result<Vec<ListedRelease>> {
+    get_releases(ReleaseQuery {
+        include_notes: true,
+    })
+    .await
 }
 
 /// Releases directly from GitHub, returning empty vec in offline mode.
@@ -890,7 +942,10 @@ pub async fn fetch_manifest_for_channel(channel: UpdateChannel) -> Result<Manife
     match channel {
         UpdateChannel::Stable => fetch_manifest().await,
         UpdateChannel::Beta => {
-            let tags = list_releases().await?;
+            let tags = get_releases(ReleaseQuery {
+                include_notes: false,
+            })
+            .await?;
             let matched = filter_channel_releases(&tags, UpdateChannel::Beta);
             let tag = matched
                 .first()
@@ -899,6 +954,11 @@ pub async fn fetch_manifest_for_channel(channel: UpdateChannel) -> Result<Manife
             fetch_manifest_for_tag(&tag).await
         }
     }
+}
+
+/// Unified alias for [`fetch_manifest_for_channel`].
+pub async fn get_latest_release(channel: UpdateChannel) -> Result<Manifest> {
+    fetch_manifest_for_channel(channel).await
 }
 
 /// Same as [`run_upgrade`] but reads the stable or beta manifest.
@@ -2295,39 +2355,44 @@ async fn fetch_json_with_retries<T: serde::de::DeserializeOwned>(url: &str) -> R
     // A user-triggered upgrade must not die on one such hiccup, so retry
     // transport errors and 5xx/429 a couple of times before giving up.
     const ATTEMPTS: u32 = 3;
+    let candidates = resolve_candidate_urls(url);
     let mut last_error: Option<anyhow::Error> = None;
-    for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(300 << (attempt - 1))).await;
-        }
-        let resp = match client.get(url).send().await {
-            Ok(resp) => resp,
-            Err(err) => {
-                last_error = Some(
-                    anyhow::Error::new(err).context(format!("failed to fetch manifest from {url}")),
-                );
-                continue;
+    for candidate_url in candidates {
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(300 << (attempt - 1))).await;
             }
-        };
-        let status = resp.status();
-        if !status.is_success() {
-            let err = anyhow!("fetching manifest from {url} returned HTTP {status}");
-            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let resp = match client.get(&candidate_url).send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    last_error = Some(
+                        anyhow::Error::new(err)
+                            .context(format!("failed to fetch manifest from {candidate_url}")),
+                    );
+                    continue;
+                }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                let err = anyhow!("fetching manifest from {candidate_url} returned HTTP {status}");
                 last_error = Some(err);
-                continue;
+                if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    continue;
+                }
+                break;
             }
-            return Err(err);
+            let body = match resp.text().await {
+                Ok(body) => body,
+                Err(err) => {
+                    last_error = Some(anyhow::Error::new(err).context("reading manifest body"));
+                    continue;
+                }
+            };
+            let clean_body = body.trim_start_matches('\u{feff}');
+            return serde_json::from_str(clean_body).with_context(|| {
+                format!("parsing manifest (body: {:?})", truncate(clean_body, 200))
+            });
         }
-        let body = match resp.text().await {
-            Ok(body) => body,
-            Err(err) => {
-                last_error = Some(anyhow::Error::new(err).context("reading manifest body"));
-                continue;
-            }
-        };
-        let clean_body = body.trim_start_matches('\u{feff}');
-        return serde_json::from_str(clean_body)
-            .with_context(|| format!("parsing manifest (body: {:?})", truncate(clean_body, 200)));
     }
     Err(last_error.unwrap_or_else(|| anyhow!("failed to fetch manifest from {url}")))
 }
@@ -2586,22 +2651,43 @@ async fn download_and_verify(
         .user_agent(JEIKCODE_USER_AGENT)
         .build()
         .map_err(|e| UpgradeFailure::new(UpgradeFailureKind::Download, e))?;
-    let resp = client.get(url).send().await.map_err(|e| {
-        UpgradeFailure::new(
-            UpgradeFailureKind::Download,
-            anyhow::Error::new(e).context(format!("GET {url}")),
-        )
-    })?;
-    if !resp.status().is_success() {
-        return Err(UpgradeFailure::new(
-            UpgradeFailureKind::Download,
-            anyhow!(
-                "downloading {} returned HTTP {} — release may not exist for this platform",
-                url,
-                resp.status()
-            ),
-        ));
+    let mut resp_opt = None;
+    let mut last_err: Option<UpgradeFailure> = None;
+    for candidate_url in resolve_candidate_urls(url) {
+        match client.get(&candidate_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                resp_opt = Some(resp);
+                break;
+            }
+            Ok(resp) => {
+                last_err = Some(UpgradeFailure::new(
+                    UpgradeFailureKind::Download,
+                    anyhow!(
+                        "downloading {} returned HTTP {} — release may not exist for this platform",
+                        candidate_url,
+                        resp.status()
+                    ),
+                ));
+            }
+            Err(e) => {
+                last_err = Some(UpgradeFailure::new(
+                    UpgradeFailureKind::Download,
+                    anyhow::Error::new(e).context(format!("GET {candidate_url}")),
+                ));
+            }
+        }
     }
+    let resp = match resp_opt {
+        Some(r) => r,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                UpgradeFailure::new(
+                    UpgradeFailureKind::Download,
+                    anyhow!("download failed: {url}"),
+                )
+            }));
+        }
+    };
 
     // Don't bail on Content-Length mismatches.  The Content-Length
     // header may differ from the manifest's `size` for several reasons:
@@ -3623,11 +3709,43 @@ mod tests {
     fn binary_url_shape() {
         assert_eq!(
             binary_url("6.0.0", "windows-x64"),
-            "https://github.com/jeikl/JeikCode/releases/download/v6.0.0/jeikcode-v6.0.0-windows-x64.exe"
+            "https://jeikcode.top/releases/download/v6.0.0/jeikcode-v6.0.0-windows-x64.exe"
         );
         assert_eq!(
             binary_url("v7.0.0", "windows-x64"),
-            "https://github.com/jeikl/JeikCode/releases/download/v7.0.0/jeikcode-v7.0.0-windows-x64.exe"
+            "https://jeikcode.top/releases/download/v7.0.0/jeikcode-v7.0.0-windows-x64.exe"
+        );
+    }
+
+    #[test]
+    fn candidate_urls_include_github_fallback_for_hosted_mirror() {
+        assert_eq!(
+            resolve_candidate_urls("https://jeikcode.top/releases/latest/download/latest.json"),
+            vec![
+                "https://jeikcode.top/releases/latest/download/latest.json".to_string(),
+                "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
+            resolve_candidate_urls("https://custom.example.com/latest.json"),
+            vec!["https://custom.example.com/latest.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn resolve_asset_download_url_aligns_with_download_base() {
+        assert_eq!(
+            resolve_asset_download_url(
+                "7.5.6",
+                "JeikCode.Desktop_7.5.6_x64-setup.exe",
+                "https://github.com/jeikl/JeikCode/releases/download/v7.5.6/JeikCode.Desktop_7.5.6_x64-setup.exe",
+            ),
+            "https://jeikcode.top/releases/download/v7.5.6/JeikCode.Desktop_7.5.6_x64-setup.exe"
+        );
+        assert_eq!(
+            resolve_asset_download_url("7.5.6", "", "https://fallback.example/file.exe"),
+            "https://fallback.example/file.exe"
         );
     }
 

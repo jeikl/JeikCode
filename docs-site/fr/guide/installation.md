@@ -1,37 +1,79 @@
-# Installation rapide (Terminal, Desktop, Autonome)
+# Installation rapide (Script en une ligne, Bureau, Binaire autonome)
 
-JeikCode propose deux gammes de produits issues du même cœur Rust :
+JeikCode propose deux éditions reposant sur le même cœur Rust :
 
-- **Headless** — un binaire autonome `jeikcode` incluant la WebUI intégrée, l'API HTTP, l'enregistrement en tant que service hôte et la mise à jour automatique. C'est le bon choix pour les boîtiers, NAS, serveurs et la CI.
-- **Desktop** — une enveloppe Tauri pour les machines avec interface graphique. Elle ouvre la même WebUI et ajoute la CLI au `PATH`.
+- **Headless / TUI** — un binaire `jeikcode` autonome intégrant WebUI, API HTTP, enregistrement de service système et auto-mise à jour. Idéal pour les serveurs, NAS, routeurs OpenWrt, boîtiers et CI.
+- **Bureau (Desktop)** — une interface Tauri pour systèmes graphiques ouvrant la même WebUI et ajoutant `jeikcode` au `PATH`.
 
-## Téléchargement Desktop
+## Installation en une ligne (Recommandé : Bureau + TUI automatiques)
 
-L'application de bureau prend en charge **Windows, macOS et Linux**.
+Le script d’installation détecte automatiquement votre système et architecture CPU, vérifie le SHA256 et la taille du fichier, puis vous guide pour installer Bureau ou TUI selon votre plateforme. Choisissez l’un des trois canaux ci-dessous :
 
-[Télécharger l'installateur Desktop de JeikCode](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. Site officiel JeikCode (Chine continentale + International, Recommandé)
 
-> Correctif macOS « l'application est endommagée » : glissez l'application dans `/Applications`, puis exécutez `xattr -cr "/Applications/JeikCode Desktop.app"`.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-## Ligne de commande du terminal (Terminal / TUI)
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-Le moteur principal est écrit en Rust et prend en charge Linux, macOS, Windows et OpenWrt sur x64 / ARM64 :
+**Windows (PowerShell)**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. Script natif GitHub
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows (PowerShell)**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-L'installateur détecte votre système d'exploitation et l'architecture du processeur, lit le manifeste de publication, vérifie le SHA256 et la taille du fichier, puis installe un binaire unique.
+### 3. Miroir ou proxy GitHub personnalisé
+
+Une seule variable `JEIKCODE_MIRROR` gère les préfixes proxy GitHub, les modèles `{url}` et les miroirs Releases :
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
+# Avec un préfixe proxy GitHub (ex. ghfast.top)
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# Ou avec votre propre miroir Releases
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# Avec un préfixe proxy GitHub (ex. ghfast.top)
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# Ou avec votre propre miroir Releases
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## Installation manuelle du Bureau
+
+Si vous souhaitez télécharger et installer manuellement l’application graphique pour **Windows, macOS ou Linux**, récupérez l’installeur sur GitHub Releases :
+
+[Télécharger manuellement JeikCode Desktop](https://github.com/jeikl/JeikCode/releases/latest)
+
+> Astuce macOS (téléchargement via navigateur) : si macOS indique que *« JeikCode Desktop.app est endommagé »*, glissez l’application dans `/Applications` puis exécutez `xattr -cr "/Applications/JeikCode Desktop.app"`. Le script d’installation en une ligne gère cela automatiquement.
 
 ## Binaire autonome et compilation depuis les sources
 
-Les ressources de publication sont **un exécutable par cible** (`.exe` sous Windows, sans archive). Téléchargez depuis [GitHub Releases](https://github.com/jeikl/JeikCode/releases), rendez-le exécutable et placez-le dans votre `PATH`.
+Les livrables sont **un exécutable par cible** (`.exe` sous Windows, sans archive). Téléchargez depuis [GitHub Releases](https://github.com/jeikl/JeikCode/releases), rendez le fichier exécutable et placez-le dans votre `PATH`.
 
-Pour compiler depuis les sources (Rust 1.93+, fixé par `rust-toolchain.toml`) :
+Compiler depuis les sources (Rust 1.93+, figé par `rust-toolchain.toml`) :
 
 ```bash
 git clone https://github.com/jeikl/JeikCode.git

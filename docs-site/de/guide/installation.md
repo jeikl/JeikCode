@@ -1,37 +1,79 @@
-# Schnellinstallation (Terminal, Desktop, Eigenständig)
+# Schnellinstallation (Einzeiler, Desktop, Einzeldatei)
 
-JeikCode liefert zwei Produktlinien auf Basis desselben Rust-Kerns aus:
+JeikCode bietet zwei Varianten auf Basis desselben Rust-Kerns:
 
-- **Headless** — eine eigenständige `jeikcode`-Binary mit eingebetteter WebUI, HTTP-API, Registrierung als Host-Dienst und Selbst-Updater. Dies ist die richtige Wahl für TV-Boxen, NAS, Server und CI.
-- **Desktop** — eine Tauri-Shell für GUI-Systeme. Sie öffnet dieselbe WebUI und fügt das CLI zu `PATH` hinzu.
+- **Headless / TUI** — ein eigenständiges `jeikcode`-Binary mit integrierter WebUI, HTTP-API, Systemdienst-Registrierung und Auto-Updater. Optimal für Server, NAS, OpenWrt-Router, Boxen und CI.
+- **Desktop** — eine Tauri-Oberfläche für Systeme mit GUI, die dieselbe WebUI öffnet und `jeikcode` zum `PATH` hinzufügt.
 
-## Desktop-Download
+## Einzeiler-Installation (Empfohlen: Desktop + TUI automatisch)
 
-Die Desktop-App unterstützt **Windows, macOS und Linux**.
+Das Installationsskript erkennt Betriebssystem und CPU-Architektur automatisch, prüft SHA256 sowie Dateigröße und führt Sie je nach Plattform durch die Installation von Desktop oder TUI. Wählen Sie einen der drei Kanäle:
 
-[JeikCode-Desktop-Installer herunterladen](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. Offizielle JeikCode-Seite (Festlandchina + Global, Empfohlen)
 
-> macOS-Fix für „App ist beschädigt“: Ziehe die App in `/Applications` und führe dann `xattr -cr "/Applications/JeikCode Desktop.app"` aus.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-## Terminal-Befehlszeile (Terminal / TUI)
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-Die Core-Engine ist in Rust geschrieben und unterstützt Linux, macOS, Windows und OpenWrt auf x64 / ARM64:
+**Windows (PowerShell)**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. Natives GitHub-Installationsskript
+
+**Linux / macOS / OpenWrt (Terminal / Shell)**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows (PowerShell)**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-Der Installer erkennt dein Betriebssystem und deine CPU-Architektur, liest das Release-Manifest, prüft SHA256 sowie Dateigröße und installiert eine einzelne Binary.
+### 3. Eigener Mirror oder GitHub-Proxy
 
-## Eigenständige Binary & Build aus dem Quellcode
+Eine einzige Variable `JEIKCODE_MIRROR` unterstützt GitHub-Proxy-Präfixe, `{url}`-Vorlagen und Releases-Mirrors:
 
-Release-Assets sind **eine ausführbare Datei pro Zielplattform** (`.exe` unter Windows, kein Archiv). Lade sie von [GitHub Releases](https://github.com/jeikl/JeikCode/releases) herunter, mache sie ausführbar und lege sie in deinem `PATH` ab.
+**Linux / macOS / OpenWrt (Terminal / Shell)**
 
-So baust du aus dem Quellcode (Rust 1.93+, festgelegt durch `rust-toolchain.toml`):
+```bash
+# Mit GitHub-Proxy-Präfix (z. B. ghfast.top)
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# Oder mit eigenem Releases-Mirror
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# Mit GitHub-Proxy-Präfix (z. B. ghfast.top)
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# Oder mit eigenem Releases-Mirror
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## Desktop manuell installieren
+
+Wenn Sie das grafische Installationspaket für **Windows, macOS oder Linux** manuell herunterladen möchten, finden Sie es unter GitHub Releases:
+
+[JeikCode Desktop manuell herunterladen](https://github.com/jeikl/JeikCode/releases/latest)
+
+> macOS-Hinweis beim Browser-Download: Falls macOS meldet, dass *„JeikCode Desktop.app beschädigt ist“*, ziehen Sie die App in `/Applications` und führen Sie `xattr -cr "/Applications/JeikCode Desktop.app"` aus. Der Einzeiler erledigt dies automatisch.
+
+## Eigenständiges Binary & Build aus dem Quellcode
+
+Release-Assets sind **eine ausführbare Datei pro Zielsystem** (`.exe` unter Windows, ohne Archiv). Von [GitHub Releases](https://github.com/jeikl/JeikCode/releases) herunterladen, ausführbar machen und in den `PATH` legen.
+
+Aus dem Quellcode kompilieren (Rust 1.93+, über `rust-toolchain.toml` fixiert):
 
 ```bash
 git clone https://github.com/jeikl/JeikCode.git

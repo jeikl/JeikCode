@@ -1,31 +1,73 @@
-# 快速安装（终端、桌面端、单文件）
+# 快速安装（一键脚本、桌面端、单文件）
 
 JeikCode 基于同一套 Rust 核心，提供两种交付形态：
 
-- **无头（Headless）**——单个自包含的 `jeikcode` 二进制，内置 WebUI、HTTP API、系统服务注册与自更新器。盒子、NAS、服务器与 CI 应选这一种。
-- **桌面端（Desktop）**——面向图形化机器的 Tauri 外壳，打开同一个 WebUI，并把 CLI 写入 `PATH`。
+- **无头 / TUI（Headless）**——单个自包含的 `jeikcode` 二进制，内置 WebUI、HTTP API、系统服务注册与自更新器，适合服务器、NAS、OpenWrt 软路由、盒子与 CI。
+- **桌面端（Desktop）**——面向图形化机器的 Tauri 外壳，打开同一个 WebUI，并把 `jeikcode` CLI/TUI 写入 `PATH`。
 
-## 桌面端下载
+## 一键安装（推荐：自动安装桌面端 + TUI）
 
-桌面端支持 **Windows、macOS、Linux**。
+一键安装脚本会自动检测操作系统与 CPU 架构，校验 SHA256 与文件大小，并按平台引导安装桌面端或 TUI。可根据网络环境选择以下三档之一：
 
-[下载 JeikCode 桌面端安装包](https://github.com/jeikl/JeikCode/releases/latest)
+### 1. JeikCode 官方站点（支持中国大陆 + 海外，推荐）
 
-> macOS 提示“已损坏，无法打开”：将应用拖入 `/Applications`，然后执行 `xattr -cr "/Applications/JeikCode Desktop.app"`。
+**Linux / macOS / OpenWrt（Terminal / Shell）**
 
-## 终端命令行模式（Terminal / TUI）
+```bash
+curl -fsSL https://jeikcode.top/install.sh | sh
+```
 
-核心引擎采用 Rust 构建，支持 Linux、macOS、Windows 与 OpenWrt 的 x64 / ARM64 环境：
+**Windows（PowerShell）**
 
-```bash [Linux / macOS / OpenWrt]
+```powershell
+irm https://jeikcode.top/install.ps1 | iex
+```
+
+### 2. 原生 GitHub 安装脚本
+
+**Linux / macOS / OpenWrt（Terminal / Shell）**
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
-```powershell [Windows (PowerShell)]
+**Windows（PowerShell）**
+
+```powershell
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-安装器会自动检测操作系统与 CPU 架构，读取发布清单并校验 SHA256 与文件大小，然后安装单个二进制。
+### 3. 自定义配置镜像
+
+只需设置 `JEIKCODE_MIRROR`（自动兼容 GitHub 代理前缀、`{url}` 模板或自建 Releases 镜像）：
+
+**Linux / macOS / OpenWrt（Terminal / Shell）**
+
+```bash
+# 使用 GitHub 代理前缀（例如 ghfast.top）
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+
+# 或使用自定义 Releases 根镜像
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
+```
+
+**Windows（PowerShell）**
+
+```powershell
+# 使用 GitHub 代理前缀（例如 ghfast.top）
+$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+
+# 或使用自定义 Releases 根镜像
+$env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+```
+
+## 手动安装桌面端
+
+如果你希望手动下载并安装 **Windows、macOS 或 Linux** 桌面端图形安装包，可前往 GitHub Releases 页面获取：
+
+[手动下载 JeikCode 桌面端安装包](https://github.com/jeikl/JeikCode/releases/latest)
+
+> macOS 浏览器手动下载提示：若打开时提示“已损坏，无法打开”，请将应用拖入 `/Applications` 后执行 `xattr -cr "/Applications/JeikCode Desktop.app"`。使用上方一键安装脚本会自动处理，无需手动执行此命令。
 
 ## 独立单文件与源码编译
 
