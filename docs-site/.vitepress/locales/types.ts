@@ -148,6 +148,22 @@ export interface ThemeMessages {
   keyBackSubmit: string
   keyCommandHistory: string
   keyPreviewEditing: string
+  sourceLabel: string
+  regionGlobal: string
+  regionChina: string
+  mirrorPreferred: string
+  mirrorCustomBadge: string
+  mirrorCustomPlaceholder: string
+  mirrorConfirmAria: string
+  mirrorRemoveAria: string
+  mirrorTesting: string
+  mirrorTimeout: string
+  mirrorRetest: string
+  mirrorDropdownTitle: string
+  mirrorActiveDirect: string
+  mirrorCustomErrorInvalid: string
+  mirrorCustomErrorDuplicate: string
+  chinaJumpBanner: string
 }
 
 export interface DocsLocalePack {

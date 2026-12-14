@@ -132,7 +132,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "إجابات سريعة",
     "keyBackSubmit": "رجوع / إرسال",
     "keyCommandHistory": "سجل الأوامر",
-    "keyPreviewEditing": "معاينة التحرير"
+    "keyPreviewEditing": "معاينة التحرير",
+    "sourceLabel": "مصدر التنزيل",
+    "regionGlobal": "عالمي",
+    "regionChina": "الصين القارية",
+    "mirrorPreferred": "المفضل",
+    "mirrorCustomBadge": "مخصص",
+    "mirrorCustomPlaceholder": "عنوان مرآة مخصص (Enter أو ✓ للإضافة)",
+    "mirrorConfirmAria": "إضافة مرآة مخصصة",
+    "mirrorRemoveAria": "إزالة المرآة المخصصة",
+    "mirrorTesting": "جارٍ القياس...",
+    "mirrorTimeout": "انتهت المهلة",
+    "mirrorRetest": "إعادة القياس",
+    "mirrorDropdownTitle": "اختر خادم المرآة",
+    "mirrorActiveDirect": "اتصال GitHub المباشر",
+    "mirrorCustomErrorInvalid": "يُرجى إدخال رابط http:// أو https:// صالح",
+    "mirrorCustomErrorDuplicate": "المرآة موجودة مسبقاً وتم اختيارها",
+    "chinaJumpBanner": "لمستخدمي الصين القارية: انقر هنا للتثبيت عبر المرآة"
   }
 }
 

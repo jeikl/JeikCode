@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "빠른 응답",
     "keyBackSubmit": "뒤로 / 제출",
     "keyCommandHistory": "명령 기록",
-    "keyPreviewEditing": "미리보기 편집"
+    "keyPreviewEditing": "미리보기 편집",
+    "sourceLabel": "다운로드 소스",
+    "regionGlobal": "글로벌",
+    "regionChina": "중국 본토",
+    "mirrorPreferred": "기본 추천",
+    "mirrorCustomBadge": "사용자 지정",
+    "mirrorCustomPlaceholder": "사용자 지정 미러 URL (Enter 또는 ✓로 추가)",
+    "mirrorConfirmAria": "사용자 지정 미러 추가",
+    "mirrorRemoveAria": "사용자 지정 미러 삭제",
+    "mirrorTesting": "측정 중...",
+    "mirrorTimeout": "시간 초과",
+    "mirrorRetest": "다시 측정",
+    "mirrorDropdownTitle": "미러 선택",
+    "mirrorActiveDirect": "GitHub 공식 직접 연결",
+    "mirrorCustomErrorInvalid": "유효한 http:// 또는 https:// URL을 입력하세요",
+    "mirrorCustomErrorDuplicate": "이미 목록에 있는 미러입니다. 선택됨",
+    "chinaJumpBanner": "중국 본토 사용자는 여기를 클릭하여 설치하세요"
   }
 }
 

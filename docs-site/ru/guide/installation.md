@@ -11,6 +11,8 @@ JeikCode поставляется в двух вариантах на едино
 
 ### 1. Прямой скрипт с GitHub
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
@@ -44,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# С префиксом GitHub-прокси (например, ghfast.top)
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# С префиксом GitHub-прокси (например, v4.gh-proxy.org)
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # Или со своим корневым зеркалом Releases
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# С префиксом GitHub-прокси (например, ghfast.top)
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# С префиксом GitHub-прокси (например, v4.gh-proxy.org)
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # Или со своим корневым зеркалом Releases
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### Рекомендуемые зеркала для материкового Китая
+
+<InstallMirrorPresets>
+
+| URL зеркала | Примечание |
+|---|---|
+| `https://v4.gh-proxy.org` | Рекомендуемый |
+| `https://gh-proxy.org` | Резервное зеркало |
+| `https://v6.gh-proxy.org` | Резервное зеркало |
+| `https://g.blfrp.cn` | Резервное зеркало |
+
+</InstallMirrorPresets>
 
 ## Ручная установка десктопа
 

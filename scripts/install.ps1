@@ -21,14 +21,19 @@ param(
     [switch]$Cli,
     [switch]$Desktop,
     [switch]$Both,
+    [string]$Mirror = "",
     [Alias("h")][switch]$Help
 )
 
 $ErrorActionPreference = "Stop"
 
 if ($Help) {
-    Write-Host "Usage: install.ps1 [-y|-Yes] [-n|-No|-Tui|-Cli] [-Desktop] [-Both] [-Help]"
+    Write-Host "Usage: install.ps1 [-y|-Yes] [-n|-No|-Tui|-Cli] [-Desktop] [-Both] [-Mirror <url>] [-Help]"
     exit 0
+}
+
+if (-not [string]::IsNullOrWhiteSpace($Mirror)) {
+    $env:JEIKCODE_MIRROR = $Mirror.Trim()
 }
 
 try {
@@ -528,6 +533,173 @@ function Install-DesktopPackage {
     Write-Host "Installed: JeikCode Desktop (includes jeikcode CLI/TUI in PATH)."
 }
 
+function Normalize-DetectedMirror([string]$RawMirror) {
+    if ([string]::IsNullOrWhiteSpace($RawMirror)) { return $null }
+    $val = $RawMirror.Trim()
+    $tplIdx = $val.IndexOf("{url}")
+    if ($tplIdx -ge 0) {
+        $val = $val.Substring(0, $tplIdx)
+    }
+    $val = $val.Trim().TrimEnd('/')
+    if ($val -notmatch '^https?://[^/\s]+') { return $null }
+    $builtins = @(
+        "https://v4.gh-proxy.org",
+        "https://gh-proxy.org",
+        "https://v6.gh-proxy.org",
+        "https://g.blfrp.cn"
+    )
+    foreach ($b in $builtins) {
+        if ($val.Equals($b, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $b
+        }
+    }
+    return $val
+}
+
+function Resolve-DetectedUpdateMirror {
+    if ($env:JEIKCODE_MIRROR) {
+        $norm = Normalize-DetectedMirror $env:JEIKCODE_MIRROR
+        if ($norm) { return $norm }
+    }
+    foreach ($candidate in @($RepoBase, $ManifestUrl)) {
+        if (-not $candidate) { continue }
+        $ghMarker = "/https://github.com/jeikl/JeikCode/releases"
+        $idx = $candidate.IndexOf($ghMarker, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($idx -gt 0) {
+            $norm = Normalize-DetectedMirror $candidate.Substring(0, $idx)
+            if ($norm) { return $norm }
+        }
+    }
+    return $null
+}
+
+function Save-DetectedMirrorConfig([string]$MirrorUrl) {
+    $normMirror = Normalize-DetectedMirror $MirrorUrl
+    if (-not $normMirror) { return }
+
+    $builtins = @(
+        "https://v4.gh-proxy.org",
+        "https://gh-proxy.org",
+        "https://v6.gh-proxy.org",
+        "https://g.blfrp.cn"
+    )
+    $isBuiltin = $false
+    foreach ($b in $builtins) {
+        if ($normMirror.Equals($b, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $isBuiltin = $true
+            break
+        }
+    }
+
+    $homeRoot = if ($env:JEIKCODE_HOME -and -not [string]::IsNullOrWhiteSpace($env:JEIKCODE_HOME)) {
+        $env:JEIKCODE_HOME.Trim()
+    } else {
+        $userHome = if ($HOME) { $HOME } else { [Environment]::GetFolderPath("UserProfile") }
+        Join-Path $userHome ".jeikcode"
+    }
+    if (-not (Test-Path -LiteralPath $homeRoot)) {
+        New-Item -ItemType Directory -Path $homeRoot -Force | Out-Null
+    }
+    $configPath = Join-Path $homeRoot "config.toml"
+
+    $existingLines = @()
+    if (Test-Path -LiteralPath $configPath) {
+        $rawText = [System.IO.File]::ReadAllText($configPath)
+        $existingLines = $rawText -split "\r?\n"
+    }
+
+    $rootLines = New-Object System.Collections.Generic.List[string]
+    $tailLines = New-Object System.Collections.Generic.List[string]
+    $customList = New-Object System.Collections.Generic.List[string]
+    $seenCustom = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($b in $builtins) { [void]$seenCustom.Add($b) }
+
+    $inTail = $false
+    $inCustomArray = $false
+    foreach ($line in $existingLines) {
+        if (-not $inTail -and $line -match '^\s*\[') {
+            $inTail = $true
+            $inCustomArray = $false
+        }
+        if ($inTail) {
+            $tailLines.Add($line)
+            continue
+        }
+        if ($inCustomArray) {
+            foreach ($m in [regex]::Matches($line, '"((?:[^"\\]|\\.)*)"')) {
+                $item = Normalize-DetectedMirror ($m.Groups[1].Value -replace '\\"', '"' -replace '\\\\', '\')
+                if ($item -and $seenCustom.Add($item)) {
+                    $customList.Add($item)
+                }
+            }
+            if ($line -match '\]') {
+                $inCustomArray = $false
+            }
+            continue
+        }
+        if ($line -match '^\s*update_region\s*=') { continue }
+        if ($line -match '^\s*update_mirror\s*=') { continue }
+        if ($line -match '^\s*update_custom_mirrors\s*=\s*(.*)$') {
+            $rhs = $Matches[1]
+            foreach ($m in [regex]::Matches($rhs, '"((?:[^"\\]|\\.)*)"')) {
+                $item = Normalize-DetectedMirror ($m.Groups[1].Value -replace '\\"', '"' -replace '\\\\', '\')
+                if ($item -and $seenCustom.Add($item)) {
+                    $customList.Add($item)
+                }
+            }
+            if ($rhs -match '\[' -and $rhs -notmatch '\]') {
+                $inCustomArray = $true
+            }
+            continue
+        }
+        $rootLines.Add($line)
+    }
+
+    if (-not $isBuiltin -and $seenCustom.Add($normMirror)) {
+        $customList.Add($normMirror)
+    }
+
+    $escapeToml = {
+        param([string]$s)
+        return ($s -replace '\\', '\\' -replace '"', '\"')
+    }
+
+    $outLines = New-Object System.Collections.Generic.List[string]
+    $outLines.Add('update_region = "china"')
+    $outLines.Add(('update_mirror = "{0}"' -f (& $escapeToml $normMirror)))
+    if ($customList.Count -gt 0) {
+        $formatted = @()
+        foreach ($item in $customList) {
+            $formatted += ('"{0}"' -f (& $escapeToml $item))
+        }
+        $outLines.Add(('update_custom_mirrors = [{0}]' -f ($formatted -join ', ')))
+    }
+
+    while ($rootLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($rootLines[0])) {
+        $rootLines.RemoveAt(0)
+    }
+    while ($rootLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($rootLines[$rootLines.Count - 1])) {
+        $rootLines.RemoveAt($rootLines.Count - 1)
+    }
+
+    foreach ($rl in $rootLines) {
+        $outLines.Add($rl)
+    }
+    if ($tailLines.Count -gt 0) {
+        if ($outLines.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($outLines[$outLines.Count - 1])) {
+            $outLines.Add("")
+        }
+        foreach ($tl in $tailLines) {
+            $outLines.Add($tl)
+        }
+    }
+
+    $finalText = ($outLines -join "`n").TrimEnd("`r", "`n") + "`n"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($configPath, $finalText, $utf8NoBom)
+    Write-Host "==> Saved China mirror source ($normMirror) to $configPath"
+}
+
 if ($InstallTui) {
     Install-CliBinary
 }
@@ -536,7 +708,16 @@ if ($InstallDesktop) {
     Install-DesktopPackage
 }
 
+$DetectedMirror = Resolve-DetectedUpdateMirror
+if ($DetectedMirror) {
+    Save-DetectedMirrorConfig -MirrorUrl $DetectedMirror
+}
+
 Write-Host ""
-Write-Host "==> JeikCode uses the official release update channel. To enable auto-update, add to ~/.jeikcode/config.toml:"
+if ($DetectedMirror) {
+    Write-Host "==> JeikCode configured China mirror updates ($DetectedMirror). To enable auto-update, add to ~/.jeikcode/config.toml:"
+} else {
+    Write-Host "==> JeikCode uses the official release update channel. To enable auto-update, add to ~/.jeikcode/config.toml:"
+}
 Write-Host "    auto_update = true"
 exit 0

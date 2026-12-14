@@ -247,14 +247,14 @@ function bumpAllFiles(newVersion, targetRoot = root) {
     return replaceTopLevelJsonVersion(text, newVersion);
   })) updatedFiles.push('package.json');
 
-  // 8. docs-site/.vitepress/theme/HeroImageWithVersion.vue
-  if (updateFile(path.join(targetRoot, 'docs-site', '.vitepress', 'theme', 'HeroImageWithVersion.vue'), text => {
+  // 8. docs-site/.vitepress/theme/HeroVersionBar.vue
+  if (updateFile(path.join(targetRoot, 'docs-site', '.vitepress', 'theme', 'HeroVersionBar.vue'), text => {
     if (newVersion.includes('-')) {
       return text.replace(/const betaVersion = ref\('v.*?'\)/, `const betaVersion = ref('v${newVersion}')`);
     } else {
       return text.replace(/const stableVersion = ref\('v.*?'\)/, `const stableVersion = ref('v${newVersion}')`);
     }
-  })) updatedFiles.push('docs-site/.vitepress/theme/HeroImageWithVersion.vue');
+  })) updatedFiles.push('docs-site/.vitepress/theme/HeroVersionBar.vue');
 
   // 9. docs-site/package.json
   if (updateFile(path.join(targetRoot, 'docs-site', 'package.json'), text => {

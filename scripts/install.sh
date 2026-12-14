@@ -10,6 +10,7 @@
 #   -n, --no, --tui, --cli       non-interactive; install TUI/CLI only (skip desktop)
 #   --desktop                    non-interactive; install desktop only
 #   --both                       non-interactive; install both TUI and desktop
+#   --mirror <url>               set download mirror and persist China update source config
 #   -h, --help                   show usage and exit
 #
 # Env overrides:
@@ -18,8 +19,8 @@
 #   JEIKCODE_PREFIX              CLI/TUI install dir (default: /usr/local/bin if writable, else ~/.local/bin)
 #   JEIKCODE_MIRROR              unified mirror for manifests, CLI/TUI binaries, and desktop installers.
 #                                Supports:
-#                                  1) GitHub proxy prefix: https://ghfast.top
-#                                  2) URL template:        https://ghfast.top/{url}
+#                                  1) GitHub proxy prefix: https://v4.gh-proxy.org
+#                                  2) URL template:        https://v4.gh-proxy.org/{url}
 #                                  3) Releases root:       https://mirror.example.cn/jeikcode/releases
 #   JEIKCODE_INSTALL_MODE        auto (default) | tui | cli | desktop | both
 #   JEIKCODE_INSTALL_DESKTOP     1/0 boolean override when JEIKCODE_INSTALL_MODE is unset
@@ -54,6 +55,17 @@ while [ "$#" -gt 0 ]; do
             JEIKCODE_INSTALL_MODE=both
             NONINTERACTIVE_FLAG=1
             ;;
+        --mirror)
+            shift
+            if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+                echo "Error: --mirror requires a URL argument." >&2
+                exit 1
+            fi
+            JEIKCODE_MIRROR="$1"
+            ;;
+        --mirror=*)
+            JEIKCODE_MIRROR="${1#*=}"
+            ;;
         -h|--help)
             cat <<'EOF'
 Usage: install.sh [OPTIONS]
@@ -61,6 +73,7 @@ Usage: install.sh [OPTIONS]
   -n, --no, --tui, --cli    Non-interactive; install TUI/CLI only
   --desktop                 Non-interactive; install Desktop only
   --both                    Non-interactive; install both TUI and Desktop
+  --mirror <url>            Use download mirror and configure China update source
   -h, --help                Show this help and exit
 EOF
             exit 0
@@ -986,6 +999,194 @@ install_desktop_package() {
     esac
 }
 
+normalize_detected_mirror() {
+    _raw="${1:-}"
+    case "$_raw" in
+        *'{url}'*) _raw=${_raw%%\{url\}*} ;;
+    esac
+    _trimmed=$(printf '%s' "$_raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s:/*$::')
+    case "$_trimmed" in
+        http://*|https://*) ;;
+        *) return 1 ;;
+    esac
+    _lower=$(printf '%s' "$_trimmed" | tr '[:upper:]' '[:lower:]')
+    case "$_lower" in
+        "https://v4.gh-proxy.org") printf 'https://v4.gh-proxy.org\n' ;;
+        "https://gh-proxy.org")    printf 'https://gh-proxy.org\n' ;;
+        "https://v6.gh-proxy.org") printf 'https://v6.gh-proxy.org\n' ;;
+        "https://g.blfrp.cn")      printf 'https://g.blfrp.cn\n' ;;
+        *)                         printf '%s\n' "$_trimmed" ;;
+    esac
+}
+
+detect_used_mirror() {
+    if [ -n "${JEIKCODE_MIRROR:-}" ]; then
+        if _norm=$(normalize_detected_mirror "$JEIKCODE_MIRROR"); then
+            printf '%s\n' "$_norm"
+            return 0
+        fi
+    fi
+    _marker="/https://github.com/jeikl/JeikCode/releases"
+    for _cand in "${REPO_BASE:-}" "${MANIFEST_URL:-}"; do
+        case "$_cand" in
+            *"$_marker"*)
+                _prefix=${_cand%%"$_marker"*}
+                if [ -n "$_prefix" ] && _norm=$(normalize_detected_mirror "$_prefix"); then
+                    printf '%s\n' "$_norm"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+    return 1
+}
+
+resolve_jeikcode_home_dir() {
+    if [ -n "${JEIKCODE_HOME:-}" ]; then
+        printf '%s\n' "${JEIKCODE_HOME%/}"
+        return 0
+    fi
+    _home="${HOME:-}"
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        _sudo_home=$(eval "printf '%s' ~$SUDO_USER" 2>/dev/null || true)
+        if [ -n "$_sudo_home" ] && [ -d "$_sudo_home" ]; then
+            _home="$_sudo_home"
+        fi
+    fi
+    printf '%s/.jeikcode\n' "${_home%/}"
+}
+
+persist_detected_mirror_config() {
+    _mirror="$1"
+    _cfg_dir=$(resolve_jeikcode_home_dir)
+    _cfg_path="${_cfg_dir}/config.toml"
+    mkdir -p "$_cfg_dir"
+    _tmp_cfg="${_cfg_path}.tmp.$$"
+    _src_cfg="$_cfg_path"
+    if [ ! -f "$_src_cfg" ]; then
+        _src_cfg="/dev/null"
+    fi
+
+    awk -v mirror="$_mirror" '
+    function trim_url(u) {
+        gsub(/^[ \t\r]+|[ \t\r]+$/, "", u)
+        sub(/\/+$/, "", u)
+        return u
+    }
+    function escape_toml(s,    r) {
+        r = s
+        gsub(/\\/, "\\\\", r)
+        gsub(/"/, "\\\"", r)
+        return r
+    }
+    function canonical_builtin(u,    lo) {
+        lo = tolower(u)
+        if (lo == "https://v4.gh-proxy.org") return "https://v4.gh-proxy.org"
+        if (lo == "https://gh-proxy.org")    return "https://gh-proxy.org"
+        if (lo == "https://v6.gh-proxy.org") return "https://v6.gh-proxy.org"
+        if (lo == "https://g.blfrp.cn")      return "https://g.blfrp.cn"
+        return ""
+    }
+    function add_custom(u,    lo, i) {
+        u = trim_url(u)
+        if (u == "" || canonical_builtin(u) != "") return
+        if (u !~ /^https?:\/\/[^\/\t ]+/) return
+        lo = tolower(u)
+        for (i = 1; i <= custom_count; i++) {
+            if (tolower(custom_items[i]) == lo) return
+        }
+        custom_items[++custom_count] = u
+    }
+    function extract_quoted(line,    rest, start, q, ch, esc) {
+        rest = line
+        while ((start = index(rest, "\"")) > 0) {
+            rest = substr(rest, start + 1)
+            q = ""
+            esc = 0
+            while (length(rest) > 0) {
+                ch = substr(rest, 1, 1)
+                rest = substr(rest, 2)
+                if (esc) {
+                    q = q ch
+                    esc = 0
+                } else if (ch == "\\") {
+                    esc = 1
+                } else if (ch == "\"") {
+                    add_custom(q)
+                    break
+                } else {
+                    q = q ch
+                }
+            }
+        }
+    }
+    BEGIN {
+        in_tail = 0
+        in_custom = 0
+        root_count = 0
+        tail_count = 0
+        custom_count = 0
+    }
+    {
+        sub(/\r$/, "")
+        if (!in_tail && $0 ~ /^[ \t]*\[/) {
+            in_tail = 1
+            in_custom = 0
+        }
+        if (in_tail) {
+            tail_lines[++tail_count] = $0
+            next
+        }
+        if (in_custom) {
+            extract_quoted($0)
+            if (index($0, "]") > 0) in_custom = 0
+            next
+        }
+        if ($0 ~ /^[ \t]*update_region[ \t]*=/) next
+        if ($0 ~ /^[ \t]*update_mirror[ \t]*=/) next
+        if ($0 ~ /^[ \t]*update_custom_mirrors[ \t]*=/) {
+            rhs = $0
+            sub(/^[ \t]*update_custom_mirrors[ \t]*=[ \t]*/, "", rhs)
+            extract_quoted(rhs)
+            if (index(rhs, "[") > 0 && index(rhs, "]") == 0) in_custom = 1
+            next
+        }
+        root_lines[++root_count] = $0
+    }
+    END {
+        add_custom(mirror)
+        printf "update_region = \"china\"\n"
+        printf "update_mirror = \"%s\"\n", escape_toml(mirror)
+        if (custom_count > 0) {
+            printf "update_custom_mirrors = ["
+            for (i = 1; i <= custom_count; i++) {
+                if (i > 1) printf ", "
+                printf "\"%s\"", escape_toml(custom_items[i])
+            }
+            printf "]\n"
+        }
+        r_start = 1
+        while (r_start <= root_count && root_lines[r_start] ~ /^[ \t]*$/) r_start++
+        r_end = root_count
+        while (r_end >= r_start && root_lines[r_end] ~ /^[ \t]*$/) r_end--
+        for (i = r_start; i <= r_end; i++) {
+            print root_lines[i]
+        }
+        if (tail_count > 0) {
+            printf "\n"
+            for (i = 1; i <= tail_count; i++) {
+                print tail_lines[i]
+            }
+        }
+    }
+    ' "$_src_cfg" > "$_tmp_cfg"
+    mv "$_tmp_cfg" "$_cfg_path"
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ "$(id -u)" -eq 0 ] 2>/dev/null; then
+        chown "$SUDO_USER" "$_cfg_dir" "$_cfg_path" 2>/dev/null || true
+    fi
+    echo "==> Saved China mirror source ($_mirror) to $_cfg_path"
+}
+
 if [ "$INSTALL_TUI" = "1" ]; then
     install_cli_binary
 fi
@@ -994,6 +1195,15 @@ if [ "$INSTALL_DESKTOP" = "1" ]; then
     install_desktop_package
 fi
 
+DETECTED_MIRROR=""
+if DETECTED_MIRROR=$(detect_used_mirror); then
+    persist_detected_mirror_config "$DETECTED_MIRROR"
+fi
+
 echo ""
-echo "==> JeikCode uses the official release update channel. To enable auto-update, add to ~/.jeikcode/config.toml:"
+if [ -n "$DETECTED_MIRROR" ]; then
+    echo "==> JeikCode configured China mirror updates ($DETECTED_MIRROR). To enable auto-update, add to ~/.jeikcode/config.toml:"
+else
+    echo "==> JeikCode uses the official release update channel. To enable auto-update, add to ~/.jeikcode/config.toml:"
+fi
 echo "    auto_update = true"

@@ -38,6 +38,15 @@ Configure at the **very top of `~/.jeikcode/config.toml` (before any `[table]`)*
 # Updates & Release Source Configurations (Top-level scalars)
 # ==============================================================================
 
+# Download source region: "global" (direct GitHub) or "china" (Mainland China mirror)
+update_region = "global"
+
+# Active Mainland China mirror base URL (used when update_region = "china")
+update_mirror = "https://v4.gh-proxy.org"
+
+# Custom mirror base URLs (auto-populated during mirrored installs or in settings)
+update_custom_mirrors = []
+
 # Custom version manifest URL
 update_manifest_url = "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json"
 

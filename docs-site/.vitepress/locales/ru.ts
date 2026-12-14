@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "Быстрые ответы",
     "keyBackSubmit": "Назад / Отправить",
     "keyCommandHistory": "История команд",
-    "keyPreviewEditing": "Предпросмотр"
+    "keyPreviewEditing": "Предпросмотр",
+    "sourceLabel": "Источник загрузки",
+    "regionGlobal": "Глобальный",
+    "regionChina": "Материковый Китай",
+    "mirrorPreferred": "Рекомендуемый",
+    "mirrorCustomBadge": "Свой",
+    "mirrorCustomPlaceholder": "Свой URL зеркала (Enter или ✓)",
+    "mirrorConfirmAria": "Добавить своё зеркало",
+    "mirrorRemoveAria": "Удалить своё зеркало",
+    "mirrorTesting": "Проверка...",
+    "mirrorTimeout": "Таймаут",
+    "mirrorRetest": "Повторить",
+    "mirrorDropdownTitle": "Выберите зеркало",
+    "mirrorActiveDirect": "Прямой доступ GitHub",
+    "mirrorCustomErrorInvalid": "Введите корректный URL с http:// или https://",
+    "mirrorCustomErrorDuplicate": "Зеркало уже в списке — выбрано",
+    "chinaJumpBanner": "Пользователям в материковом Китае: нажмите здесь для установки через зеркало"
   }
 }
 

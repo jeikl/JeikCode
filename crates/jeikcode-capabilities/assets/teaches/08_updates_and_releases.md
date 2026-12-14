@@ -38,6 +38,15 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 # 自升级与更新源配置（顶层标量配置）
 # ==============================================================================
 
+# 下载源区域："global"（全球直连）或 "china"（中国大陆镜像）
+update_region = "global"
+
+# 中国大陆镜像基础地址（当 update_region = "china" 时生效）
+update_mirror = "https://v4.gh-proxy.org"
+
+# 自定义镜像地址列表（可选，通过镜像脚本安装或界面添加时自动写入）
+update_custom_mirrors = []
+
 # 自定义版本清单地址
 update_manifest_url = "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json"
 

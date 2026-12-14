@@ -24,7 +24,7 @@ et(){
     j=jq-macos-amd64; [[ $(uname -m) == arm64 ]] && j=jq-macos-arm64
     g="https://github.com/jqlang/jq/releases/download/jq-1.7.1/$j"
     d=$(mktemp -d) || return 1; p=$d/jq
-    for u in "${GITHUB_JQ_URL:-}" "$g" "https://ghfast.top/$g"; do
+    for u in "${GITHUB_JQ_URL:-}" "$g" "https://v4.gh-proxy.org/$g"; do
         [[ $u ]] || continue
         curl -fsSL --connect-timeout 40 --retry 3 "$u" -o "$p" || continue
         s=$(stat -f%z "$p" 2>/dev/null || echo 0)

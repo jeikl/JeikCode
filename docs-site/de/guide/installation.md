@@ -11,6 +11,8 @@ Das Installationsskript erkennt Betriebssystem und CPU-Architektur automatisch, 
 
 ### 1. Natives GitHub-Installationsskript
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
@@ -44,8 +46,8 @@ Eine einzige Variable `JEIKCODE_MIRROR` unterstützt GitHub-Proxy-Präfixe, `{ur
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# Mit GitHub-Proxy-Präfix (z. B. ghfast.top)
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# Mit GitHub-Proxy-Präfix (z. B. v4.gh-proxy.org)
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # Oder mit eigenem Releases-Mirror
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# Mit GitHub-Proxy-Präfix (z. B. ghfast.top)
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Mit GitHub-Proxy-Präfix (z. B. v4.gh-proxy.org)
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # Oder mit eigenem Releases-Mirror
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### Empfohlene Spiegelserver für Festlandchina
+
+<InstallMirrorPresets>
+
+| Spiegelserver-URL | Hinweis |
+|---|---|
+| `https://v4.gh-proxy.org` | Bevorzugt |
+| `https://gh-proxy.org` | Alternativer Spiegelserver |
+| `https://v6.gh-proxy.org` | Alternativer Spiegelserver |
+| `https://g.blfrp.cn` | Alternativer Spiegelserver |
+
+</InstallMirrorPresets>
 
 ## Desktop manuell installieren
 

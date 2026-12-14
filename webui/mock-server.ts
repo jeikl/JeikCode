@@ -60,7 +60,55 @@ type MockProjectTask = {
 
 const MOCK_LAN_IPS = ['192.168.5.100', '10.126.126.8', '172.19.64.1', '192.168.5.60'];
 const MOCK_REMOTE_STATE_FILE = pathMod.join(os.tmpdir(), 'jeikcode-webui-mock-remote-access.json');
+const MOCK_UPDATE_SOURCE_FILE = pathMod.join(os.tmpdir(), 'jeikcode-webui-mock-update-source.json');
 const mockGlobalEventSubscribers = new Set<{ write: (chunk: string) => void }>();
+
+type MockUpdateSourceState = {
+  region: 'global' | 'china';
+  mirror: string;
+  custom_mirrors: string[];
+};
+
+function loadMockUpdateSourceState(): MockUpdateSourceState {
+  const fallback: MockUpdateSourceState = {
+    region: 'global',
+    mirror: 'https://v4.gh-proxy.org',
+    custom_mirrors: [],
+  };
+  try {
+    if (!fs.existsSync(MOCK_UPDATE_SOURCE_FILE)) return fallback;
+    const raw = JSON.parse(fs.readFileSync(MOCK_UPDATE_SOURCE_FILE, 'utf8'));
+    return {
+      region: raw?.region === 'china' ? 'china' : 'global',
+      mirror: typeof raw?.mirror === 'string' && raw.mirror.trim() ? raw.mirror.trim() : fallback.mirror,
+      custom_mirrors: Array.isArray(raw?.custom_mirrors)
+        ? raw.custom_mirrors.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+        : [],
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveMockUpdateSourceState(next: MockUpdateSourceState): void {
+  try {
+    fs.writeFileSync(MOCK_UPDATE_SOURCE_FILE, JSON.stringify(next, null, 2), 'utf8');
+  } catch {}
+}
+
+let mockUpdateStatusState: {
+  status: 'idle' | 'downloading' | 'ready' | 'installing' | 'done' | 'error';
+  progress: number;
+  bytes: number;
+  total: number;
+  error?: string | null;
+} = {
+  status: 'idle',
+  progress: 0,
+  bytes: 0,
+  total: 0,
+};
+let mockUpdateTimer: ReturnType<typeof setInterval> | null = null;
 
 type MockTlsMode = 'self_signed' | 'acme' | 'custom';
 type MockTlsProvisioningStatus = 'idle' | 'running' | 'succeeded' | 'failed' | 'cancelled';
@@ -1889,6 +1937,7 @@ export function mockApiPlugin(): Plugin {
           pathname.startsWith('/skills/') ||
           pathname.startsWith('/prompts/') ||
           pathname.startsWith('/system/') ||
+          pathname.startsWith('/update/') ||
           pathname.startsWith('/live/') ||
           pathname.startsWith('/capabilities') ||
           pathname === '/bootstrap' ||
@@ -2386,6 +2435,164 @@ export function mockApiPlugin(): Plugin {
           const scope = parsedUrl.searchParams.get('scope') === 'global' ? 'global' : 'workspace';
           const wd = parsedUrl.searchParams.get('working_dir') || undefined;
           return sendJson({ stamp: mockSettingsStore.getPromptsStamp(scope, wd) });
+        }
+
+        if (pathname === '/update/source') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              const prev = loadMockUpdateSourceState();
+              const next: MockUpdateSourceState = {
+                region: body?.region === 'china' ? 'china' : 'global',
+                mirror:
+                  typeof body?.mirror === 'string' && body.mirror.trim()
+                    ? body.mirror.trim().replace(/\/+$/, '')
+                    : prev.mirror,
+                custom_mirrors: Array.isArray(body?.custom_mirrors)
+                  ? body.custom_mirrors
+                      .filter((v: unknown): v is string => typeof v === 'string')
+                      .map((v: string) => v.trim().replace(/\/+$/, ''))
+                      .filter(Boolean)
+                  : prev.custom_mirrors,
+              };
+              saveMockUpdateSourceState(next);
+              sendJson(next);
+            });
+            return;
+          }
+          return sendJson(loadMockUpdateSourceState());
+        }
+
+        if (pathname === '/update/source/probe' && req.method === 'POST') {
+          void readJsonBody(req).then(async (body) => {
+            const urls: string[] = Array.isArray(body?.urls)
+              ? body.urls.filter((v: unknown): v is string => typeof v === 'string' && v.trim().length > 0)
+              : [];
+            const results = await Promise.all(
+              urls.map(async (mirrorUrl) => {
+                const clean = mirrorUrl.trim().replace(/\/+$/, '');
+                const probeUrl = `${clean}/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1?probe=${Date.now()}`;
+                const startedAt = Date.now();
+                try {
+                  const resp = await fetch(probeUrl, {
+                    method: 'HEAD',
+                    signal: AbortSignal.timeout(4500),
+                  });
+                  return {
+                    url: mirrorUrl,
+                    ok: resp.ok,
+                    latency_ms: resp.ok ? Math.max(1, Date.now() - startedAt) : null,
+                  };
+                } catch {
+                  return { url: mirrorUrl, ok: false, latency_ms: null };
+                }
+              }),
+            );
+            sendJson({ results });
+          });
+          return;
+        }
+
+        if (pathname === '/update/check') {
+          const ch = parsedUrl.searchParams.get('channel') === 'stable' ? 'stable' : 'beta';
+          const isBeta = ch === 'beta';
+          const latest = isBeta ? 'v7.6.0-beta.0' : 'v7.5.6';
+          return sendJson({
+            current_version: 'v7.6.0-beta.0',
+            latest_version: latest,
+            has_update: false,
+            is_desktop: true,
+            channel: ch,
+            release_notes:
+              isBeta
+                ? '### v7.6.0-beta.0 (Mock Preview)\n- Download source switcher (`Global` / `Mainland China`)\n- Built-in mirror presets with live latency probing\n- Persistent mirror preferences across updates'
+                : '### v7.5.6\n- Stable release baseline',
+            released_at: '2026-12-14T16:00:00Z',
+            download_url: `https://github.com/jeikl/JeikCode/releases/download/${latest}/jeikcode-${latest}-windows-x64.exe`,
+            versions: isBeta
+              ? [
+                  {
+                    version: 'v7.6.0-beta.0',
+                    released_at: '2026-12-14T16:00:00Z',
+                    notes: '### v7.6.0-beta.0 (Mock Preview)\n- Mirror region & auto latency test\n- Custom mirror add/remove persisted in config',
+                  },
+                  { version: 'v7.5.6', released_at: '2026-12-12T10:00:00Z', notes: '### v7.5.6\n- Stable baseline' },
+                ]
+              : [{ version: 'v7.5.6', released_at: '2026-12-12T10:00:00Z', notes: '### v7.5.6\n- Stable baseline' }],
+            desktop_host: {
+              shell_version: '7.6.0-beta.0',
+              legacy_shell: false,
+              bundle_type: 'nsis',
+              native_updater_supported: true,
+              signed_updater_ready: true,
+              binary_writable: true,
+              latest_shell_version: '7.6.0-beta.0',
+              shell_changed: false,
+              shell_has_update: false,
+              shell_update_required: false,
+            },
+          });
+        }
+
+        if (pathname === '/update/notes') {
+          const tag = parsedUrl.searchParams.get('tag') || 'v7.6.0-beta.0';
+          return sendJson({
+            notes: `### ${tag}\n- Announcements and release notes continue to use \`https://jeikcode.top/api/releases\`.`,
+          });
+        }
+
+        if (pathname === '/update/status') {
+          return sendJson(mockUpdateStatusState);
+        }
+
+        if (pathname === '/update/execute' && req.method === 'POST') {
+          if (mockUpdateTimer) {
+            clearInterval(mockUpdateTimer);
+            mockUpdateTimer = null;
+          }
+          mockUpdateStatusState = {
+            status: 'downloading',
+            progress: 0,
+            bytes: 0,
+            total: 10_000_000,
+            error: null,
+          };
+          mockUpdateTimer = setInterval(() => {
+            if (mockUpdateStatusState.progress >= 95) {
+              if (mockUpdateTimer) {
+                clearInterval(mockUpdateTimer);
+                mockUpdateTimer = null;
+              }
+              mockUpdateStatusState = {
+                status: 'done',
+                progress: 100,
+                bytes: 10_000_000,
+                total: 10_000_000,
+                error: null,
+              };
+              return;
+            }
+            mockUpdateStatusState = {
+              ...mockUpdateStatusState,
+              progress: Math.min(95, mockUpdateStatusState.progress + 14),
+              bytes: Math.min(9_500_000, mockUpdateStatusState.bytes + 1_400_000),
+            };
+          }, 700);
+          return sendJson({ success: true, message: 'Mock update started' });
+        }
+
+        if (pathname === '/update/cancel' && req.method === 'POST') {
+          if (mockUpdateTimer) {
+            clearInterval(mockUpdateTimer);
+            mockUpdateTimer = null;
+          }
+          mockUpdateStatusState = {
+            status: 'idle',
+            progress: 0,
+            bytes: 0,
+            total: 0,
+            error: null,
+          };
+          return sendJson({ success: true, status: 'idle', message: 'Mock update cancelled' });
         }
 
         if (pathname === '/config/upgrade-diffs') {

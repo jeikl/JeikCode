@@ -55,9 +55,9 @@ jobs:
           if [ -n "$CLEAN_VER" ]; then
             echo "Injecting latest version v${CLEAN_VER} into docs..."
             if echo "$CLEAN_VER" | grep -q '-'; then
-              sed -i "s/const betaVersion = ref('v.*')/const betaVersion = ref('v${CLEAN_VER}')/" docs-site/.vitepress/theme/HeroImageWithVersion.vue || true
+              sed -i "s/const betaVersion = ref('v.*')/const betaVersion = ref('v${CLEAN_VER}')/" docs-site/.vitepress/theme/HeroVersionBar.vue || true
             else
-              sed -i "s/const stableVersion = ref('v.*')/const stableVersion = ref('v${CLEAN_VER}')/" docs-site/.vitepress/theme/HeroImageWithVersion.vue || true
+              sed -i "s/const stableVersion = ref('v.*')/const stableVersion = ref('v${CLEAN_VER}')/" docs-site/.vitepress/theme/HeroVersionBar.vue || true
             fi
           fi
 

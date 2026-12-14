@@ -590,6 +590,12 @@ class InstallerIntegrityTests(unittest.TestCase):
                 f"{base}/proxy/https://github.com/jeikl/JeikCode/releases/download/{TAG}/jeikcode-{TAG}-windows-x64.exe",
                 res_proxy.stdout,
             )
+            cfg_file = self.root / "missing-home" / "config.toml"
+            self.assertTrue(cfg_file.is_file(), "mirror installer should persist config.toml")
+            cfg_text = cfg_file.read_text(encoding="utf-8")
+            self.assertIn('update_region = "china"', cfg_text)
+            self.assertIn(f'update_mirror = "{base}/proxy"', cfg_text)
+            self.assertIn(f'update_custom_mirrors = ["{base}/proxy"]', cfg_text)
 
     @unittest.skipIf(os.name == "nt", "POSIX macOS desktop prompt")
     def test_macos_interactive_default_installs_desktop(self) -> None:
@@ -754,6 +760,12 @@ class InstallerIntegrityTests(unittest.TestCase):
                 f"{base}/proxy/https://github.com/jeikl/JeikCode/releases/download/{TAG}/jeikcode-{TAG}-linux-x64",
                 res_proxy.stdout,
             )
+            cfg_file = self.root / "missing-home" / "config.toml"
+            self.assertTrue(cfg_file.is_file(), "POSIX mirror installer should persist config.toml")
+            cfg_text = cfg_file.read_text(encoding="utf-8")
+            self.assertIn('update_region = "china"', cfg_text)
+            self.assertIn(f'update_mirror = "{base}/proxy"', cfg_text)
+            self.assertIn(f'update_custom_mirrors = ["{base}/proxy"]', cfg_text)
 
     def test_windows_install_ps1_no_bom_and_pure_ascii(self) -> None:
         ps1_bytes = (REPO_ROOT / "scripts" / "install.ps1").read_bytes()

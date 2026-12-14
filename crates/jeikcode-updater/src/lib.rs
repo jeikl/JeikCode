@@ -35,44 +35,21 @@ fn updates_disabled() -> bool {
     jeikcode_config::config::runtime_state::is_dead()
 }
 
-/// Version manifest URL for self-update. A function rather than a const because
-/// the address follows the deployment profile; see `jeikcode_config::endpoints`.
-///
-/// Resolution order:
-/// 1. env `JEIKCODE_UPDATE_MANIFEST_URL` (highest, e.g. CI / one-off override)
-/// 2. config `[config] update_manifest_url` (user-set override in config.toml)
-/// 3. built-in official GitHub Release manifest
-pub fn manifest_url() -> &'static str {
-    let env = std::env::var(jeikcode_config::endpoints::UPDATE_MANIFEST_URL_ENV).ok();
-    if let Some(v) = env.filter(|s| !s.trim().is_empty()) {
-        return Box::leak(v.into_boxed_str());
-    }
-    if let Some(cfg) =
-        jeikcode_config::config::Config::load(&jeikcode_config::config::Config::default_path()).ok()
-    {
-        if let Some(v) = cfg.update_manifest_url.filter(|s| !s.trim().is_empty()) {
-            return Box::leak(v.into_boxed_str());
-        }
-    }
-    jeikcode_config::endpoints::update_manifest_url()
+/// Version manifest URL for self-update. Resolved dynamically from env/config
+/// so WebUI/CLI mirror changes take effect immediately without restarting.
+pub fn manifest_url() -> String {
+    jeikcode_config::endpoints::effective_update_manifest_url()
 }
 
 /// Base for release binary downloads; [`binary_url`] appends `/<version>/<asset>`.
-///
-/// Same resolution order as [`manifest_url`]: env > config > built-in fork channel.
-pub fn download_base() -> &'static str {
-    let env = std::env::var(jeikcode_config::endpoints::UPDATE_DOWNLOAD_BASE_ENV).ok();
-    if let Some(v) = env.filter(|s| !s.trim().is_empty()) {
-        return Box::leak(v.into_boxed_str());
-    }
-    if let Some(cfg) =
-        jeikcode_config::config::Config::load(&jeikcode_config::config::Config::default_path()).ok()
-    {
-        if let Some(v) = cfg.update_download_base.filter(|s| !s.trim().is_empty()) {
-            return Box::leak(v.into_boxed_str());
-        }
-    }
-    jeikcode_config::endpoints::update_download_base()
+pub fn download_base() -> String {
+    jeikcode_config::endpoints::effective_update_download_base()
+}
+
+/// Rewrite an upstream GitHub release URL through the active download base
+/// when a mirror or custom source is configured.
+pub fn rewrite_github_release_url(raw_url: &str) -> String {
+    jeikcode_config::endpoints::rewrite_github_release_url(raw_url)
 }
 
 /// User-Agent for the update HTTP client. Lowercase `jeikcode/<version>` is
@@ -269,19 +246,30 @@ pub struct DesktopUpdaterManifest {
 }
 
 /// Resolve primary URL + official GitHub fallback when the URL targets the
-/// hosted `jeikcode.top` mirror, so users seamlessly fall back to GitHub if
-/// the mirror is unreachable or has not yet synced a brand-new asset.
+/// hosted `jeikcode.top` mirror or wraps an upstream `github.com/jeikl/JeikCode/releases/`
+/// path via a proxy/mirror, so users prefer their configured mirror and
+/// seamlessly fall back to GitHub if the mirror is unreachable or lags.
 pub fn resolve_candidate_urls(primary_url: &str) -> Vec<String> {
     const HOSTED_MIRROR_PREFIX: &str = "https://jeikcode.top/releases/";
     const GITHUB_RELEASES_PREFIX: &str = "https://github.com/jeikl/JeikCode/releases/";
     if let Some(rest) = primary_url.strip_prefix(HOSTED_MIRROR_PREFIX) {
-        vec![
+        return vec![
             primary_url.to_string(),
             format!("{GITHUB_RELEASES_PREFIX}{rest}"),
-        ]
-    } else {
-        vec![primary_url.to_string()]
+        ];
     }
+    if !primary_url.starts_with("http://127.0.0.1") && !primary_url.starts_with("http://localhost")
+    {
+        if let Some(idx) = primary_url.find(GITHUB_RELEASES_PREFIX) {
+            if idx > 0 {
+                let upstream = primary_url[idx..].to_string();
+                if upstream != primary_url {
+                    return vec![primary_url.to_string(), upstream];
+                }
+            }
+        }
+    }
+    vec![primary_url.to_string()]
 }
 
 /// Build an asset download URL aligned with [`download_base()`] so desktop
@@ -514,7 +502,7 @@ pub fn ensure_writable(exe: &Path) -> Result<()> {
 /// fast at startup); here the user explicitly asked for an upgrade, so
 /// waiting 30s for a slow mirror is acceptable.
 pub async fn fetch_manifest() -> Result<Manifest> {
-    fetch_manifest_from_url(manifest_url()).await
+    fetch_manifest_from_url(&manifest_url()).await
 }
 
 /// Release channel for in-place upgrades. `Stable` is GitHub `releases/latest`
@@ -940,9 +928,23 @@ pub async fn fetch_manifest_for_tag(version: &str) -> Result<Manifest> {
     fetch_manifest_from_url(&url).await
 }
 
-/// Latest `latest.json` for the chosen channel. Stable uses GitHub
-/// `releases/latest`; beta picks the highest prerelease tag and loads that
-/// tag's `latest.json` (prereleases are never `/releases/latest`).
+fn has_explicit_manifest_override() -> bool {
+    if std::env::var(jeikcode_config::endpoints::UPDATE_MANIFEST_URL_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    jeikcode_config::config::Config::load(&jeikcode_config::config::Config::default_path())
+        .ok()
+        .and_then(|c| c.update_manifest_url)
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+/// Latest `latest.json` for the chosen channel. Stable prefers resolving the
+/// latest release tag from the official releases API (`jeikcode.top/api/releases`)
+/// and downloading that tag's `latest.json` from the active mirror/download base,
+/// falling back to `fetch_manifest()`. Beta picks the highest prerelease tag.
 pub async fn fetch_manifest_for_channel(channel: UpdateChannel) -> Result<Manifest> {
     if updates_disabled() {
         bail!("updates are disabled");
@@ -951,7 +953,23 @@ pub async fn fetch_manifest_for_channel(channel: UpdateChannel) -> Result<Manife
         bail!("cannot fetch update manifest in offline mode");
     }
     match channel {
-        UpdateChannel::Stable => fetch_manifest().await,
+        UpdateChannel::Stable => {
+            if !has_explicit_manifest_override() {
+                if let Ok(tags) = get_releases(ReleaseQuery {
+                    include_notes: false,
+                })
+                .await
+                {
+                    let matched = filter_channel_releases(&tags, UpdateChannel::Stable);
+                    if let Some(tag) = matched.first().map(|r| r.tag_name.clone()) {
+                        if let Ok(manifest) = fetch_manifest_for_tag(&tag).await {
+                            return Ok(manifest);
+                        }
+                    }
+                }
+            }
+            fetch_manifest().await
+        }
         UpdateChannel::Beta => {
             let tags = get_releases(ReleaseQuery {
                 include_notes: false,
@@ -2713,6 +2731,24 @@ async fn download_and_verify(
     // These two checks are sufficient; an early Content-Length gate
     // causes false-negative aborts (see issue #380).
 
+    // Declared BEFORE `file` so on future cancellation or error return `file`
+    // closes its handle first and `Drop` removes the incomplete artifact.
+    struct PartialFileGuard<'a> {
+        path: &'a Path,
+        keep: bool,
+    }
+    impl Drop for PartialFileGuard<'_> {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
+    }
+
+    let mut partial_guard = PartialFileGuard {
+        path: dest,
+        keep: false,
+    };
     let mut file = tokio::fs::File::create(dest)
         .await
         .with_context(|| format!("creating {}", dest.display()))?;
@@ -2741,7 +2777,6 @@ async fn download_and_verify(
     drop(file);
 
     if expected_size > 0 && written != expected_size {
-        let _ = std::fs::remove_file(dest);
         return Err(UpgradeFailure::new(
             UpgradeFailureKind::ChecksumMismatch,
             anyhow!(
@@ -2758,7 +2793,6 @@ async fn download_and_verify(
         || expected_sha256.eq_ignore_ascii_case("skip")
         || expected_sha256.eq_ignore_ascii_case("none");
     if !skip_hash && !got.eq_ignore_ascii_case(expected_sha256) {
-        let _ = std::fs::remove_file(dest);
         return Err(UpgradeFailure::new(
             UpgradeFailureKind::ChecksumMismatch,
             anyhow!(
@@ -2769,6 +2803,7 @@ async fn download_and_verify(
         ));
     }
 
+    partial_guard.keep = true;
     Ok(())
 }
 
@@ -3345,6 +3380,13 @@ pub fn clear_pending_pointer() {
     let _ = std::fs::remove_file(pending_json_path());
 }
 
+/// Force-clean all staged desktop installers, CLI binaries, and `pending.json`
+/// left behind when a user cancels an active or stalled update.
+pub fn cleanup_staged_downloads() {
+    let _ = std::fs::remove_dir_all(staged_desktop_dir());
+    let _ = std::fs::remove_dir_all(staged_dir());
+}
+
 /// Quiet variant of `check_latest` used by the hourly background poll.
 /// Returns the remote `(version, manifest)` only when strictly newer than
 /// `current_version`. Separate from `version_check::check_latest` because
@@ -3739,8 +3781,23 @@ mod tests {
             ]
         );
         assert_eq!(
+            resolve_candidate_urls(
+                "https://v4.gh-proxy.org/https://github.com/jeikl/JeikCode/releases/download/v7.6.0/latest.json"
+            ),
+            vec![
+                "https://v4.gh-proxy.org/https://github.com/jeikl/JeikCode/releases/download/v7.6.0/latest.json"
+                    .to_string(),
+                "https://github.com/jeikl/JeikCode/releases/download/v7.6.0/latest.json"
+                    .to_string(),
+            ]
+        );
+        assert_eq!(
             resolve_candidate_urls("https://custom.example.com/latest.json"),
             vec!["https://custom.example.com/latest.json".to_string()]
+        );
+        assert_eq!(
+            resolve_candidate_urls("http://127.0.0.1:8080/https://github.com/jeikl/JeikCode/releases/download/v1.0.0/bin"),
+            vec!["http://127.0.0.1:8080/https://github.com/jeikl/JeikCode/releases/download/v1.0.0/bin".to_string()]
         );
     }
 

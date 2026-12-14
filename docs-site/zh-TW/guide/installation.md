@@ -11,6 +11,8 @@ JeikCode 基於同一套 Rust 核心，提供兩種交付形態：
 
 ### 1. 原生 GitHub 安裝腳本
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt（Terminal / Shell）**
 
 ```bash
@@ -44,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt（Terminal / Shell）**
 
 ```bash
-# 使用 GitHub 代理前綴（例如 ghfast.top）
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# 使用 GitHub 代理前綴（例如 v4.gh-proxy.org）
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # 或使用自訂 Releases 根鏡像
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows（PowerShell）**
 
 ```powershell
-# 使用 GitHub 代理前綴（例如 ghfast.top）
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# 使用 GitHub 代理前綴（例如 v4.gh-proxy.org）
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # 或使用自訂 Releases 根鏡像
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikCode/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### 中國大陸推薦鏡像
+
+<InstallMirrorPresets>
+
+| 鏡像網址 | 說明 |
+|---|---|
+| `https://v4.gh-proxy.org` | 首選 |
+| `https://gh-proxy.org` | 備用鏡像 |
+| `https://v6.gh-proxy.org` | 備用鏡像 |
+| `https://g.blfrp.cn` | 備用鏡像 |
+
+</InstallMirrorPresets>
 
 ## 手動安裝桌面端
 

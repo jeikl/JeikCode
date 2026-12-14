@@ -11,6 +11,8 @@ JeikCode는 동일한 Rust 코어를 기반으로 두 가지 제품 형태를 �
 
 ### 1. 기본 GitHub 설치 스크립트
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
@@ -44,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# GitHub 프록시 접두사 사용 (예: ghfast.top)
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# GitHub 프록시 접두사 사용 (예: v4.gh-proxy.org)
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # 또는 자체 Releases 루트 미러 사용
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# GitHub 프록시 접두사 사용 (예: ghfast.top)
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# GitHub 프록시 접두사 사용 (예: v4.gh-proxy.org)
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # 또는 자체 Releases 루트 미러 사용
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### 중국 본토 권장 미러
+
+<InstallMirrorPresets>
+
+| 미러 URL | 설명 |
+|---|---|
+| `https://v4.gh-proxy.org` | 기본 추천 |
+| `https://gh-proxy.org` | 보조 미러 |
+| `https://v6.gh-proxy.org` | 보조 미러 |
+| `https://g.blfrp.cn` | 보조 미러 |
+
+</InstallMirrorPresets>
 
 ## 데스크톱 수동 설치
 

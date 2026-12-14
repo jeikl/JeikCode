@@ -11,6 +11,8 @@ Le script d’installation détecte automatiquement votre système et architectu
 
 ### 1. Script natif GitHub
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
@@ -44,8 +46,8 @@ Une seule variable `JEIKCODE_MIRROR` gère les préfixes proxy GitHub, les modè
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# Avec un préfixe proxy GitHub (ex. ghfast.top)
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# Avec un préfixe proxy GitHub (ex. v4.gh-proxy.org)
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # Ou avec votre propre miroir Releases
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# Avec un préfixe proxy GitHub (ex. ghfast.top)
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Avec un préfixe proxy GitHub (ex. v4.gh-proxy.org)
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # Ou avec votre propre miroir Releases
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### Miroirs recommandés pour la Chine continentale
+
+<InstallMirrorPresets>
+
+| Adresse du miroir | Rôle |
+|---|---|
+| `https://v4.gh-proxy.org` | Préféré |
+| `https://gh-proxy.org` | Miroir |
+| `https://v6.gh-proxy.org` | Miroir |
+| `https://g.blfrp.cn` | Miroir |
+
+</InstallMirrorPresets>
 
 ## Installation manuelle du Bureau
 

@@ -11,6 +11,8 @@ El instalador en una línea detecta automáticamente tu sistema operativo y arqu
 
 ### 1. Script nativo de GitHub
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
@@ -44,8 +46,8 @@ Solo necesitas `JEIKCODE_MIRROR` (admite prefijo de proxy GitHub, plantilla `{ur
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# Con prefijo de proxy de GitHub (p. ej. ghfast.top)
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# Con prefijo de proxy de GitHub (p. ej. v4.gh-proxy.org)
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # O con tu propio espejo de Releases
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# Con prefijo de proxy de GitHub (p. ej. ghfast.top)
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Con prefijo de proxy de GitHub (p. ej. v4.gh-proxy.org)
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # O con tu propio espejo de Releases
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### Espejos recomendados para China continental
+
+<InstallMirrorPresets>
+
+| URL del espejo | Función |
+|---|---|
+| `https://v4.gh-proxy.org` | Preferido |
+| `https://gh-proxy.org` | Espejo alternativo |
+| `https://v6.gh-proxy.org` | Espejo alternativo |
+| `https://g.blfrp.cn` | Espejo alternativo |
+
+</InstallMirrorPresets>
 
 ## Instalación manual de escritorio
 

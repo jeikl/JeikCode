@@ -11,6 +11,13 @@ Abre el panel de actualizaciones en la parte superior derecha, elige **Estable**
 
 Cuando finaliza la actualización, la página se recarga. Un teléfono, otro ordenador o cualquier otro navegador conectado al mismo servicio se actualiza y revierte de la misma manera.
 
+### Fuente de descarga, persistencia de espejo y detención
+
+- **Selección de fuente y prueba de latencia**: cambia entre **Global** y **China continental** directamente en el diálogo de actualización para medir la latencia de los espejos integrados (`https://v4.gh-proxy.org` preferido, `https://gh-proxy.org`, `https://v6.gh-proxy.org`, `https://g.blfrp.cn`) o añadir un espejo personalizado.
+- **Metadatos frente a descargas**: la comprobación de versiones y las notas de lanzamiento siguen consultando `https://jeikcode.top/api/releases`, mientras que los manifiestos y paquetes priorizan el espejo elegido con respaldo automático a GitHub.
+- **Detener actualización**: si una descarga se bloquea en 0% o va lenta, pulsa **Detener actualización** para abortar la transferencia de inmediato, limpiar archivos temporales incompletos y volver a habilitar la selección de fuente.
+- **Persistencia automática al instalar**: instalar con `-Mirror`, `--mirror` o `JEIKCODE_MIRROR` guarda automáticamente `update_region`, `update_mirror` y `update_custom_mirrors` al inicio de `~/.jeikcode/config.toml`, compartidos entre WebUI, escritorio, TUI (`/update`) y CLI (`up`, `down`, `update`).
+
 ## Línea de comandos
 
 Ejecuta estos comandos en un servidor headless. No se requiere ventana de escritorio. Añade `-y` para aplicar cambios de configuración sin confirmación interactiva.

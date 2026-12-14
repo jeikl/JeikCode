@@ -1,15 +1,28 @@
 import DOMPurify from 'dompurify';
 import { useState, useEffect, useRef } from 'preact/hooks';
 import {
+  cancelUpdate,
   checkUpdate,
   executeUpdate,
   fetchReleaseNotes,
+  getUpdateSourceConfig,
   getUpdateStatus,
   installPreparedDesktopUpdate,
+  probeUpdateMirrors,
+  saveUpdateSourceConfig,
   UpdateCheckResponse,
   UpdateStatus,
   UpdateVersionEntry,
 } from '../api';
+import {
+  BUILTIN_UPDATE_MIRRORS,
+  DEFAULT_CHINA_MIRROR,
+  loadFallbackUpdateSource,
+  mergeMirrorList,
+  normalizeUpdateMirrorUrl,
+  type UpdateMirrorProbe,
+  type UpdateRegion,
+} from '../lib/updateMirrors';
 import { upgradeErrorText } from '../i18n';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { shouldReloadUpgradedPage } from '../lib/upgradeReload';
@@ -136,14 +149,26 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
   const [pollBackendStatus, setPollBackendStatus] = useState(false);
   const [installingDesktop, setInstallingDesktop] = useState(false);
 
+  const initialSource = loadFallbackUpdateSource();
+  const [sourceRegion, setSourceRegion] = useState<UpdateRegion>(initialSource.region);
+  const [selectedMirror, setSelectedMirror] = useState<string>(initialSource.mirror || DEFAULT_CHINA_MIRROR);
+  const [customMirrors, setCustomMirrors] = useState<string[]>(initialSource.custom_mirrors);
+  const [mirrorDropdownOpen, setMirrorDropdownOpen] = useState<boolean>(false);
+  const [mirrorProbes, setMirrorProbes] = useState<Record<string, UpdateMirrorProbe>>({});
+  const [customMirrorInput, setCustomMirrorInput] = useState('');
+  const [customMirrorError, setCustomMirrorError] = useState<string | null>(null);
+  const [stoppingUpdate, setStoppingUpdate] = useState(false);
+
   const isMounted = useRef(true);
   const reloadStarted = useRef(false);
   const sawInstallProgress = useRef(false);
+  const updateRunEpochRef = useRef(0);
   const targetVersionRef = useRef('');
   const currentVersionRef = useRef('');
   const initialInstanceIdRef = useRef('');
   const reloadAfterRestartRef = useRef<() => void>(() => {});
   const tauriUnlistenRef = useRef<(() => void) | null>(null);
+  const mirrorProbeSeqRef = useRef(0);
   const activeExecModeRef = useRef<UpdateExecutionMode>('binary');
   const activePathBEngineRef = useRef<PathBEngine>('none');
   activeExecModeRef.current = activeExecMode ?? 'binary';
@@ -159,6 +184,7 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     if (!isBusyUpdating) onClose();
   });
   const notesBackdropDismiss = useBackdropDismiss(() => setNotesOpen(false));
+  const mirrorBackdropDismiss = useBackdropDismiss(() => setMirrorDropdownOpen(false));
 
   useEffect(() => {
     isMounted.current = true;
@@ -202,21 +228,167 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     doCheckUpdate(newChannel);
   };
 
-  // 弹窗打开时立即无条件执行一次最新版本探测，彻底消除历史缓存滞后，确保拉取到绝对最新的跨版本数据
+  // 弹窗打开时同步已持久化的更新源偏好，并立即探测一次最新版本
   useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const cfg = await getUpdateSourceConfig();
+      if (cancelled || !isMounted.current) return;
+      setSourceRegion(cfg.region);
+      setSelectedMirror(cfg.mirror || DEFAULT_CHINA_MIRROR);
+      setCustomMirrors(cfg.custom_mirrors || []);
+      if (cfg.region === 'china') {
+        const list = mergeMirrorList(cfg.custom_mirrors || []).map((m) => m.url);
+        void runMirrorProbes(list);
+      }
+    })();
     doCheckUpdate(channel);
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  const mirrorOptions = mergeMirrorList(customMirrors);
+  const activeMirrorItem =
+    mirrorOptions.find((m) => m.url === selectedMirror) || BUILTIN_UPDATE_MIRRORS[0];
+
+  const runMirrorProbes = async (urls?: string[]) => {
+    const targets = urls && urls.length > 0 ? urls : mirrorOptions.map((m) => m.url);
+    const seq = ++mirrorProbeSeqRef.current;
+    setMirrorProbes((prev) => {
+      const next = { ...prev };
+      for (const u of targets) {
+        next[u] = { url: u, status: 'testing' };
+      }
+      return next;
+    });
+    const results = await probeUpdateMirrors(targets);
+    if (!isMounted.current || (targets.length > 1 && seq !== mirrorProbeSeqRef.current)) {
+      return;
+    }
+    setMirrorProbes((prev) => {
+      const next = { ...prev };
+      for (const r of results) {
+        next[r.url] = r.ok && typeof r.latency_ms === 'number'
+          ? { url: r.url, status: 'ok', ms: r.latency_ms }
+          : { url: r.url, status: 'timeout' };
+      }
+      return next;
+    });
+  };
+
+  const persistUpdateSource = async (next: {
+    region: UpdateRegion;
+    mirror: string;
+    custom_mirrors: string[];
+  }) => {
+    await saveUpdateSourceConfig(next);
+  };
+
+  const handleSelectRegion = (nextRegion: UpdateRegion) => {
+    setSourceRegion(nextRegion);
+    setCustomMirrorError(null);
+    if (nextRegion === 'china') {
+      const nextMirror = mirrorOptions.some((m) => m.url === selectedMirror)
+        ? selectedMirror
+        : DEFAULT_CHINA_MIRROR;
+      setSelectedMirror(nextMirror);
+      setMirrorDropdownOpen(true);
+      void persistUpdateSource({
+        region: 'china',
+        mirror: nextMirror,
+        custom_mirrors: customMirrors,
+      });
+      void runMirrorProbes();
+      return;
+    }
+    setMirrorDropdownOpen(false);
+    void persistUpdateSource({
+      region: 'global',
+      mirror: selectedMirror,
+      custom_mirrors: customMirrors,
+    });
+  };
+
+  const handleSelectMirror = (mirrorUrl: string, opts?: { closeAfter?: boolean }) => {
+    setSourceRegion('china');
+    setSelectedMirror(mirrorUrl);
+    setCustomMirrorError(null);
+    void persistUpdateSource({
+      region: 'china',
+      mirror: mirrorUrl,
+      custom_mirrors: customMirrors,
+    });
+    void runMirrorProbes([mirrorUrl]);
+    if (opts?.closeAfter) {
+      setMirrorDropdownOpen(false);
+    }
+  };
+
+  const handleRemoveCustomMirror = (mirrorUrl: string) => {
+    const nextCustom = customMirrors.filter((u) => u !== mirrorUrl);
+    const nextMirror = selectedMirror === mirrorUrl ? DEFAULT_CHINA_MIRROR : selectedMirror;
+    setCustomMirrors(nextCustom);
+    setSelectedMirror(nextMirror);
+    void persistUpdateSource({
+      region: sourceRegion,
+      mirror: nextMirror,
+      custom_mirrors: nextCustom,
+    });
+  };
+
+  const handleAddCustomMirror = () => {
+    const normalized = normalizeUpdateMirrorUrl(customMirrorInput);
+    if (!normalized) {
+      setCustomMirrorError(t('update.mirrorErrInvalid'));
+      return;
+    }
+    const existing = mirrorOptions.find((m) => m.url.toLowerCase() === normalized.toLowerCase());
+    if (existing) {
+      setCustomMirrorInput('');
+      setCustomMirrorError(t('update.mirrorErrDuplicate'));
+      handleSelectMirror(existing.url);
+      window.setTimeout(() => {
+        if (isMounted.current) setCustomMirrorError(null);
+      }, 2400);
+      return;
+    }
+    const nextCustom = [...customMirrors, normalized];
+    setCustomMirrorInput('');
+    setCustomMirrorError(null);
+    setCustomMirrors(nextCustom);
+    setSourceRegion('china');
+    setSelectedMirror(normalized);
+    setMirrorDropdownOpen(true);
+    void persistUpdateSource({
+      region: 'china',
+      mirror: normalized,
+      custom_mirrors: nextCustom,
+    });
+    void runMirrorProbes([normalized]);
+  };
+
+  const formatProbeDisplay = (url: string) => {
+    const p = mirrorProbes[url];
+    if (!p || p.status === 'idle') return { text: '--', tone: 'muted', testing: false };
+    if (p.status === 'testing') return { text: t('update.mirrorTesting'), tone: 'muted', testing: true };
+    if (p.status === 'timeout') return { text: t('update.mirrorTimeout'), tone: 'error', testing: false };
+    const ms = p.ms ?? 0;
+    const tone = ms <= 250 ? 'good' : ms <= 900 ? 'warn' : 'error';
+    return { text: `${ms} ms`, tone, testing: false };
+  };
 
   // 轮询后端更新进度（用于路径 A 二进制热更，以及路径 B 后端辅助下载桌面安装包阶段）。
   useEffect(() => {
     if (!pollBackendStatus) return;
+    const pollEpoch = updateRunEpochRef.current;
     let stopped = false;
     let misses = 0;
     const timer = window.setInterval(async () => {
-      if (stopped || reloadStarted.current) return;
+      if (stopped || reloadStarted.current || updateRunEpochRef.current !== pollEpoch) return;
       try {
         const s = await getUpdateStatus();
-        if (!isMounted.current || stopped) return;
+        if (!isMounted.current || stopped || updateRunEpochRef.current !== pollEpoch) return;
         misses = 0;
         setStatus(s);
         if (s.status === 'error') {
@@ -369,6 +541,29 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     })();
   };
 
+  const handleStopUpdate = async () => {
+    if (stoppingUpdate) return;
+    updateRunEpochRef.current += 1;
+    setStoppingUpdate(true);
+    setPollBackendStatus(false);
+    reloadStarted.current = false;
+    sawInstallProgress.current = false;
+    tauriUnlistenRef.current?.();
+    tauriUnlistenRef.current = null;
+    try {
+      await cancelUpdate();
+    } catch {
+      // Even if the daemon already reset or is unreachable, restore idle UI locally.
+    } finally {
+      if (isMounted.current) {
+        setStoppingUpdate(false);
+        setInstallingDesktop(false);
+        setUpdating(false);
+        setStatus(null);
+      }
+    }
+  };
+
   const handleStartUpdate = async () => {
     if (isChecking || !targetVersion || plan.remoteReadonlyBlocked) return;
     if (effectiveMode === 'desktop' && plan.pathBEngine === 'manual') {
@@ -378,8 +573,10 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
       return;
     }
 
+    const runEpoch = ++updateRunEpochRef.current;
     reloadStarted.current = false;
     sawInstallProgress.current = false;
+    setStoppingUpdate(false);
     setInstallingDesktop(false);
     setActiveExecMode(effectiveMode);
     setActivePathBEngine(plan.pathBEngine);
@@ -407,7 +604,7 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
           const unlisten = await tauri.event.listen(
             'jeikcode:desktop:update_progress',
             (ev: { payload?: Partial<UpdateStatus> }) => {
-              if (!isMounted.current || !ev?.payload) return;
+              if (!isMounted.current || updateRunEpochRef.current !== runEpoch || !ev?.payload) return;
               const p = ev.payload;
               setStatus({
                 status: (p.status as UpdateStatus['status']) || 'downloading',
@@ -418,7 +615,7 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
               });
             },
           );
-          if (!isMounted.current) {
+          if (!isMounted.current || updateRunEpochRef.current !== runEpoch) {
             unlisten?.();
             return;
           }
@@ -428,7 +625,7 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
           endpoint,
           proxy: plan.desktopHost?.proxy_url ?? null,
         });
-        if (isMounted.current) {
+        if (isMounted.current && updateRunEpochRef.current === runEpoch) {
           setStatus((prev) => ({
             status: 'ready',
             progress: 100,
@@ -437,7 +634,7 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
           }));
         }
       } catch (err: any) {
-        if (isMounted.current) {
+        if (isMounted.current && updateRunEpochRef.current === runEpoch) {
           setStatus({
             status: 'error',
             progress: 0,
@@ -476,6 +673,8 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
       }
     }
 
+    if (!isMounted.current || updateRunEpochRef.current !== runEpoch) return;
+
     try {
       setPollBackendStatus(true);
       await executeUpdate({
@@ -492,14 +691,16 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
         mode: effectiveMode === 'desktop' ? 'desktop_installer' : 'binary',
       });
     } catch (err: any) {
-      setPollBackendStatus(false);
-      setStatus({
-        status: 'error',
-        progress: 0,
-        bytes: 0,
-        total: 0,
-        error: err?.message || t('update.startFailed'),
-      });
+      if (isMounted.current && updateRunEpochRef.current === runEpoch) {
+        setPollBackendStatus(false);
+        setStatus({
+          status: 'error',
+          progress: 0,
+          bytes: 0,
+          total: 0,
+          error: err?.message || t('update.startFailed'),
+        });
+      }
     }
   };
 
@@ -550,6 +751,18 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [notesOpen]);
+
+  useEffect(() => {
+    if (!mirrorDropdownOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setMirrorDropdownOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mirrorDropdownOpen]);
 
   useEffect(() => {
     setNotesCopied('idle');
@@ -665,6 +878,62 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
             <p class={`update-channel-desc ${channel === 'beta' ? 'beta' : ''}`}>
               {channel === 'beta' ? t('update.channelBetaDesc') : t('update.channelStableDesc')}
             </p>
+          </div>
+
+          {/* 下载源区域选择（全球 | 中国大陆，镜像列表在上层独立弹窗中选择） */}
+          <div class="update-channel-section update-source-section">
+            <div class="update-channel-header">
+              <span class="update-channel-label">{t('update.sourceLabel')}:</span>
+              <div class="update-channel-toggle-group">
+                <button
+                  type="button"
+                  class={`update-channel-btn ${sourceRegion === 'global' ? 'active' : ''}`}
+                  onClick={() => handleSelectRegion('global')}
+                  disabled={updating}
+                >
+                  {t('update.sourceGlobal')}
+                </button>
+                <button
+                  type="button"
+                  class={`update-channel-btn ${sourceRegion === 'china' ? 'active' : ''}`}
+                  onClick={() => handleSelectRegion('china')}
+                  disabled={updating}
+                >
+                  {t('update.sourceChina')}
+                </button>
+              </div>
+            </div>
+
+            {sourceRegion === 'china' && (
+              <button
+                type="button"
+                class="update-mirror-trigger"
+                aria-expanded={mirrorDropdownOpen}
+                disabled={updating}
+                onClick={() => {
+                  setMirrorDropdownOpen(true);
+                  void runMirrorProbes();
+                }}
+              >
+                <span class="update-mirror-trigger-left">
+                  <span class="update-mirror-dot" />
+                  <span class="update-mirror-trigger-url">{activeMirrorItem.url}</span>
+                  {activeMirrorItem.preferred && (
+                    <span class="update-mirror-badge preferred">{t('update.mirrorPreferred')}</span>
+                  )}
+                  {!activeMirrorItem.preferred && activeMirrorItem.custom && (
+                    <span class="update-mirror-badge custom">{t('update.mirrorCustomBadge')}</span>
+                  )}
+                </span>
+                <span class="update-mirror-trigger-right">
+                  <span class={`update-mirror-latency ${formatProbeDisplay(activeMirrorItem.url).tone}`}>
+                    {formatProbeDisplay(activeMirrorItem.url).testing && <span class="update-mirror-spin" />}
+                    {formatProbeDisplay(activeMirrorItem.url).text}
+                  </span>
+                  <span class={`update-mirror-chevron ${mirrorDropdownOpen ? 'open' : ''}`}>▾</span>
+                </span>
+              </button>
+            )}
           </div>
 
           {/* 版本对比卡片 */}
@@ -946,21 +1215,159 @@ export function UpdateDialog({ info: initialInfo, onClose, onUpdateInfoChange }:
             >
               {t('update.btnDone')}
             </button>
-          ) : (
+          ) : sawInstallProgress.current ? (
             <button
               type="button"
-              class={sawInstallProgress.current ? 'btn btn-primary' : 'btn btn-secondary'}
-              disabled={!sawInstallProgress.current}
+              class="btn btn-primary"
               onClick={() => reloadAfterRestartRef.current()}
               title={isDesktopProgress ? undefined : t('update.reloadNowTitle')}
             >
-              {sawInstallProgress.current ? t('update.reloadNow') : (isDesktopProgress ? t('update.preparing') : t('update.installing'))}
+              {t('update.reloadNow')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              class="btn btn-danger-outline update-stop-btn"
+              disabled={stoppingUpdate}
+              onClick={handleStopUpdate}
+            >
+              {t('update.btnStop')}
             </button>
           )}
           </div>
         </div>
       </div>
     </div>
+    {mirrorDropdownOpen && sourceRegion === 'china' && (
+      <div
+        class="release-notes-overlay update-mirror-overlay"
+        {...mirrorBackdropDismiss}
+      >
+        <div
+          class="release-notes-card update-mirror-card"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="mirror-picker-title"
+        >
+          <div class="release-notes-accent" />
+          <div class="release-notes-header update-mirror-card-header">
+            <div class="release-notes-heading">
+              <span class="release-notes-kicker">{t('update.sourceLabel')} · {t('update.sourceChina')}</span>
+              <h3 id="mirror-picker-title">{t('update.mirrorDropdownTitle')}</h3>
+            </div>
+            <div class="release-notes-header-actions">
+              <button
+                type="button"
+                class="release-notes-copy"
+                disabled={updating}
+                onClick={() => void runMirrorProbes()}
+              >
+                ↻ {t('update.mirrorRetest')}
+              </button>
+              <button
+                type="button"
+                class="ghost-btn modal-close"
+                onClick={() => setMirrorDropdownOpen(false)}
+                aria-label={t('update.btnClose')}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
+          <div class="update-mirror-card-body">
+            <div class="update-mirror-list">
+              {mirrorOptions.map((item) => {
+                const probe = formatProbeDisplay(item.url);
+                const isSelected = item.url === activeMirrorItem.url;
+                return (
+                  <div
+                    key={item.url}
+                    class={`update-mirror-item ${isSelected ? 'active' : ''}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => handleSelectMirror(item.url, { closeAfter: true })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSelectMirror(item.url, { closeAfter: true });
+                      }
+                    }}
+                  >
+                    <span class="update-mirror-item-left">
+                      <span class={`update-mirror-check ${isSelected ? 'visible' : ''}`}>✓</span>
+                      <span class="update-mirror-item-url">{item.url}</span>
+                      {item.preferred && (
+                        <span class="update-mirror-badge preferred">{t('update.mirrorPreferred')}</span>
+                      )}
+                      {!item.preferred && item.custom && (
+                        <span class="update-mirror-badge custom">{t('update.mirrorCustomBadge')}</span>
+                      )}
+                    </span>
+                    <span class="update-mirror-item-right">
+                      <span class={`update-mirror-latency ${probe.tone}`}>
+                        {probe.testing && <span class="update-mirror-spin" />}
+                        {probe.text}
+                      </span>
+                      {item.custom && (
+                        <button
+                          type="button"
+                          class="update-mirror-remove-btn"
+                          title={t('update.mirrorRemoveAria')}
+                          aria-label={t('update.mirrorRemoveAria')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemoveCustomMirror(item.url);
+                          }}
+                        >
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                            <polyline points="3 6 5 6 21 6" />
+                            <path d="M19 6l-1 14H6L5 6" />
+                            <path d="M10 11v6" />
+                            <path d="M14 11v6" />
+                            <path d="M9 6V4h6v2" />
+                          </svg>
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div class="update-mirror-custom-row">
+              <input
+                type="text"
+                class="update-mirror-custom-input"
+                value={customMirrorInput}
+                placeholder={t('update.mirrorCustomPlaceholder')}
+                disabled={updating}
+                onInput={(e) => setCustomMirrorInput((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddCustomMirror();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                class="update-mirror-custom-confirm"
+                title={t('update.mirrorConfirmAria')}
+                aria-label={t('update.mirrorConfirmAria')}
+                disabled={updating}
+                onClick={handleAddCustomMirror}
+              >
+                ✓
+              </button>
+            </div>
+            {customMirrorError && (
+              <p class="update-mirror-custom-error">{customMirrorError}</p>
+            )}
+          </div>
+        </div>
+      </div>
+    )}
     {notesOpen && (
       <div
         class="release-notes-overlay"

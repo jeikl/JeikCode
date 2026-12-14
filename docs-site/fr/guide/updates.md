@@ -11,6 +11,13 @@ Ouvrez le panneau de mise à jour en haut à droite, choisissez **Stable** ou **
 
 Une fois la mise à jour terminée, la page se recharge. Un téléphone, un autre ordinateur ou tout autre navigateur connecté au même service se met à jour et revient en arrière de la même manière.
 
+### Source de téléchargement, persistance du miroir et arrêt
+
+- **Choix de la source et test de latence** : basculez entre **Global** et **Chine continentale** directement dans la fenêtre de mise à jour pour tester les miroirs intégrés (`https://v4.gh-proxy.org` préféré, `https://gh-proxy.org`, `https://v6.gh-proxy.org`, `https://g.blfrp.cn`) ou ajouter un miroir personnalisé.
+- **Métadonnées vs téléchargements** : la vérification des versions et les notes de version continuent d'utiliser `https://jeikcode.top/api/releases`, tandis que les manifestes et installateurs passent en priorité par le miroir sélectionné avec repli automatique sur GitHub.
+- **Arrêter la mise à jour** : si un téléchargement reste bloqué à 0 % ou ralentit, cliquez sur **Arrêter la mise à jour** pour interrompre immédiatement le transfert, nettoyer les fichiers temporaires incomplets et réactiver la sélection de source.
+- **Persistance automatique à l'installation** : une installation via `-Mirror`, `--mirror` ou `JEIKCODE_MIRROR` enregistre automatiquement `update_region`, `update_mirror` et `update_custom_mirrors` en tête de `~/.jeikcode/config.toml`, partagés entre WebUI, Desktop, TUI (`/update`) et CLI (`up`, `down`, `update`).
+
 ## Ligne de commande
 
 Exécutez ces commandes sur un serveur headless. Aucune fenêtre Desktop n'est requise. Ajoutez `-y` pour appliquer les modifications de configuration sans invite interactive.
