@@ -2224,12 +2224,8 @@ impl SessionManager {
         self.write_display_meta_bytes(id, &bytes)
     }
 
-    /// Read a complete display log. `None` means it is absent or incomplete; the
-    /// caller must fall back to the snapshot projection (and may backfill).
-    pub fn read_display(
-        &self,
-        id: &str,
-    ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayRecord>)>> {
+    /// 读取并校验已完整落盘的展示元信息；未完成或版本不兼容时返回 `None`。
+    pub fn read_complete_display_meta(&self, id: &str) -> SessionResult<Option<DisplayMeta>> {
         let meta_path = self.display_meta_path(id)?;
         let Some(meta) = read_display_meta_file(&meta_path)? else {
             return Ok(None);
@@ -2240,17 +2236,22 @@ impl SessionManager {
         if !meta.complete || !matches!(meta.v, 2 | 3 | 4 | DISPLAY_VERSION) {
             return Ok(None);
         }
-        let path = self.display_path(id)?;
-        let bytes =
-            match self.read_bytes_bounded(&path, "display transcript", MAX_DISPLAY_READ_BYTES) {
-                Ok(bytes) => bytes,
-                Err(SessionStoreError::NotFound { .. }) => return Ok(None),
-                Err(error) => return Err(error),
-            };
+        Ok(Some(meta))
+    }
+
+    /// 从原始 `.display.jsonl` 字节切片解析展示记录，并校验版本、`seq` 单调性与末尾残行容错。
+    pub fn parse_display_records_bytes(
+        meta: &DisplayMeta,
+        bytes: &[u8],
+    ) -> SessionResult<Option<Vec<DisplayRecord>>> {
+        if !meta.complete || !matches!(meta.v, 2 | 3 | 4 | DISPLAY_VERSION) {
+            return Ok(None);
+        }
         let mut records = Vec::new();
         let mut last_seq = 0u64;
-        let lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
-        for (index, line) in lines.iter().enumerate() {
+        let mut lines = bytes.split(|byte| *byte == b'\n').peekable();
+        while let Some(line) = lines.next() {
+            let is_last = lines.peek().is_none();
             if line.is_empty() {
                 continue;
             }
@@ -2281,7 +2282,7 @@ impl SessionManager {
                 Ok(_) => return Ok(None),
                 // A crash can leave a partial final line. Ignore ONLY that line;
                 // corruption in the middle is explicit.
-                Err(_) if index + 1 == lines.len() => break,
+                Err(_) if is_last => break,
                 Err(error) => {
                     return Err(SessionStoreError::Corrupt {
                         kind: "display record",
@@ -2296,6 +2297,28 @@ impl SessionManager {
         if meta.v == 4 {
             records = normalize_v4_unanchored_notices(records);
         }
+        Ok(Some(records))
+    }
+
+    /// Read a complete display log. `None` means it is absent or incomplete; the
+    /// caller must fall back to the snapshot projection (and may backfill).
+    pub fn read_display(
+        &self,
+        id: &str,
+    ) -> SessionResult<Option<(DisplayMeta, Vec<DisplayRecord>)>> {
+        let Some(meta) = self.read_complete_display_meta(id)? else {
+            return Ok(None);
+        };
+        let path = self.display_path(id)?;
+        let bytes =
+            match self.read_bytes_bounded(&path, "display transcript", MAX_DISPLAY_READ_BYTES) {
+                Ok(bytes) => bytes,
+                Err(SessionStoreError::NotFound { .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+        let Some(records) = Self::parse_display_records_bytes(&meta, &bytes)? else {
+            return Ok(None);
+        };
         Ok(Some((meta, records)))
     }
 

@@ -2199,6 +2199,7 @@ dependencies = [
  "jeikcode-telemetry",
  "jeikcode-updater",
  "jsonwebtoken",
+ "memchr",
  "mime_guess",
  "pem",
  "portable-pty",

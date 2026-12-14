@@ -161,13 +161,13 @@ CREATE INDEX idx_sessions_workdir ON sessions(working_dir) WHERE deleted_at_ms I
 CREATE INDEX idx_sessions_proto ON sessions(protocol_key) WHERE protocol_key IS NOT NULL AND deleted_at_ms IS NULL;
 CREATE INDEX idx_sessions_parent ON sessions(parent_id, origin) WHERE parent_id IS NOT NULL;
 
--- 会话标题与路径全文模糊索引（支持标题/目录任意子串关键词快速搜会话）
+-- 会话标题与路径全文模糊索引（trigram 支持中英文连续 3 字符任意子串检索；< 3 字短词回落 LIKE 扫描）
 CREATE VIRTUAL TABLE sessions_fts USING fts5(
     session_id UNINDEXED,
     project_bucket UNINDEXED,
     name,
     working_dir,
-    tokenize = 'unicode61'
+    tokenize = 'trigram'
 );
 
 -- 2. 统一时间线节点表（替代 .display.jsonl + .jsonl + .ui.json + .display.idx.jsonl）
@@ -232,7 +232,7 @@ CREATE INDEX idx_parts_errors ON timeline_parts(is_error, severity, created_at_m
 CREATE INDEX idx_parts_notice ON timeline_parts(notice_kind, status, updated_at_ms DESC) WHERE notice_kind IS NOT NULL;
 CREATE INDEX idx_parts_blob ON timeline_parts(blob_sha256) WHERE blob_sha256 IS NOT NULL;
 
--- 4. 多部件独立分列 FTS5 全文检索虚拟表（支持跨会话 & 会话内按部件精确检索，直达 item_id + part_id）
+-- 4. 多部件独立分列 FTS5 全文检索虚拟表（trigram 原生支持中英文子串；超长 tool_output 按阈值截断摘要入索引，完整正文留 blobs/parts）
 CREATE VIRTUAL TABLE timeline_fts USING fts5(
     session_id UNINDEXED,
     item_id UNINDEXED,
@@ -244,9 +244,9 @@ CREATE VIRTUAL TABLE timeline_fts USING fts5(
     reasoning_text,     -- 模型思考 <think> 内容
     tool_name,          -- 工具名 (read_file / edit / bash / code_explore...)
     tool_args,          -- 工具调用参数（文件路径、命令、正则表达式等）
-    tool_output,        -- 工具返回/标准输出/报错正文
+    tool_output,        -- 工具返回/标准输出/报错摘要（超长正文截断入索引）
     notice_text,        -- 系统事件/报错/重试通知文本
-    tokenize = 'unicode61'
+    tokenize = 'trigram'
 );
 
 -- 5. 上下文快照表（替代每次 Turn 全量重写 19MB .snapshot，图片只存 sha256 引用）
@@ -432,7 +432,7 @@ CREATE VIRTUAL TABLE trace_errors_fts USING fts5(
 | **2. 按项目桶 / 可见性 / 标题 / 路径 / 协议键 / 子代理谱系查会话** | `idx_sessions_visible`、`idx_sessions_bucket_time`、`idx_sessions_updated`、`idx_sessions_created`、`idx_sessions_name`、`sessions_fts`、`idx_sessions_proto`、`idx_sessions_parent` | ① 侧栏主历史列表直扫 `idx_sessions_visible` 自动隐藏 `scheduled` 与 `subagent`；② 定时任务视图与 `/sessions` 全局分页；③ 标题/工作区模糊搜（`sessions_fts`）；④ OpenAI/Anthropic 协议键恢复；⑤ 毫秒级拉取 Fork 树与父会话级联子代理清单。 |
 | **3. 会话内尾窗贴齐回合根分页、增量续传与右栏大纲** | `idx_timeline_session_seq`、`idx_timeline_turn`、`idx_timeline_turn_root`、`idx_timeline_outline`、`idx_timeline_client_input` | ① `?tail=N` 跳过中途 `[jeikcode-steer]`，直查 `idx_timeline_turn_root` 向前定位根用户节点 `is_root_turn = 1`，保证 [turnTimer.ts](../webui/src/lib/turnTimer.ts) 与 [ElapsedBadge.tsx](../webui/src/components/chat/ElapsedBadge.tsx) 首屏耗时零跳变，同时保留全部 `steer` 在 `idx_timeline_outline` 右栏大纲；② 断线续传 `seq > ?` 替代 `.display.idx.jsonl`；③ `client_input_id` + `operation_id` 实现 Steer 幂等去重。 |
 | **4. 按 ID（消息/部件/工具/事件/模型切换）精确定位节点与反查会话** | `timeline_items.PRIMARY KEY (id)`、`timeline_parts.PRIMARY KEY (part_id)`、`idx_parts_call_id`、`idx_parts_session_event`、`idx_parts_item` | 传入任意 `item_id`、`part_id`、`call_id` 或 `event_id`，**单次 B-Tree 主键/二级索引命中**即可反查所属 `session_id`、`turn_id` 与对应 `seq` 位置；支持点击工具卡、模型热切胶囊或重试卡直接跳转精准消息与底层 Span。 |
-| **5. 按部件内容关键词（思考 / 正文 / 工具名 / 入参 / 返回输出 / 通知）定位会话与具体消息** | `timeline_fts`（6 列独立分列 FTS5 索引）+ `idx_parts_tool_name` | 支持**全局混合搜**与**精确部件限定搜**，并直接返回 `(session_id, item_id, part_id, turn_id)` + BM25 高亮片段：<br>• 搜思考链：`WHERE timeline_fts MATCH 'reasoning_text:死锁'`<br>• 搜正文：`WHERE timeline_fts MATCH 'content_text:架构'`<br>• 搜工具入参：`WHERE timeline_fts MATCH 'tool_args:Cargo.toml'`<br>• 搜工具输出：`WHERE timeline_fts MATCH 'tool_output:PermissionDenied'`<br>• 限定会话内检索：`WHERE session_id = ? AND timeline_fts MATCH '...'`<br>• 替代 `RecallTool` 全项目百 MB JSONL 扫描。 |
+| **5. 按部件内容关键词（思考 / 正文 / 工具名 / 入参 / 返回输出 / 通知）定位会话与具体消息** | `timeline_fts`（6 列独立分列 FTS5 `trigram` 索引）+ `idx_parts_tool_name` | 支持侧栏全局混合搜与精确部件限定搜（`< 3` 字短词回落 `LIKE`），直接返回 `(session_id, item_id, part_id, turn_id)` 与高亮片段；**主画布 `Ctrl+F`（[canvasSearch.ts](../webui/src/lib/canvasSearch.ts)）保持纯前端内存即时高亮**，仅在长会话 `hasOlder` 存在未加载历史时可按需用 `WHERE session_id = ? AND timeline_fts MATCH '...'` 跨页拉取定位；同时替代 `RecallTool` 全项目百 MB JSONL 扫描。 |
 | **6. 报错 / 异常日志 / 重试 / 断流 / 软着陆快速检索** | `idx_timeline_errors`、`idx_parts_errors`、`idx_parts_notice`、`idx_spans_anomalies`、`trace_errors_fts` | ① 按类型查失败：`WHERE status != 'ok' AND error_kind = 'rate_limit_429'`（部分索引体积极小）；② 报错关键词反查 `trace_errors_fts` 直达 `span_id` + `root_session_id`；③ 查历史断流续传/压缩/软着陆 `MaxRounds` 告警卡。 |
 | **7. 慢操作剖析、无损请求重放、级联评测与兜圈定位** | `idx_spans_timeline`、`idx_spans_agent`、`idx_spans_parent_call`、`idx_spans_duration`、`idx_spans_loop`、`idx_eval_session_seq`、`idx_eval_turn_round` | ① 还原主会话与子代理嵌套执行树（TTFT、思考耗时、`switch_ms`、审批等待 `approval_wait_ms`、工具耗时）；② `idx_spans_duration` 秒查 P95 慢工具；③ `idx_spans_loop` 瞬时捕获同文件同错哈希“兜圈”；④ `idx_eval_turn_round` + `eval_bundle` 毫秒级完成 `reconstruct_upstream_request` 与 `SessionEvalReport`（`kv_cache_hit_rate`、`wasted_tool_ratio`、`friction_score`、父子级联）。 |
 | **8. 排队因果锚点幂等与 Blob 容量治理** | `idx_inputs_status`、`idx_blobs_lru`、`idx_eval_bundle`、`idx_rewind_session` | 快速恢复 Steer 因果锚点与 Queue 状态、查询 Rewind 变更点、一条 SQL 按 `(pinned, last_access_ms)` 淘汰冷图片/产物与 `eval_bundle`。 |
@@ -643,4 +643,19 @@ flowchart TD
 2. **Windows 进程/文件句柄占用与两跳升级互斥**：在执行末尾 `.tar.zst` 清理与“一键回滚”搬移目录前，必须先停活跃 Turn/定时运行与挂起更新任务，并优雅关闭全部 SQLite 读写句柄与子进程，避免触发 `AccessDenied` 或与桌面两跳覆盖 `$INSTDIR` 碰撞。
 3. **跨进程共享配置严格留在库外**：`desktop-settings.json`（由 [desktop/src-tauri/src/main.rs](../desktop/src-tauri/src/main.rs) 等桌面进程直接监听）与 `schedules/`（由 [schedule.rs](../crates/jeikcode-config/src/schedule.rs) 在 CLI/OS 调度间共享）不迁入 SQLite 且不纳入旧数据归档清理，防止无 SQLite 依赖进程失配。
 4. **11 国语言目录同步规范**：严格遵循 [AGENTS.md](../AGENTS.md) 第 8 节，[LegacyMigrationModal.tsx](../webui/src/components/LegacyMigrationModal.tsx) 与 [SystemSettingsDialog.tsx](../webui/src/components/SystemSettingsDialog.tsx) 新增文案同步更新全量 11 个 locale，禁止硬编码与 fallback 偷懒。
-5. **FTS5 中文长词检索补强**：`unicode61` 对英文符号/报错堆栈检索极其高效；面向中文会话标题与长词搜索时，可按需辅以子串 `LIKE` 或轻量字符切分提升召回率。
+5. **FTS5 `trigram` 短词回落与索引膨胀治理**：`sessions_fts` 与 `timeline_fts` 采用 `trigram` 解决中英文任意连续子串检索后，需同步落两项保护：① `< 3` 个字符的短查询无法直接命中 3-gram 索引，查询层须自动回落前缀/时间范围过滤后的 `LIKE` 匹配；② 超长 `tool_output`（或二进制/Base64）按阈值截断摘要后再写入 `timeline_fts`（原文仍留 `data/blobs/` 与 `timeline_parts`），防止单库体积过度膨胀。
+
+### 7.3 已前置落地的演进基建（Pre-Migration 实际落地记录）
+
+在正式切换 `data/sessions.db` / `data/telemetry.db` 大版本重构前，以下低风险基础设施与 `LegacyFsInfra` 检索路径已先行落地至主仓代码，并按未来 `DataInfra` 契约预留好隔离边界：
+
+1. **异步隔离与并发止血基础（Phase 1 / Phase 2 部分先行）**：
+   - [logging.rs](../crates/jeikcode-daemon/src/logging.rs)：进程滚动日志已改造为有界环形内存队列 + 独立后台 OS 写线程（`non-blocking`），消除 Tokio Worker 文件锁争用；
+   - [watchdog.rs](../crates/jeikcode-daemon/src/watchdog.rs)：已部署 Tokio 网络 Reactor 自适应卡顿看门狗（活跃 Turn `500ms` / 空闲 `3s`，超调阈值默认 `100ms`）；
+   - [jeikcode-daemon/Cargo.toml](../crates/jeikcode-daemon/Cargo.toml)：出站 `reqwest` 已启用 `"http2"` feature；
+   - [jeikcode-daemon/src/lib.rs](../crates/jeikcode-daemon/src/lib.rs)：展示日志缓存已分片为 16 路 `display_log_cache_shard`。
+2. **侧栏全局穿透检索一期提速（`LegacyFsInfra` 搜索引擎就位，零存储格式改动）**：
+   - **独立检索模块收口**：检索逻辑已从巨型 `lib.rs` 抽离至 [session_search.rs](../crates/jeikcode-daemon/src/session_search.rs)，未来切 `DataInfra` 时可直接与 `SqliteDataInfra`（`sessions_fts` / `timeline_fts` `trigram`）并行挂接，前端与 `/sessions/search` 协议零改动；
+   - **全链路合作式取消**：前端 [api.ts](../webui/src/api.ts)（`searchSessionsDeep` / `searchSessions` 支持 `AbortSignal`）与 [Sidebar.tsx](../webui/src/components/Sidebar.tsx)（`AbortController` 立即取消过期请求）联动后端 `SearchCancelToken` / `SearchCancelGuard`（绑定 Axum Handler Future `Drop`，客户端中断或连续输入即刻停止后台扫描）；
+   - **`memchr` SIMD 原始字节预筛 + 零分配匹配**：通过 `NeedlePreScreen` 在反序列化 `.display.jsonl` / `.snapshot` / `.ui.json` / `.json` 前快速排除绝大部分不命中会话（并对含 `\uXXXX` 及 `İ`/`K` 边界做保守兜底实现零漏报），配合 [display.rs](../crates/jeikcode-capabilities/src/session/display.rs) 的 `read_complete_display_meta` / `parse_display_records_bytes` 避免二次打开文件；内存扫描路径先做零分配预检再构造摘要，命中超过 20 条上限后跳过摘要生成；
+   - **头部流式时间戳与延迟修复**：`load_first_request_ms_for_entry` 与 `FirstRequest` 时间筛选仅流式读取 `.display.jsonl` 头部首条有效 `user` 记录，配合 `peek_display_cached` 只读缓存探测（冷未命中零磁盘 `stat`）与仅针对最终命中会话的延迟占位标题修复，避免全盘预先扫描。

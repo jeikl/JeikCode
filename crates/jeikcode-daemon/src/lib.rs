@@ -48,6 +48,7 @@ pub mod native_live;
 mod provider_activity;
 pub mod remote_tls;
 mod runtime_host;
+mod session_search;
 mod shell_open;
 mod sidebar_projects;
 mod steer_prompt;
@@ -10863,6 +10864,47 @@ fn display_log_cache_shard(id: &str) -> &'static std::sync::Mutex<DisplayLogCach
     &shards[display_cache_shard_idx(id)]
 }
 
+/// 只读探测 `DisplayLogCache` 命中（先查内存分片再校验文件戳，冷未命中零磁盘 stat）。
+pub(crate) fn peek_display_cached(
+    manager: &NativeSessionManager,
+    id: &str,
+) -> Option<(
+    jeikcode_capabilities::session::DisplayMeta,
+    Arc<Vec<jeikcode_capabilities::session::DisplayRecord>>,
+)> {
+    let log_path = manager.display_path(id).ok()?;
+    let key = log_path.to_string_lossy().into_owned();
+    let cache = display_log_cache_shard(id);
+    // 先仅持分片锁确认 key 是否存在，绝大部分冷会话可直接零 syscall 跳过。
+    {
+        let guard = cache.lock().ok()?;
+        if !guard.entries.contains_key(&key) {
+            return None;
+        }
+    }
+    let meta_path = manager.display_meta_path(id).ok()?;
+    let log_metadata = std::fs::metadata(&log_path).ok()?;
+    let meta_metadata = std::fs::metadata(&meta_path).ok()?;
+    let log_len = log_metadata.len();
+    if log_len > MAX_CACHED_DISPLAY_BYTES {
+        return None;
+    }
+    let log_mtime = log_metadata.modified().ok();
+    let meta_mtime = meta_metadata.modified().ok();
+    let meta_len = meta_metadata.len();
+    let guard = cache.lock().ok()?;
+    let entry = guard.entries.get(&key)?;
+    if entry.log_mtime == log_mtime
+        && entry.log_len == log_len
+        && entry.meta_mtime == meta_mtime
+        && entry.meta_len == meta_len
+    {
+        Some((entry.meta.clone(), entry.records.clone()))
+    } else {
+        None
+    }
+}
+
 /// Read a complete display log with an mtime+length guarded cache. The log is
 /// append-only; both the log and its meta sidecar are part of the fingerprint,
 /// so a new turn (or a backfill/invalidation) misses the cache immediately.
@@ -12578,763 +12620,17 @@ async fn append_session_messages(
     (StatusCode::OK, Json(response)).into_response()
 }
 
-const SEARCH_MAX_MATCHES_PER_SESSION: usize = 20;
-
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct SearchContentMatchWire {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    pub message_index: usize,
-    pub part_kind: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_name: Option<String>,
-    pub snippet: String,
-    pub match_start: usize,
-    pub match_len: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionSearchHitWire {
-    #[serde(flatten)]
-    pub base: SessionMetaWithProject,
-    pub title_match: bool,
-    pub match_count: usize,
-    pub matches: Vec<SearchContentMatchWire>,
-}
-
-fn collapse_search_whitespace(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_ws = true;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !in_ws {
-                out.push(' ');
-                in_ws = true;
-            }
-        } else {
-            out.push(ch);
-            in_ws = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
-}
-
-fn find_case_insensitive_byte_span(text: &str, needle_lower: &str) -> Option<(usize, usize)> {
-    let needle_chars: Vec<char> = needle_lower.chars().collect();
-    if needle_chars.is_empty() {
-        return None;
-    }
-    for (start_byte, _) in text.char_indices() {
-        let mut ni = 0usize;
-        let mut end_byte = start_byte;
-        let mut matched = false;
-        'outer: for (rel_idx, ch) in text[start_byte..].char_indices() {
-            let char_end = start_byte + rel_idx + ch.len_utf8();
-            for lc in ch.to_lowercase() {
-                if needle_chars.get(ni) != Some(&lc) {
-                    break 'outer;
-                }
-                ni += 1;
-                if ni == needle_chars.len() {
-                    end_byte = char_end;
-                    matched = true;
-                    break 'outer;
-                }
-            }
-        }
-        if matched {
-            return Some((start_byte, end_byte));
-        }
-    }
-    None
-}
-
-fn build_search_snippet(
-    raw_text: &str,
-    needle_lower: &str,
-    context_before: usize,
-    context_after: usize,
-) -> Option<(String, usize, usize)> {
-    if needle_lower.is_empty() || raw_text.is_empty() {
-        return None;
-    }
-    let compact = collapse_search_whitespace(raw_text);
-    if compact.is_empty() || !compact.to_lowercase().contains(needle_lower) {
-        return None;
-    }
-    let (match_byte_start, match_byte_end) =
-        find_case_insensitive_byte_span(&compact, needle_lower)?;
-    let ctx_start = compact[..match_byte_start]
-        .char_indices()
-        .rev()
-        .nth(context_before.saturating_sub(1))
-        .map(|(idx, _)| idx)
-        .unwrap_or(0);
-    let ctx_end = compact[match_byte_end..]
-        .char_indices()
-        .nth(context_after)
-        .map(|(rel, _)| match_byte_end + rel)
-        .unwrap_or(compact.len());
-    let prefix = if ctx_start > 0 { "…" } else { "" };
-    let suffix = if ctx_end < compact.len() { "…" } else { "" };
-    let slice = &compact[ctx_start..ctx_end];
-    let snippet = format!("{prefix}{slice}{suffix}");
-    let match_start =
-        prefix.encode_utf16().count() + compact[ctx_start..match_byte_start].encode_utf16().count();
-    let match_len = compact[match_byte_start..match_byte_end]
-        .encode_utf16()
-        .count();
-    Some((snippet, match_start, match_len))
-}
-
-fn collect_task_subtask_texts(tool_name: &str, arguments: &str) -> Vec<String> {
-    if tool_name != "task" || arguments.trim().is_empty() {
-        return Vec::new();
-    }
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return Vec::new();
-    };
-    let Some(tasks) = parsed.get("tasks").and_then(serde_json::Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(tasks.len());
-    for item in tasks {
-        let mut pieces = Vec::new();
-        for key in ["subagent_type", "description", "prompt"] {
-            if let Some(s) = item.get(key).and_then(serde_json::Value::as_str) {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    pieces.push(trimmed);
-                }
-            }
-        }
-        if !pieces.is_empty() {
-            out.push(pieces.join(" · "));
-        }
-    }
-    out
-}
-
-struct SessionMatchCollector<'a> {
-    needle_lower: &'a str,
-    max_matches: usize,
-    total: usize,
-    matches: Vec<SearchContentMatchWire>,
-    seen_call_outputs: std::collections::HashSet<String>,
-    tool_owner_by_call_id: std::collections::HashMap<String, (Option<String>, usize, String)>,
-}
-
-impl<'a> SessionMatchCollector<'a> {
-    fn new(needle_lower: &'a str, max_matches: usize) -> Self {
-        Self {
-            needle_lower,
-            max_matches,
-            total: 0,
-            matches: Vec::new(),
-            seen_call_outputs: std::collections::HashSet::new(),
-            tool_owner_by_call_id: std::collections::HashMap::new(),
-        }
-    }
-
-    fn push_hit(
-        &mut self,
-        message_index: usize,
-        message_id: Option<String>,
-        part_kind: &'static str,
-        text: Option<&str>,
-        tool_name: Option<&str>,
-    ) {
-        let Some(raw) = text.filter(|s| !s.is_empty()) else {
-            return;
-        };
-        let Some((snippet, match_start, match_len)) =
-            build_search_snippet(raw, self.needle_lower, 28, 52)
-        else {
-            return;
-        };
-        self.total += 1;
-        if self.matches.len() < self.max_matches {
-            self.matches.push(SearchContentMatchWire {
-                message_id,
-                message_index,
-                part_kind,
-                tool_name: tool_name.map(str::to_string),
-                snippet,
-                match_start,
-                match_len,
-            });
-        }
-    }
-
-    fn process_tool_calls<'b, I>(&mut self, msg_index: usize, msg_id: Option<&str>, tool_calls: I)
-    where
-        I: Iterator<Item = (&'b str, &'b str, &'b str)>,
-    {
-        for (call_id, raw_name, raw_args) in tool_calls {
-            let t_name = if raw_name.is_empty() {
-                "tool"
-            } else {
-                raw_name
-            };
-            if !call_id.is_empty() {
-                self.tool_owner_by_call_id.insert(
-                    call_id.to_string(),
-                    (msg_id.map(str::to_string), msg_index, t_name.to_string()),
-                );
-            }
-            if !raw_name.is_empty() {
-                self.push_hit(
-                    msg_index,
-                    msg_id.map(str::to_string),
-                    "tool_name",
-                    Some(raw_name),
-                    Some(t_name),
-                );
-            }
-            let subtasks = collect_task_subtask_texts(raw_name, raw_args);
-            let mut hit_subtask = false;
-            for st_text in subtasks {
-                if st_text.to_lowercase().contains(self.needle_lower) {
-                    self.push_hit(
-                        msg_index,
-                        msg_id.map(str::to_string),
-                        "tool_subtask",
-                        Some(&st_text),
-                        Some(t_name),
-                    );
-                    hit_subtask = true;
-                }
-            }
-            if !hit_subtask && !raw_args.is_empty() {
-                self.push_hit(
-                    msg_index,
-                    msg_id.map(str::to_string),
-                    "tool_args",
-                    Some(raw_args),
-                    Some(t_name),
-                );
-            }
-        }
-    }
-
-    fn scan_display_records(&mut self, records: &[jeikcode_capabilities::session::DisplayRecord]) {
-        for (idx, record) in records.iter().enumerate() {
-            let internal =
-                record.synthetic || record.internal_origin.as_deref() == Some("verify_cadence");
-            if record.role.eq_ignore_ascii_case("system") || internal {
-                continue;
-            }
-            let msg_id = Some(display_record_identity(record));
-            let is_notice = record.internal_origin.as_deref() == Some("turn_diagnostic")
-                || record.notice_kind.is_some()
-                || record.event_id.is_some();
-            if is_notice {
-                self.push_hit(idx, msg_id, "notice", Some(record.content.as_str()), None);
-                continue;
-            }
-            if record.role.eq_ignore_ascii_case("user") {
-                let (clean_user, _) = strip_vision_marker(&record.content);
-                self.push_hit(idx, msg_id, "user", Some(clean_user.as_str()), None);
-                continue;
-            }
-            if record.role.eq_ignore_ascii_case("assistant") {
-                self.push_hit(
-                    idx,
-                    msg_id.clone(),
-                    "reasoning",
-                    record.reasoning.as_deref(),
-                    None,
-                );
-                let msg_id_ref = msg_id.as_deref();
-                self.process_tool_calls(
-                    idx,
-                    msg_id_ref,
-                    record
-                        .tool_calls
-                        .iter()
-                        .map(|tc| (tc.id.as_str(), tc.name.as_str(), tc.arguments.as_str())),
-                );
-                self.push_hit(idx, msg_id, "text", Some(record.content.as_str()), None);
-                continue;
-            }
-            if record.role.eq_ignore_ascii_case("tool") {
-                let call_id = record.tool_call_id.as_deref().unwrap_or("");
-                if !call_id.is_empty() {
-                    if !self.seen_call_outputs.insert(call_id.to_string()) {
-                        continue;
-                    }
-                }
-                let (target_id, target_idx, tool_name) = self
-                    .tool_owner_by_call_id
-                    .get(call_id)
-                    .cloned()
-                    .map(|(oid, oidx, tname)| (oid, oidx, Some(tname)))
-                    .unwrap_or_else(|| (msg_id, idx, None));
-                self.push_hit(
-                    target_idx,
-                    target_id,
-                    "tool_output",
-                    Some(record.content.as_str()),
-                    tool_name.as_deref(),
-                );
-                continue;
-            }
-            self.push_hit(idx, msg_id, "notice", Some(record.content.as_str()), None);
-        }
-    }
-
-    fn scan_message_infos(&mut self, messages: &[MessageInfo]) {
-        for (idx, msg) in messages.iter().enumerate() {
-            if msg.role.eq_ignore_ascii_case("system") || msg.internal.unwrap_or(false) {
-                continue;
-            }
-            let msg_id = msg.id.clone();
-            let is_notice =
-                msg.internal_origin.as_deref() == Some("turn_diagnostic") || msg.notice.is_some();
-            if is_notice {
-                self.push_hit(idx, msg_id, "notice", Some(msg.content.as_str()), None);
-                continue;
-            }
-            if msg.role.eq_ignore_ascii_case("user") {
-                let text = msg.display_text.as_deref().unwrap_or(msg.content.as_str());
-                self.push_hit(idx, msg_id, "user", Some(text), None);
-                continue;
-            }
-            if msg.role.eq_ignore_ascii_case("assistant") {
-                self.push_hit(
-                    idx,
-                    msg_id.clone(),
-                    "reasoning",
-                    msg.reasoning.as_deref(),
-                    None,
-                );
-                if let Some(calls) = msg.tool_calls.as_deref() {
-                    self.process_tool_calls(
-                        idx,
-                        msg_id.as_deref(),
-                        calls
-                            .iter()
-                            .map(|tc| (tc.id.as_str(), tc.name.as_str(), tc.arguments.as_str())),
-                    );
-                }
-                self.push_hit(idx, msg_id, "text", Some(msg.content.as_str()), None);
-                continue;
-            }
-            if msg.role.eq_ignore_ascii_case("tool") {
-                let call_id = msg
-                    .tool_result
-                    .as_ref()
-                    .map(|r| r.call_id.as_str())
-                    .unwrap_or("");
-                if !call_id.is_empty() && !self.seen_call_outputs.insert(call_id.to_string()) {
-                    continue;
-                }
-                let out_text = msg
-                    .tool_result
-                    .as_ref()
-                    .filter(|_| msg.content.is_empty())
-                    .map(|r| r.summary.as_str())
-                    .unwrap_or(msg.content.as_str());
-                let (target_id, target_idx, tool_name) = self
-                    .tool_owner_by_call_id
-                    .get(call_id)
-                    .cloned()
-                    .map(|(oid, oidx, tname)| (oid, oidx, Some(tname)))
-                    .unwrap_or_else(|| (msg_id, idx, None));
-                self.push_hit(
-                    target_idx,
-                    target_id,
-                    "tool_output",
-                    Some(out_text),
-                    tool_name.as_deref(),
-                );
-                continue;
-            }
-            self.push_hit(idx, msg_id, "notice", Some(msg.content.as_str()), None);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum SearchStatusFilterWire {
-    #[default]
-    All,
-    Running,
-    Idle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum SearchTimeFieldWire {
-    #[default]
-    LastActive,
-    FirstRequest,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct SessionSearchFilters {
-    status: SearchStatusFilterWire,
-    time_field: SearchTimeFieldWire,
-    start_at_ms: Option<u64>,
-    end_at_ms: Option<u64>,
-}
-
-fn normalize_wire_ts_ms(raw: u64) -> u64 {
-    if raw > 0 && raw < 1_000_000_000_000 {
-        raw.saturating_mul(1_000)
-    } else {
-        raw
-    }
-}
-
-impl SessionSearchFilters {
-    fn has_any_filter(&self) -> bool {
-        self.status != SearchStatusFilterWire::All
-            || self.time_field == SearchTimeFieldWire::FirstRequest
-            || self.start_at_ms.is_some()
-            || self.end_at_ms.is_some()
-    }
-
-    fn has_time_bounds(&self) -> bool {
-        self.start_at_ms.is_some() || self.end_at_ms.is_some()
-    }
-
-    fn matches_status(
-        &self,
-        session_id: &str,
-        active_ids: &std::collections::HashSet<String>,
-    ) -> bool {
-        match self.status {
-            SearchStatusFilterWire::All => true,
-            SearchStatusFilterWire::Running => active_ids.contains(session_id),
-            SearchStatusFilterWire::Idle => !active_ids.contains(session_id),
-        }
-    }
-
-    fn matches_time_ms(&self, ts_ms: u64) -> bool {
-        if !self.has_time_bounds() {
-            return true;
-        }
-        if ts_ms == 0 {
-            return false;
-        }
-        if let Some(start) = self.start_at_ms {
-            if ts_ms < start {
-                return false;
-            }
-        }
-        if let Some(end) = self.end_at_ms {
-            if ts_ms > end {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-fn parse_search_bound_ms(raw: Option<&str>) -> Result<Option<u64>, &'static str> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let parsed = trimmed
-        .parse::<u64>()
-        .map_err(|_| "Invalid timestamp filter bound")?;
-    Ok(Some(normalize_wire_ts_ms(parsed)))
-}
-
-fn parse_search_filters(query: &SearchQuery) -> Result<SessionSearchFilters, &'static str> {
-    let status = match query
-        .status
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("") | Some("all") => SearchStatusFilterWire::All,
-        Some("running") => SearchStatusFilterWire::Running,
-        Some("idle") | Some("not_running") => SearchStatusFilterWire::Idle,
-        Some(_) => return Err("Invalid status filter (expected all, running, or idle)"),
-    };
-    let time_field = match query
-        .time_field
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("") | Some("last_active") => SearchTimeFieldWire::LastActive,
-        Some("first_request") => SearchTimeFieldWire::FirstRequest,
-        Some(_) => return Err("Invalid time_field (expected last_active or first_request)"),
-    };
-    let start_at_ms = parse_search_bound_ms(query.start_at.as_deref())?;
-    let end_at_ms = parse_search_bound_ms(query.end_at.as_deref())?;
-    Ok(SessionSearchFilters {
-        status,
-        time_field,
-        start_at_ms,
-        end_at_ms,
-    })
-}
-
-fn first_request_ms_from_display_records(
-    records: &[jeikcode_capabilities::session::DisplayRecord],
-) -> Option<u64> {
-    for record in records {
-        let internal =
-            record.synthetic || record.internal_origin.as_deref() == Some("verify_cadence");
-        if internal || record.role.eq_ignore_ascii_case("system") {
-            continue;
-        }
-        let is_notice = record.internal_origin.as_deref() == Some("turn_diagnostic")
-            || record.notice_kind.is_some()
-            || record.event_id.is_some();
-        if is_notice {
-            continue;
-        }
-        if record.role.eq_ignore_ascii_case("user") {
-            if let Some(ts) = record.created_at.filter(|&v| v > 0) {
-                return Some(normalize_wire_ts_ms(ts));
-            }
-        }
-    }
-    None
-}
-
-fn first_request_ms_from_message_infos(messages: &[MessageInfo]) -> Option<u64> {
-    for msg in messages {
-        if msg.role.eq_ignore_ascii_case("system")
-            || msg.internal.unwrap_or(false)
-            || msg.synthetic
-            || msg.notice.is_some()
-            || msg.internal_origin.as_deref() == Some("turn_diagnostic")
-        {
-            continue;
-        }
-        if msg.role.eq_ignore_ascii_case("user") {
-            if let Some(ts) = msg.created_at.filter(|&v| v > 0) {
-                return Some(normalize_wire_ts_ms(ts));
-            }
-        }
-    }
-    None
-}
-
-fn load_first_request_ms_for_entry(
-    sessions_root: &std::path::Path,
-    entry: &jeikcode_capabilities::session::CatalogEntry,
-) -> u64 {
-    let fallback_ms = u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0);
-    let display_manager =
-        NativeSessionManager::with_root(sessions_root.join(&entry.project_bucket));
-    if let Some((_, ref records)) = read_display_cached(&display_manager, &entry.id) {
-        if let Some(ms) = first_request_ms_from_display_records(records) {
-            return ms;
-        }
-    }
-    if let Ok(Some(view)) = crate::legacy_convert::load_catalog_session_view_in_project_root(
-        sessions_root,
-        &entry.project_bucket,
-        &entry.id,
-    ) {
-        if let Ok(msgs) = merge_catalog_session_messages_for_display(&view) {
-            if let Some(ms) = first_request_ms_from_message_infos(&msgs) {
-                return ms;
-            }
-        }
-    }
-    fallback_ms
-}
-
-/// Search sessions across ALL projects by both title and message content parts
-/// using bounded multi-threaded workers over display logs / catalog snapshots,
-/// supporting status (`running`/`idle`) and timestamp range filtering.
-fn search_sessions_deep_in_root(
-    sessions_root: &std::path::Path,
-    keyword: &str,
-    filters: SessionSearchFilters,
-    active_ids: &std::collections::HashSet<String>,
-) -> std::io::Result<Vec<SessionSearchHitWire>> {
-    let needle_lower = keyword.trim().to_lowercase();
-    if needle_lower.is_empty() && !filters.has_any_filter() {
-        return Ok(Vec::new());
-    }
-    let scan = catalog_scan_in_root(sessions_root)?;
-    let active = active_catalog_location(&scan.entries);
-    let mut entries: Vec<_> = scan
-        .entries
-        .into_iter()
-        .filter(|entry| {
-            !is_system_temp_dir(&entry.working_dir)
-                && catalog_entry_is_visible(sessions_root, entry, active.as_ref())
-                && filters.matches_status(&entry.id, active_ids)
-                && (filters.time_field != SearchTimeFieldWire::LastActive
-                    || filters
-                        .matches_time_ms(u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0)))
-        })
-        .collect();
-    crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
-    entries.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let n = entries.len();
-    let worker_count = n.clamp(1, 6);
-    let cursor = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<SessionSearchHitWire>>> =
-        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| loop {
-                let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= n {
-                    break;
-                }
-                let entry = &entries[idx];
-                let has_needle = !needle_lower.is_empty();
-                let title_match = has_needle
-                    && (entry.name.to_lowercase().contains(&needle_lower)
-                        || entry
-                            .working_dir
-                            .to_string_lossy()
-                            .to_lowercase()
-                            .contains(&needle_lower)
-                        || entry.id.to_lowercase().starts_with(&needle_lower));
-
-                let mut collector =
-                    SessionMatchCollector::new(&needle_lower, SEARCH_MAX_MATCHES_PER_SESSION);
-                let display_manager =
-                    NativeSessionManager::with_root(sessions_root.join(&entry.project_bucket));
-                let cached_display = read_display_cached(&display_manager, &entry.id);
-                let fallback_created_ms = u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0);
-                let updated_ms = u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0);
-                let mut first_request_ms: Option<u64> = None;
-
-                if let Some((ref meta, ref records)) = cached_display {
-                    first_request_ms = first_request_ms_from_display_records(records);
-                    if meta.complete {
-                        if has_needle {
-                            collector.scan_display_records(records);
-                        }
-                    } else if let Ok(Some(view)) =
-                        crate::legacy_convert::load_catalog_session_view_in_project_root(
-                            sessions_root,
-                            &entry.project_bucket,
-                            &entry.id,
-                        )
-                    {
-                        if let Ok(msgs) = merge_catalog_session_messages_for_display(&view) {
-                            if first_request_ms.is_none() {
-                                first_request_ms = first_request_ms_from_message_infos(&msgs);
-                            }
-                            if has_needle {
-                                collector.scan_message_infos(&msgs);
-                            }
-                        } else if has_needle {
-                            collector.scan_display_records(records);
-                        }
-                    } else if has_needle {
-                        collector.scan_display_records(records);
-                    }
-                } else if let Ok(Some(view)) =
-                    crate::legacy_convert::load_catalog_session_view_in_project_root(
-                        sessions_root,
-                        &entry.project_bucket,
-                        &entry.id,
-                    )
-                {
-                    if let Ok(msgs) = merge_catalog_session_messages_for_display(&view) {
-                        first_request_ms = first_request_ms_from_message_infos(&msgs);
-                        if has_needle {
-                            collector.scan_message_infos(&msgs);
-                        }
-                    }
-                }
-
-                let resolved_first_request_ms = first_request_ms.unwrap_or(fallback_created_ms);
-                let target_ts_ms = match filters.time_field {
-                    SearchTimeFieldWire::FirstRequest => resolved_first_request_ms,
-                    SearchTimeFieldWire::LastActive => updated_ms,
-                };
-                if !filters.matches_time_ms(target_ts_ms) {
-                    continue;
-                }
-
-                if !has_needle || title_match || collector.total > 0 {
-                    let mut base = catalog_entry_with_project(entry);
-                    base.meta.first_request_at = Some(resolved_first_request_ms / 1_000);
-                    let hit = SessionSearchHitWire {
-                        base,
-                        title_match,
-                        match_count: collector.total,
-                        matches: collector.matches,
-                    };
-                    if let Ok(mut slot) = results[idx].lock() {
-                        *slot = Some(hit);
-                    }
-                }
-            });
-        }
-    });
-
-    Ok(results
-        .into_iter()
-        .filter_map(|slot| slot.into_inner().ok().flatten())
-        .collect())
-}
-
-/// Search sessions by name across a specific sessions root
-fn search_sessions_by_name_in_root(
-    sessions_root: &std::path::Path,
-    keyword: &str,
-    filters: SessionSearchFilters,
-    active_ids: &std::collections::HashSet<String>,
-) -> std::io::Result<Vec<SessionMetaWithProject>> {
-    let keyword_lower = keyword.trim().to_lowercase();
-    let mut entries: Vec<_> = catalog_scan_in_root(sessions_root)?
-        .entries
-        .into_iter()
-        .filter(|entry| {
-            entry.message_count > 0
-                && !is_system_temp_dir(&entry.working_dir)
-                && filters.matches_status(&entry.id, active_ids)
-        })
-        .collect();
-    crate::legacy_convert::repair_catalog_names_for_display_in_root(sessions_root, &mut entries);
-    let mut out = Vec::new();
-    for entry in &entries {
-        if !keyword_lower.is_empty()
-            && !entry.name.to_lowercase().contains(&keyword_lower)
-            && !entry
-                .working_dir
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(&keyword_lower)
-            && !entry.id.to_lowercase().starts_with(&keyword_lower)
-        {
-            continue;
-        }
-        let first_req_ms = if filters.time_field == SearchTimeFieldWire::FirstRequest {
-            load_first_request_ms_for_entry(sessions_root, entry)
-        } else {
-            u64::try_from(entry.created_at_ms.max(0)).unwrap_or(0)
-        };
-        let target_ts_ms = match filters.time_field {
-            SearchTimeFieldWire::FirstRequest => first_req_ms,
-            SearchTimeFieldWire::LastActive => {
-                u64::try_from(entry.updated_at_ms.max(0)).unwrap_or(0)
-            }
-        };
-        if !filters.matches_time_ms(target_ts_ms) {
-            continue;
-        }
-        let mut meta = catalog_entry_with_project(entry);
-        meta.meta.first_request_at = Some(first_req_ms / 1_000);
-        out.push(meta);
-    }
-    Ok(out)
-}
+use session_search::{
+    parse_search_filters, search_sessions_by_name_in_root_cancellable,
+    search_sessions_deep_in_root_cancellable, SearchCancelToken,
+    SearchStatusFilterWire as WireStatus,
+};
+#[cfg(test)]
+use session_search::{
+    search_sessions_by_name_in_root, search_sessions_deep_in_root, SearchStatusFilterWire,
+    SearchTimeFieldWire, SessionSearchFilters,
+};
+pub use session_search::{SearchContentMatchWire, SessionSearchHitWire};
 
 /// GET /sessions/search?q=keyword[&include_content=1&status=running|idle&time_field=first_request|last_active&start_at=...&end_at=...] - Search sessions across all projects
 async fn search_sessions(
@@ -13359,18 +12655,28 @@ async fn search_sessions(
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let sessions_root = NativeSessionManager::sessions_root();
     let keyword = query.q;
-    let active_ids: std::collections::HashSet<String> =
-        if filters.status != SearchStatusFilterWire::All {
-            collect_active_chat_ids(&state).await.into_iter().collect()
-        } else {
-            std::collections::HashSet::new()
-        };
+    let active_ids: std::collections::HashSet<String> = if filters.status != WireStatus::All {
+        collect_active_chat_ids(&state).await.into_iter().collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    // 绑定 Axum Future 生命周期的合作式取消守卫：前端 Abort 或客户端断连时立即终止后台扫描。
+    let (cancel_token, mut cancel_guard) = SearchCancelToken::new();
+
     if include_content {
-        return match tokio::task::spawn_blocking(move || {
-            search_sessions_deep_in_root(&sessions_root, &keyword, filters, &active_ids)
+        let cancel_worker = cancel_token.clone();
+        let res = spawn_blocking_isolated(move || {
+            search_sessions_deep_in_root_cancellable(
+                &sessions_root,
+                &keyword,
+                filters,
+                &active_ids,
+                &cancel_worker,
+            )
         })
-        .await
-        {
+        .await;
+        cancel_guard.disarm();
+        return match res {
             Ok(Ok(hits)) => Json(hits).into_response(),
             Ok(Err(e)) => {
                 let msg = format!("Failed to search sessions: {}", e);
@@ -13383,11 +12689,19 @@ async fn search_sessions(
         };
     }
 
-    match run_session_catalog_io(move || {
-        search_sessions_by_name_in_root(&sessions_root, &keyword, filters, &active_ids)
+    let cancel_worker = cancel_token.clone();
+    let res = run_session_catalog_io(move || {
+        search_sessions_by_name_in_root_cancellable(
+            &sessions_root,
+            &keyword,
+            filters,
+            &active_ids,
+            &cancel_worker,
+        )
     })
-    .await
-    {
+    .await;
+    cancel_guard.disarm();
+    match res {
         Ok(sessions) => Json(sessions).into_response(),
         Err(e) => {
             let msg = format!("Failed to search sessions: {}", e);

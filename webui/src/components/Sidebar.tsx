@@ -3042,13 +3042,23 @@ export function Sidebar({
     }
     setSearchBusy(true);
     let cancelled = false;
+    let ac: AbortController | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
     const timer = setTimeout(() => {
-      searchSessionsDeep(q, {
-        ...(searchStatusFilter !== 'all' ? { status: searchStatusFilter } : {}),
-        timeField: searchTimeField,
-        ...(parsedStart.ok ? { startAtMs: parsedStart.ms } : {}),
-        ...(parsedEnd.ok ? { endAtMs: parsedEnd.ms } : {}),
-      })
+      ac = typeof AbortController === 'function' ? new AbortController() : null;
+      if (ac) {
+        timeoutId = setTimeout(() => ac?.abort(), 30_000);
+      }
+      searchSessionsDeep(
+        q,
+        {
+          ...(searchStatusFilter !== 'all' ? { status: searchStatusFilter } : {}),
+          timeField: searchTimeField,
+          ...(parsedStart.ok ? { startAtMs: parsedStart.ms } : {}),
+          ...(parsedEnd.ok ? { endAtMs: parsedEnd.ms } : {}),
+        },
+        ac?.signal,
+      )
         .then((r) => {
           if (!cancelled) {
             setSearchResults(r);
@@ -3062,12 +3072,15 @@ export function Sidebar({
           }
         })
         .finally(() => {
+          if (timeoutId !== null) clearTimeout(timeoutId);
           if (!cancelled) setSearchBusy(false);
         });
-    }, 180);
+    }, 150);
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      ac?.abort();
     };
   }, [searchQuery, searchOpen, searchStatusFilter, searchTimeField, searchStartText, searchEndText]);
 
@@ -4695,7 +4708,6 @@ export function Sidebar({
                         class={'search-filter-pill' + (searchStatusFilter === 'running' ? ' is-selected' : '')}
                         onClick={() => setSearchStatusFilter('running')}
                       >
-                        <span class="search-filter-live-dot" aria-hidden="true" />
                         {t('sidebar.searchFilterStatusRunning')}
                       </button>
                       <button

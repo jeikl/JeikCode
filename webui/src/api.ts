@@ -2113,9 +2113,13 @@ export interface SessionSearchHit extends SessionMetaWithProject {
 
 // Cross-project session search by name, UNCAPPED. Backs the search modal so it
 // can find a session in ANY project (the sidebar list itself is per-project).
-export async function searchSessions(q: string): Promise<SessionMetaWithProject[]> {
+export async function searchSessions(
+  q: string,
+  signal?: AbortSignal,
+): Promise<SessionMetaWithProject[]> {
   const resp = await apiFetch(`/sessions/search?q=${encodeURIComponent(q)}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) throw new Error(`search sessions failed: ${resp.status}`);
   const data: unknown = await resp.json();
@@ -2137,6 +2141,7 @@ export interface SearchSessionsFilterParams {
 export async function searchSessionsDeep(
   q: string,
   filters?: SearchSessionsFilterParams,
+  signal?: AbortSignal,
 ): Promise<SessionSearchHit[]> {
   const params = new URLSearchParams({
     q,
@@ -2156,6 +2161,7 @@ export async function searchSessionsDeep(
   }
   const resp = await apiFetch(`/sessions/search?${params.toString()}`, {
     headers: authHeaders(),
+    signal,
   });
   if (!resp.ok) throw new Error(`search sessions deep failed: ${resp.status}`);
   const data: unknown = await resp.json();
