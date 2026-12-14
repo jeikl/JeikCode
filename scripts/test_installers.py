@@ -10,10 +10,12 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 
@@ -888,6 +890,123 @@ class InstallerIntegrityTests(unittest.TestCase):
             self.assertNotIn("CommandNotFoundException", res_y.stderr)
             self.assertIn(f"{base}/releases/download/{TAG}/{filenames['windows-x64']}", res_y.stdout)
             self.assertIn(f"[test] Verified desktop installer: {filenames['windows-x64']}", res_y.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "Windows desktop installer WaitForExit must not hang on launched GUI child")
+    def test_windows_desktop_installer_returns_without_waiting_for_launched_child(self) -> None:
+        self.write_fixture()
+        version = TAG.lstrip("v")
+        setup_name = f"JeikCode.Desktop_{version}_x64-setup.exe"
+        fake_setup_src = self.root / "fake-setup.exe"
+        pid_file = self.root / "child.pid"
+        temp_dir = self.root / "tmp"
+        temp_dir.mkdir(exist_ok=True)
+        ps_bin = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+        build_ps = shutil.which("powershell") or ps_bin
+
+        build_cmd = f"""
+$code = @'
+using System;
+using System.Diagnostics;
+using System.IO;
+public class FakeDesktopSetup {{
+    public static void Main() {{
+        var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -WindowStyle Hidden -Command Start-Sleep -Seconds 30");
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        var child = Process.Start(psi);
+        var pidPath = Environment.GetEnvironmentVariable("JEIKCODE_TEST_CHILD_PID_FILE");
+        if (!string.IsNullOrEmpty(pidPath)) {{
+            File.WriteAllText(pidPath, child.Id.ToString());
+        }}
+    }}
+}}
+'@
+Add-Type -TypeDefinition $code -OutputAssembly '{fake_setup_src}' -OutputType WindowsApplication
+"""
+        build_res = subprocess.run(
+            [build_ps, "-NoProfile", "-Command", build_cmd],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(build_res.returncode, 0, build_res.stdout + build_res.stderr)
+
+        setup_bytes = fake_setup_src.read_bytes()
+        asset_path = self.server_root / "releases" / "download" / TAG / setup_name
+        asset_path.parent.mkdir(parents=True, exist_ok=True)
+        asset_path.write_bytes(setup_bytes)
+        desktop_manifest = {
+            "version": version,
+            "notes": "test",
+            "pub_date": "2026-10-05T00:00:00Z",
+            "platforms": {},
+            "installers": {
+                "windows-x64": {
+                    "url": f"https://github.com/jeikl/JeikCode/releases/download/{TAG}/{setup_name}",
+                    "filename": setup_name,
+                    "sha256": sha256(setup_bytes),
+                    "size": len(setup_bytes),
+                }
+            },
+        }
+        desktop_text = json.dumps(desktop_manifest, indent=2) + "\n"
+        (self.server_root / "releases" / "download" / TAG / "desktop-updater.json").write_text(desktop_text)
+
+        try:
+            with FixtureServer(self.server_root) as base:
+                served = self._render_cf_install_ps1(
+                    (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8"),
+                    f"{base}/install.ps1",
+                )
+                (self.server_root / "install.ps1").write_bytes(served.encode("utf-8"))
+                env = os.environ.copy()
+                for k in (
+                    "JEIKCODE_MANIFEST_URL",
+                    "JEIKCODE_DOWNLOAD_BASE",
+                    "JEIKCODE_MIRROR",
+                    "JEIKCODE_INSTALL_MODE",
+                    "JEIKCODE_INSTALL_DESKTOP",
+                    "JEIKCODE_NONINTERACTIVE",
+                    "JEIKCODE_TEST_PROMPT_ANSWER",
+                    "JEIKCODE_TEST_SKIP_DESKTOP_EXEC",
+                    "JEIKCODE_TEST_PROCESSOR_ARCHITECTURE",
+                    "PROCESSOR_ARCHITEW6432",
+                ):
+                    env.pop(k, None)
+                env.update(
+                    {
+                        "JEIKCODE_PREFIX": str(self.prefix),
+                        "JEIKCODE_HOME": str(self.root / "missing-home"),
+                        "HOME": str(self.home),
+                        "TEMP": str(temp_dir),
+                        "TMP": str(temp_dir),
+                        "JEIKCODE_NO_PATH_UPDATE": "1",
+                        "PROCESSOR_ARCHITECTURE": "AMD64",
+                        "JEIKCODE_TEST_CHILD_PID_FILE": str(pid_file),
+                    }
+                )
+                t0 = time.monotonic()
+                res = subprocess.run(
+                    [ps_bin, "-NoProfile", "-Command", f"& ([scriptblock]::Create((irm '{base}/install.ps1'))) -y"],
+                    env=env,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    capture_output=True,
+                    timeout=20,
+                )
+                elapsed = time.monotonic() - t0
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertLess(elapsed, 20.0)
+            self.assertIn("Installed: JeikCode Desktop (includes jeikcode CLI/TUI in PATH).", res.stdout)
+            self.assertFalse((temp_dir / setup_name).exists())
+        finally:
+            if pid_file.is_file():
+                try:
+                    os.kill(int(pid_file.read_text().strip()), signal.SIGTERM)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":
