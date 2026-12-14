@@ -39,7 +39,7 @@ JeikCode ist ein auf Rust basierender KI-Coding-Agent für echte Repositories. E
 
 ## 🚀 Installation und Schnellstart
 
-[👉 **Nutzer auf dem chinesischen Festland: Hier zum Download klicken (Offizielle Website & Spiegel)**](https://jeikcode.top)
+[👉 **Nutzer auf dem chinesischen Festland: Hier zum Download klicken**](https://jeikcode.top)
 
 ### 1. Einzeiler-Installation & KI-gestütztes Setup (empfohlen)
 

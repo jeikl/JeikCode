@@ -39,7 +39,7 @@ JeikCode is a Rust-powered AI coding agent for real repositories. It combines na
 
 ## 🚀 Installation & Quickstart
 
-[👉 **Mainland China Users: Click here to download (Official Site & Mirrors)**](https://jeikcode.top)
+[👉 **Mainland China Users: Click here to download**](https://jeikcode.top)
 
 ### 1. One-Line Installation & AI-Assisted Setup (Recommended)
 

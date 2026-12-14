@@ -39,7 +39,7 @@ JeikCode là agent lập trình AI dựa trên Rust dành cho kho mã thực t�
 
 ## 🚀 Cài đặt và bắt đầu nhanh
 
-[👉 **Người dùng tại Trung Quốc đại lục: Nhấn vào đây để tải xuống (Trang chủ & Mirror)**](https://jeikcode.top)
+[👉 **Người dùng tại Trung Quốc đại lục: Nhấn vào đây để tải xuống**](https://jeikcode.top)
 
 ### 1. Cài đặt một dòng & Nhờ AI cài đặt (khuyến nghị)
 

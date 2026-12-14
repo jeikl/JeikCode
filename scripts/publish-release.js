@@ -211,7 +211,7 @@ function renderReleaseNotes(tag, section) {
   const lines = [
     `## 🚀 Downloads & Installation`,
     '',
-    '> 🇨🇳 **中国大陆点击此处下载**：[https://jeikcode.top](https://jeikcode.top)（官网首页提供一键镜像切换、自动测速与加速命令）',
+    '[👉 **中国大陆点击此处下载**](https://jeikcode.top)',
     '',
     '### 1. One-Line Terminal Installation (Recommended · Desktop + TUI / CLI)',
     '',

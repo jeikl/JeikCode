@@ -39,7 +39,7 @@ JeikCode est un agent de programmation IA basé sur Rust, conçu pour les dépô
 
 ## 🚀 Installation et démarrage rapide
 
-[👉 **Utilisateurs en Chine continentale : cliquez ici pour télécharger (Site officiel & miroirs)**](https://jeikcode.top)
+[👉 **Utilisateurs en Chine continentale : cliquez ici pour télécharger**](https://jeikcode.top)
 
 ### 1. Installation en une ligne et avec l'IA (recommandée)
 

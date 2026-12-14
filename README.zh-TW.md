@@ -39,7 +39,7 @@ JeikCode 是一款基於 Rust 的 AI 程式設計智慧體，面向真實程式�
 
 ## 🚀 安裝與起步 (Installation)
 
-[👉 **中國大陸點擊此處下載（前往官網鏡像加速頁）**](https://jeikcode.top)
+[👉 **中國大陸點擊此處下載**](https://jeikcode.top)
 
 ### 1. 一鍵安裝與 AI 幫我裝（首選推薦）
 

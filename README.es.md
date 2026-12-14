@@ -39,7 +39,7 @@ JeikCode es un agente de programación con IA basado en Rust para repositorios r
 
 ## 🚀 Instalación y inicio rápido
 
-[👉 **Usuarios en China continental: haz clic aquí para descargar (Sitio oficial y espejos)**](https://jeikcode.top)
+[👉 **Usuarios en China continental: haz clic aquí para descargar**](https://jeikcode.top)
 
 ### 1. Instalación en una línea y con IA (recomendada)
 
