@@ -508,7 +508,16 @@ function Install-DesktopPackage {
 
     Write-Host "==> Running desktop installer $DesktopFilename (includes jeikcode CLI/TUI)..."
     try {
-        $proc = Start-Process -FilePath $DesktopDest -Wait -PassThru
+        # Use Process.WaitForExit() instead of Start-Process -Wait: PowerShell's -Wait
+        # can block until detached child apps launched on the NSIS Finish page exit.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $DesktopDest
+        $psi.UseShellExecute = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if (-not $proc) {
+            throw "Failed to launch desktop installer $DesktopFilename."
+        }
+        $proc.WaitForExit()
         if ($proc.ExitCode -ne 0) {
             throw "Desktop installer exited with code $($proc.ExitCode)."
         }
