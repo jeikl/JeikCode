@@ -7,37 +7,9 @@ JeikCode поставляется в двух вариантах на едино
 
 ## Установка одной командой (рекомендуется: автоустановка Десктопа + TUI)
 
-Скрипт установки автоматически определяет ОС и архитектуру CPU, проверяет SHA256 и размер файла и предлагает установку Десктопа или TUI в зависимости от платформы. Выберите подходящий источник:
+Скрипт установки автоматически определяет ОС и архитектуру CPU, проверяет SHA256 и размер файла и предлагает установку Десктопа или TUI в зависимости от платформы. Выберите официальный скрипт GitHub или пользовательское зеркало:
 
-### 1. Официальный сайт JeikCode (материковый Китай + весь мир, рекомендуется)
-
-**Linux / macOS / OpenWrt (Terminal / Shell)**
-
-```bash
-curl -fsSL https://jeikcode.top/install.sh | sh
-```
-
-**Windows (PowerShell)**
-
-```powershell
-irm https://jeikcode.top/install.ps1 | iex
-```
-
-**Неинтерактивная установка (для Agent / CI)**
-
-```bash
-# Linux / macOS / OpenWrt: -y — выбор по умолчанию для платформы, -n — только TUI
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): -y — установка Desktop, -n — только TUI
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
-```
-
-### 2. Прямой скрипт с GitHub
+### 1. Прямой скрипт с GitHub
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
@@ -51,7 +23,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-### 3. Пользовательское зеркало или GitHub-прокси
+**Неинтерактивная установка (для Agent / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: -y — выбор по умолчанию для платформы, -n — только TUI
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y — установка Desktop, -n — только TUI
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n
+```
+
+### 2. Пользовательское зеркало или GitHub-прокси
 
 Достаточно одной переменной `JEIKCODE_MIRROR` (поддерживает префикс GitHub-прокси, шаблон `{url}` или корневое зеркало Releases):
 

@@ -3720,11 +3720,11 @@ mod tests {
     fn binary_url_shape() {
         assert_eq!(
             binary_url("6.0.0", "windows-x64"),
-            "https://jeikcode.top/releases/download/v6.0.0/jeikcode-v6.0.0-windows-x64.exe"
+            "https://github.com/jeikl/JeikCode/releases/download/v6.0.0/jeikcode-v6.0.0-windows-x64.exe"
         );
         assert_eq!(
             binary_url("v7.0.0", "windows-x64"),
-            "https://jeikcode.top/releases/download/v7.0.0/jeikcode-v7.0.0-windows-x64.exe"
+            "https://github.com/jeikl/JeikCode/releases/download/v7.0.0/jeikcode-v7.0.0-windows-x64.exe"
         );
     }
 
@@ -3752,7 +3752,7 @@ mod tests {
                 "JeikCode.Desktop_7.5.6_x64-setup.exe",
                 "https://github.com/jeikl/JeikCode/releases/download/v7.5.6/JeikCode.Desktop_7.5.6_x64-setup.exe",
             ),
-            "https://jeikcode.top/releases/download/v7.5.6/JeikCode.Desktop_7.5.6_x64-setup.exe"
+            "https://github.com/jeikl/JeikCode/releases/download/v7.5.6/JeikCode.Desktop_7.5.6_x64-setup.exe"
         );
         assert_eq!(
             resolve_asset_download_url("7.5.6", "", "https://fallback.example/file.exe"),

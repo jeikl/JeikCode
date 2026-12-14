@@ -7,37 +7,9 @@ JeikCode ofrece dos líneas de producto desde el mismo núcleo en Rust:
 
 ## Instalación en una línea (Recomendado: Escritorio + TUI automáticos)
 
-El instalador en una línea detecta automáticamente tu sistema operativo y arquitectura de CPU, verifica el SHA256 y el tamaño del archivo, y te guía para instalar Escritorio o TUI según tu plataforma. Elige cualquiera de los tres canales:
+El instalador en una línea detecta automáticamente tu sistema operativo y arquitectura de CPU, verifica el SHA256 y el tamaño del archivo, y te guía para instalar Escritorio o TUI según tu plataforma. Elige el script nativo de GitHub o un espejo personalizado:
 
-### 1. Sitio oficial de JeikCode (China continental + Global, Recomendado)
-
-**Linux / macOS / OpenWrt (Terminal / Shell)**
-
-```bash
-curl -fsSL https://jeikcode.top/install.sh | sh
-```
-
-**Windows (PowerShell)**
-
-```powershell
-irm https://jeikcode.top/install.ps1 | iex
-```
-
-**Instalación no interactiva (para Agent / CI)**
-
-```bash
-# Linux / macOS / OpenWrt: -y acepta el valor predeterminado, -n instala solo TUI
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): -y instala Desktop, -n instala solo TUI
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
-```
-
-### 2. Script nativo de GitHub
+### 1. Script nativo de GitHub
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
@@ -51,7 +23,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-### 3. Espejo o proxy de GitHub personalizado
+**Instalación no interactiva (para Agent / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: -y acepta el valor predeterminado, -n instala solo TUI
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y instala Desktop, -n instala solo TUI
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n
+```
+
+### 2. Espejo o proxy de GitHub personalizado
 
 Solo necesitas `JEIKCODE_MIRROR` (admite prefijo de proxy GitHub, plantilla `{url}` o raíz de espejo Releases):
 

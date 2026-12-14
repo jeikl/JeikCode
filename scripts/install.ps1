@@ -1,8 +1,8 @@
 # JeikCode installer for Windows -- PowerShell
 #
-#   irm https://jeikcode.top/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y   # non-interactive (Desktop)
-#   & ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n   # non-interactive (TUI only)
+#   irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y   # non-interactive (Desktop)
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n   # non-interactive (TUI only)
 #
 # Env overrides:
 #   $env:JEIKCODE_VERSION              release tag (default: latest release asset latest.json)
@@ -23,8 +23,6 @@ param(
     [switch]$Both,
     [Alias("h")][switch]$Help
 )
-
-# __JEIKCODE_MIRROR_DEFAULT__
 
 $ErrorActionPreference = "Stop"
 

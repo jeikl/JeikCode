@@ -4,28 +4,28 @@
 
 ## 1. One-Line Install & Default Update Sources
 
-JeikCode uses the official accelerated endpoint `jeikcode.top` by default (with automatic fallback to GitHub Releases) and supports unified mirror overrides:
+JeikCode pulls installation and update artifacts directly from official GitHub Releases by default and supports unified mirror overrides:
 
 ### Quick Install (Auto-detects OS/Arch and Desktop/TUI Prompt)
 
 ```bash
 # Linux / macOS / OpenWrt
-curl -fsSL https://jeikcode.top/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 
 # Windows (PowerShell)
-irm https://jeikcode.top/install.ps1 | iex
+irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
 - Install mode override: `JEIKCODE_INSTALL_MODE=auto|desktop|tui|cli|both` (default `auto`).
 
 ### Update Endpoints & Environment Overrides
 
-| Item | Default Primary (GitHub Fallback) | Environment Variable Override | Description |
+| Item | Default Official Source | Environment Variable Override | Description |
 | :--- | :--- | :--- | :--- |
 | **Unified Mirror** | - | `JEIKCODE_MIRROR` | Overrides manifests and downloads uniformly (proxy prefix, `{url}` template, or `/releases` root mirror). |
-| **Version Manifest** | `https://jeikcode.top/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | Contains platform versions, SHA256 checksums, and asset sizes. |
-| **Download Base** | `https://jeikcode.top/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | Concatenates `/{version}/{asset_name}` to download binary packages. |
-| **Official Repository** | `https://github.com/jeikl/JeikCode` | - | Official source repository and GitHub Releases fallback. |
+| **Version Manifest** | `https://github.com/jeikl/JeikCode/releases/latest/download/latest.json` | `JEIKCODE_UPDATE_MANIFEST_URL` | Contains platform versions, SHA256 checksums, and asset sizes. |
+| **Download Base** | `https://github.com/jeikl/JeikCode/releases/download` | `JEIKCODE_UPDATE_DOWNLOAD_BASE` | Concatenates `/{version}/{asset_name}` to download binary packages. |
+| **Official Repository** | `https://github.com/jeikl/JeikCode` | - | Official source repository and GitHub Releases endpoint. |
 
 ---
 
@@ -39,10 +39,10 @@ Configure at the **very top of `~/.jeikcode/config.toml` (before any `[table]`)*
 # ==============================================================================
 
 # Custom version manifest URL
-update_manifest_url = "https://jeikcode.top/releases/latest/download/latest.json"
+update_manifest_url = "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json"
 
 # Custom binary download base URL
-update_download_base = "https://jeikcode.top/releases/download"
+update_download_base = "https://github.com/jeikl/JeikCode/releases/download"
 
 # Automatically check and download updates in background (default false)
 auto_update = false

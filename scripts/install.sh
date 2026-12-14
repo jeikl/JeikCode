@@ -1,9 +1,9 @@
 #!/bin/sh
 # JeikCode installer — curl | sh
 #
-#   curl -fsSL https://jeikcode.top/install.sh | sh
-#   curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y   # non-interactive (platform default)
-#   curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n   # non-interactive (TUI only)
+#   curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y   # non-interactive (platform default)
+#   curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n   # non-interactive (TUI only)
 #
 # Flags:
 #   -y, --yes                    non-interactive; accept platform default without prompting

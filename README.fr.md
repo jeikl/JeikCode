@@ -65,12 +65,12 @@ Aidez l'utilisateur à installer JeikCode. En cas de doute, vérifiez son OS et 
 
 ```bash
 # Linux / macOS / OpenWrt
-curl -fsSL https://jeikcode.top/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://jeikcode.top/install.ps1 | iex
+irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
 > Les appareils sans interface (box, NAS, routeurs logiciels) n'ont besoin que du binaire CLI. Voir [Options d'installation](https://jeikcode.top/fr/guide/installation).

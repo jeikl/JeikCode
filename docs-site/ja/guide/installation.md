@@ -7,37 +7,9 @@ JeikCode は共通の Rust コアから 2 つのエディションを提供し�
 
 ## ワンラインインストール（推奨：デスクトップ + TUI を自動インストール）
 
-ワンラインインストーラーは OS と CPU アーキテクチャを自動検出し、SHA256 とファイルサイズを検証したうえで、環境に合わせてデスクトップまたは TUI のインストールを案内します。通信環境に応じて以下の 3 通りから選べます：
+ワンラインインストーラーは OS と CPU アーキテクチャを自動検出し、SHA256 とファイルサイズを検証したうえで、環境に合わせてデスクトップまたは TUI のインストールを案内します。通信環境に応じて GitHub 公式スクリプトまたはカスタムミラーを選択できます：
 
-### 1. JeikCode 公式ミラー（中国本土 + 海外対応・推奨）
-
-**Linux / macOS / OpenWrt（Terminal / Shell）**
-
-```bash
-curl -fsSL https://jeikcode.top/install.sh | sh
-```
-
-**Windows（PowerShell）**
-
-```powershell
-irm https://jeikcode.top/install.ps1 | iex
-```
-
-**非対話インストール（Agent / CI 向け）**
-
-```bash
-# Linux / macOS / OpenWrt: -y でプラットフォーム既定、-n で TUI のみインストール
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): -y でデスクトップ版、-n で TUI のみインストール
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
-```
-
-### 2. GitHub 公式スクリプト
+### 1. GitHub 公式スクリプト
 
 **Linux / macOS / OpenWrt（Terminal / Shell）**
 
@@ -51,7 +23,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-### 3. カスタムミラー / GitHub プロキシ
+**非対話インストール（Agent / CI 向け）**
+
+```bash
+# Linux / macOS / OpenWrt: -y でプラットフォーム既定、-n で TUI のみインストール
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y でデスクトップ版、-n で TUI のみインストール
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n
+```
+
+### 2. カスタムミラー / GitHub プロキシ
 
 `JEIKCODE_MIRROR` 1つで GitHub プロキシ接頭辞、`{url}` テンプレート、Releases ミラーすべてに対応します：
 

@@ -71,10 +71,10 @@ const HOSTED_CODINGPLAN_API_BASE: &str = "";
 const HOSTED_CODINGPLAN_LLM_BASE_URL: &str = "";
 /// Release asset, same idea as Antigravity's `updater.json`. Not a file on
 /// `main`, so publishing does not add a commit downstream must pull.
-/// Uses `jeikcode.top` (Cloudflare R2 + CDN) as primary with GitHub fallback.
+/// Uses official GitHub Releases by default (overridable via `JEIKCODE_MIRROR`).
 const HOSTED_UPDATE_MANIFEST_URL: &str =
-    "https://jeikcode.top/releases/latest/download/latest.json";
-const HOSTED_UPDATE_DOWNLOAD_BASE: &str = "https://jeikcode.top/releases/download";
+    "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json";
+const HOSTED_UPDATE_DOWNLOAD_BASE: &str = "https://github.com/jeikl/JeikCode/releases/download";
 const FALLBACK_UPDATE_MANIFEST_URL: &str =
     "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json";
 const FALLBACK_UPDATE_DOWNLOAD_BASE: &str = "https://github.com/jeikl/JeikCode/releases/download";

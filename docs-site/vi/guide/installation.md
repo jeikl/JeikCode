@@ -7,37 +7,9 @@ JeikCode cung cấp hai dòng sản phẩm từ cùng một lõi Rust:
 
 ## Cài đặt một dòng (Khuyên dùng: Tự động cài Desktop + TUI)
 
-Trình cài đặt một dòng tự động nhận diện hệ điều hành và kiến trúc CPU, xác minh SHA256 và kích thước tệp, rồi hướng dẫn bạn cài đặt Desktop hoặc TUI. Chọn một trong ba kênh dưới đây:
+Trình cài đặt một dòng tự động nhận diện hệ điều hành và kiến trúc CPU, xác minh SHA256 và kích thước tệp, rồi hướng dẫn bạn cài đặt Desktop hoặc TUI. Chọn script gốc từ GitHub hoặc mirror tùy chỉnh:
 
-### 1. Trang chính thức JeikCode (Hỗ trợ Trung Quốc đại lục + Quốc tế, Khuyên dùng)
-
-**Linux / macOS / OpenWrt (Terminal / Shell)**
-
-```bash
-curl -fsSL https://jeikcode.top/install.sh | sh
-```
-
-**Windows (PowerShell)**
-
-```powershell
-irm https://jeikcode.top/install.ps1 | iex
-```
-
-**Cài đặt không tương tác (Phù hợp Agent / CI)**
-
-```bash
-# Linux / macOS / OpenWrt: -y chọn mặc định theo nền tảng, -n chỉ cài TUI
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): -y cài Desktop, -n chỉ cài TUI
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
-```
-
-### 2. Script gốc từ GitHub
+### 1. Script gốc từ GitHub
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
@@ -51,7 +23,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-### 3. Tùy chỉnh Mirror hoặc GitHub Proxy
+**Cài đặt không tương tác (Phù hợp Agent / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: -y chọn mặc định theo nền tảng, -n chỉ cài TUI
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): -y cài Desktop, -n chỉ cài TUI
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n
+```
+
+### 2. Tùy chỉnh Mirror hoặc GitHub Proxy
 
 Chỉ cần đặt `JEIKCODE_MIRROR` (tự động hỗ trợ tiền tố proxy GitHub, mẫu `{url}` hoặc mirror Releases):
 

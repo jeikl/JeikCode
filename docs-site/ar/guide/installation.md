@@ -7,37 +7,9 @@
 
 ## التثبيت بأمر واحد (موصى به: تثبيت تلقائي لسطح المكتب + TUI)
 
-يكتشف المثبّت تلقائياً نظام التشغيل ومعمارية المعالج، ويتحقق من SHA256 وحجم الملف، ثم يوجّهك لتثبيت تطبيق سطح المكتب أو TUI حسب منصتك. اختر أياً من القنوات الثلاث التالية:
+يكتشف المثبّت تلقائياً نظام التشغيل ومعمارية المعالج، ويتحقق من SHA256 وحجم الملف، ثم يوجّهك لتثبيت تطبيق سطح المكتب أو TUI حسب منصتك. اختر سكربت GitHub الأصلي أو مرآة مخصّصة:
 
-### 1. موقع JeikCode الرسمي (يدعم البر الرئيسي الصيني + العالمي، موصى به)
-
-**Linux / macOS / OpenWrt (Terminal / Shell)**
-
-```bash
-curl -fsSL https://jeikcode.top/install.sh | sh
-```
-
-**Windows (PowerShell)**
-
-```powershell
-irm https://jeikcode.top/install.ps1 | iex
-```
-
-**التثبيت غير التفاعلي (مناسب لـ Agent / CI)**
-
-```bash
-# Linux / macOS / OpenWrt: ‎-y يعتمد افتراضي المنصة، ‎-n يثبت TUI فقط
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -y
-curl -fsSL https://jeikcode.top/install.sh | sh -s -- -n
-```
-
-```powershell
-# Windows (PowerShell): ‎-y يثبت Desktop، ‎-n يثبت TUI فقط
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -y
-& ([scriptblock]::Create((irm https://jeikcode.top/install.ps1))) -n
-```
-
-### 2. سكربت GitHub الأصلي
+### 1. سكربت GitHub الأصلي
 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
@@ -51,7 +23,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-### 3. مرآة مخصّصة أو وكيل GitHub
+**التثبيت غير التفاعلي (مناسب لـ Agent / CI)**
+
+```bash
+# Linux / macOS / OpenWrt: ‎-y يعتمد افتراضي المنصة، ‎-n يثبت TUI فقط
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -y
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh -s -- -n
+```
+
+```powershell
+# Windows (PowerShell): ‎-y يثبت Desktop، ‎-n يثبت TUI فقط
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -y
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1))) -n
+```
+
+### 2. مرآة مخصّصة أو وكيل GitHub
 
 يكفي متغير واحد `JEIKCODE_MIRROR` (يدعم بادئة وكيل GitHub أو قالب `{url}` أو مرآة Releases):
 

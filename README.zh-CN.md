@@ -65,12 +65,12 @@ JeikCode 是一款基于 Rust 的 AI 编程智能体，面向真实代码仓库�
 
 ```bash
 # Linux / macOS / OpenWrt
-curl -fsSL https://jeikcode.top/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://jeikcode.top/install.ps1 | iex
+irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
 > 无头设备（盒子、NAS、软路由）只需要 CLI 二进制；更多镜像与安装方式见 [完整安装指南](https://jeikcode.top/zh/guide/installation)。

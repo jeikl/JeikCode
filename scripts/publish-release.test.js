@@ -77,6 +77,9 @@ test('release notes desktop links do not 404 (uses dot instead of space) and ins
   assert.doesNotMatch(notes, /推荐安装包/);
   assert.doesNotMatch(notes, /下载 Windows/);
   assert.doesNotMatch(notes, /终端一键安装/);
+  assert.doesNotMatch(notes, /jeikcode\.top/);
+  assert.match(notes, /https:\/\/raw\.githubusercontent\.com\/jeikl\/JeikCode\/main\/scripts\/install\.sh/);
+  assert.match(notes, /https:\/\/raw\.githubusercontent\.com\/jeikl\/JeikCode\/main\/scripts\/install\.ps1/);
 });
 
 test('cargo lock only bumps workspace package versions', () => {
@@ -167,8 +170,9 @@ test('buildReleaseSection preserves English block, separator, and Chinese block 
   const fullNotes = renderReleaseNotes(tag, section1);
   assert.match(fullNotes, /^## 🚀 Downloads & Installation\n/);
   assert.match(fullNotes, /JeikCode\.Desktop_7\.1\.50_x64-setup\.exe/);
-  assert.match(fullNotes, /https:\/\/jeikcode\.top\/install\.sh/);
-  assert.match(fullNotes, /https:\/\/jeikcode\.top\/install\.ps1/);
+  assert.match(fullNotes, /https:\/\/raw\.githubusercontent\.com\/jeikl\/JeikCode\/main\/scripts\/install\.sh/);
+  assert.match(fullNotes, /https:\/\/raw\.githubusercontent\.com\/jeikl\/JeikCode\/main\/scripts\/install\.ps1/);
+  assert.doesNotMatch(fullNotes, /jeikcode\.top/);
   assert.match(fullNotes, /Click here to view in CHANGELOG\.md/);
   assert.doesNotMatch(fullNotes, /Upstream HTTP\/2/);
   assert.match(fullNotes, /---\n\n- \*\*\[上游 HTTP\/2 协议\]/);

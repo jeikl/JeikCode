@@ -11,8 +11,8 @@ const rootRef = ref<HTMLElement | null>(null)
 const open = ref(false)
 const copied = ref<'ai' | 'unix' | 'windows' | null>(null)
 
-const unixCommand = 'curl -fsSL https://jeikcode.top/install.sh | sh'
-const windowsCommand = 'irm https://jeikcode.top/install.ps1 | iex'
+const unixCommand = 'curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh'
+const windowsCommand = 'irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex'
 
 function toggleOpen() {
   open.value = !open.value
@@ -96,7 +96,7 @@ onBeforeUnmount(() => {
               {{ copied === 'unix' ? m.copied : m.copy }}
             </button>
           </div>
-          <code><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">https://jeikcode.top/install.sh</span> <span class="syntax-pipe">|</span> <span class="syntax-command">sh</span></code>
+          <code><span class="syntax-command">curl</span> <span class="syntax-flag">-fsSL</span> <span class="syntax-url">https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh</span> <span class="syntax-pipe">|</span> <span class="syntax-command">sh</span></code>
         </div>
 
         <div class="install-option">
@@ -109,7 +109,7 @@ onBeforeUnmount(() => {
               {{ copied === 'windows' ? m.copied : m.copy }}
             </button>
           </div>
-          <code><span class="syntax-command">irm</span> <span class="syntax-url">https://jeikcode.top/install.ps1</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
+          <code><span class="syntax-command">irm</span> <span class="syntax-url">https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1</span> <span class="syntax-pipe">|</span> <span class="syntax-command">iex</span></code>
         </div>
 
         <a class="desktop-option" href="https://github.com/jeikl/JeikCode/releases/latest" target="_blank" rel="noopener noreferrer">
@@ -140,8 +140,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 12px;
-  margin-top: 26px;
+  gap: 14px;
+  margin-top: 30px;
 }
 
 .install-wrap {
@@ -154,11 +154,11 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 12px;
-  min-height: 48px;
-  padding: 0 22px;
-  border-radius: 8px;
+  min-height: 54px;
+  padding: 0 28px;
+  border-radius: 10px;
   font-family: var(--vp-font-family-base);
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 500;
   font-feature-settings: "cv11", "ss01";
   letter-spacing: -0.01em;
@@ -212,8 +212,8 @@ onBeforeUnmount(() => {
   left: 50%;
   transform: translateX(-50%);
   z-index: 20;
-  width: min(680px, calc(100vw - 32px));
-  padding: 8px;
+  width: min(820px, calc(100vw - 32px));
+  padding: 10px;
   border: 1px solid var(--preview-border-strong);
   border-radius: 14px;
   background: var(--preview-surface);
@@ -252,7 +252,7 @@ onBeforeUnmount(() => {
 .desktop-option strong {
   color: var(--vp-c-text-1);
   font-family: var(--vp-font-family-base);
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 500;
   font-feature-settings: "cv11", "ss01";
   letter-spacing: -0.01em;
@@ -278,8 +278,8 @@ onBeforeUnmount(() => {
 .ai-prompt-text {
   margin: 0;
   color: var(--vp-c-text-2);
-  font-size: 12.5px;
-  line-height: 1.6;
+  font-size: 13.5px;
+  line-height: 1.65;
   white-space: normal;
   word-break: break-word;
 }
@@ -291,7 +291,7 @@ onBeforeUnmount(() => {
   padding-bottom: 2px;
   color: var(--vp-c-text-2);
   font-family: var(--vp-font-family-mono);
-  font-size: 12px;
+  font-size: 13px;
   font-variant-ligatures: none;
   line-height: 1.7;
   scrollbar-color: var(--preview-border-strong) transparent;
