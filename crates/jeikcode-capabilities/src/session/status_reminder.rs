@@ -245,9 +245,10 @@ fn append_background_task_lines(runtime: &BashRuntimeState, lines: &mut Vec<Stri
 }
 
 /// One `[Active Background Tasks]` row: what runs, the wrapper shell's own pid, and the
-/// stop recipe that covers the WHOLE tree (`stop_hint`). The start message carries the
-/// workload's own WinPID + Git-Bash pid (see `bash.rs::render_background_pid_block`) —
-/// this row stays compact because the tree kill is always sufficient.
+/// stop recipe that covers the WHOLE tree (`stop_hint`). The start message carries both
+/// the wrapper shell's `WinPID` and the workload's WinPID / Git-Bash pid (see
+/// `bash.rs::render_background_pid_block`) — this row stays compact because the tree kill
+/// is always sufficient.
 #[cfg(feature = "tools")]
 fn active_task_line(t: &ActiveBackgroundTask) -> String {
     let pid_label = if cfg!(windows) { "WinPID" } else { "pid" };

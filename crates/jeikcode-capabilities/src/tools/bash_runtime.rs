@@ -31,8 +31,9 @@ pub const PROMOTED_MARK: &str = "[bash promoted to long job]";
 ///   session — verified: `kill <wrapper msys pid>` → "No such process"), and a bare
 ///   `taskkill /F /PID <pid>` ORPHANS the workload because the real process
 ///   (python/node/…) is a CHILD of the wrapper — `/T` is what makes it complete.
-///   The start message therefore reports the WORKLOAD's own WinPID + MSYS pid
-///   (which `kill` CAN signal) and keeps this wrapper form as the tree-kill fallback.
+///   The start message therefore reports the wrapper's `WinPID` alongside the
+///   WORKLOAD's own `WinPID` + MSYS pid (which `kill` CAN signal) and keeps this
+///   wrapper form as the tree-kill recipe.
 /// - Unix: the wrapper leads its own process group, so the negative-pid form stops
 ///   the whole tree.
 pub fn stop_hint(pid: u32) -> String {

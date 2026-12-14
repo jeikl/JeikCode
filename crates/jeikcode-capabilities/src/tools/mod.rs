@@ -26,7 +26,6 @@
 
 use ignore::WalkBuilder;
 use jeikcode_kernel::tool::{ToolRegistry, ToolResult};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1221,25 +1220,6 @@ fn root_is_gitignored(root: &Path, policy_root: &Path) -> bool {
         .is_ignore()
 }
 
-pub(crate) fn for_each_project_entry(
-    root: &Path,
-    policy_root: &Path,
-    hidden: bool,
-    include_ignored: bool,
-    include_logs: bool,
-    visit: impl FnMut(&ignore::DirEntry) -> bool,
-) {
-    let _ = for_each_project_entry_with_options(
-        root,
-        policy_root,
-        hidden,
-        include_ignored,
-        include_logs,
-        None,
-        visit,
-    );
-}
-
 enum PreparedProjectWalk {
     Cancelled,
     UploadStore(WalkBuilder),
@@ -1313,122 +1293,11 @@ fn prepare_project_walk(
     }
 }
 
-/// 三层搜索可见性遍历（F4 + F5 + N4 + N5③）：
+/// 多线程并行三层搜索可见性遍历（F4 + F5 + N4 + N5③）：
 /// 1. 隐私层无条件拦截：`.codegraphignore.graph` + `is_hard_sensitive_path` 永远生效，仅累计无上限下限计数与规则来源（绝不泄露目标路径）；
 /// 2. 噪音层恢复 `.gitignore` + `.codegraphignore`；显式指向忽略目录（`path=".jeik"` / `path="logs"` / gitignored 目录）或 `include_ignored=true` 自动穿透；
 /// 3. 工作区外严禁调用 `load_deep`（直接 `IgnorePolicy::load`，0 递归）；
-/// 4. 贯通 `cancel` 取消令牌（每 128 步轮询）与 `MAX_WALK_ENTRIES` 硬上限（工作区内 100K / 工作区外 50K）。
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn for_each_project_entry_with_options(
-    root: &Path,
-    policy_root: &Path,
-    hidden: bool,
-    include_ignored: bool,
-    include_logs: bool,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
-    mut visit: impl FnMut(&ignore::DirEntry) -> bool,
-) -> WalkReport {
-    let in_workspace = root.starts_with(policy_root);
-    let max_entries = if in_workspace {
-        MAX_WALK_ENTRIES_IN_WORKSPACE
-    } else {
-        MAX_WALK_ENTRIES_OUTSIDE
-    };
-    let mut report = WalkReport {
-        hit_entry_cap: false,
-        max_entries,
-        cancelled: false,
-        skipped_sensitive_total: 0,
-        skipped_sensitive_source: None,
-    };
-    let skipped_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let skipped_source = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
-    let mut seen = HashSet::<PathBuf>::new();
-    let mut stopped = false;
-    let mut total_visited = 0usize;
-
-    let mut run = |mut builder: WalkBuilder,
-                   scan_ignored: bool,
-                   scan_logs: bool,
-                   policy: Option<Arc<crate::ignore_policy::IgnorePolicy>>,
-                   enforce_sensitive: bool| {
-        if stopped {
-            return;
-        }
-        apply_skip_dirs(
-            &mut builder,
-            scan_ignored,
-            scan_logs,
-            policy,
-            enforce_sensitive,
-            Some(Arc::clone(&skipped_count)),
-            Some(Arc::clone(&skipped_source)),
-        );
-        let mut loop_count = 0usize;
-        for entry in builder.build().flatten() {
-            if !seen.insert(entry.path().to_path_buf()) {
-                continue;
-            }
-            total_visited += 1;
-            if total_visited > max_entries {
-                report.hit_entry_cap = true;
-                stopped = true;
-                return;
-            }
-            loop_count += 1;
-            if loop_count >= 128 {
-                loop_count = 0;
-                if cancel.is_some_and(|c| c.is_cancelled()) {
-                    report.cancelled = true;
-                    stopped = true;
-                    return;
-                }
-                std::thread::yield_now();
-            }
-            if !visit(&entry) {
-                stopped = true;
-                return;
-            }
-        }
-    };
-
-    match prepare_project_walk(
-        root,
-        policy_root,
-        hidden,
-        include_ignored,
-        include_logs,
-        None,
-        cancel,
-    ) {
-        PreparedProjectWalk::Cancelled => {
-            report.cancelled = true;
-            return report;
-        }
-        PreparedProjectWalk::UploadStore(b) => {
-            run(b, true, true, None, false);
-            return report;
-        }
-        PreparedProjectWalk::Main {
-            builder,
-            allow_noise,
-            include_logs,
-            policy,
-        } => {
-            run(builder, allow_noise, include_logs, Some(policy), true);
-        }
-    }
-
-    report.skipped_sensitive_total = skipped_count.load(std::sync::atomic::Ordering::Relaxed);
-    if let Ok(guard) = skipped_source.lock() {
-        report.skipped_sensitive_source = guard.clone();
-    }
-    report
-}
-
-/// 多线程并行版本（基于 `ignore::WalkBuilder::build_parallel()`）：
-/// 保持与 `for_each_project_entry_with_options` 完全一致的三层可见性、敏感下限计数、`max_entries`、
-/// `cancel` 与可选 `max_depth` 剪枝契约，为 `grep`/`glob` 提供接近原生 `rg` 的多核遍历吞吐。
+/// 4. 贯通 `cancel` 取消令牌（每 128 步轮询）与 `MAX_WALK_ENTRIES` 硬上限（工作区内 100K / 工作区外 50K），为 `grep`/`glob` 提供多核遍历吞吐。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn for_each_project_entry_parallel<T: Send>(
     root: &Path,

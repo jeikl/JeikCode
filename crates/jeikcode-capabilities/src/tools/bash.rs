@@ -768,9 +768,8 @@ impl Tool for BashTool {
                 }
             });
 
-            // Report ids a model can ACT on: the workload's WinPID (`taskkill`) plus
-            // its Git-Bash pid (`kill`) — see `render_background_pid_block` for why the
-            // wrapper shell's number alone is not enough.
+            // Collect actionable child PIDs (Git Bash pid + WinPID) alongside the outer wrapper
+            // WinPID so the `PID:` line directly aligns with `Stop:` and `[Active Background Tasks]`.
             #[cfg(target_os = "windows")]
             let workloads = if startup_observation_cancelled {
                 Vec::new()
@@ -1782,9 +1781,10 @@ async fn port_accepts_loopback(port: u16) -> bool {
 ///
 /// Printing ONE number without its semantics is what made the old report
 /// untrustworthy (`kill <pid>` → "No such process"; `taskkill /F /PID` → orphan).
-/// Windows therefore prints the workload's TWO real ids with the recipe for each,
-/// and falls back to the wrapper's `WinPID` + whole-tree kill when no workload child
-/// can be attributed yet. Unix prints the process-group recipe (the wrapper leads it).
+/// Windows therefore prints the wrapper shell's `WinPID` (also shown in
+/// `[Active Background Tasks]` and used by `taskkill /F /T`) together with each
+/// workload's MSYS / Windows IDs so `PID:` and `Stop:` align directly. Unix prints
+/// the process-group recipe (the wrapper leads it).
 fn render_background_pid_block(
     wrapper_winpid: u32,
     workloads: &[(u32, Option<u32>, String)],
@@ -1797,12 +1797,12 @@ fn render_background_pid_block(
     if workloads.is_empty() {
         return format!(
             "PID: WinPID {wrapper_winpid} (wrapper shell — no child process attributed yet)\n\
-             Stop: `taskkill /F /T /PID {wrapper_winpid}` (whole process tree)"
+             Stop: `taskkill /F /T /PID {wrapper_winpid}` (wrapper shell, whole tree)"
         );
     }
     const SHOWN: usize = 3;
     let shown = &workloads[..workloads.len().min(SHOWN)];
-    let mut pid_line = String::from("PID: ");
+    let mut pid_line = format!("PID: WinPID {wrapper_winpid} (wrapper shell); workload: ");
     for (index, (winpid, msys, name)) in shown.iter().enumerate() {
         if index > 0 {
             pid_line.push_str(", ");
@@ -1822,7 +1822,7 @@ fn render_background_pid_block(
         .filter_map(|(_, msys, _)| msys.map(|m| m.to_string()))
         .collect();
     let stop_line = if kill_ids.is_empty() {
-        format!("Stop: `taskkill /F /T /PID {wrapper_winpid}` (whole process tree)")
+        format!("Stop: `taskkill /F /T /PID {wrapper_winpid}` (wrapper shell, whole tree)")
     } else {
         format!(
             "Stop: `kill {}` (Git Bash) or `taskkill /F /T /PID {wrapper_winpid}` (wrapper shell, whole tree)",
@@ -9289,8 +9289,9 @@ mod background_pid_block_tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_block_reports_both_ids_then_falls_back_to_the_tree_kill() {
-        // Workload with a resolved Git-Bash pid → BOTH recipes, each named.
+        // Workload with a resolved Git-Bash pid → wrapper WinPID + workload IDs aligned with BOTH recipes.
         let one = render_background_pid_block(33596, &[(416, Some(676), "python".into())]);
+        assert!(one.contains("WinPID 33596 (wrapper shell)"), "{one}");
         assert!(
             one.contains("676 (Git Bash) / WinPID 416 (python)"),
             "{one}"
@@ -9308,11 +9309,17 @@ mod background_pid_block_tests {
             .map(|i| (400 + i, Some(700 + i), format!("w{i}")))
             .collect();
         let block = render_background_pid_block(33596, &many);
+        assert!(block.contains("WinPID 33596 (wrapper shell)"), "{block}");
         assert!(block.contains("(+2 more)"), "{block}");
         assert!(block.contains("`taskkill /F /T /PID 33596`"), "{block}");
 
         // A workload with no MSYS pid must NOT advertise a `kill` recipe.
         let winpid_only = render_background_pid_block(33596, &[(416, None, "python".into())]);
+        assert!(
+            winpid_only.contains("WinPID 33596 (wrapper shell)"),
+            "{winpid_only}"
+        );
+        assert!(winpid_only.contains("WinPID 416 (python)"), "{winpid_only}");
         assert!(!winpid_only.contains("`kill "), "{winpid_only}");
         assert!(
             winpid_only.contains("`taskkill /F /T /PID 33596`"),

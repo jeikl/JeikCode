@@ -7,15 +7,14 @@
 //! count + rule source); explicit `read` on a target file goes through `SensitivePathGate`.
 //! Smart-case when `case_insensitive` is omitted (insensitive unless the pattern has
 //! an uppercase letter); `true`/`false` force the mode. Regex mode treats a bare `{`
-//! as a literal (PCRE / GNU ERE semantics) instead of failing the build; a pattern
-//! that is still invalid falls back to a literal search.
+//! as a literal (PCRE / GNU ERE semantics); other invalid patterns fail explicitly.
 //! A `path` pointing at a single file ignores `glob`/`type`
 //! so models that pass both do not get a spurious "0 files searched".
 
 use super::output_artifact::ArtifactStore;
 use super::read::lenient_usize;
 use super::{
-    check_hard_skip_pattern_conflict, effective_search_timeout_secs, err, for_each_project_entry,
+    check_hard_skip_pattern_conflict, effective_search_timeout_secs, err,
     for_each_project_entry_parallel, for_each_upload_store_entry, format_search_timeout_hint,
     format_skipped_sensitive_badge, format_zero_match_dir_disclosure, is_log_dir, is_os_mega_root,
     list_first_level_subdirs_suffix, mega_root_downgrade_listing, not_found_hint, ok,
@@ -330,7 +329,7 @@ fn counted_repetition_chars(cs: &[char]) -> Option<usize> {
 }
 
 /// 构建正则匹配器：raw 构建失败时，用 `escape_bare_braces` 修正后重试一次，
-/// 仍失败则返回原始错误（由调用方决定是否再降级为全量字面量）。
+/// 仍失败则返回原始错误。
 fn build_regex_lenient(
     pat: &str,
     case_insensitive: bool,
@@ -494,7 +493,7 @@ impl Tool for GrepTool {
 
     // read-only → risk() defaults to Safe.
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
-        let (a, mut recovered) = match parse_grep_args(args) {
+        let (a, recovered) = match parse_grep_args(args) {
             Ok(v) => v,
             Err(e) => return e.into_tool_result(),
         };
@@ -503,29 +502,7 @@ impl Tool for GrepTool {
             .clone()
             .unwrap_or_else(|| ".".to_string())
             .replace('\\', "/");
-        let mut root = resolve_path(&raw, &ctx.working_dir);
-        // 路径落空时的兜底（避免“报错 → 模型再猜一轮”）：
-        // ① 工作区内存在唯一同名条目 → 直接搜它；
-        // ② 否则退到最近的、仍在工作区内的已存在祖先目录（同时列出 did-you-mean 候选）；
-        // ③ 都不可用（工作区外等）→ 保持原有报错语义（含最近祖先提示）。
-        if tokio::fs::metadata(&root).await.is_err() {
-            match missing_path_fallback(&raw, &root, &ctx.working_dir).await {
-                Some((fallback, notice)) => {
-                    root = fallback;
-                    recovered = Some(match recovered {
-                        Some(prev) => format!("{prev}\n{notice}"),
-                        None => notice,
-                    });
-                }
-                None => {
-                    let hint = not_found_hint(&root, &ctx.working_dir).await;
-                    return err(format!(
-                        "{}{hint}",
-                        format_path_not_found("grep", &raw, &root, &ctx.working_dir)
-                    ));
-                }
-            }
-        }
+        let root = resolve_path(&raw, &ctx.working_dir);
         let root_meta = match tokio::fs::metadata(&root).await {
             Ok(m) => m,
             Err(_) => {
@@ -605,22 +582,15 @@ impl Tool for GrepTool {
 
         let initial_matcher = if explicit_regex {
             let pat = make_pat(&a.pattern, false);
-            // 花括号宽容构建：`.sidebar {` / `function foo() {` 里的裸 `{` 不再让整串
-            // 正则构建失败（转而按字面量匹配），保住 `.`、`.*` 等真实正则语义。
+            // 花括号宽容构建：`.sidebar {` / `function foo() {` 里的裸 `{` 仍按字面量
+            // 处理，保住 `.`、`.*` 等真实正则语义；其余无效正则语法直接报错。
             match build_regex_lenient(&pat, is_case_insensitive) {
                 Ok(m) => m,
-                Err(_) => {
-                    let esc = regex::escape(&a.pattern);
-                    let pat = make_pat(&esc, true);
-                    match RegexMatcherBuilder::new()
-                        .case_insensitive(is_case_insensitive)
-                        .build(&pat)
-                    {
-                        Ok(m) => m,
-                        Err(e) => {
-                            return err(format!("grep: invalid pattern '{}': {e}", a.pattern))
-                        }
-                    }
+                Err(e) => {
+                    return err(format!(
+                        "grep: invalid regex '{}': {e} (use default is_regex=false for literal text search)",
+                        a.pattern
+                    ))
                 }
             }
         } else {
@@ -1175,88 +1145,6 @@ impl Tool for GrepTool {
 }
 
 const GREP_SHAPE: &str = r#"{"pattern":"<regex>","path":"<dir>"}"#;
-
-fn looks_like_explicit_file(raw_path: &str, resolved: &Path) -> bool {
-    !raw_path.ends_with('/') && resolved.extension().is_some_and(|ext| !ext.is_empty())
-}
-
-/// 目标路径不存在时的兜底搜索根（含写进输出的告示）。
-///
-/// 返回 `None` 表示不应兜底（例如最近祖先在工作区之外，或明确带扩展名的单文件路径缺失），
-/// 调用方保留原有报错语义（`is_error = true` + `Did you mean` / 最近目录条目提示）。
-async fn missing_path_fallback(
-    raw_path: &str,
-    resolved: &Path,
-    working_dir: &Path,
-) -> Option<(std::path::PathBuf, String)> {
-    // 先校验目标路径最近的已存在祖先是否仍在工作区内；
-    // 工作区外的外部绝对/相对路径绝不回退去搜工作区同名条目或祖先目录。
-    let base = tokio::fs::canonicalize(working_dir)
-        .await
-        .unwrap_or_else(|_| working_dir.to_path_buf());
-    let mut nearest_in_workspace: Option<std::path::PathBuf> = None;
-    let mut ancestor = resolved.parent();
-    while let Some(dir) = ancestor {
-        if let Ok(canonical) = tokio::fs::canonicalize(dir).await {
-            if canonical.starts_with(&base) {
-                nearest_in_workspace = Some(canonical);
-            }
-            break;
-        }
-        ancestor = dir.parent();
-    }
-    let nearest_ancestor = nearest_in_workspace?;
-
-    let leaf = resolved.file_name()?.to_string_lossy().to_string();
-    let display = crate::pathnorm::to_display(resolved);
-    // ① 工作区内同名候选（最多列 5 个；唯一时才自动选中）。
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(800);
-    // The requested path is missing; include ignored files so a same-named
-    // local doc is still discovered and reported as a fallback candidate. Keep
-    // sensitive files out of the automatic fallback.
-    for_each_project_entry(working_dir, working_dir, false, true, true, |entry| {
-        if Instant::now() >= deadline || candidates.len() >= 6 {
-            return false;
-        }
-        if entry.file_name().to_string_lossy() == leaf {
-            candidates.push(entry.path().to_path_buf());
-        }
-        true
-    });
-    if candidates.len() == 1 {
-        let candidate = candidates.remove(0);
-        return Some((
-            candidate.clone(),
-            format!(
-                "⚠ grep: path not found: {display} \u{2014} searched the only same-named entry instead: {}",
-                crate::pathnorm::to_display(&candidate)
-            ),
-        ));
-    }
-    // 明确指向带扩展名的单文件路径但工作区内无唯一同名命中时，不再退回父目录搜其他文件
-    // （避免把 `ar.ts` / `dev.toml` 的匹配结果当成 `en.ts` / `prod.toml` 返回给模型）。
-    if looks_like_explicit_file(raw_path, resolved) {
-        return None;
-    }
-    let did_you_mean = if candidates.is_empty() {
-        String::new()
-    } else {
-        let listed: Vec<String> = candidates
-            .iter()
-            .map(|path| crate::pathnorm::to_display(path))
-            .collect();
-        format!("\ndid you mean: {}", listed.join(", "))
-    };
-    // ② 最近的、仍在工作区内的已存在祖先目录。
-    Some((
-        nearest_ancestor.clone(),
-        format!(
-            "⚠ grep: path not found: {display} \u{2014} searched from the nearest existing directory instead: {}{did_you_mean}",
-            crate::pathnorm::to_display(&nearest_ancestor)
-        ),
-    ))
-}
 
 fn parse_grep_args(args: &str) -> Result<(Args, Option<String>), crate::tool_feedback::ParamError> {
     if let Ok(a) = parse_tool_args::<Args>("grep", args, GREP_SHAPE) {
@@ -2106,14 +1994,9 @@ mod tests {
         assert!(r.content.contains("a.rs:2:"), "{}", r.content);
     }
 
-    /// The real-world shape (a Windows user, 2026-08-05): a Gradle project whose `app/` has no
-    /// `src/`. The model grepped `app/src`, got a bare "path not found", and spent the next
-    /// three turns guessing deeper paths.
-    ///
-    /// 现在不再只是报错：目标路径落空时自动退到“最近的、仍在工作区内的已存在目录”（此处
-    /// 即 `app/`）继续搜索，并把落空事实写进输出头部，一次调用就拿到信号。
+    /// 不存在的目录路径直接报错并附带最近存在目录提示，不再向上扩大搜索父目录。
     #[tokio::test]
-    async fn missing_path_falls_back_to_the_nearest_existing_ancestor() {
+    async fn missing_directory_path_errors_with_nearest_directory_hint() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("app")).unwrap();
         std::fs::write(d.path().join("app/build.gradle"), "dependencies { Serial }").unwrap();
@@ -2123,29 +2006,40 @@ mod tests {
                 &ctx(d.path()),
             )
             .await;
-        assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("path not found"), "{}", r.content);
         assert!(
-            r.content.contains("nearest existing directory"),
+            r.is_error,
+            "missing dir path must error instead of searching ancestor dir: {}",
+            r.content
+        );
+        assert!(r.content.contains("does not exist"), "{}", r.content);
+        assert!(
+            r.content.contains("Nearest existing directory") && r.content.contains("build.gradle"),
             "{}",
             r.content
         );
-        // 兜底根是 app/，因此能搜到里面的文件。
-        assert!(r.content.contains("build.gradle"), "{}", r.content);
+        assert!(
+            !r.content.contains("dependencies { Serial }"),
+            "{}",
+            r.content
+        );
     }
 
-    /// 目标文件落空、但工作区内只有一个同名条目 → 直接搜它（did-you-mean 单命中）。
+    /// 缺失路径即使工作区内存在同名文件也直接报错，保持与 read/glob 一致的边界。
     #[tokio::test]
-    async fn missing_file_path_searches_the_only_same_named_entry() {
+    async fn missing_file_path_errors_even_with_same_named_entry_elsewhere() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("nested/deep")).unwrap();
         std::fs::write(d.path().join("nested/deep/target.ts"), "NEEDLE here\n").unwrap();
         let r = GrepTool::new()
             .execute(r#"{"pattern":"NEEDLE","path":"target.ts"}"#, &ctx(d.path()))
             .await;
-        assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("same-named entry"), "{}", r.content);
-        assert!(r.content.contains("NEEDLE here"), "{}", r.content);
+        assert!(
+            r.is_error,
+            "missing file path must error instead of jumping elsewhere: {}",
+            r.content
+        );
+        assert!(r.content.contains("does not exist"), "{}", r.content);
+        assert!(!r.content.contains("NEEDLE here"), "{}", r.content);
     }
 
     /// 工作区之外的落空路径不兜底（即使工作区内有同名目录也不得跨仓替换）：保留原有报错语义。
@@ -2247,15 +2141,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_regex_falls_back_to_literal() {
+    async fn default_literal_matches_parenthesis_while_explicit_invalid_regex_errors() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("a.txt"), "value = foo(bar)\n").unwrap();
-        // "foo(bar" is an invalid regex (unbalanced paren) → literal fallback finds it.
-        let r = GrepTool::new()
+        // 默认字面量模式下，未转义的 `foo(bar` 直接按文本命中。
+        let literal = GrepTool::new()
             .execute(r#"{"pattern":"foo(bar"}"#, &ctx(d.path()))
             .await;
-        assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("a.txt:1:"), "{}", r.content);
+        assert!(!literal.is_error, "{}", literal.content);
+        assert!(literal.content.contains("a.txt:1:"), "{}", literal.content);
+
+        // 显式开启 is_regex=true 时，非法正则直接报错而不再静默退回字面量。
+        let regex_err = GrepTool::new()
+            .execute(r#"{"pattern":"foo(bar","is_regex":true}"#, &ctx(d.path()))
+            .await;
+        assert!(
+            regex_err.is_error,
+            "explicit invalid regex must error: {}",
+            regex_err.content
+        );
+        assert!(
+            regex_err.content.contains("invalid regex"),
+            "{}",
+            regex_err.content
+        );
+        assert!(
+            regex_err.content.contains("is_regex=false"),
+            "{}",
+            regex_err.content
+        );
     }
 
     #[tokio::test]
