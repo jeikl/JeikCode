@@ -53,19 +53,27 @@ JeikCode — ИИ-агент для программирования на Rust, 
 > Перетащите приложение в `/Applications`, затем выполните в терминале:
 > `xattr -cr "/Applications/JeikCode Desktop.app"`
 
-### 2. Официальная установка одной строкой (CLI)
+### 2. Установка одной строкой и через AI
+
+**Установить через AI (скопируйте промпт вашему AI-ассистенту)**
+
+```text
+Помогите пользователю установить JeikCode. Если не уверены, проверьте ОС и архитектуру, спросите, нужен ли Desktop + TUI или только TUI, и дайте свою рекомендацию: https://jeikcode.top/ru/guide/installation.html
+```
+
+**Установка одной строкой (автоустановка Desktop + TUI)**
 
 ```bash
-# Выполните в терминале Linux / macOS / OpenWrt
-curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
 ```
 
 ```powershell
-# Выполните в Windows (PowerShell)
-irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Для headless-устройств (боксы, NAS, софт-роутеры) нужен только CLI-бинарник. Матрица поддержки: [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Для headless-устройств (боксы, NAS, софт-роутеры) нужен только CLI-бинарник. Подробнее: [Руководство по установке](https://jeikcode.top/ru/guide/installation) и [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
 
 ---
 

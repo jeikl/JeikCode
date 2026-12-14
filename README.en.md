@@ -53,19 +53,27 @@ Out-of-the-box cross-platform desktop application with embedded WebUI and automa
 > Drag the app into `/Applications`, then open Terminal and run:  
 > `xattr -cr "/Applications/JeikCode Desktop.app"`
 
-### 2. Official Terminal One-Liner (CLI)
+### 2. One-Line Installation & AI-Assisted Setup
+
+**Let AI install it (copy prompt to your AI assistant)**
+
+```text
+Help the user install JeikCode. If unsure, check their OS/architecture, ask whether they want Desktop + TUI or TUI only, and give your recommendation: https://jeikcode.top/guide/installation.html
+```
+
+**One-Line Installation (Auto-installs Desktop + TUI)**
 
 ```bash
 # Linux / macOS / OpenWrt
-curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+curl -fsSL https://jeikcode.top/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Headless devices (boxes, NAS, soft routers) only need the CLI binary. See [Supported Platforms](https://jeikcode.top/guide/supported-platforms) for the exact matrix.
+> Headless devices (boxes, NAS, soft routers) only need the CLI binary. See [All Install Options](https://jeikcode.top/guide/installation) and [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
 
 ---
 

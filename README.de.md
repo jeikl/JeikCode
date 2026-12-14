@@ -53,19 +53,27 @@ Sofort einsatzbereite plattformübergreifende Desktop-App mit integrierter WebUI
 > Ziehe die App nach `/Applications` und führe im Terminal aus:
 > `xattr -cr "/Applications/JeikCode Desktop.app"`
 
-### 2. Offizielle Terminal-Einzeiler-Installation (CLI)
+### 2. Einzeiler-Installation & KI-gestütztes Setup
+
+**Von KI installieren lassen (Prompt an deinen KI-Assistenten senden)**
+
+```text
+Hilf dem Benutzer bei der Installation von JeikCode. Prüfe im Zweifel Betriebssystem und Architektur, frage nach Desktop + TUI oder nur TUI und gib eine Empfehlung: https://jeikcode.top/de/guide/installation.html
+```
+
+**Einzeiler-Installation (Desktop + TUI automatisch)**
 
 ```bash
-# Im Terminal unter Linux / macOS / OpenWrt ausführen
-curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
 ```
 
 ```powershell
-# Unter Windows (PowerShell) ausführen
-irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Headless-Geräte (Boxen, NAS, Soft-Router) benötigen nur das CLI-Binary. Support-Matrix: [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Headless-Geräte (Boxen, NAS, Soft-Router) benötigen nur das CLI-Binary. Siehe [Installationsoptionen](https://jeikcode.top/de/guide/installation) und [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
 
 ---
 

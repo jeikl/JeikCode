@@ -53,19 +53,27 @@ JeikCode 是一款基于 Rust 的 AI 编程智能体，面向真实代码仓库�
 > 将应用拖入 `/Applications`（应用程序）文件夹后，打开终端运行：  
 > `xattr -cr "/Applications/JeikCode Desktop.app"` 即可正常使用。
 
-### 2. 官方终端一键安装脚本 (CLI)
+### 2. 一键安装与 AI 帮我装
+
+**AI 帮我装（复制下方提示词发给你的 AI 助手）**
+
+```text
+帮用户安装 JeikCode，不确定的时候根据用户的系统架构询问用户安装桌面端+TUI还是仅TUI，并给出你的建议：https://jeikcode.top/zh/guide/installation.html
+```
+
+**一键安装（自动安装桌面端 + TUI）**
 
 ```bash
-# Linux / macOS / OpenWrt 终端执行
-curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
 ```
 
 ```powershell
-# Windows (PowerShell) 执行
-irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> 无头设备（盒子、NAS、软路由）只需要 CLI 二进制；精确支持矩阵见 [Supported Platforms](https://jeikcode.top/zh/guide/supported-platforms)。
+> 无头设备（盒子、NAS、软路由）只需要 CLI 二进制；更多镜像与安装方式见 [完整安装指南](https://jeikcode.top/zh/guide/installation) 与 [Supported Platforms](https://jeikcode.top/zh/guide/supported-platforms)。
 
 ---
 

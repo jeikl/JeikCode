@@ -184,12 +184,31 @@ function upsertChangelog(existing, section, tag) {
   return `${body}\n${tail}`;
 }
 
+function splitBilingualReleaseBody(body) {
+  const parts = String(body || '').split(/\r?\n---\r?\n/);
+  if (parts.length < 2) {
+    return { primary: String(body || '').trim(), englishFold: '' };
+  }
+  const first = parts[0].trim();
+  const rest = parts.slice(1).join('\n\n---\n\n').trim();
+  const firstHasZh = /[\u4e00-\u9fa5]/.test(first);
+  const restHasZh = /[\u4e00-\u9fa5]/.test(rest);
+  if (!firstHasZh && restHasZh) {
+    return { primary: rest, englishFold: first };
+  }
+  if (firstHasZh && !restHasZh) {
+    return { primary: first, englishFold: rest };
+  }
+  return { primary: String(body || '').trim(), englishFold: '' };
+}
+
 function renderReleaseNotes(tag, section) {
   const body = section.replace(/^## .+\n+/, '').trimEnd();
+  const { primary, englishFold } = splitBilingualReleaseBody(body);
   const cleanVer = tag.replace(/^v/, '');
   const downloadBase = `https://github.com/jeikl/JeikCode/releases/download/${tag}`;
 
-  return [
+  const lines = [
     `## 🚀 Downloads & Installation`,
     '',
     '| Operating System | Recommended Installers (GUI + CLI) | Architecture |',
@@ -200,23 +219,36 @@ function renderReleaseNotes(tag, section) {
     '',
     '> 🍎 **macOS tip**: If macOS prompts *"JeikCode Desktop.app is damaged and cannot be opened"*, drag the app into `/Applications`, then run `xattr -cr "/Applications/JeikCode Desktop.app"` in Terminal.',
     '',
-    '#### ⚡ One-Line Terminal Installation (CLI)',
+    '#### ⚡ One-Line Terminal Installation (Desktop + TUI / CLI)',
     '',
     '```bash',
-    '# Linux / macOS',
-    'curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | bash',
+    '# Linux / macOS / OpenWrt',
+    'curl -fsSL https://jeikcode.top/install.sh | sh',
     '```',
     '',
     '```powershell',
-    '# Windows (PowerShell)',
-    'irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex',
+    '# Windows PowerShell',
+    'irm https://jeikcode.top/install.ps1 | iex',
     '```',
+  ];
+
+  if (englishFold) {
+    const branch = isStableTag(tag) ? 'main' : 'beta';
+    lines.push(
+      '',
+      `> 🌐 **English Release Notes**: [Click here to view in CHANGELOG.md](https://github.com/jeikl/JeikCode/blob/${branch}/CHANGELOG.md)（英文版更新公告点击此处查看）`,
+    );
+  }
+
+  lines.push(
     '',
     '---',
     '',
-    body || 'No changes listed for this release.',
+    primary || '本次发布没有可列入说明的提交变更。',
     '',
-  ].join('\n');
+  );
+
+  return lines.join('\n');
 }
 
 function bumpCargoLock(text, names, version) {

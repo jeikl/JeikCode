@@ -53,19 +53,27 @@ Aplicación de escritorio multiplataforma lista para usar, con WebUI integrada y
 > Arrastra la aplicación a `/Applications` y ejecuta en Terminal:
 > `xattr -cr "/Applications/JeikCode Desktop.app"`
 
-### 2. Instalación oficial en una línea (CLI)
+### 2. Instalación en una línea y con IA
+
+**Instalar con IA (copia este prompt a tu asistente de IA)**
+
+```text
+Ayuda al usuario a instalar JeikCode. Si tienes dudas, revisa su sistema operativo y arquitectura, pregunta si prefiere Escritorio + TUI o solo TUI, y da tu recomendación: https://jeikcode.top/es/guide/installation.html
+```
+
+**Instalación en una línea (Escritorio + TUI automático)**
 
 ```bash
-# Ejecutar en una terminal Linux / macOS / OpenWrt
-curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
 ```
 
 ```powershell
-# Ejecutar en Windows (PowerShell)
-irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Los dispositivos sin interfaz (cajas, NAS, routers software) solo necesitan el binario CLI. Matriz de soporte: [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Los dispositivos sin interfaz (cajas, NAS, routers software) solo necesitan el binario CLI. Consulta [Todas las opciones](https://jeikcode.top/es/guide/installation) y [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
 
 ---
 

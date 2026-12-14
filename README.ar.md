@@ -53,19 +53,27 @@ JeikCode هو وكيل برمجة بالذكاء الاصطناعي مبني ب�
 > اسحب التطبيق إلى `/Applications` ثم نفّذ في الطرفية:
 > `xattr -cr "/Applications/JeikCode Desktop.app"`
 
-### 2. التثبيت الرسمي بسطر واحد (CLI)
+### 2. التثبيت بسطر واحد والتثبيت عبر الذكاء الاصطناعي
+
+**التثبيت عبر الذكاء الاصطناعي (انسخ هذا الأمر إلى مساعدك الذكي)**
+
+```text
+ساعد المستخدم في تثبيت JeikCode. عند عدم التأكد، تحقّق من نظام التشغيل والمعمارية واسأل المستخدم إن كان يفضّل Desktop + TUI أم TUI فقط وقدّم توصيتك: https://jeikcode.top/ar/guide/installation.html
+```
+
+**التثبيت بسطر واحد (تثبيت تلقائي لسطح المكتب + TUI)**
 
 ```bash
-# نفّذ في طرفية Linux / macOS / OpenWrt
-curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
 ```
 
 ```powershell
-# نفّذ في Windows (PowerShell)
-irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> الأجهزة بلا واجهة (الصناديق، NAS، الموجّهات البرمجية) تحتاج فقط إلى ثنائي CLI. مصفوفة الدعم: [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> الأجهزة بلا واجهة (الصناديق، NAS، الموجّهات البرمجية) تحتاج فقط إلى ثنائي CLI. راجع [دليل التثبيت](https://jeikcode.top/ar/guide/installation) و[Supported Platforms](https://jeikcode.top/guide/supported-platforms).
 
 ---
 

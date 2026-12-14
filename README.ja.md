@@ -53,19 +53,27 @@ WebUI を内蔵し、`jeikcode` CLI を自動で PATH に追加するクロス�
 > アプリを `/Applications` にドラッグした後、ターミナルで次を実行：
 > `xattr -cr "/Applications/JeikCode Desktop.app"`
 
-### 2. 公式ターミナル・ワンライナー (CLI)
+### 2. ワンラインインストール＆AI おまかせ導入
+
+**AI に任せてインストール（下のプロンプトを AI アシスタントに送信）**
+
+```text
+ユーザーの JeikCode インストールを支援してください。不明な場合は OS とアーキテクチャを確認し、デスクトップ + TUI か TUI のみのどちらを希望するか質問して推奨案を提示してください: https://jeikcode.top/ja/guide/installation.html
+```
+
+**ワンラインインストール（デスクトップ + TUI を自動インストール）**
 
 ```bash
-# Linux / macOS / OpenWrt のターミナルで実行
-curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
 ```
 
 ```powershell
-# Windows (PowerShell) で実行
-irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> ヘッドレス機器（ボックス、NAS、ソフトルーター）は CLI バイナリのみで動作します。対応表は [Supported Platforms](https://jeikcode.top/guide/supported-platforms) を参照。
+> ヘッドレス機器（ボックス、NAS、ソフトルーター）は CLI バイナリのみで動作します。詳細は [インストールガイド](https://jeikcode.top/ja/guide/installation) と [Supported Platforms](https://jeikcode.top/guide/supported-platforms) を参照。
 
 ---
 

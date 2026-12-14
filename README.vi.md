@@ -53,19 +53,27 @@ JeikCode là agent lập trình AI dựa trên Rust dành cho kho mã thực t�
 > Kéo ứng dụng vào `/Applications`, sau đó chạy trong Terminal:
 > `xattr -cr "/Applications/JeikCode Desktop.app"`
 
-### 2. Cài đặt chính thức một dòng (CLI)
+### 2. Cài đặt một dòng & Nhờ AI cài đặt
+
+**Nhờ AI cài đặt (sao chép prompt này gửi cho trợ lý AI)**
+
+```text
+Hãy giúp người dùng cài đặt JeikCode. Nếu chưa rõ, hãy kiểm tra hệ điều hành/kiến trúc, hỏi người dùng muốn cài Desktop + TUI hay chỉ TUI và đưa ra gợi ý phù hợp: https://jeikcode.top/vi/guide/installation.html
+```
+
+**Cài đặt một dòng (Tự động cài Desktop + TUI)**
 
 ```bash
-# Chạy trong terminal Linux / macOS / OpenWrt
-curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | sh
+# Linux / macOS / OpenWrt
+curl -fsSL https://jeikcode.top/install.sh | sh
 ```
 
 ```powershell
-# Chạy trên Windows (PowerShell)
-irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Windows (PowerShell)
+irm https://jeikcode.top/install.ps1 | iex
 ```
 
-> Thiết bị không giao diện (box, NAS, router phần mềm) chỉ cần binary CLI. Ma trận hỗ trợ: [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
+> Thiết bị không giao diện (box, NAS, router phần mềm) chỉ cần binary CLI. Xem thêm [Hướng dẫn cài đặt](https://jeikcode.top/vi/guide/installation) và [Supported Platforms](https://jeikcode.top/guide/supported-platforms).
 
 ---
 
