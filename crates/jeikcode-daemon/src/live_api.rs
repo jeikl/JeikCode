@@ -5823,8 +5823,10 @@ impl UserInputAnswerReq {
         max_per_question: usize,
     ) -> Result<(), String> {
         let max_per_question = max_per_question.max(1);
+        // 默认 10 张沿用 24 MiB 编码预算；调高单次图片上限时按每超出 1 张 +2 MiB 线性扩容（封顶 56 MiB 低于 64 MiB 快照红线）。
+        let extra_slots = max_per_question.saturating_sub(10);
         let max_total_bytes = MAX_USER_INPUT_TOTAL_BASE64_BYTES
-            .max(max_per_question.saturating_mul(4 * 1024 * 1024))
+            .saturating_add(extra_slots.saturating_mul(2 * 1024 * 1024))
             .min(MAX_USER_INPUT_HARD_BASE64_BYTES);
         let mut total_bytes: usize = 0;
         let check_images = |imgs: &[jeikcode_kernel::message::ImageContent],
