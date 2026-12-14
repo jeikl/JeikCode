@@ -703,7 +703,7 @@ async fn fetch_release_pages(
     client: &reqwest::Client,
     first_url: &str,
 ) -> Result<Vec<ListedRelease>> {
-    let url = first_url.to_string();
+    let mut url = first_url.to_string();
     let mut all = Vec::new();
     for _ in 0..1 {
         let resp = client
