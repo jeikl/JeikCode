@@ -67,11 +67,11 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 Application de bureau multiplateforme prête à l'emploi, avec WebUI intégrée et ajout automatique du CLI `jeikcode` au PATH :
 
-| OS / architecture | Programme d'installation | Description |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Télécharger l'installateur Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Assistant graphique |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Télécharger l'installateur macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Compatible Apple Mac |
-| **Linux** (x64 : Debian / Ubuntu / universel) | [🐧 **Télécharger le paquet Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Paquet autonome |
+| OS / architecture | Programme d'installation |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **Télécharger l'installateur Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Télécharger l'installateur macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64 : Debian / Ubuntu / universel) | [🐧 **Télécharger le paquet Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) |
 
 > 🍎 **macOS : corriger le message « application endommagée et ne peut pas être ouverte »** :
 > Glissez l'application dans `/Applications`, puis exécutez dans le terminal :

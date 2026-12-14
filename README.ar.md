@@ -67,11 +67,11 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 تطبيق سطح مكتب جاهز للاستخدام ومتعدد المنصات، يتضمن WebUI مدمجة ويضيف CLI ‏`jeikcode` تلقائياً إلى PATH:
 
-| نظام التشغيل / المعمارية | المثبّت | الوصف |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **تنزيل مثبّت Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | معالج تثبيت رسومي |
-| **macOS** (Apple Silicon / Intel) | [🍏 **تنزيل مثبّت macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | يدعم أجهزة Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / عام) | [🐧 **تنزيل حزمة Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | حزمة مستقلة |
+| نظام التشغيل / المعمارية | المثبّت |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **تنزيل مثبّت Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **تنزيل مثبّت macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / عام) | [🐧 **تنزيل حزمة Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) |
 
 > 🍎 **macOS: إصلاح رسالة «التطبيق تالف ولا يمكن فتحه»**:
 > اسحب التطبيق إلى `/Applications` ثم نفّذ في الطرفية:

@@ -67,11 +67,11 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 WebUI를 내장하고 `jeikcode` CLI를 자동으로 PATH에 추가하는 크로스 플랫폼 데스크톱 앱:
 
-| OS / 아키텍처 | 설치 프로그램 | 설명 |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Windows 설치 프로그램 (.exe) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | 그래픽 설치 마법사 |
-| **macOS** (Apple Silicon / Intel) | [🍏 **macOS 설치 프로그램 (.dmg) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | Apple Mac 지원 |
-| **Linux** (x64: Debian / Ubuntu / 범용) | [🐧 **Linux 패키지 (.deb / .AppImage) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) | 독립 실행 패키지 |
+| OS / 아키텍처 | 설치 프로그램 |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **Windows 설치 프로그램 (.exe) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **macOS 설치 프로그램 (.dmg) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / 범용) | [🐧 **Linux 패키지 (.deb / .AppImage) 다운로드**](https://github.com/jeikl/JeikCode/releases/latest) |
 
 > 🍎 **macOS에서 "손상되었기 때문에 열 수 없습니다"가 표시될 때**:
 > 앱을 `/Applications`로 드래그한 뒤 터미널에서 실행:

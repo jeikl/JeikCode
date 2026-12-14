@@ -67,11 +67,11 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 Aplicación de escritorio multiplataforma lista para usar, con WebUI integrada y añadido automático del CLI `jeikcode` al PATH:
 
-| SO / arquitectura | Instalador | Descripción |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Descargar instalador de Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Asistente gráfico |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Descargar instalador de macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Compatible con Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / universal) | [🐧 **Descargar paquete de Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Paquete autónomo |
+| SO / arquitectura | Instalador |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **Descargar instalador de Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Descargar instalador de macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / universal) | [🐧 **Descargar paquete de Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) |
 
 > 🍎 **macOS: solución al mensaje «la aplicación está dañada y no se puede abrir»**:
 > Arrastra la aplicación a `/Applications` y ejecuta en Terminal:

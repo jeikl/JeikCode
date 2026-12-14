@@ -67,11 +67,11 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 Готовое кроссплатформенное десктопное приложение со встроенным WebUI и автоматической интеграцией `jeikcode` CLI в PATH:
 
-| ОС / архитектура | Установщик | Описание |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Скачать установщик Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Графический мастер установки |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Скачать установщик macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Поддержка Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / универсальный) | [🐧 **Скачать пакет Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Автономный исполняемый пакет |
+| ОС / архитектура | Установщик |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **Скачать установщик Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Скачать установщик macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / универсальный) | [🐧 **Скачать пакет Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) |
 
 > 🍎 **macOS: исправление ошибки «приложение повреждено и не может быть открыто»**:
 > Перетащите приложение в `/Applications`, затем выполните в терминале:

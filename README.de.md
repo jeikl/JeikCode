@@ -67,11 +67,11 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 Sofort einsatzbereite plattformübergreifende Desktop-App mit integrierter WebUI und automatischer `jeikcode`-CLI-Integration in den PATH:
 
-| OS / Architektur | Installer | Beschreibung |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Windows-Installer (.exe) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Grafischer Setup-Assistent |
-| **macOS** (Apple Silicon / Intel) | [🍏 **macOS-Installer (.dmg) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Unterstützt Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / universell) | [🐧 **Linux-Paket (.deb / .AppImage) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) | Eigenständiges Paket |
+| OS / Architektur | Installer |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **Windows-Installer (.exe) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **macOS-Installer (.dmg) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / universell) | [🐧 **Linux-Paket (.deb / .AppImage) herunterladen**](https://github.com/jeikl/JeikCode/releases/latest) |
 
 > 🍎 **macOS: „App ist beschädigt und kann nicht geöffnet werden“ beheben**:
 > Ziehe die App nach `/Applications` und führe im Terminal aus:

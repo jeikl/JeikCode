@@ -67,11 +67,11 @@ irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | 
 
 WebUI を内蔵し、`jeikcode` CLI を自動で PATH に追加するクロスプラットフォーム・デスクトップアプリ：
 
-| OS / アーキテクチャ | インストーラー | 説明 |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Windows インストーラー (.exe) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | グラフィカルセットアップ |
-| **macOS** (Apple Silicon / Intel) | [🍏 **macOS インストーラー (.dmg) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | Apple Mac 対応 |
-| **Linux** (x64: Debian / Ubuntu / 汎用) | [🐧 **Linux パッケージ (.deb / .AppImage) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) | スタンドアロン実行ファイル |
+| OS / アーキテクチャ | インストーラー |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **Windows インストーラー (.exe) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **macOS インストーラー (.dmg) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / 汎用) | [🐧 **Linux パッケージ (.deb / .AppImage) をダウンロード**](https://github.com/jeikl/JeikCode/releases/latest) |
 
 > 🍎 **macOS で「壊れているため開けません」と表示された場合**：
 > アプリを `/Applications` にドラッグした後、ターミナルで次を実行：
