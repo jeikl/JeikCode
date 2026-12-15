@@ -20,6 +20,35 @@ pub const SYSTEM_REMINDER_TAG: &str = "system-reminder";
 /// The strong reminder tag name (without angle brackets) for high-priority prompt tails.
 pub const STRONG_REMINDER_TAG: &str = "strong-reminder";
 
+/// 实时后台活体进程尾巴标签名（尖括号内部文本）。
+pub const BACK_PROCESS_TAG: &str = "back_process";
+
+/// 将活跃后台进程列表包装为 `<back_process>…</back_process>` 尾部块。
+pub fn back_process_block(body: &str) -> String {
+    format!("<{BACK_PROCESS_TAG}>\n{body}\n</{BACK_PROCESS_TAG}>")
+}
+
+/// 仅剥离位于文本最末尾的 `<back_process>...</back_process>` 快照块，保留用户正文内部示例文本。
+pub fn strip_trailing_back_process_blocks(text: &str) -> &str {
+    let mut current = text.trim_end();
+    let open = format!("<{BACK_PROCESS_TAG}>");
+    let close = format!("</{BACK_PROCESS_TAG}>");
+    loop {
+        if !current.ends_with(&close) {
+            break;
+        }
+        let Some(start) = current.rfind(&open) else {
+            break;
+        };
+        let before_open = &current[..start];
+        if !before_open.is_empty() && !before_open.ends_with('\n') {
+            break;
+        }
+        current = before_open.trim_end();
+    }
+    current
+}
+
 /// Wrap `body` in a `<system-reminder>…</system-reminder>` block. THE constructor for every
 /// runtime reminder injected into the conversation — call this instead of writing the tags
 /// by hand so the wrapper can never be forgotten.
@@ -155,16 +184,18 @@ pub fn strip_steer_envelope_for_display(text: &str) -> String {
 /// and the three protocol adapters keep that assembled text. TUI / WebUI
 /// replay must show only the user's own input.
 pub fn strip_injected_reminders_for_display(text: &str) -> String {
-    let without_steer = strip_steer_envelope_for_display(text);
+    let without_back_proc = strip_trailing_back_process_blocks(text);
+    let without_steer = strip_steer_envelope_for_display(without_back_proc);
     let without_sys = strip_tag_blocks(&without_steer, SYSTEM_REMINDER_TAG);
     let without_strong = strip_tag_blocks(&without_sys, STRONG_REMINDER_TAG);
     collapse_display_whitespace(&without_strong)
 }
 
-/// 剥离压缩前缀与摘要输入中的 `<system-reminder>` 及 `[jeikcode-steer]` 运行时调度八股文，
+/// 剥离压缩前缀与摘要输入中的末尾 `<back_process>`、`<system-reminder>` 及 `[jeikcode-steer]` 运行时调度八股文，
 /// 保留用户真实提问、`[jeikcode-steer]` 内 `<user-query>` 原话及 `<strong-reminder>` 强指令正文。
 pub fn strip_compaction_user_boilerplate(text: &str) -> String {
-    let without_steer = strip_steer_envelope(text, false);
+    let without_back_proc = strip_trailing_back_process_blocks(text);
+    let without_steer = strip_steer_envelope(without_back_proc, false);
     let without_sys = strip_tag_blocks(&without_steer, SYSTEM_REMINDER_TAG);
     let unwrapped_strong = unwrap_strong_reminders(&without_sys);
     collapse_display_whitespace(&unwrapped_strong)
@@ -421,5 +452,25 @@ mod tests {
             strip_compaction_user_boilerplate(&with_strong),
             "检查问题\n\n优先用 code_explore"
         );
+    }
+
+    #[test]
+    fn strip_trailing_back_process_keeps_inline_examples_and_strips_tail() {
+        let user_body = "Please handle <back_process>fake</back_process> properly.";
+        let assembled = format!(
+            "{user_body}\n\n{}\n\n{}",
+            system_reminder("Current date: 2026-12-15 10:00:00 (Tue, +08:00)"),
+            back_process_block("- command 1: `cargo test`, status: running")
+        );
+        assert_eq!(strip_injected_reminders_for_display(&assembled), user_body);
+        assert_eq!(strip_compaction_user_boilerplate(&assembled), user_body);
+
+        let steered = format!(
+            "<user-query>\n{user_body}\n</user-query>\n\n[jeikcode-steer]\n1. Acknowledge\n\n{}\n\n{}",
+            system_reminder("Current date: 2026-12-15 10:00:00 (Tue, +08:00)"),
+            back_process_block("- command 1: `npm run dev`, status: running")
+        );
+        assert_eq!(strip_injected_reminders_for_display(&steered), user_body);
+        assert_eq!(strip_compaction_user_boilerplate(&steered), user_body);
     }
 }

@@ -2185,6 +2185,10 @@ pub(crate) enum LiveWireEvent {
         output: String,
         success: bool,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_kind: Option<jeikcode_kernel::tool::TaskKind>,
     },
     #[serde(rename = "tokens")]
     Tokens {
@@ -2266,6 +2270,17 @@ pub(crate) enum LiveWireEvent {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         created_at: Option<u64>,
+    },
+    /// 后台调度产生的可见系统事件卡，与落盘 `Message.id` 同源。
+    #[serde(rename = "visible_system_event")]
+    VisibleSystemEvent {
+        message_id: String,
+        text: String,
+        system_event: jeikcode_kernel::task_coordinator::SystemEventMeta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_root_message_id: Option<String>,
+        #[serde(default)]
+        created_at_ms: u64,
     },
     /// 统一结构化系统通知：同 `event_id` 按 `revision` 原地刷新，按 `anchor_message_id` 因果落位。
     #[serde(rename = "system_notice")]
@@ -2525,14 +2540,36 @@ impl NativeLiveWireProjector {
                         .tools
                         .remove(&result.call_id)
                         .unwrap_or_else(|| ("tool".into(), std::time::Instant::now()));
+                    let (task_id, background_kind) = match result.background_meta {
+                        Some(meta) => {
+                            crate::publish_tasks_changed(&self.session_id);
+                            (Some(meta.task_id), Some(meta.kind))
+                        }
+                        None => (None, None),
+                    };
                     LiveWireEvent::ToolResult {
                         id: result.call_id,
                         name,
                         output: result.content,
                         success: !result.is_error,
                         duration_ms: started.elapsed().as_millis() as u64,
+                        task_id,
+                        background_kind,
                     }
                 }
+                Kernel::VisibleSystemEvent {
+                    message_id,
+                    text,
+                    system_event,
+                    turn_root_message_id,
+                    created_at_ms,
+                } => LiveWireEvent::VisibleSystemEvent {
+                    message_id,
+                    text,
+                    system_event,
+                    turn_root_message_id,
+                    created_at_ms,
+                },
                 Kernel::Usage(meta) => LiveWireEvent::Tokens {
                     prompt: meta.tokens.prompt as usize,
                     completion: meta.tokens.completion as usize,
@@ -8000,6 +8037,7 @@ reasoning_effort = "low"
                 web: false,
                 review: false,
                 rate_limit_source: None,
+                ..Default::default()
             },
             provider_factory: Arc::new(EffortSwapTestFactory {
                 round1_streaming: Arc::clone(&round1_streaming),

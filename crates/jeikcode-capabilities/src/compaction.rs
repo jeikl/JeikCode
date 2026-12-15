@@ -88,6 +88,9 @@ const CLEARED_IMAGES_STUB: &str =
 
 /// 历史过时独立 `<system-reminder>` 折叠占位。
 const COMPACTED_REMINDER_STUB: &str = "[system-reminder compacted]";
+/// 历史已完结轮次热窗外 `ProgressPulse` 折叠占位。
+pub const COMPACTED_PROGRESS_PULSE_STUB: &str =
+    "[progress pulse omitted — background task status updated in later turns]";
 
 /// Cache-friendly stub compaction (port of core's `collapse_committed` /
 /// `compact_old_tool_results_in_place`).
@@ -195,7 +198,10 @@ impl CompactionStrategy for StubCompaction {
 /// 判定文本是否已是 `build_compact_stub` / 冷 `read` 存根 / 清理占位生成的折叠摘要，避免多轮套娃重折。
 fn is_compact_stub(text: &str) -> bool {
     let t = text.trim();
-    if t == CLEARED_IMAGES_STUB || t == COMPACTED_REMINDER_STUB {
+    if t == CLEARED_IMAGES_STUB
+        || t == COMPACTED_REMINDER_STUB
+        || t == COMPACTED_PROGRESS_PULSE_STUB
+    {
         return true;
     }
     if !(t.starts_with('[') && t.ends_with(']')) {
@@ -425,19 +431,33 @@ fn build_tier_rewrites(
             continue;
         }
 
-        // 2. 历史已完结轮次中独立的过时 `<system-reminder>` 搭车剥离（绝不碰 anchor 摘要）
-        if m.role == Role::User
-            && m.synthetic
-            && !m.autonomous_turn
-            && !is_anchor_message(m)
-            && m.text.len() > 256
-        {
-            let trimmed = m.text.trim();
-            if trimmed.starts_with("<system-reminder>") && trimmed.ends_with("</system-reminder>") {
-                saved_text_bytes = saved_text_bytes
-                    .saturating_add(m.text.len().saturating_sub(COMPACTED_REMINDER_STUB.len()));
-                rewrites.push((i, COMPACTED_REMINDER_STUB.to_string()));
+        // 2. 历史已完结轮次热窗外事件折叠：
+        //    - 仅对强类型 `SystemEventKind::ProgressPulse` 做紧凑占位折叠；终结/干预卡严格保留；
+        //    - 以及独立过时 `<system-reminder>` 搭车剥离（绝不碰 anchor 摘要）。
+        if m.role == Role::User && m.synthetic && !m.autonomous_turn && !is_anchor_message(m) {
+            if let Some(ev) = m.system_event.as_ref() {
+                if ev.kind == jeikcode_kernel::task_coordinator::SystemEventKind::ProgressPulse
+                    && m.text.len() > COMPACTED_PROGRESS_PULSE_STUB.len()
+                {
+                    saved_text_bytes = saved_text_bytes.saturating_add(
+                        m.text
+                            .len()
+                            .saturating_sub(COMPACTED_PROGRESS_PULSE_STUB.len()),
+                    );
+                    rewrites.push((i, COMPACTED_PROGRESS_PULSE_STUB.to_string()));
+                }
                 continue;
+            }
+            if m.text.len() > 256 {
+                let trimmed = m.text.trim();
+                if trimmed.starts_with("<system-reminder>")
+                    && trimmed.ends_with("</system-reminder>")
+                {
+                    saved_text_bytes = saved_text_bytes
+                        .saturating_add(m.text.len().saturating_sub(COMPACTED_REMINDER_STUB.len()));
+                    rewrites.push((i, COMPACTED_REMINDER_STUB.to_string()));
+                    continue;
+                }
             }
         }
 
@@ -6914,6 +6934,77 @@ Dependencies verified.
         assert!(
             anchored.contains("</active-edited-reads>\n\n## 1. Original User Messages"),
             "giant_prefix must end with a blank line before Markdown headings"
+        );
+    }
+
+    #[test]
+    fn tier1_cold_folds_progress_pulse_outside_hot_window_but_preserves_terminal_events() {
+        use jeikcode_kernel::task_coordinator::{SystemEventKind, SystemEventMeta};
+
+        let mut pulse = Message::visible_system_event(
+            &format!(
+                "<system-event type=\"background_task_progress\">\n{}\n</system-event>",
+                "log line\n".repeat(25)
+            ),
+            SystemEventMeta {
+                kind: SystemEventKind::ProgressPulse,
+                tasks: vec![],
+            },
+            Some("u1".into()),
+        );
+        pulse.autonomous_turn = false;
+        let mut failed = Message::visible_system_event(
+            &format!(
+                "<system-event type=\"background_tasks_interrupt\">\n{}\n</system-event>",
+                "err line\n".repeat(25)
+            ),
+            SystemEventMeta {
+                kind: SystemEventKind::TaskFailed,
+                tasks: vec![],
+            },
+            Some("u1".into()),
+        );
+        failed.autonomous_turn = false;
+
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("first protected"),
+            Message::assistant("a1", vec![]),
+            Message::user("second turn outside hot window"),
+            pulse,
+            failed,
+            Message::assistant("a2", vec![]),
+            Message::user("hot turn 1"),
+            Message::assistant("a3", vec![]),
+            Message::user("hot turn 2"),
+            Message::assistant("a4", vec![]),
+            Message::user("hot turn 3"),
+        ];
+
+        let starts = complete_turn_starts(&msgs);
+        let to = starts[starts.len() - 3];
+        let res = build_tier_rewrites(
+            &msgs,
+            2,
+            to,
+            MIN_COLLAPSE_SIZE,
+            true,
+            false,
+            false,
+            None,
+            false,
+        );
+        assert!(
+            res.rewrites
+                .iter()
+                .any(|(idx, txt)| *idx == 4 && txt == COMPACTED_PROGRESS_PULSE_STUB),
+            "ProgressPulse outside 3-turn hot window must fold: {:?}",
+            res.rewrites
+        );
+        assert!(
+            !res.rewrites.iter().any(|(idx, _)| *idx == 5),
+            "TaskFailed terminal card must NEVER be folded: {:?}",
+            res.rewrites
         );
     }
 }

@@ -205,6 +205,12 @@ impl TaskCoordinator {
         g.wakeup_tx = Some(tx);
     }
 
+    /// 检查当前是否仍有存活的外层 `CodingRuntime` 事件循环监听器。
+    pub fn has_live_wakeup_channel(&self) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.wakeup_tx.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
+
     /// 进入 20s 提升 / `confirm_promote` / `held_turn` 优先门闸（微秒级同步临界区）。
     pub fn enter_promotion_gate(&self) -> PromotionGateGuard<'_> {
         self.promoting_active.fetch_add(1, Ordering::Release);

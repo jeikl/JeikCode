@@ -1,10 +1,73 @@
 //! Daemon entry points for the unified native [`jeikcode_coding::CodingRuntime`].
 
+use jeikcode_capabilities::tools::bash_runtime::BashRuntimeState;
 use jeikcode_coding::config::CodingAgentConfig;
 use jeikcode_coding::parts::{PrepareOptions, SessionMode};
 use jeikcode_coding::runtime::CodingRuntimeEvent;
 use jeikcode_coding::CodingRuntimeConfig;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{mpsc, watch};
+
+pub(crate) type SharedSessionBashRuntimes = Arc<Mutex<HashMap<String, Arc<BashRuntimeState>>>>;
+
+static DAEMON_BOOT_ID: OnceLock<String> = OnceLock::new();
+static FALLBACK_BOOT_ID: OnceLock<String> = OnceLock::new();
+static SHARED_SESSION_BASH_RUNTIMES: OnceLock<SharedSessionBashRuntimes> = OnceLock::new();
+
+/// 记录当前 Daemon 进程启动批次 `boot_id`（优先由 `start_server` 显式注入）。
+pub(crate) fn init_daemon_boot_id(id: &str) {
+    let trimmed = id.trim();
+    if !trimmed.is_empty() {
+        let _ = DAEMON_BOOT_ID.set(trimmed.to_string());
+    }
+}
+
+/// 返回当前 Daemon 进程级稳定的 `boot_id`。
+pub(crate) fn daemon_boot_id() -> String {
+    if let Some(id) = DAEMON_BOOT_ID.get() {
+        return id.clone();
+    }
+    FALLBACK_BOOT_ID
+        .get_or_init(|| uuid::Uuid::new_v4().to_string())
+        .clone()
+}
+
+/// 进程级按 `session_id` 复用的 `BashRuntimeState` 注册表（供 `/chat`、`/v1/*`、`/live` 与 REST 任务接口共享）。
+pub(crate) fn shared_session_bash_runtimes() -> &'static SharedSessionBashRuntimes {
+    SHARED_SESSION_BASH_RUNTIMES.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+}
+
+/// 获取或创建指定会话的跨回合 `BashRuntimeState`。
+pub(crate) fn get_or_create_shared_bash_runtime(session_id: &str) -> Arc<BashRuntimeState> {
+    let mut map = shared_session_bash_runtimes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(BashRuntimeState::new())),
+    )
+}
+
+/// 仅查询指定会话当前已登记的 `BashRuntimeState`（不新建）。
+pub(crate) fn peek_shared_bash_runtime(session_id: &str) -> Option<Arc<BashRuntimeState>> {
+    shared_session_bash_runtimes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .cloned()
+}
+
+/// 从注册表中移除并彻底终止指定会话的所有后台进程（仅用于删除会话 / 清空项目）。
+pub(crate) fn remove_and_cancel_session_bash_runtime(session_id: &str) {
+    let removed = shared_session_bash_runtimes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id);
+    if let Some(state) = removed {
+        state.cancel_all_live_bash();
+    }
+}
 
 /// Convert the shared runtime configuration into the native coding-agent config.
 pub fn coding_config_from_runtime(cfg: &CodingRuntimeConfig) -> CodingAgentConfig {
@@ -154,6 +217,12 @@ async fn start_native_runtime_with_session_bootstrap(
         }
         other => (other, None),
     };
+    let reuse_bash_runtime = match &session {
+        SessionMode::Resume(id)
+        | SessionMode::Draft { id }
+        | SessionMode::ExternalSnapshot { id, .. } => Some(get_or_create_shared_bash_runtime(id)),
+        SessionMode::Fresh | SessionMode::Disabled => None,
+    };
     let prepare = PrepareOptions {
         request_user_input: true,
         session,
@@ -165,6 +234,9 @@ async fn start_native_runtime_with_session_bootstrap(
         web: true,
         review: true,
         rate_limit_source: Some(crate::coding_plan_rate_limit_source()),
+        reuse_bash_runtime,
+        daemon_boot_id: Some(daemon_boot_id()),
+        ..Default::default()
     };
     let start = jeikcode_coding::CodingRuntimeStart {
         agent: coding_cfg.clone(),

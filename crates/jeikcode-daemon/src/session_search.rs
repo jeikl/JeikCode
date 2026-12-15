@@ -226,11 +226,13 @@ pub(crate) fn parse_search_filters(
 /// 判定单个 `DisplayRecord` 是否为计算 `first_request_at` 的有效首条用户请求。
 #[inline]
 fn first_request_ms_from_display_record(record: &DisplayRecord) -> Option<u64> {
-    let internal = record.synthetic || record.internal_origin.as_deref() == Some("verify_cadence");
+    let internal = (record.synthetic && record.system_event.is_none())
+        || record.internal_origin.as_deref() == Some("verify_cadence");
     if internal || record.role.eq_ignore_ascii_case("system") {
         return None;
     }
-    let is_notice = record.internal_origin.as_deref() == Some("turn_diagnostic")
+    let is_notice = record.system_event.is_some()
+        || record.internal_origin.as_deref() == Some("turn_diagnostic")
         || record.notice_kind.is_some()
         || record.event_id.is_some();
     if is_notice {
@@ -301,6 +303,7 @@ fn first_request_ms_from_message_infos(messages: &[MessageInfo]) -> Option<u64> 
         if msg.role.eq_ignore_ascii_case("system")
             || msg.internal.unwrap_or(false)
             || msg.synthetic
+            || msg.system_event.is_some()
             || msg.notice.is_some()
             || msg.internal_origin.as_deref() == Some("turn_diagnostic")
         {
@@ -932,13 +935,14 @@ impl<'a> SessionMatchCollector<'a> {
             if idx % CANCEL_CHECK_RECORD_STRIDE == 0 && cancel.is_cancelled() {
                 return false;
             }
-            let internal =
-                record.synthetic || record.internal_origin.as_deref() == Some("verify_cadence");
+            let internal = (record.synthetic && record.system_event.is_none())
+                || record.internal_origin.as_deref() == Some("verify_cadence");
             if record.role.eq_ignore_ascii_case("system") || internal {
                 continue;
             }
             let msg_id = Some(display_record_identity(record));
-            let is_notice = record.internal_origin.as_deref() == Some("turn_diagnostic")
+            let is_notice = record.system_event.is_some()
+                || record.internal_origin.as_deref() == Some("turn_diagnostic")
                 || record.notice_kind.is_some()
                 || record.event_id.is_some();
             if is_notice {
@@ -947,6 +951,10 @@ impl<'a> SessionMatchCollector<'a> {
             }
             if record.role.eq_ignore_ascii_case("user") {
                 let (clean_user, _) = strip_vision_marker(&record.content);
+                let clean_user =
+                    jeikcode_capabilities::reminder::strip_injected_reminders_for_display(
+                        &clean_user,
+                    );
                 self.push_hit(idx, msg_id, "user", Some(clean_user.as_str()), None);
                 continue;
             }
@@ -1004,15 +1012,18 @@ impl<'a> SessionMatchCollector<'a> {
                 continue;
             }
             let msg_id = msg.id.clone();
-            let is_notice =
-                msg.internal_origin.as_deref() == Some("turn_diagnostic") || msg.notice.is_some();
+            let is_notice = msg.system_event.is_some()
+                || msg.internal_origin.as_deref() == Some("turn_diagnostic")
+                || msg.notice.is_some();
             if is_notice {
                 self.push_hit(idx, msg_id, "notice", Some(msg.content.as_str()), None);
                 continue;
             }
             if msg.role.eq_ignore_ascii_case("user") {
                 let text = msg.display_text.as_deref().unwrap_or(msg.content.as_str());
-                self.push_hit(idx, msg_id, "user", Some(text), None);
+                let clean_user =
+                    jeikcode_capabilities::reminder::strip_injected_reminders_for_display(text);
+                self.push_hit(idx, msg_id, "user", Some(clean_user.as_str()), None);
                 continue;
             }
             if msg.role.eq_ignore_ascii_case("assistant") {
@@ -1791,5 +1802,86 @@ mod tests {
         assert_eq!(real_hits[0].base.meta.name, "修复登录态刷新异常");
         assert!(real_hits[0].title_match);
         assert_eq!(real_hits[0].match_count, 1);
+    }
+
+    #[test]
+    fn search_routes_system_event_to_notice_strips_back_process_and_skips_synthetic_first_ts() {
+        use jeikcode_capabilities::session::DisplayRecord;
+        use jeikcode_kernel::task_coordinator::{
+            SystemEventKind, SystemEventMeta, SystemEventTaskRef,
+        };
+        use jeikcode_kernel::tool::TaskKind;
+
+        let records = vec![
+            DisplayRecord {
+                turn_id: 1,
+                index: 0,
+                seq: 1,
+                role: "user".into(),
+                id: Some("ev-1".into()),
+                content: "<system-event type=\"task_completed\">cargo test finished</system-event>"
+                    .into(),
+                synthetic: true,
+                system_event: Some(SystemEventMeta {
+                    kind: SystemEventKind::TaskCompleted,
+                    tasks: vec![SystemEventTaskRef {
+                        task_id: "job_01".into(),
+                        kind: TaskKind::PromotedForeground,
+                        command: "cargo test".into(),
+                        exit_code: Some(0),
+                        duration_secs: 25,
+                        log_path: None,
+                        error_snippet: None,
+                        progress_summary: None,
+                    }],
+                }),
+                created_at: Some(1_000_000_000_000),
+                ..Default::default()
+            },
+            DisplayRecord {
+                turn_id: 1,
+                index: 1,
+                seq: 2,
+                role: "user".into(),
+                id: Some("u-1".into()),
+                content: "check release status\n\n<system-reminder>\nCurrent date: 2026-12-15\n</system-reminder>\n\n<back_process>\n- command 1: sleep 30\n</back_process>".into(),
+                created_at: Some(1_762_500_000_000),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            first_request_ms_from_display_records(&records),
+            Some(1_762_500_000_000)
+        );
+
+        let token = SearchCancelToken::default();
+        let notice_pre = NeedlePreScreen::new("cargo test");
+        let mut notice_collector = SessionMatchCollector::new("cargo test", &notice_pre, 20);
+        assert!(notice_collector.scan_display_records(&records, &token));
+        assert_eq!(notice_collector.matches.len(), 1);
+        assert_eq!(notice_collector.matches[0].part_kind, "notice");
+
+        let stripped_pre = NeedlePreScreen::new("sleep 30");
+        let mut stripped_collector = SessionMatchCollector::new("sleep 30", &stripped_pre, 20);
+        assert!(stripped_collector.scan_display_records(&records, &token));
+        assert!(
+            stripped_collector.matches.is_empty(),
+            "trailing <back_process> block must not match user search"
+        );
+
+        let info_msg = crate::MessageInfo {
+            role: "user".into(),
+            id: Some("ev-msg-2".into()),
+            content: "task failed with exit 1".into(),
+            synthetic: true,
+            internal: Some(false),
+            system_event: records[0].system_event.clone(),
+            ..Default::default()
+        };
+        let info_pre = NeedlePreScreen::new("exit 1");
+        let mut info_collector = SessionMatchCollector::new("exit 1", &info_pre, 20);
+        assert!(info_collector.scan_message_infos(&[info_msg], &token));
+        assert_eq!(info_collector.matches.len(), 1);
+        assert_eq!(info_collector.matches[0].part_kind, "notice");
     }
 }

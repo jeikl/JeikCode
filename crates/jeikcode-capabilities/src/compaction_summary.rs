@@ -503,6 +503,17 @@ pub(super) fn plan_step_split_in_span(
     // 优先继承前代锚点保存的 `<original-turn-prompt>`（或首个非 steer 新用户提问），避免误把已被 `sacred_floor`
     // 永久保留的首轮提问覆盖成当前轮目标。
     let prior_anchor = find_prior_anchor(&msgs[floor..drain_to]);
+    let clean_prompt_text = |m: &Message| -> String {
+        if let Some(dt) = m
+            .display_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return dt.to_string();
+        }
+        crate::reminder::strip_compaction_user_boilerplate(&m.text)
+    };
     let preserved_turn_prompt = if turn_start < floor {
         if let Some(anchor_body) = prior_anchor {
             extract_anchor_original_turn_prompt(anchor_body)
@@ -510,19 +521,19 @@ pub(super) fn plan_step_split_in_span(
                     msgs[floor..drain_to]
                         .iter()
                         .find(|m| m.role == Role::User && !m.synthetic && !m.is_steer)
-                        .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
+                        .map(clean_prompt_text)
                         .filter(|t| !t.is_empty())
                 })
                 .unwrap_or_default()
         } else {
             msgs.get(turn_start)
-                .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
+                .map(clean_prompt_text)
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "(empty turn prompt)".to_string())
         }
     } else {
         msgs.get(turn_start)
-            .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
+            .map(clean_prompt_text)
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| "(empty turn prompt)".to_string())
     };
@@ -531,7 +542,7 @@ pub(super) fn plan_step_split_in_span(
     let preserved_steers: Vec<String> = msgs[steer_start..drain_to]
         .iter()
         .filter(|m| m.role == Role::User && m.is_steer)
-        .map(|m| crate::reminder::strip_compaction_user_boilerplate(&m.text))
+        .map(clean_prompt_text)
         .filter(|t| !t.is_empty())
         .collect();
 

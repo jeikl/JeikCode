@@ -480,6 +480,8 @@ pub struct DisplayIndexRow {
     pub id: Option<String>,
     #[serde(default)]
     pub synthetic: bool,
+    #[serde(default)]
+    pub has_system_event: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content: String,
 }
@@ -499,6 +501,7 @@ fn index_rows_for_records(records: &[DisplayRecord]) -> Vec<DisplayIndexRow> {
                 turn_id: record.turn_id,
                 id: record.id.clone(),
                 synthetic: record.synthetic,
+                has_system_event: record.system_event.is_some(),
                 content: if record.role.eq_ignore_ascii_case("user") {
                     record.content.clone()
                 } else {
@@ -528,6 +531,7 @@ fn index_rows_for_bytes(bytes: &[u8]) -> Vec<DisplayIndexRow> {
             turn_id: record.turn_id,
             id: record.id.clone(),
             synthetic: record.synthetic,
+            has_system_event: record.system_event.is_some(),
             content: if record.role.eq_ignore_ascii_case("user") {
                 record.content.clone()
             } else {

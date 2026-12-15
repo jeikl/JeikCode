@@ -1643,6 +1643,7 @@ fn catalog_diagnostic_session_id(path: &std::path::Path) -> Option<&str> {
         ".jsonl",
         ".meta",
         ".ui.json",
+        ".tasks.json",
         ".json",
     ]
     .into_iter()

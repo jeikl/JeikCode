@@ -48,7 +48,7 @@ pub(crate) fn resolve_bash_timeout_config() -> jeikcode_config::config::BashTool
 /// Hard wall-clock seconds for any tool that waits on a spawned command
 /// (`bash`, `git clone`, `web_fetch` curl fallback, `parallel_edit` build probe).
 /// Also the ceiling for user `!cmd` / `run_shell`.
-pub(crate) fn command_max_timeout_secs() -> u64 {
+pub fn command_max_timeout_secs() -> u64 {
     resolve_bash_timeout_config().max_timeout_secs.max(1)
 }
 
@@ -743,6 +743,22 @@ impl Tool for BashTool {
                 });
             }
             drop(_gate);
+            #[cfg(feature = "session")]
+            if let Some((ledger_path, boot_id)) = runtime.task_ledger_binding() {
+                let _ = crate::session::upsert_running_task_at(
+                    &ledger_path,
+                    crate::session::PersistedRunningTask {
+                        daemon_boot_id: boot_id,
+                        task_id: task_id.clone(),
+                        kind: TaskKind::DetachedService,
+                        command: effective_command.clone(),
+                        pid: pid_num,
+                        log_path: bg_log_path_display.clone(),
+                        started_at_ms,
+                        hard_limit_secs: 0,
+                    },
+                );
+            }
 
             let workloads = collect_workloads(child_pid, startup_observation_cancelled).await;
             let pid_info = match child_pid {
@@ -1131,6 +1147,22 @@ impl Tool for BashTool {
                     });
                 }
                 drop(_gate);
+                #[cfg(feature = "session")]
+                if let Some((ledger_path, boot_id)) = runtime.task_ledger_binding() {
+                    let _ = crate::session::upsert_running_task_at(
+                        &ledger_path,
+                        crate::session::PersistedRunningTask {
+                            daemon_boot_id: boot_id,
+                            task_id: task_id.clone(),
+                            kind: TaskKind::PromotedForeground,
+                            command: effective_command.clone(),
+                            pid: pid_num,
+                            log_path: bg_log_path_display.clone(),
+                            started_at_ms,
+                            hard_limit_secs: max_timeout,
+                        },
+                    );
+                }
 
                 let workloads = collect_workloads(child_pid, false).await;
                 let pid_info = match child_pid {
@@ -1492,7 +1524,46 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
         let (_, _, tail_lines) = bg_live.delta_tail_since_last_report(8);
         bg_runtime.unregister_live_bash(bg_pid);
 
-        if claimed_coord {
+        #[cfg(feature = "session")]
+        let ledger_binding = bg_runtime.task_ledger_binding();
+        #[cfg(feature = "session")]
+        if let Some((ref ledger_path, _)) = ledger_binding {
+            let _ = crate::session::remove_running_task_at(ledger_path, &bg_live.task_id);
+        }
+
+        let live_wakeup = coord_opt
+            .as_ref()
+            .is_some_and(|c| c.has_live_wakeup_channel());
+        #[cfg(feature = "session")]
+        if !live_wakeup && task_kind == TaskKind::DetachedService {
+            if let Some((ref ledger_path, _)) = ledger_binding {
+                let exit_code = match &reason {
+                    TaskExitReason::NormalExit { code } => Some(*code),
+                    TaskExitReason::CommandErrorExit { code } => Some(*code),
+                    _ => None,
+                };
+                let close_reason = match &reason {
+                    TaskExitReason::InternalUserStop => crate::session::CloseReason::Killed,
+                    _ => crate::session::CloseReason::DetachedExited { exit_code },
+                };
+                let closed_at_ms = u64::try_from(crate::session::now_ms().max(0)).unwrap_or(0);
+                let _ = crate::session::record_closed_task_at(
+                    ledger_path,
+                    crate::session::ClosedTaskRecord {
+                        task_id: bg_live.task_id.clone(),
+                        kind: task_kind,
+                        command: bg_live.command.clone(),
+                        close_reason,
+                        duration_secs,
+                        log_path: log_path.clone().unwrap_or_default(),
+                        incremental_tail: tail_lines.join("\n"),
+                        closed_at_ms,
+                    },
+                );
+            }
+        }
+
+        if claimed_coord && (live_wakeup || task_kind != TaskKind::DetachedService) {
             if let Some(ref coord) = coord_opt {
                 let event = build_terminal_interrupt_event(
                     &bg_live.task_id,

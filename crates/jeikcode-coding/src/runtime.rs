@@ -3737,7 +3737,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             }
                         }
                         let was_held_turn = held_turn.take().is_some();
-                        let (mut merged_context, context_system_event) = if was_held_turn {
+                        let (mut merged_context, mut context_system_event) = if was_held_turn {
                             terminal_reason = None;
                             let drained = resources
                                 .as_ref()
@@ -3759,6 +3759,40 @@ fn spawn_runtime_owner_with_optional_agent(
                         } else {
                             (recovery_context, None)
                         };
+                        if starting_new_turn && !was_held_turn {
+                            if let Some(runtime) = resources.as_ref() {
+                                if let Some((ledger_path, boot_id)) =
+                                    runtime.parts.bash_runtime.task_ledger_binding()
+                                {
+                                    let _ =
+                                        jeikcode_capabilities::session::reconcile_daemon_restart_at(
+                                            &ledger_path,
+                                            &boot_id,
+                                        );
+                                    if let Ok((closed, dropped)) =
+                                        jeikcode_capabilities::session::take_pending_closures_at(
+                                            &ledger_path,
+                                        )
+                                    {
+                                        if !closed.is_empty() {
+                                            let events = jeikcode_capabilities::session::format_closed_records_as_interrupt_events(
+                                                &closed,
+                                                dropped,
+                                            );
+                                            let (ev_text, ev_meta) =
+                                                TaskCoordinator::format_interrupt_message(&events);
+                                            merged_context = Some(match merged_context {
+                                                Some(rc) if !rc.trim().is_empty() => {
+                                                    format!("{rc}\n\n{ev_text}")
+                                                }
+                                                _ => ev_text,
+                                            });
+                                            context_system_event = Some(ev_meta);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let is_steer = active_turn.is_some();
                         let receipt = if let Some(turn_id) = active_turn {
                             SubmitReceipt::Steered { generation, turn_id }
@@ -3857,6 +3891,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let command = if was_held_turn
                             || is_steer
+                            || context_system_event.is_some()
                             || explicit_input_display.is_some()
                             || input.text != raw_display_text
                         {
@@ -4247,7 +4282,41 @@ fn spawn_runtime_owner_with_optional_agent(
                             let _ = done.send(Err(RuntimeError::Unavailable));
                         } else if let Some((turn_id, _, snapshot, stats)) = held_turn.take() {
                             if let Some(runtime) = resources.as_ref() {
-                                runtime.parts.task_coordinator.clear_held_turn_and_drain();
+                                let drained =
+                                    runtime.parts.task_coordinator.clear_held_turn_and_drain();
+                                if !drained.is_empty() {
+                                    if let Some((ledger_path, _)) =
+                                        runtime.parts.bash_runtime.task_ledger_binding()
+                                    {
+                                        let closed_at_ms = u64::try_from(
+                                            jeikcode_capabilities::session::now_ms().max(0),
+                                        )
+                                        .unwrap_or(0);
+                                        for ev in drained.into_iter().filter(|e| e.is_terminal) {
+                                            let close_reason = match ev.event_kind {
+                                                SystemEventKind::UserTerminated => {
+                                                    jeikcode_capabilities::session::CloseReason::UserStopTurn
+                                                }
+                                                _ => jeikcode_capabilities::session::CloseReason::Killed,
+                                            };
+                                            let _ = jeikcode_capabilities::session::record_closed_task_at(
+                                                &ledger_path,
+                                                jeikcode_capabilities::session::ClosedTaskRecord {
+                                                    task_id: ev.task_id,
+                                                    kind: ev.kind,
+                                                    command: ev.command,
+                                                    close_reason,
+                                                    duration_secs: ev.duration_secs,
+                                                    log_path: ev.log_path.unwrap_or_default(),
+                                                    incremental_tail: ev
+                                                        .error_snippet
+                                                        .unwrap_or(ev.summary_text),
+                                                    closed_at_ms,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             if let Some(mut state) = goal.take() {
                                 state.cancel.cancel();
@@ -5385,10 +5454,11 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         preserve_sessionless_snapshot(&mut runtime, &stop_report);
                         if changes_session {
-                            // Irrevocable transition boundary: the outgoing state no longer owns
-                            // any session, so detach its live jobs now (foreground is impossible
-                            // here — a busy turn blocks session changes above).
-                            runtime.parts.bash_runtime.cancel_all_live_bash();
+                            // 会话切换时取消切出回合的前台及前台托管任务，保留常驻 DetachedService 跨会话存活。
+                            runtime
+                                .parts
+                                .bash_runtime
+                                .cancel_tasks(CancelScope::TurnForegroundOnly);
                         }
                         runtime = candidate;
                         agent = Some(replacement);
@@ -9360,6 +9430,7 @@ mod tests {
                 web: false,
                 review: false,
                 rate_limit_source: None,
+                ..Default::default()
             },
             provider_factory: Arc::new(TestProviderFactory {
                 fail: fail_provider,

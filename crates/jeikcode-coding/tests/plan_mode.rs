@@ -35,6 +35,7 @@ async fn plan_mode_blocks_a_write_tool_through_full_assembly() {
         review: false,
         request_user_input: true,
         rate_limit_source: None,
+        ..Default::default()
     };
 
     let mut parts = prepare(&cfg, opts).await.unwrap();

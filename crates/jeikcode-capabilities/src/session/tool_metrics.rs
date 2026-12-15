@@ -29,6 +29,8 @@ pub enum ToolMetricStatus {
     Done,
     Error,
     Incomplete,
+    Promoted,
+    Detached,
 }
 
 impl Default for ToolMetricStatus {
@@ -44,6 +46,8 @@ impl ToolMetricStatus {
             Self::Done => "done",
             Self::Error => "error",
             Self::Incomplete => "incomplete",
+            Self::Promoted => "promoted",
+            Self::Detached => "detached",
         }
     }
 }
@@ -92,6 +96,12 @@ pub struct ToolMetricRecord {
     /// 关联的 Turn 内 Round 序号。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round: Option<u32>,
+    /// 20s 退让或 `background: true` 关联的后台任务编号（六态恢复主键）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// 后台任务类型（`promoted_foreground` | `detached_service`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_kind: Option<jeikcode_kernel::tool::TaskKind>,
 }
 
 const MAX_TARGET_HINT_CHARS: usize = 80;
@@ -181,6 +191,8 @@ impl ToolMetricRecord {
             truncated: None,
             turn_id: None,
             round: None,
+            task_id: None,
+            background_kind: None,
         }
     }
 

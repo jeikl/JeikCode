@@ -120,6 +120,10 @@ pub struct PrepareOptions {
     pub request_user_input: bool,
     /// Provider-specific quota source supplied by the host. `None` keeps 429 handling generic.
     pub rate_limit_source: Option<Arc<dyn RateLimitWindowSource>>,
+    /// Daemon 宿主机按 `session_id` 长期托管的可复用后台任务注册表。
+    pub reuse_bash_runtime: Option<Arc<BashRuntimeState>>,
+    /// Daemon 进程级启动标识，用于写入 `.tasks.json` 并在重启后按 `boot_id != current` 对账。
+    pub daemon_boot_id: Option<String>,
 }
 
 impl std::fmt::Debug for PrepareOptions {
@@ -135,6 +139,8 @@ impl std::fmt::Debug for PrepareOptions {
             .field("review", &self.review)
             .field("request_user_input", &self.request_user_input)
             .field("rate_limit_source", &self.rate_limit_source.is_some())
+            .field("reuse_bash_runtime", &self.reuse_bash_runtime.is_some())
+            .field("daemon_boot_id", &self.daemon_boot_id)
             .finish()
     }
 }
@@ -152,6 +158,8 @@ impl Default for PrepareOptions {
             review: false,
             request_user_input: true,
             rate_limit_source: None,
+            reuse_bash_runtime: None,
+            daemon_boot_id: None,
         }
     }
 }
@@ -349,7 +357,9 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // （Reprepare / 同会话 reconfigure）才复用旧状态，以便后台任务与关键词继续可见。
     // 绝不能回退到进程级 `legacy_bash_runtime_state()`——那会让同进程内多个会话共享
     // 一个任务注册表，导致 A 会话 Stop/被回收时误杀 B 会话正在执行的前台 run_command。
-    let bash_runtime = reuse_bash_runtime.unwrap_or_else(|| Arc::new(BashRuntimeState::new()));
+    let bash_runtime = reuse_bash_runtime
+        .or_else(|| opts.reuse_bash_runtime.clone())
+        .unwrap_or_else(|| Arc::new(BashRuntimeState::new()));
     let task_coordinator = bash_runtime.coordinator().unwrap_or_else(|| {
         let coord = Arc::new(jeikcode_kernel::task_coordinator::TaskCoordinator::new());
         bash_runtime.attach_coordinator(Arc::clone(&coord));
@@ -687,6 +697,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         let _ = subagent_parent_session.set((b.manager.clone(), b.id.clone()));
         // 绑定会话 ID 到当前运行时，确保所有后台任务归属当前会话且不串台。
         bash_runtime.bind_session(b.id.as_str());
+        if let Ok(ledger_path) = b.manager.tasks_ledger_path(&b.id) {
+            let boot_id = opts
+                .daemon_boot_id
+                .clone()
+                .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+            bash_runtime.attach_task_ledger(ledger_path, boot_id);
+        }
     }
 
     let session_mcp_lease = if opts.mcp {
@@ -2703,6 +2720,7 @@ mod tests {
             review: false,
             request_user_input: true,
             rate_limit_source: None,
+            ..Default::default()
         };
 
         let prepared =
@@ -2815,6 +2833,7 @@ mod tests {
             review: false,
             request_user_input: true,
             rate_limit_source: None,
+            ..Default::default()
         }
     }
 

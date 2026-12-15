@@ -606,7 +606,7 @@ fn read_display_tail_view(
     let already_prefixed = meta.backfilled
         || index.first().is_some_and(|row| {
             row.role.eq_ignore_ascii_case("system")
-                || (row.role.eq_ignore_ascii_case("user") && row.synthetic)
+                || (row.role.eq_ignore_ascii_case("user") && row.synthetic && !row.has_system_event)
         });
     let prefix = if already_prefixed {
         Vec::new()
@@ -5466,6 +5466,9 @@ pub(crate) enum GlobalWireEvent {
     RemoteAccessUpdated {
         status: crate::api_config::RemoteAccessStatus,
     },
+    /// 会话后台任务看板状态发生变更（升级/终止/退出），通知前端按需拉取 `/sessions/:id/tasks`。
+    #[serde(rename = "tasks_changed")]
+    TasksChanged { session_id: String },
 }
 
 /// 一次模型参数变更里携带的思考强度/预算快照（两字段都序列化，`null` 即清空）。
@@ -5706,6 +5709,17 @@ pub(crate) fn publish_global(event: GlobalWireEvent) {
         });
     }
     let _ = global_events().send(event);
+}
+
+/// 广播指定会话后台任务看板变更失效帧（仅传 session_id，禁止在 `/events` 中推送大段日志）。
+pub(crate) fn publish_tasks_changed(session_id: &str) {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    publish_global(GlobalWireEvent::TasksChanged {
+        session_id: trimmed.to_string(),
+    });
 }
 
 /// 压缩 owner 命名空间。
@@ -7161,6 +7175,8 @@ pub struct AppState {
     pub live_tls: Arc<tls_server::LiveTlsState>,
     /// 远程访问证书申请、持久化状态与恢复管理器。
     pub remote_tls: Arc<remote_tls::RemoteTlsManager>,
+    /// 按 `session_id` 索引的跨回合活跃 `BashRuntimeState` 注册表（供后台任务看板与停机收口共用）。
+    pub(crate) session_bash_runtimes: kernel_runtime::SharedSessionBashRuntimes,
 }
 
 /// A second bind opened from the WebUI remote-access control.
@@ -7364,9 +7380,13 @@ pub struct ToolCallInfo {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_ms: Option<u64>,
-    /// `running` | `done` | `error` | `incomplete` from the metrics sidecar.
+    /// `running` | `done` | `error` | `incomplete` | `promoted` | `detached` from the metrics sidecar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_kind: Option<jeikcode_kernel::tool::TaskKind>,
 }
 
 /// Tool result info for API response
@@ -7386,6 +7406,10 @@ pub struct ToolResultInfo {
     pub switch_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_kind: Option<jeikcode_kernel::tool::TaskKind>,
 }
 
 /// Structured notice sidecar attached to `turn_diagnostic` display records
@@ -7508,6 +7532,12 @@ pub struct MessageInfo {
     pub switch_to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<MessageNoticeInfo>,
+    /// 后台调度产生的结构化系统事件元数据（供前端渲染对应五色系统事件卡及隔离只读交互）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_event: Option<jeikcode_kernel::task_coordinator::SystemEventMeta>,
+    /// 与内核 `turn_id` 完全独立的只读分组外键：指向同一轮用户根提问 `Message.id`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_root_message_id: Option<String>,
 }
 
 /// Serializable image payload returned in session history.
@@ -7609,6 +7639,8 @@ fn annotate_tool_metrics(
                     call.duration_ms = metric.duration_ms;
                     call.switch_ms = Some(metric.switch_ms);
                     call.status = Some(metric.status.as_str().to_string());
+                    call.task_id = metric.task_id.clone();
+                    call.background_kind = metric.background_kind;
                 }
             }
         }
@@ -7619,6 +7651,8 @@ fn annotate_tool_metrics(
                 result.duration_ms = metric.duration_ms;
                 result.switch_ms = Some(metric.switch_ms);
                 result.status = Some(metric.status.as_str().to_string());
+                result.task_id = metric.task_id.clone();
+                result.background_kind = metric.background_kind;
             }
         }
     }
@@ -7788,7 +7822,7 @@ impl MessageInfo {
                 })
                 .collect()
         });
-        if msg.role == Role::User {
+        if msg.role == Role::User && msg.system_event.is_none() {
             if let Some(raw) = msg.display_text.as_deref() {
                 let (display, had_vision_marker) = strip_vision_marker(raw);
                 content = display;
@@ -7811,10 +7845,13 @@ impl MessageInfo {
                 }
             }
         }
-        let display_text = (msg.role == Role::User).then(|| content.clone());
-        let internal = msg.synthetic || msg.internal_origin.as_deref() == Some("verify_cadence");
+        let display_text =
+            (msg.role == Role::User && msg.system_event.is_none()).then(|| content.clone());
+        let internal = (msg.synthetic && msg.system_event.is_none())
+            || msg.internal_origin.as_deref() == Some("verify_cadence");
         let editable = (msg.role == Role::User).then(|| {
             !msg.synthetic
+                && msg.system_event.is_none()
                 && !matches!(
                     msg.internal_origin.as_deref(),
                     Some("transcript_archive") | Some("presentation") | Some("pending_input")
@@ -7846,6 +7883,8 @@ impl MessageInfo {
             elapsed_authoritative: None,
             switch_to: None,
             notice: notice_info_from_kernel_message(msg),
+            system_event: msg.system_event.clone(),
+            turn_root_message_id: msg.turn_root_message_id.clone(),
         }
     }
 }
@@ -9580,6 +9619,370 @@ async fn mark_session_seen(Path(id): Path<String>) -> impl IntoResponse {
     Json(serde_json::json!({ "success": true })).into_response()
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct TaskView {
+    task_id: String,
+    kind: jeikcode_kernel::tool::TaskKind,
+    pid: u32,
+    command: String,
+    uptime_secs: u64,
+    log_path: String,
+    hard_limit_secs: u64,
+    started_at_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionTasksResponse {
+    tasks: Vec<TaskView>,
+    configured_max_timeout_secs: u64,
+    server_now_ms: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TaskLogQuery {
+    #[serde(default)]
+    after_line: Option<u64>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct TaskLogResponse {
+    task_id: String,
+    session_id: String,
+    log_path: String,
+    lines: Vec<String>,
+    total_lines: u64,
+    next_after_line: u64,
+    running: bool,
+}
+
+fn find_bash_runtime_for_session(
+    state: &AppState,
+    session_id: &str,
+) -> Option<Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>> {
+    state
+        .session_bash_runtimes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .cloned()
+        .or_else(|| kernel_runtime::peek_shared_bash_runtime(session_id))
+}
+
+fn find_bash_runtime_owning_task(
+    state: &AppState,
+    task_id: &str,
+) -> Option<(
+    String,
+    Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>,
+    Arc<jeikcode_capabilities::tools::bash_runtime::LiveBash>,
+)> {
+    let entries: Vec<(
+        String,
+        Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>,
+    )> = state
+        .session_bash_runtimes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+        .collect();
+    for (sid, rt) in entries {
+        if let Some(live) = rt.find_live_bash_by_task_id(task_id) {
+            return Some((sid, rt, live));
+        }
+    }
+    let global_entries: Vec<(
+        String,
+        Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>,
+    )> = kernel_runtime::shared_session_bash_runtimes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+        .collect();
+    for (sid, rt) in global_entries {
+        if let Some(live) = rt.find_live_bash_by_task_id(task_id) {
+            return Some((sid, rt, live));
+        }
+    }
+    None
+}
+
+fn lookup_persisted_task_log_path(
+    task_id: &str,
+    session_hint: Option<&str>,
+    fallback_working_dir: &std::path::Path,
+) -> Option<(String, String)> {
+    if let Some(sid) = session_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let manager = match resolve_session_by_id(sid).ok().flatten() {
+            Some(resolved) => NativeSessionManager::with_root(
+                NativeSessionManager::sessions_root().join(resolved.project_hash),
+            ),
+            None => NativeSessionManager::for_project(fallback_working_dir),
+        };
+        if let Ok(ledger) = manager.read_task_ledger(sid) {
+            if let Some(rec) = ledger
+                .pending_closure
+                .iter()
+                .rev()
+                .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
+            {
+                return Some((sid.to_string(), rec.log_path.clone()));
+            }
+            if let Some(rec) = ledger
+                .running_tasks
+                .iter()
+                .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
+            {
+                return Some((sid.to_string(), rec.log_path.clone()));
+            }
+        }
+    }
+    let sessions_root = NativeSessionManager::sessions_root();
+    let Ok(buckets) = std::fs::read_dir(&sessions_root) else {
+        return None;
+    };
+    for bucket in buckets.flatten() {
+        let bucket_path = bucket.path();
+        if !bucket_path.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&bucket_path) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let fname = file.file_name().to_string_lossy().into_owned();
+            let Some(sid) = fname.strip_suffix(".tasks.json") else {
+                continue;
+            };
+            if let Ok(ledger) = jeikcode_capabilities::session::read_task_ledger_at(&file.path()) {
+                if let Some(rec) = ledger
+                    .pending_closure
+                    .iter()
+                    .rev()
+                    .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
+                {
+                    return Some((sid.to_string(), rec.log_path.clone()));
+                }
+                if let Some(rec) = ledger
+                    .running_tasks
+                    .iter()
+                    .find(|r| r.task_id == task_id && !r.log_path.trim().is_empty())
+                {
+                    return Some((sid.to_string(), rec.log_path.clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// GET /sessions/:id/tasks - 查询指定会话当前存活的后台任务，并在加载时对 `.tasks.json` 做重启对账。
+async fn get_session_tasks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let session_id = id.trim().to_string();
+    if session_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "success": false, "error": "session_id is required" })),
+        )
+            .into_response();
+    }
+    let fallback_wd = state.project.read().await.working_dir.clone();
+    let boot_id = state.daemon_instance_id.to_string();
+    let reconcile_sid = session_id.clone();
+    let _ = crate::spawn_blocking_isolated(move || {
+        let manager = match resolve_session_by_id(&reconcile_sid).ok().flatten() {
+            Some(resolved) => NativeSessionManager::with_root(
+                NativeSessionManager::sessions_root().join(resolved.project_hash),
+            ),
+            None => NativeSessionManager::for_project(&fallback_wd),
+        };
+        let _ = manager.reconcile_task_ledger_restart(&reconcile_sid, &boot_id);
+    })
+    .await;
+
+    let tasks: Vec<TaskView> = find_bash_runtime_for_session(&state, &session_id)
+        .map(|rt| {
+            rt.active_background_tasks()
+                .into_iter()
+                .map(|t| TaskView {
+                    task_id: t.task_id,
+                    kind: t.kind,
+                    pid: t.pid,
+                    command: t.command,
+                    uptime_secs: t.uptime_secs,
+                    log_path: t.log_path,
+                    hard_limit_secs: t.hard_limit_secs,
+                    started_at_ms: t.started_at_ms,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Json(SessionTasksResponse {
+        tasks,
+        configured_max_timeout_secs: jeikcode_capabilities::tools::bash::command_max_timeout_secs(),
+        server_now_ms: u64::try_from(now_unix_ms().max(0)).unwrap_or(0),
+    })
+    .into_response()
+}
+
+/// POST /tasks/:id/kill - 终止单个活跃后台任务并广播 `tasks_changed` 失效信号。
+async fn kill_session_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> impl IntoResponse {
+    let trimmed = task_id.trim().to_string();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "task_id is required" })),
+        )
+            .into_response();
+    }
+    let Some((session_id, rt, _live)) = find_bash_runtime_owning_task(&state, &trimmed) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "task not found" })),
+        )
+            .into_response();
+    };
+    let killed = rt.cancel_tasks(jeikcode_kernel::task_coordinator::CancelScope::SingleTask(
+        trimmed.clone(),
+    ));
+    publish_tasks_changed(&session_id);
+    Json(serde_json::json!({
+        "ok": killed > 0,
+        "task_id": trimmed,
+        "session_id": session_id,
+        "killed": killed,
+    }))
+    .into_response()
+}
+
+/// GET /tasks/:id/log - 分页读取活跃或已持久化的后台任务日志（禁止接受前端直传任意路径）。
+async fn get_session_task_log(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    Query(query): Query<TaskLogQuery>,
+) -> impl IntoResponse {
+    let trimmed = task_id.trim().to_string();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "task_id is required" })),
+        )
+            .into_response();
+    }
+    let after_line = query.after_line.unwrap_or(0);
+    let limit = query.limit.unwrap_or(200).clamp(1, 2000);
+
+    if let Some((session_id, _rt, live)) = find_bash_runtime_owning_task(&state, &trimmed) {
+        let log_path = live.log_path().unwrap_or_default();
+        let running = !matches!(
+            live.current_phase(),
+            jeikcode_capabilities::tools::bash_runtime::LiveTaskPhase::DrainingExit
+        ) && !live.user_stopped.load(std::sync::atomic::Ordering::Acquire);
+        let disk_path = log_path.trim().to_string();
+        if !disk_path.is_empty() && std::path::Path::new(&disk_path).is_file() {
+            let disk_for_read = disk_path.clone();
+            let (lines, total_lines, next_after_line) = crate::spawn_blocking_isolated(move || {
+                jeikcode_capabilities::session::read_log_lines_page(
+                    &disk_for_read,
+                    after_line,
+                    limit,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), 0, after_line));
+            return Json(TaskLogResponse {
+                task_id: trimmed,
+                session_id,
+                log_path,
+                lines,
+                total_lines,
+                next_after_line,
+                running,
+            })
+            .into_response();
+        }
+        // 纯内存或文件尚未创建时从环形缓冲区读取对应行切片
+        let ring_snapshot: Vec<String> = {
+            let g = live.ring_buffer.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter().cloned().collect()
+        };
+        let emitted = live
+            .total_lines_emitted
+            .load(std::sync::atomic::Ordering::Acquire);
+        let total_lines = emitted.max(ring_snapshot.len() as u64);
+        let base_line = total_lines.saturating_sub(ring_snapshot.len() as u64);
+        let start_idx = after_line.saturating_sub(base_line) as usize;
+        let lines: Vec<String> = ring_snapshot
+            .into_iter()
+            .skip(start_idx)
+            .take(limit)
+            .collect();
+        let next_after_line = if lines.is_empty() {
+            total_lines
+        } else {
+            base_line
+                .saturating_add(start_idx as u64)
+                .saturating_add(lines.len() as u64)
+        };
+        return Json(TaskLogResponse {
+            task_id: trimmed,
+            session_id,
+            log_path,
+            lines,
+            total_lines,
+            next_after_line,
+            running,
+        })
+        .into_response();
+    }
+
+    let fallback_wd = state.project.read().await.working_dir.clone();
+    let tid_lookup = trimmed.clone();
+    let session_hint = query.session_id.clone();
+    let persisted = crate::spawn_blocking_isolated(move || {
+        lookup_persisted_task_log_path(&tid_lookup, session_hint.as_deref(), &fallback_wd)
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((session_id, log_path)) = persisted else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "task not found" })),
+        )
+            .into_response();
+    };
+    let disk_for_read = log_path.clone();
+    let (lines, total_lines, next_after_line) = crate::spawn_blocking_isolated(move || {
+        jeikcode_capabilities::session::read_log_lines_page(&disk_for_read, after_line, limit)
+    })
+    .await
+    .unwrap_or_else(|_| (Vec::new(), 0, after_line));
+    Json(TaskLogResponse {
+        task_id: trimmed,
+        session_id,
+        log_path,
+        lines,
+        total_lines,
+        next_after_line,
+        running: false,
+    })
+    .into_response()
+}
+
 /// GET /sessions/by-working-dir?working_dir=/path - List sessions for an explicit working directory
 async fn get_sessions_by_working_dir(
     Query(query): Query<SessionsByWorkingDirQuery>,
@@ -10426,6 +10829,7 @@ pub(crate) fn propagate_contiguous_turn_ids(messages: &mut [MessageInfo]) {
     for msg in messages[start..].iter_mut().rev() {
         if msg.role.eq_ignore_ascii_case("assistant")
             && !msg.synthetic
+            && msg.system_event.is_none()
             && msg.internal_origin.as_deref() != Some("presentation")
         {
             if let Some(tid) = msg.turn_id.filter(|&tid| tid > 0) {
@@ -10435,6 +10839,7 @@ pub(crate) fn propagate_contiguous_turn_ids(messages: &mut [MessageInfo]) {
         }
         if msg.role.eq_ignore_ascii_case("user")
             && !msg.synthetic
+            && msg.system_event.is_none()
             && msg.internal_origin.as_deref() != Some("presentation")
         {
             if msg.turn_id.is_none() {
@@ -10449,12 +10854,13 @@ pub(crate) fn propagate_contiguous_turn_ids(messages: &mut [MessageInfo]) {
     // 正向传递：同一 Assistant 工具调用紧随其后的 `tool` 结果继承该 Assistant 的 turn_id。
     let mut active_asst_turn_id: Option<u64> = None;
     for msg in messages[start..].iter_mut() {
-        if msg.role.eq_ignore_ascii_case("user") && !msg.synthetic {
+        if msg.role.eq_ignore_ascii_case("user") && !msg.synthetic && msg.system_event.is_none() {
             active_asst_turn_id = None;
             continue;
         }
         if msg.role.eq_ignore_ascii_case("assistant")
             && !msg.synthetic
+            && msg.system_event.is_none()
             && msg.internal_origin.as_deref() != Some("presentation")
         {
             active_asst_turn_id = msg.turn_id.filter(|&tid| tid > 0);
@@ -11335,6 +11741,7 @@ fn display_prefix_from_transcript_with_inputs_and_turn(
                     }
                     .to_string(),
                 ),
+                ..Default::default()
             })
             .collect();
         let has_tools = !calls.is_empty();
@@ -11394,6 +11801,7 @@ fn display_prefix_from_transcript_with_inputs_and_turn(
                             }
                             .to_string(),
                         ),
+                        ..Default::default()
                     }),
                     artifacts: None,
                     images: None,
@@ -11727,7 +12135,7 @@ fn display_record_to_message_info(
             })
             .collect::<Vec<_>>()
     });
-    if record.role.eq_ignore_ascii_case("user") {
+    if record.role.eq_ignore_ascii_case("user") && record.system_event.is_none() {
         let (display, had_vision_marker) = strip_vision_marker(&content);
         if had_vision_marker {
             content = display;
@@ -11765,13 +12173,13 @@ fn display_record_to_message_info(
             .iter()
             .map(|call| (call.name.as_str(), call.arguments.as_str())),
     );
-    let display_text = record
-        .role
-        .eq_ignore_ascii_case("user")
+    let display_text = (record.role.eq_ignore_ascii_case("user") && record.system_event.is_none())
         .then(|| content.clone());
-    let internal = record.synthetic || record.internal_origin.as_deref() == Some("verify_cadence");
+    let internal = (record.synthetic && record.system_event.is_none())
+        || record.internal_origin.as_deref() == Some("verify_cadence");
     let editable = record.role.eq_ignore_ascii_case("user").then(|| {
         !record.synthetic
+            && record.system_event.is_none()
             && !matches!(
                 record.internal_origin.as_deref(),
                 Some("transcript_archive") | Some("presentation") | Some("pending_input")
@@ -11822,6 +12230,8 @@ fn display_record_to_message_info(
         elapsed_ms: record.elapsed_ms,
         elapsed_authoritative: None,
         notice,
+        system_event: record.system_event.clone(),
+        turn_root_message_id: record.turn_root_message_id.clone(),
     }
 }
 
@@ -11990,8 +12400,8 @@ fn display_record_from_message_info(
         revision: message.notice.as_ref().and_then(|n| n.revision),
         severity: message.notice.as_ref().and_then(|n| n.severity),
         status: message.notice.as_ref().and_then(|n| n.status),
-        system_event: None,
-        turn_root_message_id: None,
+        system_event: message.system_event.clone(),
+        turn_root_message_id: message.turn_root_message_id.clone(),
     }
 }
 
@@ -12765,6 +13175,7 @@ async fn cleanup_deleted_session_sidecars(state: &AppState, session_id: &str) {
 
         // Cascade terminate all background services owned by this session
         jeikcode_capabilities::tools::task::cancel_subagents_for_session(&id_for_cleanup);
+        crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&id_for_cleanup);
         jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&id_for_cleanup);
 
         // Delete all ephemeral log files matching jeikcode-back-{session_id}-*.log
@@ -13230,6 +13641,7 @@ fn collect_project_bucket_session_ids_in_root(
         ".precompact.json",
         ".presentation.json",
         ".ui.json",
+        ".tasks.json",
         ".request.json",
         ".images.json",
         ".rewind.txn",
@@ -13519,6 +13931,7 @@ async fn purge_sidebar_project(
                 jeikcode_capabilities::session::inputs::clear_global(&sid);
                 jeikcode_capabilities::session::partial::clear_global(&sid);
                 let _ = jeikcode_capabilities::tools::task::cancel_subagents_for_session(&sid);
+                crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&sid);
                 let _ = jeikcode_capabilities::tools::bash_runtime::kill_by_session_id(&sid);
                 jeikcode_capabilities::tools::cleanup_session_logs(&sid).await;
                 crate::live_api::live_clear_session_approval_mode(&sid);
@@ -16027,7 +16440,7 @@ pub enum ChatEvent {
     ToolTiming {
         id: String,
         name: String,
-        /// `running` | `done` | `error` | `incomplete`
+        /// `running` | `done` | `error` | `incomplete` | `promoted` | `detached`
         status: String,
         /// Epoch milliseconds (server clock) when execution started.
         started_at: u64,
@@ -16039,6 +16452,10 @@ pub enum ChatEvent {
         /// Gap from the previous turn activity to this tool's start.
         #[serde(default)]
         switch_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_kind: Option<jeikcode_kernel::tool::TaskKind>,
     },
     /// Display-only marker: a queued runtime model switch took effect at this
     /// assistant message's round boundary. It is joined to `message_id`, never
@@ -16343,6 +16760,17 @@ pub enum ChatEvent {
         target_message_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         ts: Option<u64>,
+    },
+    /// 后台调度产生的可见系统事件卡，与落盘 `Message.id` 严格同源。
+    #[serde(rename = "visible_system_event")]
+    VisibleSystemEvent {
+        message_id: String,
+        text: String,
+        system_event: jeikcode_kernel::task_coordinator::SystemEventMeta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_root_message_id: Option<String>,
+        #[serde(default)]
+        created_at_ms: u64,
     },
 }
 
@@ -18701,6 +19129,8 @@ impl ChatRuntimeProjector {
                 finished_at: Some(now),
                 duration_ms: Some(metric.started.elapsed().as_millis() as u64),
                 switch_ms: metric.switch_ms,
+                task_id: None,
+                background_kind: None,
             })
             .collect();
         self.live_tools.clear();
@@ -19375,6 +19805,8 @@ impl ChatRuntimeProjector {
                     finished_at: None,
                     duration_ms: None,
                     switch_ms,
+                    task_id: None,
+                    background_kind: None,
                 });
                 events
             }
@@ -19449,6 +19881,8 @@ impl ChatRuntimeProjector {
                             finished_at: Some(finished_at),
                             duration_ms: Some(duration_ms),
                             switch_ms: metric.switch_ms,
+                            task_id: None,
+                            background_kind: None,
                         });
                     }
                 }
@@ -19467,15 +19901,40 @@ impl ChatRuntimeProjector {
                 };
                 let mut events = vec![ChatEvent::ToolCallResult {
                     id: result.call_id.clone(),
-                    name,
+                    name: name.clone(),
                     output: result.content,
                     success: !result.is_error,
                     duration_ms,
                 }];
-                // Defensive: a result that never saw `ToolFinished` (driver
-                // restart / synthetic path) still gets one terminal timing frame
-                // so every client freezes at the same authoritative duration.
-                if let Some(metric) = metric.filter(|m| m.finished_at_ms.is_none()) {
+                if let Some(bg_meta) = result.background_meta {
+                    publish_tasks_changed(session_id);
+                    let finished_at = metric
+                        .as_ref()
+                        .and_then(|m| m.finished_at_ms)
+                        .unwrap_or_else(Self::now_ms);
+                    self.last_activity_at_ms = finished_at;
+                    events.push(ChatEvent::ToolTiming {
+                        id: result.call_id,
+                        name: metric.as_ref().map(|m| m.name.clone()).unwrap_or(name),
+                        status: match bg_meta.kind {
+                            jeikcode_kernel::tool::TaskKind::PromotedForeground => "promoted",
+                            jeikcode_kernel::tool::TaskKind::DetachedService => "detached",
+                        }
+                        .to_string(),
+                        started_at: metric
+                            .as_ref()
+                            .map(|m| m.started_at_ms)
+                            .unwrap_or(finished_at),
+                        finished_at: Some(finished_at),
+                        duration_ms: Some(duration_ms),
+                        switch_ms: metric.as_ref().map(|m| m.switch_ms).unwrap_or(0),
+                        task_id: Some(bg_meta.task_id),
+                        background_kind: Some(bg_meta.kind),
+                    });
+                } else if let Some(metric) = metric.filter(|m| m.finished_at_ms.is_none()) {
+                    // Defensive: a result that never saw `ToolFinished` (driver
+                    // restart / synthetic path) still gets one terminal timing frame
+                    // so every client freezes at the same authoritative duration.
                     let finished_at = Self::now_ms();
                     self.last_activity_at_ms = finished_at;
                     events.push(ChatEvent::ToolTiming {
@@ -19486,10 +19945,25 @@ impl ChatRuntimeProjector {
                         finished_at: Some(finished_at),
                         duration_ms: Some(duration_ms),
                         switch_ms: metric.switch_ms,
+                        task_id: None,
+                        background_kind: None,
                     });
                 }
                 events
             }
+            Agent::VisibleSystemEvent {
+                message_id,
+                text,
+                system_event,
+                turn_root_message_id,
+                created_at_ms,
+            } => vec![ChatEvent::VisibleSystemEvent {
+                message_id,
+                text,
+                system_event,
+                turn_root_message_id,
+                created_at_ms,
+            }],
             Agent::ModelRequestStarted { request_id } => {
                 vec![ChatEvent::ModelRequestStarted { request_id }]
             }
@@ -26969,12 +27443,30 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn has_running_detached_service_in(
+    session_bash_runtimes: &kernel_runtime::SharedSessionBashRuntimes,
+) -> bool {
+    let runtimes: Vec<Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>> =
+        session_bash_runtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+    runtimes.into_iter().any(|rt| {
+        rt.active_background_tasks()
+            .into_iter()
+            .any(|t| t.kind == jeikcode_kernel::tool::TaskKind::DetachedService)
+    })
+}
+
 /// Spawn a background task that checks for idle timeout and triggers shutdown.
 fn spawn_idle_timeout_task(
     idle_timeout_secs: u64,
     last_activity: Arc<std::sync::atomic::AtomicI64>,
     active_connections: Arc<std::sync::atomic::AtomicUsize>,
     active_chats: ActiveChatRegistry,
+    session_bash_runtimes: kernel_runtime::SharedSessionBashRuntimes,
     shutdown_tx: watch::Sender<bool>,
 ) {
     if idle_timeout_secs == 0 {
@@ -26992,6 +27484,9 @@ fn spawn_idle_timeout_task(
             }
             if active_chats.has_active_operations().await {
                 continue; // The SSE consumer disconnected, but its chat still runs.
+            }
+            if has_running_detached_service_in(&session_bash_runtimes) {
+                continue; // 仍有常驻 DetachedService（紫卡）存活，豁免 Daemon 空闲自动退出
             }
             let last = last_activity.load(std::sync::atomic::Ordering::Relaxed);
             let elapsed = now_unix_ms() - last;
@@ -28829,12 +29324,15 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
 
     let inherited_no_token = jeikcode_updater::take_restart_no_token() == Some(true);
     let initial_enforce_token = webui_tokens.is_some() && !inherited_no_token;
+    let daemon_boot_id = uuid::Uuid::new_v4().to_string();
+    kernel_runtime::init_daemon_boot_id(&daemon_boot_id);
+    let session_bash_runtimes = kernel_runtime::shared_session_bash_runtimes().clone();
     let state = AppState {
         project: project_store,
         active_chats: ActiveChatRegistry::default(),
         mcp_registry: Arc::new(RwLock::new(mcp_registry)),
         mcp_pool: mcp_pool.clone(),
-        daemon_instance_id: Arc::from(uuid::Uuid::new_v4().to_string()),
+        daemon_instance_id: Arc::from(daemon_boot_id),
         telemetry: telemetry.clone(),
         repo_origin: repo_origin.clone(),
         shutdown_tx: shutdown_tx.clone(),
@@ -28859,6 +29357,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         extra_remote: Arc::new(std::sync::Mutex::new(None)),
         live_tls: Arc::new(tls_server::LiveTlsState::new()),
         remote_tls: Arc::new(remote_tls::RemoteTlsManager::new()),
+        session_bash_runtimes: session_bash_runtimes.clone(),
     };
     state.remote_tls.hydrate_on_startup(&state.live_tls);
 
@@ -28946,6 +29445,9 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/projects/:hash/sessions", get(get_project_sessions))
         .route("/sessions/:id/messages", post(append_session_messages))
         .route("/sessions/:id/seen", post(mark_session_seen))
+        .route("/sessions/:id/tasks", get(get_session_tasks))
+        .route("/tasks/:id/kill", post(kill_session_task))
+        .route("/tasks/:id/log", get(get_session_task_log))
         .route(
             "/projects/:hash/sessions/:id/freshness",
             get(get_session_freshness),
@@ -29286,6 +29788,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         last_activity,
         active_connections,
         active_chats,
+        session_bash_runtimes,
         shutdown_tx,
     );
     if !quiet {
@@ -30380,6 +30883,7 @@ mod tests {
             extra_remote: Arc::new(std::sync::Mutex::new(None)),
             live_tls: Arc::new(tls_server::LiveTlsState::new()),
             remote_tls: Arc::new(remote_tls::RemoteTlsManager::new()),
+            session_bash_runtimes: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -38477,5 +38981,457 @@ mod session_b95e_regression_tests {
         assert!(pre_drows
             .iter()
             .all(|r| r.internal_origin.as_deref() != Some("transcript_archive")));
+    }
+}
+
+#[cfg(test)]
+mod adaptive_sentry_phase3_tests {
+    use super::*;
+    use axum::extract::{Path, Query, State};
+    use jeikcode_capabilities::session::tool_metrics::TOOL_METRIC_VERSION;
+    use jeikcode_capabilities::session::{
+        upsert_running_task_at, DisplayIndexRow, DisplayRecord, PersistedRunningTask,
+        PresentationFile, SessionMeta, ToolMetricRecord, ToolMetricStatus,
+    };
+    use jeikcode_capabilities::tools::bash_runtime::{BashRuntimeState, LiveBash, LiveTaskPhase};
+    use jeikcode_kernel::event::AgentEvent;
+    use jeikcode_kernel::message::{Message as KernelMessage, SessionSnapshot};
+    use jeikcode_kernel::task_coordinator::{SystemEventKind, SystemEventMeta, SystemEventTaskRef};
+    use jeikcode_kernel::tool::{ProgressSink, TaskKind, ToolBackgroundMeta, ToolCall, ToolResult};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    fn sample_meta() -> SystemEventMeta {
+        SystemEventMeta {
+            kind: SystemEventKind::TaskCompleted,
+            tasks: vec![SystemEventTaskRef {
+                task_id: "job_p1".into(),
+                kind: TaskKind::PromotedForeground,
+                command: "cargo test".into(),
+                exit_code: Some(0),
+                duration_secs: 25,
+                log_path: None,
+                error_snippet: None,
+                progress_summary: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn system_event_dual_projections_already_prefixed_and_turn_id_continuity() {
+        let mut sys_ev = KernelMessage::synthetic_user(
+            "<system-event type=\"task_completed\">done</system-event>",
+        );
+        sys_ev.id = Some("ev-msg-1".into());
+        sys_ev.created_at_ms = 1_762_600_000_000;
+        sys_ev.system_event = Some(sample_meta());
+        sys_ev.turn_root_message_id = Some("root-u1".into());
+
+        // 1) 快照投影：internal = false, editable = false, display_text = None
+        let snap_info = MessageInfo::from_kernel(&sys_ev);
+        assert_eq!(snap_info.internal, Some(false));
+        assert_eq!(snap_info.editable, Some(false));
+        assert_eq!(snap_info.display_text, None);
+        assert_eq!(snap_info.turn_root_message_id.as_deref(), Some("root-u1"));
+        assert!(snap_info.system_event.is_some());
+
+        // 2) Display v5 往返投影保持严格一致
+        let disp_record = display_record_from_message_info("sess-proj", 0, &snap_info);
+        assert!(disp_record.system_event.is_some());
+        assert_eq!(disp_record.turn_root_message_id.as_deref(), Some("root-u1"));
+        let disp_info = display_record_to_message_info(&disp_record);
+        assert_eq!(disp_info.internal, Some(false));
+        assert_eq!(disp_info.editable, Some(false));
+        assert_eq!(disp_info.display_text, None);
+        assert_eq!(disp_info.system_event, snap_info.system_event);
+        assert_eq!(
+            disp_info.turn_root_message_id,
+            snap_info.turn_root_message_id
+        );
+
+        // 3) 首行是 synthetic system_event 时，already_prefixed 不误判跳过会话前缀检查
+        let first_row_ev = DisplayIndexRow {
+            seq: 1,
+            offset: 0,
+            role: "user".into(),
+            turn_id: 1,
+            id: Some("ev-msg-1".into()),
+            synthetic: true,
+            has_system_event: true,
+            content: "done".into(),
+        };
+        let first_row_sys = DisplayIndexRow {
+            seq: 1,
+            offset: 0,
+            role: "user".into(),
+            turn_id: 1,
+            id: Some("sys-1".into()),
+            synthetic: true,
+            has_system_event: false,
+            content: "skills".into(),
+        };
+        assert!(
+            !(first_row_ev.role.eq_ignore_ascii_case("user")
+                && first_row_ev.synthetic
+                && !first_row_ev.has_system_event)
+        );
+        assert!(
+            first_row_sys.role.eq_ignore_ascii_case("user")
+                && first_row_sys.synthetic
+                && !first_row_sys.has_system_event
+        );
+
+        let home = tests::ScopedChatHome::new();
+        let manager = NativeSessionManager::for_project(home.path());
+        let mut user_msg = KernelMessage::user("hello");
+        user_msg.id = Some("u1".into());
+        let session = crate::legacy_convert::CatalogSessionView {
+            snapshot: SessionSnapshot::new(vec![
+                KernelMessage::system("sys prompt"),
+                sys_ev.clone(),
+                user_msg,
+            ]),
+            meta: SessionMeta::new("sess-ap", home.path().to_string_lossy(), 1_762_600_000_000),
+            presentation: PresentationFile::default(),
+        };
+        let rec_ev = DisplayRecord {
+            seq: 1,
+            turn_id: 1,
+            index: 0,
+            role: "user".into(),
+            id: Some("ev-msg-1".into()),
+            content: "done".into(),
+            synthetic: true,
+            system_event: Some(sample_meta()),
+            ..Default::default()
+        };
+        let rec_u = DisplayRecord {
+            seq: 2,
+            turn_id: 1,
+            index: 1,
+            role: "user".into(),
+            id: Some("u1".into()),
+            content: "hello".into(),
+            ..Default::default()
+        };
+        manager
+            .append_display_slice("sess-ap", 1, "slice-1", &[rec_ev, rec_u])
+            .unwrap();
+        let tail = read_display_tail_view(&manager, &session, 10, None, false, 0)
+            .expect("tail view with has_system_event");
+        assert!(
+            tail.messages
+                .iter()
+                .any(|m| m.role == "system" && m.content == "sys prompt"),
+            "has_system_event=true must not trigger already_prefixed prefix skip: {:?}",
+            tail.messages
+                .iter()
+                .map(|m| (&m.role, &m.content))
+                .collect::<Vec<_>>()
+        );
+
+        // 4) propagate_contiguous_turn_ids 穿过 mid-turn system_event 不截断连续 turn_id
+        let u_root = message_info! {
+            role: "user".into(),
+            id: Some("root-u1".into()),
+            content: "run tests".into(),
+        };
+        let mut mid_ev = snap_info.clone();
+        mid_ev.turn_id = None;
+        let mut asst = message_info! {
+            role: "assistant".into(),
+            id: Some("a-2".into()),
+            turn_id: Some(7),
+            content: "ok".into(),
+        };
+        asst.internal = Some(false);
+        let mut rows = vec![u_root, mid_ev, asst];
+        propagate_contiguous_turn_ids(&mut rows);
+        assert_eq!(rows[0].turn_id, Some(7));
+    }
+
+    #[test]
+    fn projector_emits_six_state_tool_timing_and_visible_system_event_and_metrics() {
+        let mut projector = ChatRuntimeProjector::default();
+        projector.project_agent(
+            AgentEvent::ToolStarted {
+                call: ToolCall {
+                    id: "call-promo".into(),
+                    name: "run_command".into(),
+                    arguments: "{\"command\":\"cargo test\"}".into(),
+                },
+            },
+            "sess-p3",
+        );
+        let evs = projector.project_agent(
+            AgentEvent::ToolResult {
+                result: ToolResult {
+                    call_id: "call-promo".into(),
+                    content: "promoted".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                    exit_status: None,
+                    background_meta: Some(ToolBackgroundMeta {
+                        task_id: "job_p1".into(),
+                        kind: TaskKind::PromotedForeground,
+                    }),
+                },
+            },
+            "sess-p3",
+        );
+        let timing = evs
+            .iter()
+            .find(|e| matches!(e, ChatEvent::ToolTiming { .. }))
+            .expect("promoted ToolTiming frame");
+        match timing {
+            ChatEvent::ToolTiming {
+                status,
+                task_id,
+                background_kind,
+                ..
+            } => {
+                assert_eq!(status, "promoted");
+                assert_eq!(task_id.as_deref(), Some("job_p1"));
+                assert_eq!(*background_kind, Some(TaskKind::PromotedForeground));
+            }
+            _ => unreachable!(),
+        }
+
+        let vis = projector.project_agent(
+            AgentEvent::VisibleSystemEvent {
+                message_id: "msg-vis-1".into(),
+                text: "<system-event type=\"task_completed\">done</system-event>".into(),
+                system_event: sample_meta(),
+                turn_root_message_id: Some("root-9".into()),
+                created_at_ms: 1_762_600_123_000,
+            },
+            "sess-p3",
+        );
+        assert_eq!(vis.len(), 1);
+        assert!(matches!(
+            &vis[0],
+            ChatEvent::VisibleSystemEvent {
+                message_id,
+                turn_root_message_id: Some(root),
+                created_at_ms: 1_762_600_123_000,
+                ..
+            } if message_id == "msg-vis-1" && root == "root-9"
+        ));
+
+        let home = tests::ScopedChatHome::new();
+        let manager = NativeSessionManager::for_project(home.path());
+        manager
+            .append_tool_metric(
+                "sess-m6",
+                &ToolMetricRecord {
+                    v: TOOL_METRIC_VERSION,
+                    call_id: "c-det".into(),
+                    name: "run_command".into(),
+                    started_at: 100,
+                    finished_at: Some(250),
+                    duration_ms: Some(150),
+                    switch_ms: 5,
+                    status: ToolMetricStatus::Detached,
+                    approval_wait_ms: None,
+                    repaired_args: None,
+                    target_hint: None,
+                    result_bytes: None,
+                    truncated: None,
+                    turn_id: Some(1),
+                    round: Some(1),
+                    task_id: Some("job_det".into()),
+                    background_kind: Some(TaskKind::DetachedService),
+                },
+            )
+            .unwrap();
+        let mut msgs = vec![message_info! {
+            role: "assistant".into(),
+            tool_calls: Some(vec![ToolCallInfo {
+                id: "c-det".into(),
+                name: "run_command".into(),
+                ..Default::default()
+            }]),
+        }];
+        annotate_tool_metrics(&mut msgs, &manager, "sess-m6");
+        let call = &msgs[0].tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.status.as_deref(), Some("detached"));
+        assert_eq!(call.task_id.as_deref(), Some("job_det"));
+        assert_eq!(call.background_kind, Some(TaskKind::DetachedService));
+    }
+
+    #[tokio::test]
+    async fn watchdog_and_session_task_rest_routes_reconcile_kill_and_log() {
+        let home = tests::ScopedChatHome::new();
+        let state = tests::chat_test_state(&home);
+        let sid = "sess-rest-tasks";
+        let manager = NativeSessionManager::for_project(&state.project.read().await.working_dir);
+        let ledger_path = manager.tasks_ledger_path(sid).unwrap();
+        let stale_log = home.path().join("stale-boot.log");
+        std::fs::write(&stale_log, "line A\nline B\nline C\n").unwrap();
+        upsert_running_task_at(
+            &ledger_path,
+            PersistedRunningTask {
+                daemon_boot_id: "old-boot-id".into(),
+                task_id: "job_stale".into(),
+                kind: TaskKind::DetachedService,
+                command: "npm run dev".into(),
+                pid: 9901,
+                log_path: stale_log.to_string_lossy().into_owned(),
+                started_at_ms: 1_762_000_000_000,
+                hard_limit_secs: 3600,
+            },
+        )
+        .unwrap();
+
+        let live_log = home.path().join("live-promo.log");
+        std::fs::write(&live_log, "build 1\nbuild 2\nbuild 3\n").unwrap();
+        let rt = Arc::new(BashRuntimeState::new());
+        let live_fg = Arc::new(LiveBash {
+            task_id: "job_live".into(),
+            pid: 7777,
+            session_id: sid.into(),
+            command: "cargo test".into(),
+            phase: std::sync::Mutex::new(LiveTaskPhase::Background(TaskKind::PromotedForeground)),
+            log_path: std::sync::RwLock::new(Some(live_log.to_string_lossy().into_owned())),
+            total_lines_emitted: AtomicU64::new(3),
+            last_reported_line: AtomicU64::new(0),
+            hard_limit_secs: 1800,
+            started_at_ms: 1_762_600_000_000,
+            model_confirmed: AtomicBool::new(false),
+            user_stopped: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            started_at: std::time::Instant::now(),
+            kill: tokio_util::sync::CancellationToken::new(),
+            progress: ProgressSink::default(),
+            ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        });
+        rt.register_live_bash(live_fg.clone());
+        state
+            .session_bash_runtimes
+            .lock()
+            .unwrap()
+            .insert(sid.into(), Arc::clone(&rt));
+
+        // 仅 PromotedForeground 时不触发紫卡空闲看门狗豁免
+        assert!(!has_running_detached_service_in(
+            &state.session_bash_runtimes
+        ));
+        let live_bg = Arc::new(LiveBash {
+            task_id: "job_bg_srv".into(),
+            pid: 8888,
+            session_id: sid.into(),
+            command: "vite".into(),
+            phase: std::sync::Mutex::new(LiveTaskPhase::Background(TaskKind::DetachedService)),
+            log_path: std::sync::RwLock::new(None),
+            total_lines_emitted: AtomicU64::new(0),
+            last_reported_line: AtomicU64::new(0),
+            hard_limit_secs: 3600,
+            started_at_ms: 1_762_600_000_000,
+            model_confirmed: AtomicBool::new(false),
+            user_stopped: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            started_at: std::time::Instant::now(),
+            kill: tokio_util::sync::CancellationToken::new(),
+            progress: ProgressSink::default(),
+            ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        });
+        rt.register_live_bash(live_bg);
+        assert!(has_running_detached_service_in(
+            &state.session_bash_runtimes
+        ));
+
+        // 1) GET /sessions/:id/tasks 对账 stale old-boot 任务并返回活跃看板
+        let tasks_resp = get_session_tasks(State(state.clone()), Path(sid.into()))
+            .await
+            .into_response();
+        assert_eq!(tasks_resp.status(), StatusCode::OK);
+        let tasks_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tasks_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tasks_json["tasks"].as_array().unwrap().len(), 2);
+        assert!(tasks_json["configured_max_timeout_secs"].as_u64().unwrap() >= 1);
+        assert!(tasks_json["server_now_ms"].as_u64().unwrap() > 0);
+        let ledger_after =
+            jeikcode_capabilities::session::read_task_ledger_at(&ledger_path).unwrap();
+        assert!(ledger_after.running_tasks.is_empty());
+        assert_eq!(ledger_after.pending_closure.len(), 1);
+        assert!(matches!(
+            ledger_after.pending_closure[0].close_reason,
+            jeikcode_capabilities::session::CloseReason::DaemonRestarted
+        ));
+
+        // 2) GET /tasks/:id/log 读取活跃任务分页与重启遗留日志分页
+        let live_log_resp = get_session_task_log(
+            State(state.clone()),
+            Path("job_live".into()),
+            Query(TaskLogQuery {
+                after_line: Some(1),
+                limit: Some(10),
+                session_id: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(live_log_resp.status(), StatusCode::OK);
+        let live_log_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(live_log_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            live_log_json["lines"],
+            serde_json::json!(["build 2", "build 3"])
+        );
+        assert_eq!(live_log_json["running"], true);
+
+        let stale_log_resp = get_session_task_log(
+            State(state.clone()),
+            Path("job_stale".into()),
+            Query(TaskLogQuery {
+                after_line: Some(0),
+                limit: Some(2),
+                session_id: Some(sid.into()),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(stale_log_resp.status(), StatusCode::OK);
+        let stale_log_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(stale_log_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stale_log_json["lines"],
+            serde_json::json!(["line A", "line B"])
+        );
+        assert_eq!(stale_log_json["running"], false);
+
+        // 3) POST /tasks/:id/kill 取消单任务并广播 GlobalWireEvent::TasksChanged
+        let mut rx_global = crate::global_events().subscribe();
+        let kill_resp = kill_session_task(State(state.clone()), Path("job_live".into()))
+            .await
+            .into_response();
+        assert_eq!(kill_resp.status(), StatusCode::OK);
+        assert!(live_fg.kill.is_cancelled());
+        assert!(live_fg
+            .user_stopped
+            .load(std::sync::atomic::Ordering::Acquire));
+        let mut saw_tasks_changed = false;
+        while let Ok(ev) = rx_global.try_recv() {
+            if matches!(ev, GlobalWireEvent::TasksChanged { ref session_id } if session_id == sid) {
+                saw_tasks_changed = true;
+                break;
+            }
+        }
+        assert!(
+            saw_tasks_changed,
+            "expected GlobalWireEvent::TasksChanged broadcast"
+        );
     }
 }

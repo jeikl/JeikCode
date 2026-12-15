@@ -662,7 +662,8 @@ impl TraceShared {
                     );
                 }
             }
-            ToolMetricStatus::Running => {}
+            ToolMetricStatus::Running | ToolMetricStatus::Promoted | ToolMetricStatus::Detached => {
+            }
         }
         if let Err(error) = self.mgr.append_tool_metric(&self.session_id, record) {
             tracing::warn!(
@@ -915,6 +916,8 @@ impl LifecycleHooks for SessionTraceHook {
                 truncated: signals.truncated.then_some(true),
                 turn_id: info.turn_id.or(Some(ctx.turn_id)),
                 round: info.round.or(Some(ctx.round)),
+                task_id: None,
+                background_kind: None,
             });
         }
 
@@ -1006,10 +1009,12 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
         };
 
         let duration_ms = info.started.elapsed().as_millis() as u64;
-        let status = if result.is_error {
-            ToolMetricStatus::Error
-        } else {
-            ToolMetricStatus::Done
+        let background_meta = result.background_meta.as_ref();
+        let status = match background_meta.map(|m| m.kind) {
+            Some(jeikcode_kernel::tool::TaskKind::PromotedForeground) => ToolMetricStatus::Promoted,
+            Some(jeikcode_kernel::tool::TaskKind::DetachedService) => ToolMetricStatus::Detached,
+            None if result.is_error => ToolMetricStatus::Error,
+            None => ToolMetricStatus::Done,
         };
         let truncated = signals.truncated || contains_truncation_marker(&result.content);
         let raw_bytes = signals.raw_result_bytes.unwrap_or(result.content.len());
@@ -1029,6 +1034,8 @@ impl ToolMiddleware for SessionTraceEndMiddleware {
             truncated: truncated.then_some(true),
             turn_id: info.turn_id,
             round: info.round,
+            task_id: background_meta.map(|m| m.task_id.clone()),
+            background_kind: background_meta.map(|m| m.kind),
         };
         let shared = Arc::clone(&self.shared);
         let _ = tokio::task::spawn_blocking(move || {

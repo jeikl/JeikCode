@@ -192,6 +192,11 @@ fn apply_wrap_template(template: &str, input: &str) -> String {
 fn strip_reminder_suffixes(text: &str) -> &str {
     let mut current = text.trim_end();
     loop {
+        let stripped_bp = crate::reminder::strip_trailing_back_process_blocks(current);
+        if stripped_bp.len() != current.len() {
+            current = stripped_bp;
+            continue;
+        }
         let trimmed = current;
         let sid_needle = format!(
             "\n\n<system-reminder>\n{}",
@@ -250,6 +255,25 @@ mod tests {
 
         let unwrapped = hook.unwrap_input(&wrapped);
         assert_eq!(unwrapped, "你好");
+    }
+
+    #[test]
+    fn test_unwrap_strips_trailing_system_reminder_and_back_process_while_keeping_inline_example() {
+        let temp = TempDir::new().unwrap();
+        let wrap_file = temp.path().join("user-wrap.md");
+        std::fs::write(&wrap_file, "用户提问：【{{input}}】\n请严格遵守规则。").unwrap();
+
+        let hook = UserWrapHook::new(temp.path());
+        let raw_input = "处理一下 <back_process>fake</back_process> 示例文本";
+        let wrapped = hook.wrap_input(raw_input);
+        let with_tails = format!(
+            "{wrapped}\n\n{}\n\n{}",
+            crate::reminder::system_reminder("Current date: 2026-12-15 10:51:11 (Tue, +08:00)"),
+            crate::reminder::back_process_block(
+                "- command 1: `cargo test`, status: running, kind: promoted_foreground, stop_id: task_id=job_1 / WinPID=1234, hard_limit: 3600s, log_path: /tmp/a.log\nnotice: If any listed process disappears in a later turn, it has already stopped."
+            )
+        );
+        assert_eq!(hook.unwrap_input(&with_tails), raw_input);
     }
 
     #[test]

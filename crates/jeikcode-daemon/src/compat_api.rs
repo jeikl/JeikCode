@@ -1056,6 +1056,11 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         fan_tx,
         terminal_sent,
     } = admitted;
+    let disconnect_ledger =
+        jeikcode_capabilities::session::SessionManager::for_project(&state.bind_working_dir)
+            .tasks_ledger_path(&session_id)
+            .ok()
+            .map(|path| (path, session_id.clone()));
     let session_key = Some(session_key_raw.clone());
     let active_chats = state.active_chats.clone();
     let mcp_pool = state.mcp_pool.clone();
@@ -1145,6 +1150,7 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
             session_key,
             active_conns,
             http_cancel,
+            disconnect_ledger,
         )
         .await
     } else {
@@ -1155,6 +1161,7 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
             session_key,
             active_conns,
             http_cancel,
+            disconnect_ledger,
         )
         .await
     }
@@ -1175,14 +1182,56 @@ struct HttpDisconnectGuard {
     cancel: CancellationToken,
     conns: Arc<std::sync::atomic::AtomicUsize>,
     armed: Arc<AtomicBool>,
+    disconnect_ledger: Option<(std::path::PathBuf, String)>,
+}
+
+fn record_compat_disconnect_closures(disconnect_ledger: Option<&(std::path::PathBuf, String)>) {
+    let Some((ledger_path, session_id)) = disconnect_ledger else {
+        return;
+    };
+    let Some(bash_runtime) = crate::kernel_runtime::peek_shared_bash_runtime(session_id) else {
+        return;
+    };
+    let closed_at_ms = u64::try_from(jeikcode_capabilities::session::now_ms().max(0)).unwrap_or(0);
+    for task in bash_runtime.active_background_tasks() {
+        if task.kind != jeikcode_kernel::tool::TaskKind::PromotedForeground {
+            continue;
+        }
+        let tail = jeikcode_capabilities::session::read_log_tail_bounded(
+            &task.log_path,
+            jeikcode_capabilities::session::task_ledger::MAX_CLOSED_TAIL_BYTES,
+        );
+        let _ = jeikcode_capabilities::session::record_closed_task_at(
+            ledger_path,
+            jeikcode_capabilities::session::ClosedTaskRecord {
+                task_id: task.task_id,
+                kind: task.kind,
+                command: task.command,
+                close_reason: jeikcode_capabilities::session::CloseReason::ClientDisconnected,
+                duration_secs: task.uptime_secs,
+                log_path: task.log_path,
+                incremental_tail: tail,
+                closed_at_ms,
+            },
+        );
+    }
 }
 
 impl HttpDisconnectGuard {
     fn new(cancel: CancellationToken, conns: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        Self::with_disconnect_ledger(cancel, conns, None)
+    }
+
+    fn with_disconnect_ledger(
+        cancel: CancellationToken,
+        conns: Arc<std::sync::atomic::AtomicUsize>,
+        disconnect_ledger: Option<(std::path::PathBuf, String)>,
+    ) -> Self {
         Self {
             cancel,
             conns,
             armed: Arc::new(AtomicBool::new(true)),
+            disconnect_ledger,
         }
     }
 
@@ -1204,11 +1253,13 @@ impl Drop for HttpDisconnectGuard {
         }
         let cancel = self.cancel.clone();
         let armed = self.armed.clone();
+        let disconnect_ledger = self.disconnect_ledger.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
                     tokio::time::sleep(HTTP_DISCONNECT_CANCEL_GRACE).await;
                     if armed.load(Ordering::Acquire) {
+                        record_compat_disconnect_closures(disconnect_ledger.as_ref());
                         cancel.cancel();
                     }
                 });
@@ -1216,6 +1267,7 @@ impl Drop for HttpDisconnectGuard {
             Err(_) => {
                 // Unit tests (and any Drop outside a runtime) cancel immediately
                 // so the old "armed drop → cancelled" contract still holds.
+                record_compat_disconnect_closures(disconnect_ledger.as_ref());
                 self.cancel.cancel();
             }
         }
@@ -1256,6 +1308,7 @@ async fn stream_compat_response(
     session_key: Option<String>,
     active_conns: Arc<std::sync::atomic::AtomicUsize>,
     cancel: CancellationToken,
+    disconnect_ledger: Option<(std::path::PathBuf, String)>,
 ) -> Response {
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = now_unix();
@@ -1267,7 +1320,8 @@ async fn stream_compat_response(
         WireFormat::Anthropic => CompatProjector::anthropic(id, model, session_key),
     };
 
-    let guard = HttpDisconnectGuard::new(cancel, active_conns);
+    let guard =
+        HttpDisconnectGuard::with_disconnect_ledger(cancel, active_conns, disconnect_ledger);
     let stream = stream::unfold(
         CompatStreamState::Active {
             rx,
@@ -1332,6 +1386,7 @@ async fn collect_compat_response(
     session_key: Option<String>,
     active_conns: Arc<std::sync::atomic::AtomicUsize>,
     cancel: CancellationToken,
+    disconnect_ledger: Option<(std::path::PathBuf, String)>,
 ) -> Response {
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
     let created = now_unix();
@@ -1361,7 +1416,8 @@ async fn collect_compat_response(
     let mut error_tracker = CompatErrorTracker::default();
     let mut tokens = 0usize;
     let mut last_tool_is_todo = false;
-    let http_guard = HttpDisconnectGuard::new(cancel, active_conns);
+    let http_guard =
+        HttpDisconnectGuard::with_disconnect_ledger(cancel, active_conns, disconnect_ledger);
     let mut artifact_open = std::collections::HashMap::new();
 
     while let Some(event) = rx.recv().await {
@@ -2129,6 +2185,7 @@ mod tests {
                 Some("u-test".into()),
                 conns,
                 CancellationToken::new(),
+                None,
             )
             .await;
             let body = read_response_json(resp).await;
@@ -2195,6 +2252,7 @@ mod tests {
                 None,
                 Arc::new(std::sync::atomic::AtomicUsize::new(1)),
                 CancellationToken::new(),
+                None,
             )
             .await,
         )
@@ -2228,6 +2286,7 @@ mod tests {
                 None,
                 Arc::new(std::sync::atomic::AtomicUsize::new(1)),
                 CancellationToken::new(),
+                None,
             )
             .await,
         )
@@ -2280,6 +2339,7 @@ mod tests {
                 None,
                 Arc::new(std::sync::atomic::AtomicUsize::new(1)),
                 CancellationToken::new(),
+                None,
             )
             .await,
         )
@@ -2302,6 +2362,7 @@ mod tests {
                 None,
                 Arc::new(std::sync::atomic::AtomicUsize::new(1)),
                 CancellationToken::new(),
+                None,
             )
             .await,
         )
@@ -2352,6 +2413,7 @@ mod tests {
                 Some("u-sse".into()),
                 Arc::new(std::sync::atomic::AtomicUsize::new(1)),
                 CancellationToken::new(),
+                None,
             )
             .await;
             let sse = read_response_text(resp).await;
@@ -2373,6 +2435,7 @@ mod tests {
                 None,
                 Arc::new(std::sync::atomic::AtomicUsize::new(1)),
                 CancellationToken::new(),
+                None,
             )
             .await,
         )
@@ -2382,5 +2445,73 @@ mod tests {
             "{sse_drop}"
         );
         assert!(sse_drop.contains("response.completed"), "{sse_drop}");
+    }
+
+    #[test]
+    fn http_disconnect_guard_records_promoted_foreground_and_exempts_detached() {
+        use jeikcode_capabilities::session::{read_task_ledger_at, CloseReason};
+        use jeikcode_capabilities::tools::bash_runtime::{LiveBash, LiveTaskPhase};
+        use jeikcode_kernel::tool::{ProgressSink, TaskKind};
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("job_fg.log");
+        std::fs::write(&log_path, "step 1\nstep 2\n").unwrap();
+        let ledger_path = tmp.path().join("sess-compat-dc.tasks.json");
+
+        let sid = format!("sess-compat-dc-{}", uuid::Uuid::new_v4());
+        let rt = crate::kernel_runtime::get_or_create_shared_bash_runtime(&sid);
+        let mk_live = |task_id: &str, kind: TaskKind, lp: Option<String>| {
+            Arc::new(LiveBash {
+                task_id: task_id.into(),
+                pid: 4242,
+                session_id: sid.clone(),
+                command: format!("cmd {task_id}"),
+                phase: std::sync::Mutex::new(LiveTaskPhase::Background(kind)),
+                log_path: std::sync::RwLock::new(lp),
+                total_lines_emitted: AtomicU64::new(0),
+                last_reported_line: AtomicU64::new(0),
+                hard_limit_secs: 3600,
+                started_at_ms: 1_700_000_000_000,
+                model_confirmed: AtomicBool::new(false),
+                user_stopped: AtomicBool::new(false),
+                timed_out: AtomicBool::new(false),
+                started_at: std::time::Instant::now(),
+                kill: CancellationToken::new(),
+                progress: ProgressSink::default(),
+                ring_buffer: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            })
+        };
+        rt.register_live_bash(mk_live(
+            "job_fg",
+            TaskKind::PromotedForeground,
+            Some(log_path.to_string_lossy().into_owned()),
+        ));
+        rt.register_live_bash(mk_live("job_bg", TaskKind::DetachedService, None));
+
+        let token = CancellationToken::new();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        {
+            let _guard = HttpDisconnectGuard::with_disconnect_ledger(
+                token.clone(),
+                conns.clone(),
+                Some((ledger_path.clone(), sid.clone())),
+            );
+        }
+        assert!(token.is_cancelled());
+        assert_eq!(conns.load(Ordering::Relaxed), 0);
+
+        let ledger = read_task_ledger_at(&ledger_path).unwrap();
+        assert_eq!(ledger.pending_closure.len(), 1);
+        let closed = &ledger.pending_closure[0];
+        assert_eq!(closed.task_id, "job_fg");
+        assert!(matches!(
+            closed.close_reason,
+            CloseReason::ClientDisconnected
+        ));
+        assert!(closed.incremental_tail.contains("step 2"));
+
+        crate::kernel_runtime::remove_and_cancel_session_bash_runtime(&sid);
     }
 }

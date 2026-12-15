@@ -3870,6 +3870,7 @@ impl SessionManager {
             self.todo_board_path(id)?,
             self.pending_permission_path(id)?,
             self.precompact_path(id)?,
+            self.tasks_ledger_path(id)?,
         ];
         #[cfg(feature = "provider")]
         targets.push(self.session_request_path(id)?);
@@ -4341,6 +4342,7 @@ fn session_auxiliary_artifact(name: &str) -> bool {
         ".pending_permission.json",
         ".precompact.json",
         ".request.json",
+        ".tasks.json",
     ];
     AUXILIARY_SUFFIXES
         .iter()

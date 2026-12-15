@@ -144,79 +144,77 @@ impl StatusReminderHook {
     fn render_with_runtime(&self, now: DateTime<Local>, ctx: &TurnCtx) -> String {
         let mut lines = Vec::with_capacity(2);
         lines.push(format_current_date_line(now));
-        // NO context-window usage line. Pushing a running "X / Y tokens used (Z%)" gauge to the
-        // model is a net negative: weak models (deepseek-v4-flash) read it as "almost full" and
-        // either rush to a FALSE completion or start reminding the USER to compact — the exact
-        // failure we kept seeing. Context pressure is handled where it belongs: SILENTLY, by the
-        // auto-compaction trigger (`should_compact` / `AUTO_DRAIN_UTILIZATION`), never surfaced to
-        // the model. The user keeps full visibility via the footer gauge and `/context`. This
-        // matches codex (auto-compact at a token limit, model never told the %) and opencode
-        // (`isOverflow` → silent summarize, model never told remaining tokens). `TurnCtx` still
-        // carries `context_window`/`used_tokens` for other consumers (e.g. cc-hooks).
-        // Turn round counter — the CURRENT round only, deliberately WITHOUT the
-        // `of {max} (max)` ceiling. Surfacing the ceiling ("48 of 50 (max)")
-        // reads as a countdown that pressures weaker models (deepseek-v4-flash)
-        // into rushing to declare the task "done" before running out of rounds
-        // — a FALSE completion that unravels on the next question. A bare
-        // progress counter keeps pacing awareness without the countdown.
-        // (codex exposes remaining budget as an on-demand tool, not a per-turn
-        // push; opencode injects no countdown at all.)
-        // (`ctx.max_rounds` stays available to other hooks — e.g. cc-hooks in
-        // hooks.rs — it is simply no longer surfaced to the model here.)
         lines.push(format!("Turn round: {}", ctx.round));
+        let mut out = crate::reminder::system_reminder(&lines.join("\n"));
         #[cfg(feature = "tools")]
-        append_background_task_lines(self.bash_runtime.as_ref(), &mut lines);
-        crate::reminder::system_reminder(&lines.join("\n"))
+        self.append_back_process_tail(&mut out);
+        out
     }
 
     fn render_turn_start(&self, now: DateTime<Local>, session_id: Option<&str>) -> String {
         crate::reminder::system_reminder(&self.date_and_runtime_lines(now, session_id))
     }
 
-    /// 组装单次 `<system-reminder>` 正文：本地时间、可选的会话 ID 提示以及当前活跃后台任务清单。
+    #[cfg(feature = "tools")]
+    fn render_back_process_block(&self) -> Option<String> {
+        let tasks = self.bash_runtime.active_background_tasks();
+        if tasks.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(tasks.len() + 1);
+        for (idx, t) in tasks.iter().enumerate() {
+            lines.push(active_back_process_line(idx + 1, t));
+        }
+        lines.push(
+            "notice: If any listed process disappears in a later turn, it has already stopped."
+                .to_string(),
+        );
+        Some(crate::reminder::back_process_block(&lines.join("\n")))
+    }
+
+    #[cfg(feature = "tools")]
+    fn append_back_process_tail(&self, text: &mut String) {
+        if text.trim_end().ends_with("</back_process>") {
+            return;
+        }
+        if let Some(block) = self.render_back_process_block() {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&block);
+        }
+    }
+
+    /// 组装单次 `<system-reminder>` 正文：本地时间与可选的会话 ID 提示（不含进程块）。
     fn date_and_runtime_lines(&self, now: DateTime<Local>, session_id: Option<&str>) -> String {
         let mut lines = vec![format_current_date_line(now)];
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
             lines.push(String::new());
             lines.push(format_session_id_line(sid));
         }
-        #[cfg(feature = "tools")]
-        append_background_task_lines(self.bash_runtime.as_ref(), &mut lines);
         lines.join("\n")
     }
 }
 
+/// 生成 `<back_process>` 内的单条活体进程摘要：携带序号、命令、`kind`、`task_id`、PID、上限与日志路径。
 #[cfg(feature = "tools")]
-fn append_background_task_lines(runtime: &BashRuntimeState, lines: &mut Vec<String>) {
-    let tasks = runtime.active_background_tasks();
-    if !tasks.is_empty() {
-        lines.push("[Active Background Tasks]".to_string());
-        for t in tasks {
-            lines.push(active_task_line(&t));
-        }
-    }
-}
-
-/// 生成 `[Active Background Tasks]` 单行摘要：携带 `task_id`、后台类型、PID、运行时长、上限与停止方式。
-#[cfg(feature = "tools")]
-fn active_task_line(t: &ActiveBackgroundTask) -> String {
-    let pid_label = if cfg!(windows) { "WinPID" } else { "pid" };
+fn active_back_process_line(index: usize, t: &ActiveBackgroundTask) -> String {
+    let pid_label = if cfg!(windows) {
+        format!("WinPID={}", t.pid)
+    } else {
+        format!("pgid=-{}", t.pid)
+    };
     let log_label = if t.log_path.is_empty() {
         "-"
     } else {
         t.log_path.as_str()
     };
     format!(
-        "- task_id: {} | kind: {} | cmd: `{}` | {pid_label}: {} | status: running | uptime: {}s | hard_limit: {}s | log: {} | stop: task_ctl(action=kill, task_id={}) or {}",
-        t.task_id,
-        t.kind.as_str(),
+        "- command {index}: `{}`, status: running, kind: {}, stop_id: task_id={} / {pid_label}, hard_limit: {}s, log_path: {log_label}",
         t.command,
-        t.pid,
-        t.uptime_secs,
-        t.hard_limit_secs,
-        log_label,
+        t.kind.as_str(),
         t.task_id,
-        crate::tools::bash_runtime::stop_hint(t.pid)
+        t.hard_limit_secs,
     )
 }
 
@@ -336,6 +334,15 @@ impl LifecycleHooks for StatusReminderHook {
     }
 
     async fn turn_start(&self, convo: &mut Conversation) {
+        // 仅当最后一条是真实非合成用户提问时才追加日期与 `<back_process>`；
+        // 纯 `<system-event>` 中断唤醒严禁回溯篡改更早的用户消息。
+        if !convo
+            .messages
+            .last()
+            .is_some_and(|m| m.role == Role::User && !m.synthetic)
+        {
+            return;
+        }
         let now = Local::now();
         let effective_sid = self.effective_session_id();
         self.reconcile_session_ids(convo);
@@ -382,12 +389,34 @@ impl LifecycleHooks for StatusReminderHook {
             if let Some(sid) = session_id_for_query.as_deref() {
                 inject_session_id_into_existing_prompt(&mut query.text, sid);
             }
-            return;
+        } else {
+            query.text.push_str("\n\n");
+            query
+                .text
+                .push_str(&self.render_turn_start(now, session_id_for_query.as_deref()));
         }
-        query.text.push_str("\n\n");
-        query
-            .text
-            .push_str(&self.render_turn_start(now, session_id_for_query.as_deref()));
+        // 统一出口追加实时 `<back_process>` 活体快照，绝不因 `has_status_reminder_block` 早退遗漏。
+        #[cfg(feature = "tools")]
+        self.append_back_process_tail(&mut query.text);
+    }
+
+    async fn after_steered_pushed(&self, convo: &mut Conversation) {
+        let now = Local::now();
+        let Some(last_steer) = convo
+            .messages
+            .last_mut()
+            .filter(|m| m.role == Role::User && !m.synthetic && m.is_steer)
+        else {
+            return;
+        };
+        if !has_status_reminder_block(&last_steer.text) {
+            if !last_steer.text.is_empty() {
+                last_steer.text.push_str("\n\n");
+            }
+            last_steer.text.push_str(&self.render_turn_start(now, None));
+        }
+        #[cfg(feature = "tools")]
+        self.append_back_process_tail(&mut last_steer.text);
     }
 }
 
@@ -467,29 +496,24 @@ mod tests {
     #[test]
     #[cfg(feature = "tools")]
     fn active_task_line_carries_task_id_kind_pid_and_stop_recipe() {
-        let line = active_task_line(&crate::tools::bash_runtime::ActiveBackgroundTask {
-            task_id: "bg-task-42".into(),
-            kind: jeikcode_kernel::tool::TaskKind::DetachedService,
-            pid: 4242,
-            command: "python -m http.server 8899".into(),
-            uptime_secs: 933,
-            log_path: "/tmp/bg-42.log".into(),
-            hard_limit_secs: 3600,
-            started_at_ms: 1_700_000_000_000,
-        });
-        assert!(line.contains("task_id: bg-task-42"), "{line}");
+        let line = active_back_process_line(
+            1,
+            &crate::tools::bash_runtime::ActiveBackgroundTask {
+                task_id: "bg-task-42".into(),
+                kind: jeikcode_kernel::tool::TaskKind::DetachedService,
+                pid: 4242,
+                command: "python -m http.server 8899".into(),
+                uptime_secs: 933,
+                log_path: "/tmp/bg-42.log".into(),
+                hard_limit_secs: 3600,
+                started_at_ms: 1_700_000_000_000,
+            },
+        );
+        assert!(line.contains("task_id=bg-task-42"), "{line}");
         assert!(line.contains("kind: detached_service"), "{line}");
-        assert!(line.contains(": 4242"), "{line}");
+        assert!(line.contains("=4242") || line.contains("=-4242"), "{line}");
         assert!(line.contains("hard_limit: 3600s"), "{line}");
-        assert!(line.contains("log: /tmp/bg-42.log"), "{line}");
-        assert!(
-            line.contains("task_ctl(action=kill, task_id=bg-task-42)"),
-            "{line}"
-        );
-        assert!(
-            line.contains("taskkill /F /T /PID 4242") || line.contains("kill -TERM -4242"),
-            "{line}"
-        );
+        assert!(line.contains("log_path: /tmp/bg-42.log"), "{line}");
     }
 
     #[tokio::test]
@@ -559,9 +583,85 @@ mod tests {
 
         let a_text = hook_a.render_with_runtime(dt, &ctx(2, 128_000, 1_000));
         let b_text = hook_b.render_with_runtime(dt, &ctx(2, 128_000, 1_000));
-        assert!(a_text.contains("[Active Background Tasks]"), "{a_text}");
+        assert!(a_text.contains("<back_process>"), "{a_text}");
         assert!(a_text.contains("promoted_foreground"), "{a_text}");
-        assert!(!b_text.contains("[Active Background Tasks]"), "{b_text}");
+        assert!(!b_text.contains("<back_process>"), "{b_text}");
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "tools")]
+    async fn turn_start_appends_back_process_even_with_existing_date_and_skips_synthetic_wakeup() {
+        use crate::tools::bash_runtime::{LiveBash, LiveTaskPhase};
+        use jeikcode_kernel::task_coordinator::{SystemEventKind, SystemEventMeta};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let rt = Arc::new(BashRuntimeState::new());
+        let live = Arc::new(LiveBash {
+            task_id: "job_bp_1".into(),
+            pid: 8811,
+            session_id: "s-bp".into(),
+            command: "cargo test".into(),
+            phase: std::sync::Mutex::new(LiveTaskPhase::Background(
+                jeikcode_kernel::tool::TaskKind::PromotedForeground,
+            )),
+            log_path: std::sync::RwLock::new(Some("/tmp/s-bp.log".into())),
+            total_lines_emitted: AtomicU64::new(0),
+            last_reported_line: AtomicU64::new(0),
+            hard_limit_secs: 3600,
+            started_at_ms: 1_700_000_000_000,
+            model_confirmed: AtomicBool::new(false),
+            user_stopped: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            started_at: std::time::Instant::now(),
+            kill: tokio_util::sync::CancellationToken::new(),
+            progress: jeikcode_kernel::tool::ProgressSink::noop(),
+            ring_buffer: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+        });
+        rt.register_live_bash(live);
+        let hook = StatusReminderHook::with_runtime_state(rt);
+
+        // 1. 已有 Current date 的提问仍应补尾 `<back_process>`
+        let mut convo = Conversation::default();
+        convo.messages = vec![Message::user(
+            "check build\n\n<system-reminder>\nCurrent date: 2026-12-15 10:00:00 (Tue, +08:00)\n</system-reminder>",
+        )];
+        hook.turn_start(&mut convo).await;
+        assert!(convo.messages[0].text.ends_with("</back_process>"));
+        assert!(convo.messages[0].text.contains("task_id=job_bp_1"));
+
+        // 2. 纯 `<system-event>` 唤醒不得被附带 `<system-reminder>` 或 `<back_process>`
+        let mut wakeup_convo = Conversation::default();
+        let prev_user = Message::user("earlier");
+        let wakeup = Message::visible_system_event(
+            "<system-event type=\"background_task_progress\">\nrunning\n</system-event>",
+            SystemEventMeta {
+                kind: SystemEventKind::ProgressPulse,
+                tasks: vec![],
+            },
+            None,
+        );
+        wakeup_convo.messages = vec![prev_user.clone(), wakeup.clone()];
+        hook.turn_start(&mut wakeup_convo).await;
+        assert_eq!(wakeup_convo.messages[0].text, "earlier");
+        assert_eq!(wakeup_convo.messages[1].text, wakeup.text);
+
+        // 3. `after_steered_pushed` 只给末条真实 steer 附带 `<system-reminder>` + `<back_process>`
+        let mut steer1 = Message::user("steer one");
+        steer1.is_steer = true;
+        steer1.display_text = Some("steer one".into());
+        let mut steer2 = Message::user("steer two");
+        steer2.is_steer = true;
+        steer2.display_text = Some("steer two".into());
+        let mut steer_convo = Conversation::default();
+        steer_convo.messages = vec![wakeup, steer1, steer2];
+        hook.after_steered_pushed(&mut steer_convo).await;
+        assert!(!steer_convo.messages[1].text.contains("<back_process>"));
+        assert!(steer_convo.messages[2].text.contains("<system-reminder>"));
+        assert!(steer_convo.messages[2].text.ends_with("</back_process>"));
+        assert_eq!(
+            steer_convo.messages[2].display_text.as_deref(),
+            Some("steer two")
+        );
     }
 
     #[tokio::test]

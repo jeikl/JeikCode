@@ -137,6 +137,8 @@ pub struct BashRuntimeState {
     session_id: RwLock<Option<String>>,
     /// 可选关联的会话级并发调度器（由 CodingParts 绑定；隔离子 Agent 禁止绑定）。
     coordinator: RwLock<Option<Arc<TaskCoordinator>>>,
+    /// 可选关联的 `.tasks.json` 任务账本路径与当前 Daemon `boot_id`。
+    task_ledger: RwLock<Option<(std::path::PathBuf, String)>>,
     /// 子 Agent 受限隔离标记：结构上禁止写入 `session_state_index` 或升入父级后台托管。
     child_isolated: bool,
 }
@@ -202,7 +204,27 @@ impl BashRuntimeState {
             registry: Mutex::new(Vec::new()),
             session_id: RwLock::new(None),
             coordinator: RwLock::new(None),
+            task_ledger: RwLock::new(None),
             child_isolated: true,
+        }
+    }
+
+    pub fn attach_task_ledger(&self, path: std::path::PathBuf, daemon_boot_id: impl Into<String>) {
+        if self.child_isolated {
+            return;
+        }
+        *self.task_ledger.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((path, daemon_boot_id.into()));
+    }
+
+    pub fn task_ledger_binding(&self) -> Option<(std::path::PathBuf, String)> {
+        if self.child_isolated {
+            None
+        } else {
+            self.task_ledger
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
     }
 
