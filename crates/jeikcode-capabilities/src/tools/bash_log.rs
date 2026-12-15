@@ -316,30 +316,41 @@ mod tests {
         );
     }
 
+    fn next_dead_pid(cursor: &mut u32) -> u32 {
+        while crate::process_utils::pid_is_alive(*cursor) {
+            *cursor = cursor.saturating_add(1);
+        }
+        let pid = *cursor;
+        *cursor = cursor.saturating_add(1);
+        pid
+    }
+
     #[tokio::test]
     async fn test_lru_cleanup_evicts_oldest_files() {
         let dir = tempfile::tempdir().unwrap();
         let dir_path = dir.path();
 
+        // 选用未占用的 PID 命名样本文件，避免 Unix 平台碰撞 init(1)/kthreadd(2) 被误豁免淘汰。
+        let mut cursor = 900_001u32;
+        let files: Vec<PathBuf> = (0..3)
+            .map(|_| {
+                let dead_pid = next_dead_pid(&mut cursor);
+                dir_path.join(format!("{LOG_PREFIX}test-{dead_pid}{LOG_SUFFIX}"))
+            })
+            .collect();
+
         // Create 3 files
-        for i in 1..=3 {
-            let p = dir_path.join(format!("{LOG_PREFIX}test-{i}{LOG_SUFFIX}"));
-            tokio::fs::write(&p, b"data").await.unwrap();
+        for p in &files {
+            tokio::fs::write(p, b"data").await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        // Limit to 2 files -> oldest (1) must be deleted
+        // Limit to 2 files -> oldest must be deleted
         enforce_global_lru_pool(dir_path, 2).await;
 
-        assert!(!dir_path
-            .join(format!("{LOG_PREFIX}test-1{LOG_SUFFIX}"))
-            .exists());
-        assert!(dir_path
-            .join(format!("{LOG_PREFIX}test-2{LOG_SUFFIX}"))
-            .exists());
-        assert!(dir_path
-            .join(format!("{LOG_PREFIX}test-3{LOG_SUFFIX}"))
-            .exists());
+        assert!(!files[0].exists());
+        assert!(files[1].exists());
+        assert!(files[2].exists());
     }
 
     #[tokio::test]
@@ -404,8 +415,11 @@ mod tests {
         let dir_path = dir.path();
         let live_pid = std::process::id();
         let live_file = dir_path.join(format!("{LOG_PREFIX}live-sess-{live_pid}{LOG_SUFFIX}"));
-        let dead_old = dir_path.join(format!("{LOG_PREFIX}dead-sess-999998{LOG_SUFFIX}"));
-        let dead_new = dir_path.join(format!("{LOG_PREFIX}dead-sess-999999{LOG_SUFFIX}"));
+        let mut cursor = 910_001u32;
+        let dead_pid_old = next_dead_pid(&mut cursor);
+        let dead_pid_new = next_dead_pid(&mut cursor);
+        let dead_old = dir_path.join(format!("{LOG_PREFIX}dead-sess-{dead_pid_old}{LOG_SUFFIX}"));
+        let dead_new = dir_path.join(format!("{LOG_PREFIX}dead-sess-{dead_pid_new}{LOG_SUFFIX}"));
 
         tokio::fs::write(&live_file, b"alive").await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;

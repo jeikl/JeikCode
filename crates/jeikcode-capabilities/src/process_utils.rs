@@ -264,6 +264,9 @@ pub fn pid_is_alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
+        if pid > i32::MAX as u32 {
+            return false;
+        }
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
         if rc == 0 {
             return true;
@@ -283,7 +286,7 @@ pub fn pid_is_alive(pid: u32) -> bool {
 /// Unix 进程组存活探针（`killpg(pgid, 0)`）。
 #[cfg(unix)]
 pub fn pgroup_is_alive(pgid: u32) -> bool {
-    if pgid == 0 {
+    if pgid == 0 || pgid > i32::MAX as u32 {
         return false;
     }
     let rc = unsafe { libc::killpg(pgid as libc::pid_t, 0) };
