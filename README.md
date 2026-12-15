@@ -39,21 +39,9 @@ JeikCode is a Rust-powered AI coding agent for real repositories. It combines na
 
 ## 🚀 Installation & Quickstart
 
-### 1. Desktop Application (Recommended)
+[👉 **Mainland China Users: Click here to download**](https://jeikcode.top)
 
-Out-of-the-box cross-platform desktop application with embedded WebUI and automatic CLI PATH integration:
-
-| OS / Architecture | Installer | Description |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Download Windows Installer (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Graphical setup wizard |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Download macOS Installer (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Supports Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / Universal) | [🐧 **Download Linux Package (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Standalone portable executable |
-
-> 🍎 **macOS: Fix for "JeikCode Desktop.app is damaged and cannot be opened"**:  
-> Drag the app into `/Applications`, then open Terminal and run:  
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. One-Line Installation & AI-Assisted Setup
+### 1. One-Line Installation & AI-Assisted Setup (Recommended)
 
 **Let AI install it (copy prompt to your AI assistant)**
 
@@ -73,7 +61,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> Headless devices (boxes, NAS, soft routers) only need the CLI binary. See [All Install Options](https://jeikcode.top/guide/installation).
+> See [All Install Options](https://jeikcode.top/guide/installation).
+
+### 2. Manual Desktop Application Installation
+
+Out-of-the-box cross-platform desktop application with embedded WebUI and automatic CLI PATH integration:
+
+| OS / Architecture | Installer |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **Download Windows Installer (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Download macOS Installer (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / Universal) | [🐧 **Download Linux Package (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) |
+
+> 🍎 **macOS: Fix for "JeikCode Desktop.app is damaged and cannot be opened"**:  
+> Drag the app into `/Applications`, then open Terminal and run:  
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 
@@ -106,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-Common CLI commands:
-```bash
-# Start in a specific project directory
-jeikcode -C /path/to/project
-
-# Launch and open the browser WebUI
-jeikcode webui
-
-# Continue / resume previous conversation session
-jeikcode -c
-
-# Headless autonomous task execution (ideal for CI/CD and scripts)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# One-click seamless upgrade to latest version
-jeikcode update
-```
+> For remote access, code graph, and more usage guides, visit the [Getting Started Guide](https://jeikcode.top/guide/getting-started.html).
 
 ---
 

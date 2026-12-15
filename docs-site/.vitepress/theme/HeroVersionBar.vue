@@ -7,7 +7,7 @@ const { lang, localeIndex } = useData()
 const m = computed(() => getThemeMessages(localeIndex.value, lang.value))
 
 const stableVersion = ref('v7.5.6')
-const betaVersion = ref('v7.5.6-beta.9')
+const betaVersion = ref('v7.6.0-beta.1')
 
 onMounted(async () => {
   try {
@@ -57,13 +57,13 @@ onMounted(async () => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 16px;
-  margin-bottom: 20px;
+  gap: 12px;
+  margin-bottom: 14px;
 }
 
 .hero-top-logo {
-  width: 120px;
-  height: 120px;
+  width: 96px;
+  height: 96px;
   filter: drop-shadow(0 12px 32px rgba(56, 189, 248, 0.28));
 }
 

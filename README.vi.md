@@ -39,21 +39,9 @@ JeikCode là agent lập trình AI dựa trên Rust dành cho kho mã thực t�
 
 ## 🚀 Cài đặt và bắt đầu nhanh
 
-### 1. Ứng dụng desktop (khuyến nghị)
+[👉 **Người dùng tại Trung Quốc đại lục: Nhấn vào đây để tải xuống**](https://jeikcode.top)
 
-Ứng dụng desktop đa nền tảng dùng ngay, tích hợp WebUI và tự động thêm CLI `jeikcode` vào PATH:
-
-| Hệ điều hành / kiến trúc | Bộ cài | Mô tả |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **Tải bộ cài Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | Trình cài đặt đồ họa |
-| **macOS** (Apple Silicon / Intel) | [🍏 **Tải bộ cài macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | Hỗ trợ Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / phổ thông) | [🐧 **Tải gói Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | Gói chạy độc lập |
-
-> 🍎 **macOS: sửa lỗi «ứng dụng bị hỏng và không thể mở»**:
-> Kéo ứng dụng vào `/Applications`, sau đó chạy trong Terminal:
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. Cài đặt một dòng & Nhờ AI cài đặt
+### 1. Cài đặt một dòng & Nhờ AI cài đặt (khuyến nghị)
 
 **Nhờ AI cài đặt (sao chép prompt này gửi cho trợ lý AI)**
 
@@ -73,7 +61,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> Thiết bị không giao diện (box, NAS, router phần mềm) chỉ cần binary CLI. Xem thêm [Hướng dẫn cài đặt](https://jeikcode.top/vi/guide/installation).
+> Xem thêm [Hướng dẫn cài đặt](https://jeikcode.top/vi/guide/installation).
+
+### 2. Cài đặt thủ công ứng dụng desktop
+
+Ứng dụng desktop đa nền tảng dùng ngay, tích hợp WebUI và tự động thêm CLI `jeikcode` vào PATH:
+
+| Hệ điều hành / kiến trúc | Bộ cài |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **Tải bộ cài Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **Tải bộ cài macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / phổ thông) | [🐧 **Tải gói Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) |
+
+> 🍎 **macOS: sửa lỗi «ứng dụng bị hỏng và không thể mở»**:
+> Kéo ứng dụng vào `/Applications`, sau đó chạy trong Terminal:
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 
@@ -106,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-Tùy chọn CLI thường dùng:
-```bash
-# Khởi động trong thư mục chỉ định
-jeikcode -C /path/to/project
-
-# Mở WebUI trong trình duyệt
-jeikcode webui
-
-# Tiếp tục phiên trước
-jeikcode -c
-
-# Chạy tác vụ không giao diện (CI/CD và script)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# Nâng cấp lên bản mới nhất một chạm
-jeikcode update
-```
+> Để xem hướng dẫn truy cập từ xa, đồ thị mã và các tính năng khác, hãy truy cập trang chính thức: [https://jeikcode.top/vi/guide/getting-started.html](https://jeikcode.top/vi/guide/getting-started.html)
 
 ---
 

@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "Quick answers",
     "keyBackSubmit": "Back / submit",
     "keyCommandHistory": "Command history",
-    "keyPreviewEditing": "Preview editing"
+    "keyPreviewEditing": "Preview editing",
+    "sourceLabel": "Download Source",
+    "regionGlobal": "Global",
+    "regionChina": "Mainland China",
+    "mirrorPreferred": "Preferred",
+    "mirrorCustomBadge": "Custom",
+    "mirrorCustomPlaceholder": "Custom mirror URL (Enter or ✓ to add)",
+    "mirrorConfirmAria": "Add custom mirror",
+    "mirrorRemoveAria": "Remove custom mirror",
+    "mirrorTesting": "Testing...",
+    "mirrorTimeout": "Timeout",
+    "mirrorRetest": "Re-test",
+    "mirrorDropdownTitle": "Select Mirror",
+    "mirrorActiveDirect": "GitHub Direct",
+    "mirrorCustomErrorInvalid": "Please enter a valid http:// or https:// URL",
+    "mirrorCustomErrorDuplicate": "Mirror already in list — selected",
+    "chinaJumpBanner": "Mainland China users: click here to install via mirror"
   }
 }
 

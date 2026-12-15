@@ -1,6 +1,12 @@
 // Task 12 — API client for jeikcode webui
 
 import type { Lang } from './i18n';
+import type { UpdateRegion, UpdateSourceSettings } from './lib/updateMirrors.ts';
+import {
+  loadFallbackUpdateSource,
+  probeMirrorInBrowser,
+  saveFallbackUpdateSource,
+} from './lib/updateMirrors.ts';
 import { stripExtendedPathPrefix } from './lib/displayPath.ts';
 import {
   UserInputRetiredError,
@@ -5220,6 +5226,96 @@ export async function installPreparedDesktopUpdate(): Promise<{ success: boolean
     throw new Error((err as any).message || (err as any).error || `HTTP ${resp.status}`);
   }
   return resp.json();
+}
+
+export async function cancelUpdate(): Promise<{ success: boolean; status?: string; message?: string }> {
+  const resp = await apiFetch('/api/update/cancel', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error((err as any).message || (err as any).error || `HTTP ${resp.status}`);
+  }
+  return resp.json();
+}
+
+export async function getUpdateSourceConfig(): Promise<UpdateSourceSettings> {
+  try {
+    const resp = await apiFetch('/api/update/source', {
+      headers: authHeaders(),
+    });
+    if (resp.ok) {
+      const data = (await resp.json()) as Partial<UpdateSourceSettings>;
+      const fallback = loadFallbackUpdateSource();
+      const region: UpdateRegion = data.region === 'china' || data.region === 'global' ? data.region : fallback.region;
+      const normalized: UpdateSourceSettings = {
+        region,
+        mirror: typeof data.mirror === 'string' && data.mirror ? data.mirror : fallback.mirror,
+        custom_mirrors: Array.isArray(data.custom_mirrors) ? data.custom_mirrors : fallback.custom_mirrors,
+      };
+      saveFallbackUpdateSource(normalized);
+      return normalized;
+    }
+  } catch {
+    // Fall back to local persistence when running without updated backend endpoint.
+  }
+  return loadFallbackUpdateSource();
+}
+
+export async function saveUpdateSourceConfig(cfg: UpdateSourceSettings): Promise<UpdateSourceSettings> {
+  saveFallbackUpdateSource(cfg);
+  try {
+    const resp = await apiFetch('/api/update/source', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(cfg),
+    });
+    if (resp.ok) {
+      const saved = (await resp.json()) as Partial<UpdateSourceSettings>;
+      const normalized: UpdateSourceSettings = {
+        region: saved.region === 'china' ? 'china' : cfg.region,
+        mirror: typeof saved.mirror === 'string' && saved.mirror ? saved.mirror : cfg.mirror,
+        custom_mirrors: Array.isArray(saved.custom_mirrors) ? saved.custom_mirrors : cfg.custom_mirrors,
+      };
+      saveFallbackUpdateSource(normalized);
+      return normalized;
+    }
+  } catch {
+    // Preserve local selection even when offline or talking to an older daemon.
+  }
+  return cfg;
+}
+
+export interface UpdateMirrorProbeApiResult {
+  url: string;
+  ok: boolean;
+  latency_ms?: number | null;
+}
+
+export async function probeUpdateMirrors(urls: string[]): Promise<UpdateMirrorProbeApiResult[]> {
+  try {
+    const resp = await apiFetch('/api/update/source/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ urls }),
+    });
+    if (resp.ok) {
+      const body = (await resp.json()) as { results?: UpdateMirrorProbeApiResult[] };
+      if (Array.isArray(body?.results)) {
+        return body.results;
+      }
+    }
+  } catch {
+    // Fallback to direct browser probes when backend probe endpoint is unavailable.
+  }
+
+  const probed = await Promise.all(urls.map((u) => probeMirrorInBrowser(u)));
+  return probed.map((entry) => ({
+    url: entry.url,
+    ok: entry.status === 'ok',
+    latency_ms: entry.ms ?? null,
+  }));
 }
 
 export async function fetchUpgradeDiffs(firstLaunch = false, force = false): Promise<UpgradeDiffsResponse> {

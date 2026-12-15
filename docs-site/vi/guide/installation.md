@@ -11,6 +11,8 @@ Trình cài đặt một dòng tự động nhận diện hệ điều hành và
 
 ### 1. Script gốc từ GitHub
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
@@ -44,8 +46,8 @@ Chỉ cần đặt `JEIKCODE_MIRROR` (tự động hỗ trợ tiền tố proxy 
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# Dùng tiền tố proxy GitHub (ví dụ ghfast.top)
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# Dùng tiền tố proxy GitHub (ví dụ v4.gh-proxy.org)
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # Hoặc dùng mirror Releases riêng
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# Dùng tiền tố proxy GitHub (ví dụ ghfast.top)
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# Dùng tiền tố proxy GitHub (ví dụ v4.gh-proxy.org)
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # Hoặc dùng mirror Releases riêng
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### Mirror đề xuất cho Trung Quốc đại lục
+
+<InstallMirrorPresets>
+
+| Địa chỉ mirror | Ghi chú |
+|---|---|
+| `https://v4.gh-proxy.org` | Ưu tiên |
+| `https://gh-proxy.org` | Mirror dự phòng |
+| `https://v6.gh-proxy.org` | Mirror dự phòng |
+| `https://g.blfrp.cn` | Mirror dự phòng |
+
+</InstallMirrorPresets>
 
 ## Cài đặt thủ công bản Desktop
 

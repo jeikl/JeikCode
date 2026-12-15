@@ -11,6 +11,13 @@ Die Desktop-App, ein von einem anderen Rechner aus geöffneter Browser und ein H
 
 Nach Abschluss des Updates lädt die Seite neu. Ein Smartphone, ein anderer Computer oder jeder andere mit demselben Dienst verbundene Browser aktualisiert und rollt auf dieselbe Weise zurück.
 
+### Download-Quelle, Spiegel-Persistenz und Stopp-Steuerung
+
+- **Download-Quelle und Latenztest**: Wechsle direkt im Update-Dialog zwischen **Global** und **Festlandchina**, um die integrierten Spiegel (`https://v4.gh-proxy.org` bevorzugt, `https://gh-proxy.org`, `https://v6.gh-proxy.org`, `https://g.blfrp.cn`) auf Latenz zu prüfen oder einen eigenen Spiegel hinzuzufügen.
+- **Metadaten vs. Download-Routing**: Versionsprüfungen und Versionshinweise nutzen weiterhin `https://jeikcode.top/api/releases`, während Manifest- und Paket-Downloads den gewählten Spiegel bevorzugen und bei Bedarf automatisch auf GitHub zurückfallen.
+- **Update stoppen**: Stockt ein Download oder bleibt bei 0 %, klicke auf **Update stoppen**, um die Übertragung sofort abzubrechen, unvollständige temporäre Dateien zu löschen und die Quellenwahl wieder freizugeben.
+- **Automatische Speicherung bei Spiegel-Installation**: Installationen mit `-Mirror`, `--mirror` oder `JEIKCODE_MIRROR` schreiben `update_region`, `update_mirror` und `update_custom_mirrors` automatisch an den Anfang von `~/.jeikcode/config.toml` für WebUI, Desktop, TUI (`/update`) und CLI (`up`, `down`, `update`).
+
 ## Befehlszeile
 
 Führe diese Befehle auf einem Headless-Server aus. Es ist kein Desktop-Fenster erforderlich. Füge `-y` hinzu, um Konfigurationsänderungen ohne Rückfrage anzuwenden.

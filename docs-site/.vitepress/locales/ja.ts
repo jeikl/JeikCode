@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "クイック応答",
     "keyBackSubmit": "戻る / 送信",
     "keyCommandHistory": "コマンド履歴",
-    "keyPreviewEditing": "プレビュー編集"
+    "keyPreviewEditing": "プレビュー編集",
+    "sourceLabel": "ダウンロード元",
+    "regionGlobal": "グローバル",
+    "regionChina": "中国本土",
+    "mirrorPreferred": "推奨",
+    "mirrorCustomBadge": "カスタム",
+    "mirrorCustomPlaceholder": "カスタムミラー URL（Enter または ✓ で追加）",
+    "mirrorConfirmAria": "カスタムミラーを追加",
+    "mirrorRemoveAria": "カスタムミラーを削除",
+    "mirrorTesting": "計測中...",
+    "mirrorTimeout": "タイムアウト",
+    "mirrorRetest": "再計測",
+    "mirrorDropdownTitle": "ミラーを選択",
+    "mirrorActiveDirect": "GitHub 公式直接接続",
+    "mirrorCustomErrorInvalid": "有効な http:// または https:// URL を入力してください",
+    "mirrorCustomErrorDuplicate": "すでに一覧にあります。選択しました",
+    "chinaJumpBanner": "中国本土のユーザーはこちらをクリックしてインストール"
   }
 }
 

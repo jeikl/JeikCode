@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -174,7 +174,63 @@ pub struct UpdateStatus {
 
 static CURRENT_UPDATE_STATUS: Mutex<Option<UpdateStatus>> = Mutex::new(None);
 static IS_UPDATING: AtomicBool = AtomicBool::new(false);
+static UPDATE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_UPDATE_ABORT: Mutex<Option<(u64, tokio::task::AbortHandle)>> = Mutex::new(None);
 static PREPARED_DESKTOP_INSTALLER: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::AbortHandle) -> Self {
+        Self(Some(handle))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn clear_update_slot_if_gen(generation: u64) {
+    {
+        let mut active = ACTIVE_UPDATE_ABORT.lock().unwrap();
+        if active.as_ref().is_some_and(|(g, _)| *g == generation) {
+            *active = None;
+        }
+    }
+    if UPDATE_GENERATION.load(Ordering::SeqCst) == generation {
+        IS_UPDATING.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpdateSourceRequest {
+    pub region: String,
+    #[serde(default)]
+    pub mirror: Option<String>,
+    #[serde(default)]
+    pub custom_mirrors: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpdateSourceProbeRequest {
+    #[serde(default)]
+    pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct UpdateSourceProbeResult {
+    pub url: String,
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+}
 
 fn get_update_status() -> UpdateStatus {
     CURRENT_UPDATE_STATUS
@@ -346,7 +402,7 @@ fn find_desktop_installer_url_in_assets(assets: &[GitHubReleaseAsset]) -> Option
     assets
         .iter()
         .find(|a| predicate(&a.name))
-        .map(|a| a.browser_download_url.clone())
+        .map(|a| jeikcode_updater::rewrite_github_release_url(&a.browser_download_url))
 }
 
 fn find_cli_asset_url(assets: &[GitHubReleaseAsset], tag: &str) -> Option<String> {
@@ -357,7 +413,9 @@ fn find_cli_asset_url(assets: &[GitHubReleaseAsset], tag: &str) -> Option<String
             .iter()
             .find(|a| a.name == expected_name || a.name == expected_exe)
         {
-            return Some(a.browser_download_url.clone());
+            return Some(jeikcode_updater::rewrite_github_release_url(
+                &a.browser_download_url,
+            ));
         }
     }
     None
@@ -372,27 +430,21 @@ fn resolve_desktop_installer_url_fallback(version: &str) -> Option<String> {
     let clean_ver = tag.trim_start_matches('v').trim_start_matches('V');
 
     #[cfg(target_os = "windows")]
-    {
-        Some(format!(
-            "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_x64-setup.exe"
-        ))
-    }
+    let raw = Some(format!(
+        "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_x64-setup.exe"
+    ));
     #[cfg(target_os = "macos")]
-    {
-        Some(format!(
-            "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_aarch64.dmg"
-        ))
-    }
+    let raw = Some(format!(
+        "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_aarch64.dmg"
+    ));
     #[cfg(target_os = "linux")]
-    {
-        Some(format!(
-            "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_amd64.AppImage"
-        ))
-    }
+    let raw = Some(format!(
+        "https://github.com/jeikl/JeikCode/releases/download/{tag}/JeikCode.Desktop_{clean_ver}_amd64.AppImage"
+    ));
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        None
-    }
+    let raw: Option<String> = None;
+
+    raw.map(|u| jeikcode_updater::rewrite_github_release_url(&u))
 }
 
 /// 解析桌面安装包候选下载地址
@@ -441,7 +493,7 @@ async fn resolve_desktop_installer_url(version: &str) -> Option<String> {
                             asset.get("browser_download_url").and_then(|u| u.as_str()),
                         ) {
                             if predicate(name) {
-                                return Some(url.to_string());
+                                return Some(jeikcode_updater::rewrite_github_release_url(url));
                             }
                         }
                     }
@@ -1066,6 +1118,17 @@ pub async fn execute_update(
         }));
     }
 
+    let generation = UPDATE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    *PREPARED_DESKTOP_INSTALLER.lock().unwrap() = None;
+    set_update_status(UpdateStatus {
+        status: "downloading".to_string(),
+        progress: 0,
+        bytes: 0,
+        total: 0,
+        error: None,
+        error_code: None,
+    });
+
     let listen_host = state.bind_host.clone();
     let listen_port = state.bind_port;
     let restart_token = state.webui_tokens.display();
@@ -1077,33 +1140,27 @@ pub async fn execute_update(
             .enforce_token
             .load(std::sync::atomic::Ordering::Relaxed);
 
-    tokio::spawn(async move {
-        set_update_status(UpdateStatus {
-            status: "downloading".to_string(),
-            progress: 0,
-            bytes: 0,
-            total: 0,
-            error: None,
-            error_code: None,
-        });
-
+    let handle = tokio::spawn(async move {
         if is_desktop_installer_mode {
             if let Err(failure) = run_desktop_installer_download(req.version, req.channel).await {
-                set_update_status(UpdateStatus {
-                    status: "error".to_string(),
-                    progress: 0,
-                    bytes: 0,
-                    total: 0,
-                    error: Some(format!("{:#}", failure.error)),
-                    error_code: Some(failure.kind.as_str().to_string()),
-                });
+                if UPDATE_GENERATION.load(Ordering::SeqCst) == generation {
+                    set_update_status(UpdateStatus {
+                        status: "error".to_string(),
+                        progress: 0,
+                        bytes: 0,
+                        total: 0,
+                        error: Some(format!("{:#}", failure.error)),
+                        error_code: Some(failure.kind.as_str().to_string()),
+                    });
+                }
             }
-            IS_UPDATING.store(false, Ordering::SeqCst);
+            clear_update_slot_if_gen(generation);
             return;
         }
 
         // 路径 A：原地替换 jeikcode 二进制（内嵌 WebUI，适用远程浏览器、CLI 及兼容桌面端）
         if let Err(e) = run_cli_update(
+            generation,
             req.version,
             req.channel,
             req.download_url,
@@ -1116,21 +1173,28 @@ pub async fn execute_update(
         )
         .await
         {
-            set_update_status(UpdateStatus {
-                status: "error".to_string(),
-                progress: 0,
-                bytes: 0,
-                total: 0,
-                error: Some(format!("更新二进制失败: {e}")),
-                error_code: Some(
-                    jeikcode_updater::UpgradeFailureKind::Other
-                        .as_str()
-                        .to_string(),
-                ),
-            });
-            IS_UPDATING.store(false, Ordering::SeqCst);
+            if UPDATE_GENERATION.load(Ordering::SeqCst) == generation {
+                set_update_status(UpdateStatus {
+                    status: "error".to_string(),
+                    progress: 0,
+                    bytes: 0,
+                    total: 0,
+                    error: Some(format!("更新二进制失败: {e}")),
+                    error_code: Some(
+                        jeikcode_updater::UpgradeFailureKind::Other
+                            .as_str()
+                            .to_string(),
+                    ),
+                });
+            }
+            clear_update_slot_if_gen(generation);
+            return;
         }
+        clear_update_slot_if_gen(generation);
     });
+    if UPDATE_GENERATION.load(Ordering::SeqCst) == generation {
+        *ACTIVE_UPDATE_ABORT.lock().unwrap() = Some((generation, handle.abort_handle()));
+    }
 
     Json(serde_json::json!({
         "success": true,
@@ -1200,6 +1264,7 @@ async fn run_desktop_installer_download(
         jeikcode_updater::download_desktop_installer_verified(&url, &sha256, size, &filename, &tx)
             .await
     });
+    let mut driver_guard = AbortOnDrop::new(driver.abort_handle());
 
     while let Some(ev) = rx.recv().await {
         match ev {
@@ -1232,6 +1297,7 @@ async fn run_desktop_installer_download(
         }
     }
 
+    driver_guard.disarm();
     let path = match driver.await {
         Ok(res) => res?,
         Err(join_err) => {
@@ -1308,6 +1374,7 @@ pub async fn install_prepared_desktop(
 }
 
 async fn run_cli_update(
+    generation: u64,
     version_opt: Option<String>,
     channel_opt: Option<String>,
     _direct_url: Option<String>,
@@ -1356,6 +1423,7 @@ async fn run_cli_update(
             tx,
         ))
     };
+    let mut driver_guard = AbortOnDrop::new(driver.abort_handle());
 
     while let Some(ev) = rx.recv().await {
         match ev {
@@ -1435,7 +1503,7 @@ async fn run_cli_update(
                                 .to_string(),
                         ),
                     });
-                    IS_UPDATING.store(false, Ordering::SeqCst);
+                    clear_update_slot_if_gen(generation);
                 });
             }
             jeikcode_updater::UpgradeEvent::Failed(err) => {
@@ -1452,6 +1520,7 @@ async fn run_cli_update(
         }
     }
 
+    driver_guard.disarm();
     // 进度事件只描述 “正在做什么”；真正的失败通过 JoinHandle 的 Result 返回。
     // 这里必须把它落成 error 终态：若丢弃 Result，清单拉取或下载失败后
     // WebUI 轮询到的状态会永远停在 “downloading 0%”，既看不到原因也无法重试。
@@ -1462,18 +1531,128 @@ async fn run_cli_update(
             anyhow::anyhow!("update task terminated before reporting a result: {join_err}"),
         )),
     };
-    IS_UPDATING.store(false, Ordering::SeqCst);
-    if let Err(failure) = outcome {
-        set_update_status(UpdateStatus {
-            status: "error".to_string(),
-            progress: 0,
-            bytes: 0,
-            total: 0,
-            error: Some(format!("{:#}", failure.error)),
-            error_code: Some(failure.kind.as_str().to_string()),
-        });
+    if UPDATE_GENERATION.load(Ordering::SeqCst) == generation {
+        if let Err(failure) = outcome {
+            set_update_status(UpdateStatus {
+                status: "error".to_string(),
+                progress: 0,
+                bytes: 0,
+                total: 0,
+                error: Some(format!("{:#}", failure.error)),
+                error_code: Some(failure.kind.as_str().to_string()),
+            });
+        }
     }
     Ok(())
+}
+
+/// POST /api/update/cancel
+/// 强行中止正在进行的更新下载、清理暂存不完整产物并将状态重置为空闲。
+pub async fn cancel_update() -> impl IntoResponse {
+    UPDATE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    if let Some((_, handle)) = ACTIVE_UPDATE_ABORT.lock().unwrap().take() {
+        handle.abort();
+    }
+    *PREPARED_DESKTOP_INSTALLER.lock().unwrap() = None;
+    IS_UPDATING.store(false, Ordering::SeqCst);
+    set_update_status(UpdateStatus {
+        status: "idle".to_string(),
+        progress: 0,
+        bytes: 0,
+        total: 0,
+        error: None,
+        error_code: None,
+    });
+    tokio::task::yield_now().await;
+    let _ = tokio::task::spawn_blocking(jeikcode_updater::cleanup_staged_downloads).await;
+    Json(serde_json::json!({
+        "success": true,
+        "status": "idle",
+        "message": "已停止更新并清理暂存文件"
+    }))
+}
+
+/// GET /api/update/source
+pub async fn get_update_source() -> impl IntoResponse {
+    Json(jeikcode_config::endpoints::get_update_source_preference())
+}
+
+/// POST /api/update/source
+pub async fn save_update_source(Json(req): Json<UpdateSourceRequest>) -> impl IntoResponse {
+    match jeikcode_config::endpoints::save_update_source_preference(
+        &req.region,
+        req.mirror.as_deref(),
+        req.custom_mirrors,
+    ) {
+        Ok(saved) => {
+            update_check_cache().lock().await.clear();
+            (StatusCode::OK, Json(serde_json::json!(saved))).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/update/source/probe
+pub async fn probe_update_sources(Json(req): Json<UpdateSourceProbeRequest>) -> impl IntoResponse {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(4500))
+        .user_agent(concat!("jeikcode/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok();
+
+    let mut handles = Vec::with_capacity(req.urls.len());
+    for raw_url in req.urls.into_iter().take(24) {
+        let client = client.clone();
+        handles.push(tokio::spawn(async move {
+            let Some(clean) = jeikcode_config::endpoints::normalize_mirror_url(&raw_url) else {
+                return UpdateSourceProbeResult {
+                    url: raw_url,
+                    ok: false,
+                    latency_ms: None,
+                };
+            };
+            let Some(client) = client else {
+                return UpdateSourceProbeResult {
+                    url: clean,
+                    ok: false,
+                    latency_ms: None,
+                };
+            };
+            let proxy_probe = format!(
+                "{clean}/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/platforms.json"
+            );
+            let started = Instant::now();
+            let mut ok = match client.get(&proxy_probe).send().await {
+                Ok(resp) => resp.status().is_success(),
+                Err(_) => false,
+            };
+            if !ok {
+                let root_probe = format!("{clean}/latest.json");
+                if let Ok(resp) = client.head(&root_probe).send().await {
+                    ok = resp.status().is_success();
+                }
+            }
+            let elapsed = started.elapsed().as_millis() as u64;
+            UpdateSourceProbeResult {
+                url: clean,
+                ok,
+                latency_ms: ok.then_some(elapsed.max(1)),
+            }
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(item) = h.await {
+            results.push(item);
+        }
+    }
+
+    Json(serde_json::json!({ "results": results }))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1658,6 +1837,12 @@ pub fn register_update_routes(router: Router<AppState>) -> Router<AppState> {
         .route("/api/update/notes", get(get_release_notes))
         .route("/api/update/status", get(get_status))
         .route("/api/update/execute", post(execute_update))
+        .route("/api/update/cancel", post(cancel_update))
+        .route(
+            "/api/update/source",
+            get(get_update_source).post(save_update_source),
+        )
+        .route("/api/update/source/probe", post(probe_update_sources))
         .route(
             "/api/update/desktop/install",
             post(install_prepared_desktop),

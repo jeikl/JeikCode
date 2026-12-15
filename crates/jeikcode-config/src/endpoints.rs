@@ -79,6 +79,14 @@ const FALLBACK_UPDATE_MANIFEST_URL: &str =
     "https://github.com/jeikl/JeikCode/releases/latest/download/latest.json";
 const FALLBACK_UPDATE_DOWNLOAD_BASE: &str = "https://github.com/jeikl/JeikCode/releases/download";
 const HOSTED_DESKTOP_DOWNLOAD_URL: &str = "https://github.com/jeikl/JeikCode/releases";
+
+pub const BUILTIN_UPDATE_MIRRORS: &[&str] = &[
+    "https://v4.gh-proxy.org",
+    "https://gh-proxy.org",
+    "https://v6.gh-proxy.org",
+    "https://g.blfrp.cn",
+];
+pub const DEFAULT_CHINA_MIRROR: &str = "https://v4.gh-proxy.org";
 const HOSTED_RELAY_URL: &str = "";
 const HOSTED_MARKETPLACES: &[&str] = &[];
 const HOSTED_AUTO_INSTALL: &[&str] = &[];
@@ -239,6 +247,244 @@ pub fn fallback_update_manifest_url() -> &'static str {
 /// Official GitHub fallback download base when the primary mirror is unreachable.
 pub fn fallback_update_download_base() -> &'static str {
     FALLBACK_UPDATE_DOWNLOAD_BASE
+}
+
+pub fn normalize_mirror_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return None;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn canonical_builtin_mirror(raw: &str) -> Option<&'static str> {
+    let norm = normalize_mirror_url(raw)?;
+    BUILTIN_UPDATE_MIRRORS
+        .iter()
+        .copied()
+        .find(|builtin| builtin.eq_ignore_ascii_case(&norm))
+}
+
+pub fn is_builtin_mirror(raw: &str) -> bool {
+    canonical_builtin_mirror(raw).is_some()
+}
+
+/// Resolve active `(manifest_url, download_base)` dynamically without permanent `OnceLock`
+/// pinning, so WebUI/CLI mirror changes and installer writes take effect immediately.
+/// Precedence: explicit URL env > `JEIKCODE_MIRROR` env > config explicit URL >
+/// config `(update_region, update_mirror)` > official GitHub defaults.
+pub fn resolve_effective_update_endpoints(cfg: Option<&crate::Config>) -> (String, String) {
+    let env_manifest = env_url(UPDATE_MANIFEST_URL_ENV);
+    let env_base = env_url(UPDATE_DOWNLOAD_BASE_ENV);
+    let env_mirror = env_url(UPDATE_MIRROR_ENV);
+
+    let mut manifest = if let Some(v) = env_manifest {
+        v
+    } else if let Some(ref mirror) = env_mirror {
+        apply_mirror_to_url(mirror, FALLBACK_UPDATE_MANIFEST_URL)
+    } else if let Some(v) = cfg.and_then(|c| {
+        c.update_manifest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }) {
+        v
+    } else if cfg
+        .and_then(|c| c.update_region.as_deref())
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("china"))
+    {
+        let mirror = cfg
+            .and_then(|c| c.update_mirror.as_deref())
+            .and_then(normalize_mirror_url)
+            .unwrap_or_else(|| DEFAULT_CHINA_MIRROR.to_string());
+        apply_mirror_to_url(&mirror, FALLBACK_UPDATE_MANIFEST_URL)
+    } else {
+        HOSTED_UPDATE_MANIFEST_URL.to_string()
+    };
+
+    let download_base = if let Some(v) = env_base {
+        v
+    } else if let Some(ref mirror) = env_mirror {
+        apply_mirror_to_url(mirror, FALLBACK_UPDATE_DOWNLOAD_BASE)
+    } else if let Some(v) = cfg.and_then(|c| {
+        c.update_download_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }) {
+        v
+    } else if cfg
+        .and_then(|c| c.update_region.as_deref())
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("china"))
+    {
+        let mirror = cfg
+            .and_then(|c| c.update_mirror.as_deref())
+            .and_then(normalize_mirror_url)
+            .unwrap_or_else(|| DEFAULT_CHINA_MIRROR.to_string());
+        apply_mirror_to_url(&mirror, FALLBACK_UPDATE_DOWNLOAD_BASE)
+    } else {
+        HOSTED_UPDATE_DOWNLOAD_BASE.to_string()
+    };
+
+    manifest = manifest.trim_end_matches('/').to_string();
+    (manifest, download_base.trim_end_matches('/').to_string())
+}
+
+pub fn effective_update_manifest_url() -> String {
+    let cfg = crate::Config::load(&crate::Config::default_path()).ok();
+    resolve_effective_update_endpoints(cfg.as_ref()).0
+}
+
+pub fn effective_update_download_base() -> String {
+    let cfg = crate::Config::load(&crate::Config::default_path()).ok();
+    resolve_effective_update_endpoints(cfg.as_ref()).1
+}
+
+/// Rewrite a GitHub Release download URL to route through the active configured
+/// mirror/download base when applicable.
+pub fn rewrite_github_release_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Some(rest) = trimmed.strip_prefix(FALLBACK_UPDATE_DOWNLOAD_BASE) {
+        let base = effective_update_download_base();
+        return format!("{}{}", base.trim_end_matches('/'), rest);
+    }
+    if trimmed == FALLBACK_UPDATE_MANIFEST_URL {
+        return effective_update_manifest_url();
+    }
+    trimmed.to_string()
+}
+
+/// Persisted region & mirror preference surfaced to WebUI, CLI, and installers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpdateSourcePreference {
+    pub region: String,
+    pub mirror: String,
+    pub custom_mirrors: Vec<String>,
+}
+
+fn sanitize_custom_mirrors(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = BUILTIN_UPDATE_MIRRORS
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for item in raw {
+        let Some(norm) = normalize_mirror_url(item) else {
+            continue;
+        };
+        let lower = norm.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            continue;
+        }
+        seen.push(lower);
+        out.push(norm);
+    }
+    out
+}
+
+pub fn update_source_preference_from_config(cfg: &crate::Config) -> UpdateSourcePreference {
+    let custom_mirrors = sanitize_custom_mirrors(&cfg.update_custom_mirrors);
+    let region = if cfg
+        .update_region
+        .as_deref()
+        .is_some_and(|r| r.trim().eq_ignore_ascii_case("china"))
+    {
+        "china".to_string()
+    } else {
+        "global".to_string()
+    };
+    let mirror = cfg
+        .update_mirror
+        .as_deref()
+        .and_then(|raw| {
+            canonical_builtin_mirror(raw)
+                .map(str::to_string)
+                .or_else(|| normalize_mirror_url(raw))
+        })
+        .unwrap_or_else(|| DEFAULT_CHINA_MIRROR.to_string());
+    UpdateSourcePreference {
+        region,
+        mirror,
+        custom_mirrors,
+    }
+}
+
+pub fn get_update_source_preference() -> UpdateSourcePreference {
+    if let Ok(cfg) = crate::Config::load(&crate::Config::default_path()) {
+        return update_source_preference_from_config(&cfg);
+    }
+    UpdateSourcePreference {
+        region: "global".to_string(),
+        mirror: DEFAULT_CHINA_MIRROR.to_string(),
+        custom_mirrors: Vec::new(),
+    }
+}
+
+pub fn save_update_source_preference(
+    region: &str,
+    mirror: Option<&str>,
+    custom_mirrors: Option<Vec<String>>,
+) -> anyhow::Result<UpdateSourcePreference> {
+    let norm_region = if region.trim().eq_ignore_ascii_case("china") {
+        "china".to_string()
+    } else {
+        "global".to_string()
+    };
+
+    let mut saved = UpdateSourcePreference {
+        region: norm_region.clone(),
+        mirror: DEFAULT_CHINA_MIRROR.to_string(),
+        custom_mirrors: Vec::new(),
+    };
+
+    crate::store::ConfigStore::default_store().update(|cfg| {
+        let mut custom = match custom_mirrors.clone() {
+            Some(list) => sanitize_custom_mirrors(&list),
+            None => sanitize_custom_mirrors(&cfg.update_custom_mirrors),
+        };
+        let requested_mirror = mirror
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(cfg.update_mirror.as_deref());
+        let resolved_mirror = if let Some(raw_m) = requested_mirror {
+            if let Some(builtin) = canonical_builtin_mirror(raw_m) {
+                builtin.to_string()
+            } else if let Some(norm) = normalize_mirror_url(raw_m) {
+                if !custom.iter().any(|c| c.eq_ignore_ascii_case(&norm)) {
+                    custom.push(norm.clone());
+                }
+                norm
+            } else {
+                anyhow::bail!("Invalid mirror URL '{raw_m}'. Expected http:// or https:// URL.");
+            }
+        } else {
+            DEFAULT_CHINA_MIRROR.to_string()
+        };
+
+        cfg.update_region = Some(norm_region.clone());
+        cfg.update_mirror = Some(resolved_mirror.clone());
+        cfg.update_custom_mirrors = custom.clone();
+        // Clear stale explicit URL overrides so region/mirror toggle takes effect immediately.
+        cfg.update_manifest_url = None;
+        cfg.update_download_base = None;
+
+        saved = UpdateSourcePreference {
+            region: norm_region.clone(),
+            mirror: resolved_mirror,
+            custom_mirrors: custom,
+        };
+        Ok(())
+    })?;
+
+    Ok(saved)
 }
 
 /// Landing page the `/desktop` command points users at.
@@ -459,37 +705,57 @@ pub struct UpdateSourceInfo {
 /// Query the currently resolved update source, indicating whether it came from
 /// environment variables, persistent config.toml, or the built-in default.
 pub fn get_current_update_source() -> UpdateSourceInfo {
-    let env_manifest = std::env::var(UPDATE_MANIFEST_URL_ENV)
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let env_base = std::env::var(UPDATE_DOWNLOAD_BASE_ENV)
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    if env_manifest.is_some() || env_base.is_some() {
+    let env_manifest = env_url(UPDATE_MANIFEST_URL_ENV);
+    let env_base = env_url(UPDATE_DOWNLOAD_BASE_ENV);
+    let env_mirror = env_url(UPDATE_MIRROR_ENV);
+    if env_manifest.is_some() || env_base.is_some() || env_mirror.is_some() {
+        let (m, d) = resolve_effective_update_endpoints(None);
         return UpdateSourceInfo {
-            manifest_url: env_manifest.unwrap_or_else(|| update_manifest_url().to_string()),
-            download_base: env_base.unwrap_or_else(|| update_download_base().to_string()),
+            manifest_url: m,
+            download_base: d,
             is_custom: true,
-            source_origin: "Environment variables (JEIKCODE_UPDATE_MANIFEST_URL / JEIKCODE_UPDATE_DOWNLOAD_BASE)".to_string(),
+            source_origin: "Environment variables (JEIKCODE_UPDATE_* / JEIKCODE_MIRROR)"
+                .to_string(),
         };
     }
 
     if let Ok(cfg) = crate::Config::load(&crate::Config::default_path()) {
-        let cfg_manifest = cfg.update_manifest_url.filter(|s| !s.trim().is_empty());
-        let cfg_base = cfg.update_download_base.filter(|s| !s.trim().is_empty());
-        if cfg_manifest.is_some() || cfg_base.is_some() {
+        let cfg_manifest = cfg
+            .update_manifest_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let cfg_base = cfg
+            .update_download_base
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let is_china = cfg
+            .update_region
+            .as_deref()
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("china"));
+        if cfg_manifest.is_some() || cfg_base.is_some() || is_china {
+            let (m, d) = resolve_effective_update_endpoints(Some(&cfg));
+            let origin = if is_china {
+                let mirror = cfg.update_mirror.as_deref().unwrap_or(DEFAULT_CHINA_MIRROR);
+                format!(
+                    "Config file ({}, region: china, mirror: {})",
+                    crate::Config::default_path().display(),
+                    mirror
+                )
+            } else {
+                format!("Config file ({})", crate::Config::default_path().display())
+            };
             return UpdateSourceInfo {
-                manifest_url: cfg_manifest.unwrap_or_else(|| update_manifest_url().to_string()),
-                download_base: cfg_base.unwrap_or_else(|| update_download_base().to_string()),
+                manifest_url: m,
+                download_base: d,
                 is_custom: true,
-                source_origin: format!("Config file ({})", crate::Config::default_path().display()),
+                source_origin: origin,
             };
         }
     }
 
     UpdateSourceInfo {
-        manifest_url: update_manifest_url().to_string(),
-        download_base: update_download_base().to_string(),
+        manifest_url: HOSTED_UPDATE_MANIFEST_URL.to_string(),
+        download_base: HOSTED_UPDATE_DOWNLOAD_BASE.to_string(),
         is_custom: false,
         source_origin: "Built-in official default".to_string(),
     }
@@ -497,7 +763,29 @@ pub fn get_current_update_source() -> UpdateSourceInfo {
 
 /// Set and persist a custom update source into `~/.jeikcode/config.toml`.
 pub fn set_custom_update_source(input: &str) -> anyhow::Result<(String, String)> {
-    let (manifest_url, download_base) = parse_custom_update_source(input)?;
+    let trimmed = input.trim();
+    if trimmed.eq_ignore_ascii_case("global") {
+        save_update_source_preference("global", None, None)?;
+        return Ok((
+            HOSTED_UPDATE_MANIFEST_URL.to_string(),
+            HOSTED_UPDATE_DOWNLOAD_BASE.to_string(),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("china") {
+        let pref = save_update_source_preference("china", None, None)?;
+        return Ok((
+            apply_mirror_to_url(&pref.mirror, FALLBACK_UPDATE_MANIFEST_URL),
+            apply_mirror_to_url(&pref.mirror, FALLBACK_UPDATE_DOWNLOAD_BASE),
+        ));
+    }
+    if let Some(builtin) = canonical_builtin_mirror(trimmed) {
+        let pref = save_update_source_preference("china", Some(builtin), None)?;
+        return Ok((
+            apply_mirror_to_url(&pref.mirror, FALLBACK_UPDATE_MANIFEST_URL),
+            apply_mirror_to_url(&pref.mirror, FALLBACK_UPDATE_DOWNLOAD_BASE),
+        ));
+    }
+    let (manifest_url, download_base) = parse_custom_update_source(trimmed)?;
     crate::store::ConfigStore::default_store().update(|cfg| {
         cfg.update_manifest_url = Some(manifest_url.clone());
         cfg.update_download_base = Some(download_base.clone());
@@ -511,6 +799,8 @@ pub fn reset_update_source() -> anyhow::Result<()> {
     crate::store::ConfigStore::default_store().update(|cfg| {
         cfg.update_manifest_url = None;
         cfg.update_download_base = None;
+        cfg.update_region = None;
+        cfg.update_mirror = None;
         Ok(())
     })?;
     Ok(())
@@ -703,5 +993,65 @@ mod tests {
         let (m, d) = parse_custom_update_source("https://mirror.example.com/jeikcode").unwrap();
         assert_eq!(m, "https://mirror.example.com/jeikcode/latest.json");
         assert_eq!(d, "https://mirror.example.com/jeikcode/releases/download");
+    }
+
+    #[test]
+    fn resolve_effective_update_endpoints_tracks_china_region_and_mirror() {
+        let mut cfg = crate::Config::default();
+        let (m0, d0) = resolve_effective_update_endpoints(Some(&cfg));
+        assert_eq!(m0, HOSTED_UPDATE_MANIFEST_URL);
+        assert_eq!(d0, HOSTED_UPDATE_DOWNLOAD_BASE);
+
+        cfg.update_region = Some("china".to_string());
+        cfg.update_mirror = Some("https://v4.gh-proxy.org/".to_string());
+        let (m1, d1) = resolve_effective_update_endpoints(Some(&cfg));
+        assert_eq!(
+            m1,
+            "https://v4.gh-proxy.org/https://github.com/jeikl/JeikCode/releases/latest/download/latest.json"
+        );
+        assert_eq!(
+            d1,
+            "https://v4.gh-proxy.org/https://github.com/jeikl/JeikCode/releases/download"
+        );
+
+        cfg.update_region = Some("global".to_string());
+        let (m2, d2) = resolve_effective_update_endpoints(Some(&cfg));
+        assert_eq!(m2, HOSTED_UPDATE_MANIFEST_URL);
+        assert_eq!(d2, HOSTED_UPDATE_DOWNLOAD_BASE);
+    }
+
+    #[test]
+    fn save_update_source_preference_reuses_builtins_and_dedups_custom() {
+        let _dir = crate::test_util::isolated_home();
+        let saved1 =
+            save_update_source_preference("china", Some("https://v4.gh-proxy.org/"), None).unwrap();
+        assert_eq!(saved1.region, "china");
+        assert_eq!(saved1.mirror, "https://v4.gh-proxy.org");
+        assert!(saved1.custom_mirrors.is_empty());
+
+        let saved2 =
+            save_update_source_preference("china", Some("https://mirror.custom.test/proxy/"), None)
+                .unwrap();
+        assert_eq!(saved2.mirror, "https://mirror.custom.test/proxy");
+        assert_eq!(
+            saved2.custom_mirrors,
+            vec!["https://mirror.custom.test/proxy".to_string()]
+        );
+
+        let info = get_current_update_source();
+        assert!(info.is_custom);
+        assert_eq!(
+            info.download_base,
+            "https://mirror.custom.test/proxy/https://github.com/jeikl/JeikCode/releases/download"
+        );
+
+        let (_m_china, d_china) = set_custom_update_source("china").unwrap();
+        assert_eq!(
+            d_china,
+            "https://mirror.custom.test/proxy/https://github.com/jeikl/JeikCode/releases/download"
+        );
+        let (_m_global, d_global) = set_custom_update_source("global").unwrap();
+        assert_eq!(d_global, HOSTED_UPDATE_DOWNLOAD_BASE);
+        drop(_dir);
     }
 }

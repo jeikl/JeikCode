@@ -39,21 +39,9 @@ JeikCode هو وكيل برمجة بالذكاء الاصطناعي مبني ب�
 
 ## 🚀 التثبيت والبدء السريع
 
-### 1. تطبيق سطح المكتب (موصى به)
+[👉 **المستخدمون في البر الرئيسي الصيني: انقر هنا للتنزيل**](https://jeikcode.top)
 
-تطبيق سطح مكتب جاهز للاستخدام ومتعدد المنصات، يتضمن WebUI مدمجة ويضيف CLI ‏`jeikcode` تلقائياً إلى PATH:
-
-| نظام التشغيل / المعمارية | المثبّت | الوصف |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **تنزيل مثبّت Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | معالج تثبيت رسومي |
-| **macOS** (Apple Silicon / Intel) | [🍏 **تنزيل مثبّت macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | يدعم أجهزة Apple Mac |
-| **Linux** (x64: Debian / Ubuntu / عام) | [🐧 **تنزيل حزمة Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | حزمة مستقلة |
-
-> 🍎 **macOS: إصلاح رسالة «التطبيق تالف ولا يمكن فتحه»**:
-> اسحب التطبيق إلى `/Applications` ثم نفّذ في الطرفية:
-> `xattr -cr "/Applications/JeikCode Desktop.app"`
-
-### 2. التثبيت بسطر واحد والتثبيت عبر الذكاء الاصطناعي
+### 1. التثبيت بسطر واحد والتثبيت عبر الذكاء الاصطناعي (موصى به)
 
 **التثبيت عبر الذكاء الاصطناعي (انسخ هذا الأمر إلى مساعدك الذكي)**
 
@@ -73,7 +61,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> الأجهزة بلا واجهة (الصناديق، NAS، الموجّهات البرمجية) تحتاج فقط إلى ثنائي CLI. راجع [دليل التثبيت](https://jeikcode.top/ar/guide/installation).
+> راجع [دليل التثبيت](https://jeikcode.top/ar/guide/installation).
+
+### 2. التثبيت اليدوي لتطبيق سطح المكتب
+
+تطبيق سطح مكتب جاهز للاستخدام ومتعدد المنصات، يتضمن WebUI مدمجة ويضيف CLI ‏`jeikcode` تلقائياً إلى PATH:
+
+| نظام التشغيل / المعمارية | المثبّت |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **تنزيل مثبّت Windows (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **تنزيل مثبّت macOS (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64: Debian / Ubuntu / عام) | [🐧 **تنزيل حزمة Linux (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) |
+
+> 🍎 **macOS: إصلاح رسالة «التطبيق تالف ولا يمكن فتحه»**:
+> اسحب التطبيق إلى `/Applications` ثم نفّذ في الطرفية:
+> `xattr -cr "/Applications/JeikCode Desktop.app"`
 
 ---
 
@@ -106,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-خيارات CLI الشائعة:
-```bash
-# البدء في دليل محدد
-jeikcode -C /path/to/project
-
-# فتح WebUI في المتصفح
-jeikcode webui
-
-# متابعة الجلسة السابقة
-jeikcode -c
-
-# تنفيذ مهمة بلا واجهة (CI/CD والسكربتات)
-jeikcode -p "Investigate and fix OAuth callback 404 issue"
-
-# الترقية إلى أحدث إصدار بنقرة واحدة
-jeikcode update
-```
+> لشروحات الوصول عن بُعد ومخطط الكود والمزيد من المزايا، تفضل بزيارة الدليل الرسمي: [https://jeikcode.top/ar/guide/getting-started.html](https://jeikcode.top/ar/guide/getting-started.html)
 
 ---
 

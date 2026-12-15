@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "Schnellantworten",
     "keyBackSubmit": "Zurück / Senden",
     "keyCommandHistory": "Befehlsverlauf",
-    "keyPreviewEditing": "Vorschau-Bearbeitung"
+    "keyPreviewEditing": "Vorschau-Bearbeitung",
+    "sourceLabel": "Download-Quelle",
+    "regionGlobal": "Global",
+    "regionChina": "Festlandchina",
+    "mirrorPreferred": "Bevorzugt",
+    "mirrorCustomBadge": "Benutzerdefiniert",
+    "mirrorCustomPlaceholder": "Eigene Spiegel-URL (Enter oder ✓)",
+    "mirrorConfirmAria": "Eigenen Spiegel hinzufügen",
+    "mirrorRemoveAria": "Eigenen Spiegel entfernen",
+    "mirrorTesting": "Misst...",
+    "mirrorTimeout": "Zeitüberschreitung",
+    "mirrorRetest": "Neu messen",
+    "mirrorDropdownTitle": "Spiegelserver wählen",
+    "mirrorActiveDirect": "GitHub direkt",
+    "mirrorCustomErrorInvalid": "Bitte eine gültige http://- oder https://-URL eingeben",
+    "mirrorCustomErrorDuplicate": "Spiegel bereits vorhanden und ausgewählt",
+    "chinaJumpBanner": "Nutzer in Festlandchina: Hier klicken für die Installation über Spiegelserver"
   }
 }
 

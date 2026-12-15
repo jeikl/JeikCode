@@ -11,6 +11,13 @@
 
 更新完成后页面会自动刷新。手机、另一台电脑或其他网络里的浏览器打开同一服务时，更新和回退方式相同。
 
+### 下载源、镜像持久化与停止更新
+
+- **下载源切换与测速**：在更新弹窗中可直接切换**全球**与**中国大陆**下载源，对内置推荐镜像（`https://v4.gh-proxy.org` 首选、`https://gh-proxy.org`、`https://v6.gh-proxy.org`、`https://g.blfrp.cn`）及自定义镜像自动测速并记忆选择。
+- **公告与下载分流**：版本号与更新公告仍统一从官方接口 `https://jeikcode.top/api/releases` 拉取；实际清单与安装包下载优先走所选镜像，并在异常时自动回退官方源。
+- **停止更新**：下载过程中（即使停在 0%）可随时点击**停止更新**，强制终止传输、清理暂存不完整文件并恢复下载源切换。
+- **安装即自动写入配置**：通过 `-Mirror`、`--mirror` 或 `JEIKCODE_MIRROR` 完成镜像安装后，脚本会自动在 `~/.jeikcode/config.toml` 顶部持久化写入 `update_region`、`update_mirror` 与 `update_custom_mirrors`，WebUI、桌面端、TUI（`/update`）与 CLI（`up`、`down`、`update`）全局共用。
+
 ## 命令行
 
 无头服务器上直接执行下面的命令即可，不需要桌面窗口。需要跳过配置确认时加上 `-y`。

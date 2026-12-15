@@ -11,6 +11,8 @@ JeikCode は共通の Rust コアから 2 つのエディションを提供し�
 
 ### 1. GitHub 公式スクリプト
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt（Terminal / Shell）**
 
 ```bash
@@ -44,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt（Terminal / Shell）**
 
 ```bash
-# GitHub プロキシ接頭辞を使用（例: ghfast.top）
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# GitHub プロキシ接頭辞を使用（例: v4.gh-proxy.org）
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # または独自の Releases ルートミラーを使用
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows（PowerShell）**
 
 ```powershell
-# GitHub プロキシ接頭辞を使用（例: ghfast.top）
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# GitHub プロキシ接頭辞を使用（例: v4.gh-proxy.org）
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # または独自の Releases ルートミラーを使用
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### 中国本土向け推奨ミラー
+
+<InstallMirrorPresets>
+
+| ミラー URL | 備考 |
+|---|---|
+| `https://v4.gh-proxy.org` | 推奨 |
+| `https://gh-proxy.org` | 予備ミラー |
+| `https://v6.gh-proxy.org` | 予備ミラー |
+| `https://g.blfrp.cn` | 予備ミラー |
+
+</InstallMirrorPresets>
 
 ## デスクトップを手動インストール
 

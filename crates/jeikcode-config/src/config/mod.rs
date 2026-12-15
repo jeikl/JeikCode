@@ -920,6 +920,15 @@ pub struct Config {
     pub update_manifest_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_download_base: Option<String>,
+    /// Update source region: `"global"` (official GitHub) or `"china"` (mirror).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_region: Option<String>,
+    /// Active mirror URL persisted across updates when `update_region == "china"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_mirror: Option<String>,
+    /// User-added custom mirror URLs persisted across updates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update_custom_mirrors: Vec<String>,
     /// Telemetry configuration. Missing from older configs → defaults to
     /// enabled=None (consent-pending), endpoint=None (use the built-in default).
     /// Uses `#[serde(default)]` because `TelemetryConfig` has its own `Default`
@@ -1274,6 +1283,9 @@ impl Default for Config {
             auto_update_interval_mins: 30,
             update_manifest_url: None,
             update_download_base: None,
+            update_region: None,
+            update_mirror: None,
+            update_custom_mirrors: Vec::new(),
             telemetry: Default::default(),
             auto_commit: false,
             subagent: Default::default(),
@@ -3079,6 +3091,9 @@ model = "missing-type"
             auto_update_interval_mins: 30,
             update_manifest_url: None,
             update_download_base: None,
+            update_region: None,
+            update_mirror: None,
+            update_custom_mirrors: Vec::new(),
             telemetry: Default::default(),
             auto_commit: false,
             subagent: Default::default(),

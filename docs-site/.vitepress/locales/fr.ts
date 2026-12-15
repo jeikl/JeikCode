@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "Réponses rapides",
     "keyBackSubmit": "Retour / Valider",
     "keyCommandHistory": "Historique",
-    "keyPreviewEditing": "Aperçu édition"
+    "keyPreviewEditing": "Aperçu édition",
+    "sourceLabel": "Source de téléchargement",
+    "regionGlobal": "Mondial",
+    "regionChina": "Chine continentale",
+    "mirrorPreferred": "Préféré",
+    "mirrorCustomBadge": "Personnalisé",
+    "mirrorCustomPlaceholder": "URL miroir personnalisée (Entrée ou ✓)",
+    "mirrorConfirmAria": "Ajouter un miroir personnalisé",
+    "mirrorRemoveAria": "Supprimer le miroir personnalisé",
+    "mirrorTesting": "Test...",
+    "mirrorTimeout": "Expiré",
+    "mirrorRetest": "Retester",
+    "mirrorDropdownTitle": "Choisir un miroir",
+    "mirrorActiveDirect": "GitHub direct",
+    "mirrorCustomErrorInvalid": "Veuillez saisir une URL http:// ou https:// valide",
+    "mirrorCustomErrorDuplicate": "Miroir déjà présent — sélectionné",
+    "chinaJumpBanner": "Utilisateurs en Chine continentale : cliquez ici pour installer via un miroir"
   }
 }
 

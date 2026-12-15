@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "Trả lời nhanh",
     "keyBackSubmit": "Quay lại / Gửi",
     "keyCommandHistory": "Lịch sử lệnh",
-    "keyPreviewEditing": "Xem trước khi sửa"
+    "keyPreviewEditing": "Xem trước khi sửa",
+    "sourceLabel": "Nguồn tải",
+    "regionGlobal": "Toàn cầu",
+    "regionChina": "Trung Quốc đại lục",
+    "mirrorPreferred": "Ưu tiên",
+    "mirrorCustomBadge": "Tùy chỉnh",
+    "mirrorCustomPlaceholder": "URL mirror tùy chỉnh (Enter hoặc ✓ để thêm)",
+    "mirrorConfirmAria": "Thêm mirror tùy chỉnh",
+    "mirrorRemoveAria": "Xóa mirror tùy chỉnh",
+    "mirrorTesting": "Đang đo...",
+    "mirrorTimeout": "Hết giờ",
+    "mirrorRetest": "Đo lại",
+    "mirrorDropdownTitle": "Chọn mirror",
+    "mirrorActiveDirect": "GitHub trực tiếp",
+    "mirrorCustomErrorInvalid": "Vui lòng nhập URL http:// hoặc https:// hợp lệ",
+    "mirrorCustomErrorDuplicate": "Mirror đã tồn tại trong danh sách — đã chọn",
+    "chinaJumpBanner": "Người dùng Trung Quốc đại lục: nhấp vào đây để cài qua mirror"
   }
 }
 

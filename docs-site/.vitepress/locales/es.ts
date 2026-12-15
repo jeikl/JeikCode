@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "Respuestas rápidas",
     "keyBackSubmit": "Atrás / Enviar",
     "keyCommandHistory": "Historial de comandos",
-    "keyPreviewEditing": "Vista previa"
+    "keyPreviewEditing": "Vista previa",
+    "sourceLabel": "Origen de descarga",
+    "regionGlobal": "Global",
+    "regionChina": "China continental",
+    "mirrorPreferred": "Preferido",
+    "mirrorCustomBadge": "Personalizado",
+    "mirrorCustomPlaceholder": "URL de espejo personalizada (Enter o ✓)",
+    "mirrorConfirmAria": "Agregar espejo personalizado",
+    "mirrorRemoveAria": "Eliminar espejo personalizado",
+    "mirrorTesting": "Midiendo...",
+    "mirrorTimeout": "Tiempo agotado",
+    "mirrorRetest": "Medir de nuevo",
+    "mirrorDropdownTitle": "Seleccionar espejo",
+    "mirrorActiveDirect": "GitHub directo",
+    "mirrorCustomErrorInvalid": "Introduce una URL válida con http:// o https://",
+    "mirrorCustomErrorDuplicate": "El espejo ya existe y fue seleccionado",
+    "chinaJumpBanner": "Usuarios de China continental: haz clic aquí para instalar mediante espejo"
   }
 }
 

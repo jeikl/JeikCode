@@ -131,7 +131,23 @@ const locale: DocsLocalePack = {
     "keyQuickAnswers": "快速作答",
     "keyBackSubmit": "返回 / 送出",
     "keyCommandHistory": "命令歷史",
-    "keyPreviewEditing": "預覽編輯"
+    "keyPreviewEditing": "預覽編輯",
+    "sourceLabel": "下載來源",
+    "regionGlobal": "全球",
+    "regionChina": "中國大陸",
+    "mirrorPreferred": "首選",
+    "mirrorCustomBadge": "自訂",
+    "mirrorCustomPlaceholder": "自訂鏡像網址（按 Enter 或點擊 √ 新增）",
+    "mirrorConfirmAria": "新增自訂鏡像",
+    "mirrorRemoveAria": "移除自訂鏡像",
+    "mirrorTesting": "測速中...",
+    "mirrorTimeout": "逾時",
+    "mirrorRetest": "重新測速",
+    "mirrorDropdownTitle": "選擇加速鏡像",
+    "mirrorActiveDirect": "GitHub 官方直連",
+    "mirrorCustomErrorInvalid": "請輸入有效的 http:// 或 https:// 鏡像網址",
+    "mirrorCustomErrorDuplicate": "該鏡像已在清單中，已為您選取",
+    "chinaJumpBanner": "中國大陸使用者點擊此處安裝"
   }
 }
 

@@ -39,21 +39,9 @@ JeikCode 是一款基于 Rust 的 AI 编程智能体，面向真实代码仓库�
 
 ## 🚀 安装与起步 (Installation)
 
-### 1. 桌面客户端安装包（首选推荐）
+[👉 **中国大陆点击此处下载**](https://jeikcode.top)
 
-开箱即用的跨平台桌面应用（内嵌 WebUI，并自动将 `jeikcode` CLI 写入系统路径）：
-
-| 操作系统 / 芯片架构 | 推荐安装包 | 说明 |
-| :--- | :--- | :--- |
-| **Windows** (64-bit) | [📥 **下载 Windows 安装程序 (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) | 带有图形向导安装包 |
-| **macOS** (Apple Silicon / Intel) | [🍏 **下载 macOS 安装包 (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) | 支持 Apple 电脑 |
-| **Linux** (x64：Debian / Ubuntu / 通用) | [🐧 **下载 Linux 安装包 (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) | 通用独立运行包 |
-
-> 🍎 **macOS 提示“已损坏，无法打开”的解决方法**：  
-> 将应用拖入 `/Applications`（应用程序）文件夹后，打开终端运行：  
-> `xattr -cr "/Applications/JeikCode Desktop.app"` 即可正常使用。
-
-### 2. 一键安装与 AI 帮我装
+### 1. 一键安装与 AI 帮我装（首选推荐）
 
 **AI 帮我装（复制下方提示词发给你的 AI 助手）**
 
@@ -73,7 +61,21 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
 
-> 无头设备（盒子、NAS、软路由）只需要 CLI 二进制；更多镜像与安装方式见 [完整安装指南](https://jeikcode.top/zh/guide/installation)。
+> 更多镜像与安装方式见 [完整安装指南](https://jeikcode.top/zh/guide/installation)。
+
+### 2. 手动安装桌面端安装包
+
+开箱即用的跨平台桌面应用（内嵌 WebUI，并自动将 `jeikcode` CLI 写入系统路径）：
+
+| 操作系统 / 芯片架构 | 桌面端安装包 |
+| :--- | :--- |
+| **Windows** (64-bit) | [📥 **下载 Windows 安装程序 (.exe)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **macOS** (Apple Silicon / Intel) | [🍏 **下载 macOS 安装包 (.dmg)**](https://github.com/jeikl/JeikCode/releases/latest) |
+| **Linux** (x64：Debian / Ubuntu / 通用) | [🐧 **下载 Linux 安装包 (.deb / .AppImage)**](https://github.com/jeikl/JeikCode/releases/latest) |
+
+> 🍎 **macOS 提示“已损坏，无法打开”的解决方法**：  
+> 将应用拖入 `/Applications`（应用程序）文件夹后，打开终端运行：  
+> `xattr -cr "/Applications/JeikCode Desktop.app"` 即可正常使用。
 
 ---
 
@@ -106,23 +108,7 @@ cd /path/to/your/project
 jeikcode
 ```
 
-常用 CLI 选项：
-```bash
-# 指定工程目录启动
-jeikcode -C /path/to/project
-
-# 启动并在浏览器打开现代 WebUI 界面
-jeikcode webui
-
-# 持续对话，恢复上一轮会话
-jeikcode -c
-
-# 无头自动化批量执行任务（适合 CI/CD 与脚本排障）
-jeikcode -p "排查并修复 OAuth 回调 404 错误"
-
-# 一键平滑升级至最新版本
-jeikcode update
-```
+> 远程访问、代码图谱等更多功能使用教程请进入官方页查看教程：[https://jeikcode.top/zh/guide/getting-started.html](https://jeikcode.top/zh/guide/getting-started.html)
 
 ---
 

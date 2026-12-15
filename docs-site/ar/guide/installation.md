@@ -11,6 +11,8 @@
 
 ### 1. سكربت GitHub الأصلي
 
+<ChinaMirrorBanner />
+
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
@@ -44,8 +46,8 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Linux / macOS / OpenWrt (Terminal / Shell)**
 
 ```bash
-# باستخدام بادئة وكيل GitHub (مثل ghfast.top)
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://ghfast.top sh
+# باستخدام بادئة وكيل GitHub (مثل v4.gh-proxy.org)
+curl -fsSL https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://v4.gh-proxy.org sh
 
 # أو باستخدام مرآة Releases مخصّصة
 curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.sh | JEIKCODE_MIRROR=https://your-mirror.example.com/releases sh
@@ -54,12 +56,25 @@ curl -fsSL https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install
 **Windows (PowerShell)**
 
 ```powershell
-# باستخدام بادئة وكيل GitHub (مثل ghfast.top)
-$env:JEIKCODE_MIRROR="https://ghfast.top"; irm https://ghfast.top/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
+# باستخدام بادئة وكيل GitHub (مثل v4.gh-proxy.org)
+$env:JEIKCODE_MIRROR="https://v4.gh-proxy.org"; irm https://v4.gh-proxy.org/https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 
 # أو باستخدام مرآة Releases مخصّصة
 $env:JEIKCODE_MIRROR="https://your-mirror.example.com/releases"; irm https://raw.githubusercontent.com/jeikl/JeikCode/main/scripts/install.ps1 | iex
 ```
+
+#### المرايا الموصى بها للصين القارية
+
+<InstallMirrorPresets>
+
+| رابط المرآة | الوصف |
+|---|---|
+| `https://v4.gh-proxy.org` | المفضل |
+| `https://gh-proxy.org` | مرآة بديلة |
+| `https://v6.gh-proxy.org` | مرآة بديلة |
+| `https://g.blfrp.cn` | مرآة بديلة |
+
+</InstallMirrorPresets>
 
 ## تثبيت تطبيق سطح المكتب يدوياً
 

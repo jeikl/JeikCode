@@ -10,6 +10,8 @@ import HomeSections from './HomeSections.vue'
 import ProductFigure from './ProductFigure.vue'
 import ProductFigureGrid from './ProductFigureGrid.vue'
 import ProductLightbox from './ProductLightbox.vue'
+import InstallMirrorPresets from './InstallMirrorPresets.vue'
+import ChinaMirrorBanner from './ChinaMirrorBanner.vue'
 
 export default {
   extends: DefaultTheme,
@@ -26,6 +28,8 @@ export default {
   enhanceApp({ app, router }: EnhanceAppContext) {
     app.component('ProductFigure', ProductFigure)
     app.component('ProductFigureGrid', ProductFigureGrid)
+    app.component('InstallMirrorPresets', InstallMirrorPresets)
+    app.component('ChinaMirrorBanner', ChinaMirrorBanner)
 
     if (typeof window !== 'undefined') {
       const LOCALE_PREFIXES = ['vi', 'zh-TW', 'zh', 'ja', 'ko', 'ru', 'fr', 'es', 'de', 'ar']
