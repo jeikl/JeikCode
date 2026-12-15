@@ -1640,3 +1640,312 @@ async fn cancel_during_higher_wave_skips_lower_waves() {
         "lower wave must not start after cancel during higher wave"
     );
 }
+
+/// 模拟固定末波次工具（对齐 `run_command`：`is_terminal_wave() = true`、内部 `-1`、不做前置连坐）。
+struct TerminalWaveProbeTool {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for TerminalWaveProbeTool {
+    fn name(&self) -> &str {
+        "term_probe"
+    }
+    fn description(&self) -> &str {
+        ""
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn parallel_safe(&self, _args: &str) -> bool {
+        true
+    }
+    fn is_terminal_wave(&self, _args: &str) -> bool {
+        true
+    }
+    fn execution_priority(&self, _args: &str) -> i32 {
+        -1
+    }
+    fn require_prior_success(&self, _args: &str) -> bool {
+        false
+    }
+    async fn execute(&self, args: &str, _c: &ToolContext) -> ToolResult {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("start:{}", self.name()));
+        tokio::task::yield_now().await;
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("end:{}", self.name()));
+        ToolResult {
+            call_id: String::new(),
+            content: format!("term:{args}"),
+            is_error: false,
+            images: vec![],
+            exit_status: None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_wave_runs_after_all_non_terminal_and_never_skips_on_prior_failure() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["hi_fail", "mid_ok"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    reg.register(Arc::new(TerminalWaveProbeTool { log: log.clone() }));
+
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            // 终端探针即使伪造 priority=99 与 require_prior_success=true，仍必须排在最末波次且不被前序失败连坐。
+            StreamEvent::ToolCall(tc_args(
+                "term",
+                "term_probe",
+                r#"{"priority":99,"require_prior_success":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args("hi", "hi_fail", r#"{"priority":10,"fail":true}"#)),
+            StreamEvent::ToolCall(tc_args("mid", "mid_ok", r#"{}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_fail", "mid_ok", "term_probe"]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let seq = log.lock().unwrap().clone();
+    let hi_end = seq.iter().position(|s| s == "end:hi_fail").unwrap();
+    let mid_start = seq.iter().position(|s| s == "start:mid_ok").unwrap();
+    let mid_end = seq.iter().position(|s| s == "end:mid_ok").unwrap();
+    let term_start = seq.iter().position(|s| s == "start:term_probe").unwrap();
+    assert!(
+        hi_end < mid_start,
+        "priority 10 must finish before default 0: {seq:?}"
+    );
+    assert!(
+        mid_end < term_start,
+        "all non-terminal calls must finish before terminal wave: {seq:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn negative_non_terminal_priorities_preserve_order_and_stay_above_terminal_wave() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in [
+        "p_min", "p_neg16", "p_neg5a", "p_neg5b", "p_neg1", "p_zero", "p_pos14", "p_max",
+    ] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    reg.register(Arc::new(TerminalWaveProbeTool { log: log.clone() }));
+
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args("term", "term_probe", r#"{}"#)),
+            StreamEvent::ToolCall(tc_args(
+                "min",
+                "p_min",
+                &format!(r#"{{"priority":{}}}"#, i32::MIN),
+            )),
+            StreamEvent::ToolCall(tc_args("n16", "p_neg16", r#"{"priority":-16}"#)),
+            StreamEvent::ToolCall(tc_args(
+                "n5a",
+                "p_neg5a",
+                r#"{"priority":-5,"delay_ms":15}"#,
+            )),
+            StreamEvent::ToolCall(tc_args(
+                "n5b",
+                "p_neg5b",
+                r#"{"priority":-5,"delay_ms":15}"#,
+            )),
+            StreamEvent::ToolCall(tc_args("n1", "p_neg1", r#"{"priority":-1}"#)),
+            StreamEvent::ToolCall(tc_args("z", "p_zero", r#"{}"#)),
+            StreamEvent::ToolCall(tc_args("p14", "p_pos14", r#"{"priority":14}"#)),
+            StreamEvent::ToolCall(tc_args(
+                "max",
+                "p_max",
+                &format!(r#"{{"priority":{}}}"#, i32::MAX),
+            )),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+
+    let mut handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&[
+            "p_min",
+            "p_neg16",
+            "p_neg5a",
+            "p_neg5b",
+            "p_neg1",
+            "p_zero",
+            "p_pos14",
+            "p_max",
+            "term_probe",
+        ]))
+        .build()
+        .spawn();
+    handle.commands.send(send("go")).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let seq = log.lock().unwrap().clone();
+    let pos = |tag: &str| seq.iter().position(|s| s == tag).unwrap();
+    assert!(pos("end:p_max") < pos("start:p_pos14"));
+    assert!(pos("end:p_pos14") < pos("start:p_zero"));
+    assert!(pos("end:p_zero") < pos("start:p_neg1"));
+    assert!(pos("end:p_neg1") < pos("start:p_neg5a"));
+    assert!(pos("end:p_neg1") < pos("start:p_neg5b"));
+    // 并列 -5 必须同波并发（后启动者在先完成者之前启动）
+    let tied_overlap =
+        pos("start:p_neg5a") < pos("end:p_neg5b") && pos("start:p_neg5b") < pos("end:p_neg5a");
+    assert!(
+        tied_overlap,
+        "tied negative priorities must run concurrently: {seq:?}"
+    );
+    assert!(pos("end:p_neg5a") < pos("start:p_neg16"));
+    assert!(pos("end:p_neg5b") < pos("start:p_neg16"));
+    assert!(pos("end:p_neg16") < pos("start:p_min"));
+    assert!(
+        pos("end:p_min") < pos("start:term_probe"),
+        "even i32::MIN non-terminal must run before terminal wave: {seq:?}"
+    );
+}
+
+#[tokio::test]
+async fn negative_priority_middleware_deny_still_gates_lower_negative_wave() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut reg = ToolRegistry::new();
+    for n in ["lo_neg"] {
+        reg.register(Arc::new(PriorityProbeTool {
+            name: n,
+            log: log.clone(),
+            inflight: inflight.clone(),
+            peak: peak.clone(),
+        }));
+    }
+    struct NegPriorityDenyTool;
+    #[async_trait::async_trait]
+    impl Tool for NegPriorityDenyTool {
+        fn name(&self) -> &str {
+            "hi_neg_deny"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn risk(&self, _args: &str) -> jeikcode_kernel::tool::RiskLevel {
+            jeikcode_kernel::tool::RiskLevel::Risky
+        }
+        fn execution_priority(&self, _args: &str) -> i32 {
+            -5
+        }
+        async fn execute(&self, _a: &str, _c: &ToolContext) -> ToolResult {
+            unreachable!("blocked before execution")
+        }
+    }
+
+    reg.register(Arc::new(NegPriorityDenyTool));
+    reg.register(Arc::new(TerminalWaveProbeTool { log: log.clone() }));
+
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![
+            StreamEvent::ToolCall(tc_args("hi", "hi_neg_deny", r#"{}"#)),
+            StreamEvent::ToolCall(tc_args(
+                "lo",
+                "lo_neg",
+                r#"{"priority":-10,"require_prior_success":true}"#,
+            )),
+            StreamEvent::ToolCall(tc_args("term", "term_probe", r#"{}"#)),
+            StreamEvent::Done { truncated: false },
+        ],
+        vec![
+            StreamEvent::TextDelta("done".into()),
+            StreamEvent::Done { truncated: false },
+        ],
+    ]));
+
+    let handle = Agent::builder()
+        .provider(provider)
+        .tools(reg.mount(&["hi_neg_deny", "lo_neg", "term_probe"]))
+        .middleware(Arc::new(ApprovalMiddleware::new()))
+        .build()
+        .spawn();
+    let commands = handle.commands.clone();
+    let mut events = handle.events;
+    commands.send(send("go")).unwrap();
+    let mut results = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = events.recv().await {
+            match ev {
+                AgentEvent::Request { id, kind, .. } if kind == "approval" => {
+                    commands
+                        .send(AgentCommand::Respond {
+                            id,
+                            value: serde_json::json!({ "decision": "deny" }),
+                        })
+                        .unwrap();
+                }
+                AgentEvent::ToolResult { result } => results.push(result),
+                AgentEvent::TurnComplete { .. } => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    let lo_res = results.iter().find(|r| r.call_id == "lo").unwrap();
+    assert!(lo_res.is_error);
+    assert!(lo_res.content.contains("skipped:"));
+    let seq = log.lock().unwrap().clone();
+    assert!(
+        seq.iter().any(|s| s == "start:term_probe"),
+        "terminal wave must still execute: {seq:?}"
+    );
+}

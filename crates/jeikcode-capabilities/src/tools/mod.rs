@@ -459,8 +459,9 @@ pub(crate) fn parse_require_prior_success(args: &str) -> bool {
 pub(crate) fn priority_schema_property() -> serde_json::Value {
     serde_json::json!({
         "type": "integer",
+        "minimum": 0,
         "default": 0,
-        "description": "Optional wave priority in this turn (higher runs first, default 0; equal priorities run concurrently). Omit unless strict cross-call ordering is needed (e.g. read after write)."
+        "description": "Optional non-negative wave priority in this turn (minimum 0, higher runs first, default 0; equal priorities run concurrently). Omit unless strict cross-call ordering is needed (e.g. read after write)."
     })
 }
 
@@ -2236,5 +2237,96 @@ mod tests {
         assert!(!parse_require_prior_success(
             r#"{"require_prior_success":1}"#
         ));
+    }
+
+    #[test]
+    fn phase0_tool_priority_and_gate_schema_contract() {
+        let mut reg = ToolRegistry::new();
+        register_coding_tools(&mut reg);
+        #[cfg(feature = "codeintel")]
+        crate::codeintel::register_codeintel_tools(&mut reg);
+        #[cfg(feature = "web")]
+        reg.register(Arc::new(WebFetchTool));
+
+        #[allow(unused_mut)]
+        let mut names = vec![
+            "edit",
+            "write",
+            "todo_write",
+            "read",
+            "grep",
+            "glob",
+            "run_command",
+        ];
+        #[cfg(feature = "codeintel")]
+        names.push("code_explore");
+        #[cfg(feature = "web")]
+        names.push("web_fetch");
+        let mounted = reg.mount(&names);
+
+        let gated_tools = ["edit", "write", "todo_write"];
+        for name in gated_tools {
+            let tool = mounted
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            let schema = tool.parameters_schema();
+            let props = &schema["properties"];
+            assert_eq!(props["priority"]["type"], "integer", "{name} priority type");
+            assert_eq!(
+                props["priority"]["minimum"], 0,
+                "{name} priority minimum must be 0"
+            );
+            assert_eq!(props["priority"]["default"], 0, "{name} priority default");
+            assert_eq!(
+                props["require_prior_success"]["type"], "boolean",
+                "{name} must expose require_prior_success"
+            );
+            assert!(
+                !tool.is_terminal_wave("{}"),
+                "{name} must not be terminal wave"
+            );
+        }
+
+        #[allow(unused_mut)]
+        let mut readonly_priority_tools = vec!["read", "grep", "glob"];
+        #[cfg(feature = "codeintel")]
+        readonly_priority_tools.push("code_explore");
+        #[cfg(feature = "web")]
+        readonly_priority_tools.push("web_fetch");
+        for name in readonly_priority_tools {
+            let tool = mounted
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            let schema = tool.parameters_schema();
+            let props = &schema["properties"];
+            assert_eq!(props["priority"]["type"], "integer", "{name} priority type");
+            assert_eq!(
+                props["priority"]["minimum"], 0,
+                "{name} priority minimum must be 0"
+            );
+            assert_eq!(props["priority"]["default"], 0, "{name} priority default");
+            assert!(
+                props.get("require_prior_success").is_none(),
+                "{name} must NOT expose require_prior_success"
+            );
+            assert!(
+                !tool.is_terminal_wave("{}"),
+                "{name} must not be terminal wave"
+            );
+        }
+
+        let bash = mounted.get("run_command").expect("run_command missing");
+        let bash_schema = bash.parameters_schema();
+        let bash_props = &bash_schema["properties"];
+        assert!(bash_props.get("priority").is_none());
+        assert!(bash_props.get("require_prior_success").is_none());
+        assert!(bash.is_terminal_wave(r#"{"command":"echo ok"}"#));
+        assert_eq!(
+            bash.execution_priority(r#"{"command":"echo ok","priority":99}"#),
+            -1
+        );
+        assert!(
+            !bash.require_prior_success(r#"{"command":"echo ok","require_prior_success":true}"#)
+        );
     }
 }

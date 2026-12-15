@@ -1386,9 +1386,10 @@ enum CallPlan {
         result: ToolResult,
         terminate_turn: bool,
         priority: i32,
+        is_terminal_wave: bool,
     },
-    /// Run this tool in Phase ②. `parallel_safe`, `priority`, and `require_prior_success`
-    /// are captured at classification time.
+    /// Run this tool in Phase ②. `parallel_safe`, `priority`, `require_prior_success`,
+    /// and `is_terminal_wave` are captured at classification time.
     Execute {
         tool: std::sync::Arc<dyn crate::tool::Tool>,
         call: crate::tool::ToolCall,
@@ -1401,6 +1402,9 @@ enum CallPlan {
         /// Captured from `Tool::require_prior_success()` at classification time; Phase ②
         /// skips this call on earlier wave failure only when `true`.
         require_prior_success: bool,
+        /// Captured from `Tool::is_terminal_wave()` at classification time; terminal-wave
+        /// calls bypass affine negative shifting and always stay pinned at `-1_i64`.
+        is_terminal_wave: bool,
     },
     /// Same-key sibling of an earlier `Execute` in this batch. Phase ② skips it;
     /// Phase ③ clones the leader's result onto this call_id so every model-emitted
@@ -1442,13 +1446,14 @@ struct ToolLoopFingerprint {
 /// returns `None`, the calls stay independent.
 fn coalesce_same_key_executes(plans: &mut [CallPlan]) {
     use std::collections::HashMap;
-    let mut groups: HashMap<(String, i32, bool, String), Vec<usize>> = HashMap::new();
+    let mut groups: HashMap<(String, bool, i32, bool, String), Vec<usize>> = HashMap::new();
     for (i, plan) in plans.iter().enumerate() {
         if let CallPlan::Execute {
             tool,
             call,
             priority,
             require_prior_success,
+            is_terminal_wave,
             ..
         } = plan
         {
@@ -1457,6 +1462,7 @@ fn coalesce_same_key_executes(plans: &mut [CallPlan]) {
                     groups
                         .entry((
                             tool.name().to_string(),
+                            *is_terminal_wave,
                             *priority,
                             *require_prior_success,
                             key,
@@ -6701,6 +6707,7 @@ impl RunningAgent {
                         },
                         terminate_turn: false,
                         priority: 0,
+                        is_terminal_wave: false,
                     });
                     continue;
                 }
@@ -6725,6 +6732,7 @@ impl RunningAgent {
                         result,
                         terminate_turn: false,
                         priority: 0,
+                        is_terminal_wave: false,
                     });
                     continue;
                 }
@@ -6745,6 +6753,7 @@ impl RunningAgent {
                             },
                             terminate_turn: false,
                             priority: 0,
+                            is_terminal_wave: false,
                         });
                     }
                     Some(tool) => {
@@ -6786,8 +6795,12 @@ impl RunningAgent {
                             // Middleware-blocked: a ready error result. Record the id
                             // (mode A) but NOT the (name,args) key — a later distinct
                             // id may legitimately RETRY a previously blocked call.
+                            let is_terminal_wave =
+                                !terminate_turn && tool.is_terminal_wave(&call.arguments);
                             let blocked_priority = if terminate_turn {
                                 0
+                            } else if is_terminal_wave {
+                                -1
                             } else {
                                 tool.execution_priority(&call.arguments)
                             };
@@ -6802,13 +6815,21 @@ impl RunningAgent {
                                 },
                                 terminate_turn,
                                 priority: blocked_priority,
+                                is_terminal_wave,
                             });
                             if terminate_turn {
                                 terminal_policy_denial_seen = true;
                                 for prior in &mut plans {
-                                    if let CallPlan::Execute { call, priority, .. } = prior {
+                                    if let CallPlan::Execute {
+                                        call,
+                                        priority,
+                                        is_terminal_wave,
+                                        ..
+                                    } = prior
+                                    {
                                         let call_id = call.id.clone();
                                         let priority = *priority;
+                                        let is_terminal_wave = *is_terminal_wave;
                                         *prior = CallPlan::Result {
                                             result: ToolResult {
                                                 call_id,
@@ -6820,6 +6841,7 @@ impl RunningAgent {
                                             },
                                             terminate_turn: false,
                                             priority,
+                                            is_terminal_wave,
                                         };
                                     }
                                 }
@@ -6831,8 +6853,17 @@ impl RunningAgent {
                             // id classifies as the mode-B stub — mirroring the old loop's
                             // incremental update, which happened as calls ran in order.
                             let parallel_safe = tool.parallel_safe(&call.arguments);
-                            let priority = tool.execution_priority(&call.arguments);
-                            let require_prior_success = tool.require_prior_success(&call.arguments);
+                            let is_terminal_wave = tool.is_terminal_wave(&call.arguments);
+                            let priority = if is_terminal_wave {
+                                -1
+                            } else {
+                                tool.execution_priority(&call.arguments)
+                            };
+                            let require_prior_success = if is_terminal_wave {
+                                false
+                            } else {
+                                tool.require_prior_success(&call.arguments)
+                            };
                             result_ids.insert(call.id.clone());
                             seen_calls.insert(dedup_key);
                             plans.push(CallPlan::Execute {
@@ -6841,6 +6872,7 @@ impl RunningAgent {
                                 parallel_safe,
                                 priority,
                                 require_prior_success,
+                                is_terminal_wave,
                             });
                         }
                     }
@@ -6886,12 +6918,51 @@ impl RunningAgent {
                 }
             }
 
-            let mut waves: std::collections::BTreeMap<std::cmp::Reverse<i32>, Vec<usize>> =
+            // 64 位保序平移：若非终端工具中出现负数，整体平移至 >= 0；终端波次始终锁定为 -1_i64。
+            let min_non_terminal = plans
+                .iter()
+                .filter_map(|plan| match plan {
+                    CallPlan::Execute {
+                        priority,
+                        is_terminal_wave: false,
+                        ..
+                    }
+                    | CallPlan::Result {
+                        priority,
+                        is_terminal_wave: false,
+                        ..
+                    } => Some(i64::from(*priority)),
+                    _ => None,
+                })
+                .min()
+                .unwrap_or(0);
+            let non_terminal_offset: i64 = if min_non_terminal < 0 {
+                -min_non_terminal
+            } else {
+                0
+            };
+            let effective_priority = |is_terminal_wave: bool, raw_priority: i32| -> i64 {
+                if is_terminal_wave {
+                    -1_i64
+                } else {
+                    i64::from(raw_priority) + non_terminal_offset
+                }
+            };
+
+            let mut waves: std::collections::BTreeMap<std::cmp::Reverse<i64>, Vec<usize>> =
                 std::collections::BTreeMap::new();
             for (idx, plan) in plans.iter().enumerate() {
-                if let CallPlan::Execute { priority, .. } = plan {
+                if let CallPlan::Execute {
+                    priority,
+                    is_terminal_wave,
+                    ..
+                } = plan
+                {
                     waves
-                        .entry(std::cmp::Reverse(*priority))
+                        .entry(std::cmp::Reverse(effective_priority(
+                            *is_terminal_wave,
+                            *priority,
+                        )))
                         .or_default()
                         .push(idx);
                 }
@@ -6912,8 +6983,14 @@ impl RunningAgent {
                     if let Some((plan_idx, result)) =
                         plans.iter().enumerate().find_map(|(i, p)| match p {
                             CallPlan::Result {
-                                result, priority, ..
-                            } if result.failed_for_wave_gate() && *priority > wave_priority => {
+                                result,
+                                priority,
+                                is_terminal_wave,
+                                ..
+                            } if result.failed_for_wave_gate()
+                                && effective_priority(*is_terminal_wave, *priority)
+                                    > wave_priority =>
+                            {
                                 Some((i, result))
                             }
                             _ => None,
@@ -6926,14 +7003,14 @@ impl RunningAgent {
                         first_failed_call = Some((plan_idx, result.call_id.clone(), name));
                     }
                 }
-                let prior_wave_failed = failed_in_earlier_wave
-                    || plans.iter().any(|p| {
-                        matches!(
-                            p,
-                            CallPlan::Result { result, priority, .. }
-                                if result.failed_for_wave_gate() && *priority > wave_priority
-                        )
-                    });
+                let prior_wave_failed = failed_in_earlier_wave || plans.iter().any(|p| {
+                    matches!(
+                        p,
+                        CallPlan::Result { result, priority, is_terminal_wave, .. }
+                            if result.failed_for_wave_gate()
+                                && effective_priority(*is_terminal_wave, *priority) > wave_priority
+                    )
+                });
 
                 let mut ordered: FuturesOrdered<_> = FuturesOrdered::new();
                 let mut wave_had_error = false;

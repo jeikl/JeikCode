@@ -1,7 +1,7 @@
 <command_execution>
 ## Tool Discipline
 - When both built-in tools and terminal commands can achieve the goal, built-in tools must be used (e.g. use `read` instead of `cat`). Prefer dedicated tools over `run_command` for file operations; use `run_command` only for tasks that dedicated tools cannot cover (builds, compilation, tests, package management, Git, running binaries, process checks).
-- Concurrency & priority: Prefer issuing tool calls concurrently to speed up execution (e.g., parallel file reads/writes). Equal priorities run concurrently, so omit `priority` on independent calls (especially read-only `read`/`grep`/`glob`/`code_explore`/`web_fetch`) and set it only when cross-wave ordering is needed (higher integer runs first; higher waves finish before lower waves start). Prior-wave failures do not skip lower waves by default; on `run_command`, `write`, `edit`, or `todo_write`, pass `require_prior_success: true` only when that step must be skipped if a higher-priority wave failed.
+- Concurrency & priority: Prefer issuing tool calls concurrently to speed up execution (e.g., parallel file reads/writes). Equal priorities run concurrently, so omit `priority` on independent calls (especially read-only `read`/`grep`/`glob`/`code_explore`/`web_fetch`) and set it only when cross-wave ordering is needed (non-negative integer, minimum 0; higher runs first; higher waves finish before lower waves start). Prior-wave failures do not skip lower waves by default; on `write`, `edit`, or `todo_write`, pass `require_prior_success: true` only when that step must be skipped if a higher-priority wave failed.
 
 ## COMMAND EXECUTION:
 Before issuing tool calls, do not perform meaningless existence preflight or redundant confirmation re-checks.

@@ -199,9 +199,7 @@ impl Tool for BashTool {
                 "summary": {
                     "type": "string",
                     "description": "One sentence in the language used by the user, describing the purpose of running this command."
-                },
-                "priority": super::priority_schema_property(),
-                "require_prior_success": super::require_prior_success_schema_property()
+                }
             },
             "required": ["command"]
         })
@@ -245,11 +243,14 @@ impl Tool for BashTool {
             Err(_) => false,
         }
     }
-    fn execution_priority(&self, args: &str) -> i32 {
-        super::parse_execution_priority(args)
+    fn is_terminal_wave(&self, _args: &str) -> bool {
+        true
     }
-    fn require_prior_success(&self, args: &str) -> bool {
-        super::parse_require_prior_success(args)
+    fn execution_priority(&self, _args: &str) -> i32 {
+        -1
+    }
+    fn require_prior_success(&self, _args: &str) -> bool {
+        false
     }
     async fn execute(&self, args: &str, ctx: &ToolContext) -> ToolResult {
         let runtime = self.runtime_state();
@@ -1377,7 +1378,9 @@ fn shell_tool_description(
             "Run a shell command and return stdout, stderr, and exit code. \
              Use for builds, tests, package management, Git operations, binaries, and process checks. \
              `&&`, `||`, and `|` are supported. Use `;` only when the next command must run even if the previous failed. \
-             Shell pipelines and aggregation (such as wc, sort, uniq, git log) are supported."
+             Shell pipelines and aggregation (such as wc, sort, uniq, git log) are supported. \
+             Within a batch, run_command always executes after all other tools, and multiple non-destructive run_command calls run concurrently. To enforce command order, chain them in a single call (e.g., &&); to inspect files produced by a command, read them in the next turn. \
+             For high-impact or irreversible commands (e.g., deploy, migrate, delete, publish), confirm prior edits succeeded first and invoke the command separately in the next turn."
         };
     }
     macro_rules! hang_suffix {
@@ -9480,22 +9483,26 @@ mod msys_arg_rewrite_tests {
     }
 
     #[test]
-    fn bash_schema_and_scheduling_hooks_expose_priority_and_require_prior_success() {
+    fn bash_schema_and_scheduling_hooks_lock_terminal_wave_without_priority_params() {
         let schema = BashTool.parameters_schema();
         let props = &schema["properties"];
-        assert_eq!(props["priority"]["type"], "integer");
-        assert_eq!(props["priority"]["default"], 0);
-        assert_eq!(props["require_prior_success"]["type"], "boolean");
-        assert_eq!(props["require_prior_success"]["default"], false);
+        assert!(props.get("priority").is_none());
+        assert!(props.get("require_prior_success").is_none());
 
-        assert_eq!(BashTool.execution_priority(r#"{"command":"echo 1"}"#), 0);
+        assert!(BashTool.is_terminal_wave(r#"{"command":"echo 1"}"#));
+        assert!(BashTool.is_terminal_wave(r#"{"command":"npm run dev","background":true}"#));
+        assert_eq!(BashTool.execution_priority(r#"{"command":"echo 1"}"#), -1);
         assert_eq!(
             BashTool.execution_priority(r#"{"command":"echo 1","priority":15}"#),
-            15
+            -1
         );
         assert!(!BashTool.require_prior_success(r#"{"command":"echo 1"}"#));
         assert!(
-            BashTool.require_prior_success(r#"{"command":"echo 1","require_prior_success":true}"#)
+            !BashTool.require_prior_success(r#"{"command":"echo 1","require_prior_success":true}"#)
         );
+
+        let desc = shell_tool_description(false, false, false);
+        assert!(desc.contains("Within a batch, run_command always executes after all other tools"));
+        assert!(desc.contains("For high-impact or irreversible commands"));
     }
 }

@@ -267,10 +267,11 @@ pub trait Tool: Send + Sync {
     fn parallel_safe(&self, _args: &str) -> bool {
         self.read_only_hint()
     }
-    /// Execution priority within an assistant batch (`higher runs earlier`, default `0`).
-    /// Calls sharing the same priority form a wave and follow normal `parallel_safe`
-    /// and write-lock scheduling; lower-priority waves start only after all higher
-    /// waves complete. Supports positive and negative integers.
+    /// Execution priority within an assistant batch (`higher runs earlier`, default `0`,
+    /// non-negative integer for normal tools). Calls sharing the same priority form a wave
+    /// and follow normal `parallel_safe` and write-lock scheduling; lower-priority waves start
+    /// only after all higher waves complete. Terminal-wave tools (`is_terminal_wave == true`)
+    /// are pinned internally to `-1` after all non-terminal waves.
     fn execution_priority(&self, _args: &str) -> i32 {
         0
     }
@@ -280,6 +281,11 @@ pub trait Tool: Send + Sync {
     /// earlier wave failures; `true` skips this call when an earlier wave failed.
     /// Has no effect within the same wave.
     fn require_prior_success(&self, _args: &str) -> bool {
+        false
+    }
+    /// 是否固定落入整批最末波次（如 `run_command`）。
+    /// 返回 `true` 的调用不参与非终端调用的优先级平移，始终以内部优先级 `-1` 排在所有非终端工具之后。
+    fn is_terminal_wave(&self, _args: &str) -> bool {
         false
     }
     /// The scope under which an "always" approval grant ("总是 / Always") is
@@ -572,6 +578,7 @@ mod tests {
         assert!(RO.parallel_safe("{}"), "a read-only tool IS parallel-safe");
         assert_eq!(Plain.execution_priority("{}"), 0);
         assert!(!Plain.require_prior_success("{}"));
+        assert!(!Plain.is_terminal_wave("{}"));
     }
 
     struct Dummy(&'static str, RiskLevel);
