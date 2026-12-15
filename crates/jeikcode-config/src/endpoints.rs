@@ -40,14 +40,6 @@ pub const UPDATE_MIRROR_ENV: &str = "JEIKCODE_MIRROR";
 pub const DESKTOP_DOWNLOAD_URL_ENV: &str = "JEIKCODE_DESKTOP_DOWNLOAD_URL";
 pub const RELAY_URL_ENV: &str = "JEIKCODE_APP_RELAY";
 
-/// Marketplace git URLs, comma-separated. Replaces the default list; an
-/// explicitly empty value registers none.
-pub const PLUGIN_MARKETPLACES_ENV: &str = "JEIKCODE_PLUGIN_MARKETPLACES";
-
-/// Which of [`PLUGIN_MARKETPLACES_ENV`] are force-installed, comma-separated.
-/// Replaces the default; an explicitly empty value installs none.
-pub const PLUGIN_AUTO_INSTALL_ENV: &str = "JEIKCODE_PLUGIN_AUTO_INSTALL";
-
 /// Whether `/app` remote access is offered. Defaults to on.
 pub const ENABLE_RELAY_ENV: &str = "JEIKCODE_ENABLE_RELAY";
 
@@ -88,8 +80,6 @@ pub const BUILTIN_UPDATE_MIRRORS: &[&str] = &[
 ];
 pub const DEFAULT_CHINA_MIRROR: &str = "https://v4.gh-proxy.org";
 const HOSTED_RELAY_URL: &str = "";
-const HOSTED_MARKETPLACES: &[&str] = &[];
-const HOSTED_AUTO_INSTALL: &[&str] = &[];
 const HOSTED_TRUSTED_DOMAINS: &[&str] = &[];
 /// Prefix for CodingPlan provider keys. User-visible: it is the selection id in
 /// the model picker's left column and the account label in its right one, so a
@@ -538,18 +528,6 @@ fn normalize_codingplan_prefix(raw: &str) -> Option<String> {
     is_bare_key.then(|| prefix.to_string())
 }
 
-/// Git URLs of the marketplaces registered on first run, in order.
-pub fn plugin_marketplaces() -> &'static [String] {
-    static URLS: OnceLock<Vec<String>> = OnceLock::new();
-    URLS.get_or_init(|| resolve_list(PLUGIN_MARKETPLACES_ENV, HOSTED_MARKETPLACES))
-}
-
-/// Subset of [`plugin_marketplaces`] whose plugins are force-installed.
-pub fn plugin_auto_install() -> &'static [String] {
-    static URLS: OnceLock<Vec<String>> = OnceLock::new();
-    URLS.get_or_init(|| resolve_list(PLUGIN_AUTO_INSTALL_ENV, HOSTED_AUTO_INSTALL))
-}
-
 // ---------------------------------------------------------------------------
 // Host trust
 // ---------------------------------------------------------------------------
@@ -825,8 +803,6 @@ mod tests {
         assert_eq!(update_download_base(), HOSTED_UPDATE_DOWNLOAD_BASE);
         assert_eq!(desktop_download_url(), HOSTED_DESKTOP_DOWNLOAD_URL);
         assert_eq!(relay_url(), HOSTED_RELAY_URL);
-        assert_eq!(plugin_marketplaces(), HOSTED_MARKETPLACES);
-        assert_eq!(plugin_auto_install(), HOSTED_AUTO_INSTALL);
         assert_eq!(
             codingplan_provider_prefix(),
             HOSTED_CODINGPLAN_PROVIDER_PREFIX

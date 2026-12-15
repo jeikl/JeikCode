@@ -2140,7 +2140,8 @@ fn execute_slash_command_impl(
             renderer.flush();
 
             let force = arg.trim() == "--force" || arg.trim() == "-f";
-            let result = jeikcode_coding::config_sync::apply_all_bundled_assets(&config_dir, force);
+            let result =
+                jeikcode_coding::config_sync::apply_all_bundled_assets_quiet(&config_dir, force);
             match result {
                 Ok(applied_count) => {
                     let _ = jeikcode_coding::config_sync::set_last_seen_version(
@@ -3476,10 +3477,10 @@ fn execute_slash_command_impl(
             // acceptable friction; the upside is we never silently
             // clobber prior conversation.
             let _ = arg;
-            *active_modal = Some(Box::new(
-                crate::modals::OnboardingWizard::new_with_confirm()
-                    .with_initial_language(ctx.config.language),
-            ));
+            let mut wizard = crate::modals::OnboardingWizard::new_with_confirm()
+                .with_initial_language(ctx.config.language.or(Some(crate::i18n::current_locale())));
+            wizard.start_cli_path_check(&ctx.wake_tx);
+            *active_modal = Some(Box::new(wizard));
         }
         "worktree" => {
             handle_worktree(arg, ctx, renderer)?;

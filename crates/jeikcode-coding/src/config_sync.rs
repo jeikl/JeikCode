@@ -1116,7 +1116,9 @@ pub fn scan_jeikcode_config_diffs(jeikcode_home: &Path) -> Vec<ConfigDiffItem> {
 
         if entry.relative_path == "config.toml" {
             let merged = merge_user_config_preserving_models(&existing_content, bundled_content);
-            if merged.trim() != existing_content.trim() {
+            if !toml_semantically_equal(&existing_content, &merged)
+                && merged.trim() != existing_content.trim()
+            {
                 let unified_diff =
                     compute_modified_unified_diff(entry.relative_path, &existing_content, &merged);
                 diffs.push(ConfigDiffItem {
@@ -1288,8 +1290,100 @@ fn is_user_protected_prompt_or_pref(rel: &str) -> bool {
     rel == "preferences/user-wrap.md" || (rel.starts_with("prompts/") && rel.ends_with(".md"))
 }
 
+fn toml_semantically_equal(a: &str, b: &str) -> bool {
+    match (
+        toml::from_str::<toml::Value>(a),
+        toml::from_str::<toml::Value>(b),
+    ) {
+        (Ok(va), Ok(vb)) => va == vb,
+        _ => false,
+    }
+}
+
+fn is_missing_or_empty_file(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    if !path.is_file() {
+        return false;
+    }
+    fs::read_to_string(path)
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn config_has_user_models_or_providers(config_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(config_path) else {
+        return false;
+    };
+    let Ok(toml::Value::Table(tab)) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    let non_empty_entry = |key: &str| match tab.get(key) {
+        Some(toml::Value::Array(arr)) => !arr.is_empty(),
+        Some(toml::Value::Table(t)) => !t.is_empty(),
+        Some(toml::Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    };
+    non_empty_entry("models")
+        || non_empty_entry("providers")
+        || non_empty_entry("provider_accounts")
+        || non_empty_entry("default_model")
+        || non_empty_entry("default_provider")
+}
+
+/// 检查配置目录是否尚未完成资产初始化，或除 `config.toml` 外所有内置/历史资产文件均缺失或内容为空。
+/// 用于首次安装 / 清空资产后的静默初始化，避免误弹升级差异框。
+pub fn is_assets_uninitialized_or_empty(jeikcode_home: &Path) -> bool {
+    if get_last_seen_version(jeikcode_home).is_some() {
+        return false;
+    }
+    if config_has_user_models_or_providers(&jeikcode_home.join("config.toml")) {
+        return false;
+    }
+    for rel in STALE_HOME_FILES {
+        if !is_missing_or_empty_file(&jeikcode_home.join(rel)) {
+            return false;
+        }
+    }
+    for legacy in ["prompts/init.yaml", "prompts/rules.yaml"] {
+        if !is_missing_or_empty_file(&jeikcode_home.join(legacy)) {
+            return false;
+        }
+    }
+    for entry in BUNDLED_ASSETS {
+        if entry.relative_path == "config.toml" {
+            continue;
+        }
+        if !is_missing_or_empty_file(&jeikcode_home.join(entry.relative_path)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 当配置目录尚未初始化或资产文件全为空时，静默写入全量默认资产并记录当前资产版本标记。
+/// 若保留了安装包写入的 `config.toml`（如更新通道、下载镜像或语言），会无损保留这些键。
+pub fn seed_initial_assets_if_empty(jeikcode_home: &Path) -> Result<bool> {
+    if !is_assets_uninitialized_or_empty(jeikcode_home) {
+        return Ok(false);
+    }
+    apply_all_bundled_assets_inner(jeikcode_home, false, true)?;
+    set_last_seen_version(jeikcode_home, &current_assets_marker())?;
+    Ok(true)
+}
+
+/// 非交互式直接写入/更新全量内置资产（静默模式，供 TUI `/setup` 与服务端启动使用）
+pub fn apply_all_bundled_assets_quiet(jeikcode_home: &Path, force: bool) -> Result<usize> {
+    apply_all_bundled_assets_inner(jeikcode_home, force, true)
+}
+
 /// 非交互式直接写入/更新全量内置资产（供 `jeikcode setup --defaults` / `jeikcode setup -y` 及自动化脚本使用）
 pub fn apply_all_bundled_assets(jeikcode_home: &Path, force: bool) -> Result<usize> {
+    apply_all_bundled_assets_inner(jeikcode_home, force, false)
+}
+
+fn apply_all_bundled_assets_inner(jeikcode_home: &Path, force: bool, quiet: bool) -> Result<usize> {
     remove_stale_home_files(jeikcode_home);
     let mut applied_count = 0;
 
@@ -1298,42 +1392,63 @@ pub fn apply_all_bundled_assets(jeikcode_home: &Path, force: bool) -> Result<usi
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let missing_or_empty = is_missing_or_empty_file(&target);
 
-        if !target.exists() {
-            fs::write(&target, entry.content)?;
-            println!("  ✔ [新增] {}", entry.relative_path);
-            applied_count += 1;
-        } else if entry.relative_path == "config.toml" {
-            let existing_content = fs::read_to_string(&target).unwrap_or_default();
-            let merged = merge_user_config_preserving_models(&existing_content, entry.content);
-            if merged.trim() != existing_content.trim() || force {
-                fs::write(&target, &merged)?;
-                println!(
-                    "  ✔ [更新] {} (已保留用户模型/账号配置)",
-                    entry.relative_path
-                );
+        if entry.relative_path == "config.toml" {
+            if missing_or_empty {
+                fs::write(&target, entry.content)?;
+                if !quiet {
+                    println!("  ✔ [新增] {}", entry.relative_path);
+                }
                 applied_count += 1;
+            } else {
+                let existing_content = fs::read_to_string(&target).unwrap_or_default();
+                let merged = merge_user_config_preserving_models(&existing_content, entry.content);
+                if (!toml_semantically_equal(&existing_content, &merged)
+                    && merged.trim() != existing_content.trim())
+                    || force
+                {
+                    fs::write(&target, &merged)?;
+                    if !quiet {
+                        println!(
+                            "  ✔ [更新] {} (已保留用户模型/账号配置)",
+                            entry.relative_path
+                        );
+                    }
+                    applied_count += 1;
+                }
             }
+        } else if missing_or_empty {
+            fs::write(&target, entry.content)?;
+            if !quiet {
+                println!("  ✔ [新增] {}", entry.relative_path);
+            }
+            applied_count += 1;
         } else if is_user_custom_mcp_or_skill(entry.relative_path)
             || entry.relative_path == "prompts/order.json"
             || (!force && is_user_protected_prompt_or_pref(entry.relative_path))
         {
-            // 已有 mcp.json、skills、prompts/order.json 永不覆盖；非 force 下保护已存在或刚迁移的提示词与 user-wrap
+            // 已有非空 mcp.json、skills、prompts/order.json 永不覆盖；非 force 下保护已存在非空的提示词与 user-wrap
             continue;
         } else if force {
             fs::write(&target, entry.content)?;
-            println!("  ✔ [覆盖] {}", entry.relative_path);
+            if !quiet {
+                println!("  ✔ [覆盖] {}", entry.relative_path);
+            }
             applied_count += 1;
         } else {
             let existing_content = fs::read_to_string(&target).unwrap_or_default();
             if existing_content.trim() != entry.content.trim() {
                 fs::write(&target, entry.content)?;
-                println!("  ✔ [同步] {}", entry.relative_path);
+                if !quiet {
+                    println!("  ✔ [同步] {}", entry.relative_path);
+                }
                 applied_count += 1;
             }
         }
     }
 
+    crate::custom_prompts::invalidate_prompts_cache_for(jeikcode_home);
     Ok(applied_count)
 }
 
@@ -1701,5 +1816,104 @@ search_secs = 60
         assert_eq!(fp.len(), 16);
         assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(marker, current_assets_marker());
+    }
+
+    #[test]
+    fn seed_initial_assets_if_empty_silently_populates_empty_dir_and_preserves_install_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        // 模拟安装脚本已写入更新频道与镜像，尚无任何资产文件且存在一个 0 字节提示词占位文件
+        fs::write(
+            home.join("config.toml"),
+            "[update]\nchannel = \"beta\"\ndownload_mirror = \"https://v4.gh-proxy.org\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join("prompts")).unwrap();
+        fs::write(home.join("prompts/System Rules.md"), "   \n").unwrap();
+        fs::create_dir_all(home.join("teaches")).unwrap();
+        fs::write(home.join("teaches/00_overview_index.md"), "").unwrap();
+
+        assert!(is_assets_uninitialized_or_empty(home));
+        assert!(seed_initial_assets_if_empty(home).unwrap());
+
+        // `.last_seen_version` 已写入当前资产指纹，且除镜像外全量资产无差异
+        assert_eq!(
+            get_last_seen_version(home).as_deref(),
+            Some(current_assets_marker().as_str())
+        );
+        let merged_cfg: toml::Value =
+            toml::from_str(&fs::read_to_string(home.join("config.toml")).unwrap()).unwrap();
+        assert_eq!(
+            merged_cfg["update"]["download_mirror"].as_str(),
+            Some("https://v4.gh-proxy.org")
+        );
+        assert!(merged_cfg.get("language").is_none());
+
+        let sys_rules = fs::read_to_string(home.join("prompts/System Rules.md")).unwrap();
+        assert!(!sys_rules.trim().is_empty());
+        let teach_idx = fs::read_to_string(home.join("teaches/00_overview_index.md")).unwrap();
+        assert!(!teach_idx.trim().is_empty());
+        assert!(scan_jeikcode_config_diffs(home).is_empty());
+
+        // 幂等：再次检查不再视为未初始化
+        assert!(!is_assets_uninitialized_or_empty(home));
+        assert!(!seed_initial_assets_if_empty(home).unwrap());
+    }
+
+    #[test]
+    fn seed_initial_assets_if_empty_never_clobbers_existing_user_assets_or_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::create_dir_all(home.join("prompts")).unwrap();
+        fs::write(home.join("prompts/System Rules.md"), "custom prompt rules").unwrap();
+
+        assert!(!is_assets_uninitialized_or_empty(home));
+        assert!(!seed_initial_assets_if_empty(home).unwrap());
+        assert_eq!(
+            fs::read_to_string(home.join("prompts/System Rules.md")).unwrap(),
+            "custom prompt rules"
+        );
+
+        let dir_with_models = tempfile::tempdir().unwrap();
+        fs::write(
+            dir_with_models.path().join("config.toml"),
+            "default_model = \"gpt-5\"\n",
+        )
+        .unwrap();
+        assert!(!is_assets_uninitialized_or_empty(dir_with_models.path()));
+    }
+
+    #[test]
+    fn apply_all_bundled_assets_quiet_fills_zero_byte_files_while_protecting_custom_nonempty_files()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::create_dir_all(home.join("prompts")).unwrap();
+        fs::create_dir_all(home.join("preferences")).unwrap();
+        // 空文件应被默认填充，非空自定义文件则保留
+        fs::write(home.join("mcp.json"), "").unwrap();
+        fs::write(home.join("prompts/order.json"), "{}").unwrap();
+        fs::write(home.join("prompts/System Rules.md"), "   ").unwrap();
+        fs::write(home.join("preferences/user-wrap.md"), "CUSTOM: {{input}}").unwrap();
+
+        let count = apply_all_bundled_assets_quiet(home, false).unwrap();
+        assert!(count > 0);
+        assert!(!fs::read_to_string(home.join("mcp.json"))
+            .unwrap()
+            .trim()
+            .is_empty());
+        assert!(!fs::read_to_string(home.join("prompts/System Rules.md"))
+            .unwrap()
+            .trim()
+            .is_empty());
+        assert_eq!(
+            fs::read_to_string(home.join("prompts/order.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("preferences/user-wrap.md")).unwrap(),
+            "CUSTOM: {{input}}"
+        );
     }
 }

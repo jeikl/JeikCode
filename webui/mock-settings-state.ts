@@ -1152,6 +1152,7 @@ export class MockSettingsStore {
   getUpgradeDiffs() {
     return {
       should_prompt: false,
+      bootstrapped: false,
       current_version: 'v7.5.6-beta.7',
       last_seen_version: 'v7.5.6-beta.6',
       diffs: [

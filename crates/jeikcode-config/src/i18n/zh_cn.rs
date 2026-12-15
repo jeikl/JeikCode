@@ -781,8 +781,6 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("正在更新 marketplace `{name}`…").into(),
         Msg::PluginMarketplaceListFailed { error } =>
             format!("列出 marketplace 失败：{error}").into(),
-        Msg::PluginAutoUpdateSkipped { detail } =>
-            format!("插件市场同步已跳过（不影响对话）：{detail}").into(),
         Msg::OfflineModeActive =>
             "离线模式：已停用联网工具、遥测与自动更新。".into(),
         Msg::PluginHooksUntrusted { count, names } => format!(
@@ -849,8 +847,6 @@ Msg::PluginActionBackDesc => "返回已安装插件列表".into(),
             format!("列出插件失败：{error}").into(),
         Msg::PluginReloadDone { skills, warnings } =>
             format!("插件已重新加载：{skills} 个 skill，{warnings} 个警告").into(),
-        Msg::PluginGitNotFound =>
-            "💡 当前环境未安装 git 或 git 不在 PATH 中，插件市场自动安装和自动更新已禁用。请安装 git（macOS 可执行 `xcode-select --install`，Ubuntu 可执行 `sudo apt install git`）后重启 JeikCode。".into(),
         Msg::PluginMarketplaceAdded { name, commit, count, plugins } =>
             format!(
                 "✓ 已添加 marketplace `{name}`（commit {commit}，共 {count} 个插件）\n  \

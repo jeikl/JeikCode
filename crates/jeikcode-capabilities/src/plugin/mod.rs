@@ -3,7 +3,6 @@
 
 // Public API surface (per spec §10): the high-level entry points used by
 // the TUI dispatcher and downstream registries.
-pub mod bootstrap;
 pub mod hook_trust;
 pub mod installer;
 pub mod loader;
@@ -50,8 +49,4 @@ pub enum PluginJobEvent {
         op: String,
         msg: String,
     },
-    /// Git is not installed or not on PATH. This is a pre-check failure,
-    /// not an operational error — the renderer should show a friendly hint
-    /// (not an error) to guide the user to install git.
-    GitNotFound,
 }

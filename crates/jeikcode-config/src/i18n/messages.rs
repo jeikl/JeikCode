@@ -873,12 +873,6 @@ pub enum Msg<'a> {
     PluginMarketplaceListFailed {
         error: &'a str,
     },
-    /// Calm one-line advisory (yellow) for a NON-FATAL startup marketplace
-    /// auto-update failure. `detail` is the first line of the underlying error.
-    /// Replaces the red multi-line git-stderr dump that reads like a crash.
-    PluginAutoUpdateSkipped {
-        detail: &'a str,
-    },
     /// Calm one-line advisory shown once at startup when offline mode is active.
     /// Informs the user that web tools, telemetry, and auto-update are disabled.
     OfflineModeActive,
@@ -969,12 +963,8 @@ pub enum Msg<'a> {
         skills: usize,
         warnings: usize,
     },
-    /// Git not found on the system — marketplace auto-install and auto-update
-    /// are disabled. Shown as a friendly hint (not an error) at startup.
-    PluginGitNotFound,
     /// Marketplace `add` completion toast. Emitted by `handle_plugin_job_event`
-    /// for both manual `/plugin marketplace add` and the detached
-    /// startup-bootstrap auto-install. `count` is the number of plugins the
+    /// for manual `/plugin marketplace add`. `count` is the number of plugins the
     /// marketplace exposes after cloning.
     PluginMarketplaceAdded {
         name: &'a str,

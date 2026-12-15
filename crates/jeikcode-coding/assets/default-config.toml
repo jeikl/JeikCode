@@ -2,11 +2,10 @@
 # Model / provider / account tables are empty here — fill them via /provider
 # or keep your own [models] / [provider_accounts] on upgrade merge.
 
-# Global UI language. Fresh installs default to English. The first-run
-# language choice (TUI wizard, desktop wizard, or the WebUI switch) writes
-# "en" or "zh-CN" here and drives TUI, WebUI, desktop, tool text, and
-# --host startup prompts. Absent field = English.
-language = "en"
+# Global UI language. Fresh installs follow OS / browser locale until
+# the onboarding wizard or settings writes "en" or "zh-CN" here, which then
+# drives TUI, WebUI, desktop, tool text, and --host startup prompts.
+# language = "en"
 auto_update = false
 auto_commit = false
 keep_interrupted_context = true
@@ -89,10 +88,6 @@ auto_copy_code_blocks = false
 ai_session_naming = true
 terminal_status_glyph = true
 truncate_resumed_history = true
-
-[plugin]
-auto_install_default_skills = true
-auto_update_marketplaces = true
 
 [web_search]
 provider = "exa"

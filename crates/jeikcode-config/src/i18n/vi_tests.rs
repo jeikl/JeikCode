@@ -491,7 +491,6 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
         Msg::PluginMarketplaceRemoveFailed { error: "THAM_SO" },
         Msg::PluginMarketplaceUpdating { name: "THAM_SO" },
         Msg::PluginMarketplaceListFailed { error: "THAM_SO" },
-        Msg::PluginAutoUpdateSkipped { detail: "THAM_SO" },
         Msg::OfflineModeActive,
         Msg::PluginHooksUntrusted {
             count: 37,
@@ -560,7 +559,6 @@ fn vietnamese_dictionary_preserves_interpolation_contract() {
             skills: 37,
             warnings: 37,
         },
-        Msg::PluginGitNotFound,
         Msg::PluginMarketplaceAdded {
             name: "THAM_SO",
             commit: "THAM_SO",

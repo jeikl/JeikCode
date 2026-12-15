@@ -21,6 +21,20 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.6.0-beta.2 (2026-12-15)
+
+- **[Onboarding, Asset Sync & TUI Experience] Silent Empty-Asset Initialization, Unified Onboarding Flow & Legacy Startup Cleanup**:
+  - **Silent First-Run & Empty-Asset Initialization**: Automatically populate default configuration and prompt assets without triggering an upgrade diff modal when asset files are missing or empty, while preserving installer-written mirror and update settings (`~/.jeikcode/config.toml`) and keeping TUI and WebUI asset sync aligned.
+  - **Coordinated WebUI Onboarding & Diff Review**: Enabled the first-run setup wizard for both browser WebUI and the desktop app when no models are configured, automatically surfacing onboarding after empty-asset initialization, and chaining onboarding after real upgrade diff reviews without modal overlap.
+  - **Single-Render TUI Wizard & Standalone CLI Setup**: Eliminated triplicate onboarding wizard redraws on Windows terminals, removed the obsolete startup `git` plugin-marketplace check and warning, pre-highlighted the detected UI language in onboarding, started CLI `PATH` detection earlier with a wider verification window, and extended the standalone binary version-probe timeout to avoid antivirus scan false failures.
+
+---
+
+- **[初次引导、资产同步与终端体验] 空资产静默初始化、跨端引导协同及历史遗留清理**：
+  - **空资产静默初始化与跨端同步对齐**：首次安装或资产文件全缺失/为空时自动静默写入全量默认配置与提示词（无损保留安装脚本写入的镜像源与更新设置），不再误弹升级差异弹窗，并对齐 TUI 与 WebUI 的覆盖与缓存同步行为。
+  - **WebUI 向导与升级差异弹窗协同**：为浏览器 WebUI 与桌面端统一开启无模型首次引导向导；在空资产完成初始化后自动清理过期状态并弹出向导，在真实升级完成或跳过差异确认后自动衔接向导，避免弹窗叠加遮挡。
+  - **终端向导单次清晰绘制与单文件 CLI 自安装优化**：修复 Windows 终端下首次向导连续弹出三次的重绘问题，移除过时的启动期 `git` 插件市场自动检查与提示，使引导语言页默认高亮当前已识别语言，提前触发后台 `PATH` 检测并放宽单文件二进制自安装版本校验超时，避免安全软件首次扫描导致的安装失败。
+
 ## v7.6.0-beta.1 (2026-12-15)
 
 - **[Updater, Mirrors & Installers] Download Source Switcher, Auto-Persisted China Mirrors & Stop Control**:

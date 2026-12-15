@@ -792,8 +792,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("updating marketplace `{name}`…").into(),
         Msg::PluginMarketplaceListFailed { error } =>
             format!("list marketplaces: {error}").into(),
-        Msg::PluginAutoUpdateSkipped { detail } =>
-            format!("Marketplace sync skipped (chat unaffected): {detail}").into(),
         Msg::OfflineModeActive =>
             "Offline mode: web tools, telemetry, and auto-update are disabled.".into(),
         Msg::PluginHooksUntrusted { count, names } => format!(
@@ -860,8 +858,6 @@ Msg::PluginMgrInstallingLabel => "Installing…".into(),
             format!("list plugins: {error}").into(),
         Msg::PluginReloadDone { skills, warnings } =>
             format!("Plugins reloaded: {skills} skill(s), {warnings} warning(s)").into(),
-        Msg::PluginGitNotFound =>
-            "💡 git is not installed or not on PATH. Plugin marketplace auto-install and auto-update are disabled. Install git (e.g. `xcode-select --install` on macOS, `sudo apt install git` on Ubuntu) and restart JeikCode.".into(),
         Msg::PluginMarketplaceAdded { name, commit, count, plugins } =>
             format!(
                 "✓ marketplace `{name}` added at {commit} ({count} plugins)\n  \

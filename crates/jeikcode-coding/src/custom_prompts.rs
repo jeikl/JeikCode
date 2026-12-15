@@ -1034,6 +1034,15 @@ fn load_prompts_dir_cached(prompts_dir: &Path, is_global: bool) -> LoadedPrompts
     loaded
 }
 
+/// 主动失效指定配置根目录（如 `~/.jeikcode`）下全局提示词目录的内存缓存。
+pub fn invalidate_prompts_cache_for(jeikcode_home: &Path) {
+    let prompts_dir = jeikcode_home.join("prompts");
+    dir_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&prompts_dir);
+}
+
 fn embedded_default_prompts_dir() -> LoadedPromptsDir {
     let mut contents = HashMap::new();
     contents.insert(
