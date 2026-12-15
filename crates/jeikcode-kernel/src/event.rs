@@ -1,4 +1,5 @@
 use crate::message::{ImageContent, MessageMeta, SessionSnapshot};
+use crate::task_coordinator::SystemEventMeta;
 use crate::tool::{ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 
@@ -126,16 +127,22 @@ pub enum AgentCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_system_event: Option<SystemEventMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         display_text: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_steer: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_root_message_id: Option<String>,
     },
-    /// Host-injected synthetic prompt (e.g. an automated goal-mode continuation).
-    /// Same execution path as `SendMessage` (user_prompt_submit hook, task-boundary
-    /// compaction, mid-turn FIFO queueing), but the conversation message is pushed
-    /// via `Message::synthetic_turn`: still synthetic for `sacred_floor` / display
-    /// hiding, and it also opens a compaction turn boundary so multi-round `/goal`
-    /// sessions stay drainable.
+    /// Host-injected synthetic prompt (e.g. an automated goal-mode continuation
+    /// or visible background system event wakeup).
     SendSyntheticMessage {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_event: Option<SystemEventMeta>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_root_message_id: Option<String>,
     },
     /// Answer a pending AgentEvent::Request, correlated by id.
     Respond {
@@ -390,6 +397,16 @@ pub enum AgentEvent {
     /// 统一结构化系统通知：同 `event_id` 按 `revision` 原地升级并在终态收敛，
     /// 携带 `anchor_message_id` 保证实时流式与账本重放落位一致。
     SystemNotice(SystemNotice),
+    /// 可见后台系统事件实时直播帧（与入栈的 `Message` 共用内核铸造的唯一 `message_id` 与时间戳）。
+    VisibleSystemEvent {
+        message_id: String,
+        text: String,
+        system_event: SystemEventMeta,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_root_message_id: Option<String>,
+        #[serde(default)]
+        created_at_ms: u64,
+    },
     /// A 429 rate-limit PAUSE (host decided the reset is too far to auto-wait).
     /// A driver renders this as a non-error pause line with the reset time, NOT
     /// as a red error. `secs_until_reset`/`reset_at_display` may be empty when the
@@ -483,10 +500,55 @@ mod tests {
     fn send_synthetic_message_serde_roundtrip() {
         let cmd = AgentCommand::SendSyntheticMessage {
             text: "continue".into(),
+            system_event: None,
+            turn_root_message_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         let back: AgentCommand = serde_json::from_str(&json).unwrap();
-        assert!(matches!(back, AgentCommand::SendSyntheticMessage { text } if text == "continue"));
+        assert!(
+            matches!(back, AgentCommand::SendSyntheticMessage { text, system_event: None, .. } if text == "continue")
+        );
+    }
+
+    #[test]
+    fn visible_system_event_serde_roundtrip() {
+        use crate::task_coordinator::{SystemEventKind, SystemEventTaskRef};
+        use crate::tool::TaskKind;
+
+        let meta = SystemEventMeta {
+            kind: SystemEventKind::TaskCompleted,
+            tasks: vec![SystemEventTaskRef {
+                task_id: "job_rt".into(),
+                kind: TaskKind::PromotedForeground,
+                command: "cargo test".into(),
+                exit_code: Some(0),
+                duration_secs: 42,
+                log_path: Some("/tmp/job_rt.log".into()),
+                error_snippet: None,
+                progress_summary: None,
+            }],
+        };
+        let ev = AgentEvent::VisibleSystemEvent {
+            message_id: "m-ev-1".into(),
+            text: "<system-event>done</system-event>".into(),
+            system_event: meta.clone(),
+            turn_root_message_id: Some("m-root-1".into()),
+            created_at_ms: 1_700_000_000_123,
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        let decoded: AgentEvent = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            decoded,
+            AgentEvent::VisibleSystemEvent {
+                message_id,
+                system_event,
+                turn_root_message_id,
+                created_at_ms: 1_700_000_000_123,
+                ..
+            } if message_id == "m-ev-1"
+                && system_event == meta
+                && turn_root_message_id.as_deref() == Some("m-root-1")
+        ));
     }
 
     #[test]

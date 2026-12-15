@@ -2,6 +2,7 @@
 //! sampling, and exit classification.
 
 use crate::tools::bash_log::sanitize_session_component;
+use jeikcode_kernel::task_coordinator::{CancelScope, TaskCoordinator};
 use jeikcode_kernel::tool::{ProgressSink, TaskExitReason, TaskKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -134,6 +135,8 @@ pub fn now_unix_ms() -> u64 {
 pub struct BashRuntimeState {
     registry: Mutex<Vec<Arc<LiveBash>>>,
     session_id: RwLock<Option<String>>,
+    /// 可选关联的会话级并发调度器（由 CodingParts 绑定；隔离子 Agent 禁止绑定）。
+    coordinator: RwLock<Option<Arc<TaskCoordinator>>>,
     /// 子 Agent 受限隔离标记：结构上禁止写入 `session_state_index` 或升入父级后台托管。
     child_isolated: bool,
 }
@@ -198,7 +201,26 @@ impl BashRuntimeState {
         Self {
             registry: Mutex::new(Vec::new()),
             session_id: RwLock::new(None),
+            coordinator: RwLock::new(None),
             child_isolated: true,
+        }
+    }
+
+    pub fn attach_coordinator(&self, coord: Arc<TaskCoordinator>) {
+        if self.child_isolated {
+            return;
+        }
+        *self.coordinator.write().unwrap_or_else(|e| e.into_inner()) = Some(coord);
+    }
+
+    pub fn coordinator(&self) -> Option<Arc<TaskCoordinator>> {
+        if self.child_isolated {
+            None
+        } else {
+            self.coordinator
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
     }
 
@@ -341,8 +363,12 @@ impl BashRuntimeState {
         }
     }
 
-    /// 取消属于当前 Turn 承诺的前台命令与 20s 升级的前台托管任务，保留 `DetachedService`。
-    pub fn cancel_foreground_live_bash(&self) -> usize {
+    /// 按作用域取消当前运行时下的活跃任务并同步联动 `TaskCoordinator`；
+    /// `TurnForegroundOnly` 仅终止前台及 20s 升级的前台托管任务，严格豁免 `DetachedService`。
+    pub fn cancel_tasks(&self, scope: CancelScope) -> usize {
+        if let Some(coord) = self.coordinator() {
+            coord.cancel_tasks(scope.clone());
+        }
         let current_sid = self.session_id();
         let snapshot = self
             .registry
@@ -351,28 +377,45 @@ impl BashRuntimeState {
             .clone();
         let mut cancelled = 0;
         for entry in &snapshot {
-            if matches!(
-                entry.current_phase(),
-                LiveTaskPhase::Background(TaskKind::DetachedService) | LiveTaskPhase::DrainingExit
-            ) {
+            let phase = entry.current_phase();
+            if matches!(phase, LiveTaskPhase::DrainingExit) {
                 continue;
             }
-            if let Some(ref sid) = current_sid {
-                if !sid.is_empty() && &entry.session_id != sid {
-                    continue;
+            let matches_scope = match &scope {
+                CancelScope::TurnForegroundOnly => {
+                    if matches!(phase, LiveTaskPhase::Background(TaskKind::DetachedService)) {
+                        false
+                    } else if let Some(ref sid) = current_sid {
+                        sid.is_empty() || &entry.session_id == sid
+                    } else {
+                        true
+                    }
                 }
+                CancelScope::AllSessionTasks => {
+                    if let Some(ref sid) = current_sid {
+                        sid.is_empty() || &entry.session_id == sid
+                    } else {
+                        true
+                    }
+                }
+                CancelScope::SingleTask(target_id) => entry.task_id == *target_id,
+            };
+            if matches_scope {
+                entry.user_stopped.store(true, Ordering::SeqCst);
+                entry.kill.cancel();
+                cancelled += 1;
             }
-            entry.user_stopped.store(true, Ordering::SeqCst);
-            entry.kill.cancel();
-            cancelled += 1;
         }
         cancelled
     }
 
-    /// 定向取消指定会话的前台及前台托管任务，豁免 `DetachedService`。
-    pub fn cancel_foreground_live_bash_for_session(&self, target_sid: &str) -> usize {
+    /// 定向按作用域取消指定会话的活跃任务。
+    pub fn cancel_tasks_for_session(&self, target_sid: &str, scope: CancelScope) -> usize {
         if target_sid.trim().is_empty() {
             return 0;
+        }
+        if let Some(coord) = self.coordinator() {
+            coord.cancel_tasks(scope.clone());
         }
         let snapshot = self
             .registry
@@ -381,11 +424,21 @@ impl BashRuntimeState {
             .clone();
         let mut cancelled = 0;
         for entry in &snapshot {
-            if !matches!(
-                entry.current_phase(),
-                LiveTaskPhase::Background(TaskKind::DetachedService) | LiveTaskPhase::DrainingExit
-            ) && entry.session_id == target_sid
-            {
+            if entry.session_id != target_sid {
+                continue;
+            }
+            let phase = entry.current_phase();
+            if matches!(phase, LiveTaskPhase::DrainingExit) {
+                continue;
+            }
+            let matches_scope = match &scope {
+                CancelScope::TurnForegroundOnly => {
+                    !matches!(phase, LiveTaskPhase::Background(TaskKind::DetachedService))
+                }
+                CancelScope::AllSessionTasks => true,
+                CancelScope::SingleTask(target_id) => entry.task_id == *target_id,
+            };
+            if matches_scope {
                 entry.user_stopped.store(true, Ordering::SeqCst);
                 entry.kill.cancel();
                 cancelled += 1;
@@ -395,23 +448,14 @@ impl BashRuntimeState {
     }
 
     pub fn cancel_all_live_bash(&self) -> usize {
-        let snapshot = self
-            .registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for entry in &snapshot {
-            entry.user_stopped.store(true, Ordering::SeqCst);
-            entry.kill.cancel();
-        }
-        snapshot.len()
+        self.cancel_tasks(CancelScope::AllSessionTasks)
     }
 }
 
-/// 按 `session_id` 路由取消前台及 `PromotedForeground` 任务（Phase 2 将统一迁移至 `TaskCoordinator::cancel_tasks`）。
-pub fn cancel_foreground_live_bash_for_session(session_id: &str) -> usize {
+/// 按 `session_id` 与作用域路由取消关联会话的活跃命令（通过强类型 `CancelScope` 收口全库停机路径）。
+pub fn cancel_tasks_for_session(session_id: &str, scope: CancelScope) -> usize {
     with_bound_session_state(session_id, |state| {
-        state.cancel_foreground_live_bash_for_session(session_id)
+        state.cancel_tasks_for_session(session_id, scope)
     })
     .unwrap_or(0)
 }
@@ -793,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_foreground_live_bash_exempts_detached_but_kills_fg_and_promoted() {
+    fn cancel_tasks_turn_foreground_exempts_detached_but_kills_fg_and_promoted() {
         let state = BashRuntimeState::new();
         let fg = make_task(2001, "job_fg", "sleep 5", "s1", None);
         let prom = make_task(
@@ -815,7 +859,7 @@ mod tests {
         state.register_live_bash(Arc::clone(&prom));
         state.register_live_bash(Arc::clone(&bg));
 
-        assert_eq!(state.cancel_foreground_live_bash(), 2);
+        assert_eq!(state.cancel_tasks(CancelScope::TurnForegroundOnly), 2);
         assert!(fg.kill.is_cancelled());
         assert!(prom.kill.is_cancelled());
         assert!(!bg.kill.is_cancelled());
@@ -849,7 +893,7 @@ mod tests {
         a.register_live_bash(Arc::clone(&a_fg));
         b.register_live_bash(Arc::clone(&b_fg));
 
-        assert_eq!(a.cancel_foreground_live_bash(), 1);
+        assert_eq!(a.cancel_tasks(CancelScope::TurnForegroundOnly), 1);
         assert!(a_fg.kill.is_cancelled());
         assert!(!b_fg.kill.is_cancelled());
     }
@@ -868,12 +912,15 @@ mod tests {
         owner.register_live_bash(Arc::clone(&fg));
 
         assert_eq!(
-            cancel_foreground_live_bash_for_session("regression-unrelated-session"),
+            cancel_tasks_for_session(
+                "regression-unrelated-session",
+                CancelScope::TurnForegroundOnly
+            ),
             0
         );
         assert!(!fg.kill.is_cancelled());
         assert_eq!(
-            cancel_foreground_live_bash_for_session("regression-routed-session"),
+            cancel_tasks_for_session("regression-routed-session", CancelScope::TurnForegroundOnly),
             1
         );
         assert!(fg.kill.is_cancelled());

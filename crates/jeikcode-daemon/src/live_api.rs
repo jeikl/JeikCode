@@ -3984,7 +3984,10 @@ pub(crate) async fn live_stop(
     };
     if let Some(ref sid) = session_id {
         jeikcode_capabilities::tools::task::cancel_subagents_for_session(sid);
-        jeikcode_capabilities::tools::bash_runtime::cancel_foreground_live_bash_for_session(sid);
+        jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
+            sid,
+            jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
+        );
     }
     Json(serde_json::json!({ "accepted": accepted }))
 }

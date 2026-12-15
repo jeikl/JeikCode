@@ -724,7 +724,25 @@ impl Tool for BashTool {
                 .as_ref()
                 .map(|w| w.path_display())
                 .unwrap_or_else(|| format!("jeikcode-back-{session_id}-{pid_num}.log"));
+            let coord_opt = runtime.coordinator();
+            let _gate = coord_opt.as_ref().map(|c| c.enter_promotion_gate());
             live.promote_to_background(TaskKind::DetachedService, &bg_log_path_display);
+            if let Some(ref coord) = coord_opt {
+                coord.register_task(jeikcode_kernel::task_coordinator::TrackedTaskEntry {
+                    task_id: task_id.clone(),
+                    kind: TaskKind::DetachedService,
+                    state: jeikcode_kernel::task_coordinator::LiveState::Running,
+                    command: effective_command.clone(),
+                    pid: pid_num,
+                    log_path: Some(bg_log_path_display.clone()),
+                    hard_limit_secs: 0,
+                    started_at_ms,
+                    started_at: started,
+                    warning_sent: false,
+                    kill: live.kill.clone(),
+                });
+            }
+            drop(_gate);
 
             let workloads = collect_workloads(child_pid, startup_observation_cancelled).await;
             let pid_info = match child_pid {
@@ -1094,7 +1112,25 @@ impl Tool for BashTool {
                     .as_ref()
                     .map(|w| w.path_display())
                     .unwrap_or_else(|| format!("jeikcode-back-{session_id}-{pid_num}.log"));
+                let coord_opt = runtime.coordinator();
+                let _gate = coord_opt.as_ref().map(|c| c.enter_promotion_gate());
                 live.promote_to_background(TaskKind::PromotedForeground, &bg_log_path_display);
+                if let Some(ref coord) = coord_opt {
+                    coord.register_task(jeikcode_kernel::task_coordinator::TrackedTaskEntry {
+                        task_id: task_id.clone(),
+                        kind: TaskKind::PromotedForeground,
+                        state: jeikcode_kernel::task_coordinator::LiveState::Running,
+                        command: effective_command.clone(),
+                        pid: pid_num,
+                        log_path: Some(bg_log_path_display.clone()),
+                        hard_limit_secs: max_timeout,
+                        started_at_ms,
+                        started_at: started,
+                        warning_sent: false,
+                        kill: live.kill.clone(),
+                    });
+                }
+                drop(_gate);
 
                 let workloads = collect_workloads(child_pid, false).await;
                 let pid_info = match child_pid {
@@ -1417,6 +1453,13 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
             }
         };
 
+        let task_kind = bg_live
+            .background_kind()
+            .unwrap_or(TaskKind::PromotedForeground);
+        let coord_opt = bg_runtime.coordinator();
+        let claimed_coord = coord_opt
+            .as_ref()
+            .is_some_and(|c| c.claim_task_exit(&bg_live.task_id));
         bg_live.mark_draining_exit();
         let mut pipe_ctx = PipeDrainCtx {
             stdout: &mut bg_stdout,
@@ -1439,16 +1482,142 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
             bg_live.user_stopped.load(Ordering::SeqCst),
             bg_live.timed_out.load(Ordering::SeqCst),
         );
+        let duration_secs = bg_live.started_at.elapsed().as_secs();
         if let Some(ref mut writer) = bg_writer {
-            let stamp = format_termination_stamp(
-                &reason,
-                bg_live.started_at.elapsed().as_secs(),
-                writer.total_lines_emitted(),
-            );
+            let stamp =
+                format_termination_stamp(&reason, duration_secs, writer.total_lines_emitted());
             let _ = writer.stamp_termination(&stamp).await;
         }
+        let log_path = bg_live.log_path();
+        let (_, _, tail_lines) = bg_live.delta_tail_since_last_report(8);
         bg_runtime.unregister_live_bash(bg_pid);
+
+        if claimed_coord {
+            if let Some(ref coord) = coord_opt {
+                let event = build_terminal_interrupt_event(
+                    &bg_live.task_id,
+                    task_kind,
+                    &bg_live.command,
+                    &reason,
+                    duration_secs,
+                    log_path,
+                    &tail_lines,
+                );
+                coord.push_interrupt_blocking_gate(event).await;
+            }
+        }
     });
+}
+
+/// 将 `TaskExitReason` 与排空后的尾部日志构造为标准 `InterruptEvent`，供所有后台任务退出收口共用。
+fn build_terminal_interrupt_event(
+    task_id: &str,
+    kind: TaskKind,
+    command: &str,
+    reason: &TaskExitReason,
+    duration_secs: u64,
+    log_path: Option<String>,
+    tail_lines: &[String],
+) -> jeikcode_kernel::task_coordinator::InterruptEvent {
+    use jeikcode_kernel::task_coordinator::{
+        format_duration_compact, InterruptEvent, SystemEventKind,
+    };
+
+    let tail_joined = tail_lines.join("\n");
+    let log_display = log_path.as_deref().unwrap_or("-");
+    let dur_display = format_duration_compact(duration_secs);
+    let (event_kind, exit_code, error_snippet, summary_text) = match reason {
+        TaskExitReason::NormalExit { code } => (
+            SystemEventKind::TaskCompleted,
+            Some(*code),
+            None,
+            format!(
+                "- Task [{task_id}] `{command}`: Completed (Exit Code {code}, duration {dur_display})\n  - Log Path: {log_display}"
+            ),
+        ),
+        TaskExitReason::CommandErrorExit { code } => {
+            let empty_note = if *code == 1 && tail_joined.trim().is_empty() {
+                "\n  - (Note: Exit Code 1 with empty output tail; verify whether terminated externally if unexpected.)"
+            } else {
+                ""
+            };
+            let snippet = (!tail_joined.trim().is_empty()).then(|| tail_joined.clone());
+            let tail_block = if tail_joined.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n  - Recent Output:\n{tail_joined}")
+            };
+            (
+                SystemEventKind::TaskFailed,
+                Some(*code),
+                snippet,
+                format!(
+                    "- Task [{task_id}] `{command}`: Failed (Exit Code {code}, duration {dur_display})\n  - Log Path: {log_display}{tail_block}{empty_note}"
+                ),
+            )
+        }
+        TaskExitReason::InternalUserStop => {
+            let tail_block = if tail_joined.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n  - Last Output Before Stop:\n{tail_joined}")
+            };
+            (
+                SystemEventKind::UserTerminated,
+                None,
+                None,
+                format!(
+                    "- Task [{task_id}] `{command}`: Manually Terminated by User (duration {dur_display})\n  - Log Path: {log_display}{tail_block}"
+                ),
+            )
+        }
+        TaskExitReason::HardTimeout => {
+            let snippet = (!tail_joined.trim().is_empty()).then(|| tail_joined.clone());
+            (
+                SystemEventKind::HardTimeout,
+                None,
+                snippet,
+                format!(
+                    "- Task [{task_id}] `{command}`: Killed at Hard Timeout (duration {dur_display})\n  - Log Path: {log_display}"
+                ),
+            )
+        }
+        TaskExitReason::ExternalKillOrSignal { signal, code } => {
+            let sig_str = match (signal, code) {
+                (Some(s), _) => format!("Signal {s}"),
+                (None, Some(c)) => format!("Exit Code 0x{:08X}", *c as u32),
+                _ => "External Termination".to_string(),
+            };
+            let snippet = (!tail_joined.trim().is_empty()).then(|| tail_joined.clone());
+            let tail_block = if tail_joined.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n  - Last Output:\n{tail_joined}")
+            };
+            (
+                SystemEventKind::ExternalKilled,
+                *code,
+                snippet,
+                format!(
+                    "- Task [{task_id}] `{command}`: Terminated Externally ({sig_str}, duration {dur_display})\n  - Log Path: {log_display}{tail_block}"
+                ),
+            )
+        }
+    };
+
+    InterruptEvent {
+        task_id: task_id.to_string(),
+        kind,
+        event_kind,
+        command: command.to_string(),
+        exit_code,
+        duration_secs,
+        log_path,
+        summary_text,
+        error_snippet,
+        progress_summary: None,
+        is_terminal: true,
+    }
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {

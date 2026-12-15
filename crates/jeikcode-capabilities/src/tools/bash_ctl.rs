@@ -151,6 +151,15 @@ fn execute_list(runtime: &BashRuntimeState) -> ToolResult {
 }
 
 fn execute_confirm_promote(runtime: &BashRuntimeState, task_id: &str) -> ToolResult {
+    if let Some(coord) = runtime.coordinator() {
+        let _gate = coord.enter_promotion_gate();
+        if coord.has_pending_interrupts() || !coord.is_task_running(task_id) {
+            return ok(format!(
+                "Task [{task_id}] has already completed or is draining output; check incoming system interrupts or active task list."
+            ));
+        }
+        coord.record_api_activity();
+    }
     let Some(entry) = runtime.find_live_bash_by_task_id(task_id) else {
         return ok(format!(
             "Task [{task_id}] has already completed or is no longer active; check incoming system interrupts or active task list."

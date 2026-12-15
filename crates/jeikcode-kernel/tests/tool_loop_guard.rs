@@ -586,6 +586,8 @@ async fn synthetic_continuation_preserves_streak_across_turn_boundary() {
         &mut handle,
         AgentCommand::SendSyntheticMessage {
             text: "continue goal".into(),
+            system_event: None,
+            turn_root_message_id: None,
         },
     )
     .await;
@@ -661,6 +663,8 @@ async fn no_tool_reply_breaks_streak_before_synthetic_follow_up() {
         &mut handle,
         AgentCommand::SendSyntheticMessage {
             text: "follow up after the completed step".into(),
+            system_event: None,
+            turn_root_message_id: None,
         },
     )
     .await;

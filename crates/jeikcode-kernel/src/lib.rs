@@ -19,6 +19,7 @@ pub mod provider;
 pub mod request;
 pub mod retry;
 pub mod stream;
+pub mod task_coordinator;
 pub mod testkit;
 pub mod timeouts;
 pub mod tool;

@@ -4723,8 +4723,9 @@ impl ActiveChatRegistry {
         cancellation.cancel();
         if let Some(ref sid) = op_session_id {
             jeikcode_capabilities::tools::task::cancel_subagents_for_session(sid);
-            jeikcode_capabilities::tools::bash_runtime::cancel_foreground_live_bash_for_session(
+            jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
                 sid,
+                jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
             );
         }
         true
@@ -11989,6 +11990,8 @@ fn display_record_from_message_info(
         revision: message.notice.as_ref().and_then(|n| n.revision),
         severity: message.notice.as_ref().and_then(|n| n.severity),
         status: message.notice.as_ref().and_then(|n| n.status),
+        system_event: None,
+        turn_root_message_id: None,
     }
 }
 
@@ -22374,12 +22377,14 @@ async fn stop_chat(
             if sid != &req.session_id {
                 stopped_reg = crate::native_live::cancel_via_registry(sid).is_ok() || stopped_reg;
             }
-            jeikcode_capabilities::tools::bash_runtime::cancel_foreground_live_bash_for_session(
+            jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
                 sid,
+                jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
             );
         } else {
-            jeikcode_capabilities::tools::bash_runtime::cancel_foreground_live_bash_for_session(
+            jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
                 &req.session_id,
+                jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
             );
         }
         // 调用方（WebUI「立即发送」）能否安全紧接一个新回合的权威结论。

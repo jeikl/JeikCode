@@ -836,7 +836,10 @@ impl SessionRuntimeRegistry {
     pub fn cancel(&self, key: &SessionKey) -> Result<(), RegistryError> {
         let res = self.dispatch(key, DriverCommand::Cancel);
         jeikcode_capabilities::tools::task::cancel_subagents_for_session(key);
-        jeikcode_capabilities::tools::bash_runtime::cancel_foreground_live_bash_for_session(key);
+        jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
+            key,
+            jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
+        );
         res
     }
 

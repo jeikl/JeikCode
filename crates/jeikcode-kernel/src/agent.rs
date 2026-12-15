@@ -1770,6 +1770,21 @@ pub(crate) struct SteerInput {
     pub message_id: Option<String>,
     /// 未经包装的用户原始文本，折叠转向后同步写入 `Message.display_text` 与 `SteeredInput.display_text`。
     pub display_text: Option<String>,
+    /// 只读回合根提问分组外键（状态 C 插话回落或透传时继承原主提问 ID）。
+    pub turn_root_message_id: Option<String>,
+}
+
+struct PromptDispatch {
+    kind: PromptKind,
+    text: String,
+    images: Vec<ImageContent>,
+    message_id: Option<String>,
+    synthetic_context: Option<String>,
+    context_system_event: Option<crate::task_coordinator::SystemEventMeta>,
+    explicit_display_text: Option<String>,
+    system_event: Option<crate::task_coordinator::SystemEventMeta>,
+    is_steer: bool,
+    turn_root_message_id: Option<String>,
 }
 
 fn cancel_pending_steers(
@@ -1988,6 +2003,8 @@ pub struct Agent {
     keep_interrupted_context: bool,
     /// See `AgentBuilder::round_cap_checkpoint`.
     round_cap_checkpoint: bool,
+    /// 可选后台任务并发协调器（由 Coding 装配注入，供运行循环采样中断与上报 API 活跃）。
+    task_coordinator: Option<Arc<crate::task_coordinator::TaskCoordinator>>,
 }
 
 impl Agent {
@@ -2059,6 +2076,7 @@ impl Agent {
             clock: self.clock,
             keep_interrupted_context: self.keep_interrupted_context,
             round_cap_checkpoint: self.round_cap_checkpoint,
+            task_coordinator: self.task_coordinator,
             anchor_stale: AtomicBool::new(false),
         };
         let task = tokio::spawn(running.session_loop(cmd_rx));
@@ -2182,6 +2200,8 @@ struct RunningAgent {
     keep_interrupted_context: bool,
     /// See `AgentBuilder::round_cap_checkpoint`.
     round_cap_checkpoint: bool,
+    /// 可选后台任务并发协调器（运行中回合在边界采样中断邮箱并唤醒模型）。
+    task_coordinator: Option<Arc<crate::task_coordinator::TaskCoordinator>>,
     /// 提交一次压缩后，幸存助手消息上的 `meta.tokens.prompt` 仅是按字节比例缩放的
     /// 估算值，不再代表当前前缀的真实上游计数；在收到下一次真实助手回复前保持置位，
     /// 避免在边界压缩或 `midturn_auto` 刚提交后立即依据旧基线重复触发压缩。
@@ -2307,18 +2327,9 @@ impl RunningAgent {
             .is_some_and(|cfg| cfg.is_precompute())
     }
 
+    /// 检查并评估当前是否应执行自动压缩。
     fn should_compact(&self, convo: &Conversation) -> Option<CompactTrigger> {
         self.should_compact_with_mode(convo, false, 0)
-    }
-
-    /// 任务边界自动压缩评估：既覆盖高水位（Tier-1.5 / Tier-2），也允许在完整 Turn 边界
-    /// 由策略只读预检唤醒 Tier-1 轻量无损脱脂或预压缩 0ms 换入。
-    fn should_compact_at_boundary_with_incoming(
-        &self,
-        convo: &Conversation,
-        incoming_user_tokens: u32,
-    ) -> Option<CompactTrigger> {
-        self.should_compact_with_mode(convo, true, incoming_user_tokens)
     }
 
     /// 电平触发异步预压缩起飞检查（严格受 `compaction_strategy == Precompute` 门控）。
@@ -2865,12 +2876,18 @@ impl RunningAgent {
                             &mut cmd_rx,
                             &mut pending,
                             &mut tool_loop_state,
-                            PromptKind::User,
-                            text,
-                            images,
-                            None,
-                            None,
-                            None,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id: None,
+                                synthetic_context: None,
+                                context_system_event: None,
+                                explicit_display_text: None,
+                                system_event: None,
+                                is_steer: false,
+                                turn_root_message_id: None,
+                            },
                         )
                         .await;
                     if shutdown {
@@ -2896,12 +2913,18 @@ impl RunningAgent {
                             &mut cmd_rx,
                             &mut pending,
                             &mut tool_loop_state,
-                            PromptKind::User,
-                            text,
-                            images,
-                            Some(message_id),
-                            None,
-                            None,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id: Some(message_id),
+                                synthetic_context: None,
+                                context_system_event: None,
+                                explicit_display_text: None,
+                                system_event: None,
+                                is_steer: false,
+                                turn_root_message_id: None,
+                            },
                         )
                         .await;
                     if shutdown {
@@ -2925,12 +2948,18 @@ impl RunningAgent {
                             &mut cmd_rx,
                             &mut pending,
                             &mut tool_loop_state,
-                            PromptKind::User,
-                            text,
-                            images,
-                            None,
-                            Some(context),
-                            None,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id: None,
+                                synthetic_context: Some(context),
+                                context_system_event: None,
+                                explicit_display_text: None,
+                                system_event: None,
+                                is_steer: false,
+                                turn_root_message_id: None,
+                            },
                         )
                         .await;
                     if shutdown {
@@ -2948,7 +2977,10 @@ impl RunningAgent {
                     images,
                     message_id,
                     context,
+                    context_system_event,
                     display_text,
+                    is_steer,
+                    turn_root_message_id,
                 } => {
                     let shutdown = self
                         .process_send_message(
@@ -2956,12 +2988,18 @@ impl RunningAgent {
                             &mut cmd_rx,
                             &mut pending,
                             &mut tool_loop_state,
-                            PromptKind::User,
-                            text,
-                            images,
-                            message_id,
-                            context,
-                            display_text,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id,
+                                synthetic_context: context,
+                                context_system_event,
+                                explicit_display_text: display_text,
+                                system_event: None,
+                                is_steer,
+                                turn_root_message_id,
+                            },
                         )
                         .await;
                     if shutdown {
@@ -2974,23 +3012,30 @@ impl RunningAgent {
                         break;
                     }
                 }
-                // Host-injected synthetic prompt (goal-mode continuation). SAME path as
-                // SendMessage — user_prompt_submit hook, task-boundary compaction, turn,
-                // then FIFO drain — differing only in `PromptKind::Synthetic` (pushed via
-                // `Message::synthetic_user`) and always-empty images.
-                AgentCommand::SendSyntheticMessage { text } => {
+                // Host-injected synthetic prompt (goal-mode continuation or system-event wakeup).
+                AgentCommand::SendSyntheticMessage {
+                    text,
+                    system_event,
+                    turn_root_message_id,
+                } => {
                     let shutdown = self
                         .process_send_message(
                             &mut convo,
                             &mut cmd_rx,
                             &mut pending,
                             &mut tool_loop_state,
-                            PromptKind::Synthetic,
-                            text,
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
+                            PromptDispatch {
+                                kind: PromptKind::Synthetic,
+                                text,
+                                images: Vec::new(),
+                                message_id: None,
+                                synthetic_context: None,
+                                context_system_event: None,
+                                explicit_display_text: None,
+                                system_event,
+                                is_steer: false,
+                                turn_root_message_id,
+                            },
                         )
                         .await;
                     if shutdown {
@@ -3020,42 +3065,47 @@ impl RunningAgent {
         cmd_rx: &mut UnboundedReceiver<AgentCommand>,
         pending: &mut std::collections::VecDeque<AgentCommand>,
         tool_loop_state: &mut Option<ToolLoopState>,
-        kind: PromptKind,
-        mut text: String,
-        images: Vec<ImageContent>,
-        // 调用方铸造的持久身份；`None` = 内核自行分配。
-        message_id: Option<String>,
-        synthetic_context: Option<String>,
-        explicit_display_text: Option<String>,
+        dispatch: PromptDispatch,
     ) -> bool {
+        let PromptDispatch {
+            kind,
+            mut text,
+            images,
+            message_id,
+            synthetic_context,
+            context_system_event,
+            explicit_display_text,
+            system_event,
+            is_steer,
+            turn_root_message_id,
+        } = dispatch;
+        let is_visible_system_wakeup = system_event.is_some();
+        let is_turn_boundary = !is_visible_system_wakeup && !is_steer;
         let raw_display_text = (kind == PromptKind::User)
             .then(|| explicit_display_text.unwrap_or_else(|| text.clone()));
-        if let Err(reason) = self.hooks.user_prompt_submit(&mut text).await {
-            self.rt.emit(AgentEvent::Error {
-                message: format!("prompt rejected: {reason}"),
-                http_status: None,
-                code: None,
-            });
-            self.rt.emit(AgentEvent::TurnComplete {
-                reason: StopReason::PromptRejected,
-            });
-            return false;
+        if is_turn_boundary {
+            if let Err(reason) = self.hooks.user_prompt_submit(&mut text).await {
+                self.rt.emit(AgentEvent::Error {
+                    message: format!("prompt rejected: {reason}"),
+                    http_status: None,
+                    code: None,
+                });
+                self.rt.emit(AgentEvent::TurnComplete {
+                    reason: StopReason::PromptRejected,
+                });
+                return false;
+            }
         }
         // A real user submission starts a new intent scope. A synthetic prompt is
         // host-driven continuation of the same accepted operation and therefore
         // deliberately keeps the evidence accumulated by previous turns.
-        if kind == PromptKind::User {
+        if kind == PromptKind::User && !is_steer {
             if let Some(state) = tool_loop_state.as_mut() {
                 state.reset();
             }
         }
         // ── TASK BOUNDARY auto-compaction ──
-        // After the prompt is accepted but BEFORE the new user message enters
-        // history and the turn runs, compact the PRIOR history once (if pressure
-        // crossed the threshold). This is the cache-safe trigger point: a committed
-        // compaction opens a NEW epoch, then the fresh user message + turn run
-        // append-only on the compacted history. NEVER fired inside run_turn's round
-        // loop (that would reopen the within-turn cache break).
+        // 可见系统事件唤醒与状态 C 挂起插话传入 `at_turn_boundary = false` 以保护热前缀缓存。
         let incoming_est = if self.is_precompute_mode() {
             let mut probe = Message::user_with_images(text.clone(), images.clone());
             if let Some(ctx_text) = synthetic_context.as_deref() {
@@ -3066,30 +3116,51 @@ impl RunningAgent {
             0
         };
         let boundary_summary_latched = if let Some(trigger) =
-            self.should_compact_at_boundary_with_incoming(convo, incoming_est)
+            self.should_compact_with_mode(convo, is_turn_boundary, incoming_est)
         {
-            let stage = self.compaction_trigger_stage(convo, &trigger, true, true);
-            let report = self.run_compaction(convo, trigger, None, true, true).await;
+            let stage = self.compaction_trigger_stage(convo, &trigger, is_turn_boundary, true);
+            let report = self
+                .run_compaction(convo, trigger, None, is_turn_boundary, true)
+                .await;
             stage == CompactionStage::Summarize && !midturn_auto_should_rearm(report)
         } else {
             false
         };
-        // CANCEL = UNDO: remember the history length BEFORE this turn's user
-        // message is pushed, so a cancelled turn can roll all the way back to here —
-        // the prompt + any partial assistant/tool work leaves NO trace (the TUI
-        // separately restores the prompt to the input box for edit-and-resend).
-        // Captured AFTER the pre-turn compaction above so it indexes current history.
-        let rollback_len = convo.messages.len();
+        // 先压入 Block 1（前置上下文/系统中断事件），随后再捕捉 `rollback_len`，
+        // 确保 `Cancel` 回滚未完成用户提问 Block 2 时绝不连带擦除已消费的物理中断卡。
         if let Some(context) = synthetic_context.filter(|context| !context.trim().is_empty()) {
-            convo.push(Message::synthetic_user(context));
+            let ctx_msg = match context_system_event.clone() {
+                Some(ev_meta) => {
+                    Message::visible_system_event(context, ev_meta, turn_root_message_id.clone())
+                }
+                None => Message::synthetic_user(context),
+            };
+            convo.push(ctx_msg);
+            if let (Some(ev_meta), Some(pushed)) = (context_system_event, convo.messages.last()) {
+                self.rt.emit(AgentEvent::VisibleSystemEvent {
+                    message_id: pushed.id.clone().unwrap_or_default(),
+                    text: pushed.text.clone(),
+                    system_event: ev_meta,
+                    turn_root_message_id: pushed.turn_root_message_id.clone(),
+                    created_at_ms: pushed.created_at_ms,
+                });
+            }
         }
+        let rollback_len = convo.messages.len();
         let mut message = match kind {
             PromptKind::User => {
                 let mut msg = Message::user_with_images(text, images);
                 msg.display_text = raw_display_text;
+                msg.is_steer = is_steer;
+                msg.turn_root_message_id = turn_root_message_id.clone();
                 msg
             }
-            PromptKind::Synthetic => Message::synthetic_turn(text),
+            PromptKind::Synthetic => match system_event.clone() {
+                Some(ev_meta) => {
+                    Message::visible_system_event(text, ev_meta, turn_root_message_id.clone())
+                }
+                None => Message::synthetic_turn(text),
+            },
         };
         // 身份契约：调用方给的 id 优先。`Conversation::push` 只在缺省时分配，
         // 因此这个 id 会原样写进 snapshot / display log / 事件帧，跨端可对账。
@@ -3097,6 +3168,17 @@ impl RunningAgent {
             message.id = Some(id);
         }
         convo.push(message);
+        if let (PromptKind::Synthetic, Some(ev_meta), Some(pushed)) =
+            (kind, system_event, convo.messages.last())
+        {
+            self.rt.emit(AgentEvent::VisibleSystemEvent {
+                message_id: pushed.id.clone().unwrap_or_default(),
+                text: pushed.text.clone(),
+                system_event: ev_meta,
+                turn_root_message_id: pushed.turn_root_message_id.clone(),
+                created_at_ms: pushed.created_at_ms,
+            });
+        }
         // Identity boundary: announce the STORED user message so a client can bind
         // its optimistic first-prompt bubble to the same id the transcript carries
         // (id-based merges across refresh / session switch / replay). Synthetic
@@ -3220,6 +3302,12 @@ impl RunningAgent {
                         c @ AgentCommand::SendUserPrompt {
                             context: Some(_), ..
                         },
+                    )
+                    | Some(
+                        c @ AgentCommand::SendUserPrompt {
+                            context_system_event: Some(_),
+                            ..
+                        },
                     ) => {
                         pending.push_back(c);
                     }
@@ -3233,6 +3321,7 @@ impl RunningAgent {
                             images,
                             message_id: None,
                             display_text: None,
+                            turn_root_message_id: None,
                         });
                     }
                     Some(AgentCommand::SendMessageWithId {
@@ -3245,6 +3334,7 @@ impl RunningAgent {
                             images,
                             message_id: Some(message_id),
                             display_text: None,
+                            turn_root_message_id: None,
                         });
                     }
                     Some(AgentCommand::SendUserPrompt {
@@ -3252,13 +3342,17 @@ impl RunningAgent {
                         images,
                         message_id,
                         context: None,
+                        context_system_event: None,
                         display_text,
+                        turn_root_message_id,
+                        ..
                     }) => {
                         steer.lock().unwrap_or_else(|e| e.into_inner()).push_back(SteerInput {
                             text,
                             images,
                             message_id,
                             display_text,
+                            turn_root_message_id,
                         });
                     }
                     // A Compact mid-turn is QUEUED, not executed: compacting inside a
@@ -3287,7 +3381,10 @@ impl RunningAgent {
                     images: s.images,
                     message_id,
                     context: None,
+                    context_system_event: None,
                     display_text: Some(display_text),
+                    is_steer: false,
+                    turn_root_message_id: s.turn_root_message_id,
                 },
                 (None, Some(message_id)) => AgentCommand::SendMessageWithId {
                     text: s.text,
@@ -3340,12 +3437,18 @@ impl RunningAgent {
                             cmd_rx,
                             pending,
                             tool_loop_state,
-                            PromptKind::User,
-                            text,
-                            images,
-                            None,
-                            None,
-                            None,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id: None,
+                                synthetic_context: None,
+                                context_system_event: None,
+                                explicit_display_text: None,
+                                system_event: None,
+                                is_steer: false,
+                                turn_root_message_id: None,
+                            },
                         )
                         .await
                     {
@@ -3363,12 +3466,18 @@ impl RunningAgent {
                             cmd_rx,
                             pending,
                             tool_loop_state,
-                            PromptKind::User,
-                            text,
-                            images,
-                            Some(message_id),
-                            None,
-                            None,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id: Some(message_id),
+                                synthetic_context: None,
+                                context_system_event: None,
+                                explicit_display_text: None,
+                                system_event: None,
+                                is_steer: false,
+                                turn_root_message_id: None,
+                            },
                         )
                         .await
                     {
@@ -3386,12 +3495,18 @@ impl RunningAgent {
                             cmd_rx,
                             pending,
                             tool_loop_state,
-                            PromptKind::User,
-                            text,
-                            images,
-                            None,
-                            Some(context),
-                            None,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id: None,
+                                synthetic_context: Some(context),
+                                context_system_event: None,
+                                explicit_display_text: None,
+                                system_event: None,
+                                is_steer: false,
+                                turn_root_message_id: None,
+                            },
                         )
                         .await
                     {
@@ -3403,7 +3518,10 @@ impl RunningAgent {
                     images,
                     message_id,
                     context,
+                    context_system_event,
                     display_text,
+                    is_steer,
+                    turn_root_message_id,
                 } => {
                     if self
                         .process_send_message(
@@ -3411,31 +3529,47 @@ impl RunningAgent {
                             cmd_rx,
                             pending,
                             tool_loop_state,
-                            PromptKind::User,
-                            text,
-                            images,
-                            message_id,
-                            context,
-                            display_text,
+                            PromptDispatch {
+                                kind: PromptKind::User,
+                                text,
+                                images,
+                                message_id,
+                                synthetic_context: context,
+                                context_system_event,
+                                explicit_display_text: display_text,
+                                system_event: None,
+                                is_steer,
+                                turn_root_message_id,
+                            },
                         )
                         .await
                     {
                         return true;
                     }
                 }
-                AgentCommand::SendSyntheticMessage { text } => {
+                AgentCommand::SendSyntheticMessage {
+                    text,
+                    system_event,
+                    turn_root_message_id,
+                } => {
                     if self
                         .process_send_message(
                             convo,
                             cmd_rx,
                             pending,
                             tool_loop_state,
-                            PromptKind::Synthetic,
-                            text,
-                            Vec::new(),
-                            None,
-                            None,
-                            None,
+                            PromptDispatch {
+                                kind: PromptKind::Synthetic,
+                                text,
+                                images: Vec::new(),
+                                message_id: None,
+                                synthetic_context: None,
+                                context_system_event: None,
+                                explicit_display_text: None,
+                                system_event,
+                                is_steer: false,
+                                turn_root_message_id,
+                            },
                         )
                         .await
                     {
@@ -3471,11 +3605,11 @@ impl RunningAgent {
         self.rt.emit(AgentEvent::TurnComplete { reason });
     }
 
-    /// 计算当前对话中最近一条对前端可见的消息 id（仅 User / Assistant，
-    /// 排除 synthetic 与 turn_diagnostic），保证直播锚点与显示账本一致。
+    /// 计算当前对话中最近一条对前端可见的消息 id（User / 可见系统事件卡 / Assistant，
+    /// 排除纯内部 synthetic 与 turn_diagnostic），保证直播锚点与多轮压缩分割线一致。
     fn last_visible_anchor(convo: &Conversation) -> Option<String> {
         convo.messages.iter().rev().find_map(|message| {
-            if message.synthetic
+            if (message.synthetic && message.system_event.is_none())
                 || message.is_display_only()
                 || message.internal_origin.as_deref() == Some("verify_cadence")
             {
@@ -3851,6 +3985,18 @@ impl RunningAgent {
         mut tool_loop_state: Option<&mut ToolLoopState>,
         boundary_summary_latched: bool,
     ) {
+        let active_turn_root_message_id = convo
+            .messages
+            .last()
+            .and_then(|m| m.turn_root_message_id.clone())
+            .or_else(|| {
+                convo
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == crate::message::Role::User && !m.synthetic)
+                    .and_then(|m| m.id.clone())
+            });
         self.hooks.turn_start(convo).await;
         self.rt.emit(AgentEvent::TurnStarted);
         // A turn must execute against the exact same tool set advertised to the
@@ -4050,11 +4196,6 @@ impl RunningAgent {
                 b.drain(..).collect()
             };
             if !steered.is_empty() {
-                // Daemon -> coding runtime -> kernel is asynchronous; a second
-                // steer clicked a few ms later can still be in flight at this
-                // boundary. Re-drain a very short quiescent window so the batch
-                // keeps the user's click order instead of splitting one round.
-                // Steer-free rounds pay no extra latency.
                 for _ in 0..2 {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     let more: Vec<SteerInput> = {
@@ -4067,10 +4208,16 @@ impl RunningAgent {
                     steered.extend(more);
                 }
             }
-            if !steered.is_empty() {
-                // A real user steer changes the intent of the currently-running
-                // turn. Evidence collected before that intervention must not be
-                // compared with calls made in response to the new instruction.
+            let interrupts = if soft_landing_active {
+                Vec::new()
+            } else {
+                self.task_coordinator
+                    .as_ref()
+                    .map(|coord| coord.drain_pending_interrupts())
+                    .unwrap_or_default()
+            };
+            if !interrupts.is_empty() || !steered.is_empty() {
+                // 任意后台中断或转向均可解除当前连续相同/重复防死循环计数
                 if let Some(state) = tool_loop_state.as_deref_mut() {
                     state.reset();
                 }
@@ -4082,7 +4229,30 @@ impl RunningAgent {
                 last_echo_sig = None;
                 echo_rounds = 0;
                 echo_nudged = false;
-                // 用户成功转换 steer 转向状态：刷新重置轮次计数与上限，开启全新轮次预算！
+            }
+            if !interrupts.is_empty() {
+                // 先压 Block 1：后台任务中断信号，保持与提交顺序严格一致
+                let (ev_text, ev_meta) =
+                    crate::task_coordinator::TaskCoordinator::format_interrupt_message(&interrupts);
+                let mut ev_msg = Message::visible_system_event(
+                    ev_text,
+                    ev_meta.clone(),
+                    active_turn_root_message_id.clone(),
+                );
+                ev_msg.id = None;
+                convo.push(ev_msg);
+                if let Some(pushed) = convo.messages.last() {
+                    self.rt.emit(AgentEvent::VisibleSystemEvent {
+                        message_id: pushed.id.clone().unwrap_or_default(),
+                        text: pushed.text.clone(),
+                        system_event: ev_meta,
+                        turn_root_message_id: pushed.turn_root_message_id.clone(),
+                        created_at_ms: pushed.created_at_ms,
+                    });
+                }
+            }
+            if !steered.is_empty() {
+                // 只有真实用户 Steer 才重置 round 预算；纯后台中断绝不归零 round
                 round = 1;
                 round_cap = self.max_rounds;
                 soft_landing_active = false;
@@ -4096,6 +4266,10 @@ impl RunningAgent {
                     message.display_text = display_text.clone();
                     // 标记为回合中途转向消息，压缩划定完整 Turn 边界时将其归入当前 Turn。
                     message.is_steer = true;
+                    message.turn_root_message_id = input
+                        .turn_root_message_id
+                        .clone()
+                        .or_else(|| active_turn_root_message_id.clone());
                     // 身份契约：折叠的转向沿用客户端铸造的 id（若有），
                     // 否则内核照旧分配。两者都必须进 snapshot/display/事件三处。
                     message.id = input.message_id.clone();
@@ -4111,6 +4285,7 @@ impl RunningAgent {
                         display_text,
                     });
                 }
+                self.hooks.after_steered_pushed(convo).await;
                 self.rt.emit(AgentEvent::Steered { count: n, inputs });
             }
             let mut messages = convo.model_history();
@@ -4535,6 +4710,9 @@ impl RunningAgent {
                 .await;
             // TTFT 使用独立单调时钟，避免可注入的毫秒时钟截断或回拨影响首 Token 延迟。
             let open_started_at = tokio::time::Instant::now();
+            if let Some(ref coord) = self.task_coordinator {
+                coord.record_api_activity();
+            }
             self.rt.emit(AgentEvent::ModelRequestStarted { request_id });
             // A failed OPEN cleanly fails the turn — no bogus assistant message,
             // no empty-success illusion. The session-level `chat_options` (the
@@ -6353,6 +6531,9 @@ impl RunningAgent {
             reasoning_compat_retried_this_round = false;
             strip_foreign_reasoning_override = false;
             self.hooks.on_model_response(&mut assistant_msg).await;
+            if let Some(ref coord) = self.task_coordinator {
+                coord.record_api_activity();
+            }
             self.rt.emit(AgentEvent::Usage(
                 assistant_msg.meta.clone().unwrap_or_default(),
             ));
@@ -6402,8 +6583,12 @@ impl RunningAgent {
                 echo_nudged = false;
                 // A prompt steered in during this round keeps the turn going: loop back so the
                 // top-of-loop drain folds it in and the model responds to it in-turn.
-                // (needs_follow_up = model produced tool calls OR a steer is pending.)
-                if !steer.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                // (needs_follow_up = model produced tool calls OR a steer/task interrupt is pending.)
+                let has_interrupt = self
+                    .task_coordinator
+                    .as_ref()
+                    .is_some_and(|c| c.has_pending_interrupts());
+                if has_interrupt || !steer.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
                     continue;
                 }
                 // TRUNCATION auto-continuation (v1 parity). The response was cut off at
@@ -6480,7 +6665,13 @@ impl RunningAgent {
                 // Re-check the steer buffer after `offer_typed_continuation`: a steer
                 // that arrived while the continuation hook was awaiting must fold into
                 // this turn rather than falling out into `drain_pending`.
-                if !steer.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                let has_interrupt_after = self
+                    .task_coordinator
+                    .as_ref()
+                    .is_some_and(|c| c.has_pending_interrupts());
+                if has_interrupt_after
+                    || !steer.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+                {
                     continue;
                 }
                 // The turn is ENDING. If it ends because the output was truncated and
@@ -7218,7 +7409,16 @@ impl RunningAgent {
             // writes, which must not repeat indefinitely) or an all-read-only batch.
             // Mixed/multi-mutating batches, stubs, unknown/blocked calls, and
             // duplicates remain ineligible and break the streak.
+            // 对纯 `task_ctl` 工具轮豁免连续调用与重复熔断计数，避免长耗时任务监控触发误停机
+            let only_task_ctl = !plans.is_empty()
+                && plans.iter().all(|plan| {
+                    matches!(
+                        plan,
+                        CallPlan::Execute { tool, .. } if tool.name() == "task_ctl"
+                    )
+                });
             let mut loop_candidate = tool_loop_state.is_some()
+                && !only_task_ctl
                 && !plans.is_empty()
                 && (matches!(plans.as_slice(), [CallPlan::Execute { .. }])
                     || plans.iter().all(|plan| {
@@ -7432,13 +7632,27 @@ impl RunningAgent {
             // ordering; there is never a pre-execution fake result. Cancel was
             // checked above and therefore wins over this terminal.
             let real_steer_pending = !steer.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-            // A steer can arrive while the provider streams or the tool runs.
-            // Honor that real user intent before warning/stopping; the next
-            // round's normal drain will append the prompt to the conversation.
-            if real_steer_pending {
+            let task_interrupt_pending = self
+                .task_coordinator
+                .as_ref()
+                .is_some_and(|c| c.has_pending_interrupts());
+            // A steer or background task interrupt resets loop fuses (only real steer resets `round = 1`).
+            if real_steer_pending || task_interrupt_pending {
                 if let Some(state) = tool_loop_state.as_deref_mut() {
                     state.reset();
                 }
+                last_round_sig = None;
+                last_round_outcomes.clear();
+                repeat_rounds = 0;
+                identical_output_rounds = 0;
+                repeat_nudged = false;
+                last_echo_sig = None;
+                echo_rounds = 0;
+                echo_nudged = false;
+                continue;
+            }
+
+            if only_task_ctl {
                 last_round_sig = None;
                 last_round_outcomes.clear();
                 repeat_rounds = 0;
@@ -7686,6 +7900,8 @@ pub struct AgentBuilder {
     /// `false` → today's hard-stop (so a driver that doesn't implement the kind can
     /// never park). Only a driver that renders the checkpoint sets this true.
     round_cap_checkpoint: bool,
+    /// 可选后台任务并发协调器（注入到 Agent 与 RunningAgent）。
+    task_coordinator: Option<Arc<crate::task_coordinator::TaskCoordinator>>,
 }
 
 impl Default for AgentBuilder {
@@ -7741,6 +7957,7 @@ impl Default for AgentBuilder {
             // NEUTRAL default: preserve OFF → CANCEL = UNDO (current behavior).
             keep_interrupted_context: false,
             round_cap_checkpoint: false,
+            task_coordinator: None,
         }
     }
 }
@@ -8017,6 +8234,14 @@ impl AgentBuilder {
         self.keep_interrupted_context = yes;
         self
     }
+    /// 注入会话级后台任务并发协调器，供运行循环采样中断邮箱与追踪模型 API 活跃时间。
+    pub fn task_coordinator(
+        mut self,
+        coordinator: Arc<crate::task_coordinator::TaskCoordinator>,
+    ) -> Self {
+        self.task_coordinator = Some(coordinator);
+        self
+    }
     pub fn build(self) -> Agent {
         Agent {
             provider: self.provider.expect("provider is required"),
@@ -8048,6 +8273,7 @@ impl AgentBuilder {
             clock: self.clock,
             keep_interrupted_context: self.keep_interrupted_context,
             round_cap_checkpoint: self.round_cap_checkpoint,
+            task_coordinator: self.task_coordinator,
         }
     }
 }
@@ -10824,6 +11050,8 @@ mod synthetic_send_tests {
             .commands
             .send(AgentCommand::SendSyntheticMessage {
                 text: "continue".into(),
+                system_event: None,
+                turn_root_message_id: None,
             })
             .unwrap();
         while let Some(ev) = handle.events.recv().await {
@@ -10893,6 +11121,8 @@ mod synthetic_send_tests {
             deferred.clone(),
             AgentCommand::SendSyntheticMessage {
                 text: "SECOND-SYNTHETIC".into(),
+                system_event: None,
+                turn_root_message_id: None,
             },
         )));
 
@@ -12015,6 +12245,492 @@ mod reasoning_compat_tests {
         assert_eq!(
             provider.tool_signature_bypass_mode(),
             crate::provider::ToolSignatureBypassMode::Base64Sentinel
+        );
+    }
+}
+
+#[cfg(test)]
+mod phase2_scheduler_kernel_tests {
+    use super::*;
+    use crate::hook::LifecycleHooks;
+    use crate::message::{CompactionPlan, CompactionStrategy, CompactionView};
+    use crate::provider::{ChatOptions, LlmProvider};
+    use crate::stream::StreamEvent;
+    use crate::task_coordinator::{
+        InterruptEvent, SystemEventKind, SystemEventMeta, SystemEventTaskRef, TaskCoordinator,
+    };
+    use crate::tool::{
+        RiskLevel, TaskKind, Tool, ToolCall, ToolContext, ToolDef, ToolRegistry, ToolResult,
+    };
+    use async_trait::async_trait;
+    use futures::stream::{self, BoxStream};
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedRoundsProvider {
+        responses: Mutex<std::collections::VecDeque<Vec<StreamEvent>>>,
+        delay_ms: u64,
+    }
+
+    impl ScriptedRoundsProvider {
+        fn new(rounds: Vec<Vec<StreamEvent>>, delay_ms: u64) -> Self {
+            Self {
+                responses: Mutex::new(rounds.into()),
+                delay_ms,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedRoundsProvider {
+        fn model_name(&self) -> &str {
+            "scripted"
+        }
+
+        fn context_window(&self) -> u32 {
+            10_000
+        }
+
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: &[ToolDef],
+            _options: &ChatOptions,
+        ) -> Result<BoxStream<'static, StreamEvent>, crate::stream::ProviderError> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            }
+            let events = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![StreamEvent::Done { truncated: false }]);
+            Ok(stream::iter(events).boxed())
+        }
+    }
+
+    struct BoundaryAndSubmitRecorder {
+        user_submit_calls: AtomicUsize,
+        seen_rounds: Mutex<Vec<u32>>,
+    }
+
+    impl BoundaryAndSubmitRecorder {
+        fn new() -> Self {
+            Self {
+                user_submit_calls: AtomicUsize::new(0),
+                seen_rounds: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LifecycleHooks for BoundaryAndSubmitRecorder {
+        async fn user_prompt_submit(&self, _text: &mut String) -> Result<(), String> {
+            self.user_submit_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn pre_request(&self, _messages: &mut Vec<Message>, ctx: &TurnCtx) {
+            self.seen_rounds.lock().unwrap().push(ctx.round);
+        }
+    }
+
+    struct BoundarySpyCompaction {
+        seen: Arc<Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait]
+    impl CompactionStrategy for BoundarySpyCompaction {
+        fn classify_stage(&self, view: &CompactionView<'_>) -> CompactionStage {
+            self.seen.lock().unwrap().push(view.at_turn_boundary);
+            CompactionStage::None
+        }
+
+        async fn plan(&self, view: &CompactionView<'_>) -> CompactionPlan {
+            self.seen.lock().unwrap().push(view.at_turn_boundary);
+            CompactionPlan::noop()
+        }
+
+        fn on_compaction_committed(&self, _consumed_precompute: bool) {}
+    }
+
+    struct DummyTaskCtlTool;
+
+    #[async_trait]
+    impl Tool for DummyTaskCtlTool {
+        fn name(&self) -> &str {
+            "task_ctl"
+        }
+        fn description(&self) -> &str {
+            "mock task_ctl"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn risk(&self, _args: &str) -> RiskLevel {
+            RiskLevel::Safe
+        }
+        async fn execute(&self, _args: &str, _ctx: &ToolContext) -> ToolResult {
+            ToolResult {
+                call_id: String::new(),
+                content: "still running".into(),
+                is_error: false,
+                images: vec![],
+                exit_status: None,
+                background_meta: None,
+            }
+        }
+    }
+
+    fn sample_meta() -> SystemEventMeta {
+        SystemEventMeta {
+            kind: SystemEventKind::TaskCompleted,
+            tasks: vec![SystemEventTaskRef {
+                task_id: "job_k1".into(),
+                kind: TaskKind::PromotedForeground,
+                command: "cargo test".into(),
+                exit_code: Some(0),
+                duration_secs: 15,
+                log_path: Some("/tmp/job_k1.log".into()),
+                error_snippet: None,
+                progress_summary: None,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn visible_system_event_live_emits_id_and_skips_user_wrap_and_turn_boundary() {
+        let provider = Arc::new(ScriptedRoundsProvider::new(
+            vec![vec![
+                StreamEvent::TextDelta("ack".into()),
+                StreamEvent::Done { truncated: false },
+            ]],
+            0,
+        ));
+        let hook = Arc::new(BoundaryAndSubmitRecorder::new());
+        let seen_boundaries = Arc::new(Mutex::new(Vec::new()));
+        let compaction = Arc::new(BoundarySpyCompaction {
+            seen: Arc::clone(&seen_boundaries),
+        });
+        let mut handle = Agent::builder()
+            .provider(provider)
+            .tools(ToolRegistry::new().mount(&[]))
+            .hook(hook.clone())
+            .compaction(compaction)
+            .build()
+            .spawn();
+
+        let meta = sample_meta();
+        handle
+            .commands
+            .send(AgentCommand::SendSyntheticMessage {
+                text: "<system-event>done</system-event>".into(),
+                system_event: Some(meta.clone()),
+                turn_root_message_id: Some("root-msg-1".into()),
+            })
+            .unwrap();
+
+        let mut live_event = None;
+        while let Some(ev) = handle.events.recv().await {
+            match ev {
+                AgentEvent::VisibleSystemEvent {
+                    message_id,
+                    created_at_ms,
+                    turn_root_message_id,
+                    system_event,
+                    ..
+                } => {
+                    live_event = Some((
+                        message_id,
+                        created_at_ms,
+                        turn_root_message_id,
+                        system_event,
+                    ));
+                }
+                AgentEvent::TurnComplete { reason } => {
+                    assert_eq!(reason, StopReason::Stopped);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (ev_id, ev_ts, ev_root, ev_meta) =
+            live_event.expect("VisibleSystemEvent must be emitted live");
+        assert!(!ev_id.is_empty());
+        assert!(ev_ts > 0);
+        assert_eq!(ev_root.as_deref(), Some("root-msg-1"));
+        assert_eq!(ev_meta, meta);
+        assert_eq!(
+            hook.user_submit_calls.load(Ordering::SeqCst),
+            0,
+            "system_event wakeup must skip user_prompt_submit"
+        );
+        assert!(
+            seen_boundaries.lock().unwrap().iter().all(|&b| !b),
+            "system_event wakeup must pass at_turn_boundary=false"
+        );
+
+        handle.commands.send(AgentCommand::Snapshot).unwrap();
+        let snap = loop {
+            if let Some(AgentEvent::Snapshot { snapshot }) = handle.events.recv().await {
+                break snapshot;
+            }
+        };
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        let stored = snap
+            .messages
+            .iter()
+            .find(|m| m.system_event.is_some())
+            .expect("visible_system_event must be stored");
+        assert_eq!(stored.id.as_deref(), Some(ev_id.as_str()));
+        assert_eq!(stored.created_at_ms, ev_ts);
+        assert!(stored.synthetic);
+        assert!(!stored.autonomous_turn);
+        assert_eq!(stored.turn_root_message_id.as_deref(), Some("root-msg-1"));
+    }
+
+    #[tokio::test]
+    async fn cancel_preserves_consumed_block1_system_event_while_rolling_back_block2() {
+        let provider = Arc::new(ScriptedRoundsProvider::new(
+            vec![vec![
+                StreamEvent::TextDelta("working".into()),
+                StreamEvent::Done { truncated: false },
+            ]],
+            300,
+        ));
+        let mut handle = Agent::builder()
+            .provider(provider)
+            .tools(ToolRegistry::new().mount(&[]))
+            .build()
+            .spawn();
+
+        let meta = sample_meta();
+        handle
+            .commands
+            .send(AgentCommand::SendUserPrompt {
+                text: "second question".into(),
+                images: vec![],
+                message_id: Some("msg-user-2".into()),
+                context: Some("<system-event>job_k1 done</system-event>".into()),
+                context_system_event: Some(meta),
+                display_text: Some("second question".into()),
+                is_steer: true,
+                turn_root_message_id: Some("msg-user-1".into()),
+            })
+            .unwrap();
+
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::TurnStarted) {
+                break;
+            }
+        }
+        handle.commands.send(AgentCommand::Cancel).unwrap();
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(
+                ev,
+                AgentEvent::TurnComplete {
+                    reason: StopReason::Cancelled
+                }
+            ) {
+                break;
+            }
+        }
+
+        handle.commands.send(AgentCommand::Snapshot).unwrap();
+        let snap = loop {
+            if let Some(AgentEvent::Snapshot { snapshot }) = handle.events.recv().await {
+                break snapshot;
+            }
+        };
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert!(
+            snap.messages.iter().any(|m| m.system_event.is_some()),
+            "consumed Block 1 system event must survive Cancel rollback"
+        );
+        assert!(
+            snap.messages
+                .iter()
+                .all(|m| m.id.as_deref() != Some("msg-user-2")),
+            "cancelled Block 2 user prompt must roll back"
+        );
+    }
+
+    #[tokio::test]
+    async fn midturn_interrupt_resets_loop_fuses_without_resetting_round() {
+        let coord = Arc::new(TaskCoordinator::new());
+        let coord_tool_ref = Arc::clone(&coord);
+
+        struct PushOnceAndTriggerTool {
+            coord: Arc<TaskCoordinator>,
+            pushed: AtomicBool,
+        }
+        #[async_trait]
+        impl Tool for PushOnceAndTriggerTool {
+            fn name(&self) -> &str {
+                "probe_tool"
+            }
+            fn description(&self) -> &str {
+                "probe"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            fn risk(&self, _args: &str) -> RiskLevel {
+                RiskLevel::Safe
+            }
+            async fn execute(&self, _args: &str, _ctx: &ToolContext) -> ToolResult {
+                if !self.pushed.swap(true, Ordering::SeqCst) {
+                    self.coord
+                        .push_interrupt_blocking_gate(InterruptEvent {
+                            task_id: "job_mid".into(),
+                            kind: TaskKind::PromotedForeground,
+                            event_kind: SystemEventKind::TaskCompleted,
+                            command: "cargo check".into(),
+                            exit_code: Some(0),
+                            duration_secs: 25,
+                            log_path: None,
+                            summary_text: "- Task [job_mid] done".into(),
+                            error_snippet: None,
+                            progress_summary: None,
+                            is_terminal: true,
+                        })
+                        .await;
+                }
+                ToolResult {
+                    call_id: String::new(),
+                    content: "ok".into(),
+                    is_error: false,
+                    images: vec![],
+                    exit_status: None,
+                    background_meta: None,
+                }
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(PushOnceAndTriggerTool {
+            coord: coord_tool_ref,
+            pushed: AtomicBool::new(false),
+        }));
+        let provider = Arc::new(ScriptedRoundsProvider::new(
+            vec![
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "probe_tool".into(),
+                        arguments: "{}".into(),
+                    }),
+                    StreamEvent::Done { truncated: false },
+                ],
+                vec![
+                    StreamEvent::TextDelta("finished".into()),
+                    StreamEvent::Done { truncated: false },
+                ],
+            ],
+            0,
+        ));
+        let hook = Arc::new(BoundaryAndSubmitRecorder::new());
+        let mut handle = Agent::builder()
+            .provider(provider)
+            .tools(reg.mount(&["probe_tool"]))
+            .hook(hook.clone())
+            .task_coordinator(coord)
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "run".into(),
+                images: vec![],
+            })
+            .unwrap();
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                break;
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(
+            *hook.seen_rounds.lock().unwrap(),
+            vec![1, 2],
+            "mid-turn interrupt must keep round advancing 1 -> 2 without resetting to 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_ctl_calls_are_exempt_from_loop_fuses() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(DummyTaskCtlTool));
+        let mut rounds = Vec::new();
+        for i in 1..=9 {
+            rounds.push(vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: format!("tc_{i}"),
+                    name: "task_ctl".into(),
+                    arguments: r#"{"action":"list"}"#.into(),
+                }),
+                StreamEvent::Done { truncated: false },
+            ]);
+        }
+        rounds.push(vec![
+            StreamEvent::TextDelta("completed after polling".into()),
+            StreamEvent::Done { truncated: false },
+        ]);
+
+        let mut handle = Agent::builder()
+            .provider(Arc::new(ScriptedRoundsProvider::new(rounds, 0)))
+            .tools(reg.mount(&["task_ctl"]))
+            .tool_loop_policy(ToolLoopPolicy::default())
+            .build()
+            .spawn();
+
+        handle
+            .commands
+            .send(AgentCommand::SendMessage {
+                text: "wait".into(),
+                images: vec![],
+            })
+            .unwrap();
+        let mut terminal = None;
+        while let Some(ev) = handle.events.recv().await {
+            if let AgentEvent::TurnComplete { reason } = ev {
+                terminal = Some(reason);
+                break;
+            }
+        }
+        handle.commands.send(AgentCommand::Shutdown).unwrap();
+        let _ = handle.task.await;
+
+        assert_eq!(
+            terminal,
+            Some(StopReason::Stopped),
+            "9 identical task_ctl calls must not trip RepeatLoop or ToolLoopDetected"
+        );
+    }
+
+    #[test]
+    fn last_visible_anchor_includes_visible_system_event_but_skips_plain_synthetic() {
+        let mut convo = Conversation::new();
+        let mut plain_syn = Message::synthetic_user("hidden");
+        plain_syn.id = Some("m-hidden".into());
+        convo.messages.push(plain_syn);
+
+        let mut sys_ev = Message::visible_system_event("visible event", sample_meta(), None);
+        sys_ev.id = Some("m-ev".into());
+        convo.messages.push(sys_ev);
+
+        assert_eq!(
+            RunningAgent::last_visible_anchor(&convo).as_deref(),
+            Some("m-ev")
         );
     }
 }

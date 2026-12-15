@@ -202,6 +202,8 @@ pub struct CodingParts {
     /// Reprepare within the same CodingRuntime must reuse this exact Arc so detached
     /// background jobs remain visible to control tools and StatusReminder.
     pub(crate) bash_runtime: Arc<BashRuntimeState>,
+    /// 后台任务生命周期协调器（与 `bash_runtime` 绑定，并在同会话重建间复用）。
+    pub(crate) task_coordinator: Arc<jeikcode_kernel::task_coordinator::TaskCoordinator>,
     /// Capability-graph decision made at prepare time. Like request-user-input,
     /// changing the master switch requires a capability reprepare; provider-only
     /// reassembly must not advertise a tool absent from the mounted catalog.
@@ -348,6 +350,11 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // 绝不能回退到进程级 `legacy_bash_runtime_state()`——那会让同进程内多个会话共享
     // 一个任务注册表，导致 A 会话 Stop/被回收时误杀 B 会话正在执行的前台 run_command。
     let bash_runtime = reuse_bash_runtime.unwrap_or_else(|| Arc::new(BashRuntimeState::new()));
+    let task_coordinator = bash_runtime.coordinator().unwrap_or_else(|| {
+        let coord = Arc::new(jeikcode_kernel::task_coordinator::TaskCoordinator::new());
+        bash_runtime.attach_coordinator(Arc::clone(&coord));
+        coord
+    });
     let context_window = Arc::new(std::sync::atomic::AtomicU32::new(cfg.context_window));
 
     // Always-on core: neutral fs/bash toolset + codeintel. Vision gating: a VL model
@@ -431,7 +438,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             register_coding_tools_with_vision_and_bash_state(
                 &mut child_reg,
                 false,
-                Arc::clone(&bash_runtime),
+                Arc::new(BashRuntimeState::child_isolated()),
             );
             jeikcode_capabilities::codeintel::register_codeintel_tools_with_mode(
                 &mut child_reg,
@@ -870,6 +877,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
 
     Ok(CodingParts {
         bash_runtime: Arc::clone(&bash_runtime),
+        task_coordinator: Arc::clone(&task_coordinator),
         shared_cwd: std::sync::Arc::new(std::sync::RwLock::new(cfg.working_dir.clone())),
         plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         bypass_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1691,6 +1699,7 @@ pub fn assemble(
         .middleware(parts.approval.clone())
         // LIVE cwd handle (not the immutable pin): /cd mutates parts.shared_cwd.
         .working_dir_shared(parts.shared_cwd.clone())
+        .task_coordinator(Arc::clone(&parts.task_coordinator))
         .chat_options(cfg.chat_options.clone())
         // Cache-friendly task-boundary stub + hard-overflow recovery ladder (stub→truncate
         // →drain+LLM-summary). Stubs old tool results once utilization crosses the threshold
@@ -3496,7 +3505,7 @@ mod tests {
             "subagent provider slot must be present when subagent is enabled"
         );
 
-        let bash_runtime = Arc::new(BashRuntimeState::new());
+        let bash_runtime = Arc::new(BashRuntimeState::child_isolated());
         let mut child_reg = ToolRegistry::new();
         register_coding_tools_with_vision_and_bash_state(&mut child_reg, false, bash_runtime);
         let codeintel_mode =
@@ -4069,5 +4078,15 @@ mod tests {
         assert!(first_real_after_same
             .text
             .contains("Current session ID: sid-gamma-copy"));
+    }
+
+    #[test]
+    fn child_isolated_bash_runtime_rejects_parent_coordinator_binding() {
+        let isolated = Arc::new(BashRuntimeState::child_isolated());
+        let coord = Arc::new(jeikcode_kernel::task_coordinator::TaskCoordinator::new());
+        isolated.attach_coordinator(coord);
+        isolated.bind_session("parent-session-should-ignore");
+        assert!(isolated.coordinator().is_none());
+        assert!(isolated.session_id().is_none());
     }
 }

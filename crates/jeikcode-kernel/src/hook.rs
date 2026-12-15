@@ -204,6 +204,10 @@ pub trait LifecycleHooks: Send + Sync {
     /// Mutate the conversation. PERMANENT (stored).
     async fn turn_start(&self, _convo: &mut Conversation) {}
 
+    /// 中轮 Steer 及并入的后台中断完成 `convo.push` 之后、`convo.model_history()` 之前调用，
+    /// 用于往当批末条真实转向消息尾部补注日期与实时 `<back_process>` 活体快照。
+    async fn after_steered_pushed(&self, _convo: &mut Conversation) {}
+
     /// Before EACH LLM request (every round). Mutate the OUTGOING messages.
     /// EPHEMERAL: operates on a per-request clone, NOT stored — projections never
     /// poison the prefix cache. `ctx` carries round / max_rounds. Provider-side
@@ -432,6 +436,12 @@ impl LifecycleHooks for HookChain {
     async fn turn_start(&self, convo: &mut Conversation) {
         for h in &self.hooks {
             h.turn_start(convo).await;
+        }
+    }
+
+    async fn after_steered_pushed(&self, convo: &mut Conversation) {
+        for h in &self.hooks {
+            h.after_steered_pushed(convo).await;
         }
     }
 

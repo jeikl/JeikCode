@@ -1,0 +1,741 @@
+//! Adaptive-Sentry 2.0 进程级内存并发调度核（L0 零环依赖）。
+//!
+//! 职责边界：
+//! - 使用单一 `std::sync::Mutex<CoordState>` 统管活跃后台任务账本、中断邮箱与 `held_turn` 挂起状态；
+//! - 严格禁止跨 `.await` 或 OS syscall 持锁；
+//! - 提供 `enter_promotion_gate` 优先举手门闸、`claim_task_exit` 单发退出认领、`cancel_tasks` 分域停机
+//!   以及 `120s -> 240s` 梯度保活心跳时间推进；
+//! - 定义跨 `jeikcode-kernel` / `jeikcode-capabilities` / `jeikcode-coding` / `jeikcode-daemon`
+//!   共享的强类型系统事件元数据 `SystemEventMeta` 与 `SystemEventKind`。
+
+use crate::tool::TaskKind;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Notify};
+use tokio_util::sync::CancellationToken;
+
+/// 梯度保活脉冲初始间隔（首检 2 分钟）。
+pub const INITIAL_PULSE_STEP_SECS: u64 = 120;
+/// 梯度保活脉冲封顶间隔（4 分钟，低于主流 Provider 5 分钟 Prompt Cache TTL）。
+pub const MAX_PULSE_STEP_SECS: u64 = 240;
+
+/// 强类型可见系统事件分类（全端统一渲染与事件路由基准，严禁文本猜想）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemEventKind {
+    TaskCompleted,
+    TaskFailed,
+    UserTerminated,
+    ExternalKilled,
+    HardTimeout,
+    HardTimeoutWarning,
+    DaemonRestarted,
+    ProgressPulse,
+}
+
+impl SystemEventKind {
+    /// 判断是否为阶段进度脉冲（用于关键细节折叠策略与冷折叠区别对待）。
+    pub const fn is_progress_pulse(self) -> bool {
+        matches!(self, Self::ProgressPulse)
+    }
+
+    /// 返回对应的 `<system-event type="...">` 属性值。
+    pub const fn wire_event_type(self) -> &'static str {
+        match self {
+            Self::ProgressPulse => "background_task_progress",
+            Self::HardTimeoutWarning => "hard_timeout_warning",
+            Self::TaskCompleted
+            | Self::TaskFailed
+            | Self::UserTerminated
+            | Self::ExternalKilled
+            | Self::HardTimeout
+            | Self::DaemonRestarted => "background_tasks_interrupt",
+        }
+    }
+
+    /// 返回对应的 `<system-event priority="...">` 属性值。
+    pub const fn wire_priority(self) -> &'static str {
+        match self {
+            Self::HardTimeoutWarning => "urgent",
+            Self::ProgressPulse => "normal",
+            Self::TaskCompleted
+            | Self::TaskFailed
+            | Self::UserTerminated
+            | Self::ExternalKilled
+            | Self::HardTimeout
+            | Self::DaemonRestarted => "immediate",
+        }
+    }
+}
+
+/// 系统事件卡片关联的单个后台任务快照（供 UI 结构化渲染卡片与日志抽屉联动）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemEventTaskRef {
+    pub task_id: String,
+    pub kind: TaskKind,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub duration_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_summary: Option<String>,
+}
+
+/// 挂在 `Message` / `DisplayRecord` / `AgentEvent::VisibleSystemEvent` 上的强类型事件元数据。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemEventMeta {
+    pub kind: SystemEventKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<SystemEventTaskRef>,
+}
+
+/// 任务在协调器内部的单发退出互斥状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveState {
+    Running,
+    DrainingExit,
+}
+
+/// 统一停机作用域，取代旧版散落的裸杀函数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CancelScope {
+    /// 仅停止当前 Turn 的前台/20s 升级后台任务，严格豁免 `DetachedService`。
+    TurnForegroundOnly,
+    /// 会话删除、项目清理或显式全局关闭：连同常驻 `DetachedService` 一并停止。
+    AllSessionTasks,
+    /// 指定 `task_id` 精准停机（UI 卡片点停 / `task_ctl action=kill`）。
+    SingleTask(String),
+}
+
+/// 投递至 `TaskCoordinator` 中断邮箱的后台事件条目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterruptEvent {
+    pub task_id: String,
+    pub kind: TaskKind,
+    pub event_kind: SystemEventKind,
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub duration_secs: u64,
+    pub log_path: Option<String>,
+    pub summary_text: String,
+    pub error_snippet: Option<String>,
+    pub progress_summary: Option<String>,
+    pub is_terminal: bool,
+}
+
+/// 注册在协调器共享账本中的活跃任务记录。
+#[derive(Clone, Debug)]
+pub struct TrackedTaskEntry {
+    pub task_id: String,
+    pub kind: TaskKind,
+    pub state: LiveState,
+    pub command: String,
+    pub pid: u32,
+    pub log_path: Option<String>,
+    pub hard_limit_secs: u64,
+    pub started_at_ms: u64,
+    pub started_at: Instant,
+    pub warning_sent: bool,
+    pub kill: CancellationToken,
+}
+
+struct CoordState {
+    events: Vec<InterruptEvent>,
+    tasks: HashMap<String, TrackedTaskEntry>,
+    waiting_in_held_turn: bool,
+    wakeup_tx: Option<mpsc::UnboundedSender<()>>,
+    pulse_step_secs: u64,
+    last_api_activity_at: Instant,
+}
+
+/// RAII 提升门闸守卫：构造时点亮 `promoting_active`，析构时熄灯并唤醒阻塞中的中断投递。
+pub struct PromotionGateGuard<'a> {
+    coord: &'a TaskCoordinator,
+}
+
+impl Drop for PromotionGateGuard<'_> {
+    fn drop(&mut self) {
+        self.coord.promoting_active.fetch_sub(1, Ordering::Release);
+        self.coord.barrier_notify.notify_waiters();
+    }
+}
+
+/// Adaptive-Sentry 2.0 核心并发协调器（`std::sync::Mutex` + 优先门闸 + 唤醒门铃）。
+pub struct TaskCoordinator {
+    state_mutex: Mutex<CoordState>,
+    promoting_active: AtomicUsize,
+    barrier_notify: Notify,
+    scheduler_notify: Notify,
+}
+
+impl Default for TaskCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskCoordinator {
+    pub fn new() -> Self {
+        Self {
+            state_mutex: Mutex::new(CoordState {
+                events: Vec::new(),
+                tasks: HashMap::new(),
+                waiting_in_held_turn: false,
+                wakeup_tx: None,
+                pulse_step_secs: INITIAL_PULSE_STEP_SECS,
+                last_api_activity_at: Instant::now(),
+            }),
+            promoting_active: AtomicUsize::new(0),
+            barrier_notify: Notify::new(),
+            scheduler_notify: Notify::new(),
+        }
+    }
+
+    /// 绑定外层调度器（`CodingRuntime`）持有的唤醒门铃发送端。
+    pub fn bind_wakeup_channel(&self, tx: mpsc::UnboundedSender<()>) {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.wakeup_tx = Some(tx);
+    }
+
+    /// 进入 20s 提升 / `confirm_promote` / `held_turn` 优先门闸（微秒级同步临界区）。
+    pub fn enter_promotion_gate(&self) -> PromotionGateGuard<'_> {
+        self.promoting_active.fetch_add(1, Ordering::Release);
+        PromotionGateGuard { coord: self }
+    }
+
+    /// 注册后台任务（20s 升级或 `background: true` 常驻）；当新增首个前台后台任务时复位 `120s` 脉冲步长。
+    pub fn register_task(&self, entry: TrackedTaskEntry) {
+        {
+            let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let had_promoted = g
+                .tasks
+                .values()
+                .any(|t| t.kind == TaskKind::PromotedForeground);
+            let is_promoted = entry.kind == TaskKind::PromotedForeground;
+            g.tasks.insert(entry.task_id.clone(), entry);
+            if is_promoted && !had_promoted {
+                g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
+                g.last_api_activity_at = Instant::now();
+            }
+        }
+        self.scheduler_notify.notify_one();
+    }
+
+    /// 原子认领后台任务退出通知签发权（`Running -> DrainingExit`），杜绝 2s 排空窗重复发卡。
+    pub fn claim_task_exit(&self, task_id: &str) -> bool {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = g.tasks.get_mut(task_id) {
+            if matches!(entry.state, LiveState::Running) {
+                entry.state = LiveState::DrainingExit;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 将中断事件推送到邮箱：若 `promoting_active > 0` 则异步礼让至提升门闸退出后执行；
+    /// 终结事件同步从活跃账本摘除，并在处于 `held_turn` 时按响唯一唤醒门铃。
+    pub async fn push_interrupt_blocking_gate(&self, event: InterruptEvent) {
+        let (should_wake, wakeup_tx) = loop {
+            let notified = self.barrier_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.promoting_active.load(Ordering::Acquire) == 0 {
+                let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if self.promoting_active.load(Ordering::Acquire) == 0 {
+                    if event.is_terminal {
+                        g.tasks.remove(&event.task_id);
+                        if !g
+                            .tasks
+                            .values()
+                            .any(|t| t.kind == TaskKind::PromotedForeground)
+                        {
+                            g.pulse_step_secs = INITIAL_PULSE_STEP_SECS;
+                        }
+                    }
+                    g.events.push(event);
+                    let wake = std::mem::replace(&mut g.waiting_in_held_turn, false);
+                    let tx = if wake { g.wakeup_tx.clone() } else { None };
+                    break (wake, tx);
+                }
+            }
+            notified.await;
+        };
+        self.scheduler_notify.notify_one();
+        if should_wake {
+            if let Some(tx) = wakeup_tx {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// 在 `StopReason::Stopped` 检查点持优先门闸尝试切入 `held_turn` 挂起态。
+    /// 若邮箱已有待交付事件或已无运行中的 `PromotedForeground`，立即撤销挂起并返回待交付事件切片。
+    pub fn try_enter_held_turn(&self) -> Result<(), Vec<InterruptEvent>> {
+        let _gate = self.enter_promotion_gate();
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let has_running_promoted = g.tasks.values().any(|t| {
+            t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
+        });
+        if !g.events.is_empty() || !has_running_promoted {
+            g.waiting_in_held_turn = false;
+            Err(std::mem::take(&mut g.events))
+        } else {
+            g.waiting_in_held_turn = true;
+            drop(g);
+            self.scheduler_notify.notify_one();
+            Ok(())
+        }
+    }
+
+    /// 状态 C / 状态 E：解除 `held_turn` 挂起标记并一次性抽干中断邮箱。
+    pub fn clear_held_turn_and_drain(&self) -> Vec<InterruptEvent> {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.waiting_in_held_turn = false;
+        std::mem::take(&mut g.events)
+    }
+
+    /// 无阻塞检查邮箱中是否存在未消费的中断事件。
+    pub fn has_pending_interrupts(&self) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        !g.events.is_empty()
+    }
+
+    /// 一次性抽干邮箱中全部已就绪中断事件（Epoch Drain）。
+    pub fn drain_pending_interrupts(&self) -> Vec<InterruptEvent> {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut g.events)
+    }
+
+    /// 查询当前是否仍有处于 `Running` 态的前台托管任务。
+    pub fn has_running_promoted(&self) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.tasks.values().any(|t| {
+            t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
+        })
+    }
+
+    /// 查询当前是否仍有任意存活的 `DetachedService` 常驻后台任务（供看门狗豁免判定）。
+    pub fn has_running_detached(&self) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.tasks
+            .values()
+            .any(|t| t.kind == TaskKind::DetachedService && matches!(t.state, LiveState::Running))
+    }
+
+    /// 仅拷贝当前处于 `Running` 态的 `PromotedForeground` 任务快照（供锁外体检与超限裁决）。
+    pub fn running_promoted_snapshot(&self) -> Vec<TrackedTaskEntry> {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        g.tasks
+            .values()
+            .filter(|t| {
+                t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 查询指定任务是否仍注册且处于 `Running` 态。
+    pub fn is_task_running(&self, task_id: &str) -> bool {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(
+            g.tasks.get(task_id),
+            Some(entry) if matches!(entry.state, LiveState::Running)
+        )
+    }
+
+    /// 记录一次真实模型 API 交互，顺延全局唯一保活心跳时钟。
+    pub fn record_api_activity(&self) {
+        {
+            let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            g.last_api_activity_at = Instant::now();
+        }
+        self.scheduler_notify.notify_one();
+    }
+
+    /// 计算下次 `ProgressPulse` 保底检查截至时刻（仅当 `Running` 态 `PromotedForeground` 非空时激活）。
+    pub fn next_pulse_deadline(&self) -> Option<Instant> {
+        let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let has_running_promoted = g.tasks.values().any(|t| {
+            t.kind == TaskKind::PromotedForeground && matches!(t.state, LiveState::Running)
+        });
+        if has_running_promoted {
+            Some(g.last_api_activity_at + Duration::from_secs(g.pulse_step_secs))
+        } else {
+            None
+        }
+    }
+
+    /// 推送完一次阶段巡检后推进心跳时钟：`120s -> 240s`（封顶 `240s`）并刷新活动时间戳。
+    pub fn advance_pulse_after_emit(&self) {
+        {
+            let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            g.last_api_activity_at = Instant::now();
+            g.pulse_step_secs = MAX_PULSE_STEP_SECS;
+        }
+        self.scheduler_notify.notify_one();
+    }
+
+    /// 原子认领任务一次性 120s 临界预警发送资格；仅首个调用方返回 `true`。
+    pub fn mark_warning_sent(&self, task_id: &str) -> bool {
+        let mut g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        match g.tasks.get_mut(task_id) {
+            Some(entry) if matches!(entry.state, LiveState::Running) && !entry.warning_sent => {
+                entry.warning_sent = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 订阅全局脉冲调度器的账本变化通知。
+    pub fn scheduler_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.scheduler_notify.notified()
+    }
+
+    /// 按作用域取消后台任务并触发内部取消令牌；所有阻塞 syscall 都在锁外由调用方处理。
+    pub fn cancel_tasks(&self, scope: CancelScope) -> Vec<TrackedTaskEntry> {
+        let matched: Vec<TrackedTaskEntry> = {
+            let g = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            g.tasks
+                .values()
+                .filter(|entry| match &scope {
+                    CancelScope::TurnForegroundOnly => entry.kind == TaskKind::PromotedForeground,
+                    CancelScope::AllSessionTasks => true,
+                    CancelScope::SingleTask(target_id) => entry.task_id == *target_id,
+                })
+                .cloned()
+                .collect()
+        };
+        for entry in &matched {
+            entry.kill.cancel();
+        }
+        self.scheduler_notify.notify_one();
+        matched
+    }
+
+    /// 将一批就绪中断事件合并格式化为纯净英文 `<system-event>` 正文与强类型元数据。
+    pub fn format_interrupt_message(events: &[InterruptEvent]) -> (String, SystemEventMeta) {
+        let dominant_kind = dominant_event_kind(events);
+        let task_refs: Vec<SystemEventTaskRef> = events
+            .iter()
+            .map(|ev| SystemEventTaskRef {
+                task_id: ev.task_id.clone(),
+                kind: ev.kind,
+                command: ev.command.clone(),
+                exit_code: ev.exit_code,
+                duration_secs: ev.duration_secs,
+                log_path: ev.log_path.clone(),
+                error_snippet: ev.error_snippet.clone(),
+                progress_summary: ev.progress_summary.clone(),
+            })
+            .collect();
+        let meta = SystemEventMeta {
+            kind: dominant_kind,
+            tasks: task_refs,
+        };
+
+        let mut body = String::new();
+        body.push_str(&format!(
+            "<system-event type=\"{}\" priority=\"{}\">\n\n",
+            dominant_kind.wire_event_type(),
+            dominant_kind.wire_priority()
+        ));
+
+        match dominant_kind {
+            SystemEventKind::ProgressPulse => {
+                body.push_str("[System Notice: Background Task Progress Check]\n\n");
+                for ev in events {
+                    if !ev.summary_text.trim().is_empty() {
+                        body.push_str(ev.summary_text.trim());
+                        body.push_str("\n\n");
+                    } else {
+                        body.push_str(&format!(
+                            "- Task [{}] `{}` running for {}\n",
+                            ev.task_id,
+                            ev.command,
+                            format_duration_compact(ev.duration_secs)
+                        ));
+                    }
+                }
+                body.push_str(
+                    "[Scheduling Discipline]: Continue any independent tasks if present, or stop calling tools with a brief update to stay suspended until the next checkpoint or completion.",
+                );
+            }
+            SystemEventKind::HardTimeoutWarning => {
+                body.push_str("[System Warning: Background Task Approaching Hard Timeout]\n\n");
+                for ev in events {
+                    body.push_str(ev.summary_text.trim());
+                    body.push_str("\n\n");
+                }
+                body.push_str(
+                    "[Action Required]: If the process is nearly finished and still producing output, you may wait briefly; otherwise call `task_ctl(action=\"kill\", task_id=...)` to collect final logs and unblock.",
+                );
+            }
+            SystemEventKind::UserTerminated => {
+                body.push_str("[System Interrupt: Background Task Terminated by User]\n\n");
+                for ev in events {
+                    body.push_str(ev.summary_text.trim());
+                    body.push_str("\n\n");
+                }
+                body.push_str(
+                    "[Core Execution Discipline]: Respect the user's explicit cancellation intent. Do NOT automatically rerun the stopped command; pause and confirm the next step with the user.",
+                );
+            }
+            SystemEventKind::ExternalKilled => {
+                body.push_str(
+                    "[System Interrupt: Background Task Terminated by External Process/Signal]\n\n",
+                );
+                for ev in events {
+                    body.push_str(ev.summary_text.trim());
+                    body.push_str("\n\n");
+                }
+                body.push_str(
+                    "[Action Required]: Do NOT blindly retry the terminated process; inspect the retained log path above and clarify the cause with the user before restarting.",
+                );
+            }
+            SystemEventKind::HardTimeout => {
+                body.push_str(
+                    "[System Interrupt: Background Task Killed at Configured Hard Timeout]\n\n",
+                );
+                for ev in events {
+                    body.push_str(ev.summary_text.trim());
+                    body.push_str("\n\n");
+                }
+                body.push_str(
+                    "[Action Required]: Inspect the preserved log file above, adjust scope or parameters, and report the timeout cause before continuing.",
+                );
+            }
+            SystemEventKind::DaemonRestarted => {
+                body.push_str(
+                    "[System Interrupt: Prior Daemon Restart Ended Unfinished Tasks]\n\n",
+                );
+                for ev in events {
+                    body.push_str(ev.summary_text.trim());
+                    body.push_str("\n\n");
+                }
+                body.push_str(
+                    "[Action Required]: Review the preserved log tails above and decide with the user whether to rerun any interrupted task.",
+                );
+            }
+            SystemEventKind::TaskFailed | SystemEventKind::TaskCompleted => {
+                body.push_str("[System Interrupt: Background Tasks Finished]\n\n");
+                for ev in events {
+                    if !ev.summary_text.trim().is_empty() {
+                        body.push_str(ev.summary_text.trim());
+                        body.push_str("\n\n");
+                    } else {
+                        let status = match ev.exit_code {
+                            Some(0) => "Completed (Exit Code 0)".to_string(),
+                            Some(code) => format!("Failed (Exit Code {code})"),
+                            None => "Terminated".to_string(),
+                        };
+                        body.push_str(&format!(
+                            "- Task [{}] `{}`: {} ({})\n",
+                            ev.task_id,
+                            ev.command,
+                            status,
+                            format_duration_compact(ev.duration_secs)
+                        ));
+                    }
+                }
+                body.push_str(
+                    "[Instruction]: Use these completed background task results directly in your next decision.",
+                );
+            }
+        }
+
+        body.push_str("\n\n</system-event>");
+        (body, meta)
+    }
+}
+
+fn dominant_event_kind(events: &[InterruptEvent]) -> SystemEventKind {
+    // 优先级：用户手动中止 > 硬超时 > 外部强杀 > 服务重启 > 临界预警 > 失败 > 完成 > 巡检
+    let rank = |kind: SystemEventKind| -> u8 {
+        match kind {
+            SystemEventKind::UserTerminated => 8,
+            SystemEventKind::HardTimeout => 7,
+            SystemEventKind::ExternalKilled => 6,
+            SystemEventKind::DaemonRestarted => 5,
+            SystemEventKind::HardTimeoutWarning => 4,
+            SystemEventKind::TaskFailed => 3,
+            SystemEventKind::TaskCompleted => 2,
+            SystemEventKind::ProgressPulse => 1,
+        }
+    };
+    events
+        .iter()
+        .map(|e| e.event_kind)
+        .max_by_key(|k| rank(*k))
+        .unwrap_or(SystemEventKind::TaskCompleted)
+}
+
+/// 将秒数格式化为紧凑时长字符串（例如 `48s`、`2m15s`、`1h02m`）。
+pub fn format_duration_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m{s}s")
+        }
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h{m:02}m")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn sample_entry(id: &str, kind: TaskKind) -> TrackedTaskEntry {
+        TrackedTaskEntry {
+            task_id: id.into(),
+            kind,
+            state: LiveState::Running,
+            command: format!("cmd-{id}"),
+            pid: 1000,
+            log_path: Some(format!("/tmp/{id}.log")),
+            hard_limit_secs: 3600,
+            started_at_ms: 1_700_000_000_000,
+            started_at: Instant::now(),
+            warning_sent: false,
+            kill: CancellationToken::new(),
+        }
+    }
+
+    fn sample_exit_event(id: &str, kind: TaskKind) -> InterruptEvent {
+        InterruptEvent {
+            task_id: id.into(),
+            kind,
+            event_kind: SystemEventKind::TaskCompleted,
+            command: format!("cmd-{id}"),
+            exit_code: Some(0),
+            duration_secs: 12,
+            log_path: Some(format!("/tmp/{id}.log")),
+            summary_text: format!("- Task [{id}] completed cleanly."),
+            error_snippet: None,
+            progress_summary: None,
+            is_terminal: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn promotion_barrier_orders_concurrent_exit_after_held_turn_entry() {
+        let coord = Arc::new(TaskCoordinator::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        coord.bind_wakeup_channel(tx);
+        coord.register_task(sample_entry("job_1", TaskKind::PromotedForeground));
+
+        let gate = coord.enter_promotion_gate();
+        let coord_bg = Arc::clone(&coord);
+        let push_handle = tokio::spawn(async move {
+            coord_bg
+                .push_interrupt_blocking_gate(sample_exit_event(
+                    "job_1",
+                    TaskKind::PromotedForeground,
+                ))
+                .await;
+        });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !coord.has_pending_interrupts(),
+            "interrupt must wait while promotion gate is held"
+        );
+
+        {
+            let mut g = coord.state_mutex.lock().unwrap();
+            g.waiting_in_held_turn = true;
+        }
+        drop(gate);
+
+        push_handle.await.unwrap();
+        assert!(
+            rx.try_recv().is_ok(),
+            "held_turn wakeup bell must ring once barrier releases and exit enters"
+        );
+        let drained = coord.drain_pending_interrupts();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].task_id, "job_1");
+        assert!(!coord.has_running_promoted());
+    }
+
+    #[test]
+    fn claim_task_exit_allows_only_first_winner() {
+        let coord = TaskCoordinator::new();
+        coord.register_task(sample_entry("job_dup", TaskKind::PromotedForeground));
+        assert!(coord.claim_task_exit("job_dup"));
+        assert!(!coord.claim_task_exit("job_dup"));
+        assert!(!coord.has_running_promoted());
+    }
+
+    #[test]
+    fn cancel_tasks_turn_foreground_exempts_detached_while_all_cancels_both() {
+        let coord = TaskCoordinator::new();
+        let fg = sample_entry("job_fg", TaskKind::PromotedForeground);
+        let bg = sample_entry("job_bg", TaskKind::DetachedService);
+        let fg_tok = fg.kill.clone();
+        let bg_tok = bg.kill.clone();
+        coord.register_task(fg);
+        coord.register_task(bg);
+
+        let cancelled_fg = coord.cancel_tasks(CancelScope::TurnForegroundOnly);
+        assert_eq!(cancelled_fg.len(), 1);
+        assert_eq!(cancelled_fg[0].task_id, "job_fg");
+        assert!(fg_tok.is_cancelled());
+        assert!(!bg_tok.is_cancelled());
+
+        let cancelled_all = coord.cancel_tasks(CancelScope::AllSessionTasks);
+        assert_eq!(cancelled_all.len(), 2);
+        assert!(bg_tok.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn gradient_pulse_escalates_120_to_240_cap_and_resets_when_empty() {
+        let coord = TaskCoordinator::new();
+        assert!(coord.next_pulse_deadline().is_none());
+
+        coord.register_task(sample_entry("job_p", TaskKind::PromotedForeground));
+        let first_step = {
+            let g = coord.state_mutex.lock().unwrap();
+            g.pulse_step_secs
+        };
+        assert_eq!(first_step, 120);
+        assert!(coord.next_pulse_deadline().is_some());
+
+        coord.advance_pulse_after_emit();
+        assert_eq!(
+            coord.state_mutex.lock().unwrap().pulse_step_secs,
+            MAX_PULSE_STEP_SECS
+        );
+
+        coord
+            .push_interrupt_blocking_gate(sample_exit_event("job_p", TaskKind::PromotedForeground))
+            .await;
+        assert_eq!(
+            coord.state_mutex.lock().unwrap().pulse_step_secs,
+            INITIAL_PULSE_STEP_SECS
+        );
+        assert!(coord.next_pulse_deadline().is_none());
+    }
+}

@@ -109,6 +109,12 @@ pub struct DisplayRecord {
     pub severity: Option<NoticeSeverity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<NoticeStatus>,
+    /// 强类型后台系统事件元数据（仅由 `TaskCoordinator` 注入的可视化事件卡携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_event: Option<jeikcode_kernel::task_coordinator::SystemEventMeta>,
+    /// 只读回合根提问分组外键（独立于 `id`/`turn_id`/`part_id`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_root_message_id: Option<String>,
 }
 
 impl Default for DisplayRecord {
@@ -140,6 +146,8 @@ impl Default for DisplayRecord {
             revision: None,
             severity: None,
             status: None,
+            system_event: None,
+            turn_root_message_id: None,
         }
     }
 }
@@ -209,7 +217,9 @@ impl DisplayRecord {
             });
         }
         let content = if message.role == Role::User {
-            if let Some(raw) = message.display_text.as_deref() {
+            if message.system_event.is_some() {
+                message.text.clone()
+            } else if let Some(raw) = message.display_text.as_deref() {
                 raw.to_string()
             } else {
                 super::user_text_for_display(working_dir, &message.text)
@@ -271,6 +281,8 @@ impl DisplayRecord {
             revision: message.notice.as_ref().and_then(|notice| notice.revision),
             severity: message.notice.as_ref().map(|notice| notice.severity),
             status: message.notice.as_ref().map(|notice| notice.status),
+            system_event: message.system_event.clone(),
+            turn_root_message_id: message.turn_root_message_id.clone(),
             ..Self::default()
         }
     }
@@ -336,6 +348,13 @@ fn display_turn_prompt_id(records: &[DisplayRecord]) -> Option<String> {
                 && !record.synthetic
                 && record.internal_origin.as_deref() != Some("presentation")
         })
+        .or_else(|| {
+            records.iter().find(|record| {
+                record.role.eq_ignore_ascii_case("user")
+                    && record.system_event.is_some()
+                    && record.internal_origin.as_deref() != Some("presentation")
+            })
+        })
         .and_then(|record| record.id.clone())
         .filter(|id| !id.is_empty())
 }
@@ -345,7 +364,9 @@ fn display_turn_prompt_id(records: &[DisplayRecord]) -> Option<String> {
 fn display_completed_prompt_ids(records: &[DisplayRecord]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for record in records {
-        if !record.role.eq_ignore_ascii_case("user") || record.synthetic {
+        if !record.role.eq_ignore_ascii_case("user")
+            || (record.synthetic && record.system_event.is_none())
+        {
             continue;
         }
         if record.internal_origin.as_deref() == Some("presentation") {
@@ -527,9 +548,12 @@ fn index_rows_for_bytes(bytes: &[u8]) -> Vec<DisplayIndexRow> {
 #[derive(Clone, Debug)]
 struct TurnAnchor {
     id: Option<String>,
+    slice_start_id: Option<String>,
     text: String,
     display_text: Option<String>,
     synthetic: bool,
+    is_system_event_only: bool,
+    turn_root_message_id: Option<String>,
     start_index: usize,
 }
 
@@ -582,7 +606,8 @@ impl DisplayHook {
         // Re-anchor on the turn's prompt message (id first, then text) so the
         // display slice still starts at the real user question.
         let anchored = anchor.and_then(|anchor| {
-            anchor.id.as_deref().and_then(|id| {
+            let start_id = anchor.slice_start_id.as_deref().or(anchor.id.as_deref());
+            start_id.and_then(|id| {
                 convo
                     .messages
                     .iter()
@@ -624,7 +649,8 @@ impl DisplayHook {
             .filter(|message| {
                 !(skip_turn_diagnostics && message.is_display_only())
                     && !(prompt_flushed_to_ledger
-                        && (message.synthetic || message.role == Role::System))
+                        && ((message.synthetic && message.system_event.is_none())
+                            || message.role == Role::System))
                     // Kernel-injected `synthetic_user_with_images` messages carry tool images
                     // solely for the model & inflight recovery; UI filters synthetic rows, and
                     // writing base64 here would duplicate storage and hit MAX_JSONL_LINE_BYTES.
@@ -822,40 +848,62 @@ impl DisplayHook {
         anchor: Option<&TurnAnchor>,
     ) -> bool {
         let Some(anchor) = anchor else { return false };
-        // Host-driven synthetic continuations are not user questions.
-        if anchor.synthetic || turn_id == 0 || anchor.text.trim().is_empty() {
+        // 纯无提问的内部 synthetic continuation 或纯后台唤醒无人工提问时不写入 transcript_archive。
+        if anchor.is_system_event_only
+            || anchor.synthetic
+            || turn_id == 0
+            || anchor.text.trim().is_empty()
+        {
             return false;
         }
-        let anchor_pos = anchor.id.as_deref().and_then(|id| {
-            convo
-                .messages
-                .iter()
-                .position(|message| message.id.as_deref() == Some(id))
-        });
+        let anchor_pos = anchor
+            .slice_start_id
+            .as_deref()
+            .or(anchor.id.as_deref())
+            .and_then(|id| {
+                convo
+                    .messages
+                    .iter()
+                    .rposition(|message| message.id.as_deref() == Some(id))
+            });
         let mut records: Vec<DisplayRecord> = Vec::new();
+        let mut has_user_question_record = false;
         if let Some(start) = anchor_pos {
-            for (index, message) in convo.messages[start..].iter().enumerate() {
-                if message.role != Role::User || message.synthetic {
+            for message in &convo.messages[start..] {
+                if message.role != Role::User {
                     continue;
                 }
-                let mut record = DisplayRecord::from_message(
-                    &self.session_id,
-                    &self.working_dir,
-                    turn_id,
-                    u32::try_from(index).unwrap_or(u32::MAX),
-                    message,
-                );
-                // 与压缩归档行同一语义：它在模型上下文里不存在，编辑/删除必须禁用。
-                record.internal_origin = Some("transcript_archive".into());
-                records.push(record);
+                if message.system_event.is_some() {
+                    // Cancel 后 Block 1 系统事件卡仍留在主快照中，原样持久化保证与 snapshot 一致。
+                    let record = DisplayRecord::from_message(
+                        &self.session_id,
+                        &self.working_dir,
+                        turn_id,
+                        u32::try_from(records.len()).unwrap_or(u32::MAX),
+                        message,
+                    );
+                    records.push(record);
+                } else if !message.synthetic {
+                    has_user_question_record = true;
+                    let mut record = DisplayRecord::from_message(
+                        &self.session_id,
+                        &self.working_dir,
+                        turn_id,
+                        u32::try_from(records.len()).unwrap_or(u32::MAX),
+                        message,
+                    );
+                    // 与压缩归档行同一语义：它在模型上下文里不存在，编辑/删除必须禁用。
+                    record.internal_origin = Some("transcript_archive".into());
+                    records.push(record);
+                }
             }
         }
-        if records.is_empty() {
+        if !has_user_question_record {
             records.push(DisplayRecord {
                 v: DISPLAY_VERSION,
                 session_id: self.session_id.clone(),
                 turn_id,
-                index: 0,
+                index: u32::try_from(records.len()).unwrap_or(u32::MAX),
                 seq: 0,
                 role: "user".into(),
                 id: anchor.id.clone(),
@@ -864,6 +912,7 @@ impl DisplayHook {
                 }),
                 internal_origin: Some("transcript_archive".into()),
                 created_at: Some(u64::try_from(super::now_ms()).unwrap_or(0)),
+                turn_root_message_id: anchor.turn_root_message_id.clone(),
                 ..DisplayRecord::default()
             });
         }
@@ -924,19 +973,58 @@ impl DisplayHook {
 #[async_trait]
 impl LifecycleHooks for DisplayHook {
     async fn turn_start(&self, convo: &mut Conversation) {
-        let message = convo
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == Role::User && !message.synthetic)
-            .or_else(|| convo.messages.last());
-        let anchor = message.map(|message| TurnAnchor {
-            id: message.id.clone(),
-            text: message.text.clone(),
-            display_text: message.display_text.clone(),
-            synthetic: message.synthetic,
-            start_index: convo.messages.len(),
-        });
+        let len = convo.messages.len();
+        let anchor = match convo.messages.last() {
+            Some(last) if last.role == Role::User && !last.synthetic => {
+                // 若前面紧邻可见 Block 1 系统事件卡，将切片起点锁在 Block 1，同时保留真实提问 ID 作为回合幂等主键。
+                let slice_start_id = (len >= 2)
+                    .then(|| &convo.messages[len - 2])
+                    .filter(|prev| prev.role == Role::User && prev.system_event.is_some())
+                    .and_then(|prev| prev.id.clone())
+                    .or_else(|| last.id.clone());
+                Some(TurnAnchor {
+                    id: last.id.clone(),
+                    slice_start_id,
+                    text: last.text.clone(),
+                    display_text: last.display_text.clone(),
+                    synthetic: false,
+                    is_system_event_only: false,
+                    turn_root_message_id: last.turn_root_message_id.clone(),
+                    start_index: len,
+                })
+            }
+            Some(last) if last.role == Role::User && last.system_event.is_some() => {
+                // 纯 `<system-event>` 后台唤醒回合：直接以该事件卡自身 ID 为锚点，严禁倒序滑回上一轮提问。
+                Some(TurnAnchor {
+                    id: last.id.clone(),
+                    slice_start_id: last.id.clone(),
+                    text: last.text.clone(),
+                    display_text: None,
+                    synthetic: last.synthetic,
+                    is_system_event_only: true,
+                    turn_root_message_id: last.turn_root_message_id.clone(),
+                    start_index: len,
+                })
+            }
+            _ => {
+                let message = convo
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::User && !message.synthetic)
+                    .or_else(|| convo.messages.last());
+                message.map(|message| TurnAnchor {
+                    id: message.id.clone(),
+                    slice_start_id: message.id.clone(),
+                    text: message.text.clone(),
+                    display_text: message.display_text.clone(),
+                    synthetic: message.synthetic,
+                    is_system_event_only: false,
+                    turn_root_message_id: message.turn_root_message_id.clone(),
+                    start_index: len,
+                })
+            }
+        };
         *self
             .state
             .lock()
@@ -1076,8 +1164,17 @@ impl LifecycleHooks for DisplayHook {
         );
         let skip_diagnostics = !state.notices.is_empty();
         if matches!(reason, StopReason::Cancelled) {
-            if !self
-                .write_slice_async(
+            let prompt_rolled_back = !state.prompt_flushed_to_ledger
+                && state.anchor.as_ref().is_some_and(|a| {
+                    !a.is_system_event_only
+                        && a.id.as_deref().is_some_and(|id| {
+                            !convo.messages.iter().any(|m| m.id.as_deref() == Some(id))
+                        })
+                });
+            let wrote = if prompt_rolled_back {
+                false
+            } else {
+                self.write_slice_async(
                     convo,
                     ctx.turn_id,
                     state.anchor.as_ref(),
@@ -1085,7 +1182,8 @@ impl LifecycleHooks for DisplayHook {
                     state.prompt_flushed_to_ledger,
                 )
                 .await
-            {
+            };
+            if !wrote {
                 let _ = self
                     .write_cancelled_user_async(convo, ctx.turn_id, state.anchor.as_ref())
                     .await;
@@ -4107,5 +4205,156 @@ mod tests {
             .iter()
             .all(|r| r.id.as_deref() != Some("a2_partial")));
         assert_eq!(snap_rows.last().unwrap().id.as_deref(), Some("u3"));
+    }
+
+    #[tokio::test]
+    async fn display_hook_anchors_block1_block2_and_pure_system_event_wakeups() {
+        use jeikcode_kernel::hook::TurnCtx;
+        use jeikcode_kernel::task_coordinator::{
+            SystemEventKind, SystemEventMeta, SystemEventTaskRef,
+        };
+        use jeikcode_kernel::tool::TaskKind;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = std::sync::Arc::new(SessionManager::with_root(dir.path()));
+        let sid = "s-display-phase2-bp1234";
+        let hook = DisplayHook::new(std::sync::Arc::clone(&mgr), sid, dir.path());
+        let meta = SystemEventMeta {
+            kind: SystemEventKind::TaskCompleted,
+            tasks: vec![SystemEventTaskRef {
+                task_id: "job_bp".into(),
+                kind: TaskKind::PromotedForeground,
+                command: "cargo test".into(),
+                exit_code: Some(0),
+                duration_secs: 22,
+                log_path: Some("/tmp/job_bp.log".into()),
+                error_snippet: None,
+                progress_summary: None,
+            }],
+        };
+
+        // 先完成第 1 轮真实提问落盘，使 display.jsonl 从 turn_id=1 起建立有效账本
+        let mut convo = Conversation::default();
+        let mut u1 = Message::user("first real ask");
+        u1.id = Some("u-1".into());
+        convo.push(u1);
+        hook.turn_start(&mut convo).await;
+        convo.push(Message::assistant("reply 1", vec![]));
+        let ctx1 = TurnCtx {
+            turn_id: 1,
+            ..TurnCtx::default()
+        };
+        hook.turn_complete(&convo, &jeikcode_kernel::event::StopReason::Stopped, &ctx1)
+            .await;
+
+        // 断点 1 + 3：纯系统事件唤醒轮（preceded by turn 1 real user + assistant）
+        let mut ev1 = Message::visible_system_event(
+            "<system-event>done 1</system-event>",
+            meta.clone(),
+            Some("u-1".into()),
+        );
+        ev1.id = Some("ev-1".into());
+        convo.push(ev1);
+
+        hook.turn_start(&mut convo).await;
+        convo.push(Message::assistant("ack wakeup", vec![]));
+        let ctx2 = TurnCtx {
+            turn_id: 2,
+            ..TurnCtx::default()
+        };
+        hook.on_turn_checkpoint(&convo, &ctx2).await;
+
+        // 断点 2：在 prompt_flushed_to_ledger == true 后新写入的中轮系统事件卡也必须留存
+        let mut mid_ev = Message::visible_system_event(
+            "<system-event>pulse</system-event>",
+            meta.clone(),
+            Some("u-1".into()),
+        );
+        mid_ev.id = Some("ev-mid".into());
+        convo.push(mid_ev);
+        convo.push(Message::assistant("after mid pulse", vec![]));
+        hook.turn_complete(&convo, &jeikcode_kernel::event::StopReason::Stopped, &ctx2)
+            .await;
+
+        let (disp_meta, rows) = mgr.read_display(sid).unwrap().unwrap();
+        let turn2_rows: Vec<_> = rows.iter().filter(|r| r.turn_id == 2).collect();
+        assert!(turn2_rows.iter().any(|r| r.id.as_deref() == Some("ev-1")));
+        assert!(turn2_rows.iter().any(|r| r.id.as_deref() == Some("ev-mid")));
+        assert!(
+            turn2_rows.iter().all(|r| r.id.as_deref() != Some("u-1")),
+            "pure system_event wakeup must not drag prior turn u-1 into turn 2 slice: {turn2_rows:?}"
+        );
+        assert!(
+            disp_meta.admitted_prompt_ids.contains(&"u-1".to_string())
+                && disp_meta.admitted_prompt_ids.contains(&"ev-1".to_string())
+                && disp_meta
+                    .admitted_prompt_ids
+                    .contains(&"ev-mid".to_string()),
+            "admitted_prompt_ids={:?}",
+            disp_meta.admitted_prompt_ids
+        );
+
+        // 断点 3 回归：紧接第二轮纯系统事件唤醒 ev-2（与 turn 2 共用同一个 u-1 历史前置），不得被误跳
+        let mut ev2 = Message::visible_system_event(
+            "<system-event>done 2</system-event>",
+            meta.clone(),
+            Some("u-1".into()),
+        );
+        ev2.id = Some("ev-2".into());
+        convo.push(ev2);
+        hook.turn_start(&mut convo).await;
+        convo.push(Message::assistant("ack wakeup 2", vec![]));
+        let ctx2b = TurnCtx {
+            turn_id: 3,
+            ..TurnCtx::default()
+        };
+        hook.turn_complete(&convo, &jeikcode_kernel::event::StopReason::Stopped, &ctx2b)
+            .await;
+        let (_, rows_after_ev2) = mgr.read_display(sid).unwrap().unwrap();
+        assert!(
+            rows_after_ev2
+                .iter()
+                .any(|r| r.id.as_deref() == Some("ev-2")),
+            "second pure system_event wakeup must not be skipped"
+        );
+
+        // 断点 4：前置 Block 1 + 用户 Block 2 在 Cancel 后，Block 1 原样落盘而 Block 2 落为 transcript_archive
+        let mut block1 = Message::visible_system_event(
+            "<system-event>stopped task</system-event>",
+            meta,
+            Some("u-1".into()),
+        );
+        block1.id = Some("ev-block1".into());
+        convo.push(block1);
+        let rollback_len = convo.messages.len();
+        let mut block2 = Message::user("cancelled ask");
+        block2.id = Some("u-cancel".into());
+        convo.push(block2);
+
+        hook.turn_start(&mut convo).await;
+        convo.messages.truncate(rollback_len); // 模拟 kernel finish_cancelled 只回滚 Block 2
+        let ctx3 = TurnCtx {
+            turn_id: 4,
+            ..TurnCtx::default()
+        };
+        hook.turn_complete(
+            &convo,
+            &jeikcode_kernel::event::StopReason::Cancelled,
+            &ctx3,
+        )
+        .await;
+
+        let (_, rows_after) = mgr.read_display(sid).unwrap().unwrap();
+        let b1 = rows_after
+            .iter()
+            .find(|r| r.id.as_deref() == Some("ev-block1"))
+            .expect("consumed Block 1 must remain in display.jsonl after Cancel");
+        assert!(b1.system_event.is_some());
+        assert!(b1.internal_origin.is_none());
+        let b2 = rows_after
+            .iter()
+            .find(|r| r.id.as_deref() == Some("u-cancel"))
+            .expect("cancelled Block 2 must remain in display.jsonl as transcript_archive");
+        assert_eq!(b2.internal_origin.as_deref(), Some("transcript_archive"));
     }
 }

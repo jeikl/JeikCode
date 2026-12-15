@@ -436,6 +436,12 @@ pub struct Message {
     /// Sidecar — 仅用于历史气泡展示、大纲标题与会话重命名隔离，永不进入模型请求载体。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_text: Option<String>,
+    /// 强类型后台系统事件元数据（仅由 `TaskCoordinator` 注入的可视化事件卡携带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_event: Option<crate::task_coordinator::SystemEventMeta>,
+    /// 只读回合根提问分组外键（指向本场任务的真实用户主提问 `message.id`，独立于 `id`/`turn_id`/`part_id`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_root_message_id: Option<String>,
 }
 
 impl Message {
@@ -460,6 +466,8 @@ impl Message {
             id: None,
             notice: None,
             display_text: None,
+            system_event: None,
+            turn_root_message_id: None,
         }
     }
     pub fn user(text: impl Into<String>) -> Self {
@@ -483,6 +491,8 @@ impl Message {
             id: None,
             notice: None,
             display_text: None,
+            system_event: None,
+            turn_root_message_id: None,
         }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -506,6 +516,8 @@ impl Message {
             id: None,
             notice: None,
             display_text: None,
+            system_event: None,
+            turn_root_message_id: None,
         }
     }
     /// A tool RESULT. `is_error` is now STORED (a real adapter must echo it to the
@@ -535,6 +547,8 @@ impl Message {
             id: None,
             notice: None,
             display_text: None,
+            system_event: None,
+            turn_root_message_id: None,
         }
     }
     /// A KERNEL-INJECTED synthetic `Role::User` message (compaction cold summary or
@@ -565,6 +579,8 @@ impl Message {
             id: None,
             notice: None,
             display_text: None,
+            system_event: None,
+            turn_root_message_id: None,
         }
     }
     /// A KERNEL-INJECTED synthetic `Role::User` message that opens a new autonomous
@@ -574,6 +590,17 @@ impl Message {
     pub fn synthetic_turn(text: impl Into<String>) -> Self {
         let mut msg = Self::synthetic_user(text);
         msg.autonomous_turn = true;
+        msg
+    }
+    /// 构建模型与人类共享的可见后台系统事件消息（保留 `synthetic = true, autonomous_turn = false`）。
+    pub fn visible_system_event(
+        text: impl Into<String>,
+        meta: crate::task_coordinator::SystemEventMeta,
+        turn_root_message_id: Option<String>,
+    ) -> Self {
+        let mut msg = Self::synthetic_user(text);
+        msg.system_event = Some(meta);
+        msg.turn_root_message_id = turn_root_message_id;
         msg
     }
     /// A user message carrying inline `images` (multimodal input). Identical to
@@ -599,6 +626,8 @@ impl Message {
             id: None,
             notice: None,
             display_text: None,
+            system_event: None,
+            turn_root_message_id: None,
         }
     }
     /// A KERNEL-INJECTED `Role::User` message carrying `images` — used by the agent
@@ -627,6 +656,8 @@ impl Message {
             id: None,
             notice: None,
             display_text: None,
+            system_event: None,
+            turn_root_message_id: None,
         }
     }
 
@@ -908,7 +939,10 @@ impl Conversation {
         // Wall-clock sidecar for WebUI send/reply labels. User = send time;
         // assistant = the moment this round is persisted (turn complete for
         // that bubble). Never sent to the model.
-        if m.created_at_ms == 0 && matches!(m.role, Role::User | Role::Assistant) && !m.synthetic {
+        if m.created_at_ms == 0
+            && matches!(m.role, Role::User | Role::Assistant)
+            && (!m.synthetic || m.system_event.is_some())
+        {
             m.created_at_ms = wall_now_ms();
         }
         // Stable identity: assign at the single append seam so a stored message
