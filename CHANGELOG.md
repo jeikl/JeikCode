@@ -21,6 +21,58 @@
   - 具体缺陷修复与行为改善说明...
 -->
 
+## v7.6.0 (2026-12-15)
+
+**v7.6.0 consolidates the entire v7.6.0-beta.0 through v7.6.0-beta.2 cycle on top of v7.5.6. It delivers Smart Pre-Compaction, window-adaptive tool budgets, unified multimodal compression, `&project` cross-workspace referencing (#132), in-chat commit diffs (#129), sidebar slot locks and accelerated penetrating search, a Global/Mainland China mirror switcher with auto-persisted installer config and Stop Update control, unified empty-asset onboarding without upgrade popups, and strengthened tool scheduling and network security.**
+
+- **[Updater, Mirrors & Onboarding Experience] Mirror Switcher, Silent Empty-Asset Bootstrap & Guided Setup**:
+  - **Download Source Switcher & Stop Update Control**: Added a `[ Global | Mainland China ]` download source switcher with latency probing, four built-in China mirrors (`https://v4.gh-proxy.org` Preferred, `https://gh-proxy.org`, `https://v6.gh-proxy.org`, `https://g.blfrp.cn`), custom mirror management, and global persistence across WebUI, Desktop, TUI (`/update`), and CLI (`up`, `down`, `update`); added a clickable **Stop Update** button to abort stalled downloads and switch mirrors cleanly, while querying official version metadata/notes from `jeikcode.top` and distributing installers via GitHub with mirror priority and fallback.
+  - **Platform Installers & Mirror Auto-Persistence**: Upgraded `install.sh` and `install.ps1` with guided Desktop/TUI setup, English prompts, UTF-8 output, `-y`/`-n` non-interactive flags, non-blocking Windows desktop installer completion, and automatic persistence of China mirror settings in `~/.jeikcode/config.toml` when installed via a mirror.
+  - **Silent Empty-Asset Initialization & Coordinated Onboarding**: Automatically populate default configuration and prompt assets when asset files are missing or empty without triggering an upgrade diff modal (preserving installer-written mirror settings) while keeping TUI and WebUI sync aligned; enabled first-run onboarding across both WebUI and Desktop, chaining smoothly after upgrade diff reviews without modal overlap.
+  - **TUI & Standalone CLI Onboarding Polish**: Eliminated triplicate onboarding wizard redraws on Windows terminals, removed the legacy startup `git` plugin-marketplace check, pre-highlighted the detected UI language, started CLI `PATH` detection earlier in onboarding (with simplified language labels), and extended standalone binary self-check timeouts for antivirus scans.
+
+- **[Smart Compaction, Context & Multimodal] Precompute Mode, Adaptive Budgets & Unified Image Lifecycle**:
+  - **Smart Pre-Compaction & Overhauled Prompts**: Added background precompute compaction alongside Legacy mode with live-reloadable settings (`compact_threshold`, `precompact_lead_tokens` with Auto mode, `precompact_max_threshold`, `fresh_keep_ratio`), 0ms turn-boundary swap, 95% deadlock takeover, giant single-turn step splitting, and live TODO / `<subagents>` / `<background-work>` state injection; unified warm and cold compaction onto a 3-section overwrite template with `<active-edited-reads>` tagging and anchor inheritance.
+  - **Window-Adaptive Tool Budgets & Session Params**: Scaled `read` (`500–900` lines / `28–50 KiB`), virtual `artifact://` reads (`250` lines / `24 KiB`), and general tool output budgets continuously around the `256K` anchor with lazy disk spilling, stale turn cleanup outside the latest 3 turns, and automatic artifact eviction; separated per-session request parameters (live context-window and thinking-history switching with cold-start restore and sync), enabled archived session forking (#136), preserved cancelled-turn token usage, and fixed post-compaction display order.
+  - **Unified Multimodal Compression & Hysteresis Control**: Replaced `image_keep_turns` with `image_clean_scope`, `max_single_request_images` (preserving the 24 MiB base64 budget at the default 10-image cap), `max_history_images`, `max_history_image_mb`, and `image_compression_mode` across WebUI, TUI, and daemon; unified proportional compression, full tool-output image scanning, outbound hysteresis pruning (protecting Turn-1 user images and the latest image), automatic half-decay retry, and `supports_vision` fallback.
+
+- **[Sidebar, Penetrating Search, Collaboration & Live Metrics] Slot Locks, `&` References, Commit Diffs & Observability**:
+  - **Sidebar Slot Locks & Non-Blocking Purge**: Added drag reordering and slot locking for unpinned projects/sessions (click to lock, double-click to unlock), intra-zone pinned reordering, compact three-dot project controls, and non-blocking background project purge with cross-instance sync.
+  - **Cross-Project Penetrating Search & Acceleration**: Search across all projects (including hidden projects and scheduled tasks) covering titles, prompts, replies, reasoning, tool args/outputs/subtasks, and notices with direct Ctrl+F jump; added status (`all`/`running`/`idle`) and second-precision time filters (`first_request`/`last_active`), superseded request cancellation, and accelerated history scanning.
+  - **Cross-Workspace `&` References & In-Chat Commit Diffs**: Type `&project` or `&project/session` in the composer to inline-reference up to 8 read-only contexts (64 KiB budget, #132), and click any Git commit hash in chat to inspect split-pane multi-file diffs (#129).
+  - **Live Metrics, Stream Recovery & UI Fixes**: Added live TTFT and client-perceived TPS telemetry (fixing narrow composer overlap), dual-arc context usage ring with compaction shortcut and inline custom context input, automatic WebSocket stream recovery, cross-device clock alignment with interactive/review wait pausing, draggable prompt/approval cards with notification session badges, chronological Key Details ordering (keeping failed cards collapsed under Key Details), BiDi/Arabic content typography, explicit `null` vs. omitted `PATCH` handling (#124), and resolution of the **Send Now** user-input deadlock (#136).
+
+- **[Tools, Kernel, Security & Desktop] Priority Waves, Strict Search, Network Policies & 11-Locale Docs**:
+  - **Priority Wave Scheduling & Anti-Blind-Scan Search**: Added `priority` wave ordering and opt-in `require_prior_success` gating across `run_command`, `write`, `edit`, and `todo_write`; unified `grep`/`glob` scan completeness with parallel traversal, binary skipping, fast directory hints, zero-leak sensitive path counting (removing `include_sensitive`), fail-closed `grep` path/regex boundaries, aligned `WinPID` notices, parallel `git` `ETXTBSY` probe retries, and `BashTool` `BASH_ENV`/login fixes.
+  - **Subagent Convergence, Capabilities & Protocol Fixes**: Disabled the experimental `task` subagent tool by default (`JEIKCODE_SUBAGENT=1` for opt-in) with hardcoded concurrency caps removed, shipped `Toolcall Batch` as a built-in prompt, streamlined execution rules, added `models.dev` cross-voted capability recommendations on refresh, routed runtime reasoning changes smoothly, unified stream retry handling, and fixed OpenAI Responses metadata separation.
+  - **Security Hardening & Zero-Dependency Desktop**: Added `[security.network]` access policies (#128, #135), SSRF and custom `base_url` key exfiltration blocks (#127), desktop URI/origin restrictions (#126) and active-origin shutdown preference (#125); statically linked MSVC CRT on Windows (`vcruntime140.dll`-free), preserved native Windows paths (#133), opened directories directly in Explorer (#131), suppressed console/logon flashes (#123), skipped setup wizards in managed services, and restored elevated Windows autostart (#130).
+  - **11-Locale Documentation & Release Distribution**: Replaced legacy `site/` with an enlarged 11-locale `docs-site` featuring Mainland China mirror guides and latency benchmarks, updated configuration guides, lazy-loaded historical release notes with 30s timeouts and code copy toolbars, and updated GitHub Releases and all 12 READMEs with quickstart commands and a Mainland China download shortcut.
+
+---
+
+- **[更新升级、镜像源与引导体验] 下载源切换、空资产静默初始化及跨端向导优化**：
+  - **下载源切换与停止更新控制**：新增 `[ 全球 | 中国大陆 ]` 下载源切换与并发测速，内置四个大陆镜像（`https://v4.gh-proxy.org` 首选、`https://gh-proxy.org`、`https://v6.gh-proxy.org`、`https://g.blfrp.cn`）并支持自定义镜像增删管理，跨 WebUI、桌面端、TUI（`/update`）与 CLI（`up`、`down`、`update`）全局生效；更新弹窗支持随时点击**停止更新**强制中止挂起下载并切换镜像；版本检测与公告继续走 `jeikcode.top`，安装包分发回归 GitHub 并优先走选定镜像且自动回退。
+  - **安装脚本升级与镜像自动记忆**：全面升级 `install.sh` 与 `install.ps1`，支持全英文引导、UTF-8 编码、`-y`/`-n` 非交互参数与 Windows 桌面端非阻塞收尾；检测到通过镜像参数或环境变量安装后，自动将中国区更新源持久化写入 `~/.jeikcode/config.toml`。
+  - **空资产静默初始化与向导协同**：首次安装或资产文件全缺失/为空时自动静默写入全量默认配置与提示词（无损保留安装器写入的镜像与更新设置），不再误弹升级差异确认框，同时对齐 TUI 与 WebUI 的覆盖和同步行为；为 WebUI 与桌面端统一开启无模型首次向导，并在真实升级差异常驻确认后平滑衔接向导。
+  - **终端向导与单文件 CLI 自安装优化**：修复 Windows 终端向导连续弹出三次的重绘问题，移除过时的启动期 `git` 插件市场检查与警告，预设高亮当前识别语言（并简化原生语言选项），在引导流程前置并放宽后台 `PATH` 检测与单文件二进制版本校验超时。
+
+- **[智能预压缩、上下文与多模态] 无感预压缩、自适应工具预算与统一图片管控**：
+  - **新增智能预压缩（Precompute）**：与 Legacy 兼容模式并行支持，提供前端实时热调节水位、提前量（含 Auto 模式）与接管超时，支持后台异步预计算、回合边界 0ms 零闪烁替换、95% 最大水位防死锁接管、巨型单轮安全切分，并在提交时自动注入实时 TODO 与后台任务状态；统一热/冷态压缩为三段式覆盖模板并支持活跃读写标注与锚点继承。
+  - **窗口自适应工具预算与会话独立参数**：围绕 `256K` 上下文锚点连续缩放 `read`（`500–900` 行 / `28–50 KiB`）、`artifact://`（`250` 行 / `24 KiB`）与通用工具输出预算，实现懒落盘、冷 3 轮外失效内容清理及产物自动回收；支持独立热切换并同步每个会话的上下文窗口与思考历史参数，支持已归档会话直接分叉（#136）、取消回合保留已完成轮次 Token 占用并修复压缩展示倒置。
+  - **统一多模态图片压缩与滞回预算**：移除旧版基于轮次的 `image_keep_turns`，在多端统一采用 `image_clean_scope`、`max_single_request_images`（默认 10 张保持 24 MiB base64 预算）、`max_history_images`、`max_history_image_mb` 与 `image_compression_mode`；统一比例压缩与全工具返回图片扫描，引入纯出站滞回淘汰（硬保首轮用户图与最新 1 张图）、超限半衰重试与视觉能力降级。
+
+- **[侧栏管理、穿透检索、协作与性能观测] 槽位锁定、跨项目检索、`&` 引用与提交 Diff**：
+  - **侧栏槽位锁定与非阻塞清理**：支持未置顶项目/会话拖拽排序与槽位锁定（单击锁定、双击解锁）、置顶区排序、三点菜单收纳项目清理入口及非阻塞异步清理同步。
+  - **跨项目穿透检索与加速**：支持穿透全部项目（含隐藏项目与定时任务）检索标题与对话全分区并直跳 Ctrl+F 高亮定位，提供状态与精确到秒的时间筛选、过期请求取消及高速预筛优化。
+  - **跨工作区 `&` 引用与对话内提交 Diff**：输入 `&project` 或 `&project/session` 即可只读引入最多 8 个跨工作区参考上下文（64 KiB 预算，#132）；点击对话内 Git 提交哈希可直接打开左右分栏多文件 Diff 视图（#129）。
+  - **实时性能指标、断线恢复与交互修复**：新增实时 TTFT 与客户端感知 TPS 观测（修复窄窗重叠），双弧上下文用量环及快捷设置入口、WebSocket 休眠/断线自动恢复、跨设备计时对齐与等待暂停、可拖拽提问/审批卡片与徽章、「关键详情」时序修正（报错过程卡默认收起）、BiDi/阿拉伯语排版、严格区分 `PATCH` 显式 `null` 与省略字段（#124），以及修复「立即发送」提问弹窗死锁（#136）。
+
+- **[工具调度、安全加固、桌面端与文档] 优先级波次、反盲扫边界、零依赖运行与 11 语言站**：
+  - **优先级波次与反盲扫严格边界**：为 `run_command`、`write`、`edit`、`todo_write` 增加 `priority` 波次调度与按需 `require_prior_success` 门控；统一 `grep`/`glob` 搜索完整性标记与并行遍历，支持二进制跳过、极速目录提示、零泄露敏感路径计数（移除 `include_sensitive`）、缺失路径/非法正则严格报错、对齐 Windows `WinPID` 展示、并发 `git` 探测 `ETXTBSY` 重试及 Shell 递归/登录卡顿修复。
+  - **实验性子代理收敛、能力推荐与协议修复**：默认关闭实验性子代理（保留 `JEIKCODE_SUBAGENT=1`）并移除硬编码并发上限；内置 `Toolcall Batch` 提示词并精简核心规则；接入基于 `models.dev` 的刷新能力跨厂商推荐；修复同模型推理档位热切换、流式重试分类与 OpenAI Responses 元数据分离。
+  - **安全策略与零依赖 Windows 桌面端**：新增 `[security.network]` 访问策略与 SSRF 防护（#128、#135）、自定义 `base_url` 密钥防外泄保护（#127）、桌面外链协议与来源限制（#126）及活跃源关闭鉴权（#125）；Windows 静态链接 MSVC CRT 告别 `vcruntime140.dll` 依赖，保留原生 Windows 路径（#133），支持 Explorer 直开目录（#131）、消除后台与登录控制台黑框（#123）、托管服务跳过向导并修复提权开机自启（#130）。
+  - **11 语言文档站与分发对齐**：移除旧版 `site/` 并上线放大排版后的 11 语种 `docs-site`（含大陆推荐镜像指引、配置说明与 AI 安装提示），支持更新公告按需懒加载、30 秒超时与代码块复制工具栏，并同步升级 GitHub Release 与全 12 份 README 快速上手指南及中国大陆下载直达链接。
+
 ## v7.6.0-beta.2 (2026-12-15)
 
 - **[Onboarding, Asset Sync & TUI Experience] Silent Empty-Asset Initialization, Unified Onboarding Flow & Legacy Startup Cleanup**:
