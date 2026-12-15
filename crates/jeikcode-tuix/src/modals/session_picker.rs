@@ -699,7 +699,7 @@ fn last_assistant_reply_markdown(messages: &[jeikcode_kernel::message::Message])
 
 fn is_real_user_message(message: &jeikcode_kernel::message::Message) -> bool {
     use jeikcode_kernel::message::Role;
-    matches!(message.role, Role::User) && !message.synthetic
+    matches!(message.role, Role::User) && !message.synthetic && message.system_event.is_none()
 }
 
 pub(crate) fn replay_session(
@@ -763,6 +763,7 @@ pub(crate) fn replay_session(
     // rebuilt batch's `todo update #N` children can splice in task titles the
     // same way the live path does. (Also resets a prior session's panel/titles.)
     state.active_todos = crate::event_loop::todo_progress_from_board(&session.id);
+    state.active_bg_tasks.clear();
     crate::event_loop::sync_todo_titles(state);
     for (i, m) in session.messages.iter().enumerate() {
         if is_real_user_message(m) {
@@ -778,6 +779,11 @@ pub(crate) fn replay_session(
             seen_user = true;
         }
         match m.role {
+            Role::User if m.system_event.is_some() => {
+                if let Some(ref meta) = m.system_event {
+                    renderer.render(crate::event_loop::ui_line_for_system_event(meta, &m.text));
+                }
+            }
             Role::User if is_real_user_message(m) => {
                 let shown = m.display_text.clone().unwrap_or_else(|| {
                     jeikcode_capabilities::session::user_text_for_display(
@@ -1979,6 +1985,70 @@ mod tests {
 
         assert_eq!(payload.items[5].0, "↳ feature-login-retry");
         assert!(payload.items[5].1.contains(&format!("· {branch_label}")));
+    }
+
+    #[test]
+    fn replay_renders_system_event_without_creating_user_prompt_or_turn_break() {
+        use jeikcode_kernel::message::Message;
+        use jeikcode_kernel::task_coordinator::{
+            SystemEventKind, SystemEventMeta, SystemEventTaskRef,
+        };
+        use jeikcode_kernel::tool::TaskKind;
+
+        #[derive(Default)]
+        struct Rec {
+            lines: Vec<UiLine>,
+        }
+        impl Renderer for Rec {
+            fn render(&mut self, line: UiLine) {
+                self.lines.push(line);
+            }
+            fn flush(&mut self) {}
+            fn shutdown(&mut self) {}
+            fn reset(&mut self) {}
+            fn clear_screen(&mut self) {}
+            fn suspend_for_external(&mut self) {}
+            fn resume_from_external(&mut self) {}
+            fn flush_deferred(&mut self) {}
+        }
+
+        let mut u1 = Message::user("start build");
+        u1.id = Some("u1".into());
+        let a1 = Message::assistant("starting build", vec![]);
+        let mut sys = Message::user("<system-event>done</system-event>");
+        sys.synthetic = false; // 即使 synthetic 被省略，带 system_event 也绝不得被误当成人话
+        sys.system_event = Some(SystemEventMeta {
+            kind: SystemEventKind::TaskFailed,
+            tasks: vec![SystemEventTaskRef {
+                task_id: "job_9".into(),
+                kind: TaskKind::PromotedForeground,
+                command: "cargo test".into(),
+                exit_code: Some(1),
+                duration_secs: 25,
+                log_path: None,
+                error_snippet: None,
+                progress_summary: None,
+            }],
+        });
+        assert!(!is_real_user_message(&sys));
+
+        let mut session = Session::new(PathBuf::from("/tmp/x"));
+        session.messages = vec![u1, a1, sys];
+        let mut rec = Rec::default();
+        let mut state = UiState::with_unicode(true);
+        replay_session(&mut rec, &mut state, &session, false);
+
+        assert_eq!(
+            rec.lines
+                .iter()
+                .filter(|line| matches!(line, UiLine::User(_)))
+                .count(),
+            1
+        );
+        assert!(rec
+            .lines
+            .iter()
+            .any(|line| matches!(line, UiLine::Error(s) if s.contains("job_9"))));
     }
 }
 #[tokio::test]

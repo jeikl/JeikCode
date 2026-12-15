@@ -2,6 +2,7 @@ import { memo } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { VNode } from 'preact';
 import {
+  Activity,
   Brain,
   ChevronRight,
   Compass,
@@ -12,6 +13,7 @@ import {
   ListChecks,
   MessageCircleQuestion,
   Pencil,
+  ScrollText,
   Search,
   Terminal,
   Users,
@@ -39,7 +41,7 @@ import {
   toolRendersAsDiff,
 } from '../../lib/toolDisplay';
 import type { ToolRow } from '../../lib/toolRows';
-import { useSettings } from '../../settings';
+import { useSettings, useT } from '../../settings';
 import { Markdown } from '../Markdown';
 import {
   AssistantTurnFooter,
@@ -52,6 +54,7 @@ import { ReasoningBlock } from './ReasoningBlock';
 import { SessionTodoPanel } from './SessionTodoPanel';
 import { DiffStatBadge } from './ToolBits';
 import { ToolGroupView, ToolStatusTime } from './ToolViews';
+import { useTaskActions } from './taskActionsContext';
 
 function processClosedLabelKey(category: ProcessCategory): MsgKey {
   return `process.closed.${category}` as MsgKey;
@@ -148,6 +151,9 @@ function ProcessSummaryBadges({
     summary.additions > 0 ||
     summary.deletions > 0 ||
     summary.waitingApprovalCount > 0 ||
+    summary.promotedCount > 0 ||
+    summary.detachedCount > 0 ||
+    summary.progressPulseCount > 0 ||
     summary.errorCount > 0 ||
     summary.incompleteCount > 0;
   if (!hasStats) return null;
@@ -169,6 +175,23 @@ function ProcessSummaryBadges({
           {summary.waitingApprovalCount} {t('tool.waiting')}
         </span>
       )}
+      {summary.promotedCount > 0 && (
+        <span class="tool-group-badge promoted">
+          <span class="task-kind-dot kind-promoted" aria-hidden="true" />
+          {t('process.promotedSummary', { count: summary.promotedCount })}
+        </span>
+      )}
+      {summary.detachedCount > 0 && (
+        <span class="tool-group-badge detached">
+          <span class="task-kind-dot kind-detached" aria-hidden="true" />
+          {t('process.detachedSummary', { count: summary.detachedCount })}
+        </span>
+      )}
+      {summary.progressPulseCount > 0 && (
+        <span class="tool-group-badge pulse">
+          {t('process.pulseCount', { count: summary.progressPulseCount })}
+        </span>
+      )}
       {summary.errorCount > 0 && (
         <span class="tool-group-badge error">
           {summary.errorCount} {t('tool.failed')}
@@ -180,6 +203,81 @@ function ProcessSummaryBadges({
         </span>
       )}
     </span>
+  );
+}
+
+function ProcessPulseRow({
+  item,
+  search,
+}: {
+  item: Extract<ProcessItem, { kind: 'progress_pulse' }>;
+  search: string;
+}) {
+  const t = useT();
+  const taskActions = useTaskActions();
+  const tasks = item.systemEvent.tasks;
+  return (
+    <div class="process-pulse-row" dir="auto">
+      <div class="process-pulse-head">
+        <Activity size={13} strokeWidth={2} class="process-pulse-icon" />
+        <span class="process-pulse-title">{t('systemEvent.header.progressPulse')}</span>
+      </div>
+      {tasks.length > 0 ? (
+        <div class="process-pulse-tasks">
+          {tasks.map((task, idx) => {
+            const isDetached = task.kind === 'detached_service';
+            return (
+              <div class="process-pulse-task" key={`${task.task_id}:${idx}`}>
+                <span
+                  class={'task-kind-dot kind-' + (isDetached ? 'detached' : 'promoted')}
+                  aria-hidden="true"
+                />
+                <button
+                  type="button"
+                  class="process-pulse-task-id notranslate"
+                  translate={false}
+                  title={t('tool.locateTask')}
+                  onClick={() => taskActions?.locateTaskInDock(task.task_id)}
+                >
+                  {task.task_id}
+                </button>
+                {task.command && (
+                  <span class="process-pulse-cmd notranslate" translate={false}>
+                    {highlightText(task.command, search)}
+                  </span>
+                )}
+                {task.progress_summary && (
+                  <span class="process-pulse-summary">
+                    {highlightText(task.progress_summary, search)}
+                  </span>
+                )}
+                {taskActions && (
+                  <button
+                    type="button"
+                    class="process-pulse-log-btn"
+                    onClick={() =>
+                      taskActions.openTaskLog({
+                        taskId: task.task_id,
+                        command: task.command,
+                        kind: task.kind,
+                        logPath: task.log_path,
+                      })
+                    }
+                  >
+                    <ScrollText size={11} />
+                    <span>{t('tasks.viewLog')}</span>
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        item.text && (
+          <div class="process-pulse-summary">{highlightText(item.text, search)}</div>
+        )
+      )}
+    </div>
   );
 }
 
@@ -265,6 +363,20 @@ function renderProcessItems(
           ref={(el) => registerRef(owner, el)}
         >
           <ModelSwitchBadge model={item.model} />
+        </div>,
+      );
+      i += 1;
+      continue;
+    }
+    if (item.kind === 'progress_pulse') {
+      const owner = item.origIdx;
+      out.push(
+        <div
+          key={item.key}
+          class="process-entry-anchor"
+          ref={(el) => registerRef(owner, el)}
+        >
+          <ProcessPulseRow item={item} search={search} />
         </div>,
       );
       i += 1;

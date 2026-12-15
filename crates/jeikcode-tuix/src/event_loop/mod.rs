@@ -18169,8 +18169,19 @@ fn project_kernel_event(
                 output: result.content,
                 success: !result.is_error,
                 duration: started.elapsed(),
+                background_meta: result.background_meta,
             })
         }
+        Kernel::VisibleSystemEvent {
+            message_id,
+            text,
+            system_event,
+            ..
+        } => Some(AgentEvent::VisibleSystemEvent {
+            message_id,
+            text,
+            system_event,
+        }),
         Kernel::Usage(meta) => Some(project_token_usage(meta)),
         Kernel::Error { message, .. } => Some(AgentEvent::Error {
             error: message,
@@ -18208,6 +18219,81 @@ fn project_kernel_event(
         | Kernel::Compacted { .. }
         | Kernel::CompactionFailed { .. } => None,
         _ => None,
+    }
+}
+
+fn bg_task_badge_suffix(meta: &jeikcode_kernel::tool::ToolBackgroundMeta) -> String {
+    match meta.kind {
+        jeikcode_kernel::tool::TaskKind::PromotedForeground => {
+            crate::i18n::t(crate::i18n::Msg::BgTaskPromotedBadge { id: &meta.task_id }).into_owned()
+        }
+        jeikcode_kernel::tool::TaskKind::DetachedService => {
+            crate::i18n::t(crate::i18n::Msg::BgTaskDetachedBadge { id: &meta.task_id }).into_owned()
+        }
+    }
+}
+
+/// 将强类型 `SystemEventMeta` 映射为 TUI 滚动历史中的语义行（零文本猜测）。
+pub(crate) fn ui_line_for_system_event(
+    meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
+    raw_text: &str,
+) -> UiLine {
+    use jeikcode_kernel::task_coordinator::SystemEventKind;
+    let header_msg = match meta.kind {
+        SystemEventKind::TaskCompleted => crate::i18n::Msg::SysEventTaskCompleted,
+        SystemEventKind::TaskFailed => crate::i18n::Msg::SysEventTaskFailed,
+        SystemEventKind::UserTerminated => crate::i18n::Msg::SysEventUserTerminated,
+        SystemEventKind::ExternalKilled => crate::i18n::Msg::SysEventExternalKilled,
+        SystemEventKind::HardTimeout => crate::i18n::Msg::SysEventHardTimeout,
+        SystemEventKind::HardTimeoutWarning => crate::i18n::Msg::SysEventHardTimeoutWarning,
+        SystemEventKind::DaemonRestarted => crate::i18n::Msg::SysEventDaemonRestarted,
+        SystemEventKind::ProgressPulse => crate::i18n::Msg::SysEventProgressPulse,
+    };
+    let header = crate::i18n::t(header_msg).into_owned();
+    let detail = if !meta.tasks.is_empty() {
+        meta.tasks
+            .iter()
+            .map(|task| {
+                let cmd = if task.command.chars().count() > 48 {
+                    let prefix: String = task.command.chars().take(45).collect();
+                    format!("{prefix}...")
+                } else {
+                    task.command.clone()
+                };
+                if let Some(code) = task.exit_code {
+                    format!("{} [exit={}] {}", task.task_id, code, cmd)
+                } else {
+                    format!("{} {}", task.task_id, cmd)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        raw_text
+            .trim()
+            .strip_prefix("<system-event")
+            .and_then(|s| s.split_once('>').map(|(_, rest)| rest))
+            .unwrap_or(raw_text)
+            .trim_end_matches("</system-event>")
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let line = if detail.is_empty() {
+        format!("[{header}]")
+    } else {
+        format!("[{header}] {detail}")
+    };
+    match meta.kind {
+        SystemEventKind::TaskFailed | SystemEventKind::HardTimeout => UiLine::Error(line),
+        SystemEventKind::UserTerminated
+        | SystemEventKind::ExternalKilled
+        | SystemEventKind::HardTimeoutWarning
+        | SystemEventKind::DaemonRestarted => UiLine::Warning(line),
+        SystemEventKind::TaskCompleted | SystemEventKind::ProgressPulse => UiLine::Muted(line),
     }
 }
 
@@ -21127,7 +21213,12 @@ fn handle_agent_event(
             output,
             success,
             duration,
+            background_meta,
         } => {
+            let bg_badge = background_meta.as_ref().map(|meta| {
+                state.note_bg_task_started(meta.task_id.clone(), meta.kind);
+                bg_task_badge_suffix(meta)
+            });
             crate::trace::set_bash("after_exec");
             crate::trace::pulse_now(
                 "TOOL",
@@ -21240,10 +21331,14 @@ fn handle_agent_event(
                         }
                     })
                     .unwrap_or_else(|| display_tool_name_short(&name));
+                let badge_part = bg_badge
+                    .as_deref()
+                    .map(|b| format!(" {b}"))
+                    .unwrap_or_default();
                 renderer.render(UiLine::ToolGroupChildUpdate {
                     batch_id,
                     call_id: call_id.clone(),
-                    new_text: format!("  {} {}{}", child_glyph, prefix, suffix),
+                    new_text: format!("  {} {}{}{}", child_glyph, prefix, suffix, badge_part),
                 });
                 renderer.flush();
                 return;
@@ -21382,6 +21477,15 @@ fn handle_agent_event(
                             .count();
                         (added, removed)
                     });
+                    let summary = if let Some(ref badge) = bg_badge {
+                        if summary.is_empty() {
+                            badge.clone()
+                        } else {
+                            format!("{summary} {badge}")
+                        }
+                    } else {
+                        summary
+                    };
                     renderer.render(UiLine::ToolResult {
                         success,
                         summary,
@@ -21889,6 +21993,15 @@ fn handle_agent_event(
             // truncation detector (`prompt_tokens` reported by the proxy
             // is implausibly low for the body we sent).
             renderer.render(UiLine::Warning(w));
+            renderer.flush();
+        }
+        AgentEvent::VisibleSystemEvent {
+            message_id: _,
+            text,
+            system_event,
+        } => {
+            state.apply_system_event_tasks(&system_event);
+            renderer.render(ui_line_for_system_event(&system_event, &text));
             renderer.flush();
         }
         AgentEvent::HookWarningHint(msg) => {
@@ -23389,6 +23502,14 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
         };
         Some((
             crate::i18n::t(hint_msg).into_owned(),
+            crate::render::HintSeverity::Info,
+        ))
+    } else if !state.active_bg_tasks.is_empty() {
+        Some((
+            crate::i18n::t(crate::i18n::Msg::StatusBgTasksBadge {
+                count: state.active_bg_tasks.len(),
+            })
+            .into_owned(),
             crate::render::HintSeverity::Info,
         ))
     } else if jeikcode_config::config::runtime_state::is_dead() {

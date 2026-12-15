@@ -307,6 +307,17 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
             format!("Не удалось установить JeikCode CLI в PATH: {error}").into(),
         Msg::AttachMaxImagesLimit { limit } =>
             format!("К одному запросу можно прикрепить не более {limit} изображений. Лимит можно увеличить в настройках системы.").into(),
+        Msg::StatusBgTasksBadge { count } => format!("Фоновых задач: {count}").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[в фоне {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[фоновая служба {id}]").into(),
+        Msg::SysEventTaskCompleted => "Фоновая задача завершена".into(),
+        Msg::SysEventTaskFailed => "Ошибка фоновой задачи".into(),
+        Msg::SysEventUserTerminated => "Задача остановлена пользователем".into(),
+        Msg::SysEventExternalKilled => "Фоновый процесс завершён внешним сигналом".into(),
+        Msg::SysEventHardTimeout => "Превышен жёсткий лимит времени, задача остановлена".into(),
+        Msg::SysEventHardTimeoutWarning => "Задача приближается к жёсткому лимиту времени".into(),
+        Msg::SysEventDaemonRestarted => "Незавершённая задача утрачена после перезапуска службы".into(),
+        Msg::SysEventProgressPulse => "Периодическая проверка прогресса".into(),
         _ => super::en::en(msg),
     }
 }

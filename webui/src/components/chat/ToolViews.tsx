@@ -25,6 +25,7 @@ import type { ToolRow } from '../../lib/toolRows';
 import { showToast } from '../Toast';
 import { highlightText } from './highlight';
 import { DiffStatBadge, ToolStatusIcon } from './ToolBits';
+import { useTaskActions } from './taskActionsContext';
 
 export function ToolGroupView({ tools, search }: { tools: ToolRow[]; search: string }) {
   const t = useT();
@@ -35,6 +36,8 @@ export function ToolGroupView({ tools, search }: { tools: ToolRow[]; search: str
   // incomplete = 结果未知（工具被中断 / 结果帧丢失），既不是成功也不是失败。
   const errorCount = tools.filter((tool) => tool.status === 'error').length;
   const incompleteCount = tools.filter((tool) => tool.status === 'incomplete').length;
+  const promotedCount = tools.filter((tool) => tool.status === 'promoted').length;
+  const detachedCount = tools.filter((tool) => tool.status === 'detached').length;
   const runningCount = tools.filter((tool) => tool.status === 'pending' || tool.status === 'waiting_approval').length;
 
   // 关键过滤：只有真正执行了写/编辑/全局替换类工具或命令时，才计入“修改文件数”；git diff 等只读检查绝不计入已修改文件数！
@@ -64,6 +67,18 @@ export function ToolGroupView({ tools, search }: { tools: ToolRow[]; search: str
             {runningCount > 0 && (
               <span class="tool-group-badge running">
                 {runningCount} {t('tool.running')}
+              </span>
+            )}
+            {promotedCount > 0 && (
+              <span class="tool-group-badge promoted">
+                <span class="task-kind-dot kind-promoted" aria-hidden="true" />
+                {t('process.promotedSummary', { count: promotedCount })}
+              </span>
+            )}
+            {detachedCount > 0 && (
+              <span class="tool-group-badge detached">
+                <span class="task-kind-dot kind-detached" aria-hidden="true" />
+                {t('process.detachedSummary', { count: detachedCount })}
               </span>
             )}
             {errorCount > 0 && (
@@ -154,13 +169,24 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
 
   const costMs = resolveToolCostMs(tool, nowMs);
   const switchMs = tool.switch_ms;
-  const showCost = costMs != null || (tool.started_at != null && tool.status !== 'pending');
+  const isBgHandled = tool.status === 'promoted' || tool.status === 'detached';
+  const showCost = costMs != null || isBgHandled || (tool.started_at != null && tool.status !== 'pending');
   if (!running && !waitingInteractive && !showCost) return null;
 
   // 运行中保持提示文本稳定，避免 500ms 刷新 `title` 导致原生悬浮提示反复闪烁消失。
+  const statusTip =
+    tool.status === 'promoted'
+      ? t('tool.statusPromoted')
+      : tool.status === 'detached'
+        ? t('tool.statusDetached')
+        : running
+          ? t('tool.running')
+          : costMs == null
+            ? '—'
+            : formatToolTiming(costMs);
   const title = t('tool.metricsTip', {
     switch: switchMs == null ? '—' : formatToolTiming(switchMs),
-    cost: running ? t('tool.running') : costMs == null ? '—' : formatToolTiming(costMs),
+    cost: statusTip,
   });
   const settledSeconds = formatToolSeconds(costMs);
   const cls =
@@ -170,9 +196,13 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
         ? 'error'
         : tool.status === 'incomplete'
           ? 'warning'
-          : running || tool.status === 'pending'
-            ? 'live'
-            : 'muted';
+          : tool.status === 'promoted'
+            ? 'promoted'
+            : tool.status === 'detached'
+              ? 'detached'
+              : running || tool.status === 'pending'
+                ? 'live'
+                : 'muted';
 
   return (
     <span class={'tool-status-time ' + cls} title={title} aria-label={title}>
@@ -182,8 +212,14 @@ export function ToolStatusTime({ tool }: { tool: ToolRow }) {
       {tool.status === 'done' && <span class="tool-status-mark" aria-hidden="true">✓</span>}
       {tool.status === 'error' && <span class="tool-status-mark" aria-hidden="true">×</span>}
       {tool.status === 'incomplete' && <span class="tool-status-mark" aria-hidden="true">!</span>}
+      {tool.status === 'promoted' && <span class="task-kind-dot kind-promoted" aria-hidden="true" />}
+      {tool.status === 'detached' && <span class="task-kind-dot kind-detached" aria-hidden="true" />}
       <span class="tool-status-time-value">
-        {waitingInteractive ? t('tool.waiting') : settledSeconds}
+        {waitingInteractive
+          ? t('tool.waiting')
+          : isBgHandled && costMs == null
+            ? (tool.status === 'detached' ? t('tool.statusDetached') : t('tool.statusPromoted'))
+            : settledSeconds}
       </span>
     </span>
   );
@@ -200,6 +236,7 @@ export function ToolRowView({
   forceVersion?: number;
 }) {
   const t = useT();
+  const taskActions = useTaskActions();
   const userCollapsedRef = useRef(false);
   const userManuallyExpandedRef = useRef(false);
   const outputRef = useRef<HTMLPreElement>(null);
@@ -295,8 +332,15 @@ export function ToolRowView({
       tool.subtasks?.[0]?.description || tool.subtasks?.[0]?.label,
   });
 
+  const bgToneClass =
+    tool.status === 'promoted'
+      ? ' is-bg-promoted'
+      : tool.status === 'detached'
+        ? ' is-bg-detached'
+        : '';
+
   return (
-    <div class={'tool-body kind-' + category + ' notranslate'} translate={false}>
+    <div class={'tool-body kind-' + category + bgToneClass + ' notranslate'} translate={false}>
       <div
         class="tool-header notranslate"
         translate={false}
@@ -339,6 +383,23 @@ export function ToolRowView({
         {diffStats && (
           <DiffStatBadge additions={diffStats.additions} deletions={diffStats.deletions} />
         )}
+        {tool.task_id && (tool.status === 'promoted' || tool.status === 'detached') && (
+          <button
+            type="button"
+            class={'tool-bg-task-pill kind-' + (tool.status === 'detached' ? 'detached' : 'promoted')}
+            title={t('tool.locateTask')}
+            onClick={(e) => {
+              e.stopPropagation();
+              taskActions?.locateTaskInDock(tool.task_id!);
+            }}
+          >
+            <span
+              class={'task-kind-dot kind-' + (tool.status === 'detached' ? 'detached' : 'promoted')}
+              aria-hidden="true"
+            />
+            <span>{tool.task_id}</span>
+          </button>
+        )}
         <ToolStatusTime tool={tool} />
         {hasDetail && (
           <span class={'tool-chevron' + (expanded ? ' expanded' : '')}>▾</span>
@@ -353,6 +414,22 @@ export function ToolRowView({
           <div class="tool-detail-meta">
             <span>{t('tool.switch')}: {tool.switch_ms == null ? '—' : formatToolTiming(tool.switch_ms)}</span>
             <span>{t('tool.cost')}: {formatToolTiming(resolveToolCostMs(tool, serverNowMs()))}</span>
+            {tool.task_id && taskActions && (
+              <button
+                type="button"
+                class="tool-detail-log-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  taskActions.openTaskLog({
+                    taskId: tool.task_id!,
+                    command: compactDisplay.params.map((p) => p.text).join('') || undefined,
+                    kind: tool.background_kind,
+                  });
+                }}
+              >
+                {t('tasks.viewLog')}
+              </button>
+            )}
           </div>
           <ToolExpandedBody tool={tool} outputRef={outputRef} search={search} />
         </>

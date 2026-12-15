@@ -1491,5 +1491,16 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::RemoteTlsErrNoDomainConfigured => "尚未配置自有域名。".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("域名 {domain} 尚未签发 Let's Encrypt 证书，请点击「应用」申请。").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("未找到域名 {domain} 的私钥文件。").into(),
+        Msg::StatusBgTasksBadge { count } => format!("{count} 个后台任务").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[已转后台托管 {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[常驻后台 {id}]").into(),
+        Msg::SysEventTaskCompleted => "后台任务已完成".into(),
+        Msg::SysEventTaskFailed => "后台任务执行失败".into(),
+        Msg::SysEventUserTerminated => "任务已被手动终止".into(),
+        Msg::SysEventExternalKilled => "后台进程被外部终止".into(),
+        Msg::SysEventHardTimeout => "任务超时并强制终止".into(),
+        Msg::SysEventHardTimeoutWarning => "任务即将达到超时上限".into(),
+        Msg::SysEventDaemonRestarted => "服务重启前未完成任务说明".into(),
+        Msg::SysEventProgressPulse => "后台定时进度巡检".into(),
     }
 }

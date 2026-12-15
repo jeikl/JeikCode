@@ -739,6 +739,68 @@ export interface MessageNoticeInfo {
   status?: NoticeStatus;
 }
 
+export type TaskKind = 'promoted_foreground' | 'detached_service';
+
+export type SystemEventKind =
+  | 'task_completed'
+  | 'task_failed'
+  | 'user_terminated'
+  | 'external_killed'
+  | 'hard_timeout'
+  | 'hard_timeout_warning'
+  | 'daemon_restarted'
+  | 'progress_pulse';
+
+export interface SystemEventTaskRef {
+  task_id: string;
+  kind: TaskKind;
+  command: string;
+  exit_code?: number;
+  duration_secs: number;
+  log_path?: string;
+  error_snippet?: string;
+  progress_summary?: string;
+}
+
+export interface SystemEventMeta {
+  kind: SystemEventKind;
+  tasks: SystemEventTaskRef[];
+}
+
+export interface TaskView {
+  task_id: string;
+  kind: TaskKind;
+  pid: number;
+  command: string;
+  uptime_secs: number;
+  log_path: string;
+  hard_limit_secs: number;
+  started_at_ms: number;
+}
+
+export interface SessionTasksResponse {
+  tasks: TaskView[];
+  configured_max_timeout_secs: number;
+  server_now_ms: number;
+}
+
+export interface TaskLogResponse {
+  task_id: string;
+  session_id: string;
+  log_path: string;
+  lines: string[];
+  total_lines: number;
+  next_after_line: number;
+  running: boolean;
+}
+
+export interface TaskKillResponse {
+  ok: boolean;
+  task_id: string;
+  session_id: string;
+  killed: number;
+}
+
 export type SSEEvent =
   | { type: 'runtime_info'; provider: string; model: string }
   | { type: 'session_assigned'; session_id: string }
@@ -760,11 +822,13 @@ export type SSEEvent =
       type: 'tool_timing';
       id: string;
       name: string;
-      status: 'running' | 'done' | 'error' | 'incomplete';
+      status: 'running' | 'done' | 'error' | 'incomplete' | 'promoted' | 'detached';
       started_at: number;
       finished_at?: number;
       duration_ms?: number;
       switch_ms?: number;
+      task_id?: string;
+      background_kind?: TaskKind;
     }
   /** Display-only marker: a queued runtime model switch applied at this
    *  assistant round boundary. Never part of the model context. */
@@ -776,7 +840,16 @@ export type SSEEvent =
       requested_at: number;
       applied_at: number;
     }
-  | { type: 'tool_result'; id: string; name: string; output: string; success: boolean; duration_ms: number }
+  | {
+      type: 'tool_result';
+      id: string;
+      name: string;
+      output: string;
+      success: boolean;
+      duration_ms: number;
+      task_id?: string;
+      background_kind?: TaskKind;
+    }
   | { type: 'model_request_started'; request_id: number }
   | { type: 'model_first_token'; request_id: number; message_id: string; ttft_ms: number }
   | { type: 'model_perf_update'; request_id: number; message_id: string; ttft_ms: number; tps: number }
@@ -847,6 +920,14 @@ export type SSEEvent =
   | { type: 'command_output'; text: string }
   /** 本会话待发卡片队列的权威全量快照（`push_to_session_queue` 等带内来源）。 */
   | { type: 'queue_updated'; session_id: string; items: QueuedMessageApiItem[] }
+  | {
+      type: 'visible_system_event';
+      message_id: string;
+      text: string;
+      system_event: SystemEventMeta;
+      turn_root_message_id?: string;
+      created_at_ms?: number;
+    }
   | SessionMutationEvent;
 
 export interface ModelInfo {
@@ -1917,7 +1998,9 @@ export interface ToolCallInfo {
   duration_ms?: number;
   switch_ms?: number;
   /** Authoritative lifecycle from the metrics sidecar (cold-start display). */
-  status?: 'running' | 'done' | 'error' | 'incomplete';
+  status?: 'running' | 'done' | 'error' | 'incomplete' | 'promoted' | 'detached';
+  task_id?: string;
+  background_kind?: TaskKind;
 }
 
 export interface ToolResultInfo {
@@ -1929,7 +2012,9 @@ export interface ToolResultInfo {
   finished_at?: number;
   duration_ms?: number;
   switch_ms?: number;
-  status?: 'running' | 'done' | 'error' | 'incomplete';
+  status?: 'running' | 'done' | 'error' | 'incomplete' | 'promoted' | 'detached';
+  task_id?: string;
+  background_kind?: TaskKind;
 }
 
 export interface SessionMessage {
@@ -1977,6 +2062,10 @@ export interface SessionMessage {
   switch_to?: string;
   /** v5 结构化显示通知元数据（事件 id / 因果锚点 / 状态与修订号）。 */
   notice?: MessageNoticeInfo;
+  /** 后台调度产生的强类型系统事件元数据（五色系统事件卡及只读隔离基准）。 */
+  system_event?: SystemEventMeta;
+  /** 同场用户提问根消息 UUID（与内核 turn_id 独立）。 */
+  turn_root_message_id?: string;
 }
 
 export interface SessionTurnOutline {
@@ -4308,7 +4397,9 @@ export type GlobalWireEvent =
   /** Scheduled task configs/status changed, notify all clients to refresh schedules. */
   | { type: 'schedules_updated' }
   /** Remote access configuration or TLS provisioning state changed across instances. */
-  | { type: 'remote_access_updated'; status: RemoteAccessStatus };
+  | { type: 'remote_access_updated'; status: RemoteAccessStatus }
+  /** Session background tasks changed (promoted, completed, killed). */
+  | { type: 'tasks_changed'; session_id: string };
 
 const GLOBAL_EVENTS_IDLE_TIMEOUT_MS = 30_000;
 
@@ -5787,6 +5878,53 @@ export async function sendScheduleAiDialog(payload: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  return resp.json();
+}
+
+/** 查询会话当前存活的前台升级任务与常驻后台服务。 */
+export async function getSessionTasks(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SessionTasksResponse> {
+  const resp = await apiFetch(`/sessions/${encodeURIComponent(sessionId)}/tasks`, {
+    headers: authHeaders(),
+    signal,
+  });
+  observeServerTime(Number(resp.headers.get('x-jeikcode-server-time')) || undefined);
+  if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  const data = (await resp.json()) as SessionTasksResponse;
+  if (typeof data.server_now_ms === 'number') {
+    observeServerTime(data.server_now_ms);
+  }
+  return data;
+}
+
+/** 终止单个活跃后台任务并广播看板失效通知。 */
+export async function killSessionTask(taskId: string): Promise<TaskKillResponse> {
+  const resp = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/kill`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
+  return resp.json();
+}
+
+/** 分页读取后台任务日志文件（禁止直传任意路径，仅按 task_id 寻址）。 */
+export async function getSessionTaskLog(
+  taskId: string,
+  opts?: { afterLine?: number; limit?: number; sessionId?: string; signal?: AbortSignal },
+): Promise<TaskLogResponse> {
+  const q = new URLSearchParams();
+  if (opts?.afterLine != null) q.set('after_line', String(opts.afterLine));
+  if (opts?.limit != null) q.set('limit', String(opts.limit));
+  if (opts?.sessionId) q.set('session_id', opts.sessionId);
+  const qs = q.toString();
+  const path = `/tasks/${encodeURIComponent(taskId)}/log`;
+  const resp = await apiFetch(qs ? `${path}?${qs}` : path, {
+    headers: authHeaders(),
+    signal: opts?.signal,
   });
   if (!resp.ok) throw new Error(await readApiError(resp, `HTTP ${resp.status}`));
   return resp.json();

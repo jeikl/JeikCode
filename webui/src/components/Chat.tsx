@@ -78,7 +78,7 @@ const STEER_NATURAL_DRAIN_GRACE_MS = 1500;
  * （subscribe_live_with_replay），把已画完的正文/思考再落一遍。
  */
 const WATCH_REATTACH_AFTER_HIDDEN_MS = 60000;
-import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
+import { postChatPrompt, stopChat, postChatSteer, admitChatSteer, cancelChatSteer, postSystemNotify, getActiveChatSessions, getChatRuntime, getChatPending, watchChatSession, SSEEvent, getSessionFreshness, getSessionTasks, killSessionTask, type TaskView, SessionDetail, SessionMetaWithProject, listProjectSessions, getModels, ModelInfo, ImageData, postLiveProvider, postLiveMode, getApprovalMode, getApprovalModeState, peekBootstrapCache, ApprovalMode, SessionMessage, SessionTokenUsage, SessionTurnOutline, getSkills, SkillInfo, getCommands, CommandInfo, listDir, changeDir, postConfigReload, postMcpReload, getMcpStatus, postLiveMcpTrust, postCommand, setDefaultProvider, uploadSessionFiles, type CommandResult, type UploadProgress, UserInputRequestEvent, getChatQueue, saveChatQueue, claimChatQueue, releaseChatQueue, type QueuedMessageApiItem, patchSessionMessage, deleteSessionMessage, truncateSession, forkSession, type ProjectInfo, type SessionMutationEvent, getSessionRequestParams, patchSessionRequestParams, type SessionRequestParams, type SessionRequestParamsPatch } from '../api';
 import { ForkSessionPopover, executeForkSession, type ForkActionMode } from './chat/ForkSessionPopover';
 import { pullSession } from '../lib/sessionPull';
 import { InlineBubbleEditor } from './InlineBubbleEditor';
@@ -127,6 +127,11 @@ import { ToolGroupView } from './chat/ToolViews';
 import { messageFullText, messageText } from './chat/messageText';
 import { ReasoningBlock } from './chat/ReasoningBlock';
 import { SessionTodoPanel } from './chat/SessionTodoPanel';
+import { RunningTasksPanel } from './chat/RunningTasksPanel';
+import { SystemEventCard } from './chat/SystemEventCard';
+import { TaskLogDrawer } from './chat/TaskLogDrawer';
+import { TaskActionsContext, type OpenTaskLogPayload, type TaskActionsContextValue } from './chat/taskActionsContext';
+import { backgroundKindToToolStatus } from '../lib/toolRows';
 import { highlightText } from './chat/highlight';
 import { DiffStatBadge, ToolArgPreview, ToolStatusIcon } from './chat/ToolBits';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -2180,6 +2185,85 @@ export function Chat({
   const [activeTodos, setActiveTodos] = useState<TodoItem[] | null>(null);
   const activeTodosRef = useRef<TodoItem[] | null>(null);
   activeTodosRef.current = activeTodos;
+  // 底部运行中任务看板、日志抽屉与高亮脉冲定位状态。
+  const [sessionTasks, setSessionTasks] = useState<TaskView[]>([]);
+  const [configuredMaxTimeoutSecs, setConfiguredMaxTimeoutSecs] = useState<number>(1800);
+  const [killingTaskIds, setKillingTaskIds] = useState<Set<string>>(() => new Set());
+  const [logDrawerTask, setLogDrawerTask] = useState<OpenTaskLogPayload | null>(null);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
+  const [dockLocateVersion, setDockLocateVersion] = useState(0);
+  const taskHighlightTimerRef = useRef<number | null>(null);
+
+  const refreshSessionTasks = useCallback(async (targetSid?: string | null) => {
+    const sid = targetSid ?? activeIdRef.current ?? sessionId;
+    if (!sid) {
+      setSessionTasks([]);
+      return;
+    }
+    try {
+      const res = await getSessionTasks(sid);
+      if ((activeIdRef.current ?? sessionId) !== sid) return;
+      setSessionTasks(res.tasks);
+      if (res.configured_max_timeout_secs > 0) {
+        setConfiguredMaxTimeoutSecs(res.configured_max_timeout_secs);
+      }
+    } catch {
+      // 旧版 daemon 或瞬断时静默保底，不干扰主对话。
+    }
+  }, [sessionId]);
+
+  const handleKillSessionTask = useCallback(async (taskId: string) => {
+    setKillingTaskIds((prev) => {
+      const next = new Set(prev);
+      next.add(taskId);
+      return next;
+    });
+    try {
+      await killSessionTask(taskId);
+      await refreshSessionTasks(activeIdRef.current ?? sessionId);
+    } catch (err) {
+      showToast(err instanceof Error && err.message ? err.message : t('common.error'), 'error');
+    } finally {
+      setKillingTaskIds((prev) => {
+        if (!prev.has(taskId)) return prev;
+        const next = new Set(prev);
+        next.delete(taskId);
+        return next;
+      });
+    }
+  }, [refreshSessionTasks, sessionId, t]);
+
+  const taskActionsValue = useMemo<TaskActionsContextValue>(
+    () => ({
+      openTaskLog: (payload) => {
+        setLogDrawerTask({
+          ...payload,
+          sessionId: payload.sessionId ?? activeIdRef.current ?? sessionId ?? undefined,
+        });
+      },
+      locateTaskInDock: (taskId) => {
+        setHighlightedTaskId(taskId);
+        setDockLocateVersion((v) => v + 1);
+        if (taskHighlightTimerRef.current != null) {
+          window.clearTimeout(taskHighlightTimerRef.current);
+        }
+        taskHighlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedTaskId((prev) => (prev === taskId ? null : prev));
+        }, 1600);
+      },
+    }),
+    [sessionId],
+  );
+
+  useEffect(() => {
+    setLogDrawerTask(null);
+    setHighlightedTaskId(null);
+    if (!sessionId) {
+      setSessionTasks([]);
+      return;
+    }
+    void refreshSessionTasks(sessionId);
+  }, [sessionId, refreshSessionTasks]);
   /** Last applied server snapshot stamp per session (daemon instance + revision). */
   const todoStampBySessionRef = useRef(new Map<string, RevisionStamp>());
   /** Last queue revision observed from `/chat/queue`; guards stale whole-list writes. */
@@ -5178,10 +5262,14 @@ export function Chat({
       if (ev.type === 'sync' && ++syncSeen > 1) {
         void refresh({ includeMetadata: true });
       }
+      if (ev.type === 'tasks_changed' && ev.session_id === (activeIdRef.current ?? sessionId)) {
+        void refreshSessionTasks(ev.session_id);
+      }
     });
     const onWake = () => {
       if (document.visibilityState !== 'hidden') {
         void refresh({ includeMetadata: true });
+        void refreshSessionTasks(activeIdRef.current ?? sessionId);
       }
     };
     document.addEventListener('visibilitychange', onWake);
@@ -7002,13 +7090,15 @@ export function Chat({
       const readOnly = resolveEditable(msg) === false ? true : undefined;
       if (msg.role === 'user') {
         const internal = resolveInternal(msg);
-        if (!internal) closeCompletedTurnTodos();
+        if (!internal && !msg.system_event) closeCompletedTurnTodos();
         if (internal) continue;
         const rawContent = msg.content ?? '';
         const isSteer =
-          msg.is_steer === true ||
-          displayOrigin === 'promoted_steer' ||
-          isSteerUserMessage({ role: 'user', content: rawContent });
+          !msg.system_event && (
+            msg.is_steer === true ||
+            displayOrigin === 'promoted_steer' ||
+            isSteerUserMessage({ role: 'user', content: rawContent })
+          );
         // Server text wins. The legacy adapter is the only place that parses
         // protocol strings, and only when `display_text` is absent.
         const visible = resolveUserDisplayText(msg);
@@ -7045,6 +7135,8 @@ export function Chat({
           clientInputId: msg.client_input_id,
           readOnly,
           pendingInput: displayOrigin === 'pending_input' || undefined,
+          ...(msg.system_event ? { systemEvent: msg.system_event } : {}),
+          ...(msg.turn_root_message_id ? { turnRootMessageId: msg.turn_root_message_id } : {}),
         });
       } else if (msg.role === 'assistant') {
         if (isInternalHistoryAssistantMessage(msg)) continue;
@@ -7128,19 +7220,25 @@ export function Chat({
               // session); otherwise keep the legacy running/done default. A real
               // tool_result below still overrides both states.
               status:
-                tc.status === 'error' || tc.status === 'incomplete' || tc.status === 'done'
+                tc.status === 'promoted' || tc.status === 'detached'
                   ? tc.status
-                  : tc.status === 'running'
-                    ? (opts?.running ? 'pending' : 'incomplete')
-                    : opts?.running
-                      ? 'pending'
-                      : 'done',
+                  : backgroundKindToToolStatus(tc.background_kind) ?? (
+                      tc.status === 'error' || tc.status === 'incomplete' || tc.status === 'done'
+                        ? tc.status
+                        : tc.status === 'running'
+                          ? (opts?.running ? 'pending' : 'incomplete')
+                          : opts?.running
+                            ? 'pending'
+                            : 'done'
+                    ),
               // Persisted timing anchors (server epoch ms) from the session
               // tool-metrics sidecar; absent on older daemons.
               ...(tc.started_at != null ? { started_at: tc.started_at } : {}),
               ...(tc.finished_at != null ? { finished_at: tc.finished_at } : {}),
               ...(tc.duration_ms != null ? { duration_ms: tc.duration_ms } : {}),
               ...(tc.switch_ms != null ? { switch_ms: tc.switch_ms } : {}),
+              ...(tc.task_id ? { task_id: tc.task_id } : {}),
+              ...(tc.background_kind ? { background_kind: tc.background_kind } : {}),
               ...(subtasks ? { subtasks } : {}),
             },
           });
@@ -7182,14 +7280,26 @@ export function Chat({
           for (const p of m.parts) {
             if (p.kind === 'tool' && p.tool.id === result.call_id) {
               p.tool.output = output;
+              const bgFromResult =
+                result.status === 'promoted' || result.status === 'detached'
+                  ? result.status
+                  : backgroundKindToToolStatus(result.background_kind);
+              const existingBgStatus =
+                p.tool.status === 'promoted' || p.tool.status === 'detached'
+                  ? p.tool.status
+                  : undefined;
               p.tool.status =
-                result.status === 'incomplete'
-                  ? 'incomplete'
-                  : result.status === 'error'
-                    ? 'error'
-                    : result.status === 'done'
-                      ? 'done'
-                      : toolResultStatus(result.success, output, p.tool.name);
+                bgFromResult ?? (
+                  result.status === 'incomplete'
+                    ? 'incomplete'
+                    : result.status === 'error'
+                      ? 'error'
+                      : result.status === 'done'
+                        ? (existingBgStatus ?? 'done')
+                        : (existingBgStatus ?? toolResultStatus(result.success, output, p.tool.name))
+                );
+              if (result.task_id) p.tool.task_id = result.task_id;
+              if (result.background_kind) p.tool.background_kind = result.background_kind;
               if (result.duration_ms != null) p.tool.duration_ms = result.duration_ms;
               if (result.started_at != null) p.tool.started_at = result.started_at;
               if (result.finished_at != null) p.tool.finished_at = result.finished_at;
@@ -10438,10 +10548,16 @@ export function Chat({
             ...(event.finished_at != null ? { finished_at: event.finished_at } : {}),
             ...(event.duration_ms != null ? { duration_ms: event.duration_ms } : {}),
             ...(event.switch_ms != null ? { switch_ms: event.switch_ms } : {}),
+            ...(event.task_id ? { task_id: event.task_id } : {}),
+            ...(event.background_kind ? { background_kind: event.background_kind } : {}),
           },
           derive: (tool) => {
             const terminal =
-              tool.status === 'done' || tool.status === 'error' || tool.status === 'incomplete';
+              tool.status === 'done' ||
+              tool.status === 'error' ||
+              tool.status === 'incomplete' ||
+              tool.status === 'promoted' ||
+              tool.status === 'detached';
             return !settled && terminal
               ? {
                   status: tool.status,
@@ -10449,10 +10565,18 @@ export function Chat({
                   finished_at: tool.finished_at,
                   duration_ms: tool.duration_ms,
                   switch_ms: tool.switch_ms,
+                  task_id: tool.task_id,
+                  background_kind: tool.background_kind,
                 }
               : undefined;
           },
         });
+        if (
+          (event.status === 'promoted' || event.status === 'detached') &&
+          targetSid === (activeIdRef.current ?? sessionId)
+        ) {
+          void refreshSessionTasks(targetSid);
+        }
         break;
       }
       case 'tool_progress':
@@ -10465,7 +10589,26 @@ export function Chat({
           name: event.name,
           output: event.output,
           success: event.success,
+          durationMs: event.duration_ms,
+          taskId: event.task_id,
+          backgroundKind: event.background_kind,
         });
+        if (event.background_kind && targetSid === (activeIdRef.current ?? sessionId)) {
+          void refreshSessionTasks(targetSid);
+        }
+        break;
+      case 'visible_system_event':
+        next = reduceCanvasEvent(next, {
+          type: 'visible_system_event',
+          messageId: event.message_id,
+          text: event.text,
+          systemEvent: event.system_event,
+          turnRootMessageId: event.turn_root_message_id,
+          ts: event.created_at_ms,
+        });
+        if (targetSid === (activeIdRef.current ?? sessionId)) {
+          void refreshSessionTasks(targetSid);
+        }
         break;
       case 'tokens': {
         if (cancelledTokenSessionsRef.current.has(targetSid)) break;
@@ -11121,10 +11264,16 @@ export function Chat({
             ...(event.finished_at != null ? { finished_at: event.finished_at } : {}),
             ...(event.duration_ms != null ? { duration_ms: event.duration_ms } : {}),
             ...(event.switch_ms != null ? { switch_ms: event.switch_ms } : {}),
+            ...(event.task_id ? { task_id: event.task_id } : {}),
+            ...(event.background_kind ? { background_kind: event.background_kind } : {}),
           },
           (tool) => {
             const terminal =
-              tool.status === 'done' || tool.status === 'error' || tool.status === 'incomplete';
+              tool.status === 'done' ||
+              tool.status === 'error' ||
+              tool.status === 'incomplete' ||
+              tool.status === 'promoted' ||
+              tool.status === 'detached';
             return !settled && terminal
               ? {
                   status: tool.status,
@@ -11132,10 +11281,15 @@ export function Chat({
                   finished_at: tool.finished_at,
                   duration_ms: tool.duration_ms,
                   switch_ms: tool.switch_ms,
+                  task_id: tool.task_id,
+                  background_kind: tool.background_kind,
                 }
               : undefined;
           },
         );
+        if (event.status === 'promoted' || event.status === 'detached') {
+          void refreshSessionTasks(activeIdRef.current ?? sessionId);
+        }
         break;
       }
 
@@ -11164,7 +11318,12 @@ export function Chat({
           output: event.output,
           success: event.success,
           durationMs: event.duration_ms,
+          taskId: event.task_id,
+          backgroundKind: event.background_kind,
         });
+        if (event.background_kind) {
+          void refreshSessionTasks(activeIdRef.current ?? sessionId);
+        }
         if (isTodoTool(event.name)) {
           const replayTodoFrame = (event as { replay?: boolean }).replay === true;
           const todoSid = activeIdRef.current;
@@ -11916,6 +12075,24 @@ export function Chat({
           retireCompactPendingNotice();
         }
         applyLiveSystemNotice(event);
+        break;
+      }
+
+      case 'visible_system_event': {
+        setMessages({
+          type: 'visible_system_event',
+          messageId: event.message_id,
+          text: event.text,
+          systemEvent: event.system_event,
+          turnRootMessageId: event.turn_root_message_id,
+          ts: event.created_at_ms,
+        });
+        const evSid = activeIdRef.current ?? sessionId;
+        if (evSid) {
+          messageCacheRef.current.set(evSid, messagesRef.current);
+          scheduleCanvasCacheSave();
+          void refreshSessionTasks(evSid);
+        }
         break;
       }
 
@@ -16202,6 +16379,33 @@ export function Chat({
   const stickyTodoPanel = panelItems
     ? <SessionTodoPanel items={panelItems} />
     : null;
+  const showTodoDock = stickyTodoPanel !== null;
+  const showTaskDock = sessionTasks.length > 0;
+  const stickyBottomDock =
+    showTodoDock || showTaskDock ? (
+      <div class={'chat-bottom-dock' + (showTodoDock && showTaskDock ? ' has-both' : '')}>
+        {stickyTodoPanel}
+        {showTaskDock && (
+          <RunningTasksPanel
+            tasks={sessionTasks}
+            configuredMaxTimeoutSecs={configuredMaxTimeoutSecs}
+            killingIds={killingTaskIds}
+            highlightedTaskId={highlightedTaskId}
+            locateVersion={dockLocateVersion}
+            onOpenLog={(task) =>
+              setLogDrawerTask({
+                taskId: task.task_id,
+                sessionId: sessionId ?? activeIdRef.current ?? undefined,
+                command: task.command,
+                kind: task.kind,
+                logPath: task.log_path,
+              })
+            }
+            onKill={(taskId) => void handleKillSessionTask(taskId)}
+          />
+        )}
+      </div>
+    ) : null;
 
   // 「向上展开」只有在真能翻页时才渲染：可见性与动作共用 `canLoadOlder`，
   // 绝不再出现「到顶了还显示还有 N 条、点下去没反应」的幽灵卡片。
@@ -16232,7 +16436,7 @@ export function Chat({
         }
         const raw = messageFullText(messages[i]);
         if (raw) fallbackParts.push(raw);
-      } else if (messages[i].role === 'user') {
+      } else if (messages[i].role === 'user' && !messages[i].systemEvent) {
         if (start >= 0) {
           const targetList = textParts.length > 0 ? textParts : fallbackParts;
           let lastText = targetList.length > 0 ? targetList[targetList.length - 1] : '';
@@ -16297,7 +16501,8 @@ export function Chat({
   );
 
   return (
-    <>
+    <TaskActionsContext.Provider value={taskActionsValue}>
+      <>
       <div
         ref={stageRef}
         class={'chat-stage' + (isRightPanelVisible ? ' has-right-panel' : '') + (!isRightPanelVisible ? ' has-rail' : '') + (activeMainTabId !== 'chat' ? ' is-editor-mode' : '')}
@@ -16371,9 +16576,21 @@ export function Chat({
 
           const renderUserEntry = (msg: Message, origIdx: number) => {
             const setMatchRef = (el: HTMLElement | null) => { matchRefs.current[origIdx] = el; };
+            const isActiveSearchMatch = searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false;
+            if (msg.systemEvent) {
+              return (
+                <SystemEventCard
+                  key={msg.id ?? origIdx}
+                  msg={msg}
+                  sessionId={currentSidForRow || undefined}
+                  search={search}
+                  isActiveSearchMatch={isActiveSearchMatch}
+                  cardRef={setMatchRef}
+                />
+              );
+            }
             const timeLabel = formatMsgTime(msg.ts, t);
             const timeFull = formatMsgTimeFull(msg.ts);
-            const isActiveSearchMatch = searchOpen && searchTrim ? (origIdx === matchPositions[matchIdx]) : false;
             const turnIndex = msg.sourceIndex ?? historyOffsetRef.current + origIdx;
             const anchorId = turnNavId(msg.id ?? msg.clientInputId, turnIndex);
             const readOnlyBubble = msg.readOnly === true || busy;
@@ -16528,6 +16745,7 @@ export function Chat({
             const lastProjIdx = projectedTimeline.length - 1;
             return projectedTimeline.map((item, idx) => {
               if (item.kind === 'user') return renderUserEntry(item.entry.msg, item.entry.origIdx);
+              if (item.kind === 'system_event') return renderUserEntry(item.entry.msg, item.entry.origIdx);
               if (item.kind === 'system') return renderSystemEntry(item.entry.msg, item.entry.origIdx);
               if (item.kind === 'assistant_standalone') {
                 return renderStandaloneAssistant(item.entry.msg, item.entry.origIdx, idx === lastProjIdx);
@@ -16858,7 +17076,7 @@ export function Chat({
       {activeMainTabId === 'chat' && (
         <div class="input-container">
           <div class="input-wrap">
-            {stickyTodoPanel}
+            {stickyBottomDock}
             {renderInputBox()}
           </div>
         </div>
@@ -16889,6 +17107,12 @@ export function Chat({
           onSubmit={(opts) => void handleForkSubmit(opts)}
         />
       )}
+      {logDrawerTask && (
+        <TaskLogDrawer
+          task={logDrawerTask}
+          onClose={() => setLogDrawerTask(null)}
+        />
+      )}
       {confirmModal.open && (
         <ConfirmDialog
           title={confirmModal.title}
@@ -16902,5 +17126,6 @@ export function Chat({
         />
       )}
     </>
+    </TaskActionsContext.Provider>
   );
 }

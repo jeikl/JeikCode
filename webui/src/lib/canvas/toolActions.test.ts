@@ -98,3 +98,72 @@ test('tool_result rebuilds a missing tool card from the authoritative result', (
   assert.equal(tool?.status, 'done');
   assert.equal(tool?.output, 'ok');
 });
+
+test('promoted and detached tool status is never downgraded by subsequent tool_result or tool_finished', () => {
+  let rows: Row[] = [{ role: 'assistant', parts: [], seq: 1 }];
+  rows = reduceCanvasEvent(rows, {
+    type: 'tool_start',
+    tool: { id: 'fg-1', name: 'run_command', args: '{"command":"npm test"}', status: 'pending' },
+  });
+  rows = reduceCanvasEvent(rows, {
+    type: 'tool_result',
+    id: 'fg-1',
+    name: 'run_command',
+    output: 'Promoted to background job_fg1',
+    success: true,
+    taskId: 'job_fg1',
+    backgroundKind: 'promoted_foreground',
+  });
+  assert.equal(toolOf(rows, 'fg-1')?.status, 'promoted');
+  assert.equal(toolOf(rows, 'fg-1')?.task_id, 'job_fg1');
+
+  // Re-arriving /chat tool_result or tool_finished must not downgrade promoted -> done.
+  rows = reduceCanvasEvent(rows, {
+    type: 'tool_result',
+    id: 'fg-1',
+    name: 'run_command',
+    output: 'Promoted to background job_fg1',
+    success: true,
+  });
+  rows = reduceCanvasEvent(rows, { type: 'tool_finished', id: 'fg-1', success: true });
+  assert.equal(toolOf(rows, 'fg-1')?.status, 'promoted');
+});
+
+test('visible_system_event inserts and idempotently updates by messageId', () => {
+  let rows: Row[] = [{ role: 'assistant', parts: [], seq: 1 }];
+  rows = reduceCanvasEvent(rows, {
+    type: 'visible_system_event',
+    messageId: 'ev-msg-1',
+    text: 'task completed cleanly',
+    systemEvent: {
+      kind: 'task_completed',
+      tasks: [
+        {
+          task_id: 'job_1',
+          kind: 'promoted_foreground',
+          command: 'cargo test',
+          exit_code: 0,
+          duration_secs: 42,
+        },
+      ],
+    },
+    turnRootMessageId: 'root-u-1',
+    ts: 1000,
+    seq: 2,
+  });
+  assert.equal(rows.length, 2);
+  const inserted = rows[1] as Row & { id?: string; readOnly?: boolean; systemEvent?: { kind: string } };
+  assert.equal(inserted.id, 'ev-msg-1');
+  assert.equal(inserted.readOnly, true);
+  assert.equal(inserted.systemEvent?.kind, 'task_completed');
+
+  // Replaying same messageId must update in place rather than duplicating.
+  rows = reduceCanvasEvent(rows, {
+    type: 'visible_system_event',
+    messageId: 'ev-msg-1',
+    text: 'task completed cleanly (updated)',
+    systemEvent: { kind: 'task_completed', tasks: [] },
+    seq: 2,
+  });
+  assert.equal(rows.length, 2);
+});

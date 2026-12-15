@@ -50,13 +50,49 @@ pub fn event_to_update(ev: &AgentEvent) -> Option<SessionUpdate> {
             } else {
                 ToolCallStatus::Completed
             };
-            let content: ToolCallContent = result.content.clone().into();
-            let fields = ToolCallUpdateFields::new()
+            let body = if let Some(ref meta) = result.background_meta {
+                format!(
+                    "[{}:{}]\n{}",
+                    meta.kind.as_str(),
+                    meta.task_id,
+                    result.content
+                )
+            } else {
+                result.content.clone()
+            };
+            let content: ToolCallContent = body.into();
+            let mut fields = ToolCallUpdateFields::new()
                 .status(status)
                 .content(vec![content]);
+            if let Some(ref meta) = result.background_meta {
+                fields = fields.title(format!("{} ({})", meta.kind.as_str(), meta.task_id));
+            }
             Some(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                 ToolCallId::new(result.call_id.clone()),
                 fields,
+            )))
+        }
+        AgentEvent::VisibleSystemEvent {
+            text, system_event, ..
+        } => {
+            let summary = if system_event.tasks.is_empty() {
+                text.clone()
+            } else {
+                let ids = system_event
+                    .tasks
+                    .iter()
+                    .map(|t| format!("{} ({})", t.task_id, t.kind.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "[{}] {}\n{}",
+                    system_event.kind.wire_event_type(),
+                    ids,
+                    text
+                )
+            };
+            Some(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new(summary)),
             )))
         }
         _ => None,
@@ -144,6 +180,52 @@ mod tests {
         assert_eq!(v["sessionUpdate"], "tool_call_update");
         assert_eq!(v["toolCallId"], "c1");
         assert_eq!(v["status"], "completed");
+    }
+
+    #[test]
+    fn background_tool_result_and_visible_system_event_translate_cleanly() {
+        use jeikcode_kernel::task_coordinator::{
+            SystemEventKind, SystemEventMeta, SystemEventTaskRef,
+        };
+        use jeikcode_kernel::tool::{TaskKind, ToolBackgroundMeta, ToolResult};
+
+        let result = ToolResult {
+            call_id: "c-bg".into(),
+            content: "promoted".into(),
+            is_error: false,
+            images: vec![],
+            exit_status: None,
+            background_meta: Some(ToolBackgroundMeta {
+                task_id: "job_42".into(),
+                kind: TaskKind::PromotedForeground,
+            }),
+        };
+        let u = event_to_update(&AgentEvent::ToolResult { result }).unwrap();
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["sessionUpdate"], "tool_call_update");
+        assert_eq!(v["title"], "promoted_foreground (job_42)");
+
+        let sys_u = event_to_update(&AgentEvent::VisibleSystemEvent {
+            message_id: "ev-42".into(),
+            text: "completed cleanly".into(),
+            system_event: SystemEventMeta {
+                kind: SystemEventKind::TaskCompleted,
+                tasks: vec![SystemEventTaskRef {
+                    task_id: "job_42".into(),
+                    kind: TaskKind::PromotedForeground,
+                    command: "cargo test".into(),
+                    exit_code: Some(0),
+                    duration_secs: 30,
+                    log_path: None,
+                    error_snippet: None,
+                    progress_summary: None,
+                }],
+            },
+            turn_root_message_id: None,
+            created_at_ms: 1000,
+        })
+        .unwrap();
+        assert_eq!(tag(&sys_u), "agent_message_chunk");
     }
 
     #[test]

@@ -12,6 +12,7 @@
  * and a live event may only extend what is not already painted.
  */
 
+import type { SystemEventMeta } from '../api.ts';
 import {
   appendReasoningPart,
   mergeToolStateIntoDiskRows,
@@ -58,6 +59,10 @@ export interface ProjectionMessage {
   streamSeq?: number;
   /** Display-only runtime model-switch marker for this assistant round. */
   switchTo?: string;
+  /** 后台调度产生的强类型系统事件元数据。 */
+  systemEvent?: SystemEventMeta;
+  /** 所属用户提问根消息 UUID（与内核 turn_id 独立）。 */
+  turnRootMessageId?: string;
 }
 
 /**

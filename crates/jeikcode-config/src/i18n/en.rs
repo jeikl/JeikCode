@@ -1519,5 +1519,16 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::RemoteTlsErrNoDomainConfigured => "No domain configured yet.".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("No Let's Encrypt certificate issued for {domain} yet; click Apply to issue.").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("Private key file for domain {domain} not found.").into(),
+        Msg::StatusBgTasksBadge { count } => format!("{count} bg tasks").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[promoted {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[detached {id}]").into(),
+        Msg::SysEventTaskCompleted => "Background task completed".into(),
+        Msg::SysEventTaskFailed => "Background task failed".into(),
+        Msg::SysEventUserTerminated => "Task terminated by user".into(),
+        Msg::SysEventExternalKilled => "Task killed externally".into(),
+        Msg::SysEventHardTimeout => "Task hard timeout reached".into(),
+        Msg::SysEventHardTimeoutWarning => "Task approaching hard timeout".into(),
+        Msg::SysEventDaemonRestarted => "Unfinished task lost on service restart".into(),
+        Msg::SysEventProgressPulse => "Progress check".into(),
     }
 }

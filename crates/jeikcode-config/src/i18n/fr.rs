@@ -307,6 +307,17 @@ pub(super) fn fr(msg: Msg<'_>) -> Cow<'static, str> {
             format!("Impossible d'installer JeikCode CLI dans le PATH : {error}").into(),
         Msg::AttachMaxImagesLimit { limit } =>
             format!("Vous pouvez joindre jusqu’à {limit} images par requête. Vous pouvez augmenter cette limite dans les paramètres système.").into(),
+        Msg::StatusBgTasksBadge { count } => format!("{count} tâches en arrière-plan").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[basculée {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[service {id}]").into(),
+        Msg::SysEventTaskCompleted => "Tâche en arrière-plan terminée".into(),
+        Msg::SysEventTaskFailed => "Échec de la tâche en arrière-plan".into(),
+        Msg::SysEventUserTerminated => "Tâche arrêtée par l’utilisateur".into(),
+        Msg::SysEventExternalKilled => "Processus arrêté par un signal externe".into(),
+        Msg::SysEventHardTimeout => "Délai maximal atteint et tâche arrêtée".into(),
+        Msg::SysEventHardTimeoutWarning => "La tâche approche du délai maximal".into(),
+        Msg::SysEventDaemonRestarted => "Tâche inachevée perdue après redémarrage du service".into(),
+        Msg::SysEventProgressPulse => "Point d’avancement périodique".into(),
         _ => super::en::en(msg),
     }
 }

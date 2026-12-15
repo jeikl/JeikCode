@@ -326,6 +326,17 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
             format!("未能將 JeikCode CLI 安裝為系統命令：{error}").into(),
         Msg::AttachMaxImagesLimit { limit } =>
             format!("單次請求最多可新增 {limit} 張圖片，可在系統設定調高上限。").into(),
+        Msg::StatusBgTasksBadge { count } => format!("{count} 個背景任務").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[已轉背景託管 {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[常駐背景 {id}]").into(),
+        Msg::SysEventTaskCompleted => "背景任務已完成".into(),
+        Msg::SysEventTaskFailed => "背景任務執行失敗".into(),
+        Msg::SysEventUserTerminated => "任務已被手動終止".into(),
+        Msg::SysEventExternalKilled => "背景程序被外部終止".into(),
+        Msg::SysEventHardTimeout => "任務逾時並強制終止".into(),
+        Msg::SysEventHardTimeoutWarning => "任務即將達到逾時上限".into(),
+        Msg::SysEventDaemonRestarted => "服務重啟前未完成任務說明".into(),
+        Msg::SysEventProgressPulse => "背景定時進度巡檢".into(),
         _ => super::zh_cn::zh_cn(msg),
     }
 }

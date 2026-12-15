@@ -77,7 +77,16 @@ export function stripInjectedRemindersForDisplay(text: string): string {
   };
   const withoutSys = stripTag(text, '<system-reminder>', '</system-reminder>');
   const withoutStrong = stripTag(withoutSys, '<strong-reminder>', '</strong-reminder>');
-  return withoutStrong.replace(/\n{3,}/g, '\n\n').trim();
+  // 仅剥离末尾注入的 `<back_process>...</back_process>` 尾注，保留用户正文里原样出现的字面标签。
+  let cur = withoutStrong;
+  while (true) {
+    const trimmedRight = cur.trimEnd();
+    if (!trimmedRight.endsWith('</back_process>')) break;
+    const open = trimmedRight.lastIndexOf('<back_process');
+    if (open < 0) break;
+    cur = trimmedRight.slice(0, open).trimEnd();
+  }
+  return cur.replace(/\n{3,}/g, '\n\n').trim();
 }
 
 /**
@@ -151,6 +160,8 @@ export interface WireDisplayFields {
   role?: string;
   internal_origin?: string;
   internalOrigin?: string;
+  system_event?: unknown;
+  systemEvent?: unknown;
 }
 
 /** Server text first; protocol parsing only when the daemon did not send it. */
@@ -167,6 +178,8 @@ export function resolveUserDisplayText(msg: WireDisplayFields): string {
 /** Server visibility first; synthetic/prefix guessing is the legacy fallback. */
 export function resolveInternal(msg: WireDisplayFields): boolean {
   if (msg.internal != null) return msg.internal;
+  // 结构化可见系统事件虽然在对话线中借用 user 槽位存储，但必须保持可见。
+  if (msg.system_event != null || msg.systemEvent != null) return false;
   return msg.synthetic === true
     || isInternalHistoryUserMessage(msg.content ?? '', msg.synthetic);
 }
@@ -177,6 +190,7 @@ export function resolveInternal(msg: WireDisplayFields): boolean {
  */
 export function resolveEditable(msg: WireDisplayFields): boolean | undefined {
   if (msg.editable != null) return msg.editable;
+  if (msg.system_event != null || msg.systemEvent != null) return false;
   const origin = msg.internal_origin ?? msg.internalOrigin;
   if (origin) {
     return !(origin === 'transcript_archive'

@@ -473,3 +473,25 @@ test('画布已到会开头：offset 仍声称有更早时也不得留下“向�
   assert.equal(canvasAtVeryBeginning({ offset: 658, canvasHeadSeq: 651, pageHeadSeq: 602 }), false);
   assert.equal(canvasAtVeryBeginning({ offset: 658 }), false, '没有身份时不做猜测');
 });
+
+test('buildTurnNavItems and remainingUnloadedTurns exclude systemEvent rows', () => {
+  const msgs = [
+    { role: 'user', id: 'u1', text: '启动测试服务', sourceIndex: 0 },
+    {
+      role: 'user',
+      id: 'ev1',
+      text: '<system-event type="task_completed">ok</system-event>',
+      sourceIndex: 2,
+      systemEvent: { kind: 'task_completed', tasks: [] },
+    },
+  ];
+  const items = buildTurnNavItems(msgs, 0);
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.messageId, 'u1');
+
+  const remaining = remainingUnloadedTurns(
+    [{ index: 0, id: 'u1' }, { index: 5, id: 'u2' }],
+    msgs,
+  );
+  assert.equal(remaining, 1);
+});

@@ -9,7 +9,7 @@
 // separate, while a replayed event is coalesced. Mirrors the tuix
 // coalesce-by-call_id fix (commit 80d6540f).
 
-import type { NoticeKind, NoticeSeverity, NoticeStatus } from '../api.ts';
+import type { NoticeKind, NoticeSeverity, NoticeStatus, TaskKind } from '../api.ts';
 import { mergeSubtaskItems, type SubtaskItem } from './subtasks.ts';
 import type { TodoItem } from './todos';
 
@@ -17,7 +17,7 @@ export interface ToolRow {
   id: string;
   name: string;
   args: string;
-  status: 'pending' | 'done' | 'error' | 'incomplete' | 'waiting_approval';
+  status: 'pending' | 'done' | 'error' | 'incomplete' | 'waiting_approval' | 'promoted' | 'detached';
   duration_ms?: number;
   /** Observability anchors (server epoch ms). Kept out of the model context and
    *  persisted per session so refresh/cold start rehydrates the same timers. */
@@ -25,6 +25,10 @@ export interface ToolRow {
   finished_at?: number;
   /** Gap from the previous activity edge to this tool start (frozen). */
   switch_ms?: number;
+  /** 后台接管态绑定的唯一任务编号（`job_...`），供工具卡点击高亮脉冲联动使用。 */
+  task_id?: string;
+  /** 后台任务归类：前台 20s 托管 (`promoted_foreground`) 或主动常驻服务 (`detached_service`)。 */
+  background_kind?: TaskKind;
   output?: string;
   /** Ephemeral latest activity for a long-running tool. Replaced in place, never persisted. */
   progress?: string;
@@ -102,7 +106,19 @@ export function withTrailingTodoList(parts: MsgPart[], items: TodoItem[]): MsgPa
 }
 
 function isTerminalToolStatus(status: ToolRow['status']): boolean {
-  return status === 'done' || status === 'error' || status === 'incomplete';
+  return (
+    status === 'done' ||
+    status === 'error' ||
+    status === 'incomplete' ||
+    status === 'promoted' ||
+    status === 'detached'
+  );
+}
+
+export function backgroundKindToToolStatus(kind?: TaskKind): 'promoted' | 'detached' | undefined {
+  if (kind === 'promoted_foreground') return 'promoted';
+  if (kind === 'detached_service') return 'detached';
+  return undefined;
 }
 
 function sameToolRow(a: ToolRow, b: ToolRow): boolean {
@@ -124,11 +140,20 @@ export function mergeToolRow(
   if (isTerminalToolStatus(existing.status) && !isTerminalToolStatus(incoming.status)) {
     merged.status = existing.status;
   }
+  // 20s 前台托管（promoted）与常驻服务（detached）的工具卡片严禁被普通 tool_result(done) 回退覆盖成绿色已完成。
+  if (
+    (existing.status === 'promoted' || existing.status === 'detached') &&
+    incoming.status === 'done'
+  ) {
+    merged.status = existing.status;
+  }
   if (incoming.output === undefined) merged.output = existing.output;
   if (incoming.duration_ms === undefined) merged.duration_ms = existing.duration_ms;
   if (incoming.started_at === undefined) merged.started_at = existing.started_at;
   if (incoming.finished_at === undefined) merged.finished_at = existing.finished_at;
   if (incoming.switch_ms === undefined) merged.switch_ms = existing.switch_ms;
+  if (incoming.task_id === undefined) merged.task_id = existing.task_id;
+  if (incoming.background_kind === undefined) merged.background_kind = existing.background_kind;
   return merged;
 }
 
@@ -303,7 +328,10 @@ export function appendToolOutput(
     tool: {
       ...tp.tool,
       output,
-      status: finished ? (tp.tool.status === 'error' ? 'error' : 'done') : tp.tool.status,
+      status:
+        finished && !isTerminalToolStatus(tp.tool.status)
+          ? 'done'
+          : tp.tool.status,
     },
   };
   return next;

@@ -308,6 +308,17 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
             format!("JeikCode CLI를 PATH에 설치하지 못했습니다: {error}").into(),
         Msg::AttachMaxImagesLimit { limit } =>
             format!("요청당 최대 {limit}장의 이미지만 첨부할 수 있습니다. 시스템 설정에서 상한을 높일 수 있습니다.").into(),
+        Msg::StatusBgTasksBadge { count } => format!("백그라운드 작업 {count}개").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[백그라운드 전환 {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[상주 서비스 {id}]").into(),
+        Msg::SysEventTaskCompleted => "백그라운드 작업 완료".into(),
+        Msg::SysEventTaskFailed => "백그라운드 작업 실패".into(),
+        Msg::SysEventUserTerminated => "사용자가 작업을 중지함".into(),
+        Msg::SysEventExternalKilled => "외부 신호로 작업이 종료됨".into(),
+        Msg::SysEventHardTimeout => "제한 시간 초과로 작업이 종료됨".into(),
+        Msg::SysEventHardTimeoutWarning => "작업이 최대 제한 시간에 근접함".into(),
+        Msg::SysEventDaemonRestarted => "서비스 재시작 전 미완료 작업 안내".into(),
+        Msg::SysEventProgressPulse => "정기 진행 점검".into(),
         _ => super::en::en(msg),
     }
 }

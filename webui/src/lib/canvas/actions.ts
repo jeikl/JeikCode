@@ -5,7 +5,7 @@
  * has a stable shape and a single pure reducer. UI-only mutations (optimistic
  * send, cache hydration, edit/rewind) may still use base `CanvasAction`s.
  */
-import type { ImageData, NoticeKind, NoticeSeverity, NoticeStatus } from '../../api.ts';
+import type { ImageData, NoticeKind, NoticeSeverity, NoticeStatus, SystemEventMeta, TaskKind } from '../../api.ts';
 import {
   normalizeCanvas,
   type CanvasRowLike,
@@ -32,6 +32,7 @@ import {
 import { applySubtaskProgress, settleSubtasksFromOutput } from '../subtasks.ts';
 import {
   appendToolOutput,
+  backgroundKindToToolStatus,
   finalizeToolsAfterTurn,
   mergeToolRow,
   replaceToolOutput,
@@ -166,6 +167,17 @@ export type CanvasEventAction =
       output: string;
       success: boolean;
       durationMs?: number;
+      taskId?: string;
+      backgroundKind?: TaskKind;
+    }
+  | {
+      type: 'visible_system_event';
+      messageId: string;
+      text: string;
+      systemEvent: SystemEventMeta;
+      turnRootMessageId?: string;
+      ts?: number;
+      seq?: number;
     }
   | { type: 'older'; rows: ProjectionMessage[] }
   | { type: 'assistant_placeholder'; messageId?: string }
@@ -215,6 +227,7 @@ export function isCanvasEventAction(
     || action.type === 'tool_output'
     || action.type === 'tool_progress'
     || action.type === 'tool_result'
+    || action.type === 'visible_system_event'
     || action.type === 'older'
     || action.type === 'assistant_placeholder'
     || action.type === 'bind_user'
@@ -857,12 +870,66 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
     case 'tool_progress':
       next = updateToolProgressRow(rows, action.id, action.progress);
       break;
+    case 'visible_system_event': {
+      // 前置结构化系统事件卡：严格按 messageId 幂等 upsert，不与用户真实提问混用文本去重。
+      const rowId = action.messageId;
+      const existingAt = rows.findIndex((row) => row.id === rowId);
+      const nextParts: MsgPart[] = [{ kind: 'text', text: action.text }];
+      if (existingAt >= 0) {
+        const existing = rows[existingAt]!;
+        const copy = rows.slice();
+        copy[existingAt] = {
+          ...(existing as unknown as Record<string, unknown>),
+          role: 'user',
+          kind: 'user',
+          id: rowId,
+          persistent: true,
+          readOnly: true,
+          systemEvent: action.systemEvent,
+          ...(action.turnRootMessageId ? { turnRootMessageId: action.turnRootMessageId } : {}),
+          parts: nextParts,
+        } as unknown as T;
+        next = copy;
+      } else {
+        const eventRow = {
+          role: 'user',
+          kind: 'user',
+          id: rowId,
+          persistent: true,
+          readOnly: true,
+          systemEvent: action.systemEvent,
+          ...(action.turnRootMessageId ? { turnRootMessageId: action.turnRootMessageId } : {}),
+          parts: nextParts,
+          ts: action.ts ?? Date.now(),
+          ...(typeof action.seq === 'number' ? { seq: action.seq } : {}),
+        } as unknown as T;
+        if (typeof action.seq === 'number') {
+          const insertAt = rows.findIndex(
+            (row) => typeof row.seq === 'number' && row.seq > action.seq!,
+          );
+          next = insertAt >= 0
+            ? [...rows.slice(0, insertAt), eventRow, ...rows.slice(insertAt)]
+            : [...rows, eventRow];
+        } else {
+          next = [...rows, eventRow];
+        }
+      }
+      break;
+    }
     case 'tool_result': {
-      const status = toolResultStatus(action.success, action.output, action.name);
+      const bgStatus = backgroundKindToToolStatus(action.backgroundKind);
+      const status = bgStatus ?? toolResultStatus(action.success, action.output, action.name);
       next = updateToolRow(
         rows,
         action.id,
-        { status, duration_ms: action.durationMs, output: action.output, progress: undefined },
+        {
+          status,
+          duration_ms: action.durationMs,
+          output: action.output,
+          progress: undefined,
+          ...(action.taskId ? { task_id: action.taskId } : {}),
+          ...(action.backgroundKind ? { background_kind: action.backgroundKind } : {}),
+        },
         (tool) => settleSubtasksFromOutput(tool, action.output),
         { authoritative: true },
       );
@@ -874,6 +941,8 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
           status,
           duration_ms: action.durationMs,
           output: action.output,
+          ...(action.taskId ? { task_id: action.taskId } : {}),
+          ...(action.backgroundKind ? { background_kind: action.backgroundKind } : {}),
         });
       }
       break;
@@ -1070,6 +1139,7 @@ export function reduceCanvasEvent<T extends CanvasRowLike & ProjectionMessage>(
     || action.type === 'stamp_user_identity'
     || action.type === 'notice'
     || action.type === 'system'
+    || action.type === 'visible_system_event'
     || next.length !== rows.length)
     ? normalizeCanvas(next) as T[]
     : next;

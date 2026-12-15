@@ -2019,4 +2019,21 @@ pub enum Msg<'a> {
     RemoteTlsErrMissingAcmeKey {
         domain: &'a str,
     },
+    StatusBgTasksBadge {
+        count: usize,
+    },
+    BgTaskPromotedBadge {
+        id: &'a str,
+    },
+    BgTaskDetachedBadge {
+        id: &'a str,
+    },
+    SysEventTaskCompleted,
+    SysEventTaskFailed,
+    SysEventUserTerminated,
+    SysEventExternalKilled,
+    SysEventHardTimeout,
+    SysEventHardTimeoutWarning,
+    SysEventDaemonRestarted,
+    SysEventProgressPulse,
 }

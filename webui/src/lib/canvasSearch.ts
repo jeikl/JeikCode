@@ -25,7 +25,12 @@ export type SearchablePart = {
   tool?: SearchableTool;
 };
 
-export type SearchableMessage = { parts: SearchablePart[] };
+import type { SystemEventMeta } from '../api';
+
+export type SearchableMessage = {
+  parts: SearchablePart[];
+  systemEvent?: SystemEventMeta;
+};
 
 /** 工具行参与搜索的全部文本：名称 / 参数 / 输出 / 进度 / 子任务。 */
 export function toolSearchText(tool: SearchableTool): string {
@@ -52,6 +57,14 @@ export function messageSearchableFullText(message: SearchableMessage): string {
     }
     // text / reasoning / notice / rate_limited：渲染层都是原样（或高亮后）显示。
     if (typeof part.text === 'string' && part.text) parts.push(part.text);
+  }
+  if (message.systemEvent) {
+    for (const task of message.systemEvent.tasks) {
+      if (task.task_id) parts.push(task.task_id);
+      if (task.command) parts.push(task.command);
+      if (task.progress_summary) parts.push(task.progress_summary);
+      if (task.error_snippet) parts.push(task.error_snippet);
+    }
   }
   return parts.join(' ').toLowerCase();
 }

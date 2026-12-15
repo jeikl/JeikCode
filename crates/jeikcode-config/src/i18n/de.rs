@@ -307,6 +307,17 @@ pub(super) fn de(msg: Msg<'_>) -> Cow<'static, str> {
             format!("JeikCode CLI konnte nicht im PATH installiert werden: {error}").into(),
         Msg::AttachMaxImagesLimit { limit } =>
             format!("Sie können pro Anfrage maximal {limit} Bilder anhängen. Sie können dieses Limit in den Systemeinstellungen erhöhen.").into(),
+        Msg::StatusBgTasksBadge { count } => format!("{count} Hintergrundaufgaben").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[ausgelagert {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[Dienst {id}]").into(),
+        Msg::SysEventTaskCompleted => "Hintergrundaufgabe abgeschlossen".into(),
+        Msg::SysEventTaskFailed => "Hintergrundaufgabe fehlgeschlagen".into(),
+        Msg::SysEventUserTerminated => "Aufgabe manuell beendet".into(),
+        Msg::SysEventExternalKilled => "Hintergrundprozess extern beendet".into(),
+        Msg::SysEventHardTimeout => "Maximales Zeitlimit überschritten und beendet".into(),
+        Msg::SysEventHardTimeoutWarning => "Aufgabe nähert sich dem Zeitlimit".into(),
+        Msg::SysEventDaemonRestarted => "Unvollständige Aufgabe nach Dienstneustart verloren".into(),
+        Msg::SysEventProgressPulse => "Periodische Fortschrittsprüfung".into(),
         _ => super::en::en(msg),
     }
 }

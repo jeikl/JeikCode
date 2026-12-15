@@ -295,7 +295,8 @@ impl BackgroundSlots {
             | AgentEvent::ToolCallStreaming { .. }
             | AgentEvent::ToolCallStarted { .. }
             | AgentEvent::ToolOutputChunk { .. }
-            | AgentEvent::ToolCallResult { .. } => {
+            | AgentEvent::ToolCallResult { .. }
+            | AgentEvent::VisibleSystemEvent { .. } => {
                 bg.buffered_events
                     .push(RuntimeEventPayload::Ui(event.clone()));
                 false

@@ -58,19 +58,21 @@ export function turnTotalElapsedMs(
  * 同时返回整条时间线上最后一条非 system 消息的下标，用于区分历史已结束回合与当前活跃尾部回合。
  */
 export function collectTurnAssistantEnds(
-  msgs: ReadonlyArray<{ role: string }>,
+  msgs: ReadonlyArray<{ role: string; systemEvent?: unknown }>,
 ): { lastInTurnSet: Set<number>; lastNonSystemIdx: number } {
   const lastInTurnSet = new Set<number>();
   let seenNonSystemAfter: string | undefined = undefined;
   let lastNonSystemIdx = -1;
   for (let k = msgs.length - 1; k >= 0; k--) {
-    const role = msgs[k]!.role;
+    const m = msgs[k]!;
+    const role = m.role;
     if (role === 'assistant') {
       if (seenNonSystemAfter === undefined || seenNonSystemAfter === 'user') {
         lastInTurnSet.add(k);
       }
     }
-    if (role !== 'system') {
+    // 强类型系统事件卡借用 user 槽位存储，与 system 通知同属中性旁路行，既不截断本场任务也不抢占尾行位置。
+    if (role !== 'system' && !(role === 'user' && m.systemEvent != null)) {
       if (lastNonSystemIdx < 0) lastNonSystemIdx = k;
       seenNonSystemAfter = role;
     }
@@ -184,9 +186,14 @@ export function isSteerUserMessage(msg: {
 export function rootTurnUserTs<
   T extends {
     role: string;
+    id?: string;
     ts?: number;
     /** Persisted kernel turn id (display/session detail). */
     turnId?: number;
+    /** 只读根用户提问消息 UUID 外键：系统事件卡唤醒多轮后据此直接穿透回最初用户提问。 */
+    turnRootMessageId?: string;
+    /** 结构化系统事件标记：为真时代表该 user 槽位属于中性事件卡，不参与根计时锚点竞争。 */
+    systemEvent?: unknown;
     isSteer?: boolean;
     pendingSteerId?: string;
     parts?: Array<{ kind?: string; text?: string }>;
@@ -207,8 +214,18 @@ export function rootTurnUserTs<
   const penetrate = opts?.penetrateSteers !== false;
   const userIndices: number[] = [];
   for (let i = 0; i < idx && i < msgs.length; i++) {
-    if (msgs[i]!.role === 'user') {
+    const m = msgs[i]!;
+    if (m.role === 'user' && m.systemEvent == null) {
       userIndices.push(i);
+    }
+  }
+  const explicitRootId = msgs[idx]?.turnRootMessageId;
+  if (explicitRootId) {
+    for (let k = userIndices.length - 1; k >= 0; k--) {
+      const m = msgs[userIndices[k]!]!;
+      if (m.id === explicitRootId && m.ts != null) {
+        return m.ts;
+      }
     }
   }
   let fallbackTs: number | undefined = undefined;

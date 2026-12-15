@@ -15,7 +15,7 @@
  * 渲染层暂时仍消费 `role + parts` 的形状，因此 `CanvasRecord` 保留这两个字段；
  * 但**排序、判重、归档、跨端对账只允许看 `id` 与 `seq`**，绝不看文本。
  */
-import type { ImageData } from '../../api';
+import type { ImageData, SystemEventMeta } from '../../api';
 import type { MsgPart } from '../toolRows';
 
 export type RecordKind = 'user' | 'model' | 'system';
@@ -64,6 +64,10 @@ export interface CanvasRecord {
   switchTo?: string;
   /** Rebuilt from the append-only JSONL after compaction: edit/delete disabled. */
   readOnly?: boolean;
+  /** 后台调度产生的强类型系统事件卡元数据（严禁文本猜想）。 */
+  systemEvent?: SystemEventMeta;
+  /** 同场用户提问根消息 UUID（与内核 turn_id 完全独立）。 */
+  turnRootMessageId?: string;
 }
 
 /** `role` → `kind` 的唯一映射。 */

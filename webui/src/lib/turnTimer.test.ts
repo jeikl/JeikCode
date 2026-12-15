@@ -461,6 +461,37 @@ test('stampLastAssistantElapsed authoritative overwrites larger local estimate',
   assert.equal(next[1]!.elapsedAuthoritative, true);
 });
 
+test('systemEvent user rows are transparent to collectTurnAssistantEnds and rootTurnUserTs', () => {
+  const msgs = [
+    { role: 'user', id: 'u-root', ts: 10_000 },
+    { role: 'assistant', id: 'a-1', ts: 30_000 },
+    {
+      role: 'user',
+      id: 'ev-1',
+      ts: 45_000,
+      turnRootMessageId: 'u-root',
+      systemEvent: { kind: 'task_completed', tasks: [] },
+    },
+    {
+      role: 'assistant',
+      id: 'a-2',
+      ts: 50_000,
+      turnRootMessageId: 'u-root',
+    },
+  ];
+  const ends = collectTurnAssistantEnds(msgs);
+  assert.equal(ends.lastNonSystemIdx, 3);
+  assert.equal(ends.lastInTurnSet.has(1), false);
+  assert.equal(ends.lastInTurnSet.has(3), true);
+  assert.equal(rootTurnUserTs(msgs, 3), 10_000);
+
+  // When no post-wakeup assistant exists yet, trailing systemEvent must not mask lastNonSystemIdx.
+  const waitingMsgs = msgs.slice(0, 3);
+  const waitingEnds = collectTurnAssistantEnds(waitingMsgs);
+  assert.equal(waitingEnds.lastNonSystemIdx, 1);
+  assert.equal(waitingEnds.lastInTurnSet.has(1), true);
+});
+
 
 
 

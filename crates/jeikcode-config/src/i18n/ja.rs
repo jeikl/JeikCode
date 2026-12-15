@@ -308,6 +308,17 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
             format!("JeikCode CLI を PATH にインストールできませんでした: {error}").into(),
         Msg::AttachMaxImagesLimit { limit } =>
             format!("1回のリクエストで添付できる画像は最大 {limit} 枚です。システム設定から上限を引き上げられます。").into(),
+        Msg::StatusBgTasksBadge { count } => format!("バックグラウンド {count} 件").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[バックグラウンド移行 {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[常駐サービス {id}]").into(),
+        Msg::SysEventTaskCompleted => "バックグラウンドタスクが完了しました".into(),
+        Msg::SysEventTaskFailed => "バックグラウンドタスクが失敗しました".into(),
+        Msg::SysEventUserTerminated => "ユーザーがタスクを停止しました".into(),
+        Msg::SysEventExternalKilled => "外部シグナルによりタスクが停止されました".into(),
+        Msg::SysEventHardTimeout => "最大実行時間の上限に達したため停止しました".into(),
+        Msg::SysEventHardTimeoutWarning => "最大実行時間の上限に近づいています".into(),
+        Msg::SysEventDaemonRestarted => "サービス再起動前の未完了タスク通知".into(),
+        Msg::SysEventProgressPulse => "定期進捗チェック".into(),
         _ => super::en::en(msg),
     }
 }

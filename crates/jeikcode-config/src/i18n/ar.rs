@@ -307,6 +307,17 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
             format!("تعذر تثبيت JeikCode CLI في PATH: {error}").into(),
         Msg::AttachMaxImagesLimit { limit } =>
             format!("يمكنك إرفاق ما يصل إلى {limit} صور في الطلب الواحد. يمكنك رفع هذا الحد من إعدادات النظام.").into(),
+        Msg::StatusBgTasksBadge { count } => format!("{count} مهام خلفية").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[منقولة للخلفية {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[خدمة دائمة {id}]").into(),
+        Msg::SysEventTaskCompleted => "اكتملت المهمة الخلفية".into(),
+        Msg::SysEventTaskFailed => "فشلت المهمة الخلفية".into(),
+        Msg::SysEventUserTerminated => "أوقف المستخدم المهمة يدوياً".into(),
+        Msg::SysEventExternalKilled => "تم إنهاء العملية الخلفية بإشارة خارجية".into(),
+        Msg::SysEventHardTimeout => "تجاوزت المهمة الحد الأقصى للمهلة وتم إيقافها".into(),
+        Msg::SysEventHardTimeoutWarning => "المهمة تقترب من الحد الأقصى للمهلة".into(),
+        Msg::SysEventDaemonRestarted => "تنبيه حول مهام غير مكتملة قبل إعادة تشغيل الخدمة".into(),
+        Msg::SysEventProgressPulse => "فحص التقدم الدوري".into(),
         _ => super::en::en(msg),
     }
 }

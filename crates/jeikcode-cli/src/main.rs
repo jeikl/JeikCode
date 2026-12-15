@@ -3423,13 +3423,19 @@ pub(crate) async fn run_native_headless(
                     );
                 }
             }
-            CodingRuntimeEvent::Agent(KernelEvent::ToolResult { result }) if verbose => {
+            CodingRuntimeEvent::Agent(KernelEvent::ToolResult { result })
+                if verbose || result.background_meta.is_some() =>
+            {
                 close_native_thinking(&mut thinking_line_open);
-                eprintln!(
-                    "[tool← {}] {} chars",
-                    if result.is_error { "error" } else { "ok" },
-                    format_verbose_tool_chunk(&result.content).chars().count()
-                );
+                if let Some(ref meta) = result.background_meta {
+                    eprintln!("[tool← {}] task_id={}", meta.kind.as_str(), meta.task_id);
+                } else {
+                    eprintln!(
+                        "[tool← {}] {} chars",
+                        if result.is_error { "error" } else { "ok" },
+                        format_verbose_tool_chunk(&result.content).chars().count()
+                    );
+                }
             }
             CodingRuntimeEvent::Agent(KernelEvent::Usage(meta)) => {
                 rounds += 1;
@@ -3498,6 +3504,29 @@ pub(crate) async fn run_native_headless(
                 } else {
                     eprintln!("[rate-limited] 5h window exhausted — paused, retry later");
                 }
+            }
+            CodingRuntimeEvent::Agent(KernelEvent::VisibleSystemEvent {
+                text,
+                system_event,
+                ..
+            }) => {
+                close_native_thinking(&mut thinking_line_open);
+                let task_ids = system_event
+                    .tasks
+                    .iter()
+                    .map(|t| t.task_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let detail = if !task_ids.is_empty() {
+                    task_ids
+                } else {
+                    truncate_log_line(&text, 120)
+                };
+                eprintln!(
+                    "[system-event:{}] {}",
+                    system_event.kind.wire_event_type(),
+                    detail
+                );
             }
             CodingRuntimeEvent::Request(request) => {
                 let response = if request.kind == APPROVAL_KIND {

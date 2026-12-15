@@ -209,13 +209,14 @@ export function buildTurnNavItemsFromOutline(
 }
 
 export function buildTurnNavItems(
-  messages: { role: string; text: string; id?: string; sourceIndex?: number }[],
+  messages: { role: string; text: string; id?: string; sourceIndex?: number; systemEvent?: unknown }[],
   windowOffset = 0,
 ): TurnNavItem[] {
   const items: TurnNavItem[] = [];
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg.role !== 'user') continue;
+    // 系统事件卡虽然持久化在 user 槽位，但绝不是用户的真实提问，不进入右侧提问大纲。
+    if (msg.role !== 'user' || msg.systemEvent != null) continue;
     const text = compactTurnNavText(
       stripSteerEnvelopeForDisplay(stripInjectedRemindersForDisplay(msg.text)),
     );
@@ -422,13 +423,13 @@ export function visibleOlderRemainingCount(offset: number, firstTurnIndex?: numb
  */
 export function remainingUnloadedTurns(
   turns: { index: number; id?: string }[],
-  messages: { role: string; sourceIndex?: number; id?: string; clientInputId?: string }[],
+  messages: { role: string; sourceIndex?: number; id?: string; clientInputId?: string; systemEvent?: unknown }[],
 ): number {
   if (turns.length === 0) return 0;
   const loadedIndices = new Set<number>();
   const loadedIds = new Set<string>();
   for (const message of messages) {
-    if (message.role === 'user') {
+    if (message.role === 'user' && message.systemEvent == null) {
       if (typeof message.sourceIndex === 'number') loadedIndices.add(message.sourceIndex);
       if (message.id) loadedIds.add(message.id);
       if (message.clientInputId) loadedIds.add(message.clientInputId);

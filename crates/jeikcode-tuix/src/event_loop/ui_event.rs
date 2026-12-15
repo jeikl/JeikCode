@@ -46,6 +46,12 @@ pub enum UiEvent {
         output: String,
         success: bool,
         duration: Duration,
+        background_meta: Option<jeikcode_kernel::tool::ToolBackgroundMeta>,
+    },
+    VisibleSystemEvent {
+        message_id: String,
+        text: String,
+        system_event: jeikcode_kernel::task_coordinator::SystemEventMeta,
     },
     ApprovalNeeded {
         tool_name: String,

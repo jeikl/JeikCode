@@ -1174,6 +1174,8 @@ pub struct UiState {
     /// Unlike the old live-only row, this PERSISTS across turn boundaries — the
     /// panel is a standing view, hidden only when the list is empty or all done.
     pub active_todos: Option<crate::render::TodoProgress>,
+    /// 当前会话活跃的前台托管 / 常驻后台任务索引（与工具返回及系统事件实时同步，用于页脚状态提示）。
+    pub active_bg_tasks: Vec<(String, jeikcode_kernel::tool::TaskKind)>,
     /// Current reasoning_effort level for the active provider.
     pub reasoning_effort: Option<String>,
     /// Active goal condition string, if a `/goal` is running.
@@ -1378,6 +1380,7 @@ impl UiState {
             call_id_to_batch: std::collections::HashMap::new(),
             todo_titles: std::collections::HashMap::new(),
             active_todos: None,
+            active_bg_tasks: Vec::new(),
             reasoning_effort: None,
             goal_condition: None,
             goal_round: 0,
@@ -1840,6 +1843,44 @@ impl UiState {
         self.footer_persistence_warning = None;
         self.subagent_activity = None;
         self.active_subtasks = None;
+        self.active_bg_tasks.clear();
+    }
+
+    /// 记录新转后台或常驻服务任务，按 `task_id` 去重更新。
+    pub fn note_bg_task_started(&mut self, task_id: String, kind: jeikcode_kernel::tool::TaskKind) {
+        if let Some((_, existing_kind)) = self
+            .active_bg_tasks
+            .iter_mut()
+            .find(|(existing_id, _)| existing_id == &task_id)
+        {
+            *existing_kind = kind;
+        } else {
+            self.active_bg_tasks.push((task_id, kind));
+        }
+    }
+
+    /// 根据强类型系统事件回收已终结的后台任务，保留仍在巡检预警的任务。
+    pub fn apply_system_event_tasks(
+        &mut self,
+        meta: &jeikcode_kernel::task_coordinator::SystemEventMeta,
+    ) {
+        use jeikcode_kernel::task_coordinator::SystemEventKind;
+        let removes_task = matches!(
+            meta.kind,
+            SystemEventKind::TaskCompleted
+                | SystemEventKind::TaskFailed
+                | SystemEventKind::UserTerminated
+                | SystemEventKind::ExternalKilled
+                | SystemEventKind::HardTimeout
+                | SystemEventKind::DaemonRestarted
+        );
+        if !removes_task {
+            return;
+        }
+        for task in &meta.tasks {
+            self.active_bg_tasks
+                .retain(|(existing_id, _)| existing_id != &task.task_id);
+        }
     }
 
     /// The TUI dispatched a mid-turn steer to the kernel — one prompt now waiting
@@ -3460,5 +3501,56 @@ mod tests {
             s.user_input_batch.is_none(),
             "user_input_batch must not be touched"
         );
+    }
+
+    #[test]
+    fn active_bg_tasks_tracks_start_pulse_and_terminal_cleanup() {
+        use jeikcode_kernel::task_coordinator::{
+            SystemEventKind, SystemEventMeta, SystemEventTaskRef,
+        };
+        use jeikcode_kernel::tool::TaskKind;
+
+        let mut st = UiState::new();
+        st.note_bg_task_started("job_fg".into(), TaskKind::PromotedForeground);
+        st.note_bg_task_started("job_bg".into(), TaskKind::DetachedService);
+        // Upsert by task_id must not create duplicate entries.
+        st.note_bg_task_started("job_fg".into(), TaskKind::PromotedForeground);
+        assert_eq!(st.active_bg_tasks.len(), 2);
+
+        // Progress pulse keeps active background tasks intact.
+        st.apply_system_event_tasks(&SystemEventMeta {
+            kind: SystemEventKind::ProgressPulse,
+            tasks: vec![SystemEventTaskRef {
+                task_id: "job_fg".into(),
+                kind: TaskKind::PromotedForeground,
+                command: "cargo test".into(),
+                exit_code: None,
+                duration_secs: 60,
+                log_path: None,
+                error_snippet: None,
+                progress_summary: Some("running".into()),
+            }],
+        });
+        assert_eq!(st.active_bg_tasks.len(), 2);
+
+        // Terminal system event removes the exited task while keeping others.
+        st.apply_system_event_tasks(&SystemEventMeta {
+            kind: SystemEventKind::TaskCompleted,
+            tasks: vec![SystemEventTaskRef {
+                task_id: "job_fg".into(),
+                kind: TaskKind::PromotedForeground,
+                command: "cargo test".into(),
+                exit_code: Some(0),
+                duration_secs: 95,
+                log_path: None,
+                error_snippet: None,
+                progress_summary: None,
+            }],
+        });
+        assert_eq!(st.active_bg_tasks.len(), 1);
+        assert_eq!(st.active_bg_tasks[0].0, "job_bg");
+
+        st.on_session_replaced();
+        assert!(st.active_bg_tasks.is_empty());
     }
 }

@@ -1445,5 +1445,16 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::RemoteTlsErrNoDomainConfigured => "Chưa cấu hình tên miền riêng.".into(),
         Msg::RemoteTlsErrNoAcmeCert { domain } => format!("Chưa cấp chứng chỉ Let's Encrypt cho {domain}; nhấn Áp dụng để cấp.").into(),
         Msg::RemoteTlsErrMissingAcmeKey { domain } => format!("Không tìm thấy tệp khóa riêng cho tên miền {domain}.").into(),
+        Msg::StatusBgTasksBadge { count } => format!("{count} tác vụ nền").into(),
+        Msg::BgTaskPromotedBadge { id } => format!("[chuyển nền {id}]").into(),
+        Msg::BgTaskDetachedBadge { id } => format!("[dịch vụ nền {id}]").into(),
+        Msg::SysEventTaskCompleted => "Tác vụ nền đã hoàn tất".into(),
+        Msg::SysEventTaskFailed => "Tác vụ nền thất bại".into(),
+        Msg::SysEventUserTerminated => "Tác vụ đã bị người dùng dừng".into(),
+        Msg::SysEventExternalKilled => "Tiến trình nền bị dừng từ bên ngoài".into(),
+        Msg::SysEventHardTimeout => "Tác vụ đạt giới hạn thời gian tối đa và bị dừng".into(),
+        Msg::SysEventHardTimeoutWarning => "Tác vụ sắp chạm giới hạn thời gian tối đa".into(),
+        Msg::SysEventDaemonRestarted => "Tác vụ chưa xong bị mất khi khởi động lại dịch vụ".into(),
+        Msg::SysEventProgressPulse => "Kiểm tra tiến độ định kỳ".into(),
     }
 }

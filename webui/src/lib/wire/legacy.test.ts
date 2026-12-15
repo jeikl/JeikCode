@@ -5,6 +5,7 @@ import {
   resolveEditable,
   resolveInternal,
   resolveUserDisplayText,
+  stripInjectedRemindersForDisplay,
 } from './legacy.ts';
 
 test('new wire fields win over every legacy heuristic', () => {
@@ -46,4 +47,23 @@ test('legacy editability mirrors archive/presentation rules', () => {
   assert.equal(resolveEditable({ role: 'user', internal_origin: 'pending_input' }), false);
   assert.equal(resolveEditable({ role: 'user' }), true);
   assert.equal(resolveEditable({ role: 'assistant' }), undefined);
+});
+
+test('trailing back_process blocks are stripped while inline literal tags stay intact', () => {
+  const inline = '帮我解释下 <back_process>示例内容</back_process> 是什么标签';
+  assert.equal(stripInjectedRemindersForDisplay(inline), inline);
+
+  const trailing = '继续优化构建\n\n<back_process>\n[job_1] npm run dev\n</back_process>\n<system-reminder>keep</system-reminder>';
+  assert.equal(stripInjectedRemindersForDisplay(trailing), '继续优化构建');
+});
+
+test('system_event user slot stays visible and non-editable', () => {
+  const msg = {
+    role: 'user',
+    content: '<system-event type="task_completed">ok</system-event>',
+    synthetic: true,
+    system_event: { kind: 'task_completed', tasks: [] },
+  };
+  assert.equal(resolveInternal(msg), false);
+  assert.equal(resolveEditable(msg), false);
 });

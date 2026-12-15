@@ -529,3 +529,89 @@ test('shouldAutoOpenProcessGroup keeps key-details cards collapsed on errors whi
   if (approvalTurn?.kind !== 'assistant_turn') return;
   assert.equal(shouldAutoOpenProcessGroup(approvalTurn.processGroups[0]!), true);
 });
+
+test('Key Details folds progress_pulse into process_group and isolates other system_events', () => {
+  const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '执行构建并巡检' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        {
+          kind: 'tool',
+          tool: {
+            id: 't1',
+            name: 'run_command',
+            args: '{"command":"cargo build"}',
+            status: 'promoted',
+            task_id: 'job_1',
+            background_kind: 'promoted_foreground',
+          },
+        },
+        {
+          kind: 'tool',
+          tool: {
+            id: 't2',
+            name: 'run_command',
+            args: '{"command":"npm run dev","background":true}',
+            status: 'detached',
+            task_id: 'job_2',
+            background_kind: 'detached_service',
+          },
+        },
+      ]),
+      origIdx: 1,
+    },
+    {
+      msg: {
+        role: 'user',
+        id: 'ev-pulse',
+        systemEvent: {
+          kind: 'progress_pulse',
+          tasks: [
+            {
+              task_id: 'job_1',
+              kind: 'promoted_foreground',
+              command: 'cargo build',
+              duration_secs: 120,
+              progress_summary: 'Compiling crates (45/90)',
+            },
+          ],
+        },
+        parts: [{ kind: 'text', text: 'Compiling crates (45/90)' }],
+      },
+      origIdx: 2,
+    },
+    {
+      msg: {
+        role: 'user',
+        id: 'ev-done',
+        systemEvent: {
+          kind: 'task_completed',
+          tasks: [
+            {
+              task_id: 'job_1',
+              kind: 'promoted_foreground',
+              command: 'cargo build',
+              exit_code: 0,
+              duration_secs: 185,
+            },
+          ],
+        },
+        parts: [{ kind: 'text', text: 'Build finished' }],
+      },
+      origIdx: 3,
+    },
+  ];
+  const projected = projectTimelineForKeyDetails(msgs, { busy: false, lastNonSystemIdx: 1 });
+  assert.equal(projected.length, 3);
+  assert.equal(projected[0]?.kind, 'user');
+  assert.equal(projected[1]?.kind, 'assistant_turn');
+  assert.equal(projected[2]?.kind, 'system_event');
+  if (projected[1]?.kind === 'assistant_turn') {
+    const group = projected[1].processGroups[0]!;
+    assert.equal(group.summary.promotedCount, 1);
+    assert.equal(group.summary.detachedCount, 1);
+    assert.equal(group.summary.progressPulseCount, 1);
+    assert.equal(group.summary.isRunning, false);
+    assert.equal(group.items.some((it) => it.kind === 'progress_pulse'), true);
+  }
+});
