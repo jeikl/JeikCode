@@ -317,7 +317,20 @@ import {
   restoreSessionQueued,
 } from '../lib/queuedDraft';
 import { arbitrateRevisionStamp, shouldApplyRevision, type RevisionStamp } from '../lib/stateRevision';
-import { bumpSessionSendNowEpoch, consumesProgrammaticStopMark, isCurrentSessionSendNowEpoch, isStaleProgrammaticStopFrame, isStaleTerminalForArmedTurn, isTurnHandoverProtected, runningTurnStopAliases, stopAliasAllowsNextTurn, type ProgrammaticStopMark } from '../lib/turnStop';
+import {
+  bumpSessionSendNowEpoch,
+  classifyStopAliasOutcome,
+  consumesProgrammaticStopMark,
+  isCurrentSessionSendNowEpoch,
+  isStaleProgrammaticStopFrame,
+  isStaleTerminalForArmedTurn,
+  isTurnHandoverProtected,
+  runningTurnStopAliases,
+  stopAliasAllowsNextTurn,
+  summarizeStopAliasOutcomes,
+  type ProgrammaticStopMark,
+  type StopTurnOutcome,
+} from '../lib/turnStop';
 import { loadAppliedTodoCallIds, saveAppliedTodoCallIds } from '../lib/todoAppliedIds';
 import {
   chatRecoveryPolicy,
@@ -498,6 +511,8 @@ interface PermissionRequestEvent {
 
 interface ChatProps {
   sessionId: string | null;
+  /** 全局运行列表（Sidebar / Header 转圈同源）是否标记当前会话处于运行中。 */
+  liveRunning?: boolean;
   /** 回传会话 id。`claimView=false` 表示只做侧栏/列表对齐，绝不切换当前视图
    *  （用户在 POST 飞行期间已切到别的会话时必须用这个模式，否则视图会被拽回）。 */
   onSessionId: (id: string, opts?: { claimView?: boolean }) => void;
@@ -575,6 +590,7 @@ interface ChatProps {
 
 export function Chat({
   sessionId,
+  liveRunning = false,
   onSessionId,
   cwd,
   projects = [],
@@ -5312,8 +5328,8 @@ export function Chat({
       : activeSession?.id === sessionId
         ? (activeSession.project_hash ?? projectHashBySessionRef.current.get(sessionId) ?? null)
         : (projectHashBySessionRef.current.get(sessionId) ?? null);
-  /** 正在飞行中的后端停止请求（按会话索引），供紧随其后的编辑/截断/删除操作顺序等待，杜绝 Stop 与 Edit 竞态。 */
-  const stopInFlightPromiseRef = useRef<Map<string, Promise<void>>>(new Map());
+  /** 正在飞行中的后端停止请求（按会话索引），供紧随其后的发送/编辑/截断/删除操作顺序等待，杜绝 Stop 与后续动作竞态。 */
+  const stopInFlightPromiseRef = useRef<Map<string, Promise<StopTurnOutcome>>>(new Map());
   /** Last freshness signature we already parsed. Unchanged files are not read. */
   const freshnessSigRef = useRef('');
   /** Snapshot of a finished transcript. Ignore a leftover `state.running=true`
@@ -6502,6 +6518,50 @@ export function Chat({
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, activeSession?.project_hash]);
+
+  // 侧栏/标题栏全局运行圈与聊天发送态一致化：当全局标记仍在转圈但本地发送框处于停驻态时，
+  // 短暂防抖后向服务端 `/chat/runtime` 核验真伪，仍在跑则接入观察流与忙碌态，已空闲则熄灭幽灵转圈。
+  useEffect(() => {
+    const sid = sessionId;
+    if (!sid || !liveRunning || busy || loading) return;
+    if (activeIdRef.current !== sid) return;
+    if (stopInFlightPromiseRef.current.has(sid)) return;
+    if (abortRef.current || localTurnSessionsRef.current.has(sid)) return;
+    const delayMs = isSessionInManualStopGuard(sid) ? 2600 : 450;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      if (activeIdRef.current !== sid || busyRef.current || stopInFlightPromiseRef.current.has(sid)) return;
+      if (abortRef.current || localTurnSessionsRef.current.has(sid)) return;
+      void getChatRuntime(sid)
+        .then((runtime) => {
+          if (cancelled || activeIdRef.current !== sid || busyRef.current) return;
+          if (serverRuntimeRunning(runtime)) {
+            if (isSessionInManualStopGuard(sid)) return;
+            const projectHash =
+              activeSession?.project_hash ||
+              projectHashBySessionRef.current.get(sid) ||
+              viewedProjectHashRef.current ||
+              '';
+            const watcher = sessionWatchersRef.current.get(sid);
+            if (!watcher || watcher.signal.aborted) {
+              startDetachedHistoryPoll(projectHash, sid, sessionGenerationRef.current);
+            }
+            setBusyAndClock(true);
+            busyRef.current = true;
+            requestIdRef.current = sid;
+            return;
+          }
+          onTurnRunningChange?.(sid, false);
+        })
+        .catch(() => {});
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveRunning, busy, loading, sessionId]);
 
   // History responses may arrive after the user starts reading: only the
   // session reset (above), or an explicit jump/send, may re-enable following.
@@ -13101,8 +13161,37 @@ export function Chat({
       return;
     }
 
-    // 立即发送：无论此前是否因上传/短暂忙碌跳过了首帧聚焦，这里都确保
-    // 键盘焦点回到主输入框；排队/转向路径保持既有卡片焦点设计。
+    // 立即发送：若刚点击过「停止」且后端 /chat/stop 尚在飞行中，必须先等释放结果，
+    // 否则 POST /chat 会与 /chat/stop 并发撞上 409 并退回排队卡；若停止失败或超时，把文本无损退回输入框。
+    const stopKey = activeIdRef.current || sessionId;
+    const pendingStop =
+      (stopKey ? stopInFlightPromiseRef.current.get(stopKey) : undefined) ??
+      (requestIdRef.current ? stopInFlightPromiseRef.current.get(requestIdRef.current) : undefined);
+    if (pendingStop) {
+      const stopOutcome = await pendingStop.catch(
+        (): StopTurnOutcome => ({ stopped: false, stillRunning: false }),
+      );
+      const nowSid = activeIdRef.current || sessionId;
+      const switchedSession = Boolean(stopKey && nowSid && stopKey !== nowSid);
+      if (!stopOutcome.stopped || busyRef.current || switchedSession) {
+        if (!switchedSession) {
+          setInput((current) => (current ? `${messageText}\n${current}` : messageText));
+          if (images.length > 0) {
+            setPendingAttach((current) => [...current, ...imagesToPending(images)]);
+          }
+          if (referenceLabels.length > 0) {
+            setHashReferences((current) => mergeHashReferences(referenceLabels, current));
+          }
+        } else if (stopKey) {
+          saveComposerDraft(stopKey, {
+            text: messageText,
+            references: referenceLabels,
+            images,
+          });
+        }
+        return;
+      }
+    }
     focusComposerSoon();
     const userDelta = estimateTextTokens(messageText);
     lastUserTokensRef.current = userDelta;
@@ -13427,14 +13516,28 @@ export function Chat({
    * 后端 /chat/stop 经由 stop_and_wait 同步等待上一回合完全退出注册表，await 返回即代表槽位已释放，
    * 调用方可以 0 延迟发起新的投递（绝不 409 抢跑）。
    */
-  async function stopRunningTurn(currentSid: string | null, requestAlias: string | null): Promise<boolean> {
-    const stopPromises: Promise<boolean>[] = runningTurnStopAliases({
+  async function stopRunningTurnWithStatus(
+    currentSid: string | null,
+    requestAlias: string | null,
+  ): Promise<StopTurnOutcome> {
+    const stopPromises = runningTurnStopAliases({
       requestAlias,
       sessionId: currentSid,
-    }).map((alias) => stopChat(alias).then((result) => stopAliasAllowsNextTurn(result), () => false));
-    if (stopPromises.length === 0) return true; // 无停止目标：本就空闲
-    const results = await Promise.all(stopPromises);
-    return results.every(Boolean);
+    }).map((alias) =>
+      stopChat(alias).then(
+        (result) => classifyStopAliasOutcome({ ok: true, result }),
+        (error) => classifyStopAliasOutcome({ ok: false, error }),
+      ),
+    );
+    if (stopPromises.length === 0) {
+      return { stopped: true, stillRunning: false };
+    }
+    const outcomes = await Promise.all(stopPromises);
+    return summarizeStopAliasOutcomes(outcomes);
+  }
+
+  async function stopRunningTurn(currentSid: string | null, requestAlias: string | null): Promise<boolean> {
+    return (await stopRunningTurnWithStatus(currentSid, requestAlias)).stopped;
   }
 
   /**
@@ -14905,17 +15008,41 @@ export function Chat({
     }
     onPermissionResolved?.(null);
     setUserInputReq(null);
-    if (!ownStream && (currentSid || requestAlias)) {
-      // 停止确认只是输入态反馈，展示成 toast；绝不能写进转录流、粘在回答下面。
-      showToast(t('chat.detachedStopped'), 'info');
-    }
-
-    const stopTask = (async () => {
-      try {
-        await stopRunningTurn(currentSid, requestAlias);
-      } catch (error) {
-        pushNoticeToLastAssistant(t('chat.cancelFailed', { error: String(error) }));
+    let stopOutcome: StopTurnOutcome = { stopped: false, stillRunning: false };
+    const stopTask = (async (): Promise<StopTurnOutcome> => {
+      const outcome = await stopRunningTurnWithStatus(currentSid, requestAlias);
+      stopOutcome = outcome;
+      if (outcome.stopped) {
+        if (!ownStream && (currentSid || requestAlias)) {
+          // 停止确认只是输入态反馈，展示成 toast；绝不能写进转录流、粘在回答下面。
+          showToast(t('chat.detachedStopped'), 'info');
+        }
+        return outcome;
       }
+      const errDetail = outcome.error || 'turn is still running';
+      const errMsg = t('chat.cancelFailed', { error: errDetail });
+      showToast(errMsg, 'error');
+      pushNoticeToLastAssistant(errMsg);
+      if (outcome.stillRunning && currentSid && !stopWasSuperseded()) {
+        // 后端明确返回仍在运行（released: false）：撤回乐观闲置态并续接观察流，防止按钮与侧栏转圈撕裂。
+        clearManualStopGuard(currentSid);
+        if (requestAlias && requestAlias !== currentSid) {
+          clearManualStopGuard(requestAlias);
+        }
+        setBusyAndClock(true);
+        busyRef.current = true;
+        onTurnRunningChange?.(currentSid, true);
+        const ph =
+          activeSession?.project_hash ||
+          viewedProjectHashRef.current ||
+          projectHashBySessionRef.current.get(currentSid) ||
+          '';
+        const activeWatcher = sessionWatchersRef.current.get(currentSid);
+        if (!activeWatcher || activeWatcher.signal.aborted) {
+          startDetachedHistoryPoll(ph, currentSid, sessionGenerationRef.current);
+        }
+      }
+      return outcome;
     })();
     if (currentSid) stopInFlightPromiseRef.current.set(currentSid, stopTask);
     if (requestAlias && requestAlias !== currentSid) {
@@ -14935,31 +15062,39 @@ export function Chat({
       ) {
         stopInFlightPromiseRef.current.delete(requestAlias);
       }
-      finalizePendingToolsOnCanvas();
       const superseded = stopWasSuperseded();
-      // 强制确保终态归位，防止任何意外残留状态；但新回合已经接管时不能抹掉它的运行态。
-      if (!superseded) {
+      const confirmedStopped = stopOutcome.stopped;
+      if (confirmedStopped) {
+        finalizePendingToolsOnCanvas();
+        // 强制确保终态归位，防止任何意外残留状态；但新回合已经接管时不能抹掉它的运行态。
+        if (!superseded) {
+          setBusyAndClock(false);
+          busyRef.current = false;
+          transitionChatRecovery({ type: 'stop_succeeded' });
+          if (currentSid) {
+            markSessionManuallyStopped(currentSid);
+            turnStartedAtBySessionRef.current.delete(currentSid);
+          }
+          if (requestAlias) {
+            markSessionManuallyStopped(requestAlias);
+            turnStartedAtBySessionRef.current.delete(requestAlias);
+          }
+        }
+        if (currentSid && !superseded) {
+          backgroundRunningSessionsRef.current.delete(currentSid);
+          localTurnSessionsRef.current.delete(currentSid);
+          onTurnRunningChange?.(currentSid, false);
+        }
+        if (requestAlias && (!superseded || requestAlias !== currentSid)) {
+          backgroundRunningSessionsRef.current.delete(requestAlias);
+          localTurnSessionsRef.current.delete(requestAlias);
+          onTurnRunningChange?.(requestAlias, false);
+        }
+      } else if (!stopOutcome.stillRunning && !superseded) {
+        // 停止请求超时或网络失败（无法确认后端释放）：保留错误提示，不强行标记为已确认手动停止。
+        finalizePendingToolsOnCanvas();
         setBusyAndClock(false);
         busyRef.current = false;
-        transitionChatRecovery({ type: 'stop_succeeded' });
-        if (currentSid) {
-          markSessionManuallyStopped(currentSid);
-          turnStartedAtBySessionRef.current.delete(currentSid);
-        }
-        if (requestAlias) {
-          markSessionManuallyStopped(requestAlias);
-          turnStartedAtBySessionRef.current.delete(requestAlias);
-        }
-      }
-      if (currentSid && !superseded) {
-        backgroundRunningSessionsRef.current.delete(currentSid);
-        localTurnSessionsRef.current.delete(currentSid);
-        onTurnRunningChange?.(currentSid, false);
-      }
-      if (requestAlias && (!superseded || requestAlias !== currentSid)) {
-        backgroundRunningSessionsRef.current.delete(requestAlias);
-        localTurnSessionsRef.current.delete(requestAlias);
-        onTurnRunningChange?.(requestAlias, false);
       }
       const projectHash =
         activeSession?.project_hash ||
@@ -14967,7 +15102,7 @@ export function Chat({
         (currentSid ? projectHashBySessionRef.current.get(currentSid) : undefined) ||
         '';
       const loadGeneration = sessionGenerationRef.current;
-      if (projectHash && currentSid && !skipCatchUp && !superseded) {
+      if (confirmedStopped && projectHash && currentSid && !skipCatchUp && !superseded) {
         startIdleWatch(projectHash, currentSid, loadGeneration);
         // 停止通道已 await 后端真实释放（快照已落盘）：立刻磁盘对账一次，
         // 把被 abort 掉的那条流可能丢掉的最后一段正文补回画布（无需刷新/失焦）。

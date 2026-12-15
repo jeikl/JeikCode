@@ -9663,13 +9663,24 @@ fn find_bash_runtime_for_session(
     state: &AppState,
     session_id: &str,
 ) -> Option<Arc<jeikcode_capabilities::tools::bash_runtime::BashRuntimeState>> {
-    state
-        .session_bash_runtimes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(session_id)
-        .cloned()
-        .or_else(|| kernel_runtime::peek_shared_bash_runtime(session_id))
+    // 生产环境下 state.session_bash_runtimes 与全局 shared_session_bash_runtimes 指向同一实例，
+    // 必须先释放局部锁再决定是否回退查询全局表，避免同线程持锁重入造成永久自死锁。
+    let local = {
+        let guard = state
+            .session_bash_runtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(session_id).cloned()
+    };
+    if local.is_some()
+        || Arc::ptr_eq(
+            &state.session_bash_runtimes,
+            kernel_runtime::shared_session_bash_runtimes(),
+        )
+    {
+        return local;
+    }
+    kernel_runtime::peek_shared_bash_runtime(session_id)
 }
 
 fn find_bash_runtime_owning_task(
@@ -9694,6 +9705,12 @@ fn find_bash_runtime_owning_task(
         if let Some(live) = rt.find_live_bash_by_task_id(task_id) {
             return Some((sid, rt, live));
         }
+    }
+    if Arc::ptr_eq(
+        &state.session_bash_runtimes,
+        kernel_runtime::shared_session_bash_runtimes(),
+    ) {
+        return None;
     }
     let global_entries: Vec<(
         String,
@@ -39432,6 +39449,30 @@ mod adaptive_sentry_phase3_tests {
         assert!(
             saw_tasks_changed,
             "expected GlobalWireEvent::TasksChanged broadcast"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_task_lookup_with_shared_runtime_does_not_deadlock() {
+        let home = tests::ScopedChatHome::new();
+        let mut state = tests::chat_test_state(&home);
+        state.session_bash_runtimes = kernel_runtime::shared_session_bash_runtimes().clone();
+        let unseen_sid = "sess-unseen-shared-deadlock-check";
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert!(find_bash_runtime_for_session(&state, unseen_sid).is_none());
+            assert!(find_bash_runtime_owning_task(&state, "task-nonexistent").is_none());
+            let tasks_resp = get_session_tasks(State(state.clone()), Path(unseen_sid.into()))
+                .await
+                .into_response();
+            assert_eq!(tasks_resp.status(), StatusCode::OK);
+            assert!(kernel_runtime::peek_shared_bash_runtime(unseen_sid).is_none());
+        })
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "shared session_bash_runtimes lookup deadlocked within timeout"
         );
     }
 }

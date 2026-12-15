@@ -190,3 +190,58 @@ export function stopAliasAllowsNextTurn(result: {
   if (result.released !== false) return true;
   return /was not running/i.test(result.message ?? '');
 }
+
+export interface StopTurnOutcome {
+  /** 是否所有停止别名都已确认空闲/释放，可安全发起新回合。 */
+  stopped: boolean;
+  /** 是否至少有一次后端 `/chat/stop` 明确返回 `released: false`（回合仍在运行）。 */
+  stillRunning: boolean;
+  /** `stopped === false` 时的首个错误或未释放原因。 */
+  error?: string;
+}
+
+/**
+ * 将单个 `/chat/stop` 调用的结果或异常规整为统一的停止结果对象，
+ * 避免调用方静默吞掉网络超时/HTTP 错误或 `released: false`。
+ */
+export function classifyStopAliasOutcome(
+  resultOrError:
+    | { ok: true; result: { released?: boolean; message?: string | null } }
+    | { ok: false; error: unknown },
+): StopTurnOutcome {
+  if (resultOrError.ok) {
+    if (stopAliasAllowsNextTurn(resultOrError.result)) {
+      return { stopped: true, stillRunning: false };
+    }
+    const detail = resultOrError.result.message?.trim();
+    return {
+      stopped: false,
+      stillRunning: true,
+      error: detail || 'released=false',
+    };
+  }
+  const msg =
+    resultOrError.error instanceof Error
+      ? resultOrError.error.message
+      : String(resultOrError.error ?? 'unknown error');
+  return {
+    stopped: false,
+    stillRunning: false,
+    error: msg.trim() || 'unknown error',
+  };
+}
+
+/** 汇总所有停止别名的结果：全部空闲才允许继续发送；任一仍在运行或报错则透传原因。 */
+export function summarizeStopAliasOutcomes(outcomes: StopTurnOutcome[]): StopTurnOutcome {
+  if (outcomes.length === 0) {
+    return { stopped: true, stillRunning: false };
+  }
+  const stopped = outcomes.every((item) => item.stopped);
+  const stillRunning = outcomes.some((item) => item.stillRunning);
+  const error = outcomes.find((item) => !item.stopped && item.error)?.error;
+  return {
+    stopped,
+    stillRunning,
+    ...(error ? { error } : {}),
+  };
+}

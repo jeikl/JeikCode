@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   bumpSessionSendNowEpoch,
+  classifyStopAliasOutcome,
   consumesProgrammaticStopMark,
   isCurrentSessionSendNowEpoch,
   isStaleProgrammaticStopFrame,
@@ -9,6 +10,7 @@ import {
   isTurnHandoverProtected,
   runningTurnStopAliases,
   stopAliasAllowsNextTurn,
+  summarizeStopAliasOutcomes,
 } from './turnStop.ts';
 
 test('runningTurnStopAliases falls back to the session id after requestIdRef was cleared', () => {
@@ -205,4 +207,39 @@ test('sendNowEpoch is isolated per session so stopping/sending in session B neve
   assert.equal(isCurrentSessionSendNowEpoch(epochs, 'session-a', epochA), true);
   assert.equal(isCurrentSessionSendNowEpoch(epochs, 'session-b', epochB), false);
   assert.equal(isCurrentSessionSendNowEpoch(epochs, 'session-b', epochB2), true);
+});
+
+test('classifyStopAliasOutcome and summarizeStopAliasOutcomes surface errors and unreleased turns', () => {
+  assert.deepEqual(
+    classifyStopAliasOutcome({ ok: true, result: { released: true, message: 'stopped' } }),
+    { stopped: true, stillRunning: false },
+  );
+  assert.deepEqual(
+    classifyStopAliasOutcome({ ok: true, result: { released: false, message: 'Chat session s1 was not running' } }),
+    { stopped: true, stillRunning: false },
+  );
+  assert.deepEqual(
+    classifyStopAliasOutcome({ ok: true, result: { released: false, message: 'Chat session s1 stopped' } }),
+    { stopped: false, stillRunning: true, error: 'Chat session s1 stopped' },
+  );
+  assert.deepEqual(
+    classifyStopAliasOutcome({ ok: false, error: new Error('请求超时 (15s)') }),
+    { stopped: false, stillRunning: false, error: '请求超时 (15s)' },
+  );
+
+  assert.deepEqual(summarizeStopAliasOutcomes([]), { stopped: true, stillRunning: false });
+  assert.deepEqual(
+    summarizeStopAliasOutcomes([
+      { stopped: true, stillRunning: false },
+      { stopped: false, stillRunning: true, error: 'still busy' },
+    ]),
+    { stopped: false, stillRunning: true, error: 'still busy' },
+  );
+  assert.deepEqual(
+    summarizeStopAliasOutcomes([
+      { stopped: false, stillRunning: false, error: 'network error' },
+      { stopped: true, stillRunning: false },
+    ]),
+    { stopped: false, stillRunning: false, error: 'network error' },
+  );
 });

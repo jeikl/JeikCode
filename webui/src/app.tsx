@@ -2234,6 +2234,7 @@ export function App() {
         >
           <Chat
             sessionId={sessionId}
+            liveRunning={Boolean(sessionId && liveRunningIds.has(sessionId))}
             onSessionId={handleSessionAssigned}
             cwd={cwd}
             projects={sidebarProjectsList}
