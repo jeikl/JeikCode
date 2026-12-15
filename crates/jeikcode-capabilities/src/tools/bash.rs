@@ -10,7 +10,7 @@
 
 use super::bash_log::BackgroundLogWriter;
 use super::bash_runtime::{
-    classify_task_exit, now_unix_ms, sample_process_vitals, BashRuntimeState, LiveBash,
+    classify_task_exit, now_unix_ms, sample_process_vitals_ref, BashRuntimeState, LiveBash,
     LiveTaskPhase,
 };
 use super::{err, ok};
@@ -506,7 +506,8 @@ impl Tool for BashTool {
         // Reap the WHOLE shell process tree (mvn → java, pipeline sub-shells,
         // busybox applets) on cancel / hard-cap — not just the direct child.
         #[cfg(windows)]
-        let job_guard = crate::process_utils::assign_child_to_kill_on_close_job(&child);
+        let job_guard =
+            crate::process_utils::assign_child_to_kill_on_close_job(&child).map(Arc::new);
         #[cfg(windows)]
         let mut child = child;
         #[cfg(not(target_os = "windows"))]
@@ -554,6 +555,10 @@ impl Tool for BashTool {
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
         });
         runtime.register_live_bash(live.clone());
+        #[cfg(windows)]
+        if let (Some(pid), Some(ref job)) = (child_pid, &job_guard) {
+            runtime.attach_job_handle(pid, job);
+        }
 
         let mut stdout_done = false;
         let mut stderr_done = false;
@@ -593,7 +598,7 @@ impl Tool for BashTool {
                     _ = live.kill.cancelled() => {
                         live.mark_draining_exit();
                         #[cfg(windows)]
-                        crate::process_utils::kill_windows_tree(&job_guard, child_pid);
+                        crate::process_utils::kill_windows_tree_ref(job_guard.as_deref(), child_pid);
                         #[cfg(not(target_os = "windows"))]
                         if let Some(pgid) = child_pid {
                             unsafe { killpg(pgid as i32, SIGKILL) };
@@ -873,7 +878,7 @@ impl Tool for BashTool {
                     live.user_stopped.store(true, Ordering::SeqCst);
                     live.mark_draining_exit();
                     #[cfg(windows)]
-                    crate::process_utils::kill_windows_tree(&job_guard, child_pid);
+                    crate::process_utils::kill_windows_tree_ref(job_guard.as_deref(), child_pid);
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = child_pid {
                         unsafe { killpg(pgid as i32, SIGKILL) };
@@ -904,7 +909,7 @@ impl Tool for BashTool {
                     live.user_stopped.store(true, Ordering::SeqCst);
                     live.mark_draining_exit();
                     #[cfg(windows)]
-                    crate::process_utils::kill_windows_tree(&job_guard, child_pid);
+                    crate::process_utils::kill_windows_tree_ref(job_guard.as_deref(), child_pid);
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = child_pid {
                         unsafe { killpg(pgid as i32, SIGKILL) };
@@ -937,7 +942,7 @@ impl Tool for BashTool {
                     live.timed_out.store(true, Ordering::SeqCst);
                     live.mark_draining_exit();
                     #[cfg(windows)]
-                    crate::process_utils::kill_windows_tree(&job_guard, child_pid);
+                    crate::process_utils::kill_windows_tree_ref(job_guard.as_deref(), child_pid);
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = child_pid {
                         unsafe { killpg(pgid as i32, SIGKILL) };
@@ -1057,9 +1062,9 @@ impl Tool for BashTool {
                             InteractiveFingerprint::FullScreenTui => true,
                             InteractiveFingerprint::TrailingPrompt(_) => {
                                 #[cfg(windows)]
-                                let vitals = sample_process_vitals(child_pid, &job_guard).await;
+                                let vitals = sample_process_vitals_ref(child_pid, job_guard.as_deref()).await;
                                 #[cfg(not(windows))]
-                                let vitals = sample_process_vitals(child_pid).await;
+                                let vitals = sample_process_vitals_ref(child_pid).await;
                                 vitals.is_some_and(|v| v.cpu_busy == Some(false))
                             }
                         };
@@ -1070,7 +1075,7 @@ impl Tool for BashTool {
                                 InteractiveFingerprint::TrailingPrompt(desc) => desc,
                             };
                             #[cfg(windows)]
-                            crate::process_utils::kill_windows_tree(&job_guard, child_pid);
+                            crate::process_utils::kill_windows_tree_ref(job_guard.as_deref(), child_pid);
                             #[cfg(not(target_os = "windows"))]
                             if let Some(pgid) = child_pid {
                                 unsafe { killpg(pgid as i32, SIGKILL) };
@@ -1147,6 +1152,7 @@ impl Tool for BashTool {
                     });
                 }
                 drop(_gate);
+                runtime.seed_pulse_vitals_baseline(&task_id);
                 #[cfg(feature = "session")]
                 if let Some((ledger_path, boot_id)) = runtime.task_ledger_binding() {
                     let _ = crate::session::upsert_running_task_at(
@@ -1383,7 +1389,7 @@ struct BackgroundMonitorArgs {
     #[cfg(not(target_os = "windows"))]
     child: PgroupChild,
     #[cfg(windows)]
-    job_guard: Option<crate::process_utils::JobHandle>,
+    job_guard: Option<Arc<crate::process_utils::JobHandle>>,
     child_pid: Option<u32>,
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
@@ -1422,7 +1428,10 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                 biased;
                 _ = bg_live.kill.cancelled() => {
                     #[cfg(windows)]
-                    crate::process_utils::kill_windows_tree(&_keep_job, args.child_pid);
+                    crate::process_utils::kill_windows_tree_ref(
+                        _keep_job.as_deref(),
+                        args.child_pid,
+                    );
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = args.child_pid {
                         unsafe { killpg(pgid as i32, SIGKILL) };
@@ -1435,7 +1444,10 @@ fn spawn_background_monitor(args: BackgroundMonitorArgs) {
                 _ = tokio::time::sleep(until_hard), if hard_deadline.is_some() => {
                     bg_live.timed_out.store(true, Ordering::SeqCst);
                     #[cfg(windows)]
-                    crate::process_utils::kill_windows_tree(&_keep_job, args.child_pid);
+                    crate::process_utils::kill_windows_tree_ref(
+                        _keep_job.as_deref(),
+                        args.child_pid,
+                    );
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = args.child_pid {
                         unsafe { killpg(pgid as i32, SIGKILL) };

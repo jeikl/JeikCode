@@ -345,6 +345,9 @@ export function ToolRowView({
         class="tool-header notranslate"
         translate={false}
         onClick={() => {
+          if (tool.task_id && (tool.status === 'promoted' || tool.status === 'detached')) {
+            taskActions?.locateTaskInDock(tool.task_id);
+          }
           if (!hasDetail) return;
           setExpanded((e) => {
             const next = !e;

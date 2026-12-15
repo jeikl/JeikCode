@@ -27279,6 +27279,10 @@ button.prompt-tag-chip.is-copyable.is-copied {
   border-inline-start-color: #9333ea;
   background: color-mix(in srgb, #9333ea 8%, var(--app-secondary-background));
 }
+.system-event-card.variant-fuchsia {
+  border-inline-start-color: #d946ef;
+  background: color-mix(in srgb, #d946ef 8%, var(--app-secondary-background));
+}
 .system-event-header {
   display: flex;
   align-items: center;
@@ -27299,6 +27303,8 @@ button.prompt-tag-chip.is-copyable.is-copied {
 .system-event-card.variant-amber .system-event-icon { color: #d97706; }
 .system-event-card.variant-sky .system-event-icon { color: #0284c7; }
 .system-event-card.variant-purple .system-event-icon { color: #9333ea; }
+.system-event-card.variant-fuchsia .system-event-icon { color: #c026d3; }
+:root[data-theme='dark'] .system-event-card.variant-fuchsia .system-event-icon { color: #e879f9; }
 .system-event-title {
   font-weight: 600;
   color: var(--app-primary-foreground);

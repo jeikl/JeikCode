@@ -237,7 +237,7 @@ function shouldComputeDiffForTool(tool: ToolRow): boolean {
 
 export function summarizeProcessItems(
   items: ProcessItem[],
-  opts?: { isActiveGroupRunning?: boolean },
+  opts?: { isActiveGroupRunning?: boolean; pulseCountOverride?: number },
 ): ProcessGroupSummary {
   const counts = new Map<ProcessCategory, number>();
   const firstSeenOrder: ProcessCategory[] = [];
@@ -345,7 +345,7 @@ export function summarizeProcessItems(
     waitingApprovalCount,
     promotedCount,
     detachedCount,
-    progressPulseCount,
+    progressPulseCount: opts?.pulseCountOverride ?? progressPulseCount,
     errorCount,
     incompleteCount,
     additions,
@@ -406,35 +406,55 @@ export function buildAssistantTurnSegment(
 
   const flushPendingProcess = (isTrailingGroup: boolean) => {
     if (pendingProcess.length === 0) return;
-    const items = pendingProcess;
+    const rawItems = pendingProcess;
     const ownerOrigIndices = [...pendingOrigSet];
     pendingProcess = [];
     pendingOrigSet = new Set<number>();
 
-    const hasSearchHit = Boolean(
-      opts.searchTrim &&
-        items.some((item) => {
-          if (item.kind === 'reasoning') return textMatchesSearch(item.text, opts.searchTrim);
-          if (item.kind === 'tool') return toolMatchesSearch(item.tool, opts.searchTrim);
-          if (item.kind === 'notice') return textMatchesSearch(item.part.text, opts.searchTrim);
-          if (item.kind === 'rate_limited') return textMatchesSearch(item.text, opts.searchTrim);
-          if (item.kind === 'progress_pulse') {
-            return (
-              textMatchesSearch(item.text, opts.searchTrim) ||
-              item.systemEvent.tasks.some(
-                (t) =>
-                  textMatchesSearch(t.command, opts.searchTrim) ||
-                  textMatchesSearch(t.task_id, opts.searchTrim) ||
-                  (t.progress_summary ? textMatchesSearch(t.progress_summary, opts.searchTrim) : false),
-              )
-            );
-          }
-          return textMatchesSearch(item.model, opts.searchTrim);
-        }),
-    );
+    const matchesItemSearch = (item: ProcessItem) => {
+      if (!opts.searchTrim) return false;
+      if (item.kind === 'reasoning') return textMatchesSearch(item.text, opts.searchTrim);
+      if (item.kind === 'tool') return toolMatchesSearch(item.tool, opts.searchTrim);
+      if (item.kind === 'notice') return textMatchesSearch(item.part.text, opts.searchTrim);
+      if (item.kind === 'rate_limited') return textMatchesSearch(item.text, opts.searchTrim);
+      if (item.kind === 'progress_pulse') {
+        return (
+          textMatchesSearch(item.text, opts.searchTrim) ||
+          item.systemEvent.tasks.some(
+            (t) =>
+              textMatchesSearch(t.command, opts.searchTrim) ||
+              textMatchesSearch(t.task_id, opts.searchTrim) ||
+              (t.progress_summary ? textMatchesSearch(t.progress_summary, opts.searchTrim) : false),
+          )
+        );
+      }
+      return textMatchesSearch(item.model, opts.searchTrim);
+    };
+
+    const hasSearchHit = Boolean(opts.searchTrim && rawItems.some(matchesItemSearch));
+
+    // “关键细节”模式下同一过程折叠组内只呈现最新 1 条进度巡检（保留累计次数用于汇总徽章），
+    // 防止长任务连续脉冲把工具与思考细节淹没成流水账。
+    let rawPulseCount = 0;
+    let lastPulseIdx = -1;
+    let lastSearchHitPulseIdx = -1;
+    rawItems.forEach((item, idx) => {
+      if (item.kind === 'progress_pulse') {
+        rawPulseCount += 1;
+        lastPulseIdx = idx;
+        if (matchesItemSearch(item)) lastSearchHitPulseIdx = idx;
+      }
+    });
+    const keptPulseIdx = lastSearchHitPulseIdx >= 0 ? lastSearchHitPulseIdx : lastPulseIdx;
+    const items =
+      rawPulseCount > 1
+        ? rawItems.filter((item, idx) => item.kind !== 'progress_pulse' || idx === keptPulseIdx)
+        : rawItems;
+
     const keyBase = firstEntry.msg.id ?? `idx-${firstEntry.origIdx}`;
     const summary = summarizeProcessItems(items, {
       isActiveGroupRunning: isTrailingGroup && opts.isLive,
+      pulseCountOverride: rawPulseCount,
     });
     blocks.push({
       kind: 'process_group',
@@ -545,10 +565,15 @@ export function buildAssistantTurnSegment(
   );
   clearRecoveredProcessGroupErrors(processGroups);
   const allProcessItems = processGroups.flatMap((g) => g.items);
+  const totalPulseCount = processGroups.reduce(
+    (sum, g) => sum + g.summary.progressPulseCount,
+    0,
+  );
   const turnSummary =
     allProcessItems.length > 0
       ? summarizeProcessItems(allProcessItems, {
           isActiveGroupRunning: opts.isLive && processGroups.some((g) => g.summary.isRunning),
+          pulseCountOverride: totalPulseCount,
         })
       : null;
   const hasSearchHitInProcess = processGroups.some((g) => g.hasSearchHit);

@@ -7252,6 +7252,39 @@ fn request_cancel_snapshot(agent: &Option<AgentHandle>) -> bool {
         && send_agent_command(agent, AgentCommand::Snapshot)
 }
 
+fn format_vitals_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_vitals_line(v: &jeikcode_capabilities::tools::PulseVitalsReport) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match v.cpu_busy_now {
+        Some(true) => parts.push("CPU active".to_string()),
+        Some(false) => parts.push("CPU idle (sleeping/waiting)".to_string()),
+        None => parts.push(if v.alive {
+            "process alive".to_string()
+        } else {
+            "process tree exited".to_string()
+        }),
+    }
+    if let Some(cpu_ms) = v.interval_cpu_ms {
+        parts.push(format!("interval CPU +{:.1}s", cpu_ms as f64 / 1000.0));
+    }
+    if let Some(io_bytes) = v.interval_io_bytes {
+        parts.push(format!("interval I/O +{}", format_vitals_bytes(io_bytes)));
+    }
+    if let Some(procs) = v.active_processes {
+        parts.push(format!("active processes: {procs}"));
+    }
+    parts.join(" | ")
+}
+
 fn format_pulse_progress_summary(
     task_id: &str,
     command: &str,
@@ -7261,18 +7294,25 @@ fn format_pulse_progress_summary(
     prev_line: u64,
     total_lines: u64,
     tail: &[String],
+    vitals: Option<&jeikcode_capabilities::tools::PulseVitalsReport>,
 ) -> (String, String) {
     let elapsed_str = format_duration_compact(elapsed_secs);
     let log_display = log_path.unwrap_or("(in-memory log only)");
     let delta_count = total_lines.saturating_sub(prev_line);
+    let vitals_suffix = vitals
+        .map(|v| format!(" | {}", format_vitals_line(v)))
+        .unwrap_or_default();
     let progress_summary = format!(
-        "Task [{task_id}] `{command}` running {elapsed_str} (PID {pid}), {delta_count} new log lines (lines {}..{}).",
+        "Task [{task_id}] `{command}` running {elapsed_str} (PID {pid}), {delta_count} new log lines (lines {}..{}){vitals_suffix}.",
         prev_line.saturating_add(1).min(total_lines),
         total_lines
     );
     let mut summary = format!(
         "- Task [{task_id}] `{command}` | PID {pid} | Elapsed {elapsed_str} | Log: `{log_display}`\n"
     );
+    if let Some(v) = vitals {
+        summary.push_str(&format!("  - Process Vitals: {}\n", format_vitals_line(v)));
+    }
     if delta_count == 0 {
         summary.push_str(&format!(
             "  - Incremental Output: 0 new lines since last check (total lines: {total_lines})."
@@ -7436,6 +7476,7 @@ fn spawn_pulse_scheduler(
                             .as_ref()
                             .map(|l| l.delta_tail_since_last_report(8))
                             .unwrap_or((0, 0, Vec::new()));
+                        let vitals = bash_runtime.sample_pulse_vitals(&t.task_id).await;
                         let (progress_summary, summary_text) = format_pulse_progress_summary(
                             &t.task_id,
                             &t.command,
@@ -7445,6 +7486,7 @@ fn spawn_pulse_scheduler(
                             prev_line,
                             total_lines,
                             &tail,
+                            vitals.as_ref(),
                         );
                         let ev = InterruptEvent {
                             task_id: t.task_id.clone(),

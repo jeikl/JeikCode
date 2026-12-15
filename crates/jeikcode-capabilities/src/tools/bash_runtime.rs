@@ -139,6 +139,11 @@ pub struct BashRuntimeState {
     coordinator: RwLock<Option<Arc<TaskCoordinator>>>,
     /// 可选关联的 `.tasks.json` 任务账本路径与当前 Daemon `boot_id`。
     task_ledger: RwLock<Option<(std::path::PathBuf, String)>>,
+    /// Windows 作业对象弱引用映射：按 PID 绑定，零延后 `KILL_ON_JOB_CLOSE` 生命周期，专供周期巡检读取 CPU/I/O 与进程树数。
+    #[cfg(windows)]
+    windows_jobs: Mutex<HashMap<u32, Weak<crate::process_utils::JobHandle>>>,
+    /// 上一次巡检/提升记录的累积 `(cpu_units, io_bytes)` 基线（按 `task_id` 索引），用于计算整段周期增量。
+    last_pulse_totals: Mutex<HashMap<String, (u64, u64)>>,
     /// 子 Agent 受限隔离标记：结构上禁止写入 `session_state_index` 或升入父级后台托管。
     child_isolated: bool,
 }
@@ -205,6 +210,9 @@ impl BashRuntimeState {
             session_id: RwLock::new(None),
             coordinator: RwLock::new(None),
             task_ledger: RwLock::new(None),
+            #[cfg(windows)]
+            windows_jobs: Mutex::new(HashMap::new()),
+            last_pulse_totals: Mutex::new(HashMap::new()),
             child_isolated: true,
         }
     }
@@ -288,10 +296,12 @@ impl BashRuntimeState {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mut count = 0;
+        let mut removed_ids = Vec::new();
         for entry in snapshot {
             if entry.session_id == session_id {
                 entry.user_stopped.store(true, Ordering::SeqCst);
                 entry.kill.cancel();
+                removed_ids.push(entry.task_id.clone());
                 count += 1;
             }
         }
@@ -299,7 +309,27 @@ impl BashRuntimeState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|e| e.session_id != session_id);
+        if !removed_ids.is_empty() {
+            let mut totals = self
+                .last_pulse_totals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for tid in removed_ids {
+                totals.remove(&tid);
+            }
+        }
         count
+    }
+
+    /// 登记 Windows 作业对象弱引用，用于后台定期巡检读取树级 CPU/I/O（不延长 Drop 回收时机）。
+    #[cfg(windows)]
+    pub fn attach_job_handle(&self, pid: u32, job: &Arc<crate::process_utils::JobHandle>) {
+        if pid == 0 {
+            return;
+        }
+        let mut jobs = self.windows_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.retain(|_, w| w.strong_count() > 0);
+        jobs.insert(pid, Arc::downgrade(job));
     }
 
     pub fn register_live_bash(&self, entry: Arc<LiveBash>) {
@@ -310,10 +340,30 @@ impl BashRuntimeState {
     }
 
     pub fn unregister_live_bash(&self, pid: u32) {
-        self.registry
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|e| e.pid != pid);
+        let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        let removed_ids: Vec<String> = reg
+            .iter()
+            .filter(|e| e.pid == pid)
+            .map(|e| e.task_id.clone())
+            .collect();
+        reg.retain(|e| e.pid != pid);
+        drop(reg);
+        #[cfg(windows)]
+        {
+            self.windows_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pid);
+        }
+        if !removed_ids.is_empty() {
+            let mut totals = self
+                .last_pulse_totals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for tid in removed_ids {
+                totals.remove(&tid);
+            }
+        }
     }
 
     /// 返回当前运行态中所有仍在后台执行的任务（含 20s 升级的前台托管与 `background: true` 常驻服务）。
@@ -611,29 +661,155 @@ fn linux_pgroup_snapshot(pgid: u32) -> Option<LinuxSnap> {
     })
 }
 
+/// 定期巡检汇报的周期体征快照：同时包含本巡检间隔内的累积资源增量与当前 250ms 瞬时活性。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PulseVitalsReport {
+    pub alive: bool,
+    pub active_processes: Option<u32>,
+    pub cpu_busy_now: Option<bool>,
+    pub interval_cpu_ms: Option<u64>,
+    pub interval_io_bytes: Option<u64>,
+}
+
+#[cfg(windows)]
+async fn sample_windows_job_vitals(j: &crate::process_utils::JobHandle) -> Option<VitalsSample> {
+    let (c1, io1) = j.cpu_and_io()?;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let (c2, io2) = j.cpu_and_io()?;
+    let active_processes = j.active_processes();
+    let cpu_delta_100ns = c2.saturating_sub(c1);
+    let io_delta_bytes = io2.saturating_sub(io1);
+    let alive = active_processes.map(|n| n > 0).unwrap_or(true);
+    Some(VitalsSample {
+        cpu_delta_100ns,
+        io_delta_bytes,
+        active_processes,
+        alive,
+        cpu_busy: Some(cpu_delta_100ns > 0),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ticks_to_ms(ticks: u64) -> u64 {
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = u64::try_from(hz).ok().filter(|v| *v > 0).unwrap_or(100);
+    ticks.saturating_mul(1000) / hz
+}
+
+impl BashRuntimeState {
+    fn snapshot_cumulative_totals(&self, pid: u32) -> Option<(u64, u64)> {
+        #[cfg(windows)]
+        {
+            let job = self
+                .windows_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&pid)
+                .and_then(Weak::upgrade)?;
+            return job.cpu_and_io();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return linux_pgroup_snapshot(pid).map(|s| (s.cpu, s.io));
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    /// 在 20s 转后台瞬间采集首个累积基线，使首次 2m 巡检仅统计后台阶段新增资源消耗。
+    pub fn seed_pulse_vitals_baseline(&self, task_id: &str) {
+        let Some(live) = self.find_live_bash_by_task_id(task_id) else {
+            return;
+        };
+        if let Some(totals) = self.snapshot_cumulative_totals(live.pid) {
+            self.last_pulse_totals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(task_id.to_string(), totals);
+        }
+    }
+
+    /// 采集单条后台任务的整段巡检增量与瞬时活性体征（所有休眠均在持锁之外执行）。
+    pub async fn sample_pulse_vitals(&self, task_id: &str) -> Option<PulseVitalsReport> {
+        let live = self.find_live_bash_by_task_id(task_id)?;
+        let pid = live.pid;
+        #[cfg(windows)]
+        let job_arc = self
+            .windows_jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pid)
+            .and_then(Weak::upgrade);
+
+        let cur_totals = self.snapshot_cumulative_totals(pid);
+        let (interval_cpu_ms, interval_io_bytes) = if let Some((cur_cpu, cur_io)) = cur_totals {
+            let mut map = self
+                .last_pulse_totals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = map.insert(task_id.to_string(), (cur_cpu, cur_io));
+            let (base_cpu, base_io) = prev.unwrap_or((0, 0));
+            let delta_raw_cpu = cur_cpu.saturating_sub(base_cpu);
+            let delta_io = cur_io.saturating_sub(base_io);
+            #[cfg(windows)]
+            let delta_ms = delta_raw_cpu / 10_000;
+            #[cfg(target_os = "linux")]
+            let delta_ms = linux_ticks_to_ms(delta_raw_cpu);
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let delta_ms = delta_raw_cpu;
+            (Some(delta_ms), Some(delta_io))
+        } else {
+            (None, None)
+        };
+
+        #[cfg(windows)]
+        let instant = match job_arc.as_ref() {
+            Some(job) => sample_windows_job_vitals(job).await,
+            None => Some(VitalsSample {
+                cpu_delta_100ns: 0,
+                io_delta_bytes: 0,
+                active_processes: None,
+                alive: crate::process_utils::pid_is_alive(pid),
+                cpu_busy: None,
+            }),
+        };
+        #[cfg(not(windows))]
+        let instant = sample_process_vitals(Some(pid)).await;
+
+        instant.map(|s| PulseVitalsReport {
+            alive: s.alive,
+            active_processes: s.active_processes,
+            cpu_busy_now: s.cpu_busy,
+            interval_cpu_ms,
+            interval_io_bytes,
+        })
+    }
+}
+
 /// 采样进程树 CPU、I/O 增量与存活状态。
 pub async fn sample_process_vitals(
     pgid: Option<u32>,
     #[cfg(windows)] job: &Option<crate::process_utils::JobHandle>,
 ) -> Option<VitalsSample> {
+    sample_process_vitals_ref(
+        pgid,
+        #[cfg(windows)]
+        job.as_ref(),
+    )
+    .await
+}
+
+pub async fn sample_process_vitals_ref(
+    pgid: Option<u32>,
+    #[cfg(windows)] job: Option<&crate::process_utils::JobHandle>,
+) -> Option<VitalsSample> {
     #[cfg(windows)]
     {
         let _ = pgid;
-        let j = job.as_ref()?;
-        let (c1, io1) = j.cpu_and_io()?;
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        let (c2, io2) = j.cpu_and_io()?;
-        let active_processes = j.active_processes();
-        let cpu_delta_100ns = c2.saturating_sub(c1);
-        let io_delta_bytes = io2.saturating_sub(io1);
-        let alive = active_processes.map(|n| n > 0).unwrap_or(true);
-        return Some(VitalsSample {
-            cpu_delta_100ns,
-            io_delta_bytes,
-            active_processes,
-            alive,
-            cpu_busy: Some(cpu_delta_100ns > 0),
-        });
+        return sample_windows_job_vitals(job?).await;
     }
     #[cfg(target_os = "linux")]
     {
@@ -1020,5 +1196,30 @@ mod tests {
         assert_eq!(prev2, 8);
         assert_eq!(total2, 9);
         assert_eq!(slice2, vec!["step 9"]);
+    }
+
+    #[test]
+    fn unregister_live_bash_clears_last_pulse_totals() {
+        let rt = BashRuntimeState::new();
+        let task = make_task(
+            9101,
+            "job_pulse_cleanup",
+            "cargo build",
+            "s-pulse",
+            Some(TaskKind::PromotedForeground),
+        );
+        rt.register_live_bash(task);
+        rt.last_pulse_totals
+            .lock()
+            .unwrap()
+            .insert("job_pulse_cleanup".into(), (1234, 5678));
+        rt.unregister_live_bash(9101);
+        assert!(
+            !rt.last_pulse_totals
+                .lock()
+                .unwrap()
+                .contains_key("job_pulse_cleanup"),
+            "unregister_live_bash must reclaim pulse baseline state"
+        );
     }
 }

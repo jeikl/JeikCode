@@ -20,7 +20,7 @@ import { showToast } from '../Toast';
 import { highlightText } from './highlight';
 import { useTaskActions } from './taskActionsContext';
 
-type CardTone = 'green' | 'rose' | 'amber' | 'sky' | 'purple';
+type CardTone = 'green' | 'rose' | 'amber' | 'sky' | 'purple' | 'fuchsia';
 
 function headerKeyForKind(kind: SystemEventKind): MsgKey {
   switch (kind) {
@@ -52,10 +52,11 @@ function resolveCardTone(meta: SystemEventMeta): CardTone {
     case 'hard_timeout':
       return 'rose';
     case 'user_terminated':
-    case 'external_killed':
     case 'hard_timeout_warning':
-    case 'daemon_restarted':
       return 'amber';
+    case 'external_killed':
+    case 'daemon_restarted':
+      return 'fuchsia';
     case 'progress_pulse':
       if (meta.tasks.length > 0 && meta.tasks.every((task) => task.kind === 'detached_service')) {
         return 'purple';
@@ -71,6 +72,7 @@ function CardIcon({ tone }: { tone: CardTone }) {
     case 'rose':
       return <XCircle size={15} strokeWidth={2} />;
     case 'amber':
+    case 'fuchsia':
       return <AlertTriangle size={15} strokeWidth={2} />;
     case 'sky':
     case 'purple':

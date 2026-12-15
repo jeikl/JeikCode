@@ -82,7 +82,7 @@ pub use bash::{
 };
 pub use bash_ctl::TaskCtlTool;
 pub use bash_log::{cleanup_session_logs, BackgroundLogWriter};
-pub use bash_runtime::BashRuntimeState;
+pub use bash_runtime::{BashRuntimeState, PulseVitalsReport};
 pub use bash_workspace_gate::BashWorkspaceGate;
 pub use edit::EditFileTool;
 pub use glob::GlobTool;

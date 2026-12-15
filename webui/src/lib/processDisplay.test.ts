@@ -615,3 +615,60 @@ test('Key Details folds progress_pulse into process_group and isolates other sys
     assert.equal(group.items.some((it) => it.kind === 'progress_pulse'), true);
   }
 });
+
+test('Key Details coalesces multiple progress_pulse rows inside a group down to the latest 1 item', () => {
+  const pulse = (id: string, summary: string, origIdx: number): { msg: CanvasRecord; origIdx: number } => ({
+    msg: {
+      role: 'user',
+      id,
+      systemEvent: {
+        kind: 'progress_pulse',
+        tasks: [
+          {
+            task_id: 'job_1',
+            kind: 'promoted_foreground',
+            command: 'cargo test --workspace',
+            duration_secs: origIdx * 120,
+            progress_summary: summary,
+          },
+        ],
+      },
+      parts: [{ kind: 'text', text: summary }],
+    },
+    origIdx,
+  });
+
+  const msgs: Array<{ msg: CanvasRecord; origIdx: number }> = [
+    { msg: { role: 'user', id: 'u1', parts: [{ kind: 'text', text: '跑测试' }] }, origIdx: 0 },
+    {
+      msg: assistantRecord('m1', [
+        {
+          kind: 'tool',
+          tool: {
+            id: 't1',
+            name: 'run_command',
+            args: '{"command":"cargo test --workspace"}',
+            status: 'promoted',
+            task_id: 'job_1',
+            background_kind: 'promoted_foreground',
+          },
+        },
+      ]),
+      origIdx: 1,
+    },
+    pulse('p1', 'first pulse check (2m)', 2),
+    pulse('p2', 'second pulse check (6m)', 3),
+    pulse('p3', 'latest pulse check (10m)', 4),
+  ];
+
+  const projected = projectTimelineForKeyDetails(msgs, { busy: true, lastNonSystemIdx: 1 });
+  assert.equal(projected.length, 2);
+  if (projected[1]?.kind === 'assistant_turn') {
+    const group = projected[1].processGroups[0]!;
+    const pulseItems = group.items.filter((it) => it.kind === 'progress_pulse');
+    assert.equal(pulseItems.length, 1);
+    assert.equal(pulseItems[0]?.kind === 'progress_pulse' && pulseItems[0].key, 'p3');
+    assert.equal(group.summary.progressPulseCount, 3);
+    assert.equal(projected[1].turnSummary?.progressPulseCount, 3);
+  }
+});

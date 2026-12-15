@@ -317,6 +317,10 @@ pub fn taskkill_tree(pid: u32) {
 /// was already reaped (nothing to kill).
 #[cfg(target_os = "windows")]
 pub fn kill_windows_tree(job: &Option<JobHandle>, pid: Option<u32>) {
+    kill_windows_tree_ref(job.as_ref(), pid);
+}
+
+pub fn kill_windows_tree_ref(job: Option<&JobHandle>, pid: Option<u32>) {
     match job {
         Some(job) => job.terminate(),
         None => {
