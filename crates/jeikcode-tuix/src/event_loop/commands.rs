@@ -3477,10 +3477,10 @@ fn execute_slash_command_impl(
             // acceptable friction; the upside is we never silently
             // clobber prior conversation.
             let _ = arg;
-            *active_modal = Some(Box::new(
-                crate::modals::OnboardingWizard::new_with_confirm()
-                    .with_initial_language(ctx.config.language),
-            ));
+            let mut wizard = crate::modals::OnboardingWizard::new_with_confirm()
+                .with_initial_language(ctx.config.language.or(Some(crate::i18n::current_locale())));
+            wizard.start_cli_path_check(&ctx.wake_tx);
+            *active_modal = Some(Box::new(wizard));
         }
         "worktree" => {
             handle_worktree(arg, ctx, renderer)?;

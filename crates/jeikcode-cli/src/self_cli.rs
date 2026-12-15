@@ -1243,7 +1243,9 @@ fn probe_version(path: &Path) -> Option<String> {
         cmd.creation_flags(0x0800_0000);
     }
     let mut child = cmd.spawn().ok()?;
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // On Windows Defender / SmartScreen first-run scans of newly copied binaries,
+    // `--version` can take more than 2s before stdout flushes.
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -1412,7 +1414,7 @@ fn print_uninstall_human(result: &UninstallResult) {
 /// system PATH (including desktop-installed copies or `~/.local/bin` already
 /// registered in the user's shell rc on Unix).
 pub fn is_cli_on_path() -> bool {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = jeikcode_config::util::real_home_dir().or_else(dirs::home_dir) else {
         return false;
     };
     let config_dir = jeikcode_config::Config::config_dir();
@@ -1440,7 +1442,9 @@ fn is_cli_on_path_with(
 /// standard CLI location (`~/.local/bin/jeikcode[.exe]`) and register it on
 /// PATH across Windows, macOS, Linux, and OpenWrt.
 pub fn install_current_cli_to_path() -> Result<String, String> {
-    let home = dirs::home_dir().ok_or_else(|| "cannot determine home directory".to_string())?;
+    let home = jeikcode_config::util::real_home_dir()
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| "cannot determine home directory".to_string())?;
     let config_dir = jeikcode_config::Config::config_dir();
     let source =
         std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;

@@ -8433,7 +8433,9 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
         // OnboardingWizard's Modal impl owns the per-step box drawing.
         use crate::modals::Modal;
         renderer.clear_screen();
-        let wizard = crate::modals::OnboardingWizard::new_source_build();
+        let mut wizard = crate::modals::OnboardingWizard::new_source_build()
+            .with_initial_language(ctx.config.language.or(Some(crate::i18n::current_locale())));
+        wizard.start_cli_path_check(&ctx.wake_tx);
         wizard.draw(&app.buf, &app.state, &ctx, renderer);
         app.active_modal = Some(Box::new(wizard));
     } else {

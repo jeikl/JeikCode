@@ -365,9 +365,11 @@ pub struct OnboardingWizard {
     /// 0=Manual, 1=Skip
     pub(super) setup_idx: usize,
     /// Whether `jeikcode` is already available on the system PATH.
-    /// Checked when advancing from Intro; defaults to `true` so
-    /// standalone unit tests keep the 3-step flow unless overridden.
+    /// Checked asynchronously as soon as the wizard opens; defaults to `true`
+    /// so standalone unit tests keep the 3-step flow unless overridden.
     pub(super) cli_on_path: bool,
+    /// Tracks whether the background PATH check has already been dispatched.
+    pub(super) cli_path_check_started: bool,
     /// Optional status notice produced by the InstallCli step,
     /// rendered on the Setup step so `clear_screen()` does not wipe it.
     pub(super) install_cli_notice: Option<String>,
@@ -400,6 +402,7 @@ impl OnboardingWizard {
             install_cli_idx: 0,
             setup_idx: 0,
             cli_on_path: true,
+            cli_path_check_started: false,
             install_cli_notice: None,
             pending_path_check: None,
             pending_install: None,
@@ -417,6 +420,7 @@ impl OnboardingWizard {
             install_cli_idx: 0,
             setup_idx: 0,
             cli_on_path: true,
+            cli_path_check_started: false,
             install_cli_notice: None,
             pending_path_check: None,
             pending_install: None,
@@ -433,6 +437,7 @@ impl OnboardingWizard {
             // 0=Manual, 1=Skip — first-run is always manual config.
             setup_idx: 0,
             cli_on_path: true,
+            cli_path_check_started: false,
             install_cli_notice: None,
             pending_path_check: None,
             pending_install: None,
@@ -448,7 +453,8 @@ impl OnboardingWizard {
     }
 
     /// Pre-select the language idx based on existing config. Used by
-    /// `/welcome` so an explicit saved choice stays selected.
+    /// `/welcome` and first-launch onboarding so the highlighted row matches
+    /// the active display language.
     pub fn with_initial_language(
         mut self,
         config_lang: Option<jeikcode_config::locale::Locale>,
@@ -457,6 +463,23 @@ impl OnboardingWizard {
             .and_then(|lang| ONBOARDING_LANGUAGES.iter().position(|&l| l == lang))
             .unwrap_or(0);
         self
+    }
+
+    /// Start the background `jeikcode` PATH check as soon as onboarding opens
+    /// so slow Windows registry / PATH scans finish before Step 2 completes.
+    pub fn start_cli_path_check(&mut self, wake_tx: &tokio::sync::mpsc::Sender<()>) {
+        if self.cli_path_check_started {
+            return;
+        }
+        self.cli_path_check_started = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = wake_tx.clone();
+        std::thread::spawn(move || {
+            let on_path = crate::cli_is_on_path();
+            let _ = tx.send(on_path);
+            let _ = wake.try_send(());
+        });
+        self.pending_path_check = Some(rx);
     }
 
     /// Test-only: dispatch a single key with no modifiers, ignoring
@@ -547,7 +570,6 @@ impl OnboardingWizard {
                 self.step = Language;
                 PureOutcome::ClearAndRedraw
             }
-            (InstallCli, KeyCode::Esc) => PureOutcome::Close,
 
             // Setup
             (Setup, KeyCode::Up) => {
@@ -909,15 +931,7 @@ impl crate::modals::Modal for OnboardingWizard {
         match outcome {
             PureOutcome::Noop => Ok(ModalAction::Continue),
             PureOutcome::IntroAdvance => {
-                // 放到后台线程检测系统 PATH，防止首屏按 Enter 瞬间卡顿
-                let (tx, rx) = std::sync::mpsc::channel();
-                let wake = ctx.wake_tx.clone();
-                std::thread::spawn(move || {
-                    let on_path = crate::cli_is_on_path();
-                    let _ = tx.send(on_path);
-                    let _ = wake.try_send(());
-                });
-                self.pending_path_check = Some(rx);
+                self.start_cli_path_check(&ctx.wake_tx);
                 renderer.clear_screen();
                 self.draw(buf, state, ctx, renderer);
                 Ok(ModalAction::Continue)
@@ -944,7 +958,7 @@ impl crate::modals::Modal for OnboardingWizard {
                     renderer.render(crate::render::UiLine::CommandOutput(format!("{}\n", msg)));
                 }
                 if let Some(rx) = self.pending_path_check.take() {
-                    if let Ok(on_path) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                    if let Ok(on_path) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
                         self.cli_on_path = on_path;
                     }
                 }
@@ -1129,10 +1143,13 @@ impl crate::modals::Modal for OnboardingWizard {
             match rx.try_recv() {
                 Ok(res) => {
                     let notice = match res {
-                        Ok(path) => crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliSuccess {
-                            path: &path,
-                        })
-                        .into_owned(),
+                        Ok(path) => {
+                            self.cli_on_path = true;
+                            crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliSuccess {
+                                path: &path,
+                            })
+                            .into_owned()
+                        }
                         Err(error) => {
                             crate::i18n::t(crate::i18n::Msg::OnboardingInstallCliFailed {
                                 error: &error,
@@ -2100,10 +2117,22 @@ mod tests {
             .unwrap();
         assert!(wizard.poll_background());
         assert!(wizard.pending_install.is_none());
+        assert!(wizard.cli_on_path);
         assert_eq!(wizard.step, Step::Setup);
         assert!(wizard
             .install_cli_notice
             .as_deref()
             .is_some_and(|n| n.contains("/home/user/.local/bin/jeikcode")));
+    }
+
+    #[test]
+    fn with_initial_language_highlights_detected_locale() {
+        let wizard = OnboardingWizard::new_source_build()
+            .with_initial_language(Some(jeikcode_config::locale::Locale::ZhCn));
+        let expected_idx = ONBOARDING_LANGUAGES
+            .iter()
+            .position(|&l| l == jeikcode_config::locale::Locale::ZhCn)
+            .unwrap();
+        assert_eq!(wizard.language_idx, expected_idx);
     }
 }
