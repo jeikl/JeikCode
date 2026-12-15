@@ -45,6 +45,7 @@ pub(crate) fn ok(content: impl Into<String>) -> ToolResult {
         is_error: false,
         images: vec![],
         exit_status: None,
+        background_meta: None,
     }
 }
 pub(crate) fn err(content: impl Into<String>) -> ToolResult {
@@ -54,5 +55,6 @@ pub(crate) fn err(content: impl Into<String>) -> ToolResult {
         is_error: true,
         images: vec![],
         exit_status: None,
+        background_meta: None,
     }
 }

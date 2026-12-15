@@ -4,15 +4,12 @@
 
 ---
 
-## 1. 命令工具超时与空闲探测配置 (`[tools.bash]`)
+## 1. 命令工具超时配置 (`[tools.bash]`)
 
 ```toml
 [tools.bash]
-max_timeout_secs = 1800         # 子进程硬上限（秒，默认 1800 = 30 分钟），到期强制终止
+max_timeout_secs = 3600         # 子进程硬上限（秒，默认 3600 = 60 分钟），到期强制终止
 default_timeout_secs = 120      # 终端 !cmd 省略超时参数时的默认超时（秒）
-silent_kill_secs = 60           # 短命令复查间隔（秒，0 为关闭复查）
-second_levell_secs = 120        # 升档长任务后的空闲等待窗口（秒）
-long_bash_command_keyword = []  # 长任务关键词列表（如 ["build", "test"]），匹配后豁免空闲复查
 ```
 
 ---

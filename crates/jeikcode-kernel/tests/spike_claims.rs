@@ -1296,6 +1296,7 @@ async fn shared_cwd_change_is_reflected_in_a_later_tool_call() {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }
@@ -1322,6 +1323,7 @@ async fn shared_cwd_change_is_reflected_in_a_later_tool_call() {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }

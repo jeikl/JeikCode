@@ -20,15 +20,15 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Local};
-use jeikcode_kernel::hook::{LifecycleHooks, TurnCtx};
+use jeikcode_kernel::hook::LifecycleHooks;
+#[cfg(test)]
+use jeikcode_kernel::hook::TurnCtx;
 use jeikcode_kernel::message::{Conversation, Role};
 #[cfg(feature = "tools")]
 use std::sync::Arc;
 
 #[cfg(feature = "tools")]
-use crate::tools::bash_runtime::{
-    legacy_bash_runtime_state, ActiveBackgroundTask, BashRuntimeState,
-};
+use crate::tools::bash_runtime::{ActiveBackgroundTask, BashRuntimeState};
 
 pub const SESSION_ID_PREFIX: &str = "Current session ID: ";
 
@@ -60,7 +60,7 @@ impl StatusReminderHook {
     pub fn new() -> Self {
         Self {
             #[cfg(feature = "tools")]
-            bash_runtime: legacy_bash_runtime_state(),
+            bash_runtime: Arc::new(BashRuntimeState::new()),
             session_id: None,
         }
     }
@@ -135,10 +135,12 @@ impl StatusReminderHook {
 
     /// Build the `<system-reminder>` body from wall-clock `now` and the turn context. Pure
     /// (clock + ctx injected) so it is unit-testable without a running agent.
+    #[cfg(test)]
     fn render(now: DateTime<Local>, ctx: &TurnCtx) -> String {
         Self::new().render_with_runtime(now, ctx)
     }
 
+    #[cfg(test)]
     fn render_with_runtime(&self, now: DateTime<Local>, ctx: &TurnCtx) -> String {
         let mut lines = Vec::with_capacity(2);
         lines.push(format_current_date_line(now));
@@ -163,27 +165,21 @@ impl StatusReminderHook {
         // hooks.rs — it is simply no longer surfaced to the model here.)
         lines.push(format!("Turn round: {}", ctx.round));
         #[cfg(feature = "tools")]
-        append_session_long_keyword_lines(self.bash_runtime.as_ref(), &mut lines);
-        #[cfg(feature = "tools")]
         append_background_task_lines(self.bash_runtime.as_ref(), &mut lines);
         crate::reminder::system_reminder(&lines.join("\n"))
     }
 
     fn render_turn_start(&self, now: DateTime<Local>, session_id: Option<&str>) -> String {
-        crate::reminder::system_reminder(&self.date_and_session_keywords(now, session_id))
+        crate::reminder::system_reminder(&self.date_and_runtime_lines(now, session_id))
     }
 
-    /// One reminder body: date, optional one-shot session-id notice, then the
-    /// session long-bash list only when that overlay has entries. Never a second
-    /// `<system-reminder>` wrap.
-    fn date_and_session_keywords(&self, now: DateTime<Local>, session_id: Option<&str>) -> String {
+    /// 组装单次 `<system-reminder>` 正文：本地时间、可选的会话 ID 提示以及当前活跃后台任务清单。
+    fn date_and_runtime_lines(&self, now: DateTime<Local>, session_id: Option<&str>) -> String {
         let mut lines = vec![format_current_date_line(now)];
         if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
             lines.push(String::new());
             lines.push(format_session_id_line(sid));
         }
-        #[cfg(feature = "tools")]
-        append_session_long_keyword_lines(self.bash_runtime.as_ref(), &mut lines);
         #[cfg(feature = "tools")]
         append_background_task_lines(self.bash_runtime.as_ref(), &mut lines);
         lines.join("\n")
@@ -191,50 +187,7 @@ impl StatusReminderHook {
 }
 
 #[cfg(feature = "tools")]
-fn append_session_long_keyword_lines(runtime: &BashRuntimeState, lines: &mut Vec<String>) {
-    // Session overlay only. Config.toml `long_bash_command_keyword` is global
-    // and must not appear here. Empty list → omit (same lifecycle as WebUI todos).
-    let kws = runtime.session_long_keywords();
-    if kws.is_empty() {
-        return;
-    }
-    lines.push(format!(
-        "暂存长bash列表：{}（如果长bash运行效果不达预期，可通过 long_bash_keyword_actions action=delete 取消）",
-        kws.join("、")
-    ));
-}
-
-#[cfg(feature = "tools")]
 fn append_background_task_lines(runtime: &BashRuntimeState, lines: &mut Vec<String>) {
-    let alerts = runtime.drain_background_alerts();
-    if !alerts.is_empty() {
-        lines.push("[Background Task Alert]".to_string());
-        for a in alerts {
-            let exit_info = a
-                .exit_code
-                .map(|c| format!("exit code {c}"))
-                .unwrap_or_else(|| "terminated".to_string());
-            // NOT "CRASHED": the status is the WRAPPER shell's own report, so an external
-            // stop (taskkill / Stop-Process / job teardown) lands here too — the old
-            // wording asserted a crash and pushed models into chasing phantom bugs.
-            lines.push(format!(
-                "- Background command `{}` (pid {}) exited: {exit_info}. \
-                 The status is the wrapper shell's own report, so it also covers an external \
-                 stop — ignore this alert if it was stopped deliberately; otherwise inspect its \
-                 log (path from the start message).",
-                a.command, a.pid
-            ));
-            if !a.error_tail.is_empty() {
-                // "Recent output", NOT "error output": the tail mixes stdout and stderr, and
-                // the old label made a healthy startup line look like the cause of a crash.
-                lines.push("  Recent output:".to_string());
-                for l in a.error_tail.lines() {
-                    lines.push(format!("    {l}"));
-                }
-            }
-        }
-    }
-
     let tasks = runtime.active_background_tasks();
     if !tasks.is_empty() {
         lines.push("[Active Background Tasks]".to_string());
@@ -244,19 +197,25 @@ fn append_background_task_lines(runtime: &BashRuntimeState, lines: &mut Vec<Stri
     }
 }
 
-/// One `[Active Background Tasks]` row: what runs, the wrapper shell's own pid, and the
-/// stop recipe that covers the WHOLE tree (`stop_hint`). The start message carries both
-/// the wrapper shell's `WinPID` and the workload's WinPID / Git-Bash pid (see
-/// `bash.rs::render_background_pid_block`) — this row stays compact because the tree kill
-/// is always sufficient.
+/// 生成 `[Active Background Tasks]` 单行摘要：携带 `task_id`、后台类型、PID、运行时长、上限与停止方式。
 #[cfg(feature = "tools")]
 fn active_task_line(t: &ActiveBackgroundTask) -> String {
     let pid_label = if cfg!(windows) { "WinPID" } else { "pid" };
+    let log_label = if t.log_path.is_empty() {
+        "-"
+    } else {
+        t.log_path.as_str()
+    };
     format!(
-        "- cmd: `{}` | {pid_label}: {} | status: running | uptime: {}s | stop: {}",
+        "- task_id: {} | kind: {} | cmd: `{}` | {pid_label}: {} | status: running | uptime: {}s | hard_limit: {}s | log: {} | stop: task_ctl(action=kill, task_id={}) or {}",
+        t.task_id,
+        t.kind.as_str(),
         t.command,
         t.pid,
         t.uptime_secs,
+        t.hard_limit_secs,
+        log_label,
+        t.task_id,
         crate::tools::bash_runtime::stop_hint(t.pid)
     )
 }
@@ -507,99 +466,26 @@ mod tests {
 
     #[test]
     #[cfg(feature = "tools")]
-    fn render_injects_session_long_keywords_when_present() {
-        let runtime = Arc::new(BashRuntimeState::new());
-        runtime.set_live_long_keywords(vec!["ninja".into(), "webpack".into()]);
-        let hook = StatusReminderHook::with_runtime_state(runtime);
-        let dt = Local
-            .with_ymd_and_hms(2026, 6, 15, 9, 0, 0)
-            .single()
-            .unwrap();
-        let s = hook.render_with_runtime(dt, &ctx(2, 128_000, 1_000));
-        assert_eq!(
-            s.matches("<system-reminder>").count(),
-            1,
-            "date and long-bash list must share one reminder: {s}"
-        );
-        assert!(
-            s.contains(&format!(
-                "Current date: 2026-06-15 09:00:00 (Mon, {})",
-                dt.format("%:z")
-            )),
-            "date stays in the same reminder: {s}"
-        );
-        assert!(
-            s.contains("暂存长bash列表：ninja、webpack")
-                && s.contains("long_bash_keyword_actions")
-                && s.contains("action=delete"),
-            "{s}"
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "tools")]
-    fn render_omits_session_keywords_when_overlay_is_empty() {
-        let runtime = Arc::new(BashRuntimeState::new());
-        let hook = StatusReminderHook::with_runtime_state(runtime);
-        let dt = Local
-            .with_ymd_and_hms(2026, 6, 15, 9, 0, 0)
-            .single()
-            .unwrap();
-        let s = hook.render_with_runtime(dt, &ctx(2, 128_000, 1_000));
-        assert!(s.contains("Current date"), "{s}");
-        assert!(
-            !s.contains("暂存长bash列表"),
-            "empty session overlay must not inject: {s}"
-        );
-    }
-
-    #[tokio::test]
-    #[cfg(feature = "tools")]
-    async fn turn_start_keeps_prefix_stable_when_keywords_appear_later() {
-        let runtime = Arc::new(BashRuntimeState::new());
-        let hook = StatusReminderHook::with_runtime_state(Arc::clone(&runtime));
-        let mut convo = Conversation::default();
-        convo.messages = vec![Message::user("你好")];
-        hook.turn_start(&mut convo).await;
-        let first = convo.messages[0].text.clone();
-        assert!(
-            first.starts_with("你好\n\n<system-reminder>\nCurrent date:")
-                && first.matches("<system-reminder>").count() == 1
-                && !first.contains("暂存长bash列表"),
-            "first injection is date-only in one reminder: {first}"
-        );
-
-        runtime.set_live_long_keywords(vec!["ninja".into()]);
-        hook.turn_start(&mut convo).await;
-        assert_eq!(
-            convo.messages[0].text, first,
-            "already-written reminder must not be rewritten (prefix stability)"
-        );
-
-        convo.messages.push(Message::user("下一句"));
-        hook.turn_start(&mut convo).await;
-        let second = &convo.messages[1].text;
-        assert!(
-            second.starts_with("下一句\n\n<system-reminder>\nCurrent date:")
-                && second.contains("暂存长bash列表：ninja")
-                && second.matches("<system-reminder>").count() == 1,
-            "next user turn gets date + list in the same reminder: {second}"
-        );
-        assert_eq!(convo.messages[0].text, first);
-    }
-
-    #[test]
-    #[cfg(feature = "tools")]
-    fn active_task_line_carries_pid_and_stop_recipe() {
-        // Regression: the row used to show only cmd/status/uptime, so the model had to
-        // GUESS how to stop the task — and guessed wrong on Windows (MSYS `kill` cannot
-        // see the wrapper's Windows pid). The row now carries the pid and the recipe.
+    fn active_task_line_carries_task_id_kind_pid_and_stop_recipe() {
         let line = active_task_line(&crate::tools::bash_runtime::ActiveBackgroundTask {
+            task_id: "bg-task-42".into(),
+            kind: jeikcode_kernel::tool::TaskKind::DetachedService,
             pid: 4242,
             command: "python -m http.server 8899".into(),
             uptime_secs: 933,
+            log_path: "/tmp/bg-42.log".into(),
+            hard_limit_secs: 3600,
+            started_at_ms: 1_700_000_000_000,
         });
+        assert!(line.contains("task_id: bg-task-42"), "{line}");
+        assert!(line.contains("kind: detached_service"), "{line}");
         assert!(line.contains(": 4242"), "{line}");
+        assert!(line.contains("hard_limit: 3600s"), "{line}");
+        assert!(line.contains("log: /tmp/bg-42.log"), "{line}");
+        assert!(
+            line.contains("task_ctl(action=kill, task_id=bg-task-42)"),
+            "{line}"
+        );
         assert!(
             line.contains("taskkill /F /T /PID 4242") || line.contains("kill -TERM -4242"),
             "{line}"
@@ -633,44 +519,37 @@ mod tests {
 
     #[test]
     #[cfg(feature = "tools")]
-    fn background_alert_is_one_shot_drained() {
-        use crate::tools::bash_runtime::BackgroundAlert;
+    fn reminder_state_is_runtime_scoped_for_active_tasks() {
+        use crate::tools::bash_runtime::{LiveBash, LiveTaskPhase};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
 
-        let runtime = BashRuntimeState::new();
-        runtime.push_background_alert(BackgroundAlert {
-            pid: 5173,
-            command: "npm run dev".into(),
-            exit_code: Some(1),
-            error_tail: "Error: Port 5173 is already in use".into(),
-        });
-
-        let mut lines = Vec::new();
-        append_background_task_lines(&runtime, &mut lines);
-        let joined = lines.join("\n");
-        assert!(joined.contains("[Background Task Alert]"));
-        assert!(joined.contains("npm run dev"));
-        assert!(joined.contains("Port 5173 is already in use"));
-
-        // Second call: already drained, alert disappears completely!
-        let mut lines2 = Vec::new();
-        append_background_task_lines(&runtime, &mut lines2);
-        let joined2 = lines2.join("\n");
-        assert!(!joined2.contains("[Background Task Alert]"));
-    }
-
-    #[test]
-    #[cfg(feature = "tools")]
-    fn reminder_state_is_runtime_scoped() {
         let a = Arc::new(BashRuntimeState::new());
         let b = Arc::new(BashRuntimeState::new());
-        a.set_live_long_keywords(vec!["ninja".into()]);
-        b.set_live_long_keywords(vec!["webpack".into()]);
-        a.push_background_alert(crate::tools::bash_runtime::BackgroundAlert {
+        let live_a = Arc::new(LiveBash {
+            task_id: "job_scope_a".into(),
             pid: 1001,
-            command: "ninja -C build".into(),
-            exit_code: Some(1),
-            error_tail: "a-only".into(),
+            session_id: "s-a".into(),
+            command: "cargo test --workspace".into(),
+            phase: std::sync::Mutex::new(LiveTaskPhase::ForegroundInitial),
+            log_path: std::sync::RwLock::new(None),
+            total_lines_emitted: AtomicU64::new(0),
+            last_reported_line: AtomicU64::new(0),
+            hard_limit_secs: 3600,
+            started_at_ms: 1_700_000_000_000,
+            model_confirmed: AtomicBool::new(false),
+            user_stopped: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            started_at: std::time::Instant::now(),
+            kill: tokio_util::sync::CancellationToken::new(),
+            progress: jeikcode_kernel::tool::ProgressSink::noop(),
+            ring_buffer: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         });
+        live_a.promote_to_background(
+            jeikcode_kernel::tool::TaskKind::PromotedForeground,
+            "/tmp/s-a.log",
+        );
+        a.register_live_bash(live_a);
+
         let hook_a = StatusReminderHook::with_runtime_state(a);
         let hook_b = StatusReminderHook::with_runtime_state(b);
         let dt = Local
@@ -680,10 +559,9 @@ mod tests {
 
         let a_text = hook_a.render_with_runtime(dt, &ctx(2, 128_000, 1_000));
         let b_text = hook_b.render_with_runtime(dt, &ctx(2, 128_000, 1_000));
-        assert!(a_text.contains("ninja"));
-        assert!(!a_text.contains("webpack"));
-        assert!(b_text.contains("webpack"));
-        assert!(!b_text.contains("ninja"));
+        assert!(a_text.contains("[Active Background Tasks]"), "{a_text}");
+        assert!(a_text.contains("promoted_foreground"), "{a_text}");
+        assert!(!b_text.contains("[Active Background Tasks]"), "{b_text}");
     }
 
     #[tokio::test]

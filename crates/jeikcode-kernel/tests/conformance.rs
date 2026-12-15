@@ -90,6 +90,7 @@ impl Tool for EmptyNameTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -113,6 +114,7 @@ impl Tool for EmptyDescriptionTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -139,6 +141,7 @@ impl Tool for UnstableSchemaTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -171,6 +174,7 @@ impl Tool for FlakyRiskTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }

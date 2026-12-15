@@ -118,9 +118,9 @@ pub fn hard_cap_ms() -> u64 {
         jeikcode_config::config::Config::load(&path)
             .ok()
             .map(|c| c.tools.bash.max_timeout_secs.max(1))
-            .unwrap_or(1800)
+            .unwrap_or(3600)
     } else {
-        1800
+        3600
     };
     max_secs.saturating_mul(1000).max(1)
 }

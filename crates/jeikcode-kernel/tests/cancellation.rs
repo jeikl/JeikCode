@@ -136,6 +136,7 @@ impl Tool for SelfCancelTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -168,6 +169,7 @@ impl Tool for BlockUntilCancelTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }

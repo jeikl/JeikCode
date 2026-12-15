@@ -6546,6 +6546,7 @@ impl RunningAgent {
                         is_error: true,
                         images: vec![],
                         exit_status: None,
+                        background_meta: None,
                     };
                     self.rt.emit(AgentEvent::ToolResult {
                         result: result.clone(),
@@ -6704,6 +6705,7 @@ impl RunningAgent {
                             is_error: true,
                             images: vec![],
                             exit_status: None,
+                            background_meta: None,
                         },
                         terminate_turn: false,
                         priority: 0,
@@ -6726,6 +6728,7 @@ impl RunningAgent {
                         is_error: false,
                         images: vec![],
                         exit_status: None,
+                        background_meta: None,
                     };
                     result_ids.insert(call.id.clone());
                     plans.push(CallPlan::Result {
@@ -6750,6 +6753,7 @@ impl RunningAgent {
                                 is_error: true,
                                 images: vec![],
                                 exit_status: None,
+                                background_meta: None,
                             },
                             terminate_turn: false,
                             priority: 0,
@@ -6812,6 +6816,7 @@ impl RunningAgent {
                                     is_error: true,
                                     images: vec![],
                                     exit_status: None,
+                                    background_meta: None,
                                 },
                                 terminate_turn,
                                 priority: blocked_priority,
@@ -6838,6 +6843,7 @@ impl RunningAgent {
                                                 is_error: true,
                                                 images: vec![],
                                                 exit_status: None,
+                                                background_meta: None,
                                             },
                                             terminate_turn: false,
                                             priority,
@@ -7053,6 +7059,7 @@ impl RunningAgent {
                                 is_error: true,
                                 images: vec![],
                                 exit_status: None,
+                                background_meta: None,
                             },
                             effective_cwd: None,
                         });
@@ -7141,6 +7148,7 @@ impl RunningAgent {
                                 is_error: true,
                                 images: vec![],
                                 exit_status: None,
+                                background_meta: None,
                             },
                         };
                         r.call_id = call.id.clone();
@@ -8346,6 +8354,7 @@ mod cap_tool_result_tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 
@@ -8739,6 +8748,7 @@ mod cap_tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 

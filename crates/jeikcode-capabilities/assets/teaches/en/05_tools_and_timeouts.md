@@ -4,15 +4,12 @@ Configuration file path: `~/.jeikcode/config.toml`.
 
 ---
 
-## 1. Command Timeouts & Idle Detection (`[tools.bash]`)
+## 1. Command Timeouts (`[tools.bash]`)
 
 ```toml
 [tools.bash]
-max_timeout_secs = 1800         # Hard ceiling for child processes (seconds, default 1800 = 30 mins)
+max_timeout_secs = 3600         # Hard ceiling for child processes (seconds, default 3600 = 60 mins)
 default_timeout_secs = 120      # Default timeout when user omits timeout in !cmd (seconds)
-silent_kill_secs = 60           # Short command check interval (seconds; 0 disables)
-second_levell_secs = 120        # Idle grace window after auto-promotion to long task (seconds)
-long_bash_command_keyword = []  # Command keywords (e.g. ["build", "test"]) exempt from idle checks
 ```
 
 ---

@@ -344,6 +344,7 @@ impl Tool for EchoTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -382,6 +383,7 @@ impl Tool for CountingTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -448,6 +450,7 @@ impl Tool for InjectCommandTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -476,6 +479,7 @@ impl Tool for RiskyWriteTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -726,6 +730,7 @@ impl Tool for DangerousBashTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -1196,6 +1201,7 @@ impl Tool for SubAgentTool {
             is_error,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -1223,6 +1229,7 @@ impl Tool for WorkingDirProbeTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -1264,6 +1271,7 @@ impl Tool for BlockUntilCancelTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -1402,6 +1410,7 @@ impl Tool for NoopTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -1442,6 +1451,7 @@ impl Tool for ConcurrencyProbeTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -1485,6 +1495,7 @@ impl Tool for ArgGatedProbeTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }

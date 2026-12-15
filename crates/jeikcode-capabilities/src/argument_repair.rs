@@ -3472,6 +3472,7 @@ mod middleware_tests {
                     is_error: false,
                     images: vec![],
                     exit_status: None,
+                    background_meta: None,
                 }
             }
         }
@@ -3527,6 +3528,7 @@ mod middleware_tests {
                     is_error: false,
                     images: vec![],
                     exit_status: None,
+                    background_meta: None,
                 }
             }
         }

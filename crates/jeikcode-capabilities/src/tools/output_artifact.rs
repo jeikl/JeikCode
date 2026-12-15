@@ -705,6 +705,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         assert!(matches!(
             mw.after(&mut r, None).await,
@@ -728,6 +729,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
 
         let mut r1 = mk();
@@ -766,6 +768,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, None).await;
         assert!(r.content.contains("saved as artifact"));
@@ -801,6 +804,7 @@ mod tests {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }
@@ -819,6 +823,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         let probe = NeverTruncateProbe;
         mw.after(&mut r, Some(&probe)).await;
@@ -844,6 +849,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, None).await;
         assert!(
@@ -862,6 +868,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw2.after(&mut r2, None).await;
         assert_eq!(
@@ -884,6 +891,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, None).await;
         // Verbatim: no fold, no inline ceiling truncation, no artifact.
@@ -918,6 +926,7 @@ mod tests {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }
@@ -940,6 +949,7 @@ mod tests {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             };
             mw.after(&mut r, Some(&probe)).await;
             assert!(
@@ -976,6 +986,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, Some(&NamedProbe("grep"))).await;
         assert_eq!(
@@ -999,6 +1010,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, Some(&NamedProbe("bash"))).await;
         assert_eq!(r.content, small, "20 KiB is under the 24 KiB terminal line");
@@ -1020,6 +1032,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, Some(&NamedProbe("run_command"))).await;
         assert!(
@@ -1048,6 +1061,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, Some(&NamedProbe("bash"))).await;
         assert_eq!(
@@ -1065,6 +1079,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, Some(&NamedProbe("run_command"))).await;
         assert_eq!(
@@ -1091,6 +1106,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
 
         mw.after(&mut r, Some(&NamedProbe("mcp__brave_search__web_search")))
@@ -1145,6 +1161,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r, None).await;
         let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
@@ -1206,6 +1223,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r1, None).await;
         assert!(r1
@@ -1220,6 +1238,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut r2, None).await;
         assert_eq!(r2.content.len(), 20 * 1024);

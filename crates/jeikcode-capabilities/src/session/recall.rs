@@ -213,6 +213,7 @@ impl Tool for RecallTool {
                     is_error: true,
                     images: vec![],
                     exit_status: None,
+                    background_meta: None,
                 }
             }
         };
@@ -248,6 +249,7 @@ impl Tool for RecallTool {
                     is_error: true,
                     images: vec![],
                     exit_status: None,
+                    background_meta: None,
                 }
             }
             Err(join_err) => {
@@ -257,6 +259,7 @@ impl Tool for RecallTool {
                     is_error: true,
                     images: vec![],
                     exit_status: None,
+                    background_meta: None,
                 }
             }
         };
@@ -266,6 +269,7 @@ impl Tool for RecallTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }

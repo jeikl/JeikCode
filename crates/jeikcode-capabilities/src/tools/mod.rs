@@ -80,9 +80,9 @@ pub use bash::{
     bash_invocations, normalize_command_for_grant, run_shell, BashInvocation, BashTool, ShellExit,
     ShellOutcome,
 };
-pub use bash_ctl::LongBashKeywordActionsTool;
+pub use bash_ctl::TaskCtlTool;
 pub use bash_log::{cleanup_session_logs, BackgroundLogWriter};
-pub use bash_runtime::{bind_session_long_keywords, legacy_bash_runtime_state, BashRuntimeState};
+pub use bash_runtime::BashRuntimeState;
 pub use bash_workspace_gate::BashWorkspaceGate;
 pub use edit::EditFileTool;
 pub use glob::GlobTool;
@@ -123,7 +123,7 @@ pub fn coding_tool_names() -> &'static [&'static str] {
         "write",
         "edit",
         "run_command",
-        "long_bash_keyword_actions",
+        "task_ctl",
         "grep",
         "glob",
         "todo_write",
@@ -145,10 +145,11 @@ pub fn register_coding_tools(reg: &mut ToolRegistry) {
 /// using [`crate::provider::model_suggests_vision`], the same detector used by the
 /// provider image encoder.
 pub fn register_coding_tools_with_vision(reg: &mut ToolRegistry, vision: bool) {
-    register_coding_tools_with_vision_and_bash_state(
+    register_coding_tools_with_vision_bash_and_window(
         reg,
         vision,
-        bash_runtime::legacy_bash_runtime_state(),
+        Arc::new(BashRuntimeState::new()),
+        None,
     );
 }
 
@@ -160,15 +161,26 @@ pub fn register_coding_tools_with_vision_and_bash_state(
     vision: bool,
     bash_runtime: Arc<BashRuntimeState>,
 ) {
+    register_coding_tools_with_vision_bash_and_window(reg, vision, bash_runtime, None);
+}
+
+/// 与 [`register_coding_tools_with_vision_and_bash_state`] 相同，并额外向 `BashTool` 注入共享模型窗口大小句柄。
+pub fn register_coding_tools_with_vision_bash_and_window(
+    reg: &mut ToolRegistry,
+    vision: bool,
+    bash_runtime: Arc<BashRuntimeState>,
+    context_window: Option<Arc<std::sync::atomic::AtomicU32>>,
+) {
     reg.register(Arc::new(ReadFileTool::new(vision)));
     reg.register(Arc::new(WriteFileTool));
     reg.register(Arc::new(EditFileTool));
-    reg.register(Arc::new(BashTool::with_runtime_state(Arc::clone(
+    reg.register(Arc::new(BashTool::with_runtime_state_and_context_window(
+        Arc::clone(&bash_runtime),
+        context_window,
+    )));
+    reg.register(Arc::new(TaskCtlTool::with_runtime_state(Arc::clone(
         &bash_runtime,
     ))));
-    reg.register(Arc::new(LongBashKeywordActionsTool::with_runtime_state(
-        Arc::clone(&bash_runtime),
-    )));
     reg.register(Arc::new(GrepTool::new()));
     reg.register(Arc::new(GlobTool));
     reg.register(Arc::new(JeikcodeConfigTool::new()));
@@ -1585,6 +1597,7 @@ pub(crate) fn ok(content: impl Into<String>) -> ToolResult {
         is_error: false,
         images: vec![],
         exit_status: None,
+        background_meta: None,
     }
 }
 /// A successful tool result that also carries inline `images` for a VISION model to
@@ -1600,6 +1613,7 @@ pub(crate) fn ok_with_images(
         is_error: false,
         images,
         exit_status: None,
+        background_meta: None,
     }
 }
 /// A failed tool result (`is_error: true`) — surfaced to the model so it can recover.
@@ -1610,6 +1624,7 @@ pub(crate) fn err(content: impl Into<String>) -> ToolResult {
         is_error: true,
         images: vec![],
         exit_status: None,
+        background_meta: None,
     }
 }
 
@@ -1849,7 +1864,7 @@ mod tests {
         "write",
         "edit",
         "run_command",
-        "long_bash_keyword_actions",
+        "task_ctl",
         "grep",
         "glob",
         "todo_write",
@@ -2028,17 +2043,14 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(legacy_bash_runtime)]
-    async fn legacy_registrar_shares_the_legacy_bash_runtime_state() {
+    async fn shared_bash_runtime_links_task_ctl_with_coding_tools() {
         use jeikcode_kernel::tool::{ProgressSink, ToolContext};
 
-        let keyword = "legacy-registrar-runtime-probe";
-        bash_runtime::legacy_bash_runtime_state().set_live_long_keywords(vec![keyword.into()]);
-
+        let rt = Arc::new(BashRuntimeState::new());
         let mut reg = ToolRegistry::new();
-        register_coding_tools_with_vision(&mut reg, false);
-        let mounted = reg.mount(&["long_bash_keyword_actions"]);
-        let tool = mounted.get("long_bash_keyword_actions").unwrap();
+        register_coding_tools_with_vision_and_bash_state(&mut reg, false, Arc::clone(&rt));
+        let mounted = reg.mount(&["task_ctl"]);
+        let tool = mounted.get("task_ctl").unwrap();
         let dir = tempfile::tempdir().unwrap();
         let ctx = ToolContext {
             working_dir: dir.path().to_path_buf(),
@@ -2046,26 +2058,9 @@ mod tests {
             progress: ProgressSink::noop(),
             requester: None,
         };
-        let result = tool
-            .execute(
-                &serde_json::json!({
-                    "action": "delete",
-                    "keyword": keyword,
-                    "global": false
-                })
-                .to_string(),
-                &ctx,
-            )
-            .await;
-
+        let result = tool.execute(r#"{"action":"list"}"#, &ctx).await;
         assert!(!result.is_error, "{}", result.content);
-        assert!(
-            !bash_runtime::legacy_bash_runtime_state()
-                .session_long_keywords()
-                .iter()
-                .any(|value| value == keyword),
-            "legacy control tool and legacy free APIs must share one runtime state"
-        );
+        assert!(result.content.contains("No active background tasks"));
     }
 
     #[test]

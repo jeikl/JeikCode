@@ -804,6 +804,7 @@ impl Tool for ScheduleWakeupTool {
                 is_error: true,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             };
         }
         let args: WakeupArgs = match serde_json::from_str(args) {
@@ -815,6 +816,7 @@ impl Tool for ScheduleWakeupTool {
                     is_error: true,
                     images: vec![],
                     exit_status: None,
+                    background_meta: None,
                 }
             }
         };
@@ -831,6 +833,7 @@ impl Tool for ScheduleWakeupTool {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             },
             Err(_) => ToolResult {
                 call_id: String::new(),
@@ -838,6 +841,7 @@ impl Tool for ScheduleWakeupTool {
                 is_error: true,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             },
         }
     }

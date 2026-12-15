@@ -1494,12 +1494,6 @@ impl SessionManager {
         None
     }
 
-    /// Session-scoped temporary long-bash keywords (`persist`/`global=false`).
-    /// Sibling of the snapshot: `<root>/<id>.bashkw.json`.
-    pub fn bashkw_path(&self, id: &str) -> SessionResult<PathBuf> {
-        self.path_for(id, "bashkw.json")
-    }
-
     fn rewind_path(&self, id: &str) -> SessionResult<PathBuf> {
         self.path_for(id, "rewind.json")
     }
@@ -2710,14 +2704,6 @@ impl SessionManager {
                 }
             }
         }
-        if let (Ok(src), Ok(dst)) = (
-            self.bashkw_path(source_id),
-            destination_manager.bashkw_path(destination_id),
-        ) {
-            if src.is_file() {
-                let _ = fs::copy(&src, &dst);
-            }
-        }
         if is_partial_or_custom {
             let derived = crate::tools::derive_current_todos(&forked.snapshot.messages);
             if derived.is_empty() {
@@ -3881,7 +3867,6 @@ impl SessionManager {
             self.display_meta_path(id)?,
             self.presentation_path(id)?,
             self.legacy_path(id)?,
-            self.bashkw_path(id)?,
             self.todo_board_path(id)?,
             self.pending_permission_path(id)?,
             self.precompact_path(id)?,
@@ -4036,38 +4021,6 @@ impl SessionManager {
             Err(SessionStoreError::Corrupt { .. }) => Ok(()),
             Err(error) => Err(error),
         }
-    }
-
-    pub fn load_bash_keywords(&self, id: &str) -> SessionResult<Vec<String>> {
-        let path = self.bashkw_path(id)?;
-        match read_regular_file_bounded(&path, "bash keywords", 64 * 1024) {
-            Ok(bytes) => {
-                #[derive(Deserialize)]
-                struct File {
-                    #[serde(default)]
-                    keywords: Vec<String>,
-                }
-                let file: File = deserialize(&bytes, "bash keywords")?;
-                Ok(file.keywords)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn save_bash_keywords(&self, id: &str, keywords: &[String]) -> SessionResult<()> {
-        #[derive(Serialize)]
-        struct File<'a> {
-            v: u32,
-            keywords: &'a [String],
-        }
-        let bytes = serde_json::to_vec(&File { v: 1, keywords }).map_err(|e| {
-            SessionStoreError::Corrupt {
-                kind: "bash keywords",
-                message: e.to_string(),
-            }
-        })?;
-        atomic_write(&self.bashkw_path(id)?, &bytes)
     }
 }
 
@@ -4385,7 +4338,6 @@ fn session_auxiliary_artifact(name: &str) -> bool {
         ".trace.jsonl",
         ".trace.jsonl.old",
         ".images.json",
-        ".bashkw.json",
         ".pending_permission.json",
         ".precompact.json",
         ".request.json",
@@ -5934,20 +5886,6 @@ mod tests {
         let loaded = mgr.load_snapshot("s1").unwrap();
         assert_eq!(loaded.messages.len(), 2);
         assert_eq!(loaded.messages[0].text, "hello");
-    }
-
-    #[test]
-    fn bash_keywords_sidecar_round_trips_and_missing_is_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let mgr = SessionManager::with_root(dir.path());
-        assert!(mgr.load_bash_keywords("s1").unwrap().is_empty());
-        mgr.save_bash_keywords("s1", &["ninja".into(), "webpack".into()])
-            .unwrap();
-        assert_eq!(
-            mgr.load_bash_keywords("s1").unwrap(),
-            vec!["ninja".to_string(), "webpack".to_string()]
-        );
-        assert!(mgr.bashkw_path("s1").unwrap().is_file());
     }
 
     #[test]
@@ -7702,7 +7640,6 @@ mod tests {
             format!("{id}.trace.jsonl"),
             format!("{id}.trace.jsonl.old"),
             format!("{id}.images.json"),
-            format!("{id}.bashkw.json"),
             format!("{id}.pending_permission.json"),
             format!("{id}.precompact.json"),
         ] {

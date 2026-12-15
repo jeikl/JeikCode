@@ -183,6 +183,7 @@ impl Tool for McpToolAdapter {
                         is_error: true,
                         images: vec![],
                         exit_status: None,
+                        background_meta: None,
                     };
                 }
             }
@@ -201,6 +202,7 @@ impl Tool for McpToolAdapter {
                 is_error: false,
                 images,
                 exit_status: None,
+                background_meta: None,
             },
             Err(e) => ToolResult {
                 call_id: String::new(),
@@ -208,6 +210,7 @@ impl Tool for McpToolAdapter {
                 is_error: true,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             },
         }
     }

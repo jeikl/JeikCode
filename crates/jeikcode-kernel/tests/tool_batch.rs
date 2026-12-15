@@ -46,6 +46,7 @@ impl Tool for NamedRO {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -214,6 +215,7 @@ impl Tool for ExclusiveProbe {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -401,6 +403,7 @@ async fn approval_requests_are_sequential_not_concurrent() {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }
@@ -665,6 +668,7 @@ impl Tool for CoalesceProbe {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -930,6 +934,7 @@ impl Tool for PriorityProbeTool {
             is_error: fail,
             images: vec![],
             exit_status,
+            background_meta: None,
         }
     }
 }
@@ -1411,6 +1416,7 @@ async fn higher_wave_middleware_deny_skips_lower_when_require_prior_success() {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }
@@ -1523,6 +1529,7 @@ impl Tool for PriorityCoalesceProbe {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -1685,6 +1692,7 @@ impl Tool for TerminalWaveProbeTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }

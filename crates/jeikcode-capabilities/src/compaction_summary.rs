@@ -1079,17 +1079,31 @@ pub(super) fn classify_provider_failure(err: ProviderError) -> SummarizeFailure 
 }
 
 /// P2-1：将实时运行中的子代理（<= 10 条）、后台 bash 任务及当前会话 TODO 清单注入最终锚定摘要末尾（严禁跨重放/Sidecar 缓存陈旧清单）。
+#[cfg(test)]
 pub(super) fn append_runtime_work_sections(
     anchor_summary: &str,
     session_id: Option<&str>,
 ) -> String {
-    let Some(sid) = session_id else {
-        return anchor_summary.to_string();
+    append_runtime_work_sections_with_runtime(anchor_summary, session_id, None)
+}
+
+/// P2-1：优先使用绑定运行时句柄读取实时后台任务，否则回退按会话 ID 索引查询。
+pub(super) fn append_runtime_work_sections_with_runtime(
+    anchor_summary: &str,
+    session_id: Option<&str>,
+    bash_runtime: Option<&crate::tools::bash_runtime::BashRuntimeState>,
+) -> String {
+    let subagents = session_id
+        .map(crate::tools::task::snapshot_active_subagents)
+        .unwrap_or_default();
+    let bg_tasks = match bash_runtime {
+        Some(rt) => rt.active_background_tasks(),
+        None => session_id
+            .map(crate::tools::bash_runtime::active_background_tasks_for_session)
+            .unwrap_or_default(),
     };
-    let subagents = crate::tools::task::snapshot_active_subagents(sid);
-    let bg_tasks = crate::tools::bash_runtime::active_background_tasks_for_session(sid);
-    let todo_items = crate::tools::read_todo_board(sid)
-        .map(|board| board.items)
+    let todo_items = session_id
+        .and_then(|sid| crate::tools::read_todo_board(sid).map(|board| board.items))
         .unwrap_or_default();
     if subagents.is_empty() && bg_tasks.is_empty() && todo_items.is_empty() {
         return anchor_summary.to_string();
@@ -1112,9 +1126,13 @@ pub(super) fn append_runtime_work_sections(
         out.push_str("\n\n<background-work>\n");
         for bg in bg_tasks {
             out.push_str(&format!(
-                "- pid={} uptime_secs={} command={}\n",
+                "- task_id={} kind={} pid={} uptime_secs={} hard_limit_secs={} log_path={} command={}\n",
+                bg.task_id,
+                bg.kind.as_str(),
                 bg.pid,
                 bg.uptime_secs,
+                bg.hard_limit_secs,
+                if bg.log_path.is_empty() { "-" } else { &bg.log_path },
                 bg.command.chars().take(120).collect::<String>()
             ));
         }

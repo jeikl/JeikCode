@@ -103,6 +103,7 @@ impl Tool for ReadProbeTool {
             is_error: self.is_error,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -1128,6 +1129,7 @@ impl Tool for TransitionProbeTool {
             is_error,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }

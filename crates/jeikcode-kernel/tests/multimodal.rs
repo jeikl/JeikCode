@@ -82,6 +82,7 @@ impl Tool for ImageTool {
                 origin: None,
             }],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -295,6 +296,7 @@ impl Tool for SlowTextTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }

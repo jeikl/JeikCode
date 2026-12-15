@@ -73,6 +73,49 @@ impl ToolExitStatus {
     }
 }
 
+/// 后台任务生命周期分类：20s 升级的前台托管任务 vs 显式 `background: true` 常驻服务。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    PromotedForeground,
+    DetachedService,
+}
+
+impl TaskKind {
+    /// 返回与 `serde(rename_all = "snake_case")` 一致的规范字符串标识。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PromotedForeground => "promoted_foreground",
+            Self::DetachedService => "detached_service",
+        }
+    }
+}
+
+/// 工具结果旁路元数据（仅写入事件与 toolmetrics，绝不序列化进上游 LLM 请求体）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolBackgroundMeta {
+    pub kind: TaskKind,
+    pub task_id: String,
+}
+
+/// 后台任务退出四象限归因（杜绝外部强杀误判为代码报错自动重跑）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum TaskExitReason {
+    NormalExit {
+        code: i32,
+    },
+    CommandErrorExit {
+        code: i32,
+    },
+    InternalUserStop,
+    HardTimeout,
+    ExternalKillOrSignal {
+        signal: Option<i32>,
+        code: Option<i32>,
+    },
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ToolResult {
     pub call_id: String,
@@ -94,6 +137,9 @@ pub struct ToolResult {
     /// `#[serde(default)]` so older snapshots still deserialize (→ `None`).
     #[serde(default)]
     pub exit_status: Option<ToolExitStatus>,
+    /// 内部旁路后台转入元数据（对模型透明，仅用于 UI 六态与 toolmetrics 持久化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_meta: Option<ToolBackgroundMeta>,
 }
 
 impl ToolResult {
@@ -543,6 +589,7 @@ mod tests {
                     is_error: false,
                     images: vec![],
                     exit_status: None,
+                    background_meta: None,
                 }
             }
         }
@@ -568,6 +615,7 @@ mod tests {
                     is_error: false,
                     images: vec![],
                     exit_status: None,
+                    background_meta: None,
                 }
             }
         }
@@ -604,6 +652,7 @@ mod tests {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }

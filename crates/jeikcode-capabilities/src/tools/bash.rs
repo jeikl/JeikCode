@@ -1,38 +1,31 @@
-//! `bash` — run a shell command in the working directory until it exits, the
-//! configured `[tools.bash] max_timeout_secs` hard cap, or cancel (cancel ⇒
-//! the child is killed via `kill_on_drop`). `[tools.bash] silent_kill_secs` is
-//! a short-command **recheck interval** (skipped for compile/test families):
-//! pager/REPL/TUI fingerprints and foreground resident servers are killed;
-//! CPU-busy work is auto-promoted; a silent CPU-idle process with no
-//! interactive fingerprint keeps running until exit or the hard cap. Live
-//! stdout/stderr is forwarded through [`ToolContext::progress`]. There is no
+//! `bash` — run a shell command in the working directory until it exits, reaches the
+//! 20-second foreground promotion gate (`PromotedForeground`), reaches
+//! `[tools.bash] max_timeout_secs` (default 3600s), or is stopped/cancelled.
+//! Live stdout/stderr is forwarded through [`ToolContext::progress`]. There is no
 //! per-call `timeout` argument: the model does not choose a wait budget.
-//! Captured output is kept even when the hard cap or a fingerprint kill stops
-//! the process.
 //!
 //! `risk()` is ARG-AWARE: a command is `Risky` only when [`check_destructive_command`]
-//! flags it (a faithful port of the production destructive-command classifier —
-//! privilege escalation, recursive force deletes, `find -delete`, `dd`, fork bombs,
-//! destructive git, remote-script-piped-to-shell, …); everything else is `Safe`.
+//! flags it (privilege escalation, recursive force deletes, `find -delete`, `dd`,
+//! fork bombs, destructive git, remote-script-piped-to-shell, …); everything else is `Safe`.
 
 use super::bash_log::BackgroundLogWriter;
 use super::bash_runtime::{
-    classify_idle, decision_prompt, is_generic_long_keyword, legacy_bash_runtime_state,
-    tree_is_busy, BackgroundAlert, BashRuntimeState, BusyKind, IdleAction, LiveBash,
-    KILLED_BY_TOOL_MARK, PROMOTED_MARK,
+    classify_task_exit, now_unix_ms, sample_process_vitals, BashRuntimeState, LiveBash,
+    LiveTaskPhase,
 };
 use super::{err, ok};
 use async_trait::async_trait;
 use base64::Engine;
 use jeikcode_kernel::tool::{
-    ProgressSink, RiskLevel, Tool, ToolContext, ToolExitStatus, ToolResult,
+    ProgressSink, RiskLevel, TaskExitReason, TaskKind, Tool, ToolBackgroundMeta, ToolContext,
+    ToolExitStatus, ToolResult,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -59,18 +52,23 @@ pub(crate) fn command_max_timeout_secs() -> u64 {
     resolve_bash_timeout_config().max_timeout_secs.max(1)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct BashTool {
     runtime: Option<Arc<BashRuntimeState>>,
+    context_window: Option<Arc<AtomicU32>>,
 }
 
 /// Backward-compatible value constructor for historical `BashTool` call sites.
-/// Runtime assembly should use [`BashTool::with_runtime_state`] instead.
+/// Runtime assembly should use [`BashTool::with_runtime_state_and_context_window`] instead.
 #[allow(non_upper_case_globals)]
-pub const BashTool: BashTool = BashTool { runtime: None };
+pub const BashTool: BashTool = BashTool {
+    runtime: None,
+    context_window: None,
+};
 
 /// 单个流在内存中的最大捕获字节上限（32MB）。超过时截断丢弃后续输出，防止 OOM 换页风暴（Swap Storm）导致系统磁盘与网络假死
 const MAX_STREAM_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+const FOREGROUND_PROMOTE_SECS: u64 = 20;
 
 #[inline]
 fn extend_capped(cap: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
@@ -84,24 +82,36 @@ fn extend_capped(cap: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
     }
 }
 
-impl Default for BashTool {
-    fn default() -> Self {
-        Self { runtime: None }
-    }
-}
-
 impl BashTool {
     pub fn with_runtime_state(runtime: Arc<BashRuntimeState>) -> Self {
         Self {
             runtime: Some(runtime),
+            context_window: None,
+        }
+    }
+
+    /// 注入共享 `BashRuntimeState` 与实时模型上下文窗口句柄，供 20s 升后台预算自适应计算。
+    pub fn with_runtime_state_and_context_window(
+        runtime: Arc<BashRuntimeState>,
+        context_window: Option<Arc<AtomicU32>>,
+    ) -> Self {
+        Self {
+            runtime: Some(runtime),
+            context_window,
         }
     }
 
     fn runtime_state(&self) -> Arc<BashRuntimeState> {
         self.runtime
+            .clone()
+            .unwrap_or_else(|| Arc::new(BashRuntimeState::new()))
+    }
+
+    fn current_context_window(&self) -> u32 {
+        self.context_window
             .as_ref()
-            .map(Arc::clone)
-            .unwrap_or_else(legacy_bash_runtime_state)
+            .map(|w| w.load(Ordering::Relaxed))
+            .unwrap_or(128_000)
     }
 }
 
@@ -512,30 +522,33 @@ impl Tool for BashTool {
         };
 
         let progress = ctx.progress.clone();
-        let live_sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let stdout_cap = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let stderr_cap = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let last_byte = std::sync::Arc::new(std::sync::Mutex::new(Instant::now()));
-        let idle = agent_bash_idle_timeout_with_runtime(
-            runtime.as_ref(),
-            &effective_command,
-            bash_cfg.silent_kill_secs,
-        );
-        let idle_note_secs = idle.map(|d| d.as_secs()).unwrap_or(0);
-        let started_short = idle.is_some();
+        let live_sent = Arc::new(AtomicUsize::new(0));
+        let stdout_cap = Arc::new(Mutex::new(Vec::new()));
+        let stderr_cap = Arc::new(Mutex::new(Vec::new()));
+        let last_byte = Arc::new(Mutex::new(Instant::now()));
         let child_pid_val = child_pid.unwrap_or(0);
         let session_id = runtime.session_id().unwrap_or_else(|| {
             std::env::var("JEIKCODE_SESSION_ID").unwrap_or_else(|_| "default".to_string())
         });
-        let second_levell_secs = agent_second_level_secs(bash_cfg.second_levell_secs);
+        let task_id = format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let started = Instant::now();
+        let started_at_ms = now_unix_ms();
+        let hard_deadline = started + Duration::from_secs(max_timeout);
         let live = Arc::new(LiveBash {
+            task_id: task_id.clone(),
             pid: child_pid_val,
             session_id: session_id.clone(),
             command: effective_command.clone(),
-            promoted: AtomicBool::new(idle.is_none()),
-            second_level: AtomicBool::new(false),
-            is_background: AtomicBool::new(a.background),
-            started_at: Instant::now(),
+            phase: Mutex::new(LiveTaskPhase::ForegroundInitial),
+            log_path: RwLock::new(None),
+            total_lines_emitted: AtomicU64::new(0),
+            last_reported_line: AtomicU64::new(0),
+            hard_limit_secs: max_timeout,
+            started_at_ms,
+            model_confirmed: AtomicBool::new(false),
+            user_stopped: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            started_at: started,
             kill: tokio_util::sync::CancellationToken::new(),
             progress: progress.clone(),
             ring_buffer: Arc::new(Mutex::new(VecDeque::new())),
@@ -548,8 +561,6 @@ impl Tool for BashTool {
         let mut stderr_decode = Vec::new();
         let mut out_buf = vec![0u8; 65536];
         let mut err_buf = vec![0u8; 65536];
-        let started = Instant::now();
-        let hard_deadline = started + Duration::from_secs(max_timeout);
 
         let snapshot = || {
             let out = stdout_cap.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -567,14 +578,9 @@ impl Tool for BashTool {
                     .is_empty()
         };
 
-        if a.background {
+        if a.background && !runtime.is_child_isolated() {
             let settle_secs = a.settle_secs.unwrap_or(3).max(1);
             let settle_deadline = Instant::now() + Duration::from_secs(settle_secs);
-            // A steer/stop can arrive after the detached child is already alive.
-            // Killing it or dropping the future here is what produced
-            // `(cancelled — side effects unknown)` plus a zombie service. Once the
-            // process exists, turn cancellation only stops the startup observation;
-            // the background reader below still detaches and drains its pipes.
             let mut startup_observation_cancelled = false;
 
             while Instant::now() < settle_deadline {
@@ -585,16 +591,32 @@ impl Tool for BashTool {
                         break;
                     }
                     _ = live.kill.cancelled() => {
+                        live.mark_draining_exit();
                         #[cfg(windows)]
                         crate::process_utils::kill_windows_tree(&job_guard, child_pid);
                         #[cfg(not(target_os = "windows"))]
                         if let Some(pgid) = child_pid {
                             unsafe { killpg(pgid as i32, SIGKILL) };
                         }
+                        let mut pipe_ctx = PipeDrainCtx {
+                            stdout: &mut stdout,
+                            stderr: &mut stderr,
+                            stdout_done: &mut stdout_done,
+                            stderr_done: &mut stderr_done,
+                            stdout_decode: &mut stdout_decode,
+                            stderr_decode: &mut stderr_decode,
+                            stdout_cap: Some(&stdout_cap),
+                            stderr_cap: Some(&stderr_cap),
+                            live: &live,
+                            bg_writer: None,
+                            progress: Some(&progress),
+                            live_sent: Some(&live_sent),
+                        };
+                        drain_pipes(&mut pipe_ctx).await;
                         runtime.unregister_live_bash(child_pid_val);
                         let (out, errb) = snapshot();
                         return annotate(with_exit_status(
-                            err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)),
+                            err(with_note(&out, &errb, "bash: task was terminated.")),
                             killed_exit_status(),
                         ));
                     }
@@ -603,6 +625,22 @@ impl Tool for BashTool {
                         {
                             child.terminated = true;
                         }
+                        live.mark_draining_exit();
+                        let mut pipe_ctx = PipeDrainCtx {
+                            stdout: &mut stdout,
+                            stderr: &mut stderr,
+                            stdout_done: &mut stdout_done,
+                            stderr_done: &mut stderr_done,
+                            stdout_decode: &mut stdout_decode,
+                            stderr_decode: &mut stderr_decode,
+                            stdout_cap: Some(&stdout_cap),
+                            stderr_cap: Some(&stderr_cap),
+                            live: &live,
+                            bg_writer: None,
+                            progress: Some(&progress),
+                            live_sent: Some(&live_sent),
+                        };
+                        drain_pipes(&mut pipe_ctx).await;
                         runtime.unregister_live_bash(child_pid_val);
                         let (out, errb) = snapshot();
                         return annotate(match status {
@@ -626,7 +664,11 @@ impl Tool for BashTool {
                             Ok(0) => stdout_done = true,
                             Ok(n) => {
                                 *last_byte.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                                stdout_cap.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&out_buf[..n]);
+                                extend_capped(
+                                    &mut *stdout_cap.lock().unwrap_or_else(|e| e.into_inner()),
+                                    &out_buf[..n],
+                                    MAX_STREAM_CAPTURE_BYTES,
+                                );
                                 if let Some(chunk) = decode_stream_chunk(&mut stdout_decode, &out_buf[..n], false) {
                                     emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
                                     for line in chunk.lines() {
@@ -642,7 +684,11 @@ impl Tool for BashTool {
                             Ok(0) => stderr_done = true,
                             Ok(n) => {
                                 *last_byte.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                                stderr_cap.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&err_buf[..n]);
+                                extend_capped(
+                                    &mut *stderr_cap.lock().unwrap_or_else(|e| e.into_inner()),
+                                    &err_buf[..n],
+                                    MAX_STREAM_CAPTURE_BYTES,
+                                );
                                 if let Some(chunk) = decode_stream_chunk(&mut stderr_decode, &err_buf[..n], false) {
                                     emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
                                     for line in chunk.lines() {
@@ -663,10 +709,7 @@ impl Tool for BashTool {
             let initial_output = format_streams(&init_out, &init_err, None, false);
 
             let pid_num = child_pid.unwrap_or(0);
-            // Diagnostic setup is best-effort and time-boxed: a slow temp/log scan,
-            // PID probe, or port check must never delay a successfully spawned
-            // background service (or let a turn cancel turn it into a zombie).
-            let mut bg_writer = if startup_observation_cancelled {
+            let bg_writer = if startup_observation_cancelled {
                 None
             } else {
                 tokio::time::timeout(
@@ -681,119 +724,9 @@ impl Tool for BashTool {
                 .as_ref()
                 .map(|w| w.path_display())
                 .unwrap_or_else(|| format!("jeikcode-back-{session_id}-{pid_num}.log"));
+            live.promote_to_background(TaskKind::DetachedService, &bg_log_path_display);
 
-            let bg_live = live.clone();
-            let bg_pid = child_pid_val;
-            let bg_cmd = effective_command.clone();
-            let bg_runtime = Arc::clone(&runtime);
-            tokio::spawn(async move {
-                #[cfg(windows)]
-                let _keep_job = job_guard;
-                let mut bg_child = child;
-                let mut bg_stdout = stdout;
-                let mut bg_stderr = stderr;
-                let mut out_buf = vec![0u8; 16384];
-                let mut err_buf = vec![0u8; 16384];
-                let mut out_done = stdout_done;
-                let mut err_done = stderr_done;
-                let mut out_dec = stdout_decode;
-                let mut err_dec = stderr_decode;
-
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = bg_live.kill.cancelled() => {
-                            #[cfg(windows)]
-                            crate::process_utils::kill_windows_tree(&_keep_job, child_pid);
-                            #[cfg(not(target_os = "windows"))]
-                            if let Some(pgid) = child_pid {
-                                unsafe { killpg(pgid as i32, SIGKILL) };
-                            }
-                            bg_runtime.unregister_live_bash(bg_pid);
-                            break;
-                        }
-                        status = bg_child.wait() => {
-                            #[cfg(not(target_os = "windows"))]
-                            {
-                                bg_child.terminated = true;
-                            }
-                            bg_runtime.unregister_live_bash(bg_pid);
-                            if !bg_live.kill.is_cancelled() {
-                                if let Ok(st) = status {
-                                    if !st.success() {
-                                        let tail = bg_live.tail_logs(5).join("\n");
-                                        bg_runtime.push_background_alert(BackgroundAlert {
-                                            pid: bg_pid,
-                                            command: bg_cmd,
-                                            exit_code: st.code(),
-                                            error_tail: tail,
-                                        });
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        n = bg_stdout.read(&mut out_buf), if !out_done => {
-                            match n {
-                                Ok(0) => out_done = true,
-                                Ok(n) => {
-                                    if let Some(chunk) = decode_stream_chunk(&mut out_dec, &out_buf[..n], false) {
-                                        if let Some(ref mut writer) = bg_writer {
-                                            let _ = writer.append(&chunk).await;
-                                        }
-                                        for line in chunk.lines() {
-                                            bg_live.push_log_line(line);
-                                        }
-                                    }
-                                }
-                                Err(_) => out_done = true,
-                            }
-                        }
-                        n = bg_stderr.read(&mut err_buf), if !err_done => {
-                            match n {
-                                Ok(0) => err_done = true,
-                                Ok(n) => {
-                                    if let Some(chunk) = decode_stream_chunk(&mut err_dec, &err_buf[..n], false) {
-                                        if let Some(ref mut writer) = bg_writer {
-                                            let _ = writer.append(&chunk).await;
-                                        }
-                                        for line in chunk.lines() {
-                                            bg_live.push_log_line(line);
-                                        }
-                                    }
-                                }
-                                Err(_) => err_done = true,
-                            }
-                        }
-                    }
-                }
-            });
-
-            // Collect actionable child PIDs (Git Bash pid + WinPID) alongside the outer wrapper
-            // WinPID so the `PID:` line directly aligns with `Stop:` and `[Active Background Tasks]`.
-            #[cfg(target_os = "windows")]
-            let workloads = if startup_observation_cancelled {
-                Vec::new()
-            } else {
-                let rows = match child_pid {
-                    Some(pid) => windows_descendant_rows(pid),
-                    None => Vec::new(),
-                };
-                let leaves = workload_leaves(&rows);
-                let winpids: Vec<u32> = leaves.iter().map(|(pid, _)| *pid).collect();
-                let mut msys =
-                    tokio::time::timeout(Duration::from_secs(1), msys_pids_for(&winpids))
-                        .await
-                        .ok()
-                        .unwrap_or_default();
-                leaves
-                    .into_iter()
-                    .map(|(pid, name)| (pid, msys.remove(&pid), name))
-                    .collect::<Vec<_>>()
-            };
-            #[cfg(not(target_os = "windows"))]
-            let workloads: Vec<(u32, Option<u32>, String)> = Vec::new();
-
+            let workloads = collect_workloads(child_pid, startup_observation_cancelled).await;
             let pid_info = match child_pid {
                 Some(pid) => render_background_pid_block(pid, &workloads),
                 None => "PID: unknown".to_string(),
@@ -803,9 +736,6 @@ impl Tool for BashTool {
             } else {
                 detect_listening_ports_from_output(&initial_output)
             };
-            // Health-check every port the startup output declared: a listener that ACCEPTS
-            // on 127.0.0.1 is real evidence the service is up. "Not reachable yet" stays an
-            // observation (bind addresses vary), never a failure claim.
             let port_info = if !detected_ports.is_empty() {
                 let mut parts = Vec::with_capacity(detected_ports.len());
                 for port in &detected_ports {
@@ -819,8 +749,24 @@ impl Tool for BashTool {
             } else {
                 String::new()
             };
-            // "Alive" is not "ready": with neither output nor a declared port there is no
-            // evidence at all, so the report says so instead of reading as a successful start.
+
+            spawn_background_monitor(BackgroundMonitorArgs {
+                live: Arc::clone(&live),
+                runtime: Arc::clone(&runtime),
+                child,
+                #[cfg(windows)]
+                job_guard,
+                child_pid,
+                stdout,
+                stderr,
+                stdout_done,
+                stderr_done,
+                stdout_decode,
+                stderr_decode,
+                bg_writer,
+                hard_deadline: None,
+            });
+
             let unverified_note = if initial_output.trim().is_empty() && detected_ports.is_empty() {
                 "\n[Note: no output and no listening port detected yet — the process is alive \
                  but its readiness is UNVERIFIED; check the log path before relying on it.]"
@@ -828,30 +774,28 @@ impl Tool for BashTool {
                 ""
             };
             let log_info = format!("\nLog path: {bg_log_path_display}");
-
             let guidance_note = format!(
-                "\n\n[Note: The process is detached and actively running in the background. It may still be initializing, loading model weights, or warming up. If initial connection attempts fail, wait a few moments for startup to complete, poll the health endpoint/port, or inspect live progress via the log path above.\n\
-                 Tips for fast log inspection with `read`:\n\
-                 - To inspect latest logs at the tail: call `read` with a negative offset (e.g. `read(path=\"{bg_log_path_display}\", offset=-50)`).\n\
-                 - To search keywords or error context: call `read` with `keyword` and adjust `upward`/`downward` (e.g. `read(path=\"{bg_log_path_display}\", keyword=\"<keyword>\", upward=10, downward=20)`).]"
+                "\n\n[Note: The process is detached and actively running in the background (`DetachedService`). Use `task_ctl(action=\"kill\", task_id=\"{task_id}\")` to stop it when no longer needed, or inspect progress via `read`:\n\
+                 - Tail latest logs: `read(path=\"{norm}\", offset=-50, limit=50)`\n\
+                 - Search logs: `read(path=\"{norm}\", keyword=\"<keyword>\", upward=10, downward=20)`]",
+                norm = bg_log_path_display.replace('\\', "/")
             );
-
             let cancelled_note = if startup_observation_cancelled {
                 "\n\n[Note: the turn was cancelled while observing startup. The process was already \
-                 spawned and remains detached; use the PID above to stop it. The startup log/PID \
-                 diagnostics were intentionally skipped to return immediately.]"
+                 spawned and remains detached; use the PID or task_id above to stop it.]"
             } else {
                 ""
             };
-            return annotate(ok(format!(
-                "Background process started.\nCommand: `{effective_command}`\n{pid_info}{port_info}{log_info}{unverified_note}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}{cancelled_note}{guidance_note}"
-            )));
+            let mut result = ok(format!(
+                "Background process started.\nTask ID: {task_id}\nCommand: `{effective_command}`\n{pid_info}{port_info}{log_info}{unverified_note}\n\nInitial output (settled for {settle_secs}s):\n{initial_output}{cancelled_note}{guidance_note}"
+            ));
+            result.background_meta = Some(ToolBackgroundMeta {
+                kind: TaskKind::DetachedService,
+                task_id,
+            });
+            return annotate(result);
         }
 
-        // Foreground only: a stdout redirect sends nothing down the pipe, so the live
-        // pane sits silent for the whole run. Say so once (with the file to inspect)
-        // and keep the elapsed heartbeat below ticking; otherwise a working command is
-        // indistinguishable from a wedged one — it just reads `运行中` with no output.
         let redirect_target = output_redirect_target(&effective_command);
         if let Some(target) = redirect_target.as_ref() {
             progress.emit(format!(
@@ -864,36 +808,21 @@ impl Tool for BashTool {
 
         enum Drive {
             Result(ToolResult),
-            Yield,
+            PromoteToBackground,
         }
+
+        let promote_secs = effective_promote_secs();
+        let promote_deadline = started + Duration::from_secs(promote_secs);
+        let promote_enabled = !runtime.is_child_isolated() && max_timeout > promote_secs;
 
         let hard_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(hard_deadline));
         tokio::pin!(hard_sleep);
+        let promote_sleep =
+            tokio::time::sleep_until(tokio::time::Instant::from_std(promote_deadline));
+        tokio::pin!(promote_sleep);
 
         let driven: Drive = loop {
-            let promoted_now = live.promoted.load(Ordering::SeqCst);
-            let second_now = live.second_level.load(Ordering::SeqCst);
-            let idle_window = if !started_short {
-                None
-            } else if (promoted_now || second_now) && second_levell_secs > 0 {
-                Some(Duration::from_secs(second_levell_secs))
-            } else if promoted_now || second_now {
-                None
-            } else {
-                idle
-            };
-            let idle_enabled = idle_window.is_some();
-            let until_idle = if let Some(win) = idle_window {
-                let elapsed = last_byte
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .elapsed();
-                win.saturating_sub(elapsed)
-            } else {
-                Duration::from_secs(86400)
-            };
             let until_heartbeat = heartbeat_due.saturating_duration_since(Instant::now());
-
             let elapsed_since_last_byte = last_byte
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -907,12 +836,29 @@ impl Tool for BashTool {
             tokio::select! {
                 biased;
                 _ = ctx.cancel.cancelled() => {
+                    live.user_stopped.store(true, Ordering::SeqCst);
+                    live.mark_draining_exit();
                     #[cfg(windows)]
                     crate::process_utils::kill_windows_tree(&job_guard, child_pid);
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = child_pid {
                         unsafe { killpg(pgid as i32, SIGKILL) };
                     }
+                    let mut pipe_ctx = PipeDrainCtx {
+                        stdout: &mut stdout,
+                        stderr: &mut stderr,
+                        stdout_done: &mut stdout_done,
+                        stderr_done: &mut stderr_done,
+                        stdout_decode: &mut stdout_decode,
+                        stderr_decode: &mut stderr_decode,
+                        stdout_cap: Some(&stdout_cap),
+                        stderr_cap: Some(&stderr_cap),
+                        live: &live,
+                        bg_writer: None,
+                        progress: Some(&progress),
+                        live_sent: Some(&live_sent),
+                    };
+                    drain_pipes(&mut pipe_ctx).await;
                     runtime.unregister_live_bash(child_pid_val);
                     let (out, errb) = snapshot();
                     break Drive::Result(with_exit_status(
@@ -921,28 +867,62 @@ impl Tool for BashTool {
                     ));
                 }
                 _ = live.kill.cancelled() => {
+                    live.user_stopped.store(true, Ordering::SeqCst);
+                    live.mark_draining_exit();
                     #[cfg(windows)]
                     crate::process_utils::kill_windows_tree(&job_guard, child_pid);
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = child_pid {
                         unsafe { killpg(pgid as i32, SIGKILL) };
                     }
+                    let mut pipe_ctx = PipeDrainCtx {
+                        stdout: &mut stdout,
+                        stderr: &mut stderr,
+                        stdout_done: &mut stdout_done,
+                        stderr_done: &mut stderr_done,
+                        stdout_decode: &mut stdout_decode,
+                        stderr_decode: &mut stderr_decode,
+                        stdout_cap: Some(&stdout_cap),
+                        stderr_cap: Some(&stderr_cap),
+                        live: &live,
+                        bg_writer: None,
+                        progress: Some(&progress),
+                        live_sent: Some(&live_sent),
+                    };
+                    drain_pipes(&mut pipe_ctx).await;
                     runtime.unregister_live_bash(child_pid_val);
-                    progress.emit(format!("{KILLED_BY_TOOL_MARK}\n"));
+                    progress.emit("[task was terminated]\n".to_string());
                     let (out, errb) = snapshot();
                     break Drive::Result(with_exit_status(
-                        err(with_note(&out, &errb, KILLED_BY_TOOL_MARK)),
+                        err(with_note(&out, &errb, "bash: task was terminated.")),
                         killed_exit_status(),
                     ));
                 }
-                // 控制面优先于数据面：硬超时必须排在 stdout/stderr 读取之前，防止高频刷屏命令在 biased select 下永久饿死 max_timeout_secs
+                // 控制面优先于数据面：硬超时必须排在 stdout/stderr 读取之前
                 _ = &mut hard_sleep => {
+                    live.timed_out.store(true, Ordering::SeqCst);
+                    live.mark_draining_exit();
                     #[cfg(windows)]
                     crate::process_utils::kill_windows_tree(&job_guard, child_pid);
                     #[cfg(not(target_os = "windows"))]
                     if let Some(pgid) = child_pid {
                         unsafe { killpg(pgid as i32, SIGKILL) };
                     }
+                    let mut pipe_ctx = PipeDrainCtx {
+                        stdout: &mut stdout,
+                        stderr: &mut stderr,
+                        stdout_done: &mut stdout_done,
+                        stderr_done: &mut stderr_done,
+                        stdout_decode: &mut stdout_decode,
+                        stderr_decode: &mut stderr_decode,
+                        stdout_cap: Some(&stdout_cap),
+                        stderr_cap: Some(&stderr_cap),
+                        live: &live,
+                        bg_writer: None,
+                        progress: Some(&progress),
+                        live_sent: Some(&live_sent),
+                    };
+                    drain_pipes(&mut pipe_ctx).await;
                     runtime.unregister_live_bash(child_pid_val);
                     let (out, errb) = snapshot();
                     break Drive::Result(with_exit_status(
@@ -955,6 +935,42 @@ impl Tool for BashTool {
                         )),
                         killed_exit_status(),
                     ));
+                }
+                status = child.wait() => {
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        child.terminated = true;
+                    }
+                    live.mark_draining_exit();
+                    let mut pipe_ctx = PipeDrainCtx {
+                        stdout: &mut stdout,
+                        stderr: &mut stderr,
+                        stdout_done: &mut stdout_done,
+                        stderr_done: &mut stderr_done,
+                        stdout_decode: &mut stdout_decode,
+                        stderr_decode: &mut stderr_decode,
+                        stdout_cap: Some(&stdout_cap),
+                        stderr_cap: Some(&stderr_cap),
+                        live: &live,
+                        bg_writer: None,
+                        progress: Some(&progress),
+                        live_sent: Some(&live_sent),
+                    };
+                    drain_pipes(&mut pipe_ctx).await;
+                    runtime.unregister_live_bash(child_pid_val);
+                    break Drive::Result(match status {
+                        Ok(st) => {
+                            let (out, errb) = snapshot();
+                            with_exit_status(
+                                ok(format_streams(&out, &errb, Some((st.success(), st.code())), false)),
+                                tool_exit_status(&st),
+                            )
+                        }
+                        Err(e) => err(format!("bash: error running command: {e}")),
+                    });
+                }
+                _ = &mut promote_sleep, if promote_enabled => {
+                    break Drive::PromoteToBackground;
                 }
                 n = stdout.read(&mut out_buf), if !stdout_done => {
                     match n {
@@ -969,6 +985,9 @@ impl Tool for BashTool {
                             );
                             if let Some(chunk) = decode_stream_chunk(&mut stdout_decode, &out_buf[..n], false) {
                                 emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
+                                for line in chunk.lines() {
+                                    live.push_log_line(line);
+                                }
                             }
                             tokio::task::yield_now().await;
                         }
@@ -988,28 +1007,30 @@ impl Tool for BashTool {
                             );
                             if let Some(chunk) = decode_stream_chunk(&mut stderr_decode, &err_buf[..n], false) {
                                 emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
+                                for line in chunk.lines() {
+                                    live.push_log_line(line);
+                                }
                             }
                             tokio::task::yield_now().await;
                         }
                         Err(_) => stderr_done = true,
                     }
                 }
-                _ = tokio::time::sleep(fast_interactive_sleep), if has_output() && !live.promoted.load(Ordering::SeqCst) => {
-                    let elapsed = last_byte.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+                _ = tokio::time::sleep(fast_interactive_sleep), if has_output() => {
                     let (out, errb) = snapshot();
-                    let fp = detect_interactive_prompt_or_tui(&out, &errb);
-                    if let Some(fp) = fp {
+                    if let Some(fp) = detect_interactive_prompt_or_tui(&out, &errb) {
                         let should_terminate = match fp {
                             InteractiveFingerprint::FullScreenTui => true,
                             InteractiveFingerprint::TrailingPrompt(_) => {
                                 #[cfg(windows)]
-                                let busy = tree_is_busy(child_pid, &job_guard).await;
+                                let vitals = sample_process_vitals(child_pid, &job_guard).await;
                                 #[cfg(not(windows))]
-                                let busy = tree_is_busy(child_pid).await;
-                                busy == BusyKind::No
+                                let vitals = sample_process_vitals(child_pid).await;
+                                vitals.is_some_and(|v| v.cpu_busy == Some(false))
                             }
                         };
                         if should_terminate {
+                            live.mark_draining_exit();
                             let kind_str = match fp {
                                 InteractiveFingerprint::FullScreenTui => "interactive full-screen TUI (alternate screen buffer)",
                                 InteractiveFingerprint::TrailingPrompt(desc) => desc,
@@ -1034,96 +1055,8 @@ impl Tool for BashTool {
                                 killed_exit_status(),
                             ));
                         }
-                    } else if elapsed >= Duration::from_secs(15) && !is_network_or_download_workload(&effective_command) {
-                        // 陌生脚本 / 阻塞式命令自适应收网：
-                        // 排除网络下载类任务（apt/npm/curl等），屏幕已静默超过 15 秒，且整棵子进程树 CPU 已经彻底归零（处于内核输入等待态）
-                        #[cfg(windows)]
-                        let busy = tree_is_busy(child_pid, &job_guard).await;
-                        #[cfg(not(windows))]
-                        let busy = tree_is_busy(child_pid).await;
-                        if busy == BusyKind::No {
-                            #[cfg(windows)]
-                            crate::process_utils::kill_windows_tree(&job_guard, child_pid);
-                            #[cfg(not(target_os = "windows"))]
-                            if let Some(pgid) = child_pid {
-                                unsafe { killpg(pgid as i32, SIGKILL) };
-                            }
-                            runtime.unregister_live_bash(child_pid_val);
-                            let (out, errb) = snapshot();
-                            let notice = "\n[Process finished emitting output and became idle waiting for stdin. Harvested available output.]";
-                            let mut full_out = out;
-                            full_out.extend_from_slice(notice.as_bytes());
-                            break Drive::Result(with_exit_status(
-                                ok(format_streams(&full_out, &errb, Some((true, Some(0))), false)),
-                                killed_exit_status(),
-                            ));
-                        }
                     }
                 }
-                status = child.wait() => {
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        child.terminated = true;
-                    }
-                    runtime.unregister_live_bash(child_pid_val);
-                    // 借鉴 Codex 工业级防线：为管道排空设置 2 秒硬超时（IO_DRAIN_TIMEOUT）。
-                    // 若子进程派生的孙子进程继承了 stdout/stderr 句柄，管道不会关闭导致 read() 无限期死等挂死整个 Agent！
-                    let drain_pipes = async {
-                        while !stdout_done {
-                            match stdout.read(&mut out_buf).await {
-                                Ok(0) | Err(_) => stdout_done = true,
-                                Ok(n) => {
-                                    extend_capped(
-                                        &mut *stdout_cap.lock().unwrap_or_else(|e| e.into_inner()),
-                                        &out_buf[..n],
-                                        MAX_STREAM_CAPTURE_BYTES,
-                                    );
-                                    if let Some(chunk) = decode_stream_chunk(&mut stdout_decode, &out_buf[..n], false) {
-                                        emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(chunk) = decode_stream_chunk(&mut stdout_decode, &[], true) {
-                            emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
-                        }
-                        while !stderr_done {
-                            match stderr.read(&mut err_buf).await {
-                                Ok(0) | Err(_) => stderr_done = true,
-                                Ok(n) => {
-                                    extend_capped(
-                                        &mut *stderr_cap.lock().unwrap_or_else(|e| e.into_inner()),
-                                        &err_buf[..n],
-                                        MAX_STREAM_CAPTURE_BYTES,
-                                    );
-                                    if let Some(chunk) = decode_stream_chunk(&mut stderr_decode, &err_buf[..n], false) {
-                                        emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(chunk) = decode_stream_chunk(&mut stderr_decode, &[], true) {
-                            emit_live_chunk(&progress, live_sent.as_ref(), &chunk);
-                        }
-                    };
-                    let _ = tokio::time::timeout(Duration::from_secs(2), drain_pipes).await;
-                    break Drive::Result(match status {
-                        Ok(st) => {
-                            let (out, errb) = snapshot();
-                            with_exit_status(
-                                ok(format_streams(&out, &errb, Some((st.success(), st.code())), false)),
-                                tool_exit_status(&st),
-                            )
-                        }
-                        Err(e) => err(format!("bash: error running command: {e}")),
-                    });
-                }
-                // Silent-run liveness tick. Long jobs (npm/cargo/…) skip idle
-                // rechecks entirely, and a redirected command never writes to the
-                // pipe, so without this the pane has no evidence of life while the
-                // command runs (up to max_timeout_secs). Any output pushes the
-                // deadline out again. Placed AFTER child.wait so a finishing
-                // process always wins.
                 _ = tokio::time::sleep(until_heartbeat) => {
                     let secs = started.elapsed().as_secs();
                     let silent_for = last_byte
@@ -1141,195 +1074,480 @@ impl Tool for BashTool {
                     ));
                     heartbeat_due = Instant::now() + heartbeat_interval;
                 }
-                _ = tokio::time::sleep(until_idle), if idle_enabled => {
-                    #[cfg(windows)]
-                    let busy = tree_is_busy(child_pid, &job_guard).await;
-                    #[cfg(not(windows))]
-                    let busy = tree_is_busy(child_pid).await;
-                    let resident = looks_like_resident_service(&effective_command);
-                    match classify_idle(has_output(), busy, resident) {
-                        IdleAction::AutoPromote => {
-                            live.promoted.store(true, Ordering::SeqCst);
-                            let kw = suggested_long_keyword(&effective_command);
-                            if !is_generic_long_keyword(&kw) {
-                                runtime.add_live_long_keyword(&kw);
-                            }
-                            *last_byte.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                            progress.emit(format!("{PROMOTED_MARK} keyword={kw} (cpu busy)\n"));
-                        }
-                        IdleAction::KillStuck => {
-                            let (out, errb) = snapshot();
-                            if let Some(fp) = detect_interactive_prompt_or_tui(&out, &errb) {
-                                let kind_str = match fp {
-                                    InteractiveFingerprint::FullScreenTui => "interactive full-screen TUI (alternate screen buffer)",
-                                    InteractiveFingerprint::TrailingPrompt(desc) => desc,
-                                };
-                                #[cfg(windows)]
-                                crate::process_utils::kill_windows_tree(&job_guard, child_pid);
-                                #[cfg(not(target_os = "windows"))]
-                                if let Some(pgid) = child_pid {
-                                    unsafe { killpg(pgid as i32, SIGKILL) };
-                                }
-                                runtime.unregister_live_bash(child_pid_val);
-                                break Drive::Result(with_exit_status(
-                                    err(with_note(
-                                        &out,
-                                        &errb,
-                                        &format!(
-                                            "bash: process stalled waiting for interactive input ({kind_str}). \
-                                             Resident interactive sessions are not supported."
-                                        ),
-                                    )),
-                                    killed_exit_status(),
-                                ));
-                            }
-                            // Silent wait: `silent_kill_secs` is a recheck interval.
-                            // No pager/REPL/TUI fingerprint → keep running until the
-                            // process exits or `max_timeout_secs`.
-                            *last_byte.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                        }
-                        IdleAction::KillResident => {
-                            #[cfg(windows)]
-                            crate::process_utils::kill_windows_tree(&job_guard, child_pid);
-                            #[cfg(not(target_os = "windows"))]
-                            if let Some(pgid) = child_pid {
-                                unsafe { killpg(pgid as i32, SIGKILL) };
-                            }
-                            runtime.unregister_live_bash(child_pid_val);
-                            let (out, errb) = snapshot();
-                            break Drive::Result(with_exit_status(
-                                err(with_note(
-                                    &out,
-                                    &errb,
-                                    "bash: this looks like a resident service (web server / proxy / compose without -d). \
-                                     Do not run it in the foreground and do not long_bash_keyword_actions. \
-                                     Start it in the background (`run_command` with `background=true`) or detached (`nohup … &`, `systemctl start`, `docker run -d`) \
-                                     then probe with ss/curl/systemctl is-active.",
-                                )),
-                                killed_exit_status(),
-                            ));
-                        }
-                        IdleAction::AwaitDecision => {
-                            break Drive::Yield;
-                        }
-                    }
-                }
             }
         };
 
         match driven {
             Drive::Result(r) => annotate(r),
-            Drive::Yield => {
-                let suggested = suggested_long_keyword(&effective_command);
-                let prompt = decision_prompt(idle_note_secs, second_levell_secs, &suggested);
-                progress.emit(format!("{prompt}\n"));
-                let (out, errb) = snapshot();
-                let body = with_note(&out, &errb, &prompt);
-                let progress_bg = progress.clone();
-                let live_sent_bg = live_sent.clone();
-                let stdout_cap_bg = stdout_cap.clone();
-                let stderr_cap_bg = stderr_cap.clone();
-                let last_byte_bg = last_byte.clone();
-                let live_bg = live.clone();
-                let pid_bg = child_pid_val;
-                let runtime_bg = Arc::clone(&runtime);
-                #[cfg(windows)]
-                let job_guard_bg = job_guard;
-                let child_pid_bg = child_pid;
-                tokio::spawn(async move {
-                    let mut stdout_done = stdout_done;
-                    let mut stderr_done = stderr_done;
-                    let mut stdout_decode = stdout_decode;
-                    let mut stderr_decode = stderr_decode;
-                    let mut out_buf = vec![0u8; 65536];
-                    let mut err_buf = vec![0u8; 65536];
-                    let hard_sleep =
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(hard_deadline));
-                    tokio::pin!(hard_sleep);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = live_bg.kill.cancelled() => {
-                                #[cfg(windows)]
-                                crate::process_utils::kill_windows_tree(&job_guard_bg, child_pid_bg);
-                                #[cfg(not(target_os = "windows"))]
-                                if let Some(pgid) = child_pid_bg {
-                                    unsafe { killpg(pgid as i32, SIGKILL) };
-                                }
-                                progress_bg.emit(format!("{KILLED_BY_TOOL_MARK}\n"));
-                                runtime_bg.unregister_live_bash(pid_bg);
-                                return;
-                            }
-                            // 后台跟踪循环同样必须优先响应硬超时，避免 yield 后刷屏任务永久占满资源
-                            _ = &mut hard_sleep => {
-                                #[cfg(windows)]
-                                crate::process_utils::kill_windows_tree(&job_guard_bg, child_pid_bg);
-                                #[cfg(not(target_os = "windows"))]
-                                if let Some(pgid) = child_pid_bg {
-                                    unsafe { killpg(pgid as i32, SIGKILL) };
-                                }
-                                progress_bg.emit(format!(
-                                    "bash: reached configured max_timeout_secs ({max_timeout}s); the process was stopped.\n"
-                                ));
-                                runtime_bg.unregister_live_bash(pid_bg);
-                                return;
-                            }
-                            n = stdout.read(&mut out_buf), if !stdout_done => {
-                                match n {
-                                    Ok(0) => stdout_done = true,
-                                    Ok(n) => {
-                                        *last_byte_bg.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                                        extend_capped(
-                                            &mut *stdout_cap_bg.lock().unwrap_or_else(|e| e.into_inner()),
-                                            &out_buf[..n],
-                                            MAX_STREAM_CAPTURE_BYTES,
-                                        );
-                                        if let Some(chunk) = decode_stream_chunk(&mut stdout_decode, &out_buf[..n], false) {
-                                            emit_live_chunk(&progress_bg, live_sent_bg.as_ref(), &chunk);
-                                        }
-                                        tokio::task::yield_now().await;
-                                    }
-                                    Err(_) => stdout_done = true,
-                                }
-                            }
-                            n = stderr.read(&mut err_buf), if !stderr_done => {
-                                match n {
-                                    Ok(0) => stderr_done = true,
-                                    Ok(n) => {
-                                        *last_byte_bg.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-                                        extend_capped(
-                                            &mut *stderr_cap_bg.lock().unwrap_or_else(|e| e.into_inner()),
-                                            &err_buf[..n],
-                                            MAX_STREAM_CAPTURE_BYTES,
-                                        );
-                                        if let Some(chunk) = decode_stream_chunk(&mut stderr_decode, &err_buf[..n], false) {
-                                            emit_live_chunk(&progress_bg, live_sent_bg.as_ref(), &chunk);
-                                        }
-                                        tokio::task::yield_now().await;
-                                    }
-                                    Err(_) => stderr_done = true,
-                                }
-                            }
-                            status = child.wait() => {
-                                #[cfg(not(target_os = "windows"))]
-                                {
-                                    // Flag the pgroup as reaped so `Drop` skips its final
-                                    // SIGKILL. Routed through a method because rustc cannot
-                                    // observe the `Drop` read across the detached `async move`.
-                                    child.mark_terminated();
-                                }
-                                let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
-                                progress_bg.emit(format!("[exit code {code}]\n"));
-                                runtime_bg.unregister_live_bash(pid_bg);
-                                return;
-                            }
-                        }
-                    }
+            Drive::PromoteToBackground => {
+                let (init_out, init_err) = snapshot();
+                let captured = format_streams(&init_out, &init_err, None, false);
+                let pid_num = child_pid.unwrap_or(0);
+                let bg_writer = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    BackgroundLogWriter::create(&session_id, pid_num, &captured),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                let bg_log_path_display = bg_writer
+                    .as_ref()
+                    .map(|w| w.path_display())
+                    .unwrap_or_else(|| format!("jeikcode-back-{session_id}-{pid_num}.log"));
+                live.promote_to_background(TaskKind::PromotedForeground, &bg_log_path_display);
+
+                let workloads = collect_workloads(child_pid, false).await;
+                let pid_info = match child_pid {
+                    Some(pid) => render_background_pid_block(pid, &workloads),
+                    None => "PID: unknown".to_string(),
+                };
+                let resident_hint = looks_like_resident_service(&effective_command);
+                let ctx_window = self.current_context_window();
+                let body = build_promoted_tool_output(
+                    &effective_command,
+                    &task_id,
+                    &pid_info,
+                    &bg_log_path_display,
+                    max_timeout,
+                    &captured,
+                    resident_hint,
+                    ctx_window,
+                );
+
+                spawn_background_monitor(BackgroundMonitorArgs {
+                    live: Arc::clone(&live),
+                    runtime: Arc::clone(&runtime),
+                    child,
+                    #[cfg(windows)]
+                    job_guard,
+                    child_pid,
+                    stdout,
+                    stderr,
+                    stdout_done,
+                    stderr_done,
+                    stdout_decode,
+                    stderr_decode,
+                    bg_writer,
+                    hard_deadline: Some(hard_deadline),
                 });
-                annotate(ok(body))
+
+                let mut result = ok(body);
+                result.background_meta = Some(ToolBackgroundMeta {
+                    kind: TaskKind::PromotedForeground,
+                    task_id,
+                });
+                annotate(result)
             }
         }
     }
+}
+
+/// 共享管道排空上下文（2 秒硬超时防止孙子进程继承 fd 导致挂死），统一服务于前台退、常驻后台与 20s 升后台。
+struct PipeDrainCtx<'a> {
+    stdout: &'a mut tokio::process::ChildStdout,
+    stderr: &'a mut tokio::process::ChildStderr,
+    stdout_done: &'a mut bool,
+    stderr_done: &'a mut bool,
+    stdout_decode: &'a mut Vec<u8>,
+    stderr_decode: &'a mut Vec<u8>,
+    stdout_cap: Option<&'a Mutex<Vec<u8>>>,
+    stderr_cap: Option<&'a Mutex<Vec<u8>>>,
+    live: &'a LiveBash,
+    bg_writer: Option<&'a mut BackgroundLogWriter>,
+    progress: Option<&'a ProgressSink>,
+    live_sent: Option<&'a AtomicUsize>,
+}
+
+async fn drain_pipes(ctx: &mut PipeDrainCtx<'_>) {
+    let mut out_buf = vec![0u8; 16384];
+    let mut err_buf = vec![0u8; 16384];
+    let mut bg_writer = ctx.bg_writer.take();
+
+    let drain_fut = async {
+        while !*ctx.stdout_done {
+            match ctx.stdout.read(&mut out_buf).await {
+                Ok(0) | Err(_) => *ctx.stdout_done = true,
+                Ok(n) => {
+                    if let Some(cap) = ctx.stdout_cap {
+                        extend_capped(
+                            &mut *cap.lock().unwrap_or_else(|e| e.into_inner()),
+                            &out_buf[..n],
+                            MAX_STREAM_CAPTURE_BYTES,
+                        );
+                    }
+                    if let Some(chunk) =
+                        decode_stream_chunk(ctx.stdout_decode, &out_buf[..n], false)
+                    {
+                        if let Some(ref mut writer) = bg_writer {
+                            let _ = writer.append(&chunk).await;
+                        }
+                        for line in chunk.lines() {
+                            ctx.live.push_log_line(line);
+                        }
+                        if let (Some(p), Some(sent)) = (ctx.progress, ctx.live_sent) {
+                            emit_live_chunk(p, sent, &chunk);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(chunk) = decode_stream_chunk(ctx.stdout_decode, &[], true) {
+            if let Some(ref mut writer) = bg_writer {
+                let _ = writer.append(&chunk).await;
+            }
+            for line in chunk.lines() {
+                ctx.live.push_log_line(line);
+            }
+            if let (Some(p), Some(sent)) = (ctx.progress, ctx.live_sent) {
+                emit_live_chunk(p, sent, &chunk);
+            }
+        }
+
+        while !*ctx.stderr_done {
+            match ctx.stderr.read(&mut err_buf).await {
+                Ok(0) | Err(_) => *ctx.stderr_done = true,
+                Ok(n) => {
+                    if let Some(cap) = ctx.stderr_cap {
+                        extend_capped(
+                            &mut *cap.lock().unwrap_or_else(|e| e.into_inner()),
+                            &err_buf[..n],
+                            MAX_STREAM_CAPTURE_BYTES,
+                        );
+                    }
+                    if let Some(chunk) =
+                        decode_stream_chunk(ctx.stderr_decode, &err_buf[..n], false)
+                    {
+                        if let Some(ref mut writer) = bg_writer {
+                            let _ = writer.append(&chunk).await;
+                        }
+                        for line in chunk.lines() {
+                            ctx.live.push_log_line(line);
+                        }
+                        if let (Some(p), Some(sent)) = (ctx.progress, ctx.live_sent) {
+                            emit_live_chunk(p, sent, &chunk);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(chunk) = decode_stream_chunk(ctx.stderr_decode, &[], true) {
+            if let Some(ref mut writer) = bg_writer {
+                let _ = writer.append(&chunk).await;
+            }
+            for line in chunk.lines() {
+                ctx.live.push_log_line(line);
+            }
+            if let (Some(p), Some(sent)) = (ctx.progress, ctx.live_sent) {
+                emit_live_chunk(p, sent, &chunk);
+            }
+        }
+    };
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), drain_fut).await;
+    if let Some(writer) = bg_writer {
+        let _ = writer.flush().await;
+    }
+}
+
+async fn collect_workloads(
+    #[allow(unused_variables)] child_pid: Option<u32>,
+    #[allow(unused_variables)] skip: bool,
+) -> Vec<(u32, Option<u32>, String)> {
+    #[cfg(target_os = "windows")]
+    if skip {
+        Vec::new()
+    } else {
+        let rows = match child_pid {
+            Some(pid) => windows_descendant_rows(pid),
+            None => Vec::new(),
+        };
+        let leaves = workload_leaves(&rows);
+        let winpids: Vec<u32> = leaves.iter().map(|(pid, _)| *pid).collect();
+        let mut msys = tokio::time::timeout(Duration::from_secs(1), msys_pids_for(&winpids))
+            .await
+            .ok()
+            .unwrap_or_default();
+        leaves
+            .into_iter()
+            .map(|(pid, name)| (pid, msys.remove(&pid), name))
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+fn format_termination_stamp(
+    reason: &TaskExitReason,
+    elapsed_secs: u64,
+    total_lines: u64,
+) -> String {
+    match reason {
+        TaskExitReason::InternalUserStop => format!(
+            "[jeikcode] 🛑 Process terminated by user (Terminated by User)\n\
+             [jeikcode] Preserved {total_lines} lines | elapsed={elapsed_secs}s | process tree reclaimed."
+        ),
+        TaskExitReason::HardTimeout => format!(
+            "[jeikcode] ⏰ Process stopped at configured max_timeout_secs hard limit\n\
+             [jeikcode] Preserved {total_lines} lines | elapsed={elapsed_secs}s | process tree reclaimed."
+        ),
+        TaskExitReason::ExternalKillOrSignal { signal, code } => format!(
+            "[jeikcode] ⚡ Process terminated externally (signal={signal:?}, code={code:?})\n\
+             [jeikcode] Preserved {total_lines} lines | elapsed={elapsed_secs}s."
+        ),
+        TaskExitReason::NormalExit { code } => format!(
+            "[jeikcode] ✓ Process exited cleanly (exit code {code})\n\
+             [jeikcode] Preserved {total_lines} lines | elapsed={elapsed_secs}s."
+        ),
+        TaskExitReason::CommandErrorExit { code } => format!(
+            "[jeikcode] ✗ Process exited with error (exit code {code})\n\
+             [jeikcode] Preserved {total_lines} lines | elapsed={elapsed_secs}s."
+        ),
+    }
+}
+
+struct BackgroundMonitorArgs {
+    live: Arc<LiveBash>,
+    runtime: Arc<BashRuntimeState>,
+    #[cfg(windows)]
+    child: tokio::process::Child,
+    #[cfg(not(target_os = "windows"))]
+    child: PgroupChild,
+    #[cfg(windows)]
+    job_guard: Option<crate::process_utils::JobHandle>,
+    child_pid: Option<u32>,
+    stdout: tokio::process::ChildStdout,
+    stderr: tokio::process::ChildStderr,
+    stdout_done: bool,
+    stderr_done: bool,
+    stdout_decode: Vec<u8>,
+    stderr_decode: Vec<u8>,
+    bg_writer: Option<BackgroundLogWriter>,
+    hard_deadline: Option<Instant>,
+}
+
+fn spawn_background_monitor(args: BackgroundMonitorArgs) {
+    tokio::spawn(async move {
+        #[cfg(windows)]
+        let _keep_job = args.job_guard;
+        let mut bg_child = args.child;
+        let mut bg_stdout = args.stdout;
+        let mut bg_stderr = args.stderr;
+        let mut out_buf = vec![0u8; 16384];
+        let mut err_buf = vec![0u8; 16384];
+        let mut out_done = args.stdout_done;
+        let mut err_done = args.stderr_done;
+        let mut out_dec = args.stdout_decode;
+        let mut err_dec = args.stderr_decode;
+        let mut bg_writer = args.bg_writer;
+        let bg_live = args.live;
+        let bg_runtime = args.runtime;
+        let bg_pid = bg_live.pid;
+        let hard_deadline = args.hard_deadline;
+
+        let exit_status = loop {
+            let until_hard = hard_deadline
+                .map(|d| d.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_secs(86_400 * 365));
+            tokio::select! {
+                biased;
+                _ = bg_live.kill.cancelled() => {
+                    #[cfg(windows)]
+                    crate::process_utils::kill_windows_tree(&_keep_job, args.child_pid);
+                    #[cfg(not(target_os = "windows"))]
+                    if let Some(pgid) = args.child_pid {
+                        unsafe { killpg(pgid as i32, SIGKILL) };
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(500), bg_child.wait()).await;
+                    #[cfg(not(target_os = "windows"))]
+                    bg_child.mark_terminated();
+                    break None;
+                }
+                _ = tokio::time::sleep(until_hard), if hard_deadline.is_some() => {
+                    bg_live.timed_out.store(true, Ordering::SeqCst);
+                    #[cfg(windows)]
+                    crate::process_utils::kill_windows_tree(&_keep_job, args.child_pid);
+                    #[cfg(not(target_os = "windows"))]
+                    if let Some(pgid) = args.child_pid {
+                        unsafe { killpg(pgid as i32, SIGKILL) };
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(500), bg_child.wait()).await;
+                    #[cfg(not(target_os = "windows"))]
+                    bg_child.mark_terminated();
+                    break None;
+                }
+                status = bg_child.wait() => {
+                    #[cfg(not(target_os = "windows"))]
+                    bg_child.mark_terminated();
+                    break status.ok();
+                }
+                n = bg_stdout.read(&mut out_buf), if !out_done => {
+                    match n {
+                        Ok(0) => out_done = true,
+                        Ok(n) => {
+                            if let Some(chunk) = decode_stream_chunk(&mut out_dec, &out_buf[..n], false) {
+                                if let Some(ref mut writer) = bg_writer {
+                                    let _ = writer.append(&chunk).await;
+                                }
+                                for line in chunk.lines() {
+                                    bg_live.push_log_line(line);
+                                }
+                            }
+                        }
+                        Err(_) => out_done = true,
+                    }
+                }
+                n = bg_stderr.read(&mut err_buf), if !err_done => {
+                    match n {
+                        Ok(0) => err_done = true,
+                        Ok(n) => {
+                            if let Some(chunk) = decode_stream_chunk(&mut err_dec, &err_buf[..n], false) {
+                                if let Some(ref mut writer) = bg_writer {
+                                    let _ = writer.append(&chunk).await;
+                                }
+                                for line in chunk.lines() {
+                                    bg_live.push_log_line(line);
+                                }
+                            }
+                        }
+                        Err(_) => err_done = true,
+                    }
+                }
+            }
+        };
+
+        bg_live.mark_draining_exit();
+        let mut pipe_ctx = PipeDrainCtx {
+            stdout: &mut bg_stdout,
+            stderr: &mut bg_stderr,
+            stdout_done: &mut out_done,
+            stderr_done: &mut err_done,
+            stdout_decode: &mut out_dec,
+            stderr_decode: &mut err_dec,
+            stdout_cap: None,
+            stderr_cap: None,
+            live: &bg_live,
+            bg_writer: bg_writer.as_mut(),
+            progress: None,
+            live_sent: None,
+        };
+        drain_pipes(&mut pipe_ctx).await;
+
+        let reason = classify_task_exit(
+            exit_status.as_ref(),
+            bg_live.user_stopped.load(Ordering::SeqCst),
+            bg_live.timed_out.load(Ordering::SeqCst),
+        );
+        if let Some(ref mut writer) = bg_writer {
+            let stamp = format_termination_stamp(
+                &reason,
+                bg_live.started_at.elapsed().as_secs(),
+                writer.total_lines_emitted(),
+            );
+            let _ = writer.stamp_termination(&stamp).await;
+        }
+        bg_runtime.unregister_live_bash(bg_pid);
+    });
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, start_bytes: usize) -> usize {
+    if start_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = start_bytes;
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn crop_text_utf8_edges(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes < 160 {
+        return text[..floor_char_boundary(text, max_bytes)].to_string();
+    }
+    let marker_reserve = 96usize;
+    let content_budget = max_bytes.saturating_sub(marker_reserve);
+    let head_budget = content_budget / 3;
+    let tail_budget = content_budget.saturating_sub(head_budget);
+    let head_end = floor_char_boundary(text, head_budget);
+    let tail_start = ceil_char_boundary(text, text.len().saturating_sub(tail_budget));
+    let omitted = tail_start.saturating_sub(head_end);
+    let mut out = format!(
+        "{}\n... [full output written to log, omitted {} bytes] ...\n{}",
+        &text[..head_end],
+        omitted,
+        &text[tail_start..]
+    );
+    if out.len() > max_bytes {
+        let cut = floor_char_boundary(&out, max_bytes);
+        out.truncate(cut);
+    }
+    out
+}
+
+/// 两段式窗口自适应 20s 升后台返回组装：先根据模型上下文计算 `body_budget` 裁压正文，再焊接紧凑英文调度尾巴，保证总字节严格 `< terminal_fold_bytes`。
+pub(crate) fn build_promoted_tool_output(
+    command: &str,
+    task_id: &str,
+    pid_info: &str,
+    log_path: &str,
+    hard_limit_secs: u64,
+    captured_output: &str,
+    resident_hint: bool,
+    context_window: u32,
+) -> String {
+    let budgets = crate::tools::output_artifact::adaptive_tool_output_budgets(context_window);
+    let limit_mins = (hard_limit_secs / 60).max(1);
+    let norm_log = log_path.replace('\\', "/");
+    let resident_line = if resident_hint {
+        "\n- Note: This command resembles a resident service; prefer starting it with `background: true` next time."
+    } else {
+        ""
+    };
+    let tail = format!(
+        "\n--------------------------------------------------------------------------------\n\
+         [Process promoted to background after 20s foreground gate - triage required]\n\
+         Task ID: {task_id}\n\
+         Command: `{command}`\n\
+         {pid_info}\n\
+         Log Path: {norm_log}\n\
+         Hard Limit: {limit_mins} minutes ({hard_limit_secs}s)\n\n\
+         Scheduling:\n\
+         - Promoted foreground task is now monitored in background; the kernel will wake you automatically when it finishes or exits.\n\
+         - Continue other independent work if any, or stop calling tools (or call `task_ctl(action=\"confirm_promote\", task_id=\"{task_id}\")`) to suspend cleanly.{resident_line}\n\n\
+         Quick inspection via `read`:\n\
+         - Tail latest lines: `read(path=\"{norm_log}\", offset=-30, limit=30)`\n\
+         - Search errors: `read(path=\"{norm_log}\", keyword=\"error\", upward=10, downward=20)`\n\n\
+         Triage:\n\
+         - Large builds, full test suites, dependency downloads, and deliberate waits may stay running; if it looks stuck or in an infinite loop, call `task_ctl(action=\"kill\", task_id=\"{task_id}\", reason=\"...\")`.\n\
+         --------------------------------------------------------------------------------"
+    );
+
+    let sanitized =
+        crate::tools::output_sanitizer::streamline_tool_output(captured_output.trim(), false, None);
+    if sanitized.is_empty() {
+        return tail.trim_start_matches('\n').to_string();
+    }
+    let body_budget = budgets
+        .terminal_fold_bytes
+        .saturating_sub(tail.len().saturating_add(1024));
+    let cropped = crop_text_utf8_edges(&sanitized, body_budget);
+    format!("{cropped}{tail}")
 }
 
 /// Whether the `bash` tool will actually route through a POSIX bash (Git Bash / MSYS2)
@@ -1386,22 +1604,16 @@ fn shell_tool_description(
     macro_rules! hang_suffix {
         () => {
             "\n\
-             This shell has no keyboard. Do NOT run pagers, REPLs, follow/watch \
-             (`tail -f`, `journalctl -f`, `watch`, `ping` without `-c`), \
-             `systemctl status` of large units/slices, or anything that waits for a \
-             key or Ctrl+C — they hang the tool even after the useful output is printed. \
-             Use one-shot flags (`--no-pager`, `-n`, `-c`, `--batch`) and \
-             `systemctl is-active`/`show` or `ss`/`lsof` for ports. Never chain a \
-             blocking command with later steps in one call. Short commands recheck \
-             every config `silent_kill_secs`: CPU-busy work is auto-promoted to a batch job; \
-             pager/REPL/TUI fingerprints and foreground resident servers are killed. \
-             A silent CPU-idle process with no interactive fingerprint is a wait and \
-             keeps running until it exits or `max_timeout_secs`. \
-             Resident servers (uvicorn/nginx/npm run dev) should be started with background=true (or started detached). \
-             Compile/test families wait on `max_timeout_secs`. \
-             If stdout/stderr are redirected to a file (`> log 2>&1`), nothing streams \
-             live: prefer letting output stream, or start long jobs with `background=true` \
-             and read the log path."
+             This shell has no keyboard. Do NOT run pagers, REPLs, or follow/watch commands \
+             (`tail -f`, `journalctl -f`, `watch`, `ping` without `-c`) or anything waiting for \
+             a keypress — they block interactively. Use one-shot flags (`--no-pager`, `-n`, `-c`, \
+             `--batch`). Never chain a blocking server with later steps in one call. \
+             Foreground commands automatically promote to managed background monitoring after 20s \
+             (returning a task_id and log_path) up to `max_timeout_secs`; inspect logs with `read` \
+             or stop stuck tasks with `task_ctl`. Resident services (`uvicorn`, `nginx`, `npm run dev`) \
+             should be started with `background=true`. \
+             If stdout/stderr are redirected to a file (`> log 2>&1`), nothing streams live: \
+             prefer letting output stream or inspecting the redirected file with `read`."
         };
     }
     macro_rules! cmd_suffix {
@@ -5109,72 +5321,6 @@ pub(crate) fn detect_interactive_prompt_or_tui(
     None
 }
 
-/// 网络下载 / 包管理命令白名单：这类命令天然伴随网络 IO 等待与长耗时下载，
-/// 严禁触发静默提前收割，防止在网络下载阶段被误判误杀！
-pub(crate) fn is_network_or_download_workload(cmd: &str) -> bool {
-    let lower = cmd.trim().to_ascii_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    if words.is_empty() {
-        return false;
-    }
-    for word in words {
-        let binary = word
-            .rsplit('/')
-            .next()
-            .unwrap_or(word)
-            .rsplit('\\')
-            .next()
-            .unwrap_or(word);
-        let binary = binary.strip_suffix(".exe").unwrap_or(binary);
-        if matches!(
-            binary,
-            "apt"
-                | "apt-get"
-                | "dpkg"
-                | "yum"
-                | "dnf"
-                | "pacman"
-                | "brew"
-                | "apk"
-                | "npm"
-                | "yarn"
-                | "pnpm"
-                | "bun"
-                | "npx"
-                | "pip"
-                | "pip3"
-                | "poetry"
-                | "conda"
-                | "uv"
-                | "cargo"
-                | "rustup"
-                | "docker"
-                | "podman"
-                | "kubectl"
-                | "curl"
-                | "wget"
-                | "git"
-                | "scp"
-                | "rsync"
-                | "sftp"
-                | "gem"
-                | "composer"
-                | "go"
-                | "mvn"
-                | "gradle"
-                | "jeik"
-                | "playwright"
-                | "puppeteer"
-                | "pytest"
-                | "scrapy"
-                | "httpx"
-        ) {
-            return true;
-        }
-    }
-    false
-}
-
 /// The strict read-only command allowlist: the FIRST word of every pipeline
 /// segment must be one of these for the command to be considered parallel-safe.
 /// Deliberately tiny — these commands do not write files, mutate state, or run
@@ -5266,193 +5412,6 @@ pub fn bash_invocations(source: &str) -> Option<Vec<BashInvocation>> {
     Some(invocations)
 }
 
-/// Binaries whose *default* invocation is a compile / link / typecheck / test
-/// run that may print nothing for minutes. Unknown binaries are NOT listed here:
-/// they default to short (idle-kill). See [`looks_like_long_job`].
-const ALWAYS_LONG_BINS: &[&str] = &[
-    "rustc",
-    "rustdoc",
-    "gcc",
-    "g++",
-    "cc",
-    "c++",
-    "clang",
-    "clang++",
-    "cl",
-    "cmake",
-    "ninja",
-    "meson",
-    "make",
-    "gmake",
-    "autoconf",
-    "automake",
-    "mvn",
-    "mvnw",
-    "gradle",
-    "gradlew",
-    "ant",
-    "sbt",
-    "mill",
-    "lein",
-    "bazel",
-    "buck",
-    "buck2",
-    "msbuild",
-    "nuget",
-    "javac",
-    "kotlinc",
-    "scalac",
-    "webpack",
-    "tsc",
-    "esbuild",
-    "rollup",
-    "parcel",
-    "swc",
-    "pytest",
-    "ctest",
-    "xcodebuild",
-    "ansible-playbook",
-    "csc",
-    "vbc",
-    "fsc",
-    "fsharpc",
-    "ghc",
-    "ocamlc",
-    "ocamlopt",
-    "gfortran",
-    "ifort",
-    "swiftc",
-    "nim",
-    "nasm",
-    "yasm",
-    "ld",
-    "as",
-    "libtool",
-    "phpunit",
-    "groovyc",
-    "erlc",
-    "rebar3",
-    "ldc2",
-    "dmd",
-    "gdc",
-    "rake",
-    "cabal",
-    "stack",
-    "dune",
-];
-
-/// Family CLIs that are long only for *some* subcommands (`docker build` vs
-/// `docker ps`). Parse-failure fallback treats these names as long so a broken
-/// parse of `npm install` is not idle-killed mid-download.
-const LONG_JOB_FAMILIES: &[&str] = &[
-    "cargo",
-    "rustup",
-    "npm",
-    "npx",
-    "pnpm",
-    "yarn",
-    "bun",
-    "bunx",
-    "go",
-    "dotnet",
-    "pip",
-    "pip3",
-    "poetry",
-    "uv",
-    "pipenv",
-    "pdm",
-    "conda",
-    "mamba",
-    "composer",
-    "docker",
-    "docker-compose",
-    "podman",
-    "git",
-    "python",
-    "python3",
-    "py",
-    "vite",
-    "zig",
-    "apt",
-    "apt-get",
-    "yum",
-    "dnf",
-    "pacman",
-    "apk",
-    "zypper",
-    "choco",
-    "winget",
-    "scoop",
-    "helm",
-    "terraform",
-    "pulumi",
-    "sudo",
-    "ssh",
-    "scp",
-    "rsync",
-    "bundle",
-    "gem",
-    "mix",
-    "swift",
-    "flutter",
-    "dart",
-    "nimble",
-    "cabal",
-    "stack",
-    "dune",
-];
-
-/// Probe / inspect / one-shot CLIs. Public, always-emitting commands that do
-/// not enter a silent long phase. Unknown binaries still default to short;
-/// this list is the documented short set and the keyword-suggestion skip list.
-const SHORT_PROBE_BINS: &[&str] = &[
-    "ls",
-    "ps",
-    "ss",
-    "lsof",
-    "pgrep",
-    "pidof",
-    "which",
-    "where",
-    "whereis",
-    "type",
-    "id",
-    "whoami",
-    "uname",
-    "hostname",
-    "date",
-    "echo",
-    "true",
-    "false",
-    "cat",
-    "head",
-    "tail",
-    "wc",
-    "stat",
-    "file",
-    "df",
-    "du",
-    "free",
-    "uptime",
-    "env",
-    "printenv",
-    "systemctl",
-    "journalctl",
-    "service",
-    "sc",
-    "tasklist",
-    "netstat",
-    "ip",
-    "ifconfig",
-    "curl",
-    "wget",
-    "dig",
-    "nslookup",
-    "ping",
-    "kubectl",
-    "git",
-];
-
 fn command_basename(name: &str) -> String {
     let t = name.trim_matches(|c| c == '"' || c == '\'');
     let t = t.rsplit(['/', '\\']).next().unwrap_or(t);
@@ -5534,327 +5493,6 @@ fn is_dev_server_script(name: &str) -> bool {
     ) || name.starts_with("dev:")
         || name.ends_with(":dev")
         || name.contains("watch")
-}
-
-fn git_is_long(args: &[String]) -> bool {
-    args.iter().any(|a| {
-        matches!(
-            arg_word(a),
-            "clone" | "fetch" | "pull" | "push" | "submodule"
-        )
-    })
-}
-
-fn cargo_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    let Some(cmd) = words.first().copied() else {
-        return false;
-    };
-    matches!(
-        cmd,
-        "build"
-            | "test"
-            | "check"
-            | "clippy"
-            | "bench"
-            | "install"
-            | "update"
-            | "publish"
-            | "doc"
-            | "rustc"
-            | "nextest"
-            | "package"
-            | "pkg"
-            | "fmt"
-    )
-}
-
-fn go_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    match words.first().copied() {
-        Some("build" | "test" | "install" | "get" | "generate") => true,
-        Some("mod") => words
-            .get(1)
-            .is_some_and(|s| matches!(*s, "download" | "tidy" | "vendor" | "verify")),
-        _ => false,
-    }
-}
-
-fn npm_family_is_long(bin: &str, args: &[String]) -> bool {
-    if args
-        .iter()
-        .any(|a| matches!(arg_word(a), "-v" | "-V" | "--version" | "-h" | "--help"))
-        && non_flag_words(args).is_empty()
-    {
-        return false;
-    }
-    let words = non_flag_words(args);
-    if words.is_empty() {
-        // bare `yarn` / `pnpm` / `bun` ⇒ install; bare `npm` prints help.
-        return matches!(bin, "yarn" | "pnpm" | "bun");
-    }
-    if let Some(i) = words
-        .iter()
-        .position(|w| matches!(*w, "run" | "run-script"))
-    {
-        return !is_dev_server_script(words.get(i + 1).copied().unwrap_or(""));
-    }
-    let cmd = words[0];
-    if is_dev_server_script(cmd) || cmd == "start" {
-        return false;
-    }
-    matches!(
-        cmd,
-        "install"
-            | "i"
-            | "ci"
-            | "add"
-            | "update"
-            | "upgrade"
-            | "uninstall"
-            | "remove"
-            | "rebuild"
-            | "pack"
-            | "publish"
-            | "test"
-            | "t"
-            | "build"
-            | "compile"
-    )
-}
-
-fn npx_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    let Some(pkg) = words.first().copied() else {
-        return false;
-    };
-    pkg.starts_with("create-") || matches!(pkg, "create-react-app" | "degit")
-}
-
-fn python_is_long(args: &[String]) -> bool {
-    args.windows(2).any(|w| {
-        arg_word(&w[0]) == "-m"
-            && matches!(arg_word(&w[1]), "pytest" | "pip" | "unittest" | "build")
-    })
-}
-
-fn pip_family_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    matches!(
-        words.first().copied(),
-        Some("install" | "download" | "wheel" | "sync" | "add" | "update" | "lock" | "remove")
-    )
-}
-
-fn docker_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    let cmd = if words.first().copied() == Some("compose") {
-        words.get(1).copied()
-    } else {
-        words.first().copied()
-    };
-    matches!(
-        cmd,
-        Some("build" | "pull" | "push" | "load" | "save" | "import")
-    )
-}
-
-fn docker_compose_bin_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    matches!(words.first().copied(), Some("build" | "pull" | "push"))
-}
-
-fn dotnet_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    matches!(
-        words.first().copied(),
-        Some("build" | "test" | "restore" | "publish" | "pack" | "nuget")
-    )
-}
-
-fn pkg_mgr_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    matches!(
-        words.first().copied(),
-        Some(
-            "install"
-                | "upgrade"
-                | "dist-upgrade"
-                | "full-upgrade"
-                | "build-dep"
-                | "update"
-                | "sync"
-                | "remove"
-                | "autoremove"
-        )
-    )
-}
-
-fn helm_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    matches!(
-        words.first().copied(),
-        Some("install" | "upgrade" | "dependency" | "pull" | "push")
-    )
-}
-
-fn terraform_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    matches!(
-        words.first().copied(),
-        Some("init" | "plan" | "apply" | "destroy" | "import" | "providers")
-    )
-}
-
-fn zig_is_long(args: &[String]) -> bool {
-    let words = non_flag_words(args);
-    matches!(words.first().copied(), Some("build" | "test" | "install"))
-}
-
-fn vite_is_long(args: &[String]) -> bool {
-    non_flag_words(args).first().copied() == Some("build")
-}
-
-fn pulumi_is_long(args: &[String]) -> bool {
-    matches!(
-        non_flag_words(args).first().copied(),
-        Some("up" | "destroy" | "preview" | "update")
-    )
-}
-
-/// Strip `sudo` flags (`-n`, `-A`, `-u user`, …) and classify the inner command.
-/// Bare `sudo` (no command) stays long so a password prompt is not idle-killed.
-fn peel_sudo_command(args: &[String]) -> Option<BashInvocation> {
-    const TAKING: &[&str] = &[
-        "-u", "-g", "-C", "-D", "-h", "--user", "--group", "--chdir", "--host", "--prompt",
-    ];
-    let mut i = 0;
-    while i < args.len() {
-        let a = arg_word(&args[i]);
-        if a == "--" {
-            i += 1;
-            break;
-        }
-        if a.starts_with('-') {
-            let takes_value = TAKING.iter().any(|t| a == *t)
-                || TAKING
-                    .iter()
-                    .any(|t| a.starts_with(t) && a.len() > t.len() && !a.contains('='));
-            i += 1;
-            if takes_value && !a.contains('=') && i < args.len() {
-                i += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    let cmd = args.get(i)?;
-    Some(BashInvocation {
-        command: arg_word(cmd).to_string(),
-        arguments: args[i + 1..].to_vec(),
-    })
-}
-
-fn invocation_is_long_job(inv: &BashInvocation) -> bool {
-    let bin = command_basename(&inv.command);
-    if ALWAYS_LONG_BINS.contains(&bin.as_str()) {
-        return true;
-    }
-    match bin.as_str() {
-        "git" => git_is_long(&inv.arguments),
-        "cargo" => cargo_is_long(&inv.arguments),
-        "go" => go_is_long(&inv.arguments),
-        "npm" | "pnpm" | "yarn" | "bun" => npm_family_is_long(&bin, &inv.arguments),
-        "npx" | "bunx" => npx_is_long(&inv.arguments),
-        "python" | "python3" | "py" => python_is_long(&inv.arguments),
-        "pip" | "pip3" | "poetry" | "uv" | "pipenv" | "pdm" | "conda" | "mamba" | "composer" => {
-            pip_family_is_long(&inv.arguments)
-        }
-        "docker" | "podman" => docker_is_long(&inv.arguments),
-        "docker-compose" => docker_compose_bin_is_long(&inv.arguments),
-        "dotnet" => dotnet_is_long(&inv.arguments),
-        "vite" => vite_is_long(&inv.arguments),
-        "zig" => zig_is_long(&inv.arguments),
-        "apt" | "apt-get" | "yum" | "dnf" | "pacman" | "apk" | "zypper" | "choco" | "winget"
-        | "scoop" => pkg_mgr_is_long(&inv.arguments),
-        "helm" => helm_is_long(&inv.arguments),
-        "terraform" => terraform_is_long(&inv.arguments),
-        "pulumi" => pulumi_is_long(&inv.arguments),
-        "sudo" => peel_sudo_command(&inv.arguments)
-            .map(|inner| invocation_is_long_job(&inner))
-            .unwrap_or(true),
-        "rustup" => matches!(
-            non_flag_words(&inv.arguments).first().copied(),
-            Some("update" | "toolchain" | "target" | "component" | "install")
-        ),
-        "ssh" | "scp" | "rsync" => true,
-        "bundle" | "gem" | "nimble" => pip_family_is_long(&inv.arguments),
-        "mix" => matches!(
-            non_flag_words(&inv.arguments).first().copied(),
-            Some("compile" | "deps" | "test" | "release" | "hex")
-        ),
-        "swift" => matches!(
-            non_flag_words(&inv.arguments).first().copied(),
-            Some("build" | "test" | "package")
-        ),
-        "flutter" => matches!(
-            non_flag_words(&inv.arguments).first().copied(),
-            Some("build" | "test" | "pub")
-        ),
-        "dart" => matches!(
-            non_flag_words(&inv.arguments).first().copied(),
-            Some("compile" | "test" | "pub")
-        ),
-        _ => false,
-    }
-}
-
-/// Whether this bash call should skip idle-kill and wait on `max_timeout_secs`.
-///
-/// **Unknown binaries default to SHORT** (idle-kill / await-decision). Hang
-/// recovery is the higher-priority failure. Config
-/// `[tools.bash] long_bash_command_keyword` (and the live overlay) overrides a
-/// built-in short classification via whole-word match.
-///
-/// A chain is classified **per invocation**: `docker ps` is short, `docker build`
-/// is long. The whole call is long if *any* invocation is long.
-pub(crate) fn looks_like_long_job(command: &str) -> bool {
-    let runtime = legacy_bash_runtime_state();
-    looks_like_long_job_with_runtime(runtime.as_ref(), command)
-}
-
-fn looks_like_long_job_with_runtime(runtime: &BashRuntimeState, command: &str) -> bool {
-    let keywords = runtime.live_long_keywords();
-    if crate::tools::bash_runtime::command_matches_any_keyword(command, &keywords) {
-        return true;
-    }
-    if let Some(invs) = bash_invocations(command) {
-        return invs.iter().any(invocation_is_long_job);
-    }
-    command.split_whitespace().any(|tok| {
-        let bin = command_basename(tok);
-        ALWAYS_LONG_BINS.contains(&bin.as_str()) || LONG_JOB_FAMILIES.contains(&bin.as_str())
-    })
-}
-
-/// First non-probe token the model should pass to `long_bash_keyword_actions`.
-pub(crate) fn suggested_long_keyword(command: &str) -> String {
-    if let Some(invs) = bash_invocations(command) {
-        for inv in invs {
-            let bin = command_basename(&inv.command);
-            if bin == "sudo" {
-                continue;
-            }
-            if !SHORT_PROBE_BINS.contains(&bin.as_str()) {
-                return bin;
-            }
-        }
-    }
-    command
-        .split_whitespace()
-        .map(command_basename)
-        .find(|b| !b.is_empty() && b != "sudo" && !SHORT_PROBE_BINS.contains(&b.as_str()))
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 const RESIDENT_BINS: &[&str] = &[
@@ -5940,54 +5578,17 @@ pub(crate) fn looks_like_resident_service(command: &str) -> bool {
         .any(|tok| RESIDENT_BINS.contains(&command_basename(tok).as_str()))
 }
 
-/// Recheck interval for agent `bash` short commands from
-/// `[tools.bash] silent_kill_secs`. Long compile/install subcommands skip it.
-/// Unknown binaries are short. `silent_kill_secs = 0` disables rechecks.
-fn agent_bash_idle_timeout(command: &str, silent_kill_secs: u64) -> Option<Duration> {
-    let runtime = legacy_bash_runtime_state();
-    agent_bash_idle_timeout_with_runtime(runtime.as_ref(), command, silent_kill_secs)
-}
-
-fn agent_bash_idle_timeout_with_runtime(
-    runtime: &BashRuntimeState,
-    command: &str,
-    silent_kill_secs: u64,
-) -> Option<Duration> {
+fn effective_promote_secs() -> u64 {
     #[cfg(test)]
-    if let Some(over) = test_agent_idle_secs() {
-        return idle_for_command_with_runtime(runtime, command, over);
-    }
-    idle_for_command_with_runtime(runtime, command, silent_kill_secs)
-}
-
-fn idle_for_command(command: &str, silent_kill_secs: u64) -> Option<Duration> {
-    let runtime = legacy_bash_runtime_state();
-    idle_for_command_with_runtime(runtime.as_ref(), command, silent_kill_secs)
-}
-
-fn idle_for_command_with_runtime(
-    runtime: &BashRuntimeState,
-    command: &str,
-    silent_kill_secs: u64,
-) -> Option<Duration> {
-    if silent_kill_secs == 0 || looks_like_long_job_with_runtime(runtime, command) {
-        None
-    } else {
-        Some(Duration::from_secs(silent_kill_secs))
-    }
-}
-
-fn agent_second_level_secs(configured: u64) -> u64 {
-    #[cfg(test)]
-    if let Some(over) = test_agent_idle_secs() {
+    if let Some(over) = TEST_PROMOTE_SECS.with(|c| c.get()) {
         return over;
     }
-    configured
+    FOREGROUND_PROMOTE_SECS
 }
 
 #[cfg(test)]
 thread_local! {
-    static TEST_AGENT_IDLE_SECS: std::cell::Cell<Option<u64>> =
+    static TEST_PROMOTE_SECS: std::cell::Cell<Option<u64>> =
         std::cell::Cell::new(None);
     static TEST_SILENT_HEARTBEAT_MS: std::cell::Cell<Option<u64>> =
         std::cell::Cell::new(None);
@@ -6029,19 +5630,14 @@ impl Drop for TestHeartbeatGuard {
 }
 
 #[cfg(test)]
-fn test_agent_idle_secs() -> Option<u64> {
-    TEST_AGENT_IDLE_SECS.with(|c| c.get())
-}
-
-#[cfg(test)]
-struct TestIdleGuard {
+struct TestPromoteGuard {
     prev: Option<u64>,
 }
 
 #[cfg(test)]
-impl TestIdleGuard {
+impl TestPromoteGuard {
     fn set(secs: u64) -> Self {
-        let prev = TEST_AGENT_IDLE_SECS.with(|c| {
+        let prev = TEST_PROMOTE_SECS.with(|c| {
             let p = c.get();
             c.set(Some(secs));
             p
@@ -6051,9 +5647,9 @@ impl TestIdleGuard {
 }
 
 #[cfg(test)]
-impl Drop for TestIdleGuard {
+impl Drop for TestPromoteGuard {
     fn drop(&mut self) {
-        TEST_AGENT_IDLE_SECS.with(|c| c.set(self.prev));
+        TEST_PROMOTE_SECS.with(|c| c.set(self.prev));
     }
 }
 
@@ -6546,14 +6142,8 @@ pub async fn run_shell(
     let mut stderr_buf = Vec::new();
 
     let timeout_secs = timeout_secs.min(command_max_timeout_secs()).max(1);
-    let bash_cfg = resolve_bash_timeout_config();
-    // Compile/link can go silent for minutes after the last "Compiling …" line.
-    // Idle-kill is only for short hung commands; long jobs wait on the wall clock.
-    let idle_timeout = if looks_like_long_job(command) {
-        Duration::from_secs(timeout_secs.saturating_add(1).max(1))
-    } else {
-        Duration::from_secs(bash_cfg.silent_kill_secs.max(1))
-    };
+    let _ = &command;
+    let idle_timeout = Duration::from_secs(timeout_secs);
     let has_any_output = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let has_out_1 = has_any_output.clone();
     let has_out_2 = has_any_output.clone();
@@ -7145,28 +6735,37 @@ mod tests {
     }
 
     #[test]
-    fn looks_like_long_job_detects_compile_and_skips_short_reads() {
-        assert!(super::looks_like_long_job("cargo build"));
-        assert!(super::looks_like_long_job(
-            "cd crates/foo && cargo test --offline"
-        ));
-        assert!(super::looks_like_long_job("npm install"));
-        assert!(super::looks_like_long_job(
-            r"C:\Users\me\.cargo\bin\cargo.exe check"
-        ));
-        assert!(super::looks_like_long_job(
-            "git clone https://example.com/repo.git"
-        ));
-        assert!(!super::looks_like_long_job("ls -la"));
-        assert!(!super::looks_like_long_job("git status"));
-        assert!(!super::looks_like_long_job("echo cargo"));
-        assert!(!super::looks_like_long_job("grep cargo src/main.rs"));
-        assert!(!super::looks_like_long_job(
-            "systemctl status jeikcode-root.service --no-pager"
-        ));
-        assert!(!super::looks_like_long_job(
-            "ss -tulpn | grep -E ':(4097|4098|5000)\\b'"
-        ));
+    fn build_promoted_output_stays_under_dynamic_fold_threshold() {
+        let noisy = (0..3000)
+            .map(|i| {
+                format!("[warn] noisy compile line {i}: compiling something very verbose...\n")
+            })
+            .collect::<String>();
+        assert!(noisy.len() > 100 * 1024);
+
+        for window in [32_000_u32, 64_000_u32, 128_000_u32, 1_000_000_u32] {
+            let fold_limit = crate::tools::output_artifact::adaptive_tool_output_budgets(window)
+                .terminal_fold_bytes;
+            let out = super::build_promoted_tool_output(
+                "cargo test --workspace",
+                "job_win123",
+                "PID: 4242",
+                "C:\\temp\\jeikcode-back-s-4242.log",
+                3600,
+                &noisy,
+                false,
+                window,
+            );
+            assert!(
+                out.len() < fold_limit,
+                "window={window}: promoted output {} must be < fold_limit {}",
+                out.len(),
+                fold_limit
+            );
+            assert!(out.contains("Task ID: job_win123"));
+            assert!(out.contains("task_ctl"));
+            assert!(out.contains("C:/temp/jeikcode-back-s-4242.log"));
+        }
     }
 
     #[test]
@@ -7384,88 +6983,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_commands_default_to_short_idle() {
-        for cmd in [
-            "my-unknown-wrapper --wait",
-            "./build.sh",
-            "just test",
-            "docker ps",
-            "docker images",
-            "docker compose up",
-            "kubectl get pods",
-            "npm -v",
-            "npm start",
-            "npm run dev",
-            "go env",
-            "go version",
-            "go run .",
-            "cargo run",
-            "cargo --version",
-            "python -m http.server 8000",
-            "vite",
-            "curl -sf http://127.0.0.1:4097/health",
-            "sudo systemctl status foo --no-pager",
-            "systemctl is-active foo",
-            "lsof -i :4097",
-        ] {
-            assert!(
-                !super::looks_like_long_job(cmd),
-                "unknown/probe must default short (idle-kill): {cmd}"
-            );
-        }
-        for bin in super::SHORT_PROBE_BINS {
-            let probe = format!("{bin} --help");
-            if *bin == "git" {
-                continue;
-            }
-            assert!(
-                !super::looks_like_long_job(&probe),
-                "short probe bin must not be long: {probe}"
-            );
-        }
-    }
-
-    #[test]
-    fn long_job_is_subcommand_aware() {
-        for cmd in [
-            "cargo test",
-            "cargo check",
-            "cargo +nightly test",
-            "npm ci",
-            "npm run build",
-            "pnpm install",
-            "yarn",
-            "go test ./...",
-            "go build ./cmd/foo",
-            "go mod download",
-            "docker build .",
-            "docker pull alpine",
-            "docker compose build",
-            "python -m pytest",
-            "python -m pip install foo",
-            "make -j8",
-            "pip install -e .",
-            "uv sync",
-            "composer install",
-            "tsc --noEmit",
-            "dotnet build",
-            "apt-get install -y foo",
-            "terraform apply",
-            "ssh user@host",
-            "sudo cargo test",
-            "sudo -n apt-get install -y foo",
-        ] {
-            assert!(super::looks_like_long_job(cmd), "expected long job: {cmd}");
-        }
-        assert!(!super::looks_like_long_job("docker ps -a"));
-        assert!(!super::looks_like_long_job("npm run start"));
-        assert!(!super::looks_like_long_job("yarn dev"));
-        assert!(!super::looks_like_long_job("python3 -m http.server"));
-        assert!(!super::looks_like_long_job("git log -1 --oneline"));
-        assert!(!super::looks_like_long_job("sudo docker ps"));
-    }
-
-    #[test]
     fn resident_service_signatures() {
         assert!(super::looks_like_resident_service(
             "uvicorn app.main:app --host 0.0.0.0 --port 8000"
@@ -7485,29 +7002,6 @@ mod tests {
         ));
         assert!(!super::looks_like_resident_service("docker ps"));
         assert!(!super::looks_like_resident_service("cargo test"));
-    }
-
-    #[test]
-    fn agent_bash_idle_timeout_skips_long_jobs_and_zero() {
-        assert_eq!(
-            super::agent_bash_idle_timeout("ls -la", 60),
-            Some(Duration::from_secs(60))
-        );
-        assert_eq!(
-            super::agent_bash_idle_timeout("systemctl status foo.service --no-pager", 60),
-            Some(Duration::from_secs(60))
-        );
-        assert_eq!(super::agent_bash_idle_timeout("cargo build", 60), None);
-        assert_eq!(super::agent_bash_idle_timeout("npm install", 60), None);
-        assert_eq!(
-            super::agent_bash_idle_timeout("docker ps", 60),
-            Some(Duration::from_secs(60))
-        );
-        assert_eq!(
-            super::agent_bash_idle_timeout("cargo run", 60),
-            Some(Duration::from_secs(60))
-        );
-        assert_eq!(super::agent_bash_idle_timeout("ls", 0), None);
     }
 
     #[test]
@@ -7561,10 +7055,10 @@ mod tests {
             "tool description must point at config max_timeout_secs only: {desc}"
         );
         assert!(
-            desc.contains("silent_kill_secs")
+            desc.contains("task_ctl")
                 && desc.contains("--no-pager")
                 && desc.contains("no keyboard"),
-            "tool description must warn against pagers/follow and name silent_kill_secs: {desc}"
+            "tool description must warn against pagers/follow and name task_ctl: {desc}"
         );
     }
 
@@ -8712,61 +8206,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn execute_silent_sleep_survives_idle_recheck() {
-        let _guard = super::TestIdleGuard::set(1);
+    async fn execute_silent_sleep_promotes_at_gate_with_background_meta() {
+        let _guard = super::TestPromoteGuard::set(1);
+        let runtime = Arc::new(crate::tools::bash_runtime::BashRuntimeState::new());
+        let tool = BashTool::with_runtime_state(Arc::clone(&runtime));
         let d = tempfile::tempdir().unwrap();
-        let started = Instant::now();
-        let r = BashTool
-            .execute(r#"{"command":"sleep 2"}"#, &ctx(d.path()))
+        let cmd = if cfg!(windows) {
+            "powershell -Command Start-Sleep -Seconds 6"
+        } else {
+            "sleep 6"
+        };
+        let r = tool
+            .execute(
+                &serde_json::json!({ "command": cmd }).to_string(),
+                &ctx(d.path()),
+            )
             .await;
-        assert!(
-            started.elapsed() < Duration::from_secs(8),
-            "sleep 2 should finish on its own, took {:.1}s",
-            started.elapsed().as_secs_f64()
-        );
-        assert!(
-            !r.is_error,
-            "silent wait must not be idle-killed: {}",
-            r.content
-        );
-        assert!(
-            !r.content.contains("process is idle"),
-            "must not report idle-kill: {}",
-            r.content
-        );
+        assert!(!r.is_error, "promoted task must succeed: {}", r.content);
+        let meta = r.background_meta.expect("must carry background_meta");
+        assert_eq!(meta.kind, TaskKind::PromotedForeground);
+        assert!(r.content.contains(&meta.task_id));
+        assert!(r.content.contains("task_ctl"));
+        assert!(runtime.kill_by_task_id(&meta.task_id).is_some());
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn execute_output_then_sleep_survives_idle_recheck() {
-        let _guard = super::TestIdleGuard::set(1);
+    async fn execute_output_then_sleep_finishes_within_gate_with_all_output() {
         let d = tempfile::tempdir().unwrap();
         let started = Instant::now();
         let r = BashTool
-            .execute(r#"{"command":"echo ready && sleep 2"}"#, &ctx(d.path()))
+            .execute(r#"{"command":"echo ready && sleep 1"}"#, &ctx(d.path()))
             .await;
         assert!(
             started.elapsed() < Duration::from_secs(8),
-            "echo+sleep 2 should finish on its own, took {:.1}s",
+            "echo+sleep 1 should finish on its own, took {:.1}s",
             started.elapsed().as_secs_f64()
         );
+        assert!(r.background_meta.is_none());
         assert!(
             r.content.contains("ready"),
             "captured output must be kept: {}",
             r.content
         );
-        assert!(
-            !r.is_error,
-            "wait after output must not be idle-killed: {}",
-            r.content
-        );
-        assert!(
-            !r.content.contains("process is idle")
-                && !r
-                    .content
-                    .contains(crate::tools::bash_runtime::AWAIT_DECISION_MARK),
-            "must not idle-kill or await-decision a finite sleep: {}",
-            r.content
-        );
+        assert!(!r.is_error, "short wait must succeed: {}", r.content);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -8797,15 +8280,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_keyword_overrides_builtin_short() {
-        crate::tools::bash_runtime::set_live_long_keywords(vec!["zzq-unique-long-kw".into()]);
-        assert!(
-            super::looks_like_long_job("zzq-unique-long-kw --wait"),
-            "config keyword must force long"
-        );
-        crate::tools::bash_runtime::set_live_long_keywords(vec![]);
-        assert!(!super::looks_like_long_job("zzq-unique-long-kw --wait"));
+    #[tokio::test(flavor = "current_thread")]
+    async fn fast_exit_drain_pipes_flushes_residual_output_without_loss() {
+        let d = tempfile::tempdir().unwrap();
+        let cmd = if cfg!(windows) {
+            "cmd /c \"echo line_alpha & echo line_beta >&2\""
+        } else {
+            "printf 'line_alpha\\n'; printf 'line_beta\\n' >&2"
+        };
+        let r = BashTool
+            .execute(
+                &serde_json::json!({ "command": cmd, "shell": if cfg!(windows) { "cmd" } else { "default" } }).to_string(),
+                &ctx(d.path()),
+            )
+            .await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("line_alpha"), "{}", r.content);
+        assert!(r.content.contains("line_beta"), "{}", r.content);
     }
 
     #[tokio::test]

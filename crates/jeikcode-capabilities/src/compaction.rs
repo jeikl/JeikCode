@@ -620,6 +620,8 @@ pub struct OverflowCompaction {
     session_id: Option<String>,
     /// 前端「上下文与压缩」热更新配置句柄（以本句柄作为 `precompute` / `legacy` 唯一基准）。
     compaction_config: Option<SharedCompactionConfig>,
+    /// 当前运行时独占的后台 bash 任务注册表（摘要提交时直接读取实时任务状态）。
+    bash_runtime: Option<Arc<crate::tools::bash_runtime::BashRuntimeState>>,
     /// 延迟初始化的预压缩运行时共享状态（包含单槽、在飞句柄、会话取消门与全局注册表句柄）。
     runtime_cell: OnceLock<Arc<compaction_precompute::PrecomputeRuntimeState>>,
 }
@@ -644,6 +646,7 @@ impl OverflowCompaction {
             precompute_path: None,
             session_id: None,
             compaction_config: None,
+            bash_runtime: None,
             runtime_cell: OnceLock::new(),
         }
     }
@@ -663,6 +666,15 @@ impl OverflowCompaction {
     /// 注入前端驱动的共享上下文压缩配置句柄。
     pub fn with_compaction_config(mut self, config: SharedCompactionConfig) -> Self {
         self.compaction_config = Some(config);
+        self
+    }
+
+    /// 注入当前运行时独占的 `BashRuntimeState`，供压缩摘要收口阶段采集实时后台任务。
+    pub fn with_bash_runtime(
+        mut self,
+        bash_runtime: Arc<crate::tools::bash_runtime::BashRuntimeState>,
+    ) -> Self {
+        self.bash_runtime = Some(bash_runtime);
         self
     }
 
@@ -1086,9 +1098,10 @@ impl OverflowCompaction {
                     _ => {
                         let fallback_summary =
                             self.archive_span(&msgs[floor..drain_to]).map(|ptr| {
-                                compaction_summary::append_runtime_work_sections(
+                                compaction_summary::append_runtime_work_sections_with_runtime(
                                     &pointer_only_summary(&ptr),
                                     self.session_id.as_deref(),
+                                    self.bash_runtime.as_deref(),
                                 )
                             });
                         CompactionPlan {
@@ -1234,9 +1247,10 @@ impl OverflowCompaction {
             g.saved.clone()?
         };
 
-        let final_summary = compaction_summary::append_runtime_work_sections(
+        let final_summary = compaction_summary::append_runtime_work_sections_with_runtime(
             &sc.summary,
             self.session_id.as_deref(),
+            self.bash_runtime.as_deref(),
         );
         let stage_name = match &view.trigger {
             CompactTrigger::Manual { .. } => "manual_precompute_swap",
@@ -1281,9 +1295,10 @@ impl OverflowCompaction {
         let Some(provider) = self.summary_provider.as_ref() else {
             let pointer = self.archive_span(span);
             if let Some(ptr) = pointer {
-                let text = compaction_summary::append_runtime_work_sections(
+                let text = compaction_summary::append_runtime_work_sections_with_runtime(
                     &pointer_only_summary(&ptr),
                     self.session_id.as_deref(),
+                    self.bash_runtime.as_deref(),
                 );
                 return Ok((
                     text,
@@ -1326,9 +1341,10 @@ impl OverflowCompaction {
                     .unwrap_or_else(|e| e.into_inner())
                     .suppression
                     .on_llm_summary_succeeded();
-                let with_live_work = compaction_summary::append_runtime_work_sections(
+                let with_live_work = compaction_summary::append_runtime_work_sections_with_runtime(
                     &succ.anchor_summary,
                     self.session_id.as_deref(),
+                    self.bash_runtime.as_deref(),
                 );
                 let metrics = CompactionMetrics {
                     strategy: strategy_label.to_string(),

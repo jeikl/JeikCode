@@ -1628,6 +1628,7 @@ sys.exit(2)
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         cc.after(&mut result, None).await;
         assert_eq!(
@@ -1648,6 +1649,7 @@ sys.exit(2)
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         cc.after(&mut result, None).await;
         assert_eq!(

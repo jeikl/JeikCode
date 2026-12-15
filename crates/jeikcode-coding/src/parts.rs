@@ -35,7 +35,8 @@ use jeikcode_capabilities::skills::{
     register_skill_tools, runtime_skill_dirs, SkillCatalogHook, SkillRegistry,
 };
 use jeikcode_capabilities::tools::{
-    register_coding_tools_with_vision_and_bash_state, ApprovalMiddleware, ArtifactMiddleware,
+    register_coding_tools_with_vision_and_bash_state,
+    register_coding_tools_with_vision_bash_and_window, ApprovalMiddleware, ArtifactMiddleware,
     ArtifactStore, BashRuntimeState, BashWorkspaceGate, ReadFileTool, RepairToolArgsMiddleware,
     SensitivePathGate, WebFetchTool, WebSearchTool, WriteApprovalGate,
 };
@@ -347,6 +348,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // 绝不能回退到进程级 `legacy_bash_runtime_state()`——那会让同进程内多个会话共享
     // 一个任务注册表，导致 A 会话 Stop/被回收时误杀 B 会话正在执行的前台 run_command。
     let bash_runtime = reuse_bash_runtime.unwrap_or_else(|| Arc::new(BashRuntimeState::new()));
+    let context_window = Arc::new(std::sync::atomic::AtomicU32::new(cfg.context_window));
 
     // Always-on core: neutral fs/bash toolset + codeintel. Vision gating: a VL model
     // (e.g. Qwen3-VL) makes read_file hand image files to the model as pictures. Uses the
@@ -354,10 +356,11 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     // model can't accept a pasted image yet refuse a read_file image. NOTE: this is the
     // PREPARE-time flag; `assemble` re-registers read_file on every model swap (see there)
     // so a `/model` change to/from a VL model can't leave it stale.
-    register_coding_tools_with_vision_and_bash_state(
+    register_coding_tools_with_vision_bash_and_window(
         &mut registry,
         cfg.supports_vision,
         Arc::clone(&bash_runtime),
+        Some(Arc::clone(&context_window)),
     );
     let todo_enabled = crate::persona::todo_switch_enabled_for(cfg.todo.enabled);
     let todo_live = if todo_enabled {
@@ -675,13 +678,8 @@ async fn prepare_with_plugin_hooks_reusing_lease(
 
     if let Some(b) = &session {
         let _ = subagent_parent_session.set((b.manager.clone(), b.id.clone()));
-        // Bind the runtime state to this session so every live bash task it registers
-        // is attributable to (and cancellable only by) this session.
+        // 绑定会话 ID 到当前运行时，确保所有后台任务归属当前会话且不串台。
         bash_runtime.bind_session(b.id.as_str());
-        let keywords = b.manager.load_bash_keywords(&b.id).unwrap_or_default();
-        if let Ok(path) = b.manager.bashkw_path(&b.id) {
-            bash_runtime.bind_session_long_keywords(path, keywords);
-        }
     }
 
     let session_mcp_lease = if opts.mcp {
@@ -921,7 +919,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         shared_compaction_config,
         compaction_strategy: None,
         supports_vision: Arc::new(std::sync::atomic::AtomicBool::new(cfg.supports_vision)),
-        context_window: Arc::new(std::sync::atomic::AtomicU32::new(cfg.context_window)),
+        context_window,
         cc_external_hooks: cc_external,
         rate_limit_source: opts.rate_limit_source,
     })
@@ -1713,7 +1711,9 @@ pub fn assemble(
                 }
                 strategy = strategy.with_session_id(&binding.id);
             }
-            strategy = strategy.with_compaction_config(Arc::clone(&parts.shared_compaction_config));
+            strategy = strategy
+                .with_compaction_config(Arc::clone(&parts.shared_compaction_config))
+                .with_bash_runtime(Arc::clone(&parts.bash_runtime));
             let strategy = Arc::new(strategy);
             parts.compaction_strategy = Some(Arc::clone(&strategy));
             strategy
@@ -2355,6 +2355,7 @@ mod tests {
                 is_error: false,
                 images: Vec::new(),
                 exit_status: None,
+                background_meta: None,
             }
         }
     }
@@ -3795,6 +3796,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut result, None).await;
         assert!(

@@ -216,6 +216,84 @@ impl JobHandle {
             .saturating_add(info.IoInfo.OtherTransferCount);
         Some((cpu, io))
     }
+
+    /// 查询作业对象内当前仍在运行的活动进程数量。
+    pub fn active_processes(&self) -> Option<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut ret = 0u32;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                &mut ret,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(info.ActiveProcesses)
+    }
+}
+
+/// 操作系统级单进程存活探针（仅供日志 LRU 免疫与重启残留核验）。
+pub fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && code == STILL_ACTIVE
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(e) if e == libc::EPERM
+        )
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Unix 进程组存活探针（`killpg(pgid, 0)`）。
+#[cfg(unix)]
+pub fn pgroup_is_alive(pgid: u32) -> bool {
+    if pgid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::killpg(pgid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(e) if e == libc::EPERM
+    )
 }
 
 /// Best-effort fallback tree-kill for the rare case the Job Object couldn't be

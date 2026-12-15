@@ -110,6 +110,7 @@ impl ParamError {
             is_error: true,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }

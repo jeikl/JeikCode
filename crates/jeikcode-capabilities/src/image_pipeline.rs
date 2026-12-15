@@ -756,6 +756,7 @@ mod tests {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }
@@ -787,6 +788,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut read_res, Some(read_tool.as_ref())).await;
         assert!(read_res.images.is_empty());
@@ -809,6 +811,7 @@ mod tests {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut mcp_res, Some(mcp_tool.as_ref())).await;
         assert_eq!(mcp_res.images.len(), 1);
@@ -837,6 +840,7 @@ mod tests {
             is_error: false,
             images: vec![ImageContent::user("image/png", b64)],
             exit_status: None,
+            background_meta: None,
         };
         mw.after(&mut ask_res, Some(ask_tool.as_ref())).await;
         assert_eq!(

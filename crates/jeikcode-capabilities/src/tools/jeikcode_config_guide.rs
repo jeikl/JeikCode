@@ -523,7 +523,7 @@ mod tests {
         };
         let res = tool.execute(r#"{"topic":"tools"}"#, &ctx).await;
         assert!(!res.is_error);
-        assert!(res.content.contains("silent_kill_secs"));
+        assert!(res.content.contains("max_timeout_secs"));
         assert!(res.content.contains("default_timeout_secs"));
         assert!(res.content.contains("skill_cmd_secs"));
         assert!(res.content.contains("tool_output"));

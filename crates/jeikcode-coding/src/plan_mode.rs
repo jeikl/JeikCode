@@ -221,6 +221,7 @@ mod tests {
                 is_error: false,
                 images: vec![],
                 exit_status: None,
+                background_meta: None,
             }
         }
     }

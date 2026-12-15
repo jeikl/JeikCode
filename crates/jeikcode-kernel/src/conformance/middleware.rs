@@ -45,6 +45,7 @@ impl Tool for ProbeTool {
             is_error: false,
             images: vec![],
             exit_status: None,
+            background_meta: None,
         }
     }
 }
@@ -104,6 +105,7 @@ pub async fn check(mw: Arc<dyn ToolMiddleware>) -> ConformanceReport {
         is_error: false,
         images: vec![],
         exit_status: None,
+        background_meta: None,
     };
     let after_fut = async { mw.after(&mut result, None).await };
     match with_timeout(DEFAULT_CHECK_TIMEOUT, catch_async(after_fut)).await {

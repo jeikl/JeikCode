@@ -289,6 +289,7 @@ fn err_result(msg: impl Into<String>) -> ToolResult {
         is_error: true,
         images: vec![],
         exit_status: None,
+        background_meta: None,
     }
 }
 
@@ -299,6 +300,7 @@ fn ok_result(msg: impl Into<String>) -> ToolResult {
         is_error: false,
         images: vec![],
         exit_status: None,
+        background_meta: None,
     }
 }
 

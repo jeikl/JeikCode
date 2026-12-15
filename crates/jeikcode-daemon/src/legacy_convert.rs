@@ -1635,7 +1635,6 @@ fn catalog_diagnostic_session_id(path: &std::path::Path) -> Option<&str> {
         ".trace.jsonl",
         ".trace.jsonl.old",
         ".images.json",
-        ".bashkw.json",
         ".pending_permission.json",
         ".precompact.json",
         ".rewind.txn.json",
