@@ -1102,7 +1102,7 @@ impl crate::modals::Modal for OnboardingWizard {
     }
 
     fn clears_screen_on_background_redraw(&self) -> bool {
-        true
+        self.step != Step::Confirm
     }
 
     fn poll_background(&mut self) -> bool {
@@ -1275,9 +1275,12 @@ mod tests {
 
     #[test]
     fn new_with_confirm_starts_at_confirm_step() {
+        use crate::modals::Modal;
         let w = OnboardingWizard::new_with_confirm();
         assert_eq!(w.step, Step::Confirm);
         assert!(w.needs_confirm);
+        assert!(!w.clears_screen_on_background_redraw());
+        assert!(OnboardingWizard::new().clears_screen_on_background_redraw());
     }
 
     #[test]

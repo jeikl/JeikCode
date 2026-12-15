@@ -760,8 +760,6 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
             format!("đang cập nhật kho `{name}`…").into(),
         Msg::PluginMarketplaceListFailed { error } =>
             format!("liệt kê kho: {error}").into(),
-        Msg::PluginAutoUpdateSkipped { detail } =>
-            format!("Đã bỏ qua đồng bộ kho (không ảnh hưởng trò chuyện): {detail}").into(),
         Msg::OfflineModeActive =>
             "Chế độ ngoại tuyến: tắt công cụ web, đo lường và tự cập nhật.".into(),
         Msg::PluginHooksUntrusted { count, names } => format!(
@@ -828,8 +826,6 @@ Msg::PluginMgrInstallingLabel => "Đang cài…".into(),
             format!("liệt kê tiện ích: {error}").into(),
         Msg::PluginReloadDone { skills, warnings } =>
             format!("Đã tải lại tiện ích: {skills} kỹ năng, {warnings} cảnh báo").into(),
-        Msg::PluginGitNotFound =>
-            "💡 Chưa cài git hoặc git không có trong PATH. Tự cài và cập nhật kho tiện ích đã bị tắt. Cài git (ví dụ `xcode-select --install` trên macOS, `sudo apt install git` trên Ubuntu) rồi khởi động lại JeikCode.".into(),
         Msg::PluginMarketplaceAdded { name, commit, count, plugins } =>
             format!(
                 "✓ đã thêm kho `{name}` tại {commit} ({count} tiện ích)\n  Tiện ích: {plugins} — chạy /plugin install <plugin>@{name} để cài trước khi dùng lệnh"

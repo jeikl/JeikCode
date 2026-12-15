@@ -48,10 +48,7 @@ pub fn find_git() -> Result<PathBuf> {
     //    `/usr/bin/git` is present as a `xcode-select` STUB that fails on
     //    every invocation ("No developer tools were found, requesting
     //    install"). An `exists()`-only check treated that stub as a working
-    //    git, so the early GitNotFound guard was skipped and the later
-    //    `git clone` dumped a red, crash-looking error on fresh installs.
-    //    Probing `--version` rejects the stub → callers fall through to the
-    //    friendly "install git (`xcode-select --install`)" hint.
+    //    Probing `--version` rejects non-functional stubs cleanly.
     let candidates: &[&str] = &[
         "/usr/bin/git",          // macOS system (Xcode CLI tools)
         "/usr/local/bin/git",    // macOS Intel Homebrew
@@ -603,8 +600,8 @@ mod tests {
 
         // Present-but-nonfunctional stub (mirrors macOS `/usr/bin/git` with no
         // Xcode CLT: the file exists but every invocation exits non-zero). It
-        // must NOT be treated as a working git — otherwise the GitNotFound hint
-        // is skipped and a later `git clone` dumps a red xcode-select error.
+        // must NOT be treated as a working git so explicit marketplace calls
+        // fail cleanly instead of hitting the xcode-select stub later.
         let stub = dir.path().join("git-stub");
         write_exec_script(
             &stub,

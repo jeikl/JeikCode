@@ -90,10 +90,6 @@ ai_session_naming = true
 terminal_status_glyph = true
 truncate_resumed_history = true
 
-[plugin]
-auto_install_default_skills = true
-auto_update_marketplaces = true
-
 [web_search]
 provider = "exa"
 

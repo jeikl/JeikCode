@@ -5080,6 +5080,7 @@ export interface ConfigDiffItem {
 
 export interface UpgradeDiffsResponse {
   should_prompt: boolean;
+  bootstrapped?: boolean;
   current_version: string;
   last_seen_version?: string | null;
   diffs: ConfigDiffItem[];

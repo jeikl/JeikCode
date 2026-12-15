@@ -2012,6 +2012,11 @@ async fn async_main() {
                 let home = jeikcode_config::config::Config::config_dir();
                 if let Err(e) = jeikcode::config_sync::apply_all_bundled_assets(&home, false) {
                     eprintln!("  ⚠ 自动更新配置同步警告: {e}");
+                } else if jeikcode::config_sync::scan_jeikcode_config_diffs(&home).is_empty() {
+                    let _ = jeikcode::config_sync::set_last_seen_version(
+                        &home,
+                        &jeikcode::config_sync::current_assets_marker(),
+                    );
                 }
                 // Pass the CURRENT version (before upgrade) to the re-exec'd child so the TUI
                 // can surface a welcome-screen confirmation exactly once.
@@ -2561,6 +2566,14 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
         _ => {}
     }
 
+    // 初次安装或资产文件全为空时，TUI 与 WebUI 共用同一套静默全量默认资产引导，并写入版本指纹标记，
+    // 避免先开 TUI 再开 WebUI 时出现资产/引导状态不同步或误弹更新差异窗口。
+    if !jeikcode_config::config::runtime_state::is_dead() {
+        let _ = jeikcode::config_sync::seed_initial_assets_if_empty(
+            &jeikcode_config::config::Config::config_dir(),
+        );
+    }
+
     let config_load_start = std::time::Instant::now();
     let (mut config, config_startup_notice) = if config_path.exists() {
         match Config::load_with_diagnostics(&config_path) {
@@ -2607,19 +2620,6 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
     // a language key) to honour config-over-env priority.
     let locale = jeikcode_tuix::i18n::resolve_initial_locale(cli.lang.as_deref(), config.language);
     jeikcode_tuix::i18n::set_locale(locale);
-
-    // ── Plugin marketplace bootstrap + post-upgrade refresh ──
-    //
-    // Two best-effort hooks (auto-install default skills marketplace
-    // on first startup, `git pull` every installed marketplace after a
-    // self-upgrade) used to fire here synchronously, blocking the
-    // input box for 1–3s on a warm path (and 5–10s on first clone).
-    // Both now run as a detached `spawn_blocking` from inside
-    // `jeikcode_tuix::run` after the skill registry is constructed —
-    // see lib.rs near `spawn_plugin_bootstrap`. Newly-installed skills
-    // are picked up by a `skill_registry.reload()` + wake pulse the
-    // background task fires on completion, so the slash menu refreshes
-    // without a restart.
 
     apply_cli_runtime_overrides(&mut config, cli.provider.as_deref(), cli.model.as_deref());
 

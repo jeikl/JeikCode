@@ -8720,10 +8720,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
             Some(()) = ctx.wake_rx.recv(), if matches!(app.state.phase, UiPhase::Idle) => {
                 if let Some(modal) = app.active_modal.as_mut() {
                     if modal.poll_background() {
-                        if modal.clears_screen_on_background_redraw() {
-                            renderer.clear_screen();
-                        }
-                        modal.draw(&app.buf, &app.state, &ctx, renderer);
+                        redraw_modal_guarded(&**modal, &app.buf, &app.state, &ctx, renderer);
                     }
                 } else {
                     let items = menu_for_display(&app.buf, &ctx);
@@ -8755,30 +8752,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
 
             // ── /plugin async job result ──
             Some(ev) = ctx.plugin_job_rx.recv() => {
-                // Let an open modal (the interactive /plugin manager) refresh
-                // its cached lists from this job's result first.
-                let mut closed = false;
-                if let Some(m) = app.active_modal.as_mut() {
-                    m.on_plugin_event(&ev);
-                    if m.close_requested() {
-                        app.active_modal = None;
-                        closed = true;
-                    }
-                }
-                if closed {
-                    redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
-                }
-                handle_plugin_job_event(ev, &mut ctx, &mut app.state, renderer);
-                // The job result rendered to scrollback above; restore the
-                // bottom prompt. Redraw the modal if one is open (else
-                // redraw_idle_plain would paint over it), otherwise the idle box.
-                if !closed {
-                    if let Some(m) = app.active_modal.as_ref() {
-                        m.draw(&app.buf, &app.state, &ctx, renderer);
-                    } else if matches!(app.state.phase, UiPhase::Idle) {
-                        redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
-                    }
-                }
+                handle_plugin_job_tick(ev, &mut app, &mut ctx, renderer);
             }
 
             // ── Agent events ──
@@ -9093,10 +9067,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
             Some(()) = ctx.wake_rx.recv(), if matches!(app.state.phase, UiPhase::Idle) => {
                 if let Some(modal) = app.active_modal.as_mut() {
                     if modal.poll_background() {
-                        if modal.clears_screen_on_background_redraw() {
-                            renderer.clear_screen();
-                        }
-                        modal.draw(&app.buf, &app.state, &ctx, renderer);
+                        redraw_modal_guarded(&**modal, &app.buf, &app.state, &ctx, renderer);
                     }
                 } else {
                     let items = menu_for_display(&app.buf, &ctx);
@@ -9128,30 +9099,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
 
             // ── /plugin async job result ──
             Some(ev) = ctx.plugin_job_rx.recv() => {
-                // Let an open modal (the interactive /plugin manager) refresh
-                // its cached lists from this job's result first.
-                let mut closed = false;
-                if let Some(m) = app.active_modal.as_mut() {
-                    m.on_plugin_event(&ev);
-                    if m.close_requested() {
-                        app.active_modal = None;
-                        closed = true;
-                    }
-                }
-                if closed {
-                    redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
-                }
-                handle_plugin_job_event(ev, &mut ctx, &mut app.state, renderer);
-                // The job result rendered to scrollback above; restore the
-                // bottom prompt. Redraw the modal if one is open (else
-                // redraw_idle_plain would paint over it), otherwise the idle box.
-                if !closed {
-                    if let Some(m) = app.active_modal.as_ref() {
-                        m.draw(&app.buf, &app.state, &ctx, renderer);
-                    } else if matches!(app.state.phase, UiPhase::Idle) {
-                        redraw_idle_plain(&app.buf, &app.state, &ctx, renderer);
-                    }
-                }
+                handle_plugin_job_tick(ev, &mut app, &mut ctx, renderer);
             }
 
             // ── Agent events ──
@@ -11169,7 +11117,7 @@ fn handle_input(
             // the window re-centres at the new dimensions instead of
             // lingering stale / mispositioned until the next keypress.
             if let Some(m) = app.active_modal.as_ref() {
-                m.draw(&app.buf, &app.state, ctx, renderer);
+                redraw_modal_guarded(&**m, &app.buf, &app.state, ctx, renderer);
             }
             for ev in deferred {
                 handle_input(app, ctx, renderer, ev)?;
@@ -11443,6 +11391,9 @@ fn handle_input(
                             // The panel owns the next frame now; skip the idle
                             // redraw below so we don't clobber it.
                             return Ok(());
+                        }
+                        if matches!(app.state.phase, UiPhase::Idle) {
+                            flush_deferred_background_notices(&mut app.state, renderer);
                         }
                         redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
                     }
@@ -16536,6 +16487,54 @@ fn deliver_user_input_batch(
 /// Render the result of an async /plugin operation. Mirrors the messages
 /// emitted by the previous synchronous path in `handle_plugin` so users see
 /// the same wording — only the timing changes.
+fn handle_plugin_job_tick(
+    ev: jeikcode_capabilities::plugin::PluginJobEvent,
+    app: &mut App,
+    ctx: &mut LoopCtx,
+    renderer: &mut dyn Renderer,
+) {
+    // Let an open modal (the interactive /plugin manager) refresh
+    // its cached lists from this job's result first.
+    let mut closed = false;
+    if let Some(m) = app.active_modal.as_mut() {
+        m.on_plugin_event(&ev);
+        if m.close_requested() {
+            app.active_modal = None;
+            closed = true;
+        }
+    }
+    if closed {
+        redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
+    }
+    handle_plugin_job_event(ev, ctx, &mut app.state, renderer);
+    // For scrollback-based modals like OnboardingWizard, clear_screen before
+    // redrawing so background events never stack duplicate wizard frames.
+    if !closed {
+        if let Some(m) = app.active_modal.as_ref() {
+            redraw_modal_guarded(&**m, &app.buf, &app.state, ctx, renderer);
+        } else if matches!(app.state.phase, UiPhase::Idle) {
+            redraw_idle_plain(&app.buf, &app.state, ctx, renderer);
+        }
+    }
+}
+
+fn clear_screen_if_modal_redraw_requires_it(clears_screen: bool, renderer: &mut dyn Renderer) {
+    if clears_screen {
+        renderer.clear_screen();
+    }
+}
+
+fn redraw_modal_guarded(
+    modal: &dyn crate::modals::Modal,
+    buf: &Buffer,
+    state: &crate::state::UiState,
+    ctx: &LoopCtx,
+    renderer: &mut dyn Renderer,
+) {
+    clear_screen_if_modal_redraw_requires_it(modal.clears_screen_on_background_redraw(), renderer);
+    modal.draw(buf, state, ctx, renderer);
+}
+
 pub(super) fn handle_plugin_job_event(
     ev: jeikcode_capabilities::plugin::PluginJobEvent,
     ctx: &mut LoopCtx,
@@ -16653,31 +16652,7 @@ pub(super) fn handle_plugin_job_event(
                 ));
                 renderer.flush();
             }
-            // Startup marketplace bootstrap — auto-install (fresh clone on first
-            // launch), per-plugin auto-install-plugin, and auto-update (`git pull`
-            // on every launch) — all run in the background and are NON-FATAL (a
-            // failed clone/pull/plugin-install — offline, upstream down, git
-            // safe.directory ownership mismatch, no working git, one bad plugin —
-            // never affects chat). Surface them as a CALM one-line yellow Warning
-            // (first line only, dropping the multi-line git stderr / xcode-select /
-            // "To add an exception…" block) instead of a red multi-line "错误" dump
-            // that reads like a crash on a brand-new install. User-initiated plugin
-            // ops keep the red Error so genuine failures stay prominent.
-            if op == "auto-update" || op == "auto-install" || op == "auto-install-plugin" {
-                let detail = msg.lines().next().unwrap_or(msg.as_str());
-                let notice = crate::i18n::t(crate::i18n::Msg::PluginAutoUpdateSkipped { detail })
-                    .into_owned();
-                render_or_defer_background_notice(state, renderer, notice);
-            } else {
-                renderer.render(UiLine::Error(format!("{}: {}", op, msg)));
-            }
-        }
-        PluginJobEvent::GitNotFound => {
-            // Not an error — a friendly hint to guide the user to install git.
-            renderer.render(UiLine::CommandOutput(
-                crate::i18n::t(crate::i18n::Msg::PluginGitNotFound).into_owned(),
-            ));
-            renderer.flush();
+            renderer.render(UiLine::Error(format!("{}: {}", op, msg)));
         }
         PluginJobEvent::PluginAlreadyInstalled { id } => {
             // The files are already present, but this process may predate the
@@ -16886,6 +16861,7 @@ fn turn_summary_label(
     }
 }
 
+#[cfg(test)]
 fn render_or_defer_background_notice(
     state: &mut crate::state::UiState,
     renderer: &mut dyn Renderer,
@@ -16948,6 +16924,7 @@ mod background_notice_tests {
     struct CaptureRenderer {
         lines: Vec<UiLine>,
         flushes: usize,
+        clear_screens: usize,
     }
 
     impl Renderer for CaptureRenderer {
@@ -16961,7 +16938,9 @@ mod background_notice_tests {
 
         fn shutdown(&mut self) {}
         fn reset(&mut self) {}
-        fn clear_screen(&mut self) {}
+        fn clear_screen(&mut self) {
+            self.clear_screens += 1;
+        }
         fn suspend_for_external(&mut self) {}
         fn resume_from_external(&mut self) {}
         fn flush_deferred(&mut self) {}
@@ -17055,6 +17034,15 @@ mod background_notice_tests {
                 if message == "market failed"
         ));
         assert!(state.deferred_background_notices.is_empty());
+    }
+
+    #[test]
+    fn clear_screen_guard_only_clears_for_scrollback_modals() {
+        let mut renderer = CaptureRenderer::default();
+        clear_screen_if_modal_redraw_requires_it(false, &mut renderer);
+        assert_eq!(renderer.clear_screens, 0);
+        clear_screen_if_modal_redraw_requires_it(true, &mut renderer);
+        assert_eq!(renderer.clear_screens, 1);
     }
 }
 

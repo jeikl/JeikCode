@@ -9,7 +9,11 @@ import { Sidebar } from './components/Sidebar';
 import { RenameDialog, DeleteDialog } from './components/SessionDialogs';
 import { CwdPicker } from './components/CwdPicker';
 import { DesktopClosePromptDialog } from './components/DesktopClosePromptDialog';
-import { onboardingDone } from './lib/onboarding';
+import {
+  clearOnboardingDone,
+  onboardingDone,
+  shouldOpenOnboardingAfterUpgradeCheck,
+} from './lib/onboarding';
 import { LiveReviewState, NotificationDock } from './components/NotificationDock';
 import { onGlobalEvent, startGlobalEventStream } from './lib/globalEvents';
 import { clearCompletedBadgeIds, isUserDrivenScroll, nextCompletedBadgeIds } from './lib/completedBadge';
@@ -515,7 +519,18 @@ export function App() {
     }
   }, [updateDead]);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const onboardingHandledRef = useRef(false);
   const [configDiffs, setConfigDiffs] = useState<ConfigDiffItem[] | null>(null);
+  const openOnboardingIfNeededAfterDiffSync = useCallback(() => {
+    if (onboardingDone() || onboardingHandledRef.current) return;
+    getModels()
+      .then((models) => {
+        if (models.length === 0 && !onboardingDone() && !onboardingHandledRef.current) {
+          setShowOnboarding(true);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     // 软刷新：不重挂任何组件，只让侧栏重新对账；运行态由全局 activity 事件维护。
@@ -894,22 +909,20 @@ export function App() {
   const [isLanding, setIsLanding] = useState(true);
 
   useEffect(() => {
-    let desktop = false;
     try {
-      desktop = new URLSearchParams(window.location.search).get('desktop') === '1';
-      if (desktop) {
+      if (new URLSearchParams(window.location.search).get('desktop') === '1') {
         window.sessionStorage.setItem('jeikcode_desktop', '1');
-      } else {
-        desktop = window.sessionStorage.getItem('jeikcode_desktop') === '1';
       }
     } catch {
-      desktop = false;
+      /* ignore */
     }
-    if (!desktop || onboardingDone()) return;
+    if (onboardingDone()) return;
     let cancelled = false;
     getModels()
       .then((models) => {
-        if (!cancelled && models.length === 0) setShowOnboarding(true);
+        if (!cancelled && models.length === 0 && !onboardingHandledRef.current) {
+          setShowOnboarding(true);
+        }
       })
       .catch(() => {});
     return () => {
@@ -1126,9 +1139,25 @@ export function App() {
     const fetchConfigUpgrade = () => {
       if (cancelled) return;
       fetchUpgradeDiffs(true, false)
-        .then((res) => {
-          if (!cancelled && res.should_prompt && res.diffs.length > 0) {
+        .then(async (res) => {
+          if (cancelled) return;
+          const hasUpgradeModal = Boolean(res.should_prompt && res.diffs.length > 0);
+          if (hasUpgradeModal) {
             setConfigDiffs(res.diffs);
+          }
+          if (res.bootstrapped || (!hasUpgradeModal && !onboardingDone())) {
+            const models = await getModels().catch(() => null);
+            if (cancelled || !models) return;
+            const decision = shouldOpenOnboardingAfterUpgradeCheck({
+              bootstrapped: res.bootstrapped,
+              shouldPrompt: res.should_prompt,
+              diffsCount: res.diffs.length,
+              modelsCount: models.length,
+              done: onboardingDone(),
+              handledInSession: onboardingHandledRef.current,
+            });
+            if (decision.clearDone) clearOnboardingDone();
+            if (decision.openOnboarding) setShowOnboarding(true);
           }
         })
         .catch(() => {});
@@ -2338,10 +2367,13 @@ export function App() {
           />
         </LazyBoundary>
       )}
-      {showOnboarding && (
+      {showOnboarding && !(configDiffs && configDiffs.length > 0) && (
         <LazyBoundary>
           <OnboardingWizard
-            onClose={() => setShowOnboarding(false)}
+            onClose={() => {
+              onboardingHandledRef.current = true;
+              setShowOnboarding(false);
+            }}
             onConfigureModel={() => setSettingsSection('model')}
           />
         </LazyBoundary>
@@ -2356,9 +2388,11 @@ export function App() {
               if (count > 0) {
                 showToast(t('configSync.successToast', { n: count }), 'success');
               }
+              openOnboardingIfNeededAfterDiffSync();
             }}
             onSkip={() => {
               setConfigDiffs(null);
+              openOnboardingIfNeededAfterDiffSync();
             }}
           />
         </LazyBoundary>

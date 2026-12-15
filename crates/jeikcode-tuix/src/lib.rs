@@ -710,49 +710,6 @@ pub async fn run(
         tui_start.elapsed().as_millis()
     );
 
-    // ── Plugin marketplace bootstrap (detached) ──
-    //
-    // Auto-install of the default skills marketplace + post-self-upgrade
-    // `git pull` of every installed marketplace. Both run git subprocesses
-    // inline (1–3s warm, 5–10s on first clone) — keeping them on the
-    // critical path used to delay the input box by the same amount. Now
-    // we hand the work to `spawn_blocking`, refresh the shared
-    // `SkillRegistry` once the disk side-effects land, then forward each
-    // resulting `PluginJobEvent` through `plugin_job_tx` so the event
-    // loop's existing `handle_plugin_job_event` renders the same toast
-    // the synchronous `/plugin install` path would emit (e.g.
-    // "marketplace `jeikcode` added at abc1234 (3 plugins)" ).
-    // The user sees the install land as a regular body row instead of
-    // a silent file-system mutation. Worst case the user types `/`
-    // before the install settles — they see an empty / partial menu
-    // and the toast arrives a beat later; acceptable trade-off vs.
-    // burning 5–10s on every first launch.
-    {
-        let cfg = config.clone();
-        let registry = skill_registry.clone();
-        let work_dir = working_dir.clone();
-        let wake = wake_tx.clone();
-        let job_tx = plugin_job_tx.clone();
-        tokio::spawn(async move {
-            let events = tokio::task::spawn_blocking(move || {
-                let events = jeikcode_capabilities::plugin::bootstrap::run_startup_hooks(&cfg);
-                // Refresh the shared SkillRegistry from disk so the
-                // freshly-installed skills are visible to the slash
-                // menu + agent loop without a restart.
-                if let Ok(mut guard) = registry.write() {
-                    let _ = event_loop::reload_skill_registry(&mut guard, &work_dir);
-                }
-                events
-            })
-            .await
-            .unwrap_or_default();
-            for ev in events {
-                let _ = job_tx.send(ev);
-            }
-            let _ = wake.try_send(());
-        });
-    }
-
     let (runtime_event_tx, runtime_event_rx) =
         tokio::sync::mpsc::unbounded_channel::<event_loop::bg_runtime::RuntimeEvent>();
     event_loop::bg_runtime::spawn_event_forwarder(

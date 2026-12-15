@@ -28699,6 +28699,7 @@ pub struct ServerOpts {
 pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     use axum::routing::{patch, put};
     crate::logging::init_process_file_logging("jeikcode-daemon.log", "jeikcode-daemon");
+    let _ = crate::api_update::bootstrap_initial_assets_on_startup();
 
     let ServerOpts {
         host,

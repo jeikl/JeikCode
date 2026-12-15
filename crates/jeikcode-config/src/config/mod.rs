@@ -980,14 +980,6 @@ pub struct Config {
     /// configs → defaults to `dark` (legacy behaviour).
     #[serde(default)]
     pub ui: UiConfig,
-    /// Plugin marketplace bootstrap + auto-update behaviour. Missing
-    /// from older configs → both knobs default to `true`, matching the
-    /// "ship batteries included" UX: first-startup auto-installs the
-    /// official `jeikcode-plugins-official` marketplace, and an in-place
-    /// version upgrade silently `git pull`s every installed marketplace so
-    /// plugins track the binary.
-    #[serde(default)]
-    pub plugin: PluginConfig,
     /// Web search backend. Missing from older configs → defaults to the
     /// `exa` provider (reachable without a VPN, returns LLM-ready result
     /// text). Set `provider = "duckduckgo"` to restore the legacy
@@ -1056,38 +1048,6 @@ impl Default for WebSearchConfig {
         Self {
             provider: default_search_provider(),
             api_key: None,
-        }
-    }
-}
-
-/// Plugin / marketplace bootstrap configuration. Persisted as the
-/// `[plugin]` table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginConfig {
-    /// First-startup behaviour: when true (default), jeikcode runs a
-    /// one-time `git clone` of the official `jeikcode-plugins-official`
-    /// marketplace into `$JEIKCODE_HOME/plugins/marketplaces/`. A marker
-    /// file (`~/.jeikcode/.plugin_bootstrap_v2`) is touched after the
-    /// first attempt — set or unset — so the install fires exactly
-    /// once per user. A subsequent `/plugin marketplace remove` is
-    /// respected; the marker stays in place and the directory is NOT
-    /// recreated. To force a re-bootstrap, delete the marker.
-    #[serde(default)]
-    pub auto_install_default_skills: bool,
-    /// Per-startup sync: when true, every startup runs
-    /// `git pull --ff-only` on all installed marketplaces so plugins
-    /// stay in sync with the remote. Failures (no network, fast-forward
-    /// conflict from local edits) are warned and ignored — never block
-    /// startup.
-    #[serde(default)]
-    pub auto_update_marketplaces: bool,
-}
-
-impl Default for PluginConfig {
-    fn default() -> Self {
-        Self {
-            auto_install_default_skills: false,
-            auto_update_marketplaces: false,
         }
     }
 }
@@ -1296,7 +1256,6 @@ impl Default for Config {
             vision_preprocessor_provider: None,
             language: None,
             ui: UiConfig::default(),
-            plugin: PluginConfig::default(),
             web_search: WebSearchConfig::default(),
             keep_interrupted_context: true,
             github_logo: true,
@@ -3112,7 +3071,6 @@ model = "missing-type"
             vision_preprocessor_provider: None,
             language: None,
             ui: Default::default(),
-            plugin: Default::default(),
             web_search: Default::default(),
             keep_interrupted_context: false,
             github_logo: true,
@@ -3673,6 +3631,9 @@ mod reflection_config_tests {
 default_provider = "claude"
 reflection_cadence = 7
 [providers]
+[plugin]
+auto_install_default_skills = true
+auto_update_marketplaces = true
 "#;
         let _cfg: Config = toml::from_str(toml_text).expect("legacy field ignored");
     }

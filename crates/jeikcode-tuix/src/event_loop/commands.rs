@@ -2140,7 +2140,8 @@ fn execute_slash_command_impl(
             renderer.flush();
 
             let force = arg.trim() == "--force" || arg.trim() == "-f";
-            let result = jeikcode_coding::config_sync::apply_all_bundled_assets(&config_dir, force);
+            let result =
+                jeikcode_coding::config_sync::apply_all_bundled_assets_quiet(&config_dir, force);
             match result {
                 Ok(applied_count) => {
                     let _ = jeikcode_coding::config_sync::set_last_seen_version(

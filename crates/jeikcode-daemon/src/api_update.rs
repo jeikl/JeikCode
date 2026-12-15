@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::AppState;
 use jeikcode_coding::config_sync::{
     apply_selected_diffs, current_assets_marker, get_last_seen_version, scan_jeikcode_config_diffs,
-    set_last_seen_version, ConfigDiffItem,
+    seed_initial_assets_if_empty, set_last_seen_version, ConfigDiffItem,
 };
 use jeikcode_config::config::Config;
 
@@ -1665,58 +1665,114 @@ pub struct UpgradeDiffsQuery {
     pub force: Option<bool>,
 }
 
+static DAEMON_BOOTSTRAPPED_INITIAL_ASSETS: AtomicBool = AtomicBool::new(false);
+
+/// 在服务端启动时检查配置目录是否尚未初始化或资产全为空；若是，则静默写入全量默认资产并标记本次启动完成过冷引导。
+pub fn bootstrap_initial_assets_on_startup() -> bool {
+    if jeikcode_config::config::runtime_state::is_dead() {
+        return false;
+    }
+    let home = Config::config_dir();
+    match seed_initial_assets_if_empty(&home) {
+        Ok(true) => {
+            DAEMON_BOOTSTRAPPED_INITIAL_ASSETS.store(true, Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
 #[derive(Serialize)]
 pub struct UpgradeDiffsResponse {
     pub should_prompt: bool,
+    pub bootstrapped: bool,
     pub current_version: String,
     pub last_seen_version: Option<String>,
     pub diffs: Vec<ConfigDiffItem>,
 }
 
-/// GET /api/config/upgrade-diffs
-pub async fn get_upgrade_diffs(Query(query): Query<UpgradeDiffsQuery>) -> impl IntoResponse {
-    let home = Config::config_dir();
+pub(crate) fn compute_upgrade_diffs_response_in(
+    home: &std::path::Path,
+    first_launch: bool,
+    force: bool,
+    daemon_bootstrapped: bool,
+) -> UpgradeDiffsResponse {
     let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
     let current_marker = current_assets_marker();
-    let last_seen = get_last_seen_version(&home);
 
-    if jeikcode_config::config::runtime_state::is_dead() {
-        return Json(UpgradeDiffsResponse {
-            should_prompt: false,
-            current_version: current_ver,
-            last_seen_version: last_seen,
-            diffs: Vec::new(),
-        });
-    }
+    let just_bootstrapped = if !force {
+        seed_initial_assets_if_empty(home).unwrap_or(false)
+    } else {
+        false
+    };
+    let bootstrapped = !force && (just_bootstrapped || daemon_bootstrapped);
+    let last_seen = get_last_seen_version(home);
 
-    let diffs = scan_jeikcode_config_diffs(&home);
+    let diffs = scan_jeikcode_config_diffs(home);
 
     if diffs.is_empty() {
         // 无差异，自动对齐版本+内置资产指纹标记
-        let _ = set_last_seen_version(&home, &current_marker);
-        return Json(UpgradeDiffsResponse {
+        let _ = set_last_seen_version(home, &current_marker);
+        return UpgradeDiffsResponse {
             should_prompt: false,
+            bootstrapped,
             current_version: current_ver,
             last_seen_version: last_seen,
             diffs: Vec::new(),
-        });
+        };
     }
 
-    let should_prompt = if query.force.unwrap_or(false) {
+    let should_prompt = if force {
         true
-    } else if query.first_launch.unwrap_or(false) {
+    } else if bootstrapped {
+        // 首次安装/空资产静默覆盖完成，绝不再弹出差异框
+        false
+    } else if first_launch {
         // 使用 `v<version>#<assets_hash>` 比对：即便同版本号更新了提示词/默认配置，首次启动也弹窗确认
         last_seen.as_deref() != Some(current_marker.as_str())
     } else {
         true
     };
 
-    Json(UpgradeDiffsResponse {
+    UpgradeDiffsResponse {
         should_prompt,
+        bootstrapped,
         current_version: current_ver,
         last_seen_version: last_seen,
         diffs,
-    })
+    }
+}
+
+/// GET /api/config/upgrade-diffs
+pub async fn get_upgrade_diffs(Query(query): Query<UpgradeDiffsQuery>) -> impl IntoResponse {
+    let home = Config::config_dir();
+    let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let last_seen = get_last_seen_version(&home);
+
+    if jeikcode_config::config::runtime_state::is_dead() {
+        return Json(UpgradeDiffsResponse {
+            should_prompt: false,
+            bootstrapped: false,
+            current_version: current_ver,
+            last_seen_version: last_seen,
+            diffs: Vec::new(),
+        });
+    }
+
+    let first_launch = query.first_launch.unwrap_or(false);
+    let force = query.force.unwrap_or(false);
+    let daemon_bootstrapped = if first_launch && !force {
+        DAEMON_BOOTSTRAPPED_INITIAL_ASSETS.swap(false, Ordering::Relaxed)
+    } else {
+        false
+    };
+
+    Json(compute_upgrade_diffs_response_in(
+        &home,
+        first_launch,
+        force,
+        daemon_bootstrapped,
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1766,6 +1822,7 @@ pub async fn apply_diffs(
     }
 
     let applied_count = apply_selected_diffs(selected_items);
+    jeikcode_coding::custom_prompts::invalidate_prompts_cache_for(&home);
     let _ = set_last_seen_version(&home, &current_marker);
 
     if applied_count > 0 {
@@ -2033,5 +2090,39 @@ mod tests {
         let mut missing_flag = HeaderMap::new();
         missing_flag.insert(header::HOST, HeaderValue::from_static("127.0.0.1:13457"));
         assert!(!is_authorized_desktop_installer_request(&missing_flag));
+    }
+
+    #[test]
+    fn test_compute_upgrade_diffs_response_silently_bootstraps_empty_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        let res = compute_upgrade_diffs_response_in(home, true, false, false);
+        assert!(res.bootstrapped);
+        assert!(!res.should_prompt);
+        assert!(res.diffs.is_empty());
+        assert_eq!(
+            get_last_seen_version(home).as_deref(),
+            Some(current_assets_marker().as_str())
+        );
+
+        // 模拟服务端启动阶段已先完成了引导（daemon_bootstrapped = true），首次 WebUI 查询仍透传 bootstrapped
+        let res_from_startup = compute_upgrade_diffs_response_in(home, true, false, true);
+        assert!(res_from_startup.bootstrapped);
+        assert!(!res_from_startup.should_prompt);
+        assert!(res_from_startup.diffs.is_empty());
+    }
+
+    #[test]
+    fn test_compute_upgrade_diffs_response_prompts_on_existing_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join("prompts")).unwrap();
+        std::fs::write(home.join("prompts/System Rules.md"), "legacy custom prompt").unwrap();
+
+        let res = compute_upgrade_diffs_response_in(home, true, false, false);
+        assert!(!res.bootstrapped);
+        assert!(res.should_prompt);
+        assert!(!res.diffs.is_empty());
     }
 }
