@@ -481,21 +481,33 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
 
         // 清理已移出配置体系的历史顶层字段与子表废弃字段。
         exist_tab.remove("auto_commit");
+        exist_tab.remove("loop_config");
+        exist_tab.remove("notifications");
+        exist_tab.remove("offline_mode");
+        exist_tab.remove("offline_note");
+        exist_tab.remove("datalog");
+        exist_tab.remove("telemetry");
         if let Some(toml::Value::Table(ref mut ui_tab)) = exist_tab.get_mut("ui") {
             ui_tab.remove("auto_copy_on_select");
         }
 
-        // `[subagent]`：清理历史残留字段并同步 `max_concurrent` 默认值（允许子代理无上限并发）
-        if let (Some(toml::Value::Table(ref mut exist_sub)), Some(toml::Value::Table(tmpl_sub))) =
-            (exist_tab.get_mut("subagent"), new_tab.get("subagent"))
-        {
+        // `[subagent]`：清理历史残留字段（含已下线的 `max_concurrent`）。
+        if let Some(toml::Value::Table(ref mut exist_sub)) = exist_tab.get_mut("subagent") {
             exist_sub.remove("enabled");
             exist_sub.remove("initial_turns");
             exist_sub.remove("max_turns");
             exist_sub.remove("timeout_secs");
-            if let Some(mc) = tmpl_sub.get("max_concurrent") {
-                exist_sub.insert("max_concurrent".to_string(), mc.clone());
-            }
+            exist_sub.remove("max_concurrent");
+        }
+
+        // `[coding]`：清理已下线的 `max_rounds`。
+        if let Some(toml::Value::Table(ref mut coding_tab)) = exist_tab.get_mut("coding") {
+            coding_tab.remove("max_rounds");
+        }
+
+        // `[tools]`：清理已下线的 `[tools.todo]` 子表。
+        if let Some(toml::Value::Table(ref mut tools_tab)) = exist_tab.get_mut("tools") {
+            tools_tab.remove("todo");
         }
 
         // `[tools.tool_output]`：清理静态字节阈值字段，并将未改动的 3 元组 `no_fold_tools` 同步为最新默认白名单。
@@ -527,6 +539,7 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
             .and_then(|tools| tools.get_mut("bash"))
             .and_then(|v| v.as_table_mut())
         {
+            bash.remove("default_timeout_secs");
             bash.remove("silent_kill_secs");
             bash.remove("second_levell_secs");
             bash.remove("long_bash_command_keyword");
@@ -572,19 +585,6 @@ pub fn merge_user_config_preserving_models(existing: &str, new_template: &str) -
                     toml::Value::Float(jeikcode_config::config::DEFAULT_COMPACT_THRESHOLD),
                 );
             }
-        }
-
-        // `[datalog]` 仅补齐安全默认上限，不强行改写用户显式开启状态
-        if let Some(toml::Value::Table(ref mut datalog_tab)) = exist_tab.get_mut("datalog") {
-            datalog_tab
-                .entry("enabled".to_string())
-                .or_insert_with(|| toml::Value::Boolean(false));
-            datalog_tab
-                .entry("max_total_mb".to_string())
-                .or_insert_with(|| toml::Value::Integer(512));
-            datalog_tab
-                .entry("max_days".to_string())
-                .or_insert_with(|| toml::Value::Integer(7));
         }
     }
 
@@ -1488,9 +1488,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn subagent_concurrency_default_syncs_over_existing_user_value() {
-        // 存量用户的 [subagent] max_concurrent 必须被新模板覆盖（模型/账号仍保留），
-        // 否则“取消子代理并发上限”这个新默认值永远传不到老用户。
+    fn subagent_legacy_max_concurrent_is_removed_on_sync() {
         let existing = r#"
 default_model = "gpt-5.1"
 language = "zh-CN"
@@ -1504,10 +1502,13 @@ max_rounds = 230
         let merged_val: toml::Value = toml::from_str(&merged).unwrap();
 
         let subagent = merged_val.get("subagent").expect("[subagent] table");
+        assert!(
+            subagent.get("max_concurrent").is_none(),
+            "superseded max_concurrent must be removed"
+        );
         assert_eq!(
-            subagent.get("max_concurrent").and_then(|v| v.as_integer()),
-            Some(0),
-            "shipped default must win: 0 = unbounded"
+            subagent.get("max_rounds").and_then(|v| v.as_integer()),
+            Some(230)
         );
         // upgrade 不得回退用户的模型与语言选择。
         assert_eq!(
@@ -1754,8 +1755,11 @@ safe = "model-name" # token = "in-comment"
     }
 
     #[test]
-    fn fill_missing_defaults_preserves_user_network_proxy_web_search_and_datalog() {
+    fn fill_missing_defaults_preserves_user_network_and_strips_removed_legacy_sections() {
         let existing = r#"
+offline_mode = "on"
+offline_note = "internal npm mirror"
+
 [network]
 timeout_secs = 99
 
@@ -1765,8 +1769,14 @@ http = "http://127.0.0.1:7890"
 [web_search]
 enabled = false
 
+[notifications]
+enabled = false
+
 [datalog]
 enabled = true
+
+[telemetry]
+enabled = false
 "#;
         let template = include_str!("../assets/default-config.toml");
         let merged = merge_user_config_preserving_models(existing, template);
@@ -1777,14 +1787,20 @@ enabled = true
             Some("http://127.0.0.1:7890")
         );
         assert_eq!(val["web_search"]["enabled"].as_bool(), Some(false));
-        assert_eq!(val["datalog"]["enabled"].as_bool(), Some(true));
-        assert_eq!(val["datalog"]["max_total_mb"].as_integer(), Some(512));
+        assert!(val.get("offline_mode").is_none());
+        assert!(val.get("offline_note").is_none());
+        assert!(val.get("notifications").is_none());
+        assert!(val.get("datalog").is_none());
+        assert!(val.get("telemetry").is_none());
     }
 
     #[test]
     fn merge_removes_superseded_tool_output_bytes_and_migrates_exact_legacy_defaults() {
         let existing = r#"
 auto_commit = true
+
+[loop_config]
+max_rounds = 50
 
 [ui]
 auto_copy_on_select = true
@@ -1797,10 +1813,16 @@ timeout_secs = 900
 max_concurrent = 4
 
 [coding]
+max_rounds = 120
 compact_threshold = 0.9
 compact_max_tokens = 350000
 
+[tools.todo]
+enabled = false
+eager = "always"
+
 [tools.bash]
+default_timeout_secs = 120
 max_timeout_secs = 1800
 silent_kill_secs = 60
 second_levell_secs = 120
@@ -1818,11 +1840,16 @@ no_fold_tools = ["code_explore", "web_fetch", "web_search"]
         let merged = merge_user_config_preserving_models(existing, template);
         let val: toml::Value = toml::from_str(&merged).unwrap();
         assert!(val.get("auto_commit").is_none());
+        assert!(val.get("loop_config").is_none());
         assert!(val["ui"].get("auto_copy_on_select").is_none());
         assert!(val["subagent"].get("enabled").is_none());
         assert!(val["subagent"].get("initial_turns").is_none());
         assert!(val["subagent"].get("max_turns").is_none());
         assert!(val["subagent"].get("timeout_secs").is_none());
+        assert!(val["subagent"].get("max_concurrent").is_none());
+        assert!(val["coding"].get("max_rounds").is_none());
+        assert!(val["tools"].get("todo").is_none());
+        assert!(val["tools"]["bash"].get("default_timeout_secs").is_none());
         assert!(val["coding"].get("compact_max_tokens").is_none());
         assert!(val["tools"]["bash"].get("silent_kill_secs").is_none());
         assert!(val["tools"]["bash"].get("second_levell_secs").is_none());

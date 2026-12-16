@@ -732,9 +732,6 @@ pub async fn fetch_release_by_tag(tag: &str) -> Result<ListedRelease> {
     if updates_disabled() {
         bail!("updates are disabled");
     }
-    if jeikcode_config::config::offline::is_offline_active() {
-        bail!("cannot fetch release notes in offline mode");
-    }
     let client = apply_proxy_policy(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(JEIKCODE_USER_AGENT)
@@ -773,9 +770,6 @@ pub struct ReleaseQuery {
 /// GitHub REST note repair.
 pub async fn get_releases(query: ReleaseQuery) -> Result<Vec<ListedRelease>> {
     if updates_disabled() {
-        return Ok(vec![]);
-    }
-    if jeikcode_config::config::offline::is_offline_active() {
         return Ok(vec![]);
     }
     let client = apply_proxy_policy(reqwest::Client::builder())
@@ -849,12 +843,9 @@ pub async fn list_releases() -> Result<Vec<ListedRelease>> {
     .await
 }
 
-/// Releases directly from GitHub, returning empty vec in offline mode.
+/// Releases directly from GitHub.
 pub async fn list_releases_from_github() -> Result<Vec<ListedRelease>> {
     if updates_disabled() {
-        return Ok(vec![]);
-    }
-    if jeikcode_config::config::offline::is_offline_active() {
         return Ok(vec![]);
     }
     list_releases().await
@@ -914,9 +905,6 @@ pub async fn fetch_manifest_for_tag(version: &str) -> Result<Manifest> {
     if updates_disabled() {
         bail!("updates are disabled");
     }
-    if jeikcode_config::config::offline::is_offline_active() {
-        bail!("cannot fetch update manifest in offline mode");
-    }
     let tag = normalize_version_tag(version);
     if tag == "v" {
         return Err(anyhow!("missing version"));
@@ -948,9 +936,6 @@ fn has_explicit_manifest_override() -> bool {
 pub async fn fetch_manifest_for_channel(channel: UpdateChannel) -> Result<Manifest> {
     if updates_disabled() {
         bail!("updates are disabled");
-    }
-    if jeikcode_config::config::offline::is_offline_active() {
-        bail!("cannot fetch update manifest in offline mode");
     }
     match channel {
         UpdateChannel::Stable => {
@@ -2372,9 +2357,6 @@ async fn fetch_json_with_retries<T: serde::de::DeserializeOwned>(url: &str) -> R
     if updates_disabled() {
         bail!("updates are disabled");
     }
-    if jeikcode_config::config::offline::is_offline_active() {
-        bail!("cannot fetch update manifest in offline mode");
-    }
     let client = apply_proxy_policy(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(JEIKCODE_USER_AGENT)
@@ -3417,7 +3399,7 @@ pub async fn prepare_deferred_upgrade(
     if is_package_managed() {
         return Ok(None);
     }
-    if jeikcode_config::config::offline::is_offline_active() || updates_disabled() {
+    if updates_disabled() {
         return Ok(None);
     }
     let target = detect_target().ok_or_else(|| {
@@ -4985,33 +4967,13 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
-    async fn offline_suppression_guards_manifest_and_deferred_upgrade() {
-        use jeikcode_config::config::offline::{seed_offline_verdict, OfflineMode};
-        seed_offline_verdict(OfflineMode::On, None);
-        let res = fetch_manifest_from_url("https://example.com/latest.json").await;
-        assert!(res.is_err());
-        let err_msg = res.unwrap_err().to_string();
-        assert!(err_msg.contains("offline mode"));
-
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let res_upgrade = prepare_deferred_upgrade("v0.1.0", tx).await;
-        assert!(matches!(res_upgrade, Ok(None)));
-
-        seed_offline_verdict(OfflineMode::Off, None);
-    }
-
     /// A single transient 5xx from the release CDN must not abort an upgrade:
     /// the manifest fetch retries and returns the next successful response.
     #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
     async fn manifest_fetch_retries_transient_5xx() {
-        use jeikcode_config::config::offline::{seed_offline_verdict, OfflineMode};
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        seed_offline_verdict(OfflineMode::Off, None);
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/latest.json"))
@@ -5036,13 +4998,10 @@ mod tests {
 
     /// 4xx means the URL/permissions are wrong — retrying only burns time.
     #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
     async fn manifest_fetch_does_not_retry_client_errors() {
-        use jeikcode_config::config::offline::{seed_offline_verdict, OfflineMode};
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        seed_offline_verdict(OfflineMode::Off, None);
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/latest.json"))

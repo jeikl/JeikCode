@@ -52,12 +52,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_mode::ApprovalMode;
+use crate::SessionMode;
 use crate::{
     process_chat_request, public_compat_model_id, resolve_chat_provider, ActiveChatAdmissionError,
     AppState, ChatEvent, ChatRequest, ImageInput, SessionSummary,
 };
 use jeikcode_config::config::Config;
-use jeikcode_telemetry::{CurrentContext, SessionMode};
 
 #[path = "compat_stream.rs"]
 mod compat_stream;
@@ -1064,7 +1064,6 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
     let session_key = Some(session_key_raw.clone());
     let active_chats = state.active_chats.clone();
     let mcp_pool = state.mcp_pool.clone();
-    let telemetry = state.telemetry.clone();
     let pending_permissions = state.pending_permissions.clone();
     let pending_user_inputs = state.pending_user_inputs.clone();
     let terminal_sent_inner = terminal_sent.clone();
@@ -1097,12 +1096,6 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
         "compat turn: API policy (Auto approval, no permission/user-input modals)"
     );
 
-    let ctx = CurrentContext {
-        mode: Some(SessionMode::Channel),
-        session_id: uuid::Uuid::parse_str(&session_id).ok(),
-        ..CurrentContext::current()
-    };
-
     let cleanup_chats = active_chats.clone();
     let cleanup_op = operation_id.clone();
     let err_tx = fan_tx.clone();
@@ -1110,27 +1103,23 @@ async fn run_compat_turn(state: AppState, turn: CompatTurn, format: WireFormat) 
     let interactive_user_input = policy.interactive_user_input;
     let http_cancel = cancel_token.clone();
     tokio::spawn(async move {
-        let result = CurrentContext::scope(ctx, || async move {
-            process_chat_request(
-                chat_req,
-                fan_tx,
-                cancel_token,
-                operation_id,
-                active_chats,
-                mcp_pool,
-                telemetry,
-                pending_permissions,
-                pending_user_inputs,
-                interactive_permission,
-                interactive_user_input,
-                terminal_sent_inner,
-                true,
-                // API turns always force Auto: the WebUI global mode switch must
-                // never leak into /v1/* behaviour.
-                policy.force_approval_mode,
-            )
-            .await
-        })
+        let result = process_chat_request(
+            chat_req,
+            fan_tx,
+            cancel_token,
+            operation_id,
+            active_chats,
+            mcp_pool,
+            pending_permissions,
+            pending_user_inputs,
+            interactive_permission,
+            interactive_user_input,
+            terminal_sent_inner,
+            true,
+            // API turns always force Auto: the WebUI global mode switch must
+            // never leak into /v1/* behaviour.
+            policy.force_approval_mode,
+        )
         .await;
         if let Err(e) = result {
             let _ = err_tx.send(ChatEvent::Error {

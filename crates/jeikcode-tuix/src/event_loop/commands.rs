@@ -181,12 +181,6 @@ fn render_welcome(renderer: &mut dyn Renderer, ctx: &LoopCtx) {
     });
 }
 
-pub(crate) fn bind_telemetry_to_session(ctx: &LoopCtx, session: &Session) {
-    if let Ok(uuid) = uuid::Uuid::parse_str(session.id.as_str()) {
-        ctx.telemetry.set_session_id(uuid);
-    }
-}
-
 fn short_task_name(task: &str) -> String {
     let first_line = task.lines().next().unwrap_or(task).trim();
     let mut out: String = first_line.chars().take(80).collect();
@@ -356,7 +350,6 @@ fn bind_spawned_foreground(
     ctx.foreground_runtime_id = runtime_id;
     ctx.current_session = session;
     ctx.live_binding = None;
-    bind_telemetry_to_session(ctx, &ctx.current_session);
     state.on_turn_complete();
     state.on_session_replaced();
     state.active_todos = crate::event_loop::todo_progress_from_board(&ctx.current_session.id)
@@ -402,7 +395,6 @@ fn adopt_session_as_view(
         ctx.runtime = outcome.resumed_endpoint.native;
         ctx.foreground_runtime_id = outcome.resumed_runtime_id;
         ctx.current_session = outcome.resumed_session;
-        bind_telemetry_to_session(ctx, &ctx.current_session);
         apply_resumed_runtime_state(state, outcome.resumed_state);
         schedule_resumed_runtime_replay(&mut ctx.foreground_replay_events, outcome.replay_events);
         ctx.live_binding = None;
@@ -622,13 +614,11 @@ pub(crate) fn apply_resume_outcome(
     renderer: &mut dyn Renderer,
     outcome: bg_runtime::ResumeOutcome,
 ) {
-    stop_active_loop(state, ctx);
     super::commit_working_dir_projection(ctx, outcome.resumed_working_dir.clone());
     let endpoint = outcome.resumed_endpoint;
     ctx.runtime = endpoint.native;
     ctx.foreground_runtime_id = outcome.resumed_runtime_id;
     ctx.current_session = outcome.resumed_session;
-    bind_telemetry_to_session(ctx, &ctx.current_session);
     apply_resumed_runtime_state(state, outcome.resumed_state);
     crate::modals::session_picker::replay_session(renderer, state, &ctx.current_session, true);
     schedule_resumed_runtime_replay(&mut ctx.foreground_replay_events, outcome.replay_events);
@@ -1273,145 +1263,6 @@ fn submit_agent_text(ctx: &LoopCtx, text: String) -> bool {
     }
 }
 
-/// Fire one iteration of a fixed-interval `/loop`.
-///
-/// Bumps the round, clears `due`, and re-arms `next_fire_at` (so the next
-/// wall-clock deadline is measured from *this* fire, not from when the
-/// previous payload eventually finished). Then dispatches the payload:
-///
-/// - `Prompt` → enqueue a `SendMessage` to the agent. Prompts can't be
-///   judged success/failure synchronously (the turn runs async), so they
-///   always reset `consecutive_failures` — the round either drives a turn
-///   to completion or the user stops the loop.
-/// - `Slash`  → run `execute_slash_command` inline; its `Result` decides
-///   whether `consecutive_failures` increments (3 in a row → `decide`
-///   returns `Stop`).
-///
-/// Callers must thread `execute_slash_command`'s extra params through so a
-/// slash payload can open modals / drive setup side-channels exactly as a
-/// typed command would.
-pub(crate) fn fire_interval_payload(
-    state: &mut UiState,
-    ctx: &mut LoopCtx,
-    renderer: &mut dyn Renderer,
-    active_modal: &mut Option<Box<dyn Modal>>,
-    setup_pending: &mut bool,
-) {
-    let payload = match ctx.loop_ctrl.as_mut() {
-        Some(c) => {
-            c.round += 1;
-            c.due = false;
-            c.next_fire_at = Some(std::time::Instant::now() + c.interval);
-            // `state.loop_round` is 0-based (self-paced feeds core's 0-based round
-            // here too); every display site adds +1. `c.round` is 1-based after the
-            // bump above, so subtract 1 to keep the interval path from showing one
-            // round too high (first fire = "round 1", not "round 2").
-            state.loop_round = c.round.saturating_sub(1);
-            c.payload.clone()
-        }
-        None => return,
-    };
-    match payload {
-        crate::event_loop::loop_ctrl::LoopPayload::Prompt(text) => {
-            let submitted = if ctx.live_binding.is_some() {
-                jeikcode_daemon::native_live::submit(text.into()).is_ok()
-            } else {
-                ctx.runtime
-                    .dispatch(jeikcode_coding::DriverCommand::Submit(text.into()))
-                    .is_ok()
-            };
-            if submitted {
-                state.on_submit();
-                if let Some(c) = ctx.loop_ctrl.as_mut() {
-                    c.consecutive_failures = 0;
-                    c.mark_turn_submitted();
-                }
-            } else if let Some(c) = ctx.loop_ctrl.as_mut() {
-                c.consecutive_failures = c.consecutive_failures.saturating_add(1);
-            }
-        }
-        crate::event_loop::loop_ctrl::LoopPayload::Slash { cmd, arg } => {
-            let name = cmd.trim_start_matches('/');
-            let res = execute_slash_command(
-                name,
-                &arg,
-                state,
-                ctx,
-                renderer,
-                active_modal,
-                setup_pending,
-            );
-            if let Some(c) = ctx.loop_ctrl.as_mut() {
-                if res.is_err() {
-                    c.consecutive_failures += 1;
-                } else {
-                    c.consecutive_failures = 0;
-                    if !matches!(state.phase, crate::state::UiPhase::Idle) {
-                        c.mark_turn_submitted();
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Fully stop any active `/loop`: sends `ClearLoop` to halt the core
-/// self-paced loop engine AND clears the TUI fixed-interval controller plus
-/// all three mirror fields. Idempotent — safe to call when no loop is active.
-pub(crate) fn stop_active_loop(state: &mut UiState, ctx: &mut LoopCtx) {
-    if ctx.loop_ctrl.is_some() || state.loop_label.is_some() {
-        ctx.runtime
-            .dispatch(jeikcode_coding::DriverCommand::StopLoop)
-            .ok();
-        ctx.loop_ctrl = None;
-        state.loop_label = None;
-        state.loop_round = 0;
-        state.loop_started_at = None;
-    }
-}
-
-/// Start a fixed-interval `/loop`: parse the raw payload into a
-/// `LoopPayload`, install a fresh `LoopController` on `ctx`, seed the
-/// status-bar label/round/start-clock, and fire the first iteration
-/// immediately (so `/loop 5m /foo` runs `/foo` now, then every 5m).
-///
-/// A payload starting with `/` is a slash command (split into cmd + arg on
-/// the first whitespace); anything else is a free-text prompt.
-pub(crate) fn start_interval_loop(
-    state: &mut UiState,
-    ctx: &mut LoopCtx,
-    renderer: &mut dyn Renderer,
-    secs: u64,
-    payload: String,
-    active_modal: &mut Option<Box<dyn Modal>>,
-    setup_pending: &mut bool,
-) {
-    let p = if payload.starts_with('/') {
-        let (cmd, arg) = payload
-            .split_once(char::is_whitespace)
-            .unwrap_or((payload.as_str(), ""));
-        crate::event_loop::loop_ctrl::LoopPayload::Slash {
-            cmd: cmd.to_string(),
-            arg: arg.trim().to_string(),
-        }
-    } else {
-        crate::event_loop::loop_ctrl::LoopPayload::Prompt(payload.clone())
-    };
-    let mut c = crate::event_loop::loop_ctrl::LoopController::new_interval(secs, p);
-    c.next_fire_at = Some(std::time::Instant::now() + c.interval);
-    // Honor the same TOML + env resolution as the runtime-owned self-paced
-    // loop. In particular, JEIKCODE_LOOP_MAX_ROUNDS=0 is unbounded here too.
-    c.max_rounds = jeikcode_coding::resolve_loop_max_rounds(
-        ctx.config.loop_config.max_rounds,
-        std::env::var("JEIKCODE_LOOP_MAX_ROUNDS").ok().as_deref(),
-    );
-    ctx.loop_ctrl = Some(c);
-    state.loop_label = Some(format!("{secs}s · {payload}"));
-    state.loop_round = 0;
-    state.loop_started_at = Some(std::time::Instant::now());
-    fire_interval_payload(state, ctx, renderer, active_modal, setup_pending);
-}
-
 pub(super) fn execute_slash_command(
     cmd: &str,
     arg: &str,
@@ -1877,19 +1728,6 @@ fn execute_slash_command_impl(
     // dedicated match arm — add the alias to COMMAND_ALIASES only.
     let cmd_lower = cmd.to_ascii_lowercase();
     let cmd = crate::commands::canonical_command_name(&cmd_lower);
-
-    // Emit use_command telemetry before dispatch so the event fires
-    // regardless of whether the command succeeds or errors out.
-    {
-        use jeikcode_telemetry::Event;
-        let cmd_name = cmd.trim_start_matches('/').to_string();
-        ctx.telemetry.track(Event::UseCommand {
-            type_: cmd_name,
-            success: Some(true),
-            error_kind: None,
-            error_data: None,
-        });
-    }
 
     match cmd {
         "quit" | "exit" => {
@@ -3715,95 +3553,6 @@ fn execute_slash_command_impl(
                 }
             }
         }
-        "loop" => {
-            use crate::event_loop::loop_parse::{parse_loop_arg, LoopArg};
-            match parse_loop_arg(arg) {
-                LoopArg::Status => {
-                    if let Some(ref label) = state.loop_label.clone() {
-                        let secs = state
-                            .loop_started_at
-                            .map(|t| t.elapsed().as_secs())
-                            .unwrap_or(0);
-                        let mins = secs / 60;
-                        let secs_rem = secs % 60;
-                        renderer.render(UiLine::CommandOutput(
-                            crate::i18n::t(crate::i18n::Msg::LoopStatus {
-                                label: label.as_str(),
-                                round: (state.loop_round + 1) as u32,
-                                mins,
-                                secs: secs_rem,
-                            })
-                            .into_owned(),
-                        ));
-                    } else {
-                        renderer.render(UiLine::CommandOutput(
-                            crate::i18n::t(crate::i18n::Msg::LoopNoActive).into_owned(),
-                        ));
-                    }
-                    renderer.flush();
-                }
-                LoopArg::Stop => {
-                    stop_active_loop(state, ctx);
-                    renderer.render(UiLine::CommandOutput(
-                        crate::i18n::t(crate::i18n::Msg::LoopCleared).into_owned(),
-                    ));
-                    renderer.flush();
-                }
-                LoopArg::SelfPaced { prompt } => {
-                    // Replace any existing loop (both self-paced core and
-                    // fixed-interval TUI controller) before setting a new one.
-                    stop_active_loop(state, ctx);
-                    if ctx
-                        .runtime
-                        .dispatch(jeikcode_coding::DriverCommand::StartLoop(prompt.clone()))
-                        .is_err()
-                    {
-                        renderer.render(UiLine::Error(t(Msg::CmdProviderUnavailable).into_owned()));
-                        renderer.flush();
-                        return Ok(());
-                    }
-                    state.loop_label = Some(prompt.clone());
-                    state.loop_round = 0;
-                    state.loop_started_at = Some(std::time::Instant::now());
-                    if submit_agent_text(ctx, prompt) {
-                        state.on_submit();
-                    }
-                    // Non-silent: /loop is live-only (persistence deferred) — tell the
-                    // user it won't come back after a restart/resume.
-                    renderer.render(UiLine::CommandOutput(
-                        crate::i18n::t(crate::i18n::Msg::LoopNoPersistHint).into_owned(),
-                    ));
-                }
-                LoopArg::Interval { secs, payload } => {
-                    // Fixed-interval mode: stop any currently running loop
-                    // (self-paced or fixed-interval) first, then install a
-                    // fresh wall-clock LoopController and fire the first
-                    // iteration now. The TUI event loop's deadline arm +
-                    // TurnComplete hook re-fire it on schedule while the agent
-                    // is idle (see run_loop / handle_loop_decision).
-                    stop_active_loop(state, ctx);
-                    start_interval_loop(
-                        state,
-                        ctx,
-                        renderer,
-                        secs,
-                        payload,
-                        active_modal,
-                        setup_pending,
-                    );
-                    // Non-silent: /loop is live-only (persistence deferred) — tell the
-                    // user it won't come back after a restart/resume.
-                    renderer.render(UiLine::CommandOutput(
-                        crate::i18n::t(crate::i18n::Msg::LoopNoPersistHint).into_owned(),
-                    ));
-                    renderer.flush();
-                }
-                LoopArg::Error(msg) => {
-                    renderer.render(UiLine::Error(msg));
-                    renderer.flush();
-                }
-            }
-        }
         "plugin" => {
             // Bare `/plugin` opens the interactive manager; subcommands
             // (`marketplace …`, `install x@mp`, …) keep their old behavior.
@@ -3945,29 +3694,6 @@ fn execute_slash_command_impl(
                     if let Some(rendered) = skill_invocation(ctx, other, arg) {
                         submit_agent_turn(ctx, state, rendered);
                     } else {
-                        // Unknown command — emit failure telemetry
-                        let available_commands: Vec<&str> =
-                            crate::commands::CommandRegistry::builtin()
-                                .all()
-                                .iter()
-                                .map(|command| command.name)
-                                .collect();
-                        ctx.telemetry.track(jeikcode_telemetry::Event::UseCommand {
-                            type_: other.to_string(),
-                            success: Some(false),
-                            error_kind: Some(jeikcode_telemetry::UseCommandErrorKind::NotFound),
-                            error_data: Some(
-                                serde_json::json!({
-                                    "command": other,
-                                    "duration_ms": 0,
-                                    "message": format!("Unknown command: {}", other),
-                                    "reason": "用户输入了不存在的斜杠命令",
-                                    "resolution": "使用 /help 查看所有可用命令",
-                                    "available_commands": available_commands,
-                                })
-                                .to_string(),
-                            ),
-                        });
                         render_custom_command_error(renderer, &CustomDispatch::NotFound, other);
                     }
                 }
@@ -5725,7 +5451,6 @@ pub(crate) fn reset_to_new_session(
     state: &mut UiState,
     renderer: &mut dyn Renderer,
 ) {
-    stop_active_loop(state, ctx);
     if let Err(error) = open_detached_new_session(ctx, state, renderer) {
         renderer.render(UiLine::Error(error));
         renderer.flush();

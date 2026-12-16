@@ -70,9 +70,6 @@ pub struct CodeArgs {
     /// Config file path (default: ~/.jeikcode/config.toml).
     #[arg(long)]
     pub config: Option<PathBuf>,
-    /// Disable anonymous usage telemetry for this invocation.
-    #[arg(long = "no-telemetry")]
-    pub no_telemetry: bool,
     /// Max seconds to wait for each stream event (liveness guard).
     #[arg(long, default_value_t = 180)]
     pub stream_timeout: u64,
@@ -157,12 +154,6 @@ pub async fn code(args: CodeArgs) -> Result<()> {
     cfg.timeouts = cfg
         .timeouts
         .with_content_liveness(std::time::Duration::from_secs(args.stream_timeout));
-    // Telemetry: the full host-loop instrumentation (turn-level TelemetryHook + tool
-    // middleware + the review-slot MeteredProvider) lights up purely from setting this —
-    // a disabled sink makes every emit a no-op. Flushed to disk on exit (below).
-    let telemetry = crate::tel::build_sink(args.config.as_deref(), args.no_telemetry);
-    crate::tel::maybe_show_notice(telemetry.is_enabled());
-    cfg.telemetry = Some(telemetry.clone());
 
     // Session mode: --resume <id> / --continue (latest) / fresh.
     let session = if let Some(id) = &args.resume {
@@ -251,7 +242,6 @@ pub async fn code(args: CodeArgs) -> Result<()> {
         }
         .await;
         finish(handle, task, session_id).await?;
-        telemetry.shutdown(crate::tel::FLUSH_TIMEOUT).await;
         return match outcome {
             Ok(Some(TurnOutcome::Completed(StopReason::Stopped))) => Ok(()),
             Ok(Some(TurnOutcome::Completed(other))) => {
@@ -307,9 +297,7 @@ pub async fn code(args: CodeArgs) -> Result<()> {
             break;
         }
     }
-    let r = finish(handle, task, session_id).await;
-    telemetry.shutdown(crate::tel::FLUSH_TIMEOUT).await;
-    r
+    finish(handle, task, session_id).await
 }
 
 /// One process-wide SIGINT listener feeding a channel — every prompt/select in the

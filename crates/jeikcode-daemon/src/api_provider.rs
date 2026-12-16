@@ -1708,17 +1708,19 @@ pub(crate) async fn list_upstream_models(
     let policy =
         jeikcode_capabilities::security::network::effective_upstream_models_policy(&config);
     let parsed_base =
-        match jeikcode_capabilities::security::network::validate_url(&resolved.base_url, policy) {
+        match jeikcode_capabilities::security::network::validate_url(&resolved.base_url, &policy) {
             Ok(url) => url,
             Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
         };
-    let dns_pin =
-        match jeikcode_capabilities::security::network::validate_and_pin_host(&parsed_base, policy)
-            .await
-        {
-            Ok(pin) => pin,
-            Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
-        };
+    let dns_pin = match jeikcode_capabilities::security::network::validate_and_pin_host(
+        &parsed_base,
+        &policy,
+    )
+    .await
+    {
+        Ok(pin) => pin,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, error).into_response(),
+    };
     // 探活分支：走与真实对话相同的 provider 链路，只发一条「Hi」（无工具/无系统提示词），
     // 无论成败都返回 200，由前端渲染 OK(绿)/Failed(红)。
     if req.probe {
@@ -1867,7 +1869,6 @@ fn build_probe_runtime_config(
             config,
             working_dir,
             Some(selection),
-            None,
             false,
             false,
         );
@@ -1883,7 +1884,6 @@ fn build_probe_runtime_config(
         let mut rt = jeikcode_coding::CodingRuntimeConfig::from_config(
             &jeikcode_config::config::Config::default(),
             working_dir,
-            None,
             None,
             false,
             false,
@@ -2054,9 +2054,9 @@ pub async fn fetch_upstream_models(
     let config = load_config().unwrap_or_default();
     let policy =
         jeikcode_capabilities::security::network::effective_upstream_models_policy(&config);
-    let parsed_base = jeikcode_capabilities::security::network::validate_url(base_url, policy)?;
+    let parsed_base = jeikcode_capabilities::security::network::validate_url(base_url, &policy)?;
     let dns_pin =
-        jeikcode_capabilities::security::network::validate_and_pin_host(&parsed_base, policy)
+        jeikcode_capabilities::security::network::validate_and_pin_host(&parsed_base, &policy)
             .await?;
     fetch_upstream_models_with_policy(
         protocol,
@@ -2106,7 +2106,7 @@ async fn fetch_upstream_models_with_policy(
         let mut unreachable_authorities: Vec<String> = Vec::new();
 
         for url in &candidates {
-            let cand_parsed = jeikcode_capabilities::security::network::validate_url(url, policy)?;
+            let cand_parsed = jeikcode_capabilities::security::network::validate_url(url, &policy)?;
             if !urls_share_origin(&cand_parsed, parsed_base) {
                 return Err(format!(
                     "candidate endpoint `{url}` diverged from validated upstream origin"
@@ -3534,12 +3534,12 @@ mod tests {
             jeikcode_config::security::NetworkPolicyConfig::local_default().effective();
         assert!(jeikcode_capabilities::security::network::validate_url(
             "http://127.0.0.1:11434/v1",
-            local_policy,
+            &local_policy,
         )
         .is_ok());
         assert!(jeikcode_capabilities::security::network::validate_url(
             "http://100.64.0.5:8080/v1",
-            local_policy,
+            &local_policy,
         )
         .is_ok());
 
@@ -3554,7 +3554,7 @@ mod tests {
             "file:///etc/passwd",
         ] {
             assert!(
-                jeikcode_capabilities::security::network::validate_url(bad, local_policy).is_err(),
+                jeikcode_capabilities::security::network::validate_url(bad, &local_policy).is_err(),
                 "must reject SSRF/scheme URL: {bad}"
             );
         }
@@ -3562,7 +3562,7 @@ mod tests {
             jeikcode_capabilities::security::network::validate_resolved_addrs(
                 "example.com",
                 vec![],
-                local_policy,
+                &local_policy,
             )
             .is_err()
         );
@@ -3573,7 +3573,7 @@ mod tests {
                     "1.1.1.1:443".parse().unwrap(),
                     "100.100.100.200:443".parse().unwrap(),
                 ],
-                local_policy,
+                &local_policy,
             )
             .is_err()
         );

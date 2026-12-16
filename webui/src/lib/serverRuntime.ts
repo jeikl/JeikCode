@@ -126,7 +126,7 @@ export interface ResolveDoneConfirmationInput {
 /**
  * 收到 `done` 终态后，结合服务端 `/chat/runtime` 权威快照决定前端收尾动作：
  * - 空闲或处于手动停止保护期内：直接收尾（`'finish'`）；
- * - 后台控制器（`loop` / `goal`）保持激活：保持停驻等待下一轮唤醒（`'wait_controller'`）；
+ * - 后台控制器（`goal`）保持激活：保持停驻等待下一轮唤醒（`'wait_controller'`）；
  * - `chat` 通道已切换为另一个不同 `turn_id` 或 `live` 在跑：重连新回合实时流（`'reattach_new_turn'`）；
  * - 同一回合仍在做收尾清理（`handle.shutdown().await` 等）：在有限退避次数内重试（`'retry_shutdown'`），耗尽后直接 `'finish'`，防止停在假忙碌与无限计时。
  */
@@ -137,7 +137,7 @@ export function resolveDoneConfirmation(
     return 'finish';
   }
   const source = input.runtime?.source;
-  if (source === 'loop' || source === 'goal') {
+  if (source === 'goal') {
     return 'wait_controller';
   }
   if (source === 'live') {

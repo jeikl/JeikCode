@@ -53,10 +53,6 @@ pub const POOL: &[Tip] = &[
         desc: Msg::WelcomeTipSession,
     },
     Tip {
-        cmd: "/loop",
-        desc: Msg::WelcomeTipLoop,
-    },
-    Tip {
         cmd: "/goal",
         desc: Msg::WelcomeTipGoal,
     },

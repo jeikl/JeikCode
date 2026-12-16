@@ -19,7 +19,6 @@ pub struct ProcdServiceOpts {
     pub no_token: bool,
     pub fixed_token: Option<String>,
     pub yolo: bool,
-    pub no_telemetry: bool,
 }
 
 /// Check whether the root path represents an OpenWrt system or one of its derivatives
@@ -97,9 +96,6 @@ pub fn render_procd_script(opts: &ProcdServiceOpts, env: &crate::systemd::Captur
 
     if opts.yolo {
         args.push("--yolo".to_string());
-    }
-    if opts.no_telemetry {
-        args.push("--no-telemetry".to_string());
     }
 
     let command_args = args.join(" ");
@@ -347,7 +343,6 @@ pub fn prompt_procd_setup(
     fixed_token: Option<&str>,
     display_token: Option<&str>,
     yolo: bool,
-    no_telemetry: bool,
     banner: &str,
 ) -> Result<bool> {
     if !cfg!(target_os = "linux") || !io::stdin().is_terminal() || !is_openwrt() {
@@ -419,7 +414,6 @@ pub fn prompt_procd_setup(
         no_token,
         fixed_token: unit_token,
         yolo,
-        no_telemetry,
     };
 
     let script_content = render_procd_script(&opts, &env);
@@ -532,7 +526,6 @@ mod tests {
             no_token: false,
             fixed_token: Some("anhuang520".to_string()),
             yolo: false,
-            no_telemetry: true,
         };
         let env = crate::systemd::CapturedEnv {
             user: "root".to_string(),
@@ -548,7 +541,6 @@ mod tests {
         assert!(script.contains("--host \"0.0.0.0\""));
         assert!(script.contains("--port 13457"));
         assert!(script.contains("--token \"anhuang520\""));
-        assert!(script.contains("--no-telemetry"));
         assert!(script.contains("procd_set_param respawn"));
         assert!(script.contains("JEIKCODE_HOST_SERVICE=\"jeikcode-13457\""));
         assert!(script.contains("JEIKCODE_HOME=\""));

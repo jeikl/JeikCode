@@ -6,7 +6,6 @@ exclude = ["desktop/src-tauri"]
 default-members = [
     "crates/jeikcode-cli",
     "crates/jeikcode-daemon",
-    "crates/jeikcode-telemetry",
     "crates/jeikcode-tuix",
 ]
 

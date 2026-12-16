@@ -74,11 +74,8 @@ pub use live_api::live_set_working_dir;
 pub use live_api::live_switch_session;
 pub mod auth_token;
 pub mod permission_bridge;
-mod telemetry_scope;
 mod terminal_session;
 pub mod webui;
-
-pub(crate) use telemetry_scope::daemon_scope;
 
 use axum::{
     extract::{
@@ -106,16 +103,21 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use jeikcode_auth as auth;
 use jeikcode_capabilities::mcp::McpRegistry;
 use jeikcode_capabilities::session::{SessionManager as NativeSessionManager, SessionStoreError};
 use jeikcode_coding::CodingRuntimeEvent;
 use jeikcode_config::config::Config;
-use jeikcode_telemetry::detect_repo_origin;
-use jeikcode_telemetry::{
-    config::{resolve, ProcessEnv},
-    CliOverride, CurrentContext, Event, RepoOrigin, SessionMode, Telemetry, TelemetryState,
-};
+
+/// Client surface driving a daemon turn or API request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    Ide,
+    Webui,
+    Channel,
+    Vscode,
+    Jetbrains,
+    JeikcodeAir,
+}
 
 const CHAT_REQUEST_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 /// Align user-input image payloads with `/chat` so snapshots (`MAX_SNAPSHOT_BYTES` = 64 MiB)
@@ -2084,28 +2086,8 @@ mod global_events_tests {
         }
     }
 
-    /// `/loop` / `/goal` 控制器也是「会话正在干活」的一部分：wakeup 等待期间
-    /// 没有执行中的回合，但控制器还挂着，不能被 `/chat/active` 当成空闲。
-    #[test]
-    fn controller_state_counts_as_running_until_it_is_released() {
-        let session_id = "controller-test-loop";
-        crate::note_loop_state(session_id, true, 2, "watch CI");
-        let state = crate::controller_state_for(session_id).expect("loop state must be recorded");
-        assert!(state.loop_active);
-        assert_eq!(state.loop_round, 2);
-        assert_eq!(state.loop_label, "watch CI");
-        assert!(crate::controller_running_session_ids()
-            .iter()
-            .any(|id| id == session_id));
-
-        // 控制器结束：记录仍在（保留最后一轮信息），但不再计入运行态。
-        crate::note_loop_state(session_id, false, 2, "watch CI");
-        assert!(crate::controller_state_for(session_id).is_some());
-        assert!(!crate::controller_running_session_ids()
-            .iter()
-            .any(|id| id == session_id));
-    }
-
+    /// `/goal` 控制器也是「会话正在干活」的一部分：评估期间
+    /// 虽然暂时没有执行中的回合，但控制器还挂着，不能被 `/chat/active` 当成空闲。
     #[test]
     fn goal_state_alone_keeps_the_session_running() {
         let session_id = "controller-test-goal";
@@ -6389,22 +6371,18 @@ mod compaction_phase_tests {
 /// `/loop` 在两次唤醒之间会进入 wakeup 等待：那一刻没有回合在执行，
 /// `ActiveChatRegistry` 与会话运行态注册表都如实报告「空闲」，但控制器还挂着，
 /// 下一轮随时开始。客户端若只据此熄灭 busy，就会出现「循环仍在输出、按钮/呼吸点
-/// 却是停止态，刷新才恢复」。这里把 `LoopChanged` / `GoalChanged` 收成一份进程级
+/// 却是停止态，刷新才恢复」。这里把 `GoalChanged` 收成一份进程级
 /// 状态，让 `/chat/active` 与 `/chat/runtime` 能如实回答「这个会话还有没有人在干活」。
 ///
 /// 每轮至少刷新一次 `updated_at`；超过 [`CONTROLLER_STALE_AFTER`] 未刷新即视为
 /// 控制器已消失，避免 runtime 崩溃/重启后永久占住运行态。
 #[derive(Clone, Debug, Default)]
 struct ControllerState {
-    loop_active: bool,
     goal_active: bool,
-    loop_round: u32,
-    loop_label: String,
     updated_at: Option<std::time::Instant>,
 }
 
-/// 控制器状态的保鲜窗口。`schedule_wakeup` 允许最长 3600s 的唤醒延迟，期间不会
-/// 再发 `LoopChanged`，所以窗口必须覆盖一整轮睡眠再留余量；超过即视为控制器
+/// 控制器状态的保鲜窗口。超过即视为控制器
 /// 已消失（runtime 崩溃/重启不会永久占住运行态）。
 const CONTROLLER_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(7200);
 
@@ -6420,25 +6398,6 @@ fn fresh_controller_state(state: &ControllerState) -> bool {
     state
         .updated_at
         .is_some_and(|at| at.elapsed() < CONTROLLER_STALE_AFTER)
-}
-
-/// Record the `/loop` controller state for a session (called from the runtime
-/// event projector; the daemon used to drop these events on the floor).
-fn note_loop_state(session_id: &str, active: bool, round: u32, label: &str) {
-    let session_id = session_id.trim();
-    if session_id.is_empty() {
-        return;
-    }
-    let mut guard = controller_states()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // 写路径顺便清掉过期条目：长期运行的 daemon 不会因为历史会话无限增长。
-    guard.retain(|_, state| fresh_controller_state(state));
-    let state = guard.entry(session_id.to_string()).or_default();
-    state.loop_active = active;
-    state.loop_round = round;
-    state.loop_label = label.to_string();
-    state.updated_at = Some(std::time::Instant::now());
 }
 
 /// Record the `/goal` controller state for a session.
@@ -6466,9 +6425,9 @@ fn controller_state_for(session_id: &str) -> Option<ControllerState> {
         .cloned()
 }
 
-/// 这个会话是否仍有已武装的运行时控制器（`/loop` 或 `/goal`）。
+/// 这个会话是否仍有已武装的运行时控制器（`/goal`）。
 fn session_controller_running(session_id: &str) -> bool {
-    controller_state_for(session_id).is_some_and(|state| state.loop_active || state.goal_active)
+    controller_state_for(session_id).is_some_and(|state| state.goal_active)
 }
 
 /// Sessions whose runtime still owns an armed controller. These must count as
@@ -6479,9 +6438,7 @@ fn controller_running_session_ids() -> Vec<String> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     guard
         .iter()
-        .filter(|(_, state)| {
-            fresh_controller_state(state) && (state.loop_active || state.goal_active)
-        })
+        .filter(|(_, state)| fresh_controller_state(state) && state.goal_active)
         .map(|(session_id, _)| session_id.clone())
         .collect()
 }
@@ -7231,10 +7188,6 @@ pub struct AppState {
     pub mcp_pool: Arc<jeikcode_capabilities::mcp::ProjectMcpPool>,
     /// Process-unique generation for invalidating daemon-owned operation IDs.
     pub(crate) daemon_instance_id: Arc<str>,
-    /// Shared telemetry handle (R1.4)
-    pub telemetry: Arc<Telemetry>,
-    /// Repo origin detected at daemon launch (R4.2)
-    pub repo_origin: RepoOrigin,
     /// Sender to trigger graceful shutdown via POST /shutdown (R7.1, R7.2)
     pub shutdown_tx: watch::Sender<bool>,
     /// Timestamp (unix ms) of last non-health HTTP request — used for idle timeout
@@ -9470,115 +9423,109 @@ pub(crate) fn update_project_state(project: &mut ProjectState, new_path: &std::p
 /// POST /cd - Change working directory (like /cd command)
 async fn change_dir(
     State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Json(req): Json<ChangeDirRequest>,
 ) -> impl IntoResponse {
-    let state_clone = state.clone();
-    daemon_scope(&state, None, client_mode, || async move {
-        let state = state_clone;
-        let mut project = state.project.write().await;
+    let mut project = state.project.write().await;
 
-        // Handle "-" to go back to previous directory
-        let new_path = if req.path == "-" {
-            match &project.previous_dir {
-                Some(prev) => prev.clone(),
-                None => {
-                    return Json(ChangeDirResponse {
-                        success: false,
-                        message: "No previous directory to go back to".to_string(),
-                        current_dir: project.working_dir.clone(),
-                        project_hash: hash_path(&project.working_dir),
-                    });
-                }
+    // Handle "-" to go back to previous directory
+    let new_path = if req.path == "-" {
+        match &project.previous_dir {
+            Some(prev) => prev.clone(),
+            None => {
+                return Json(ChangeDirResponse {
+                    success: false,
+                    message: "No previous directory to go back to".to_string(),
+                    current_dir: project.working_dir.clone(),
+                    project_hash: hash_path(&project.working_dir),
+                });
             }
+        }
+    } else {
+        // Expand ~ and make absolute
+        let expanded = if req.path.starts_with('~') {
+            jeikcode_config::util::real_home_dir()
+                .map(|h| {
+                    h.join(
+                        req.path
+                            .strip_prefix('~')
+                            .unwrap_or("")
+                            .trim_start_matches('/'),
+                    )
+                })
+                .unwrap_or_else(|| PathBuf::from(&req.path))
         } else {
-            // Expand ~ and make absolute
-            let expanded = if req.path.starts_with('~') {
-                jeikcode_config::util::real_home_dir()
-                    .map(|h| {
-                        h.join(
-                            req.path
-                                .strip_prefix('~')
-                                .unwrap_or("")
-                                .trim_start_matches('/'),
-                        )
-                    })
-                    .unwrap_or_else(|| PathBuf::from(&req.path))
-            } else {
-                PathBuf::from(&req.path)
-            };
-
-            let resolved = if expanded.is_absolute() {
-                expanded
-            } else {
-                project.working_dir.join(&expanded)
-            };
-
-            // Check if directory exists
-            if !resolved.exists() {
-                return Json(ChangeDirResponse {
-                    success: false,
-                    message: format!("Directory does not exist: {}", resolved.display()),
-                    current_dir: project.working_dir.clone(),
-                    project_hash: hash_path(&project.working_dir),
-                });
-            }
-
-            if !resolved.is_dir() {
-                return Json(ChangeDirResponse {
-                    success: false,
-                    message: format!("Not a directory: {}", resolved.display()),
-                    current_dir: project.working_dir.clone(),
-                    project_hash: hash_path(&project.working_dir),
-                });
-            }
-
-            resolved
+            PathBuf::from(&req.path)
         };
 
-        // Strip any `\\?\` verbatim prefix before it reaches working_dir /
-        // session cwd / hash, so a path that round-tripped through a
-        // `canonicalize()`-based client still groups with the plain TUI form.
-        let new_path = jeikcode_capabilities::pathnorm::strip_verbatim_path(&new_path);
-        // Fold case to the on-disk truth (Windows, bucket-safe) so a `/cd` with a
-        // differently-cased path doesn't leave the footer/new sessions drifting.
-        let new_path = normalize_working_dir_case(new_path);
+        let resolved = if expanded.is_absolute() {
+            expanded
+        } else {
+            project.working_dir.join(&expanded)
+        };
 
-        // When a native live runtime is attached, it is the working-directory
-        // owner. Reject the HTTP mutation if the runtime cannot accept the same
-        // transition; otherwise the UI state and the executing runtime diverge.
-        if let Ok(previous_binding) = crate::native_live::binding() {
-            if let Err(error) = crate::native_live::change_directory(new_path.clone()).await {
-                return Json(ChangeDirResponse {
-                    success: false,
-                    message: format!("Runtime rejected directory change: {error:?}"),
-                    current_dir: project.working_dir.clone(),
-                    project_hash: hash_path(&project.working_dir),
-                });
-            }
-            if let Some(session_id) = req
-                .session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|session_id| !session_id.is_empty())
-            {
-                if let Err(error) =
-                    crate::live_api::live_switch_session(session_id.to_string()).await
+        // Check if directory exists
+        if !resolved.exists() {
+            return Json(ChangeDirResponse {
+                success: false,
+                message: format!("Directory does not exist: {}", resolved.display()),
+                current_dir: project.working_dir.clone(),
+                project_hash: hash_path(&project.working_dir),
+            });
+        }
+
+        if !resolved.is_dir() {
+            return Json(ChangeDirResponse {
+                success: false,
+                message: format!("Not a directory: {}", resolved.display()),
+                current_dir: project.working_dir.clone(),
+                project_hash: hash_path(&project.working_dir),
+            });
+        }
+
+        resolved
+    };
+
+    // Strip any `\\?\` verbatim prefix before it reaches working_dir /
+    // session cwd / hash, so a path that round-tripped through a
+    // `canonicalize()`-based client still groups with the plain TUI form.
+    let new_path = jeikcode_capabilities::pathnorm::strip_verbatim_path(&new_path);
+    // Fold case to the on-disk truth (Windows, bucket-safe) so a `/cd` with a
+    // differently-cased path doesn't leave the footer/new sessions drifting.
+    let new_path = normalize_working_dir_case(new_path);
+
+    // When a native live runtime is attached, it is the working-directory
+    // owner. Reject the HTTP mutation if the runtime cannot accept the same
+    // transition; otherwise the UI state and the executing runtime diverge.
+    if let Ok(previous_binding) = crate::native_live::binding() {
+        if let Err(error) = crate::native_live::change_directory(new_path.clone()).await {
+            return Json(ChangeDirResponse {
+                success: false,
+                message: format!("Runtime rejected directory change: {error:?}"),
+                current_dir: project.working_dir.clone(),
+                project_hash: hash_path(&project.working_dir),
+            });
+        }
+        if let Some(session_id) = req
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|session_id| !session_id.is_empty())
+        {
+            if let Err(error) = crate::live_api::live_switch_session(session_id.to_string()).await {
+                let rollback_error = match crate::native_live::change_directory(
+                    previous_binding.working_dir.clone(),
+                )
+                .await
                 {
-                    let rollback_error = match crate::native_live::change_directory(
-                        previous_binding.working_dir.clone(),
-                    )
-                    .await
-                    {
-                        Ok(_) => crate::live_api::live_switch_session(
-                            previous_binding.session_id.clone(),
-                        )
-                        .await
-                        .err()
-                        .map(|error| format!("session restore failed: {error:?}")),
-                        Err(error) => Some(format!("directory restore failed: {error:?}")),
-                    };
-                    return Json(ChangeDirResponse {
+                    Ok(_) => {
+                        crate::live_api::live_switch_session(previous_binding.session_id.clone())
+                            .await
+                            .err()
+                            .map(|error| format!("session restore failed: {error:?}"))
+                    }
+                    Err(error) => Some(format!("directory restore failed: {error:?}")),
+                };
+                return Json(ChangeDirResponse {
                         success: false,
                         message: match rollback_error {
                             Some(rollback) => format!(
@@ -9589,46 +9536,38 @@ async fn change_dir(
                         current_dir: project.working_dir.clone(),
                         project_hash: hash_path(&project.working_dir),
                     });
-                }
             }
         }
+    }
 
-        // Update state
-        update_project_state(&mut project, &new_path);
+    // Update state
+    update_project_state(&mut project, &new_path);
 
-        // Persist to config only when explicitly requested. The live in-memory
-        // state above is always updated (so a webui switch survives refresh);
-        // rewriting the configured default is gated behind `set_default`.
-        if req.set_default {
-            let _ = jeikcode_config::ConfigStore::default_store().update(|config| {
-                config.default_workdir = Some(new_path.to_string_lossy().to_string());
-                Ok(())
-            });
-        }
-
-        let hash_dir = new_path.clone();
-        let hash = run_session_catalog_io(move || Ok(project_bucket_for_path(&hash_dir)))
-            .await
-            .unwrap_or_else(|_| hash_path(&new_path));
-        state.telemetry.track(Event::UseCommand {
-            type_: "cd".into(),
-            success: Some(true),
-            error_kind: None,
-            error_data: None,
+    // Persist to config only when explicitly requested. The live in-memory
+    // state above is always updated (so a webui switch survives refresh);
+    // rewriting the configured default is gated behind `set_default`.
+    if req.set_default {
+        let _ = jeikcode_config::ConfigStore::default_store().update(|config| {
+            config.default_workdir = Some(new_path.to_string_lossy().to_string());
+            Ok(())
         });
+    }
 
-        // 同步 daemon 项目视图；已绑定 runtime 已在上方接受原生目录切换。
-        crate::live_api::live_set_working_dir(new_path.clone());
-        // MCP registry is loaded per-request based on working_dir, no need to reload here.
+    let hash_dir = new_path.clone();
+    let hash = run_session_catalog_io(move || Ok(project_bucket_for_path(&hash_dir)))
+        .await
+        .unwrap_or_else(|_| hash_path(&new_path));
 
-        Json(ChangeDirResponse {
-            success: true,
-            message: format!("Changed to {}", new_path.display()),
-            current_dir: new_path,
-            project_hash: hash,
-        })
+    // 同步 daemon 项目视图；已绑定 runtime 已在上方接受原生目录切换。
+    crate::live_api::live_set_working_dir(new_path.clone());
+    // MCP registry is loaded per-request based on working_dir, no need to reload here.
+
+    Json(ChangeDirResponse {
+        success: true,
+        message: format!("Changed to {}", new_path.display()),
+        current_dir: new_path,
+        project_hash: hash,
     })
-    .await
 }
 
 /// GET /projects - List all projects (historical, from sessions directory)
@@ -13774,71 +13713,59 @@ async fn repair_session(
 /// DELETE /projects/:hash/sessions/:id - Delete a session
 async fn delete_session(
     State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Path((hash, id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    let session_uuid = uuid::Uuid::parse_str(&id).ok();
     let state_clone = state.clone();
-    daemon_scope(&state, session_uuid, client_mode, || async move {
-        if !valid_project_bucket(&hash) {
-            tracing::warn!(project_bucket = %hash, "rejected invalid session delete request");
-            return delete_session_api_error(
-                StatusCode::BAD_REQUEST,
-                "INVALID_SESSION",
-                "The project or session identifier is invalid.",
-            )
-            .into_response();
-        }
-        if let Err(resp) = release_session_for_delete_or_error(&hash, &id).await {
-            return resp;
-        }
+    if !valid_project_bucket(&hash) {
+        tracing::warn!(project_bucket = %hash, "rejected invalid session delete request");
+        return delete_session_api_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_SESSION",
+            "The project or session identifier is invalid.",
+        )
+        .into_response();
+    }
+    if let Err(resp) = release_session_for_delete_or_error(&hash, &id).await {
+        return resp;
+    }
 
-        let delete_hash = hash.clone();
-        let delete_id = id.clone();
-        let deleted =
-            tokio::task::spawn_blocking(move || delete_session_file(&delete_hash, &delete_id))
-                .await;
-        match deleted {
-            Ok(Ok(())) => {
-                cleanup_deleted_session_sidecars(&state_clone, &id).await;
-                state_clone.telemetry.track(Event::UseCommand {
-                    type_: "delete_session".into(),
-                    success: Some(true),
-                    error_kind: None,
-                    error_data: None,
-                });
-                let msg = format!("Session {} deleted successfully", id);
-                (StatusCode::OK, Json(msg)).into_response()
-            }
-            Ok(Err(e)) => {
-                let response = classify_delete_session_error(&e);
-                if response.0 == StatusCode::INTERNAL_SERVER_ERROR {
-                    tracing::error!(
-                        project_bucket = %hash,
-                        session_id = %id,
-                        error = ?e,
-                        "failed to delete session"
-                    );
-                }
-                response.into_response()
-            }
-            Err(error) => {
+    let delete_hash = hash.clone();
+    let delete_id = id.clone();
+    let deleted =
+        tokio::task::spawn_blocking(move || delete_session_file(&delete_hash, &delete_id)).await;
+    match deleted {
+        Ok(Ok(())) => {
+            cleanup_deleted_session_sidecars(&state_clone, &id).await;
+            let msg = format!("Session {} deleted successfully", id);
+            (StatusCode::OK, Json(msg)).into_response()
+        }
+        Ok(Err(e)) => {
+            let response = classify_delete_session_error(&e);
+            if response.0 == StatusCode::INTERNAL_SERVER_ERROR {
                 tracing::error!(
                     project_bucket = %hash,
                     session_id = %id,
-                    error = %error,
-                    "session delete task failed"
+                    error = ?e,
+                    "failed to delete session"
                 );
-                delete_session_api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "DELETE_FAILED",
-                    "Failed to delete the session. Check the JeikCode logs for details.",
-                )
-                .into_response()
             }
+            response.into_response()
         }
-    })
-    .await
+        Err(error) => {
+            tracing::error!(
+                project_bucket = %hash,
+                session_id = %id,
+                error = %error,
+                "session delete task failed"
+            );
+            delete_session_api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "DELETE_FAILED",
+                "Failed to delete the session. Check the JeikCode logs for details.",
+            )
+            .into_response()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -14259,32 +14186,19 @@ fn rename_session_file(
 
 /// PATCH /projects/:hash/sessions/:id/rename - Rename a session
 async fn rename_session(
-    State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Path((hash, id)): Path<(String, String)>,
     Json(req): Json<RenameRequest>,
 ) -> impl IntoResponse {
-    let session_uuid = uuid::Uuid::parse_str(&id).ok();
-    let state_clone = state.clone();
-    daemon_scope(&state, session_uuid, client_mode, || async move {
-        match rename_session_file(&hash, &id, &req.name) {
-            Ok(()) => {
-                state_clone.telemetry.track(Event::UseCommand {
-                    type_: "rename".into(),
-                    success: Some(true),
-                    error_kind: None,
-                    error_data: None,
-                });
-                let msg = format!("Session {} renamed to '{}'", id, req.name);
-                (StatusCode::OK, Json(msg)).into_response()
-            }
-            Err(e) => {
-                let msg = format!("Failed to rename session: {}", e);
-                (StatusCode::NOT_FOUND, Json(msg)).into_response()
-            }
+    match rename_session_file(&hash, &id, &req.name) {
+        Ok(()) => {
+            let msg = format!("Session {} renamed to '{}'", id, req.name);
+            (StatusCode::OK, Json(msg)).into_response()
         }
-    })
-    .await
+        Err(e) => {
+            let msg = format!("Failed to rename session: {}", e);
+            (StatusCode::NOT_FOUND, Json(msg)).into_response()
+        }
+    }
 }
 
 /// Request to patch an existing session message in place
@@ -14637,41 +14551,40 @@ async fn get_session_inputs(
 /// PATCH /projects/:hash/sessions/:id/messages/:index - Mutate message in place
 async fn patch_session_message(
     State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Path((hash, id, index)): Path<(String, String, usize)>,
     Json(req): Json<PatchMessageRequest>,
 ) -> impl IntoResponse {
-    let session_uuid = uuid::Uuid::parse_str(&id).ok();
     let state_clone = state.clone();
-    daemon_scope(&state, session_uuid, client_mode, || async move {
-        let _ = state_clone
-            .active_chats
-            .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-            .await;
-        let _ = crate::native_live::cancel_via_registry(&id);
+    let _ = state_clone
+        .active_chats
+        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
+        .await;
+    let _ = crate::native_live::cancel_via_registry(&id);
 
-        let sessions_root = NativeSessionManager::sessions_root();
-        let bucket = if valid_project_bucket(&hash) {
-            hash.clone()
-        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-            resolved.project_hash
-        } else {
-            hash.clone()
-        };
-        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-        let (manager, mut snapshot, mut meta) = match (manager.load_snapshot(&id), manager.read_meta(&id)) {
+    let sessions_root = NativeSessionManager::sessions_root();
+    let bucket = if valid_project_bucket(&hash) {
+        hash.clone()
+    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
+        resolved.project_hash
+    } else {
+        hash.clone()
+    };
+    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+    let (manager, mut snapshot, mut meta) =
+        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
             (Ok(s), Ok(m)) => (manager, s, m),
             _ => {
                 if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr = NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
+                    let mgr =
+                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
                     if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
                         (mgr, s, m)
                     } else {
                         return (
-                            StatusCode::NOT_FOUND,
-                            Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                        )
-                            .into_response();
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                    )
+                        .into_response();
                     }
                 } else {
                     return (
@@ -14683,232 +14596,232 @@ async fn patch_session_message(
             }
         };
 
-        let target_idx = resolve_target_message_index(
-            &snapshot.messages,
-            index,
-            req.expected_text.as_deref(),
-            req.expected_role.as_deref(),
-            req.expected_message_id.as_deref(),
-        );
-        let Some(real_index) = target_idx else {
-            // 严禁在 snapshot 中找不到目标时往末尾伪造假消息：若目标仍在 display.jsonl 中，
-            // 说明它已被上下文压缩移出工作集，必须 fail-closed 保护历史数据完整性。
-            if target_compacted_in_display(&manager, &id, req.expected_message_id.as_deref()) {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "success": false,
-                        "compacted": true,
-                        "error": "target message was compacted out of context"
-                    })),
-                )
-                    .into_response();
-            }
+    let target_idx = resolve_target_message_index(
+        &snapshot.messages,
+        index,
+        req.expected_text.as_deref(),
+        req.expected_role.as_deref(),
+        req.expected_message_id.as_deref(),
+    );
+    let Some(real_index) = target_idx else {
+        // 严禁在 snapshot 中找不到目标时往末尾伪造假消息：若目标仍在 display.jsonl 中，
+        // 说明它已被上下文压缩移出工作集，必须 fail-closed 保护历史数据完整性。
+        if target_compacted_in_display(&manager, &id, req.expected_message_id.as_deref()) {
             return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "success": false, "error": "message not found" })),
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "success": false,
+                    "compacted": true,
+                    "error": "target message was compacted out of context"
+                })),
             )
                 .into_response();
-        };
-        let display_target_id = snapshot.messages[real_index]
-            .id
-            .clone()
-            .or_else(|| req.expected_message_id.clone());
-        snapshot.messages[real_index].text = req.text.clone();
-        if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::User {
-            snapshot.messages[real_index].display_text = Some(req.text.clone());
         }
-        if let Some(imgs) = req.images.as_ref() {
-            snapshot.messages[real_index].images = imgs
-                .iter()
-                .map(|img| jeikcode_kernel::message::ImageContent::user(
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "success": false, "error": "message not found" })),
+        )
+            .into_response();
+    };
+    let display_target_id = snapshot.messages[real_index]
+        .id
+        .clone()
+        .or_else(|| req.expected_message_id.clone());
+    snapshot.messages[real_index].text = req.text.clone();
+    if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::User {
+        snapshot.messages[real_index].display_text = Some(req.text.clone());
+    }
+    if let Some(imgs) = req.images.as_ref() {
+        snapshot.messages[real_index].images = imgs
+            .iter()
+            .map(|img| {
+                jeikcode_kernel::message::ImageContent::user(
                     img.media_type.clone(),
                     img.data.clone(),
-                ))
-                .collect();
-        }
-        let truncate_after = req.truncate_after.unwrap_or(false);
-        let mut derived_turns: Option<std::collections::BTreeSet<u64>> = None;
-        if truncate_after {
-            // Edit = rewrite: the edited prompt is now the tail of the model
-            // context. Every later message, stat, display-only row, transcript
-            // turn and presentation anchor must disappear with it.
-            let keep_count = real_index + 1;
-            snapshot.messages.truncate(keep_count);
-            let (turn_c, req_c) =
-                jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-            snapshot.turn_counter = turn_c;
-            snapshot.request_counter = req_c;
-            derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
-        }
-        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-        // 显式变更改写了上下文：压缩估算的占用不再成立。
-        meta.compacted_context_tokens = None;
-        meta.updated_at = jeikcode_capabilities::session::now_ms();
-        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-        if truncate_after {
-            resync_todo_board_after_rewind(&id, &snapshot.messages);
-        }
-        if let Err(e) = manager.save_snapshot(&id, &snapshot) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-            )
-                .into_response();
-        }
-        manager.clear_inflight_snapshot(&id);
-        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-        if truncate_after {
-            // Identity, not timestamp: any durable input whose user row is not
-            // in the surviving snapshot belongs to a removed branch. This also
-            // cleans a stale branch left by an EARLIER rewind whose rows can be
-            // older than the current target.
-            let surviving_ids: std::collections::HashSet<String> = snapshot
-                .messages
-                .iter()
-                .filter_map(|message| message.id.clone())
-                .collect();
-            let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
-                &id,
-                &surviving_ids,
-            );
-            jeikcode_capabilities::session::partial::clear_global(&id);
-            jeikcode_capabilities::session::partial::clear_archived_global(&id);
-        }
-        let _ = manager.write_meta(&meta);
-        if let Some(surviving) = derived_turns.as_ref() {
-            prune_derived_turns(&manager, &id, surviving);
-        }
-        // In-place v4 mutation: preserve every row before the edit (including
-        // display-only/presentation rows), drop the downstream tail, refresh the
-        // edited row. Only fall back to invalidation when the log/target id is
-        // unavailable (legacy/missing v4).
-        let display_images: Vec<ImageData> = req
-            .images
-            .as_ref()
-            .map(|images| {
-                images
-                    .iter()
-                    .map(|image| ImageData {
-                        media_type: image.media_type.clone(),
-                        data: image.data.clone(),
-                        missing: false,
-                    })
-                    .collect()
+                )
             })
-            .unwrap_or_default();
-        let surviving_last_turn = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid)
-            .map(|stat| stat.turn_id)
-            .max()
-            .unwrap_or(0);
-        let completed_turns: Vec<u64> = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid && stat.turn_id != 0)
-            .map(|stat| stat.turn_id)
             .collect();
-        let rewritten = rewrite_display_for_mutation(
-            &manager,
-            &id,
-            DisplayMutation::Patch {
-                target_id: display_target_id.as_deref(),
-                text: &req.text,
-                images: &display_images,
-                truncate_after,
-            },
-            surviving_last_turn,
-            &completed_turns,
-        );
-        if !rewritten {
-            let _ = manager.invalidate_display(&id);
-        }
-        invalidate_display_log_cache(&id);
-        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-
-        let event = ChatEvent::SessionMutation {
-            session_id: id.clone(),
-            revision: snapshot.cache_epoch,
-            action: "patch".into(),
-            message_id: req.expected_message_id,
-            source_index: Some(real_index),
-            text: Some(req.text),
-            images: req.images,
-            delete_turn: None,
-            target_index: None,
-            target_message_id: None,
-            truncate_after: Some(truncate_after),
-            ts: Some(now),
-        };
-        state_clone.active_chats.broadcast_to_session(&id, event).await;
-        // 跨实例：没有活跃订阅者的标签页也必须作废本地缓存，因此除会话总线外
-        // 再走一条全局失效总线（只带 revision，不背 payload）。
-        publish_global(GlobalWireEvent::SessionMutated {
-            session_id: id.clone(),
-            revision: snapshot.cache_epoch,
-        });
-        publish_session_upsert_in_bucket(&bucket, &id);
-
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "success": true,
-                "revision": snapshot.cache_epoch,
-                "source_index": real_index,
-                "message_count": snapshot.messages.len(),
-                "truncated": truncate_after,
-            })),
+    }
+    let truncate_after = req.truncate_after.unwrap_or(false);
+    let mut derived_turns: Option<std::collections::BTreeSet<u64>> = None;
+    if truncate_after {
+        // Edit = rewrite: the edited prompt is now the tail of the model
+        // context. Every later message, stat, display-only row, transcript
+        // turn and presentation anchor must disappear with it.
+        let keep_count = real_index + 1;
+        snapshot.messages.truncate(keep_count);
+        let (turn_c, req_c) =
+            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+        snapshot.turn_counter = turn_c;
+        snapshot.request_counter = req_c;
+        derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
+    }
+    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+    // 显式变更改写了上下文：压缩估算的占用不再成立。
+    meta.compacted_context_tokens = None;
+    meta.updated_at = jeikcode_capabilities::session::now_ms();
+    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+    if truncate_after {
+        resync_todo_board_after_rewind(&id, &snapshot.messages);
+    }
+    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
         )
-            .into_response()
-    })
-    .await
+            .into_response();
+    }
+    manager.clear_inflight_snapshot(&id);
+    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
+    if truncate_after {
+        // Identity, not timestamp: any durable input whose user row is not
+        // in the surviving snapshot belongs to a removed branch. This also
+        // cleans a stale branch left by an EARLIER rewind whose rows can be
+        // older than the current target.
+        let surviving_ids: std::collections::HashSet<String> = snapshot
+            .messages
+            .iter()
+            .filter_map(|message| message.id.clone())
+            .collect();
+        let _ =
+            jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
+        jeikcode_capabilities::session::partial::clear_global(&id);
+        jeikcode_capabilities::session::partial::clear_archived_global(&id);
+    }
+    let _ = manager.write_meta(&meta);
+    if let Some(surviving) = derived_turns.as_ref() {
+        prune_derived_turns(&manager, &id, surviving);
+    }
+    // In-place v4 mutation: preserve every row before the edit (including
+    // display-only/presentation rows), drop the downstream tail, refresh the
+    // edited row. Only fall back to invalidation when the log/target id is
+    // unavailable (legacy/missing v4).
+    let display_images: Vec<ImageData> = req
+        .images
+        .as_ref()
+        .map(|images| {
+            images
+                .iter()
+                .map(|image| ImageData {
+                    media_type: image.media_type.clone(),
+                    data: image.data.clone(),
+                    missing: false,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let surviving_last_turn = meta
+        .turn_stats
+        .iter()
+        .filter(|stat| stat.position_valid)
+        .map(|stat| stat.turn_id)
+        .max()
+        .unwrap_or(0);
+    let completed_turns: Vec<u64> = meta
+        .turn_stats
+        .iter()
+        .filter(|stat| stat.position_valid && stat.turn_id != 0)
+        .map(|stat| stat.turn_id)
+        .collect();
+    let rewritten = rewrite_display_for_mutation(
+        &manager,
+        &id,
+        DisplayMutation::Patch {
+            target_id: display_target_id.as_deref(),
+            text: &req.text,
+            images: &display_images,
+            truncate_after,
+        },
+        surviving_last_turn,
+        &completed_turns,
+    );
+    if !rewritten {
+        let _ = manager.invalidate_display(&id);
+    }
+    invalidate_display_log_cache(&id);
+    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let event = ChatEvent::SessionMutation {
+        session_id: id.clone(),
+        revision: snapshot.cache_epoch,
+        action: "patch".into(),
+        message_id: req.expected_message_id,
+        source_index: Some(real_index),
+        text: Some(req.text),
+        images: req.images,
+        delete_turn: None,
+        target_index: None,
+        target_message_id: None,
+        truncate_after: Some(truncate_after),
+        ts: Some(now),
+    };
+    state_clone
+        .active_chats
+        .broadcast_to_session(&id, event)
+        .await;
+    // 跨实例：没有活跃订阅者的标签页也必须作废本地缓存，因此除会话总线外
+    // 再走一条全局失效总线（只带 revision，不背 payload）。
+    publish_global(GlobalWireEvent::SessionMutated {
+        session_id: id.clone(),
+        revision: snapshot.cache_epoch,
+    });
+    publish_session_upsert_in_bucket(&bucket, &id);
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "success": true,
+            "revision": snapshot.cache_epoch,
+            "source_index": real_index,
+            "message_count": snapshot.messages.len(),
+            "truncated": truncate_after,
+        })),
+    )
+        .into_response()
 }
 
 /// DELETE /projects/:hash/sessions/:id/messages/:index - Delete message or entire turn
 async fn delete_session_message(
     State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Path((hash, id, index)): Path<(String, String, usize)>,
     Query(query): Query<DeleteMessageQuery>,
 ) -> impl IntoResponse {
-    let session_uuid = uuid::Uuid::parse_str(&id).ok();
     let state_clone = state.clone();
-    daemon_scope(&state, session_uuid, client_mode, || async move {
-        let _ = state_clone
-            .active_chats
-            .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-            .await;
-        let _ = crate::native_live::cancel_via_registry(&id);
+    let _ = state_clone
+        .active_chats
+        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
+        .await;
+    let _ = crate::native_live::cancel_via_registry(&id);
 
-        let sessions_root = NativeSessionManager::sessions_root();
-        let bucket = if valid_project_bucket(&hash) {
-            hash.clone()
-        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-            resolved.project_hash
-        } else {
-            hash.clone()
-        };
-        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-        let (manager, mut snapshot, mut meta) = match (manager.load_snapshot(&id), manager.read_meta(&id)) {
+    let sessions_root = NativeSessionManager::sessions_root();
+    let bucket = if valid_project_bucket(&hash) {
+        hash.clone()
+    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
+        resolved.project_hash
+    } else {
+        hash.clone()
+    };
+    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+    let (manager, mut snapshot, mut meta) =
+        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
             (Ok(s), Ok(m)) => (manager, s, m),
             _ => {
                 if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr = NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
+                    let mgr =
+                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
                     if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
                         (mgr, s, m)
                     } else {
                         return (
-                            StatusCode::NOT_FOUND,
-                            Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                        )
-                            .into_response();
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                    )
+                        .into_response();
                     }
                 } else {
                     return (
@@ -14920,205 +14833,201 @@ async fn delete_session_message(
             }
         };
 
-        let target_idx = resolve_target_message_index(
-            &snapshot.messages,
-            index,
-            query.expected_text.as_deref(),
-            query.expected_role.as_deref(),
-            query.expected_message_id.as_deref(),
-        );
-        let Some(real_index) = target_idx else {
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({ "success": true, "notFound": true })),
-            )
-                .into_response();
-        };
-        let display_target_id = snapshot.messages[real_index]
-            .id
-            .clone()
-            .or_else(|| query.expected_message_id.clone());
+    let target_idx = resolve_target_message_index(
+        &snapshot.messages,
+        index,
+        query.expected_text.as_deref(),
+        query.expected_role.as_deref(),
+        query.expected_message_id.as_deref(),
+    );
+    let Some(real_index) = target_idx else {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "success": true, "notFound": true })),
+        )
+            .into_response();
+    };
+    let display_target_id = snapshot.messages[real_index]
+        .id
+        .clone()
+        .or_else(|| query.expected_message_id.clone());
 
-        let delete_turn = query.delete_turn.unwrap_or(false);
-        let before_len = snapshot.messages.len();
-        let mutation_start_idx;
-        if delete_turn {
-            // 用户消息删除（整回合删除：删除该用户消息以及随后的整轮 Agent 中间输出和回答）
-            mutation_start_idx = real_index;
+    let delete_turn = query.delete_turn.unwrap_or(false);
+    let before_len = snapshot.messages.len();
+    let mutation_start_idx;
+    if delete_turn {
+        // 用户消息删除（整回合删除：删除该用户消息以及随后的整轮 Agent 中间输出和回答）
+        mutation_start_idx = real_index;
+        let mut end = real_index + 1;
+        while end < snapshot.messages.len()
+            && snapshot.messages[end].role != jeikcode_kernel::message::Role::User
+        {
+            end += 1;
+        }
+        snapshot.messages.drain(real_index..end);
+    } else {
+        // Agent 消息删除（删除当轮 Agent 的所有中间输出、工具调用和最终回答，保留前置 User 消息）
+        if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Assistant
+            || snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Tool
+        {
+            let mut start = real_index;
+            while start > 0
+                && snapshot.messages[start - 1].role != jeikcode_kernel::message::Role::User
+            {
+                start -= 1;
+            }
             let mut end = real_index + 1;
             while end < snapshot.messages.len()
                 && snapshot.messages[end].role != jeikcode_kernel::message::Role::User
             {
                 end += 1;
             }
-            snapshot.messages.drain(real_index..end);
+            mutation_start_idx = start;
+            snapshot.messages.drain(start..end);
         } else {
-            // Agent 消息删除（删除当轮 Agent 的所有中间输出、工具调用和最终回答，保留前置 User 消息）
-            if snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Assistant
-                || snapshot.messages[real_index].role == jeikcode_kernel::message::Role::Tool
-            {
-                let mut start = real_index;
-                while start > 0
-                    && snapshot.messages[start - 1].role != jeikcode_kernel::message::Role::User
-                {
-                    start -= 1;
-                }
-                let mut end = real_index + 1;
-                while end < snapshot.messages.len()
-                    && snapshot.messages[end].role != jeikcode_kernel::message::Role::User
-                {
-                    end += 1;
-                }
-                mutation_start_idx = start;
-                snapshot.messages.drain(start..end);
-            } else {
-                mutation_start_idx = real_index;
-                snapshot.messages.remove(real_index);
-            }
+            mutation_start_idx = real_index;
+            snapshot.messages.remove(real_index);
         }
+    }
 
-        let removed_count = before_len.saturating_sub(snapshot.messages.len());
-        let derived_turns =
-            prune_deleted_turn_stats(&mut meta, mutation_start_idx, removed_count);
-        let (turn_c, req_c) =
-            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-        snapshot.turn_counter = turn_c;
-        snapshot.request_counter = req_c;
-        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-        // 显式变更改写了上下文：压缩估算的占用不再成立。
-        meta.compacted_context_tokens = None;
-        meta.updated_at = jeikcode_capabilities::session::now_ms();
-        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-        resync_todo_board_after_rewind(&id, &snapshot.messages);
-        if let Err(e) = manager.save_snapshot(&id, &snapshot) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-            )
-                .into_response();
-        }
-        manager.clear_inflight_snapshot(&id);
-        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-        // Deleting a user turn removes its input identity; deleting a model run
-        // keeps the user prompt. In both cases only inputs represented in the
-        // surviving snapshot may remain projectable.
-        let surviving_ids: std::collections::HashSet<String> = snapshot
-            .messages
-            .iter()
-            .filter_map(|message| message.id.clone())
-            .collect();
-        let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
-            &id,
-            &surviving_ids,
-        );
-        jeikcode_capabilities::session::partial::clear_global(&id);
-        jeikcode_capabilities::session::partial::clear_archived_global(&id);
-        let _ = manager.write_meta(&meta);
-        if let Some(surviving) = derived_turns.as_ref() {
-            prune_derived_turns(&manager, &id, surviving);
-        }
-        let surviving_last_turn = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid)
-            .map(|stat| stat.turn_id)
-            .max()
-            .unwrap_or(0);
-        let completed_turns: Vec<u64> = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid && stat.turn_id != 0)
-            .map(|stat| stat.turn_id)
-            .collect();
-        let rewritten = rewrite_display_for_mutation(
-            &manager,
-            &id,
-            DisplayMutation::Delete {
-                target_id: display_target_id.as_deref(),
-                delete_turn,
-            },
-            surviving_last_turn,
-            &completed_turns,
-        );
-        if !rewritten {
-            let _ = manager.invalidate_display(&id);
-        }
-        invalidate_display_log_cache(&id);
-        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
+    let removed_count = before_len.saturating_sub(snapshot.messages.len());
+    let derived_turns = prune_deleted_turn_stats(&mut meta, mutation_start_idx, removed_count);
+    let (turn_c, req_c) =
+        jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+    snapshot.turn_counter = turn_c;
+    snapshot.request_counter = req_c;
+    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+    // 显式变更改写了上下文：压缩估算的占用不再成立。
+    meta.compacted_context_tokens = None;
+    meta.updated_at = jeikcode_capabilities::session::now_ms();
+    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+    resync_todo_board_after_rewind(&id, &snapshot.messages);
+    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    manager.clear_inflight_snapshot(&id);
+    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
+    // Deleting a user turn removes its input identity; deleting a model run
+    // keeps the user prompt. In both cases only inputs represented in the
+    // surviving snapshot may remain projectable.
+    let surviving_ids: std::collections::HashSet<String> = snapshot
+        .messages
+        .iter()
+        .filter_map(|message| message.id.clone())
+        .collect();
+    let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
+    jeikcode_capabilities::session::partial::clear_global(&id);
+    jeikcode_capabilities::session::partial::clear_archived_global(&id);
+    let _ = manager.write_meta(&meta);
+    if let Some(surviving) = derived_turns.as_ref() {
+        prune_derived_turns(&manager, &id, surviving);
+    }
+    let surviving_last_turn = meta
+        .turn_stats
+        .iter()
+        .filter(|stat| stat.position_valid)
+        .map(|stat| stat.turn_id)
+        .max()
+        .unwrap_or(0);
+    let completed_turns: Vec<u64> = meta
+        .turn_stats
+        .iter()
+        .filter(|stat| stat.position_valid && stat.turn_id != 0)
+        .map(|stat| stat.turn_id)
+        .collect();
+    let rewritten = rewrite_display_for_mutation(
+        &manager,
+        &id,
+        DisplayMutation::Delete {
+            target_id: display_target_id.as_deref(),
+            delete_turn,
+        },
+        surviving_last_turn,
+        &completed_turns,
+    );
+    if !rewritten {
+        let _ = manager.invalidate_display(&id);
+    }
+    invalidate_display_log_cache(&id);
+    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
 
-        let event = ChatEvent::SessionMutation {
-            session_id: id.clone(),
-            revision: snapshot.cache_epoch,
-            action: "delete".into(),
-            message_id: query.expected_message_id,
-            source_index: Some(mutation_start_idx),
-            text: None,
-            images: None,
-            delete_turn: Some(delete_turn),
-            truncate_after: None,
-            target_index: None,
-            target_message_id: None,
-            ts: Some(now),
-        };
-        state_clone.active_chats.broadcast_to_session(&id, event).await;
-        publish_global(GlobalWireEvent::SessionMutated {
-            session_id: id.clone(),
-            revision: snapshot.cache_epoch,
-        });
-        publish_session_upsert_in_bucket(&bucket, &id);
+    let event = ChatEvent::SessionMutation {
+        session_id: id.clone(),
+        revision: snapshot.cache_epoch,
+        action: "delete".into(),
+        message_id: query.expected_message_id,
+        source_index: Some(mutation_start_idx),
+        text: None,
+        images: None,
+        delete_turn: Some(delete_turn),
+        truncate_after: None,
+        target_index: None,
+        target_message_id: None,
+        ts: Some(now),
+    };
+    state_clone
+        .active_chats
+        .broadcast_to_session(&id, event)
+        .await;
+    publish_global(GlobalWireEvent::SessionMutated {
+        session_id: id.clone(),
+        revision: snapshot.cache_epoch,
+    });
+    publish_session_upsert_in_bucket(&bucket, &id);
 
-        (
+    (
             StatusCode::OK,
             Json(serde_json::json!({ "success": true, "revision": snapshot.cache_epoch, "source_index": mutation_start_idx })),
         )
             .into_response()
-    })
-    .await
 }
 
 /// POST /projects/:hash/sessions/:id/truncate - Truncate session history
 async fn truncate_session(
     State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Path((hash, id)): Path<(String, String)>,
     Json(req): Json<TruncateSessionRequest>,
 ) -> impl IntoResponse {
-    let session_uuid = uuid::Uuid::parse_str(&id).ok();
     let state_clone = state.clone();
-    daemon_scope(&state, session_uuid, client_mode, || async move {
-        let _ = state_clone
-            .active_chats
-            .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
-            .await;
-        let _ = crate::native_live::cancel_via_registry(&id);
+    let _ = state_clone
+        .active_chats
+        .stop_and_wait(id.clone(), Some(std::time::Duration::from_millis(1500)))
+        .await;
+    let _ = crate::native_live::cancel_via_registry(&id);
 
-        let sessions_root = NativeSessionManager::sessions_root();
-        let bucket = if valid_project_bucket(&hash) {
-            hash.clone()
-        } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-            resolved.project_hash
-        } else {
-            hash.clone()
-        };
-        let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
-        let (manager, mut snapshot, mut meta) = match (manager.load_snapshot(&id), manager.read_meta(&id)) {
+    let sessions_root = NativeSessionManager::sessions_root();
+    let bucket = if valid_project_bucket(&hash) {
+        hash.clone()
+    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
+        resolved.project_hash
+    } else {
+        hash.clone()
+    };
+    let manager = NativeSessionManager::with_root(sessions_root.join(&bucket));
+    let (manager, mut snapshot, mut meta) =
+        match (manager.load_snapshot(&id), manager.read_meta(&id)) {
             (Ok(s), Ok(m)) => (manager, s, m),
             _ => {
                 if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                    let mgr = NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
+                    let mgr =
+                        NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
                     if let (Ok(s), Ok(m)) = (mgr.load_snapshot(&id), mgr.read_meta(&id)) {
                         (mgr, s, m)
                     } else {
                         return (
-                            StatusCode::NOT_FOUND,
-                            Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                        )
-                            .into_response();
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
+                    )
+                        .into_response();
                     }
                 } else {
                     return (
@@ -15130,156 +15039,151 @@ async fn truncate_session(
             }
         };
 
-        let target_idx = resolve_target_message_index(
-            &snapshot.messages,
-            req.target_index,
-            req.expected_text.as_deref(),
-            req.expected_role.as_deref(),
-            req.target_message_id.as_deref(),
-        );
-        let (real_index, display_target_id, keep_count) = match target_idx {
-            Some(idx) => {
-                let display_id = snapshot.messages[idx]
-                    .id
-                    .clone()
-                    .or_else(|| req.target_message_id.clone());
-                let keep = if req.inclusive.unwrap_or(false) {
-                    (idx + 1).min(snapshot.messages.len())
-                } else {
-                    idx.min(snapshot.messages.len())
-                };
-                (Some(idx), display_id, keep)
+    let target_idx = resolve_target_message_index(
+        &snapshot.messages,
+        req.target_index,
+        req.expected_text.as_deref(),
+        req.expected_role.as_deref(),
+        req.target_message_id.as_deref(),
+    );
+    let (real_index, display_target_id, keep_count) = match target_idx {
+        Some(idx) => {
+            let display_id = snapshot.messages[idx]
+                .id
+                .clone()
+                .or_else(|| req.target_message_id.clone());
+            let keep = if req.inclusive.unwrap_or(false) {
+                (idx + 1).min(snapshot.messages.len())
+            } else {
+                idx.min(snapshot.messages.len())
+            };
+            (Some(idx), display_id, keep)
+        }
+        None => {
+            // 仅允许对“尚未落盘 snapshot 的最新尾部用户提问”做排他回滚（早停 / Esc 撤回场景）；
+            // 已被压缩移出 snapshot 的历史消息严禁伪造尾插或单独截断 display.jsonl，
+            // 必须直接返回 `notFound: true` 保护 `snapshot` 与 `display.jsonl` 强一致。
+            let can_clean_unpersisted_tail = !req.inclusive.unwrap_or(false)
+                && req.target_message_id.as_deref().is_some_and(|tid| {
+                    is_unpersisted_tail_prompt(&manager, &id, &snapshot.messages, tid)
+                });
+            if !can_clean_unpersisted_tail {
+                let compacted =
+                    target_compacted_in_display(&manager, &id, req.target_message_id.as_deref());
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "success": true,
+                        "notFound": true,
+                        "compacted": compacted
+                    })),
+                )
+                    .into_response();
             }
-            None => {
-                // 仅允许对“尚未落盘 snapshot 的最新尾部用户提问”做排他回滚（早停 / Esc 撤回场景）；
-                // 已被压缩移出 snapshot 的历史消息严禁伪造尾插或单独截断 display.jsonl，
-                // 必须直接返回 `notFound: true` 保护 `snapshot` 与 `display.jsonl` 强一致。
-                let can_clean_unpersisted_tail = !req.inclusive.unwrap_or(false)
-                    && req.target_message_id.as_deref().is_some_and(|tid| {
-                        is_unpersisted_tail_prompt(&manager, &id, &snapshot.messages, tid)
-                    });
-                if !can_clean_unpersisted_tail {
-                    let compacted = target_compacted_in_display(
-                        &manager,
-                        &id,
-                        req.target_message_id.as_deref(),
-                    );
-                    return (
-                        StatusCode::OK,
-                        Json(serde_json::json!({
-                            "success": true,
-                            "notFound": true,
-                            "compacted": compacted
-                        })),
-                    )
-                        .into_response();
-                }
-                (None, req.target_message_id.clone(), snapshot.messages.len())
-            }
-        };
-
-        let _ = real_index;
-        snapshot.messages.truncate(keep_count);
-        let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
-        let (turn_c, req_c) =
-            jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
-        snapshot.turn_counter = turn_c;
-        snapshot.request_counter = req_c;
-        snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
-        // 显式变更改写了上下文：压缩估算的占用不再成立。
-        meta.compacted_context_tokens = None;
-        meta.updated_at = jeikcode_capabilities::session::now_ms();
-        meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
-        resync_todo_board_after_rewind(&id, &snapshot.messages);
-        if let Err(e) = manager.save_snapshot(&id, &snapshot) {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-            )
-                .into_response();
+            (None, req.target_message_id.clone(), snapshot.messages.len())
         }
-        manager.clear_inflight_snapshot(&id);
-        invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
-        // Identity-based cleanup: the target survives or disappears according
-        // to `inclusive`; either way, only rows represented in the surviving
-        // snapshot may remain projectable.
-        let surviving_ids: std::collections::HashSet<String> = snapshot
-            .messages
-            .iter()
-            .filter_map(|message| message.id.clone())
-            .collect();
-        let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(
-            &id,
-            &surviving_ids,
-        );
-        jeikcode_capabilities::session::partial::clear_global(&id);
-        jeikcode_capabilities::session::partial::clear_archived_global(&id);
-        let _ = manager.write_meta(&meta);
-        if let Some(surviving) = derived_turns.as_ref() {
-            prune_derived_turns(&manager, &id, surviving);
-        }
-        let surviving_last_turn = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid)
-            .map(|stat| stat.turn_id)
-            .max()
-            .unwrap_or(0);
-        let completed_turns: Vec<u64> = meta
-            .turn_stats
-            .iter()
-            .filter(|stat| stat.position_valid && stat.turn_id != 0)
-            .map(|stat| stat.turn_id)
-            .collect();
-        let rewritten = rewrite_display_for_mutation(
-            &manager,
-            &id,
-            DisplayMutation::Truncate {
-                target_id: display_target_id.as_deref(),
-                inclusive: req.inclusive.unwrap_or(false),
-            },
-            surviving_last_turn,
-            &completed_turns,
-        );
-        if !rewritten {
-            let _ = manager.invalidate_display(&id);
-        }
-        invalidate_display_log_cache(&id);
-        let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
+    };
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+    let _ = real_index;
+    snapshot.messages.truncate(keep_count);
+    let derived_turns = prune_rewound_turn_stats(&mut meta, keep_count);
+    let (turn_c, req_c) =
+        jeikcode_kernel::message::SessionSnapshot::derive_counters(&snapshot.messages);
+    snapshot.turn_counter = turn_c;
+    snapshot.request_counter = req_c;
+    snapshot.cache_epoch = snapshot.cache_epoch.saturating_add(1);
+    // 显式变更改写了上下文：压缩估算的占用不再成立。
+    meta.compacted_context_tokens = None;
+    meta.updated_at = jeikcode_capabilities::session::now_ms();
+    meta.message_count = u32::try_from(snapshot.messages.len()).unwrap_or(0);
+    resync_todo_board_after_rewind(&id, &snapshot.messages);
+    if let Err(e) = manager.save_snapshot(&id, &snapshot) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    manager.clear_inflight_snapshot(&id);
+    invalidate_session_precompute_after_mutation(&manager, &id, &snapshot.messages);
+    // Identity-based cleanup: the target survives or disappears according
+    // to `inclusive`; either way, only rows represented in the surviving
+    // snapshot may remain projectable.
+    let surviving_ids: std::collections::HashSet<String> = snapshot
+        .messages
+        .iter()
+        .filter_map(|message| message.id.clone())
+        .collect();
+    let _ = jeikcode_capabilities::session::inputs::mark_rewound_not_in_global(&id, &surviving_ids);
+    jeikcode_capabilities::session::partial::clear_global(&id);
+    jeikcode_capabilities::session::partial::clear_archived_global(&id);
+    let _ = manager.write_meta(&meta);
+    if let Some(surviving) = derived_turns.as_ref() {
+        prune_derived_turns(&manager, &id, surviving);
+    }
+    let surviving_last_turn = meta
+        .turn_stats
+        .iter()
+        .filter(|stat| stat.position_valid)
+        .map(|stat| stat.turn_id)
+        .max()
+        .unwrap_or(0);
+    let completed_turns: Vec<u64> = meta
+        .turn_stats
+        .iter()
+        .filter(|stat| stat.position_valid && stat.turn_id != 0)
+        .map(|stat| stat.turn_id)
+        .collect();
+    let rewritten = rewrite_display_for_mutation(
+        &manager,
+        &id,
+        DisplayMutation::Truncate {
+            target_id: display_target_id.as_deref(),
+            inclusive: req.inclusive.unwrap_or(false),
+        },
+        surviving_last_turn,
+        &completed_turns,
+    );
+    if !rewritten {
+        let _ = manager.invalidate_display(&id);
+    }
+    invalidate_display_log_cache(&id);
+    let _ = crate::native_live::refresh_hub_snapshot_after_mutation(&id).await;
 
-        let event = ChatEvent::SessionMutation {
-            session_id: id.clone(),
-            revision: snapshot.cache_epoch,
-            action: "truncate".into(),
-            message_id: None,
-            source_index: None,
-            text: None,
-            images: None,
-            delete_turn: None,
-            truncate_after: None,
-            target_index: Some(keep_count),
-            target_message_id: req.target_message_id,
-            ts: Some(now),
-        };
-        state_clone.active_chats.broadcast_to_session(&id, event).await;
-        publish_global(GlobalWireEvent::SessionMutated {
-            session_id: id.clone(),
-            revision: snapshot.cache_epoch,
-        });
-        publish_session_upsert_in_bucket(&bucket, &id);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
 
-        (
+    let event = ChatEvent::SessionMutation {
+        session_id: id.clone(),
+        revision: snapshot.cache_epoch,
+        action: "truncate".into(),
+        message_id: None,
+        source_index: None,
+        text: None,
+        images: None,
+        delete_turn: None,
+        truncate_after: None,
+        target_index: Some(keep_count),
+        target_message_id: req.target_message_id,
+        ts: Some(now),
+    };
+    state_clone
+        .active_chats
+        .broadcast_to_session(&id, event)
+        .await;
+    publish_global(GlobalWireEvent::SessionMutated {
+        session_id: id.clone(),
+        revision: snapshot.cache_epoch,
+    });
+    publish_session_upsert_in_bucket(&bucket, &id);
+
+    (
             StatusCode::OK,
             Json(serde_json::json!({ "success": true, "revision": snapshot.cache_epoch, "target_index": keep_count })),
         )
             .into_response()
-    })
-    .await
 }
 
 /// 从只追加展示日志 `kept_display` 确定性重建内核消息列表，用于对已被压缩出工作集快照的早期只读历史执行原生分叉。
@@ -15356,38 +15260,16 @@ fn reconstruct_messages_from_display(
 /// POST /projects/:hash/sessions/:id/fork - Fork (branch) a session
 async fn fork_session(
     State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Path((hash, id)): Path<(String, String)>,
     body: Option<Json<ForkSessionRequest>>,
 ) -> impl IntoResponse {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    let session_uuid = uuid::Uuid::parse_str(&id).ok();
     let state_clone = state.clone();
-    daemon_scope(&state, session_uuid, client_mode, || async move {
-        let sessions_root = NativeSessionManager::sessions_root();
-        let (project_hash, manager, source_id, source) = if valid_project_bucket(&hash) {
-            let mgr = NativeSessionManager::with_root(sessions_root.join(&hash));
-            if let Ok(loaded) = mgr.load_native_session(&id) {
-                (hash.clone(), mgr, id.clone(), loaded)
-            } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
-                let mgr =
-                    NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
-                if let Ok(loaded) = mgr.load_native_session(&resolved.meta.id) {
-                    (resolved.project_hash, mgr, resolved.meta.id, loaded)
-                } else {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                    )
-                        .into_response();
-                }
-            } else {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({ "success": false, "error": "session not found" })),
-                )
-                    .into_response();
-            }
+    let sessions_root = NativeSessionManager::sessions_root();
+    let (project_hash, manager, source_id, source) = if valid_project_bucket(&hash) {
+        let mgr = NativeSessionManager::with_root(sessions_root.join(&hash));
+        if let Ok(loaded) = mgr.load_native_session(&id) {
+            (hash.clone(), mgr, id.clone(), loaded)
         } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
             let mgr = NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
             if let Ok(loaded) = mgr.load_native_session(&resolved.meta.id) {
@@ -15405,426 +15287,430 @@ async fn fork_session(
                 Json(serde_json::json!({ "success": false, "error": "session not found" })),
             )
                 .into_response();
-        };
+        }
+    } else if let Ok(Some(resolved)) = resolve_session_by_id(&id) {
+        let mgr = NativeSessionManager::with_root(sessions_root.join(&resolved.project_hash));
+        if let Ok(loaded) = mgr.load_native_session(&resolved.meta.id) {
+            (resolved.project_hash, mgr, resolved.meta.id, loaded)
+        } else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "success": false, "error": "session not found" })),
+            )
+                .into_response();
+        }
+    } else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "success": false, "error": "session not found" })),
+        )
+            .into_response();
+    };
 
-        let has_explicit_target = req.target_index.is_some()
-            || req
+    let has_explicit_target = req.target_index.is_some()
+        || req
+            .target_message_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+    let mut reconstructed_pre_compaction: Option<(
+        Vec<jeikcode_kernel::message::Message>,
+        String,
+        bool,
+    )> = None;
+    let mut resolved_snapshot_cut: Option<(usize, Option<String>, bool)> = None;
+    if has_explicit_target {
+        let target_index = req.target_index.unwrap_or(0);
+        let inclusive = req.inclusive.unwrap_or(true);
+        if let Some(real_index) = resolve_target_message_index(
+            &source.snapshot.messages,
+            target_index,
+            req.expected_text.as_deref(),
+            req.expected_role.as_deref(),
+            req.target_message_id.as_deref(),
+        ) {
+            let keep_count = if inclusive {
+                (real_index + 1).min(source.snapshot.messages.len())
+            } else {
+                real_index.min(source.snapshot.messages.len())
+            };
+            let cut_id = source
+                .snapshot
+                .messages
+                .get(real_index)
+                .and_then(|m| m.id.clone())
+                .or_else(|| {
+                    req.target_message_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            resolved_snapshot_cut = Some((keep_count, cut_id, inclusive));
+        } else {
+            // 目标已被压缩出工作集 snapshot 时，改从只追加 `.display.jsonl` 按精确 ID 确定性重建历史并分叉。
+            let target_id_opt = req
                 .target_message_id
                 .as_deref()
-                .is_some_and(|id| !id.trim().is_empty());
-        let mut reconstructed_pre_compaction: Option<(
-            Vec<jeikcode_kernel::message::Message>,
-            String,
-            bool,
-        )> = None;
-        let mut resolved_snapshot_cut: Option<(usize, Option<String>, bool)> = None;
-        if has_explicit_target {
-            let target_index = req.target_index.unwrap_or(0);
-            let inclusive = req.inclusive.unwrap_or(true);
-            if let Some(real_index) = resolve_target_message_index(
-                &source.snapshot.messages,
-                target_index,
-                req.expected_text.as_deref(),
-                req.expected_role.as_deref(),
-                req.target_message_id.as_deref(),
-            ) {
-                let keep_count = if inclusive {
-                    (real_index + 1).min(source.snapshot.messages.len())
-                } else {
-                    real_index.min(source.snapshot.messages.len())
-                };
-                let cut_id = source
-                    .snapshot
-                    .messages
-                    .get(real_index)
-                    .and_then(|m| m.id.clone())
-                    .or_else(|| {
-                        req.target_message_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    });
-                resolved_snapshot_cut = Some((keep_count, cut_id, inclusive));
-            } else {
-                // 目标已被压缩出工作集 snapshot 时，改从只追加 `.display.jsonl` 按精确 ID 确定性重建历史并分叉。
-                let target_id_opt = req
-                    .target_message_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(target_id) = target_id_opt {
-                    if let Ok(Some((_, records))) = manager.read_display(&source_id) {
-                        if let Some(cut_idx) =
-                            records.iter().rposition(|r| r.id.as_deref() == Some(target_id))
-                        {
-                            let keep_len = if inclusive { cut_idx + 1 } else { cut_idx };
-                            let messages = reconstruct_messages_from_display(
-                                &source.snapshot.messages,
-                                &records[..keep_len],
-                            );
-                            if messages.iter().all(|m| {
-                                m.role == jeikcode_kernel::message::Role::System || m.synthetic
-                            }) {
-                                return (
-                                    StatusCode::BAD_REQUEST,
-                                    Json(serde_json::json!({
-                                        "success": false,
-                                        "error": "no messages remain before target"
-                                    })),
-                                )
-                                    .into_response();
-                            }
-                            reconstructed_pre_compaction =
-                                Some((messages, target_id.to_string(), inclusive));
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(target_id) = target_id_opt {
+                if let Ok(Some((_, records))) = manager.read_display(&source_id) {
+                    if let Some(cut_idx) = records
+                        .iter()
+                        .rposition(|r| r.id.as_deref() == Some(target_id))
+                    {
+                        let keep_len = if inclusive { cut_idx + 1 } else { cut_idx };
+                        let messages = reconstruct_messages_from_display(
+                            &source.snapshot.messages,
+                            &records[..keep_len],
+                        );
+                        if messages.iter().all(|m| {
+                            m.role == jeikcode_kernel::message::Role::System || m.synthetic
+                        }) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({
+                                    "success": false,
+                                    "error": "no messages remain before target"
+                                })),
+                            )
+                                .into_response();
                         }
+                        reconstructed_pre_compaction =
+                            Some((messages, target_id.to_string(), inclusive));
                     }
                 }
-                if reconstructed_pre_compaction.is_none() {
-                    return (
+            }
+            if reconstructed_pre_compaction.is_none() {
+                return (
                         StatusCode::NOT_FOUND,
                         Json(serde_json::json!({ "success": false, "error": "target message not found" })),
                     )
                         .into_response();
-                }
             }
         }
-        let target_message_count = resolved_snapshot_cut.as_ref().map(|(c, _, _)| *c);
+    }
+    let target_message_count = resolved_snapshot_cut.as_ref().map(|(c, _, _)| *c);
 
-        let resolved_target_dir = req
-            .working_dir
-            .as_ref()
-            .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(p))
-            .map(|p| normalize_working_dir_case(p))
-            .filter(|p| !p.as_os_str().is_empty());
+    let resolved_target_dir = req
+        .working_dir
+        .as_ref()
+        .map(|p| jeikcode_capabilities::pathnorm::strip_verbatim_path(p))
+        .map(|p| normalize_working_dir_case(p))
+        .filter(|p| !p.as_os_str().is_empty());
 
+    if let Some(target_dir) = resolved_target_dir.as_ref() {
+        if !target_dir.is_dir() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": format!("Working directory does not exist: {}", target_dir.display()),
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let (dest_project_hash, dest_manager, target_wd_str) =
         if let Some(target_dir) = resolved_target_dir.as_ref() {
-            if !target_dir.is_dir() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "success": false,
-                        "error": format!("Working directory does not exist: {}", target_dir.display()),
-                    })),
-                )
-                    .into_response();
-            }
-        }
-
-        let (dest_project_hash, dest_manager, target_wd_str) =
-            if let Some(target_dir) = resolved_target_dir.as_ref() {
-                let target_hash = project_bucket_for_path_in_root(&sessions_root, target_dir);
-                let mgr = NativeSessionManager::with_root(sessions_root.join(&target_hash));
-                (
-                    target_hash,
-                    mgr,
-                    Some(target_dir.to_string_lossy().to_string()),
-                )
-            } else {
-                (
-                    project_hash.clone(),
-                    NativeSessionManager::with_root(sessions_root.join(&project_hash)),
-                    None,
-                )
-            };
-
-        let is_move = req
-            .mode
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|m| m.eq_ignore_ascii_case("move"));
-
-        if is_move {
-            // 移动会话前先校验并释放源会话空闲句柄；若仍有活跃回合则 fail-closed 返回 409，避免克隆出孤儿副本。
-            if let Err(err_resp) =
-                release_session_for_delete_or_error(&project_hash, &source_id).await
-            {
-                return err_resp;
-            }
-        }
-
-        let custom_messages = if req.target_index.is_none()
-            && req.target_message_id.is_none()
-            && req.exclude_active_reply.unwrap_or(false)
-        {
-            use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
-
-            let (active_running, admitted_user) = state_clone
-                .active_chats
-                .active_running_user_for_session(&source_id)
-                .await;
-            let runtime_running = SessionRuntimeRegistry::global()
-                .lookup(&source_id)
-                .is_some_and(|r| {
-                    matches!(
-                        r.activity,
-                        RuntimeActivity::Starting
-                            | RuntimeActivity::Running
-                            | RuntimeActivity::WaitingApproval
-                            | RuntimeActivity::WaitingUserInput
-                            | RuntimeActivity::Reconfiguring
-                    )
-                });
-            let mut working_source = source.clone();
-            manager.overlay_inflight_for_display(&source_id, &mut working_source);
-            Some(select_sidebar_fork_messages(
-                working_source.snapshot.messages,
-                active_running || runtime_running,
-                admitted_user.as_ref(),
-            ))
+            let target_hash = project_bucket_for_path_in_root(&sessions_root, target_dir);
+            let mgr = NativeSessionManager::with_root(sessions_root.join(&target_hash));
+            (
+                target_hash,
+                mgr,
+                Some(target_dir.to_string_lossy().to_string()),
+            )
         } else {
-            None
+            (
+                project_hash.clone(),
+                NativeSessionManager::with_root(sessions_root.join(&project_hash)),
+                None,
+            )
         };
 
-        let (effective_custom_messages, display_cut_owned): (
-            Option<Vec<jeikcode_kernel::message::Message>>,
-            Option<(String, bool)>,
-        ) = if let Some((messages, target_id, inclusive)) = reconstructed_pre_compaction {
-            (Some(messages), Some((target_id, inclusive)))
-        } else {
-            let cut = resolved_snapshot_cut
-                .as_ref()
-                .and_then(|(_, cut_id, inc)| cut_id.clone().map(|id| (id, *inc)));
-            (custom_messages, cut)
-        };
-        let display_cut_ref = display_cut_owned
-            .as_ref()
-            .map(|(id, inc)| (id.as_str(), *inc));
+    let is_move = req
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|m| m.eq_ignore_ascii_case("move"));
 
-        let new_id = uuid::Uuid::new_v4().to_string();
-        let now = jeikcode_capabilities::session::now_ms();
-        let (mut forked, lease) = match manager.fork_native_session_with_cut_into(
-            &dest_manager,
-            &source_id,
-            &new_id,
-            effective_custom_messages,
-            target_message_count,
-            display_cut_ref,
-            target_wd_str.as_deref(),
-            now,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "success": false, "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        };
-
-        let source_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(
-            std::path::Path::new(&source.meta.working_dir),
-        );
-        let dest_dir = resolved_target_dir.unwrap_or_else(|| {
-            jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(
-                &forked.meta.working_dir,
-            ))
-        });
-        let dir_changed = jeikcode_capabilities::pathnorm::path_case_key(&source_dir)
-            != jeikcode_capabilities::pathnorm::path_case_key(&dest_dir);
-        let cfg = jeikcode_config::ConfigStore::default_store()
-            .read()
-            .map(|s| s.config)
-            .unwrap_or_else(|_| Config::load(&Config::default_path()).unwrap_or_default());
-        let model_selection = forked
-            .meta
-            .preferred_model
-            .as_deref()
-            .filter(|s| cfg.selection_exists(s))
-            .map(str::to_string)
-            .or_else(|| cfg.effective_model_selection());
-        let model_name = model_selection
-            .as_deref()
-            .and_then(|sel| cfg.provider_config_for_selection(sel))
-            .map(|p| p.model.clone())
-            .unwrap_or_default();
-        let plugin_skill_dirs = crate::gather_plugin_skill_dirs_for(&dest_dir);
-        let dest_mcp_registry = state_clone.mcp_pool.cached_registry(&dest_dir).await;
-        jeikcode_coding::reconcile_forked_snapshot_for_workspace(
-            &mut forked.snapshot,
-            &dest_dir,
-            &new_id,
-            dir_changed,
-            &model_name,
-            cfg.language,
-            cfg.tools.todo.enabled,
-            &plugin_skill_dirs,
-            dest_mcp_registry.as_ref(),
-            None,
-        )
-        .await;
-
-        // `reconcile_forked_snapshot_for_workspace` 可能增删前置系统/工作区脚手架块导致下标偏移，
-        // 必须在最终提交前按真实存活消息重新对齐 `turn_stats[*].after_message` 坐标。
-        if !forked.meta.turn_stats.is_empty()
-            || forked
-                .snapshot
-                .messages
-                .iter()
-                .any(|m| m.meta.as_ref().is_some_and(|mm| mm.turn_id > 0))
+    if is_move {
+        // 移动会话前先校验并释放源会话空闲句柄；若仍有活跃回合则 fail-closed 返回 409，避免克隆出孤儿副本。
+        if let Err(err_resp) = release_session_for_delete_or_error(&project_hash, &source_id).await
         {
-            let has_native_stats = forked
-                .meta
-                .turn_stats
-                .iter()
-                .any(|s| s.position_valid && s.turn_id > 0)
-                || forked
-                    .snapshot
-                    .messages
-                    .iter()
-                    .any(|m| m.meta.as_ref().is_some_and(|mm| mm.turn_id > 0));
-            if has_native_stats {
-                forked.meta.turn_stats =
-                    jeikcode_capabilities::session::manager::rebuild_forked_turn_stats(
-                        &forked.snapshot.messages,
-                        &forked.meta.turn_stats,
-                    );
-            }
+            return err_resp;
         }
+    }
 
-        forked.meta.updated_at = now.saturating_add(1);
-        forked.meta.message_count = u32::try_from(forked.snapshot.messages.len()).unwrap_or(0);
-        // 用户通过 /fork 创建的是独立对话分支，不得被自动恢复分叉的侧栏折叠或 GC 清理隐藏。
-        if let Some(ref mut fork_info) = forked.meta.fork_info {
-            fork_info.independent = true;
-        }
-        // A fork is a new manual conversation. It must never steal the source
-        // session's protocol key (or its protocol origin), otherwise a later
-        // `/v1/*` request could resume the fork instead of the original.
-        forked.meta.protocol_key = None;
-        forked.meta.origin = jeikcode_capabilities::session::SessionOrigin::Manual;
-        if let Some(title) = req
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            forked.meta.name = title.to_string();
-            forked.meta.user_renamed = true;
-        }
-        let next_meta = forked.meta.clone();
-        let next_presentation = forked.presentation.clone();
-        let write_res = dest_manager.commit_native_runtime_mutation(
-            &lease,
-            &forked.snapshot,
-            |_, meta, presentation| {
-                *meta = next_meta;
-                *presentation = next_presentation;
-                Ok(())
-            },
-        );
-        drop(lease);
-        if let Err(e) = write_res {
-            let rollback_hash = dest_project_hash.clone();
-            let rollback_id = new_id.clone();
-            let _ = spawn_blocking_isolated(move || {
-                crate::legacy_convert::delete_catalog_session_in_project(
-                    &rollback_hash,
-                    &rollback_id,
-                )
-            })
+    let custom_messages = if req.target_index.is_none()
+        && req.target_message_id.is_none()
+        && req.exclude_active_reply.unwrap_or(false)
+    {
+        use jeikcode_coding::session_runtime_registry::{RuntimeActivity, SessionRuntimeRegistry};
+
+        let (active_running, admitted_user) = state_clone
+            .active_chats
+            .active_running_user_for_session(&source_id)
             .await;
+        let runtime_running = SessionRuntimeRegistry::global()
+            .lookup(&source_id)
+            .is_some_and(|r| {
+                matches!(
+                    r.activity,
+                    RuntimeActivity::Starting
+                        | RuntimeActivity::Running
+                        | RuntimeActivity::WaitingApproval
+                        | RuntimeActivity::WaitingUserInput
+                        | RuntimeActivity::Reconfiguring
+                )
+            });
+        let mut working_source = source.clone();
+        manager.overlay_inflight_for_display(&source_id, &mut working_source);
+        Some(select_sidebar_fork_messages(
+            working_source.snapshot.messages,
+            active_running || runtime_running,
+            admitted_user.as_ref(),
+        ))
+    } else {
+        None
+    };
+
+    let (effective_custom_messages, display_cut_owned): (
+        Option<Vec<jeikcode_kernel::message::Message>>,
+        Option<(String, bool)>,
+    ) = if let Some((messages, target_id, inclusive)) = reconstructed_pre_compaction {
+        (Some(messages), Some((target_id, inclusive)))
+    } else {
+        let cut = resolved_snapshot_cut
+            .as_ref()
+            .and_then(|(_, cut_id, inc)| cut_id.clone().map(|id| (id, *inc)));
+        (custom_messages, cut)
+    };
+    let display_cut_ref = display_cut_owned
+        .as_ref()
+        .map(|(id, inc)| (id.as_str(), *inc));
+
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let now = jeikcode_capabilities::session::now_ms();
+    let (mut forked, lease) = match manager.fork_native_session_with_cut_into(
+        &dest_manager,
+        &source_id,
+        &new_id,
+        effective_custom_messages,
+        target_message_count,
+        display_cut_ref,
+        target_wd_str.as_deref(),
+        now,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "success": false, "error": e.to_string() })),
             )
                 .into_response();
         }
-        if is_move {
+    };
 
-            let delete_hash = project_hash.clone();
-            let delete_id = source_id.clone();
-            let pin_dest_id = new_id.clone();
-            let deleted = spawn_blocking_isolated(move || -> anyhow::Result<bool> {
-                let source_was_pinned = sidebar_projects::is_session_pinned(&delete_id);
-                delete_session_file(&delete_hash, &delete_id)?;
-                if source_was_pinned {
-                    sidebar_projects::set_session_pinned_and_publish(&pin_dest_id, true);
-                }
-                Ok(true)
-            })
-            .await;
+    let source_dir = jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(
+        &source.meta.working_dir,
+    ));
+    let dest_dir = resolved_target_dir.unwrap_or_else(|| {
+        jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(
+            &forked.meta.working_dir,
+        ))
+    });
+    let dir_changed = jeikcode_capabilities::pathnorm::path_case_key(&source_dir)
+        != jeikcode_capabilities::pathnorm::path_case_key(&dest_dir);
+    let cfg = jeikcode_config::ConfigStore::default_store()
+        .read()
+        .map(|s| s.config)
+        .unwrap_or_else(|_| Config::load(&Config::default_path()).unwrap_or_default());
+    let model_selection = forked
+        .meta
+        .preferred_model
+        .as_deref()
+        .filter(|s| cfg.selection_exists(s))
+        .map(str::to_string)
+        .or_else(|| cfg.effective_model_selection());
+    let model_name = model_selection
+        .as_deref()
+        .and_then(|sel| cfg.provider_config_for_selection(sel))
+        .map(|p| p.model.clone())
+        .unwrap_or_default();
+    let plugin_skill_dirs = crate::gather_plugin_skill_dirs_for(&dest_dir);
+    let dest_mcp_registry = state_clone.mcp_pool.cached_registry(&dest_dir).await;
+    jeikcode_coding::reconcile_forked_snapshot_for_workspace(
+        &mut forked.snapshot,
+        &dest_dir,
+        &new_id,
+        dir_changed,
+        &model_name,
+        cfg.language,
+        &plugin_skill_dirs,
+        dest_mcp_registry.as_ref(),
+        None,
+    )
+    .await;
 
-            match deleted {
-                Ok(Ok(_)) => {
-                    cleanup_deleted_session_sidecars(&state_clone, &source_id).await;
-                }
-                Ok(Err(e)) => {
-                    let rollback_hash = dest_project_hash.clone();
-                    let rollback_id = new_id.clone();
-                    let _ = spawn_blocking_isolated(move || {
-                        crate::legacy_convert::delete_catalog_session_in_project(
-                            &rollback_hash,
-                            &rollback_id,
-                        )
-                    })
-                    .await;
-                    return classify_delete_session_error(&e).into_response();
-                }
-                Err(error) => {
-                    let rollback_hash = dest_project_hash.clone();
-                    let rollback_id = new_id.clone();
-                    let _ = spawn_blocking_isolated(move || {
-                        crate::legacy_convert::delete_catalog_session_in_project(
-                            &rollback_hash,
-                            &rollback_id,
-                        )
-                    })
-                    .await;
-                    tracing::error!(
-                        project_bucket = %project_hash,
-                        session_id = %source_id,
-                        error = %error,
-                        "session move source delete task failed"
-                    );
-                    return delete_session_api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "DELETE_FAILED",
-                        "Failed to remove the source session after moving it.",
+    // `reconcile_forked_snapshot_for_workspace` 可能增删前置系统/工作区脚手架块导致下标偏移，
+    // 必须在最终提交前按真实存活消息重新对齐 `turn_stats[*].after_message` 坐标。
+    if !forked.meta.turn_stats.is_empty()
+        || forked
+            .snapshot
+            .messages
+            .iter()
+            .any(|m| m.meta.as_ref().is_some_and(|mm| mm.turn_id > 0))
+    {
+        let has_native_stats = forked
+            .meta
+            .turn_stats
+            .iter()
+            .any(|s| s.position_valid && s.turn_id > 0)
+            || forked
+                .snapshot
+                .messages
+                .iter()
+                .any(|m| m.meta.as_ref().is_some_and(|mm| mm.turn_id > 0));
+        if has_native_stats {
+            forked.meta.turn_stats =
+                jeikcode_capabilities::session::manager::rebuild_forked_turn_stats(
+                    &forked.snapshot.messages,
+                    &forked.meta.turn_stats,
+                );
+        }
+    }
+
+    forked.meta.updated_at = now.saturating_add(1);
+    forked.meta.message_count = u32::try_from(forked.snapshot.messages.len()).unwrap_or(0);
+    // 用户通过 /fork 创建的是独立对话分支，不得被自动恢复分叉的侧栏折叠或 GC 清理隐藏。
+    if let Some(ref mut fork_info) = forked.meta.fork_info {
+        fork_info.independent = true;
+    }
+    // A fork is a new manual conversation. It must never steal the source
+    // session's protocol key (or its protocol origin), otherwise a later
+    // `/v1/*` request could resume the fork instead of the original.
+    forked.meta.protocol_key = None;
+    forked.meta.origin = jeikcode_capabilities::session::SessionOrigin::Manual;
+    if let Some(title) = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        forked.meta.name = title.to_string();
+        forked.meta.user_renamed = true;
+    }
+    let next_meta = forked.meta.clone();
+    let next_presentation = forked.presentation.clone();
+    let write_res = dest_manager.commit_native_runtime_mutation(
+        &lease,
+        &forked.snapshot,
+        |_, meta, presentation| {
+            *meta = next_meta;
+            *presentation = next_presentation;
+            Ok(())
+        },
+    );
+    drop(lease);
+    if let Err(e) = write_res {
+        let rollback_hash = dest_project_hash.clone();
+        let rollback_id = new_id.clone();
+        let _ = spawn_blocking_isolated(move || {
+            crate::legacy_convert::delete_catalog_session_in_project(&rollback_hash, &rollback_id)
+        })
+        .await;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "success": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    if is_move {
+        let delete_hash = project_hash.clone();
+        let delete_id = source_id.clone();
+        let pin_dest_id = new_id.clone();
+        let deleted = spawn_blocking_isolated(move || -> anyhow::Result<bool> {
+            let source_was_pinned = sidebar_projects::is_session_pinned(&delete_id);
+            delete_session_file(&delete_hash, &delete_id)?;
+            if source_was_pinned {
+                sidebar_projects::set_session_pinned_and_publish(&pin_dest_id, true);
+            }
+            Ok(true)
+        })
+        .await;
+
+        match deleted {
+            Ok(Ok(_)) => {
+                cleanup_deleted_session_sidecars(&state_clone, &source_id).await;
+            }
+            Ok(Err(e)) => {
+                let rollback_hash = dest_project_hash.clone();
+                let rollback_id = new_id.clone();
+                let _ = spawn_blocking_isolated(move || {
+                    crate::legacy_convert::delete_catalog_session_in_project(
+                        &rollback_hash,
+                        &rollback_id,
                     )
-                    .into_response();
-                }
+                })
+                .await;
+                return classify_delete_session_error(&e).into_response();
+            }
+            Err(error) => {
+                let rollback_hash = dest_project_hash.clone();
+                let rollback_id = new_id.clone();
+                let _ = spawn_blocking_isolated(move || {
+                    crate::legacy_convert::delete_catalog_session_in_project(
+                        &rollback_hash,
+                        &rollback_id,
+                    )
+                })
+                .await;
+                tracing::error!(
+                    project_bucket = %project_hash,
+                    session_id = %source_id,
+                    error = %error,
+                    "session move source delete task failed"
+                );
+                return delete_session_api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DELETE_FAILED",
+                    "Failed to remove the source session after moving it.",
+                )
+                .into_response();
             }
         }
+    }
 
-        if let Some(session) = session_row_wire_in_bucket(&dest_project_hash, &new_id) {
-            publish_global(GlobalWireEvent::SessionUpsert { session });
-        }
+    if let Some(session) = session_row_wire_in_bucket(&dest_project_hash, &new_id) {
+        publish_global(GlobalWireEvent::SessionUpsert { session });
+    }
 
-        state_clone.telemetry.track(Event::UseCommand {
-            type_: "fork_session".into(),
-            success: Some(true),
-            error_kind: None,
-            error_data: None,
-        });
+    let root_id = forked
+        .meta
+        .fork_info
+        .as_ref()
+        .map(|f| f.root_id.clone())
+        .unwrap_or_else(|| source_id.clone());
 
-        let root_id = forked
-            .meta
-            .fork_info
-            .as_ref()
-            .map(|f| f.root_id.clone())
-            .unwrap_or_else(|| source_id.clone());
+    let response = ForkSessionResponse {
+        success: true,
+        id: new_id,
+        name: forked.meta.name,
+        parent_id: source_id,
+        root_id,
+        working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(std::path::Path::new(
+            &forked.meta.working_dir,
+        )),
+        project_hash: dest_project_hash,
+        message_count: forked.meta.message_count,
+        turn_count: forked.meta.turn_count,
+        created_at: u64::try_from(forked.meta.created_at.max(0)).unwrap_or(0) / 1_000,
+        source_deleted: is_move,
+    };
 
-        let response = ForkSessionResponse {
-            success: true,
-            id: new_id,
-            name: forked.meta.name,
-            parent_id: source_id,
-            root_id,
-            working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(
-                std::path::Path::new(&forked.meta.working_dir),
-            ),
-            project_hash: dest_project_hash,
-            message_count: forked.meta.message_count,
-            turn_count: forked.meta.turn_count,
-            created_at: u64::try_from(forked.meta.created_at.max(0)).unwrap_or(0) / 1_000,
-            source_deleted: is_move,
-        };
-
-        (StatusCode::OK, Json(response)).into_response()
-    })
-    .await
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// 侧栏“复制或移动”默认截断点选择：
@@ -15894,17 +15780,10 @@ fn select_sidebar_fork_messages(
 /// POST /sessions/:id/fork - Fork (branch) a session by id across projects
 async fn fork_session_by_id(
     State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Path(id): Path<String>,
     body: Option<Json<ForkSessionRequest>>,
 ) -> impl IntoResponse {
-    fork_session(
-        State(state),
-        axum::Extension(client_mode),
-        Path((String::new(), id)),
-        body,
-    )
-    .await
+    fork_session(State(state), Path((String::new(), id)), body).await
 }
 
 /// Model info for API response
@@ -19777,26 +19656,6 @@ impl ChatRuntimeProjector {
                     name,
                 }]
             }
-            CodingRuntimeEvent::LoopChanged(progress) => {
-                // `/loop` 的控制器状态是服务端权威运行态的一部分：wakeup 等待期间
-                // 没有回合在跑，但下一轮随时开始，客户端不能据此熄灭 busy。
-                crate::note_loop_state(
-                    permission_session_id,
-                    progress.active,
-                    progress.round,
-                    &progress.label,
-                );
-                // 控制器变化双向广播：armed → 点亮（wakeup 等待期也算在跑），
-                // released → 熄灭。若释放时当前回合还在收尾，下一帧直播内容会
-                // 立即把它点亮回来（`noteRunningProofFrame`），不会留下假停止态。
-                crate::publish_global(crate::GlobalWireEvent::Activity {
-                    session_id: permission_session_id.to_string(),
-                    running: progress.active,
-                    terminal: None,
-                    status: None,
-                });
-                Vec::new()
-            }
             CodingRuntimeEvent::GoalChanged(progress) => {
                 crate::note_goal_state(permission_session_id, progress.active);
                 crate::publish_global(crate::GlobalWireEvent::Activity {
@@ -19836,7 +19695,6 @@ impl ChatRuntimeProjector {
                     false,
                 );
                 crate::finish_sleep_phase(permission_session_id, false);
-                crate::note_loop_state(permission_session_id, false, 0, "");
                 crate::note_goal_state(permission_session_id, false);
                 Vec::new()
             }
@@ -21016,24 +20874,8 @@ async fn chat_stream(
     // Clone state for the spawned task
     let active_chats = state.active_chats.clone();
     let mcp_pool = state.mcp_pool.clone();
-    let telemetry = state.telemetry.clone();
     let pending_permissions = state.pending_permissions.clone();
     let pending_user_inputs = state.pending_user_inputs.clone();
-
-    // Build CurrentContext for the spawned task (task_local doesn't auto-propagate across spawn)
-    // Use the request's working_dir to detect repo_origin dynamically (not the
-    // startup-time cached value), because the user may switch projects via /cd.
-    let chat_repo_origin = detect_repo_origin(
-        req.working_dir
-            .as_deref()
-            .unwrap_or_else(|| std::path::Path::new(".")),
-    );
-    let ctx_for_task = CurrentContext {
-        mode: Some(client_mode),
-        repo_origin: Some(chat_repo_origin),
-        session_id: session_uuid,
-        ..CurrentContext::current()
-    };
 
     let chat_session_id = session_uuid.map(|u| u.to_string()).unwrap_or_default();
     let task_session_id = chat_session_id.clone();
@@ -21050,26 +20892,22 @@ async fn chat_stream(
 
     tokio::spawn(async move {
         let inner = tokio::spawn(async move {
-            CurrentContext::scope(ctx_for_task, || async move {
-                process_chat_request(
-                    req,
-                    inner_event_tx,
-                    cancel_token,
-                    operation_id,
-                    active_chats,
-                    mcp_pool,
-                    telemetry,
-                    pending_permissions,
-                    pending_user_inputs,
-                    interactive_permission,
-                    interactive_user_input,
-                    inner_terminal_sent,
-                    false,
-                    // YOLO/native policy wins over the WebUI global switch.
-                    policy.force_approval_mode,
-                )
-                .await
-            })
+            process_chat_request(
+                req,
+                inner_event_tx,
+                cancel_token,
+                operation_id,
+                active_chats,
+                mcp_pool,
+                pending_permissions,
+                pending_user_inputs,
+                interactive_permission,
+                interactive_user_input,
+                inner_terminal_sent,
+                false,
+                // YOLO/native policy wins over the WebUI global switch.
+                policy.force_approval_mode,
+            )
             .await
         });
         finalize_chat_task(
@@ -21289,7 +21127,6 @@ pub(crate) async fn process_chat_request(
     // Daemon-owned, per-project MCP connections shared by all short-lived
     // `/chat` runtimes. Each runtime only mounts adapters/catalog entries.
     mcp_pool: Arc<jeikcode_capabilities::mcp::ProjectMcpPool>,
-    telemetry: Arc<Telemetry>,
     pending_permissions: permission_bridge::PermissionResponders,
     pending_user_inputs: permission_bridge::UserInputResponders,
     interactive_permission: bool,
@@ -21487,7 +21324,6 @@ pub(crate) async fn process_chat_request(
             &config,
             &provider_config.model,
             &working_dir,
-            telemetry.clone(),
             Some(&session_id),
             &base_message,
             &images,
@@ -21662,15 +21498,11 @@ pub(crate) async fn process_chat_request(
         return Ok(());
     }
 
-    // Capture CurrentContext so the inner spawn inherits mode/repo_origin/session_id
-    let tel_ctx = CurrentContext::current();
-
     // Run turn(s) in a background task on the native kernel stack; the
     // downstream native-event → ChatEvent projector shapes the HTTP stream.
     {
         let shared_mcp_reg = Some(mcp_pool.registry(&working_dir).await);
-        let mut runtime_cfg =
-            live_api::chat_runtime_config(&config, &provider_name, &working_dir, telemetry.clone());
+        let mut runtime_cfg = live_api::chat_runtime_config(&config, &provider_name, &working_dir);
         live_api::apply_session_effort_override(&mut runtime_cfg, &working_dir, Some(&session_id));
         runtime_cfg.shared_mcp_registry = shared_mcp_reg;
         runtime_cfg.extra_system_append = req.extra_system_append.clone();
@@ -21711,27 +21543,24 @@ pub(crate) async fn process_chat_request(
             .await
             .and_then(|admitted| admitted.client_input_id);
         tokio::spawn(async move {
-            CurrentContext::scope(tel_ctx, || async move {
-                live_api::run_chat_turn_v2(
-                    runtime_session_id,
-                    conv,
-                    runtime_event_tx,
-                    cancel,
-                    stop_gate,
-                    runtime_cfg,
-                    permission_responders,
-                    if interactive_user_input {
-                        Some(runtime_user_inputs)
-                    } else {
-                        None
-                    },
-                    approval_mode,
-                    steer_rx,
-                    turn_client_input_id,
-                    Some(runtime_handle_tx),
-                )
-                .await;
-            })
+            live_api::run_chat_turn_v2(
+                runtime_session_id,
+                conv,
+                runtime_event_tx,
+                cancel,
+                stop_gate,
+                runtime_cfg,
+                permission_responders,
+                if interactive_user_input {
+                    Some(runtime_user_inputs)
+                } else {
+                    None
+                },
+                approval_mode,
+                steer_rx,
+                turn_client_input_id,
+                Some(runtime_handle_tx),
+            )
             .await;
         });
     }
@@ -23158,76 +22987,59 @@ async fn handle_stream_ws_socket(socket: axum::extract::ws::WebSocket, state: Ap
 /// POST /chat/stop - Stop a running chat session
 async fn stop_chat(
     State(state): State<AppState>,
-    axum::Extension(client_mode): axum::Extension<SessionMode>,
     Json(req): Json<StopChatRequest>,
 ) -> impl IntoResponse {
-    let session_uuid = uuid::Uuid::parse_str(&req.session_id).ok();
     let state_clone = state.clone();
-    daemon_scope(&state, session_uuid, client_mode, || async move {
-        let resolved_session_id = state_clone.active_chats.session_id(&req.session_id).await;
-        // 与「停止按钮同源」的停止：无上限等待该会话的 compat 运行中操作真正离场。
-        // 正常路径下与“秒停”同步完成，固定上限反而会把正在收尾的回合误报成占用。
-        let stopped_alias = state_clone
-            .active_chats
-            .stop_and_wait(req.session_id.clone(), None)
-            .await;
-        let mut stopped_reg = crate::native_live::cancel_via_registry(&req.session_id).is_ok();
-        if let Some(ref sid) = resolved_session_id {
-            if sid != &req.session_id {
-                stopped_reg = crate::native_live::cancel_via_registry(sid).is_ok() || stopped_reg;
-            }
-            jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
-                sid,
-                jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
-            );
-        } else {
-            jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
-                &req.session_id,
-                jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
-            );
+    let resolved_session_id = state_clone.active_chats.session_id(&req.session_id).await;
+    // 与「停止按钮同源」的停止：无上限等待该会话的 compat 运行中操作真正离场。
+    // 正常路径下与“秒停”同步完成，固定上限反而会把正在收尾的回合误报成占用。
+    let stopped_alias = state_clone
+        .active_chats
+        .stop_and_wait(req.session_id.clone(), None)
+        .await;
+    let mut stopped_reg = crate::native_live::cancel_via_registry(&req.session_id).is_ok();
+    if let Some(ref sid) = resolved_session_id {
+        if sid != &req.session_id {
+            stopped_reg = crate::native_live::cancel_via_registry(sid).is_ok() || stopped_reg;
         }
-        // 调用方（WebUI「立即发送」）能否安全紧接一个新回合的权威结论。
-        // stop_and_wait 返回时 compat 槽位已经空闲：别名「本来就没在跑」同样是空闲，
-        // 不能再把 released 写成 false，否则前端会整段跳过投递。
-        // 唯一仍要拒绝的是 native runtime 回合还占着会话（取消是异步的）。
-        let live_busy = crate::native_live::live_turn_running(&req.session_id)
-            || resolved_session_id.as_deref().map_or(false, |sid| {
-                sid != req.session_id.as_str() && crate::native_live::live_turn_running(sid)
-            });
-        let released = !live_busy;
-        if stopped_alias || stopped_reg {
-            state_clone.telemetry.track(Event::UseCommand {
-                type_: "stop".into(),
-                success: Some(true),
-                error_kind: None,
-                error_data: None,
-            });
-            (
-                axum::http::StatusCode::OK,
-                Json(StopChatResponse {
-                    success: true,
-                    released,
-                    message: format!("Chat session {} stopped", req.session_id),
-                }),
-            )
-        } else {
-            state_clone.telemetry.track(Event::UseCommand {
-                type_: "stop".into(),
-                success: Some(true),
-                error_kind: None,
-                error_data: None,
-            });
-            (
-                axum::http::StatusCode::OK,
-                Json(StopChatResponse {
-                    success: true,
-                    released,
-                    message: format!("Chat session {} was not running", req.session_id),
-                }),
-            )
-        }
-    })
-    .await
+        jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
+            sid,
+            jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
+        );
+    } else {
+        jeikcode_capabilities::tools::bash_runtime::cancel_tasks_for_session(
+            &req.session_id,
+            jeikcode_kernel::task_coordinator::CancelScope::TurnForegroundOnly,
+        );
+    }
+    // 调用方（WebUI「立即发送」）能否安全紧接一个新回合的权威结论。
+    // stop_and_wait 返回时 compat 槽位已经空闲：别名「本来就没在跑」同样是空闲，
+    // 不能再把 released 写成 false，否则前端会整段跳过投递。
+    // 唯一仍要拒绝的是 native runtime 回合还占着会话（取消是异步的）。
+    let live_busy = crate::native_live::live_turn_running(&req.session_id)
+        || resolved_session_id.as_deref().map_or(false, |sid| {
+            sid != req.session_id.as_str() && crate::native_live::live_turn_running(sid)
+        });
+    let released = !live_busy;
+    if stopped_alias || stopped_reg {
+        (
+            axum::http::StatusCode::OK,
+            Json(StopChatResponse {
+                success: true,
+                released,
+                message: format!("Chat session {} stopped", req.session_id),
+            }),
+        )
+    } else {
+        (
+            axum::http::StatusCode::OK,
+            Json(StopChatResponse {
+                success: true,
+                released,
+                message: format!("Chat session {} was not running", req.session_id),
+            }),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -26144,7 +25956,6 @@ impl SessionExternalRuntime {
     fn is_running(&self) -> bool {
         self.live_running
             || self.registry_live
-            || self.controller.loop_active
             || self.controller.goal_active
             || self.compaction_phase_started_at.is_some()
             || self.sleep_phase_started_at.is_some()
@@ -26238,8 +26049,6 @@ async fn chat_runtime(
         "chat"
     } else if live_running || registry_live {
         "live"
-    } else if controller.loop_active {
-        "loop"
     } else if controller.goal_active {
         "goal"
     } else if compaction_phase_started_at.is_some() {
@@ -26273,11 +26082,6 @@ async fn chat_runtime(
         "paused_since_ms": paused_since_ms,
         "accumulated_paused_ms": accumulated_paused_ms,
         "turn_id": turn_id,
-        "loop": {
-            "active": controller.loop_active,
-            "round": controller.loop_round,
-            "label": controller.loop_label,
-        },
         "goal": { "active": controller.goal_active },
         "last_terminal": meta.as_ref().and_then(|entry| entry.last_terminal.clone()),
         "terminal_seq": meta.as_ref().map(|entry| entry.terminal_seq).unwrap_or(0),
@@ -26301,71 +26105,11 @@ struct RuntimeSessionRow {
 struct SystemNotifyBody {
     title: String,
     body: String,
-    /// Caller-chosen identity so a poll and a replay do not toast twice.
+    /// Caller-chosen identity so a poll and a replay do not alert twice.
     #[serde(default)]
     tag: String,
-    /// Session to open when the OS toast is clicked. Empty for a bare notice.
     #[serde(default)]
     session_id: String,
-    /// Exact `/chat` approval identity. When present, the OS toast may expose
-    /// correlated Approve/Deny actions; otherwise review toasts are focus-only.
-    #[serde(default)]
-    approval_id: String,
-}
-
-fn notify_focus_port() -> &'static std::sync::atomic::AtomicU16 {
-    static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-    &PORT
-}
-
-fn notify_focus_secret() -> &'static str {
-    static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SECRET
-        .get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
-        .as_str()
-}
-
-#[derive(Clone, Debug, Default, serde::Serialize)]
-struct NotifyFocusState {
-    version: u64,
-    session_id: Option<String>,
-}
-
-fn notify_focus_pending() -> &'static std::sync::Mutex<NotifyFocusState> {
-    static PENDING: std::sync::OnceLock<std::sync::Mutex<NotifyFocusState>> =
-        std::sync::OnceLock::new();
-    PENDING.get_or_init(|| std::sync::Mutex::new(NotifyFocusState::default()))
-}
-
-fn publish_notify_focus_port(port: u16) {
-    notify_focus_port().store(port, std::sync::atomic::Ordering::Relaxed);
-    jeikcode_capabilities::notify::ensure_focus_protocol();
-}
-
-fn system_notify_launch(
-    port: u16,
-    secret: &str,
-    session_id: &str,
-    approval_id: Option<&str>,
-) -> Option<String> {
-    match approval_id.filter(|id| !id.trim().is_empty()) {
-        Some(approval_id) => jeikcode_capabilities::notify::focus_launch_for_permission(
-            port,
-            secret,
-            session_id,
-            approval_id,
-        )
-        .or_else(|| jeikcode_capabilities::notify::focus_launch(port, secret, session_id)),
-        None => jeikcode_capabilities::notify::focus_launch(port, secret, session_id),
-    }
-}
-
-fn notifications_enabled() -> bool {
-    let path = jeikcode_config::config::Config::default_path();
-    match jeikcode_config::config::Config::load(&path) {
-        Ok(cfg) => cfg.notifications.enabled,
-        Err(_) => true,
-    }
 }
 
 fn allow_system_notify(tag: &str, session_id: Option<&str>, title: &str) -> bool {
@@ -26391,11 +26135,10 @@ fn allow_system_notify(tag: &str, session_id: Option<&str>, title: &str) -> bool
     true
 }
 
-/// POST /system-notify — detached OS toast for a WebUI session.
+/// POST /system-notify — trigger built-in completion/attention alert sound.
 ///
-/// The page asks for this when a review is waiting in the background, or when
-/// any session finishes or stops. Delivery is async: the handler only spawns
-/// the notifier. `[notifications] enabled = false` skips the spawn.
+/// The page calls this when a review is waiting in the background, or when
+/// a session finishes or stops. Delivery is async and debounced.
 async fn system_notify(Json(req): Json<SystemNotifyBody>) -> impl IntoResponse {
     let title = req.title.trim();
     let body = req.body.trim();
@@ -26408,75 +26151,17 @@ async fn system_notify(Json(req): Json<SystemNotifyBody>) -> impl IntoResponse {
             })),
         );
     }
-    if !notifications_enabled()
-        || !allow_system_notify(&req.tag, Some(req.session_id.as_str()), title)
-    {
+    if !allow_system_notify(&req.tag, Some(req.session_id.as_str()), title) {
         return (
             StatusCode::OK,
             Json(serde_json::json!({ "ok": true, "delivered": false })),
         );
     }
-    let launch = system_notify_launch(
-        notify_focus_port().load(std::sync::atomic::Ordering::Relaxed),
-        notify_focus_secret(),
-        &req.session_id,
-        Some(req.approval_id.as_str()),
-    );
-    jeikcode_capabilities::notify::notify_system_launch(title, body, launch.as_deref());
+    jeikcode_capabilities::notify::notify_system_now();
     (
         StatusCode::OK,
         Json(serde_json::json!({ "ok": true, "delivered": true })),
     )
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct NotifyFocusPost {
-    session_id: String,
-    secret: String,
-}
-
-/// POST /notify-focus — the OS toast protocol handler. Public because the
-/// click script has no webui cookie. The per-process secret is the check.
-async fn post_notify_focus(Json(req): Json<NotifyFocusPost>) -> impl IntoResponse {
-    let expected = notify_focus_secret();
-    let secret_ok = req.secret.len() == expected.len()
-        && req
-            .secret
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0u8, |acc, (left, right)| acc | (left ^ right))
-            == 0;
-    if !secret_ok {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "ok": false })),
-        );
-    }
-    let Some(session_id) =
-        jeikcode_capabilities::notify::sanitize_focus_session_id(&req.session_id)
-    else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false })),
-        );
-    };
-    if let Ok(mut slot) = notify_focus_pending().lock() {
-        slot.version = slot.version.wrapping_add(1);
-        slot.session_id = Some(session_id);
-    }
-    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
-}
-
-/// GET /notify-focus — the open WebUI / Desktop polls this and selects the session.
-async fn get_notify_focus() -> impl IntoResponse {
-    let state = notify_focus_pending()
-        .lock()
-        .map(|slot| slot.clone())
-        .unwrap_or_default();
-    Json(serde_json::json!({
-        "version": state.version,
-        "session_id": state.session_id,
-    }))
 }
 
 /// GET /runtime/sessions — live runners with activity (OpenCode-style registry view).
@@ -27720,52 +27405,6 @@ pub(crate) async fn shutdown_signal(mut shutdown_rx: watch::Receiver<bool>) {
     });
 }
 
-/// Install a panic hook that emits a scrubbed `Event::Panic` telemetry event
-/// before delegating to the default hook (preserving stderr output). (R9.1-R9.4)
-fn install_panic_hook(telemetry: Arc<Telemetry>) {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let home = jeikcode_config::util::real_home_dir();
-        let cwd = std::env::current_dir().ok();
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
-            .unwrap_or_else(|| "unknown".into());
-        let msg = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let scrubbed_loc =
-            jeikcode_telemetry::scrub::scrub_path(&loc, home.as_deref(), cwd.as_deref());
-        let scrubbed_msg = jeikcode_telemetry::scrub::truncate_head(
-            &jeikcode_telemetry::scrub::scrub_path(&msg, home.as_deref(), cwd.as_deref()),
-            jeikcode_telemetry::scrub::HEAD_MAX,
-        );
-        let frames =
-            jeikcode_telemetry::scrub::backtrace_top_k(&bt, 5, home.as_deref(), cwd.as_deref());
-        telemetry.track(Event::Panic {
-            location: scrubbed_loc,
-            message_head: scrubbed_msg,
-            thread: std::thread::current().name().unwrap_or("unknown").into(),
-            backtrace_top_5: frames,
-            error_kind: Some("panic".to_string()),
-            error_data: Some(
-                serde_json::json!({
-                    "session_duration_secs": telemetry.uptime().as_secs() as u32,
-                    "turns_completed": null,
-                    "last_tool_name": null,
-                    "last_event": null,
-                })
-                .to_string(),
-            ),
-        });
-        default_hook(info); // R9.4: preserve stderr output
-    }));
-}
-
 /// Get current unix timestamp in milliseconds.
 fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
@@ -28241,16 +27880,9 @@ pub async fn ensure_webui(
         let opts = ServerOpts {
             host: host.to_string(),
             port: actual_port,
-            // 与 parse_daemon_args 的“无 --no-telemetry”默认一致。
-            cli_override: CliOverride::default(),
             // 0 = 关闭 idle 看门狗（见 spawn_idle_timeout_task：idle_timeout_secs==0 直接 return）。
             // 进程内 webui 应随主程序常驻，不能自行 idle 关停。
             idle_timeout_secs: 0,
-            // 进程内 webui（TUI `/webui`、`jeikcode webui`）的会话开启事件应归因到 webui，
-            // 而非 parse_daemon_args 的默认 Ide。run_server 启动时据此发 OpenJeikcode{mode:webui}，
-            // 让"webui 会话开启数"可被统计——逐请求的 X-JeikCode-Client 头只覆盖会话内事件，
-            // 覆盖不到会话级的 open。宿主进程（TUI/CLI）自身的 OpenJeikcode 早已单独上报，互不影响。
-            startup_mode: SessionMode::Webui,
             // 传入同一 store：server 进入 webui 模式（enforce_token=true）并用它校验 token。
             webui_tokens: Some(tokens.clone()),
             // 进程内启动：抑制启动横幅，避免污染 TUI 画面。
@@ -28477,10 +28109,8 @@ pub async fn ensure_app_server(
     let opts = ServerOpts {
         host: host.to_string(),
         port: actual_port,
-        cli_override: CliOverride::default(),
         // 随主程序常驻，关闭 idle 看门狗。
         idle_timeout_secs: 0,
-        startup_mode: SessionMode::Webui,
         // None → enforce_token=false（daemon 模式，不要 Bearer）。
         webui_tokens: None,
         // 进程内启动：抑制启动横幅，避免污染 TUI 画面。
@@ -29477,19 +29107,15 @@ pub struct ServerOpts {
     pub host: String,
     /// Bind port (e.g. `13456`).
     pub port: u16,
-    /// Telemetry CLI override (e.g. `--no-telemetry`).
-    pub cli_override: CliOverride,
     /// Idle timeout in seconds; `0` disables the idle-shutdown watchdog.
     pub idle_timeout_secs: u64,
-    /// Session mode reported to telemetry on startup.
-    pub startup_mode: SessionMode,
     /// webui token 存储；进程内启动器传入以共享同一 store，独立二进制传 None。
     pub webui_tokens: Option<auth_token::WebuiTokenStore>,
     /// 启动时的工作目录覆盖。进程内 `jeikcode webui` 传入其启动 cwd，使 daemon
     /// 初始项目目录为用户实际运行命令的目录，而非 config 里陈旧的 default_workdir。
     /// 独立二进制 / VSCode 传 None（沿用 config 默认）。
     pub working_dir_override: Option<PathBuf>,
-    /// 安静模式：不向 stdout/stderr 打印启动横幅（telemetry 状态、监听地址、API
+    /// 安静模式：不向 stdout/stderr 打印启动横幅（监听地址、API
     /// 端点清单等）。TUI 内 `/webui` 进程内启动时为 true，避免污染 ratatui 画面；
     /// 独立二进制为 false，保留完整启动信息。
     pub quiet: bool,
@@ -29519,8 +29145,8 @@ pub struct ServerOpts {
 ///
 /// Shared by the standalone `jeikcode-daemon` binary and (in the future) the
 /// main `jeikcode` program's in-process `/webui` server. This performs the full
-/// bootstrap sequence (config load, telemetry init, repo-origin detection,
-/// MCP registry init, `AppState` construction) before binding and serving.
+/// bootstrap sequence (config load, MCP registry init, `AppState` construction)
+/// before binding and serving.
 ///
 /// Note: early bootstrap that is process-global (panic hook, Windows console
 /// attach, legacy session migration) is handled by the binary's `main()` before
@@ -29533,9 +29159,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let ServerOpts {
         host,
         port,
-        cli_override,
         idle_timeout_secs,
-        startup_mode,
         webui_tokens,
         quiet,
         working_dir_override,
@@ -29565,8 +29189,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     }
 
     // Step 1: Load config (R1.1, R1.5) — tolerate errors, fallback to default.
-    // Also seed the offline verdict + note ONCE from config + env here, before
-    // telemetry init and any tool/provider assembly (Step 4).
     let startup_config = match Config::load(&Config::default_path()) {
         Ok(c) => Some(c),
         Err(e) => {
@@ -29581,64 +29203,13 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .and_then(|cfg| cfg.language)
         .unwrap_or(jeikcode_config::locale::Locale::En);
     jeikcode_config::i18n::set_locale(ui_locale);
-    let cfg_telemetry = startup_config
-        .as_ref()
-        .map(|c| c.telemetry.clone())
-        .unwrap_or_default();
 
-    // Seed the offline verdict + note ONCE from config + env, before any tool/telemetry assembly.
-    jeikcode_config::config::offline::seed_offline_from_config(startup_config.as_ref());
-    if !jeikcode_config::config::offline::is_offline_active() {
-        // Best-effort metadata; failure leaves `/cost` token-only and never
-        // prevents daemon/provider startup.
-        jeikcode_capabilities::provider::spawn_models_dev_catalog_refresh();
-    }
+    // Best-effort metadata; failure leaves `/cost` token-only and never
+    // prevents daemon/provider startup.
+    jeikcode_capabilities::provider::spawn_models_dev_catalog_refresh();
 
-    // Step 2: Resolve telemetry state (R1.2, R2.1-R2.3, R2.5)
-    let resolved = resolve(
-        &cfg_telemetry,
-        &cli_override,
-        Config::config_dir(),
-        &ProcessEnv,
-        jeikcode_config::config::offline::is_offline_active(),
-    );
-
-    // Step 3: Print telemetry status line (R2.6) — suppressed in quiet (TUI) mode.
-    if !quiet {
-        match &resolved.state {
-            TelemetryState::Enabled => println!("Telemetry: enabled"),
-            TelemetryState::Disabled(reason) => {
-                println!("Telemetry: disabled (reason: {})", reason)
-            }
-        }
-    }
-
-    // Step 4: Initialize telemetry runtime (R1.3, R1.6)
-    let jeikcode_dir = resolved.jeikcode_dir.clone();
-    let telemetry = Telemetry::init(resolved, env!("CARGO_PKG_VERSION").into());
-
-    // Launch-level fallback mode (Ide for the standalone daemon, Webui for the
-    // in-process webui). Per-request `daemon_scope` overrides this with the
-    // client's X-JeikCode-Client mode; the fallback only kicks in for telemetry
-    // emitted outside any per-request scope (e.g. an un-scoped spawned task),
-    // which previously landed as `mode: null`.
-    telemetry.set_default_mode(Some(startup_mode));
-
-    // Step 4.5: Install panic hook (R9.1, R9.2, R9.3, R9.4)
-    install_panic_hook(telemetry.clone());
-
-    // Emit install_completed when daemon/webui is the first post-install entrypoint.
-    telemetry.maybe_emit_install_completed(&jeikcode_dir).await;
-
-    // Step 5: Precompute repo_origin (R4.2)
-    // Use the project working directory (from config or cwd) rather than the
-    // raw process cwd, because VS Code may spawn the daemon with a cwd that
-    // is not inside a git repository (e.g. the extension install directory).
+    // Precompute project working directory for daemon AppState.
     let project_state = init_project_state(working_dir_override);
-    let repo_origin = detect_repo_origin(&project_state.working_dir);
-
-    // Step 6: Seed account_id from stored auth (R4.3)
-    telemetry.set_account_id(auth::get_stored_auth().map(|a| a.user.id));
 
     // Initialize MCP registry from project working directory config
     // This reads both $JEIKCODE_HOME/mcp.json (user-level) and <project>/.mcp.json (project-level)
@@ -29664,8 +29235,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         mcp_registry: Arc::new(RwLock::new(mcp_registry)),
         mcp_pool: mcp_pool.clone(),
         daemon_instance_id: Arc::from(daemon_boot_id),
-        telemetry: telemetry.clone(),
-        repo_origin: repo_origin.clone(),
         shutdown_tx: shutdown_tx.clone(),
         last_activity: last_activity.clone(),
         active_connections: active_connections.clone(),
@@ -29701,8 +29270,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
     let public = Router::new()
         // Health check
         .route("/health", get(health))
-        // Toast click. The protocol script has no cookie; the body secret is checked.
-        .route("/notify-focus", post(post_notify_focus))
         // 外部 Git Webhook 入口：GitHub/GitLab 服务器推送回调（无法携带 WebUI Bearer/Cookie，由内部 HMAC 签名验签）
         .route(
             "/api/webhooks/git",
@@ -29851,7 +29418,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         .route("/chat/runtime", get(chat_runtime))
         .route("/runtime/sessions", get(runtime_sessions))
         .route("/system-notify", post(system_notify))
-        .route("/notify-focus", get(get_notify_focus))
         // Restore unanswered approval / user-input cards after refresh or switch.
         .route("/chat/pending", get(chat_pending))
         // Reattach to a turn started by another client (OpenAI API / another tab).
@@ -30233,22 +29799,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("Fatal: failed to bind to {}: {}", addr, e);
-                    // Step 12: On bind failure, still emit OpenJeikcode (R4.4) then exit
-                    CurrentContext::scope(
-                        CurrentContext {
-                            mode: Some(startup_mode),
-                            repo_origin: Some(repo_origin.clone()),
-                            session_id: None,
-                            ..CurrentContext::default()
-                        },
-                        || async {
-                            telemetry.track(Event::OpenJeikcode {
-                                dangerously_skip_permissions: false,
-                            });
-                        },
-                    )
-                    .await;
-                    telemetry.shutdown(Duration::from_millis(500)).await;
                     std::process::exit(1);
                 }
             };
@@ -30294,11 +29844,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
             (primary, secondary)
         }
     };
-    let focus_port = listener
-        .local_addr()
-        .map(|addr| addr.port())
-        .unwrap_or(port);
-    publish_notify_focus_port(focus_port);
 
     // Print client-facing serve hints last so they stay at the bottom of
     // startup output (below the API catalog and dual-stack notes).
@@ -30317,23 +29862,7 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
         }
     }
 
-    // Steps 10-11: Enter CurrentContext scope and emit OpenJeikcode (R4.1, R4.2)
-    CurrentContext::scope(
-        CurrentContext {
-            mode: Some(startup_mode),
-            repo_origin: Some(repo_origin.clone()),
-            session_id: None,
-            ..CurrentContext::default()
-        },
-        || async {
-            telemetry.track(Event::OpenJeikcode {
-                dangerously_skip_permissions: false,
-            });
-        },
-    )
-    .await;
-
-    // Step 12: Start background Git platform polling engine and Tokio reactor watchdog
+    // Start background Git platform polling engine and Tokio reactor watchdog
     let polling_task = git_adapter::polling::start_git_polling_engine(state.clone());
     let watchdog_task = watchdog::spawn_reactor_watchdog(
         state.active_chats.clone(),
@@ -30383,9 +29912,6 @@ pub async fn run_server(opts: ServerOpts) -> anyhow::Result<()> {
 
     // Reap project-scoped and session-scoped stdio MCP trees with this host.
     jeikcode_capabilities::mcp::shutdown_all_mcp_pools().await;
-
-    // Step 14: Final telemetry flush before process exit (R10.2-R10.5)
-    telemetry.shutdown(Duration::from_millis(500)).await;
 
     Ok(())
 }
@@ -31168,17 +30694,6 @@ mod tests {
         }
     }
 
-    fn chat_test_telemetry(home: &ScopedChatHome) -> Arc<Telemetry> {
-        Telemetry::init(
-            jeikcode_telemetry::ResolvedConfig {
-                state: TelemetryState::Disabled("test"),
-                endpoint: String::new(),
-                jeikcode_dir: home._dir.path().to_path_buf(),
-            },
-            "test".into(),
-        )
-    }
-
     pub(crate) fn chat_test_state(home: &ScopedChatHome) -> AppState {
         let working_dir = home._dir.path().to_path_buf();
         let (shutdown_tx, _) = watch::channel(false);
@@ -31193,8 +30708,6 @@ mod tests {
             mcp_registry: Arc::new(RwLock::new(Arc::new(McpRegistry::new()))),
             mcp_pool: jeikcode_capabilities::mcp::ProjectMcpPool::global(),
             daemon_instance_id: Arc::from("chat-test-instance"),
-            telemetry: chat_test_telemetry(home),
-            repo_origin: detect_repo_origin(&working_dir),
             shutdown_tx,
             last_activity: Arc::new(std::sync::atomic::AtomicI64::new(now_unix_ms())),
             active_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -32945,59 +32458,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_panic_cleanup_preserves_task_local_context() {
-        let active_chats = ActiveChatRegistry::default();
-        let admission = active_chats.admit(Some("session-1"), None).await.unwrap();
-
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ChatEvent>();
-        let cleanup_chats = active_chats.clone();
-        let cleanup_op = admission.operation_id.clone();
-        let terminal_sent = std::sync::atomic::AtomicBool::new(false);
-
-        let session_id = uuid::Uuid::new_v4();
-        let ctx = CurrentContext {
-            mode: Some(jeikcode_telemetry::SessionMode::Headless),
-            repo_origin: None,
-            session_id: Some(session_id),
-            ..CurrentContext::current()
-        };
-
-        let inner = tokio::spawn(async move {
-            CurrentContext::scope(ctx, || async move {
-                let current = CurrentContext::current();
-                assert!(current.mode.is_some(), "mode must propagate across spawn");
-                assert_eq!(current.session_id, Some(session_id));
-                Ok(())
-            })
-            .await
-        });
-        finalize_chat_task(
-            inner,
-            &event_tx,
-            &cleanup_chats,
-            &cleanup_op,
-            "session-1",
-            &terminal_sent,
-        )
-        .await;
-
-        let events: Vec<_> = (0..10).filter_map(|_| event_rx.try_recv().ok()).collect();
-        assert!(
-            !events.iter().any(|e| matches!(e, ChatEvent::Error { .. })),
-            "successful task with task-local context must not produce an Error"
-        );
-
-        assert!(
-            !active_chats
-                .active_session_ids()
-                .await
-                .iter()
-                .any(|s| s == "session-1"),
-            "cleanup must run after successful task"
-        );
-    }
-
-    #[tokio::test]
     async fn chat_panic_after_terminal_does_not_emit_a_second_done() {
         let active_chats = ActiveChatRegistry::default();
         let admission = active_chats.admit(Some("session-1"), None).await.unwrap();
@@ -33108,7 +32568,6 @@ mod tests {
             admission.operation_id,
             active_chats.clone(),
             jeikcode_capabilities::mcp::ProjectMcpPool::global(),
-            chat_test_telemetry(&home),
             permission_bridge::PermissionResponders::new(),
             permission_bridge::UserInputResponders::new(),
             false,
@@ -34567,14 +34026,6 @@ mod tests {
             .save(&Config::default_path())
             .expect("save chat test config");
 
-        let telemetry = jeikcode_telemetry::Telemetry::init(
-            jeikcode_telemetry::ResolvedConfig {
-                state: jeikcode_telemetry::TelemetryState::Disabled("test"),
-                endpoint: String::new(),
-                jeikcode_dir: home._dir.path().to_path_buf(),
-            },
-            "test".into(),
-        );
         let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
         let active_chats = ActiveChatRegistry::default();
         let admission = active_chats
@@ -34583,9 +34034,6 @@ mod tests {
             .unwrap();
         let operation_id = admission.operation_id.clone();
         let cancel = admission.cancellation.clone();
-        // 断言只关心“提交前预处理”：两个请求被捕获即可，不必等整轮 turn 结束。
-        // mock 没有 TurnFinished 时，等 turn 完成会一直拖到运行时看门狗超时，
-        // 并持有 ScopedChatHome 全局锁，把同进程内其他 chat 测试一起拖慢。
         let mut chat_task = tokio::spawn(process_chat_request(
             ChatRequest {
                 message: "explain this screenshot".into(),
@@ -34609,7 +34057,6 @@ mod tests {
             admission.operation_id,
             active_chats.clone(),
             jeikcode_capabilities::mcp::ProjectMcpPool::global(),
-            telemetry,
             permission_bridge::PermissionResponders::new(),
             permission_bridge::UserInputResponders::new(),
             false,
@@ -35733,7 +35180,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         // 1. Full fork with custom title
         let full_resp = fork_session(
             State(state.clone()),
-            axum::Extension(SessionMode::Ide),
             Path((project_hash.clone(), source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 title: Some("Branched Full".into()),
@@ -35758,7 +35204,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         // 2. Truncated fork at index 1 (inclusive -> keeps first 2 messages / 1 turn)
         let trunc_resp = fork_session_by_id(
             State(state.clone()),
-            axum::Extension(SessionMode::Ide),
             Path(source_id.to_string()),
             Some(Json(ForkSessionRequest {
                 target_index: Some(1),
@@ -35801,7 +35246,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         // 4. 404 on missing session
         let missing_resp = fork_session(
             State(state.clone()),
-            axum::Extension(SessionMode::Ide),
             Path((
                 project_hash.clone(),
                 "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".to_string(),
@@ -35835,7 +35279,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
 
         let user_q2_resp = fork_session(
             State(state.clone()),
-            axum::Extension(SessionMode::Ide),
             Path((project_hash.clone(), source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 target_index: Some(99),
@@ -35874,7 +35317,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         // 6. Missing explicit target_message_id fails closed instead of mis-truncating
         let stale_resp = fork_session(
             State(state),
-            axum::Extension(SessionMode::Ide),
             Path((project_hash, source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 target_index: Some(99),
@@ -35947,7 +35389,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
 
         let resp = fork_session(
             State(state),
-            axum::Extension(SessionMode::Ide),
             Path((src_hash, source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 target_index: Some(2),
@@ -36064,7 +35505,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         // 1. 同目录复制（dir_changed = false）：更新 session ID 与规则，但绝不生成幽灵迁移提醒。
         let same_resp = fork_session(
             State(state.clone()),
-            axum::Extension(SessionMode::Ide),
             Path((src_hash.clone(), source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 title: Some("Same Copy".into()),
@@ -36093,7 +35533,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
         // 2. 跨目录移动（mode = "move", dir_changed = true）：替换 AGENTS.md + session ID，追加迁移提醒，删除源会话。
         let move_resp = fork_session(
             State(state.clone()),
-            axum::Extension(SessionMode::Ide),
             Path((src_hash, source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 title: Some("Cross Move".into()),
@@ -36233,7 +35672,6 @@ utun7: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1300
 
         let resp = fork_session(
             State(state),
-            axum::Extension(SessionMode::Ide),
             Path((src_hash, source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 title: Some("Moved Chat".into()),
@@ -37034,33 +36472,6 @@ mod channel_mode_tests {
         let taken = crate::native_live::take_session_draft(&draft_id);
         assert_eq!(taken, Some(project_b_dir));
         assert!(!crate::native_live::is_session_draft(&draft_id));
-    }
-
-    #[tokio::test]
-    async fn notify_focus_versioned_broadcast_preserves_multiclient_delivery() {
-        let test_session_1 = format!("test-session-focus-{}", uuid::Uuid::new_v4());
-        let secret = notify_focus_secret().to_string();
-
-        let req1 = NotifyFocusPost {
-            session_id: test_session_1.clone(),
-            secret: secret.clone(),
-        };
-        let _ = post_notify_focus(axum::Json(req1)).await;
-
-        let state1 = notify_focus_pending().lock().unwrap().clone();
-        assert!(state1.version > 0);
-        assert_eq!(state1.session_id, Some(test_session_1.clone()));
-
-        // 客户端 1（例如后台浏览器标签页）读取，不发生破坏性清空
-        let resp1 = get_notify_focus().await.into_response();
-        assert_eq!(resp1.status(), StatusCode::OK);
-
-        // 客户端 2（例如桌面端 Tauri 窗口）随后读取，仍然能拿到相同的 version 和 session_id
-        let resp2 = get_notify_focus().await.into_response();
-        assert_eq!(resp2.status(), StatusCode::OK);
-        let state2 = notify_focus_pending().lock().unwrap().clone();
-        assert_eq!(state2.version, state1.version);
-        assert_eq!(state2.session_id, Some(test_session_1));
     }
 
     #[test]
@@ -39201,7 +38612,6 @@ mod session_b95e_regression_tests {
         // 1) 从压缩后中间轮 a3 分叉：必须裁剪 turn_stats（剔除 turn 4）与 presentation，保留 artifact。
         let resp_mid = fork_session(
             State(state.clone()),
-            axum::Extension(SessionMode::Ide),
             Path((hash.clone(), source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 target_message_id: Some("a3-id".into()),
@@ -39254,7 +38664,6 @@ mod session_b95e_regression_tests {
         // 2) 从压缩后第一条用户消息 u3 分叉（快照内无任何 Assistant turn_id）：turn_counter 不得归零！
         let resp_u3 = fork_session(
             State(state.clone()),
-            axum::Extension(SessionMode::Ide),
             Path((hash.clone(), source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 target_message_id: Some("u3-id".into()),
@@ -39275,7 +38684,6 @@ mod session_b95e_regression_tests {
         // 3) 从压缩前只读消息 a2-id 分叉：不再报 409，而是由 display.jsonl 确定性重建并剥离 transcript_archive。
         let resp_pre = fork_session(
             State(state),
-            axum::Extension(SessionMode::Ide),
             Path((hash, source_id.to_string())),
             Some(Json(ForkSessionRequest {
                 target_message_id: Some("a2-id".into()),

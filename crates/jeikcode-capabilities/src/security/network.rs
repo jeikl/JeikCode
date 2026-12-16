@@ -23,7 +23,7 @@ pub fn normalize_host(host: &str) -> &str {
 
 /// Validate scheme (`http`/`https`), non-empty host, cloud metadata hostnames, and
 /// literal IP addresses against `policy`. Returns the normalized `url::Url`.
-pub fn validate_url(raw: &str, policy: EffectiveNetworkPolicy) -> Result<Url, String> {
+pub fn validate_url(raw: &str, policy: &EffectiveNetworkPolicy) -> Result<Url, String> {
     let parsed = Url::parse(raw.trim()).map_err(|e| format!("invalid URL: {e}"))?;
     validate_parsed_url(&parsed, policy)?;
     Ok(parsed)
@@ -31,7 +31,7 @@ pub fn validate_url(raw: &str, policy: EffectiveNetworkPolicy) -> Result<Url, St
 
 /// Validate an already-parsed `url::Url` against scheme, metadata hostname, and
 /// literal IP rules.
-pub fn validate_parsed_url(url: &Url, policy: EffectiveNetworkPolicy) -> Result<(), String> {
+pub fn validate_parsed_url(url: &Url, policy: &EffectiveNetworkPolicy) -> Result<(), String> {
     match url.scheme() {
         "http" | "https" => {}
         other => {
@@ -60,17 +60,97 @@ pub fn validate_parsed_url(url: &Url, policy: EffectiveNetworkPolicy) -> Result<
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ParsedCidr {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+fn parse_cidr(raw: &str) -> Option<ParsedCidr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (addr_raw, prefix_opt) = match trimmed.split_once('/') {
+        Some((a, p)) => {
+            if p.contains('/') {
+                return None;
+            }
+            let prefix: u8 = p.trim().parse().ok()?;
+            (a, Some(prefix))
+        }
+        None => (trimmed, None),
+    };
+    let clean = addr_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    match clean.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => {
+            let prefix = prefix_opt.unwrap_or(32);
+            if prefix > 32 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            let bits = u32::from(v4);
+            Some(ParsedCidr::V4 {
+                net: bits & mask,
+                mask,
+            })
+        }
+        IpAddr::V6(v6) => {
+            let prefix = prefix_opt.unwrap_or(128);
+            if prefix > 128 {
+                return None;
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u128 << (128 - prefix)
+            };
+            let bits = u128::from(v6);
+            Some(ParsedCidr::V6 {
+                net: bits & mask,
+                mask,
+            })
+        }
+    }
+}
+
+fn ip_in_whitelist(ip: IpAddr, whitelist: &[String]) -> bool {
+    whitelist.iter().any(|entry| match parse_cidr(entry) {
+        Some(ParsedCidr::V4 { net, mask }) => match ip {
+            IpAddr::V4(v4) => (u32::from(v4) & mask) == net,
+            IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .or_else(|| v6.to_ipv4())
+                .is_some_and(|v4| (u32::from(v4) & mask) == net),
+        },
+        Some(ParsedCidr::V6 { net, mask }) => match ip {
+            IpAddr::V6(v6) => (u128::from(v6) & mask) == net,
+            IpAddr::V4(_) => false,
+        },
+        None => false,
+    })
+}
+
 /// Check whether `ip` is permitted under `policy`.
 ///
 /// Cloud metadata IPs (`169.254.169.254`, `169.254.170.2`, `100.100.100.200`,
 /// `fd00:ec2::254`) and non-unicast/reserved ranges (`0.0.0.0/8`, `240.0.0.0/4`,
-/// broadcast, multicast, unspecified) are ALWAYS blocked regardless of policy flags.
-pub fn check_ip_allowed(ip: IpAddr, policy: EffectiveNetworkPolicy) -> Result<(), String> {
+/// broadcast, multicast, unspecified) are ALWAYS blocked regardless of policy flags
+/// or CIDR whitelist entries.
+pub fn check_ip_allowed(ip: IpAddr, policy: &EffectiveNetworkPolicy) -> Result<(), String> {
     let reject = |cat: &str| {
         Err(format!(
             "refusing to connect to {ip} ({cat}) — SSRF protection"
         ))
     };
+    let whitelisted = || policy.allow_whitelist && ip_in_whitelist(ip, &policy.whitelist);
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -93,25 +173,25 @@ pub fn check_ip_allowed(ip: IpAddr, policy: EffectiveNetworkPolicy) -> Result<()
                 return reject("reserved 240.0.0.0/4");
             }
             if v4.is_loopback() {
-                if !policy.allow_loopback {
+                if !policy.allow_loopback && !whitelisted() {
                     return reject("loopback 127.0.0.0/8");
                 }
                 return Ok(());
             }
             if v4.is_private() {
-                if !policy.allow_private {
+                if !policy.allow_private && !whitelisted() {
                     return reject("private network");
                 }
                 return Ok(());
             }
             if v4.is_link_local() {
-                if !policy.allow_link_local {
+                if !policy.allow_link_local && !whitelisted() {
                     return reject("link-local 169.254.0.0/16");
                 }
                 return Ok(());
             }
             if o[0] == 100 && (o[1] & 0xc0) == 64 {
-                if !policy.allow_cgnat {
+                if !policy.allow_cgnat && !whitelisted() {
                     return reject("CGNAT 100.64.0.0/10");
                 }
                 return Ok(());
@@ -122,7 +202,7 @@ pub fn check_ip_allowed(ip: IpAddr, policy: EffectiveNetworkPolicy) -> Result<()
             // Check native IPv6 classes BEFORE unwrapping `to_ipv4()` so `::1` is
             // evaluated as IPv6 loopback rather than `0.0.0.1` (`0.0.0.0/8`).
             if v6.is_loopback() {
-                if !policy.allow_loopback {
+                if !policy.allow_loopback && !whitelisted() {
                     return reject("loopback ::1");
                 }
                 return Ok(());
@@ -138,13 +218,13 @@ pub fn check_ip_allowed(ip: IpAddr, policy: EffectiveNetworkPolicy) -> Result<()
                 return reject("cloud metadata IPv6");
             }
             if (segs[0] & 0xfe00) == 0xfc00 {
-                if !policy.allow_private {
+                if !policy.allow_private && !whitelisted() {
                     return reject("unique-local fc00::/7");
                 }
                 return Ok(());
             }
             if (segs[0] & 0xffc0) == 0xfe80 {
-                if !policy.allow_link_local {
+                if !policy.allow_link_local && !whitelisted() {
                     return reject("link-local fe80::/10");
                 }
                 return Ok(());
@@ -178,7 +258,7 @@ fn is_unconditional_metadata_v4(o: [u8; 4]) -> bool {
 /// violates `policy`.
 pub async fn validate_and_pin_host(
     url: &Url,
-    policy: EffectiveNetworkPolicy,
+    policy: &EffectiveNetworkPolicy,
 ) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
     validate_parsed_url(url, policy)?;
     let raw_host = url
@@ -202,7 +282,7 @@ pub async fn validate_and_pin_host(
 pub fn validate_resolved_addrs(
     host: &str,
     addrs: Vec<SocketAddr>,
-    policy: EffectiveNetworkPolicy,
+    policy: &EffectiveNetworkPolicy,
 ) -> Result<Vec<SocketAddr>, String> {
     if addrs.is_empty() {
         return Err(format!("DNS returned no addresses for `{host}`"));
@@ -262,12 +342,12 @@ mod tests {
             "::169.254.169.254",
         ] {
             assert!(
-                check_ip_allowed(addr.parse().unwrap(), p).is_err(),
+                check_ip_allowed(addr.parse().unwrap(), &p).is_err(),
                 "strict should block {addr}"
             );
         }
-        assert!(check_ip_allowed("1.1.1.1".parse().unwrap(), p).is_ok());
-        assert!(check_ip_allowed("2606:4700:4700::1111".parse().unwrap(), p).is_ok());
+        assert!(check_ip_allowed("1.1.1.1".parse().unwrap(), &p).is_ok());
+        assert!(check_ip_allowed("2606:4700:4700::1111".parse().unwrap(), &p).is_ok());
     }
 
     #[test]
@@ -284,7 +364,7 @@ mod tests {
             "::127.0.0.1",
         ] {
             assert!(
-                check_ip_allowed(allowed.parse().unwrap(), p).is_ok(),
+                check_ip_allowed(allowed.parse().unwrap(), &p).is_ok(),
                 "local should allow {allowed}"
             );
         }
@@ -300,7 +380,7 @@ mod tests {
             "0.0.0.0",
         ] {
             assert!(
-                check_ip_allowed(blocked.parse().unwrap(), p).is_err(),
+                check_ip_allowed(blocked.parse().unwrap(), &p).is_err(),
                 "local must still block {blocked}"
             );
         }
@@ -314,39 +394,72 @@ mod tests {
             allow_private: true,
             allow_link_local: true,
             allow_cgnat: true,
+            allow_whitelist: false,
+            whitelist: Vec::new(),
         }
         .effective();
-        assert!(check_ip_allowed("169.254.1.2".parse().unwrap(), p).is_ok());
-        assert!(check_ip_allowed("100.64.0.1".parse().unwrap(), p).is_ok());
-        assert!(check_ip_allowed("169.254.169.254".parse().unwrap(), p).is_err());
-        assert!(check_ip_allowed("169.254.170.2".parse().unwrap(), p).is_err());
-        assert!(check_ip_allowed("100.100.100.200".parse().unwrap(), p).is_err());
-        assert!(check_ip_allowed("::ffff:100.100.100.200".parse().unwrap(), p).is_err());
-        assert!(check_ip_allowed("fd00:ec2::254".parse().unwrap(), p).is_err());
+        assert!(check_ip_allowed("169.254.1.2".parse().unwrap(), &p).is_ok());
+        assert!(check_ip_allowed("100.64.0.1".parse().unwrap(), &p).is_ok());
+        assert!(check_ip_allowed("169.254.169.254".parse().unwrap(), &p).is_err());
+        assert!(check_ip_allowed("169.254.170.2".parse().unwrap(), &p).is_err());
+        assert!(check_ip_allowed("100.100.100.200".parse().unwrap(), &p).is_err());
+        assert!(check_ip_allowed("::ffff:100.100.100.200".parse().unwrap(), &p).is_err());
+        assert!(check_ip_allowed("fd00:ec2::254".parse().unwrap(), &p).is_err());
+    }
+
+    #[test]
+    fn custom_whitelist_cidrs_allow_specific_ranges_without_unblocking_metadata() {
+        let p = NetworkPolicyConfig {
+            mode: NetworkSecurityMode::Custom,
+            allow_loopback: false,
+            allow_private: false,
+            allow_link_local: false,
+            allow_cgnat: false,
+            allow_whitelist: true,
+            whitelist: vec![
+                "192.168.1.5".into(),
+                "10.0.0.0/8".into(),
+                "172.16.0.0/16".into(),
+                "169.254.0.0/16".into(),
+                "::1".into(),
+            ],
+        }
+        .effective();
+        assert!(check_ip_allowed("192.168.1.5".parse().unwrap(), &p).is_ok());
+        assert!(check_ip_allowed("192.168.1.6".parse().unwrap(), &p).is_err());
+        assert!(check_ip_allowed("10.12.34.56".parse().unwrap(), &p).is_ok());
+        assert!(check_ip_allowed("172.16.5.4".parse().unwrap(), &p).is_ok());
+        assert!(check_ip_allowed("172.17.0.1".parse().unwrap(), &p).is_err());
+        assert!(check_ip_allowed("169.254.1.2".parse().unwrap(), &p).is_ok());
+        assert!(check_ip_allowed("::1".parse().unwrap(), &p).is_ok());
+        // Cloud metadata remains unconditionally blocked even if included in a whitelist range.
+        assert!(check_ip_allowed("169.254.169.254".parse().unwrap(), &p).is_err());
+        assert!(check_ip_allowed("100.100.100.200".parse().unwrap(), &p).is_err());
+        assert!(check_ip_allowed("fd00:ec2::254".parse().unwrap(), &p).is_err());
     }
 
     #[test]
     fn validate_url_handles_ipv6_brackets_and_metadata_hostnames() {
-        assert!(validate_url("http://[::1]:11434/v1", local()).is_ok());
-        assert!(validate_url("http://[::1]:11434/v1", strict()).is_err());
+        assert!(validate_url("http://[::1]:11434/v1", &local()).is_ok());
+        assert!(validate_url("http://[::1]:11434/v1", &strict()).is_err());
         assert!(validate_url(
             "http://metadata.google.internal/computeMetadata/v1",
-            local()
+            &local()
         )
         .is_err());
-        assert!(validate_url("http://metadata.google.internal./", local()).is_err());
-        assert!(validate_url("http://metadata.goog/", local()).is_err());
-        assert!(validate_url("http://instance-data/", local()).is_err());
-        assert!(validate_url("file:///etc/passwd", local()).is_err());
+        assert!(validate_url("http://metadata.google.internal./", &local()).is_err());
+        assert!(validate_url("http://metadata.goog/", &local()).is_err());
+        assert!(validate_url("http://instance-data/", &local()).is_err());
+        assert!(validate_url("file:///etc/passwd", &local()).is_err());
     }
 
     #[test]
     fn validate_resolved_addrs_rejects_empty_and_mixed_unsafe() {
-        assert!(validate_resolved_addrs("example.com", vec![], strict()).is_err());
+        assert!(validate_resolved_addrs("example.com", vec![], &strict()).is_err());
         let mixed = vec![
             "1.1.1.1:443".parse().unwrap(),
             "100.100.100.200:443".parse().unwrap(),
         ];
-        assert!(validate_resolved_addrs("example.com", mixed, local()).is_err());
+        assert!(validate_resolved_addrs("example.com", mixed, &local()).is_err());
     }
 }

@@ -1428,15 +1428,6 @@ impl LiveViewHub {
                 replay = false;
                 runtime_edge = true;
             }
-            CodingRuntimeEvent::LoopChanged(progress) => {
-                crate::note_loop_state(
-                    state.execution_session_id().unwrap_or(""),
-                    progress.active,
-                    progress.round,
-                    &progress.label,
-                );
-                runtime_edge = true;
-            }
             CodingRuntimeEvent::GoalChanged(progress) => {
                 if let Some(sid) = state.execution_session_id() {
                     crate::note_goal_state(sid, progress.active);

@@ -621,7 +621,7 @@ impl Modal for FileViewer {
     }
 
     /// Like `DiffViewer`, the panel replaces the input box, so it must own every
-    /// keystroke — otherwise (e.g. a background `/loop` turn flips the phase to
+    /// keystroke — otherwise (e.g. a background event flips the phase to
     /// Streaming) typed characters leak into the input buffer and pop a slash
     /// menu behind the panel.
     fn captures_all_keys(&self) -> bool {

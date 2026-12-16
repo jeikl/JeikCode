@@ -52,11 +52,10 @@ pub fn build_coding_agent(cfg: CodingAgentConfig) -> Result<Agent, String> {
 /// New callers that need startup failure propagation should use
 /// [`try_build_coding_agent_with`].
 pub fn build_coding_agent_with(cfg: &CodingAgentConfig, provider: Arc<dyn LlmProvider>) -> Agent {
-    let todo_enabled = crate::persona::todo_switch_enabled_for(cfg.todo.enabled);
-    match mount_coding_tools(cfg.supports_vision, todo_enabled) {
+    match mount_coding_tools(cfg.supports_vision) {
         Ok((tools, live)) => build_coding_agent_from_tools(cfg, provider, tools, live, None),
         Err(_error) => {
-            let (tools, live) = mount_base_coding_tools(cfg.supports_vision, todo_enabled);
+            let (tools, live) = mount_base_coding_tools(cfg.supports_vision);
             build_coding_agent_from_tools(cfg, provider, tools, live, None)
         }
     }
@@ -68,8 +67,7 @@ pub fn try_build_coding_agent_with(
     cfg: &CodingAgentConfig,
     provider: Arc<dyn LlmProvider>,
 ) -> Result<Agent, String> {
-    let todo_enabled = crate::persona::todo_switch_enabled_for(cfg.todo.enabled);
-    let (tools, live) = mount_coding_tools(cfg.supports_vision, todo_enabled)?;
+    let (tools, live) = mount_coding_tools(cfg.supports_vision)?;
     Ok(build_coding_agent_from_tools(
         cfg, provider, tools, live, None,
     ))
@@ -83,16 +81,10 @@ fn build_coding_agent_from_tools(
     startup_warning: Option<String>,
 ) -> Agent {
     let summary_provider = provider.clone(); // tier-2 overflow summary uses the same provider
-                                             // Single source of truth for the todo switch (`JEIKCODE_TODO` env overrides the
-                                             // default-on config). Used for BOTH the `<todo_rules>` persona block AND the
-                                             // TodoHook below, so the system prompt never tells the model to use `todowrite`
-                                             // when the tool + hook aren't mounted (and vice-versa). The `todowrite` TOOL
-                                             // itself is registered on the same env gate in `jeikcode-capabilities`.
-    let todo_enabled = crate::persona::todo_switch_enabled_for(cfg.todo.enabled);
     let mut system_blocks = crate::persona::coding_persona_ordered_system_blocks(
         &cfg.model,
         cfg.preferred_language,
-        todo_enabled,
+        true,
         crate::persona::request_user_input_switch_enabled(),
         true,
         Some(&cfg.working_dir),
@@ -131,7 +123,6 @@ fn build_coding_agent_from_tools(
         .hook(Arc::new(CodingPersonaHook::new(
             &cfg.model,
             cfg.preferred_language,
-            todo_enabled,
             crate::persona::request_user_input_switch_enabled(),
             true,
             cfg.working_dir.clone(),
@@ -178,28 +169,18 @@ fn build_coding_agent_from_tools(
     if let Some(policy) = cfg.tool_loop_policy {
         builder = builder.tool_loop_policy(policy);
     }
-    // Coarse round-cap backstop: the repetition guards catch exact loops quickly, while this
-    // also bounds varying-call runaways. `0` leaves the neutral kernel fuse unwired.
-    if cfg.max_rounds != 0 {
-        builder = builder.max_rounds(cfg.max_rounds);
-    }
     builder = builder.round_cap_checkpoint(cfg.round_cap_checkpoint);
     // Approval liveness: `Some(d)` ⇒ fail-closed after `d` (headless); `None` ⇒ PARK until
     // answered (interactive). Kernel defaults to unbounded when unset, so None = park.
     if let Some(d) = cfg.request_timeout {
         builder = builder.request_timeout(d);
     }
-    // Todo-list hook: injects the current todo list as a per-turn <system-reminder> so
-    // the model always sees progress even after compaction. Gated on JEIKCODE_TODO env
-    // (overrides config); cfg_value=true reflects the default-on config.ui.todo default.
-    // CodingAgentConfig doesn't carry ui.todo, so we use the config default (true) here;
-    // the env var JEIKCODE_TODO=0 / =false / =off can disable it without a config change.
-    if todo_enabled {
-        builder = builder.hook(Arc::new(match todo_live {
-            Some(live) => crate::todo::TodoHook::with_live(live),
-            None => crate::todo::TodoHook::new(),
-        }));
-    }
+    // Todo-list hook: always mounted so the current list stays visible per turn and
+    // surviving compaction.
+    builder = builder.hook(Arc::new(match todo_live {
+        Some(live) => crate::todo::TodoHook::with_live(live),
+        None => crate::todo::TodoHook::new(),
+    }));
     builder.build()
 }
 
@@ -207,25 +188,22 @@ fn build_coding_agent_from_tools(
 /// union (everything visible to the model).
 fn mount_coding_tools(
     vision: bool,
-    todo_enabled: bool,
 ) -> Result<(MountedTools, Option<jeikcode_capabilities::tools::TodoLive>), String> {
-    let (registry, names, live) = base_coding_tools(vision, todo_enabled);
+    let (registry, names, live) = base_coding_tools(vision);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     Ok((registry.mount(&refs), live))
 }
 
 fn mount_base_coding_tools(
     vision: bool,
-    todo_enabled: bool,
 ) -> (MountedTools, Option<jeikcode_capabilities::tools::TodoLive>) {
-    let (registry, names, live) = base_coding_tools(vision, todo_enabled);
+    let (registry, names, live) = base_coding_tools(vision);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     (registry.mount(&refs), live)
 }
 
 fn base_coding_tools(
     vision: bool,
-    todo_enabled: bool,
 ) -> (
     ToolRegistry,
     Vec<String>,
@@ -233,15 +211,10 @@ fn base_coding_tools(
 ) {
     let mut registry = ToolRegistry::new();
     register_coding_tools_with_vision(&mut registry, vision);
-    let todo_live = if todo_enabled {
-        Some(jeikcode_capabilities::tools::bind_todowrite(&mut registry))
-    } else {
-        None
-    };
+    let todo_live = Some(jeikcode_capabilities::tools::bind_todowrite(&mut registry));
     register_codeintel_tools(&mut registry);
     let names: Vec<String> = coding_tool_names()
         .iter()
-        .filter(|name| todo_enabled || **name != jeikcode_capabilities::tools::TODO_TOOL_NAME)
         .chain(codeintel_tool_names().iter())
         .map(|name| (*name).to_string())
         .collect();
@@ -253,7 +226,6 @@ fn base_coding_tools(
 pub(crate) struct CodingPersonaHook {
     model: String,
     preferred_language: Option<jeikcode_config::locale::Locale>,
-    todo_enabled: bool,
     request_user_input_enabled: bool,
     review_enabled: bool,
     working_dir: PathBuf,
@@ -264,7 +236,6 @@ impl CodingPersonaHook {
     pub(crate) fn new(
         model: impl Into<String>,
         preferred_language: Option<jeikcode_config::locale::Locale>,
-        todo_enabled: bool,
         request_user_input_enabled: bool,
         review_enabled: bool,
         working_dir: impl Into<PathBuf>,
@@ -273,7 +244,6 @@ impl CodingPersonaHook {
         Self {
             model: model.into(),
             preferred_language,
-            todo_enabled,
             request_user_input_enabled,
             review_enabled,
             working_dir: working_dir.into(),
@@ -285,7 +255,7 @@ impl CodingPersonaHook {
         let mut system_blocks = crate::persona::coding_persona_ordered_system_blocks(
             &self.model,
             self.preferred_language,
-            self.todo_enabled,
+            true,
             self.request_user_input_enabled,
             self.review_enabled,
             Some(&self.working_dir),
@@ -329,21 +299,8 @@ mod tests {
     use super::mount_base_coding_tools;
 
     #[test]
-    fn disabled_todo_is_not_exposed_to_the_model() {
-        let names: Vec<String> = mount_base_coding_tools(false, false)
-            .0
-            .defs()
-            .into_iter()
-            .map(|def| def.name)
-            .collect();
-        assert!(!names
-            .iter()
-            .any(|name| name == jeikcode_capabilities::tools::TODO_TOOL_NAME));
-    }
-
-    #[test]
     fn lsp_tool_is_not_mounted() {
-        let names: Vec<String> = mount_base_coding_tools(false, true)
+        let names: Vec<String> = mount_base_coding_tools(false)
             .0
             .defs()
             .into_iter()
@@ -355,7 +312,7 @@ mod tests {
 
     #[test]
     fn fine_grained_codeintel_tools_are_not_mounted() {
-        let names: Vec<String> = mount_base_coding_tools(false, true)
+        let names: Vec<String> = mount_base_coding_tools(false)
             .0
             .defs()
             .into_iter()

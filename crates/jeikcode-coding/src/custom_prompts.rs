@@ -1167,36 +1167,18 @@ pub fn render_builtin_environment_with_options(
         .replace("{github_coauthor_section}", &github_coauthor_section)
 }
 
-fn format_system_block_for_wire(
-    entry: &PromptOrderEntry,
-    raw: &str,
-    offline_block: Option<&str>,
-) -> String {
+fn format_system_block_for_wire(entry: &PromptOrderEntry, raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
-    let mut rendered = match entry.tag.as_deref() {
+    match entry.tag.as_deref() {
         Some(tag) => wrap_with_tag_if_missing(raw, tag),
         None => raw.trim().to_string(),
-    };
-    if entry.id == BUILTIN_SYS_RULES_ID {
-        if let Some(off) = offline_block.filter(|s| !s.trim().is_empty()) {
-            if let Some(pos) = rendered.rfind("</system_rules>") {
-                let head = rendered[..pos].trim_end();
-                rendered = format!("{head}{off}\n\n</system_rules>");
-            } else {
-                rendered.push_str(off);
-            }
-        }
     }
-    rendered
 }
 
 /// 按规范装配运行时 `Role::System` 序列：内置 `Environment` + 全局启用系统块（`order.json` 顺序）+ 工作区启用系统块。
-pub fn assemble_system_prompt_blocks(
-    working_dir: Option<&Path>,
-    offline_block: Option<&str>,
-) -> Vec<String> {
+pub fn assemble_system_prompt_blocks(working_dir: Option<&Path>) -> Vec<String> {
     let mut out = vec![render_builtin_environment(working_dir)];
     let global = load_active_global_prompts();
     for entry in &global.order.blocks {
@@ -1204,7 +1186,7 @@ pub fn assemble_system_prompt_blocks(
             continue;
         }
         if let Some(raw) = global.contents.get(&entry.id) {
-            let block = format_system_block_for_wire(entry, raw, offline_block);
+            let block = format_system_block_for_wire(entry, raw);
             if !block.trim().is_empty() {
                 out.push(block);
             }
@@ -1216,7 +1198,7 @@ pub fn assemble_system_prompt_blocks(
                 continue;
             }
             if let Some(raw) = ws.contents.get(&entry.id) {
-                let block = format_system_block_for_wire(entry, raw, None);
+                let block = format_system_block_for_wire(entry, raw);
                 if !block.trim().is_empty() {
                     out.push(block);
                 }
@@ -1227,9 +1209,7 @@ pub fn assemble_system_prompt_blocks(
 }
 
 /// 解析内置三块（`System Rules` / `Command Execution` / `Explore Strategy`）当前有效内容，供旧式四元组兼容接口复用。
-pub fn render_builtin_editable_system_triple(
-    offline_block: Option<&str>,
-) -> (String, String, String) {
+pub fn render_builtin_editable_system_triple() -> (String, String, String) {
     let global = load_active_global_prompts();
     let pick = |id: &str| -> String {
         let Some(entry) = global.order.blocks.iter().find(|b| b.id == id) else {
@@ -1241,7 +1221,7 @@ pub fn render_builtin_editable_system_triple(
         global
             .contents
             .get(id)
-            .map(|raw| format_system_block_for_wire(entry, raw, offline_block))
+            .map(|raw| format_system_block_for_wire(entry, raw))
             .unwrap_or_default()
     };
     (
@@ -2463,8 +2443,8 @@ mod tests {
             loaded_ws2.system_blocks[1].id
         );
         assert_eq!(
-            assemble_system_prompt_blocks(Some(ws2.path()), None).len(),
-            assemble_system_prompt_blocks(None, None).len() + 2
+            assemble_system_prompt_blocks(Some(ws2.path())).len(),
+            assemble_system_prompt_blocks(None).len() + 2
         );
         save_prompts_config_in(
             home.path(),
@@ -2500,7 +2480,7 @@ mod tests {
         assert!(default_cfg.system_blocks[0]
             .content
             .contains("Co-Authored-By: jeikcode <code@jeikcode.top>"));
-        assert!(assemble_system_prompt_blocks(None, None)[0]
+        assert!(assemble_system_prompt_blocks(None)[0]
             .contains("Git Commit & Co-Authorship Specification (GitHub Only)"));
 
         // 关闭开关：Environment 预览块和运行时系统块都应移除该规范。
@@ -2513,7 +2493,7 @@ mod tests {
         assert!(!disabled_cfg.system_blocks[0]
             .content
             .contains("Co-Authored-By: jeikcode <code@jeikcode.top>"));
-        assert!(!assemble_system_prompt_blocks(None, None)[0]
+        assert!(!assemble_system_prompt_blocks(None)[0]
             .contains("Co-Authored-By: jeikcode <code@jeikcode.top>"));
 
         invalidate_cache_for_test();

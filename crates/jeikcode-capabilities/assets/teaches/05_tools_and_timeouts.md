@@ -9,7 +9,6 @@
 ```toml
 [tools.bash]
 max_timeout_secs = 3600         # 子进程硬上限（秒，默认 3600 = 60 分钟），到期强制终止
-default_timeout_secs = 120      # 终端 !cmd 省略超时参数时的默认超时（秒）
 ```
 
 ---
@@ -50,21 +49,10 @@ no_fold_tools = [               # 白名单工具列表：输出原样保留，�
 
 ---
 
-## 4. 任务清单策略 (`[tools.todo]`)
-
-```toml
-[tools.todo]
-enabled = true                  # 是否开启任务清单机制（支持环境变量 JEIKCODE_TODO 覆盖）
-eager = "auto"                  # 积极度："auto" (按需识别) | "preferred" (高频提醒) | "always" (首轮强制创建)
-```
-
----
-
-## 5. 会话轮次与流式超时 (`[coding]`)
+## 4. 流式超时与自动压缩 (`[coding]`)
 
 ```toml
 [coding]
-max_rounds = 0                  # 单会话模型思考交互最大轮次（0 表示无限制，默认；>0 触限时进入软着陆总结）
 connect_timeout_secs = 10       # TCP/TLS 建连
 open_timeout_secs = 180         # 等 HTTP 响应头（TTFB），不截断流式 body
 ttft_secs = 180                 # 首个思考/正文/工具 token（别名 first_token_timeout_secs）
@@ -78,17 +66,16 @@ compact_threshold = 0.88        # 自动大压缩水位比例（默认 0.88；>=
 
 ---
 
-## 6. 子代理并发控制 (`[subagent]`)
+## 5. 子代理轮次上限 (`[subagent]`)
 
 ```toml
 [subagent]
-max_concurrent = 0              # 最大并发子代理数（0 表示不限制，默认；>0 表示上限）
 max_rounds = 300                # 每个子代理最大交互轮次（默认 300；0 表示无限制）
 ```
 
 ---
 
-## 7. 网络代理 (`[network.proxy]`)
+## 6. 网络代理 (`[network.proxy]`)
 
 ```toml
 [network.proxy]
@@ -99,7 +86,7 @@ mode = "follow_system"          # 模式："follow_system" (跟随系统) | "def
 
 ---
 
-## 8. 中断保护与界面配置
+## 7. 中断保护与界面配置
 
 ```toml
 keep_interrupted_context = true # 按 Ctrl+C 中断时保留已生成上下文，方便无缝续接（WebUI / HTTP 回合始终开启）

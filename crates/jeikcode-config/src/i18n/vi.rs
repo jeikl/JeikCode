@@ -439,7 +439,6 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "kết nối công cụ MCP".into(),
         Msg::WelcomeTipPlan => "chế độ lập kế hoạch chỉ đọc".into(),
         Msg::WelcomeTipSession => "bắt đầu phiên mới".into(),
-        Msg::WelcomeTipLoop => "chạy câu lệnh theo vòng lặp định kỳ".into(),
         Msg::WelcomeTipGoal => "đặt mục tiêu cho phiên".into(),
         Msg::WelcomeTipInit => "quét mã nguồn vào AGENTS.md".into(),
         Msg::WelcomeTipLanguage => "đổi ngôn ngữ giao diện".into(),
@@ -760,8 +759,6 @@ pub(super) fn vi(msg: Msg<'_>) -> Cow<'static, str> {
             format!("đang cập nhật kho `{name}`…").into(),
         Msg::PluginMarketplaceListFailed { error } =>
             format!("liệt kê kho: {error}").into(),
-        Msg::OfflineModeActive =>
-            "Chế độ ngoại tuyến: tắt công cụ web, đo lường và tự cập nhật.".into(),
         Msg::PluginHooksUntrusted { count, names } => format!(
             "{count} tiện ích có hook chưa được tin cậy ({names}) — sẽ không chạy. Để tin cậy: jeikcode plugin trust <name>"
         ).into(),
@@ -1083,20 +1080,6 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
             "  Chưa có mục tiêu hoạt động.\n  Cách dùng: /goal <condition> | /goal help\n".into(),
         Msg::GoalCleared => "  Đã xóa mục tiêu.\n".into(),
 
-        Msg::LoopStatus { label, round, mins, secs } =>
-            format!("  ↻ vòng lặp: {} · vòng {} · {} phút {} giây\n", label, round, mins, secs).into(),
-        Msg::LoopNoActive =>
-            "  Chưa có /loop hoạt động.\n  Cách dùng: /loop <interval> <cmd> hoặc /loop <prompt>\n".into(),
-        Msg::LoopCleared => "  Đã dừng /loop.\n".into(),
-        Msg::LoopRound { round, stats } =>
-            format!("⚡ vòng lặp {} · {}", round, stats).into(),
-        Msg::LoopStopped => "⚠ vòng lặp đã dừng (đạt giới hạn)\n".into(),
-        Msg::LoopEnded { reason } =>
-            format!("  ↻ Vòng lặp kết thúc: {reason}\n").into(),
-        Msg::LoopNoPersistHint =>
-            "  (lưu ý: vòng lặp không tiếp tục sau khi khởi động lại / tiếp tục phiên)".into(),
-        Msg::CmdDescLoop =>
-            "Lặp câu lệnh theo chu kỳ hoặc để mô hình tự điều chỉnh nhịp".into(),
         Msg::ModelNoImageSupport { model } => format!(
             "Mô hình hiện tại \"{}\" không hỗ trợ đầu vào ảnh và chưa cấu hình vision_preprocessor_provider. Dùng /model để chuyển sang mô hình hỗ trợ ảnh hoặc đặt vision_preprocessor_provider trong cấu hình.",
             model
@@ -1194,7 +1177,6 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CliAboutAttach => {
             "Kết nối máy khách cục bộ với máy chủ JeikCode đang chạy (mở web UI)".into()
         }
-        Msg::CliAboutTelemetry => "Điều khiển đo lường".into(),
         Msg::CliAboutPlugin => "Quản lý tiện ích kỹ năng/lệnh".into(),
         Msg::CliAboutUninstall => "Gỡ JeikCode. Không tham số thì hỏi có giữ cấu hình hay không. `simple` chỉ gỡ chương trình. `all` gỡ toàn bộ.".into(),
         Msg::CliAboutSetup => "Cài tệp mẫu (skills/commands/hooks/MCP) vào ~/.jeikcode/".into(),
@@ -1214,11 +1196,6 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CliAboutMcpAddGithubOauth => "Thêm máy chủ MCP GitHub từ xa bằng OAuth".into(),
         Msg::CliAboutMcpLogin => "Hoàn tất đăng nhập OAuth cho máy chủ MCP từ xa".into(),
         Msg::CliAboutMcpLogout => "Xóa thông tin OAuth đã lưu cho máy chủ MCP từ xa".into(),
-        Msg::CliAboutTelemetryStatus => "Hiển thị trạng thái đo lường hiện tại và thống kê hàng đợi".into(),
-        Msg::CliAboutTelemetryEnable => "Bật đo lường".into(),
-        Msg::CliAboutTelemetryDisable => "Tắt đo lường".into(),
-        Msg::CliAboutTelemetryDump => "In sự kiện đang chờ trong hàng đợi".into(),
-        Msg::CliAboutTelemetryClear => "Xóa sự kiện trong hàng đợi".into(),
         Msg::CliHelpContinue => "Tiếp tục phiên trước thay vì bắt đầu phiên mới".into(),
         Msg::CliHelpProvider => "Nhà cung cấp sử dụng (ghi đè mặc định cấu hình)".into(),
         Msg::CliHelpModel => "Mô hình sử dụng (ghi đè mô hình nhà cung cấp trong cấu hình)".into(),
@@ -1229,11 +1206,10 @@ Msg::CmdDescBackground => "Chạy tác vụ một lần trong ngữ cảnh nền
         Msg::CliHelpPromptFile => "Đọc câu lệnh từ tệp".into(),
         Msg::CliHelpVerbose => "Hiển thị lệnh gọi công cụ, mức dùng token và tóm tắt lượt trên stderr".into(),
         Msg::CliHelpDev => "Tắt tự cập nhật cho lần chạy này".into(),
-        Msg::CliHelpNoTelemetry => "Tắt đo lường cho lần gọi này".into(),
         Msg::CliHelpDangerouslySkipPermissions => "Bỏ qua mọi yêu cầu quyền -- tự phê duyệt mọi lệnh gọi công cụ".into(),
         Msg::CliHelpForce => "Cài lại ngay cả khi đã dùng phiên bản mới nhất".into(),
         Msg::CliHelpPortDaemon => "Cổng lắng nghe (mặc định: 13456)".into(),
-        Msg::CliHelpClient => "Mã máy khách cho đo lường".into(),
+        Msg::CliHelpClient => "Mã máy khách".into(),
         Msg::CliHelpIdleTimeout => "Thời gian chờ tắt khi nhàn rỗi, tính bằng giây; 0 để tắt tính năng".into(),
         Msg::CliHelpPortWebui => "Cổng (mặc định: 13457)".into(),
         Msg::CliHelpHost => "Địa chỉ liên kết (mặc định: 127.0.0.1)".into(),

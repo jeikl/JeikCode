@@ -30,7 +30,6 @@ use jeikcode_kernel::message::Message;
 use jeikcode_kernel::provider::ChatOptions;
 use jeikcode_kernel::stream::StreamEvent;
 use jeikcode_kernel::tool::ToolDef;
-use jeikcode_telemetry::{CurrentContext, SessionMode};
 
 /// 记录当前正在运行触发中的定时任务 ID，防止同任务在同一执行周期被并发重入
 fn running_schedule_ids() -> &'static Mutex<HashSet<String>> {
@@ -803,16 +802,9 @@ async fn dispatch_schedule_task_inner(
     let cleanup_op = operation_id.clone();
     let task_sid = admitted_session_id.clone();
     let mcp_pool = state.mcp_pool.clone();
-    let telemetry = state.telemetry.clone();
     let pending_permissions = state.pending_permissions.clone();
     let pending_user_inputs = state.pending_user_inputs.clone();
     let tid_for_spawn = task.id.clone();
-
-    let ctx = CurrentContext {
-        mode: Some(SessionMode::Channel),
-        session_id: uuid::Uuid::parse_str(&admitted_session_id).ok(),
-        ..CurrentContext::current()
-    };
 
     // 派发后台推理执行与完成监听，结束后同步更新任务状态并全局广播
     tokio::spawn(async move {
@@ -821,25 +813,21 @@ async fn dispatch_schedule_task_inner(
         let inner_op = cleanup_op.clone();
         let inner_terminal = terminal_sent.clone();
         let inner = tokio::spawn(async move {
-            CurrentContext::scope(ctx, || async move {
-                process_chat_request(
-                    chat_req,
-                    inner_tx,
-                    cancel_token,
-                    inner_op,
-                    inner_chats,
-                    mcp_pool,
-                    telemetry,
-                    pending_permissions,
-                    pending_user_inputs,
-                    false, // 定时任务无交互式权限阻断
-                    false, // 定时任务无交互式提问阻断
-                    inner_terminal,
-                    false, // WebUI 标准会话渲染
-                    Some(approval_mode),
-                )
-                .await
-            })
+            process_chat_request(
+                chat_req,
+                inner_tx,
+                cancel_token,
+                inner_op,
+                inner_chats,
+                mcp_pool,
+                pending_permissions,
+                pending_user_inputs,
+                false, // 定时任务无交互式权限阻断
+                false, // 定时任务无交互式提问阻断
+                inner_terminal,
+                false, // WebUI 标准会话渲染
+                Some(approval_mode),
+            )
             .await
         });
 
@@ -1469,13 +1457,9 @@ pub async fn ai_schedule_dialog_api(
         jeikcode_capabilities::pathnorm::strip_verbatim(&raw_default_cwd).into_owned();
 
     let working_dir_path = PathBuf::from(&default_cwd);
-    let coding_cfg =
-        crate::kernel_runtime::coding_config_from_runtime(&crate::live_api::chat_runtime_config(
-            &config,
-            &resolved_provider,
-            &working_dir_path,
-            state.telemetry.clone(),
-        ));
+    let coding_cfg = crate::kernel_runtime::coding_config_from_runtime(
+        &crate::live_api::chat_runtime_config(&config, &resolved_provider, &working_dir_path),
+    );
     let factory = crate::runtime_host::coding_provider_factory();
     let provider = match tokio::task::spawn_blocking(move || factory.build(&coding_cfg, None)).await
     {

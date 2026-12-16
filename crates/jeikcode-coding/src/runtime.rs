@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::controllers::{
     classify_followup, evaluate_goal, goal_cap_stop_note, goal_continuation_message,
     summarize_for_goal, EvalOutcome, FollowupClass, GoalPhase, GoalProgress, GoalResult, GoalState,
-    GoalTerminal, LoopProgress, LoopState, ScheduleWakeupTool, WakeupRequest, MAX_UNPRODUCTIVE,
+    GoalTerminal, MAX_UNPRODUCTIVE,
 };
 use crate::parts::prepare_with_plugin_hook_source_reusing_lease;
 #[cfg(test)]
@@ -132,7 +132,6 @@ pub enum CodingRuntimeEvent {
     SessionChanged(SessionChanged),
     WorkingDirectoryChanged(std::path::PathBuf),
     GoalChanged(GoalProgress),
-    LoopChanged(LoopProgress),
     UndoFinished(Result<UndoResult, RuntimeError>),
     RewindCatalogRefreshed(Result<RewindCatalog, RuntimeError>),
     RewindFinished(Result<RewindResult, RuntimeError>),
@@ -500,8 +499,6 @@ pub enum DriverCommand {
     },
     StartGoal(String),
     StopGoal,
-    StartLoop(String),
-    StopLoop,
     Shutdown,
 }
 
@@ -722,8 +719,6 @@ struct RuntimeResources {
     provider_factory: Arc<dyn CodingProviderFactory>,
     plugin_hooks: Arc<dyn PluginHookSource>,
     parts: crate::CodingParts,
-    wakeup_tx: mpsc::UnboundedSender<WakeupRequest>,
-    loop_active: Arc<std::sync::atomic::AtomicBool>,
     image_preprocessor: Option<Arc<dyn ImagePreprocessor>>,
 }
 
@@ -1371,18 +1366,6 @@ impl CodingRuntimeHandle {
                 let (done, _result) = oneshot::channel();
                 CodingRuntimeControl::StopGoal { generation, done }
             }
-            DriverCommand::StartLoop(prompt) => {
-                let (done, _result) = oneshot::channel();
-                CodingRuntimeControl::StartLoop {
-                    generation,
-                    prompt,
-                    done,
-                }
-            }
-            DriverCommand::StopLoop => {
-                let (done, _result) = oneshot::channel();
-                CodingRuntimeControl::StopLoop { generation, done }
-            }
             DriverCommand::Shutdown => CodingRuntimeControl::Shutdown { generation },
         };
         self.tx.send(control).map_err(|_| RuntimeUnavailable)
@@ -1930,31 +1913,6 @@ impl CodingRuntimeHandle {
         result.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
-    pub async fn start_loop(&self, prompt: impl Into<String>) -> Result<(), RuntimeError> {
-        let state = self.state.load(Ordering::Acquire);
-        let (done, result) = oneshot::channel();
-        self.tx
-            .send(CodingRuntimeControl::StartLoop {
-                generation: runtime_state_generation(state),
-                prompt: prompt.into(),
-                done,
-            })
-            .map_err(|_| RuntimeError::Unavailable)?;
-        result.await.map_err(|_| RuntimeError::Unavailable)?
-    }
-
-    pub async fn stop_loop(&self) -> Result<(), RuntimeError> {
-        let state = self.state.load(Ordering::Acquire);
-        let (done, result) = oneshot::channel();
-        self.tx
-            .send(CodingRuntimeControl::StopLoop {
-                generation: runtime_state_generation(state),
-                done,
-            })
-            .map_err(|_| RuntimeError::Unavailable)?;
-        result.await.map_err(|_| RuntimeError::Unavailable)?
-    }
-
     async fn reprepare_target(
         &self,
         target: ReprepareTarget,
@@ -2051,8 +2009,6 @@ impl CodingRuntime {
                 config.as_ref(),
             );
         }
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
-        let loop_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut parts = prepare_with_plugin_hook_source_reusing_lease(
             &agent,
             prepare.clone(),
@@ -2063,10 +2019,6 @@ impl CodingRuntime {
         )
         .await
         .map_err(runtime_start_prepare_error)?;
-        parts.register_extra_tool(Arc::new(ScheduleWakeupTool::new(
-            wakeup_tx.clone(),
-            Arc::clone(&loop_active),
-        )));
         let session_id = parts.session.as_ref().map(|binding| binding.id.as_str());
         let session = parts.session.as_ref().map(|binding| RuntimeSessionInfo {
             id: binding.id.clone(),
@@ -2132,11 +2084,8 @@ impl CodingRuntime {
                 provider_factory,
                 plugin_hooks,
                 parts,
-                wakeup_tx,
-                loop_active,
                 image_preprocessor,
             }),
-            Some(wakeup_rx),
             Some(swap_event_tx),
         );
         let KernelRuntimeAdapter {
@@ -2486,15 +2435,6 @@ pub enum CodingRuntimeControl {
         generation: u64,
         done: oneshot::Sender<Result<(), RuntimeError>>,
     },
-    StartLoop {
-        generation: u64,
-        prompt: String,
-        done: oneshot::Sender<Result<(), RuntimeError>>,
-    },
-    StopLoop {
-        generation: u64,
-        done: oneshot::Sender<Result<(), RuntimeError>>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2809,7 +2749,6 @@ pub fn spawn_runtime_owner(
         false,
         None,
         None,
-        None,
     )
 }
 
@@ -2821,7 +2760,6 @@ fn spawn_runtime_owner_with_protocol(
     native_protocol: bool,
     tagged_event_tx: Option<mpsc::UnboundedSender<GenerationTaggedRuntimeEvent>>,
     resources: Option<RuntimeResources>,
-    wakeup_rx: Option<mpsc::UnboundedReceiver<WakeupRequest>>,
 ) -> KernelRuntimeAdapter {
     spawn_runtime_owner_with_optional_agent(
         Some(initial),
@@ -2836,7 +2774,6 @@ fn spawn_runtime_owner_with_protocol(
         native_protocol,
         tagged_event_tx,
         resources,
-        wakeup_rx,
         None,
     )
 }
@@ -2850,16 +2787,12 @@ fn spawn_runtime_owner_with_optional_agent(
     native_protocol: bool,
     tagged_event_tx: Option<mpsc::UnboundedSender<GenerationTaggedRuntimeEvent>>,
     mut resources: Option<RuntimeResources>,
-    wakeup_rx: Option<mpsc::UnboundedReceiver<WakeupRequest>>,
     swap_event_tx: Option<mpsc::UnboundedSender<CodingRuntimeEvent>>,
 ) -> KernelRuntimeAdapter {
     let (kernel_command_tx, mut kernel_command_rx) = mpsc::unbounded_channel();
     let (kernel_event_tx, kernel_event_rx) = mpsc::unbounded_channel();
     let (owner_tx, mut owner_rx) = mpsc::unbounded_channel();
-    let (_closed_wakeup_tx, closed_wakeup_rx) = mpsc::unbounded_channel();
-    let mut wakeup_rx = wakeup_rx.unwrap_or(closed_wakeup_rx);
     let (goal_eval_tx, mut goal_eval_rx) = mpsc::unbounded_channel::<EvalOutcome>();
-    let (loop_fire_tx, mut loop_fire_rx) = mpsc::unbounded_channel::<(u64, u64, WakeupRequest)>();
     let (task_wakeup_tx, mut task_wakeup_rx) = mpsc::unbounded_channel::<()>();
     let (session_name_tx, mut session_name_rx) = mpsc::unbounded_channel::<SessionNameSuggestion>();
     let (next_prompt_tx, mut next_prompt_rx) =
@@ -2881,9 +2814,6 @@ fn spawn_runtime_owner_with_optional_agent(
     );
 
     let owner_task = tokio::spawn(async move {
-        // Keep the fallback receiver pending for transitional owner tests/adapters
-        // that do not mount the runtime-owned schedule_wakeup tool.
-        let _wakeup_guard = _closed_wakeup_tx;
         let mut agent = initial;
         let mut observed_tokens = None;
         let mut latest_snapshot: Option<Arc<SessionSnapshot>> = None;
@@ -2914,8 +2844,6 @@ fn spawn_runtime_owner_with_optional_agent(
         let mut pending_local_context = Vec::new();
         let mut next_controller_id = 0u64;
         let mut goal: Option<GoalState> = None;
-        let mut loop_state: Option<LoopState> = None;
-        let mut pending_wakeup: Option<WakeupRequest> = None;
         let mut held_turn = HeldTurnSlot::default();
         let mut active_turn_root_message_id: Option<String> = None;
         let mut pulse_scheduler_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -3005,10 +2933,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         .await;
                         if fail_close_after_stopped_persistence(
                             &stop_report,
-                            resources.as_ref(),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -3078,10 +3003,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         .await;
                         if fail_close_after_stopped_persistence(
                             &stop_report,
-                            resources.as_ref(),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -3169,10 +3091,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let _ = fail_close_after_stopped_persistence(
                             &stop_report,
-                            resources.as_ref(),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -3196,17 +3115,6 @@ fn spawn_runtime_owner_with_optional_agent(
                     }
                     None => break,
                 },
-                wakeup = wakeup_rx.recv(), if native_protocol => {
-                    if let Some(wakeup) = wakeup {
-                        if loop_state.as_ref().is_some_and(|state| state.active) {
-                            if let Some(state) = loop_state.as_mut() {
-                                state.last_reason = Some(format!("scheduled in {}s: {}", wakeup.delay_seconds, wakeup.reason));
-                                let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                            }
-                            pending_wakeup = Some(wakeup);
-                        }
-                    }
-                }
                 suggestion = session_name_rx.recv(), if native_protocol => {
                     // Keep the flight guard alive until after meta apply so a
                     // concurrent turn-end retry cannot observe a pre-write gap.
@@ -3370,82 +3278,6 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                     }
                 }
-                fired = loop_fire_rx.recv(), if native_protocol => {
-                    let Some((fire_generation, controller_id, wakeup)) = fired else { continue };
-                    if fire_generation != generation
-                        || loop_state.as_ref().map(|state| state.id) != Some(controller_id)
-                        || held_turn.is_none()
-                    {
-                        continue;
-                    }
-                    let at_limit = loop_state
-                        .as_ref()
-                        .is_some_and(LoopState::round_limit_reached);
-                    if at_limit {
-                        if let Some(mut state) = loop_state.take() {
-                            state.active = false;
-                            state.last_reason = Some("round limit".into());
-                            state.cancel.cancel();
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                        }
-                        if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
-                        if let Some((turn_id, _held_reason, snapshot, stats)) =
-                            held_turn.take(&runtime_event_tx)
-                        {
-                            active_turn = None;
-                            active_turn_root_message_id = None;
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
-                                turn_id,
-                                reason: StopReason::MaxRounds,
-                                snapshot,
-                                stats,
-                            }));
-                            controls.state.store(runtime_phase_state(generation, RuntimePhase::Ready), Ordering::Release);
-                        }
-                    } else {
-                        if let Some(state) = loop_state.as_mut() {
-                            state.round = state.round.saturating_add(1);
-                            state.last_reason = Some(wakeup.reason);
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                        }
-                        if send_agent_command(&agent, AgentCommand::SendMessage { text: wakeup.prompt, images: vec![] }) {
-                            held_turn.clear(&runtime_event_tx);
-                            terminal_reason = None;
-                            turn_stats = RuntimeTurnStats::default();
-                        } else {
-                            agent_available = false;
-                            if let Some(mut state) = loop_state.take() {
-                                state.cancel.cancel();
-                                state.active = false;
-                                state.last_reason = Some("continuation dispatch failed".into());
-                                let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                            }
-                            if let Some(runtime) = resources.as_ref() {
-                                runtime.loop_active.store(false, Ordering::Release);
-                            }
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::ControllerWarning(
-                                "loop stopped: continuation dispatch failed".into(),
-                            ));
-                            if let Some((turn_id, _held_reason, snapshot, stats)) =
-                                held_turn.take(&runtime_event_tx)
-                            {
-                                active_turn = None;
-                                active_turn_root_message_id = None;
-                                terminal_reason = None;
-                                turn_stats = RuntimeTurnStats::default();
-                                let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(
-                                    TurnCompletion::Completed {
-                                        turn_id,
-                                        reason: StopReason::ProviderError,
-                                        snapshot,
-                                        stats,
-                                    },
-                                ));
-                            }
-                            controls.state.store(runtime_phase_state(generation, RuntimePhase::Failed), Ordering::Release);
-                        }
-                    }
-                }
                 _ = task_wakeup_rx.recv(), if native_protocol && held_turn.is_some() => {
                     if let Some(coord) = resources
                         .as_ref()
@@ -3490,7 +3322,7 @@ fn spawn_runtime_owner_with_optional_agent(
                                     Ordering::Release,
                                 );
                             }
-                        } else if !coord.has_running_promoted() && goal.is_none() && loop_state.is_none() {
+                        } else if !coord.has_running_promoted() && goal.is_none() {
                             if let Some((turn_id, reason, snapshot, stats)) =
                                 held_turn.take(&runtime_event_tx)
                             {
@@ -4343,16 +4175,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                 state.finish(GoalTerminal::Cancelled, "cancelled by user");
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
-                            if let Some(mut state) = loop_state.take() {
-                                state.cancel.cancel();
-                                state.active = false;
-                                state.last_reason = Some("cancelled by user".into());
-                                let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                            }
-                            if let Some(runtime) = resources.as_ref() {
-                                runtime.loop_active.store(false, Ordering::Release);
-                            }
-                            pending_wakeup = None;
                             active_turn = None;
                             active_turn_root_message_id = None;
                             cancel_pending = false;
@@ -4376,17 +4198,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
-                            if let Some(mut state) = loop_state.take() {
-                                state.cancel.cancel();
-                                state.active = false;
-                                state.last_reason = Some("cancelled by user".into());
-                                let _ = runtime_event_tx
-                                    .send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                            }
-                            if let Some(runtime) = resources.as_ref() {
-                                runtime.loop_active.store(false, Ordering::Release);
-                            }
-                            pending_wakeup = None;
                             cancel_pending = false;
                             let _ = done.send(Ok(()));
                         } else {
@@ -4395,16 +4206,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                 state.finish(GoalTerminal::Cancelled, "cancelled by user");
                                 let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(state.progress()));
                             }
-                            if let Some(mut state) = loop_state.take() {
-                                state.cancel.cancel();
-                                state.active = false;
-                                state.last_reason = Some("cancelled by user".into());
-                                let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                            }
-                            if let Some(runtime) = resources.as_ref() {
-                                runtime.loop_active.store(false, Ordering::Release);
-                            }
-                            pending_wakeup = None;
                             for id in pending_requests.keys().copied() {
                                 let _ = send_agent_command(&agent, AgentCommand::Respond {
                                     id,
@@ -4449,7 +4250,6 @@ fn spawn_runtime_owner_with_optional_agent(
                         state.pause("paused by user; continue the conversation to resume");
                         let _ = runtime_event_tx
                             .send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                        pending_wakeup = None;
 
                         if let Some((turn_id, _, snapshot, stats)) =
                             held_turn.take(&runtime_event_tx)
@@ -4795,10 +4595,7 @@ fn spawn_runtime_owner_with_optional_agent(
                             let message = "provider reconfiguration timed out while stopping the active agent; the latest conversation snapshot could not be verified".to_string();
                             fail_close_after_forced_provider_stop(
                                 &message,
-                                Some(&runtime),
                                 &mut goal,
-                                &mut loop_state,
-                                &mut pending_wakeup,
                                 &mut held_turn,
                                 &mut active_turn,
                                 &mut terminal_reason,
@@ -4826,10 +4623,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         );
                         if let Some(error) = fail_close_after_stopped_persistence(
                             &stop_report,
-                            Some(&runtime),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -5106,14 +4900,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         });
                         cancel_controllers_and_finish_held(
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
-                            resources
-                                .as_ref()
-                                .map(|runtime| runtime.loop_active.as_ref()),
                             controls.state.as_ref(),
                             generation,
                             RuntimePhase::Reconfiguring,
@@ -5148,10 +4937,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         );
                         if let Some(error) = fail_close_after_stopped_persistence(
                             &stop_report,
-                            resources.as_ref(),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -5305,8 +5091,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                 provider_factory: runtime.provider_factory.clone(),
                                 plugin_hooks: runtime.plugin_hooks.clone(),
                                 parts,
-                                wakeup_tx: runtime.wakeup_tx.clone(),
-                                loop_active: Arc::clone(&runtime.loop_active),
                                 // Preserve the injected VL hook across reprepare
                                 // (/model swap, reconfigure).
                                 image_preprocessor: runtime.image_preprocessor.clone(),
@@ -5398,12 +5182,9 @@ fn spawn_runtime_owner_with_optional_agent(
 
                         let controller_interrupted = cancel_controllers_and_finish_held(
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
-                            Some(runtime.loop_active.as_ref()),
                             controls.state.as_ref(),
                             generation,
                             RuntimePhase::Reconfiguring,
@@ -5439,10 +5220,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         );
                         if let Some(error) = fail_close_after_stopped_persistence(
                             &stop_report,
-                            Some(&runtime),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -5608,10 +5386,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         .await;
                         if let Some(error) = fail_close_after_stopped_persistence(
                             &stop_report,
-                            Some(&runtime),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -5798,10 +5573,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         );
                         if let Some(error) = fail_close_after_stopped_persistence(
                             &stop_report,
-                            Some(&runtime),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -5953,12 +5725,9 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         cancel_controllers_and_finish_held(
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
-                            resources.as_ref().map(|runtime| runtime.loop_active.as_ref()),
                             controls.state.as_ref(),
                             generation,
                             RuntimePhase::Ready,
@@ -6053,86 +5822,6 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let _ = done.send(Ok(()));
                     }
-                    Some(CodingRuntimeControl::StartLoop { generation: request_generation, prompt, done }) => {
-                        if !native_protocol || request_generation != generation || compaction_suspended {
-                            let _ = done.send(Err(RuntimeError::Busy));
-                            continue;
-                        }
-                        if resources.is_none() {
-                            let _ = done.send(Err(RuntimeError::Unavailable));
-                            continue;
-                        }
-                        if active_turn.is_some() && held_turn.is_none() {
-                            let _ = done.send(Err(RuntimeError::Busy));
-                            continue;
-                        }
-                        cancel_controllers_and_finish_held(
-                            &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
-                            &mut held_turn,
-                            &mut active_turn,
-                            &mut terminal_reason,
-                            resources.as_ref().map(|runtime| runtime.loop_active.as_ref()),
-                            controls.state.as_ref(),
-                            generation,
-                            RuntimePhase::Ready,
-                            &runtime_event_tx,
-                            "superseded by /loop",
-                        );
-                        if active_turn.is_none() {
-                            active_turn_root_message_id = None;
-                        }
-                        while loop_fire_rx.try_recv().is_ok() {}
-                        while wakeup_rx.try_recv().is_ok() {}
-                        if let Some(runtime) = resources.as_ref() {
-                            next_controller_id = next_controller_id.wrapping_add(1);
-                            let next = LoopState::new(next_controller_id, prompt, runtime.config.loop_max_rounds);
-                            runtime.loop_active.store(true, Ordering::Release);
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(next.progress()));
-                            loop_state = Some(next);
-                            let _ = done.send(Ok(()));
-                        }
-                    }
-                    Some(CodingRuntimeControl::StopLoop { generation: request_generation, done }) => {
-                        if !native_protocol || request_generation != generation {
-                            let _ = done.send(Err(RuntimeError::Unavailable));
-                            continue;
-                        }
-                        if let Some(mut current) = loop_state.take() {
-                            current.cancel.cancel();
-                            current.active = false;
-                            current.last_reason = Some("cleared by user".into());
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(current.progress()));
-                        }
-                        if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
-                        pending_wakeup = None;
-                        if let Some((turn_id, _, snapshot, stats)) =
-                            held_turn.take(&runtime_event_tx)
-                        {
-                            if let Some(runtime) = resources.as_ref() {
-                                runtime.parts.task_coordinator.clear_held_turn_and_drain();
-                            }
-                            active_turn = None;
-                            active_turn_root_message_id = None;
-                            cancel_pending = false;
-                            let _ = runtime_event_tx.send(CodingRuntimeEvent::TurnFinished(TurnCompletion::Completed {
-                                turn_id, reason: StopReason::Cancelled, snapshot, stats,
-                            }));
-                            controls.state.store(runtime_phase_state(generation, RuntimePhase::Ready), Ordering::Release);
-                        } else if active_turn.is_some() {
-                            if request_cancel_snapshot(&agent) {
-                                cancel_pending = true;
-                                snapshot_in_flight = true;
-                            } else {
-                                agent_available = false;
-                                controls.state.store(runtime_phase_state(generation, RuntimePhase::Failed), Ordering::Release);
-                                let _ = done.send(Err(RuntimeError::DeliveryFailed));
-                                continue;
-                            }
-                        }
-                        let _ = done.send(Ok(()));
-                    }
                     Some(CodingRuntimeControl::Shutdown { generation: request_generation }) => {
                         if let Some(task) = pulse_scheduler_task.take() {
                             task.abort();
@@ -6191,10 +5880,7 @@ fn spawn_runtime_owner_with_optional_agent(
                         }
                         let _ = fail_close_after_stopped_persistence(
                             &stop_report,
-                            resources.as_ref(),
                             &mut goal,
-                            &mut loop_state,
-                            &mut pending_wakeup,
                             &mut held_turn,
                             &mut active_turn,
                             &mut terminal_reason,
@@ -6280,7 +5966,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                 "compaction persistence became uncertain; runtime stopped: {error}"
                             );
                             pending_requests.clear();
-                            pending_wakeup = None;
                             terminal_reason = None;
                             held_turn.clear(&runtime_event_tx);
                             if let Some(mut state) = goal.take() {
@@ -6291,18 +5976,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                 );
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                            }
-                            if let Some(mut state) = loop_state.take() {
-                                state.cancel.cancel();
-                                state.active = false;
-                                state.last_reason = Some(
-                                    "ended: compaction persistence became uncertain".into(),
-                                );
-                                let _ = runtime_event_tx
-                                    .send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                            }
-                            if let Some(runtime) = resources.as_ref() {
-                                runtime.loop_active.store(false, Ordering::Release);
                             }
                             for waiter in snapshot_waiters.drain(..) {
                                 let _ = waiter.send(Err(RuntimeError::SnapshotUnavailable(
@@ -6463,7 +6136,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                     active_turn_root_message_id = None;
                                     terminal_reason = None;
                                     pending_requests.clear();
-                                    pending_wakeup = None;
                                     if let Some(mut state) = goal.take() {
                                         state.cancel.cancel();
                                         state.finish(
@@ -6473,19 +6145,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                         let _ = runtime_event_tx.send(
                                             CodingRuntimeEvent::GoalChanged(state.progress()),
                                         );
-                                    }
-                                    if let Some(mut state) = loop_state.take() {
-                                        state.cancel.cancel();
-                                        state.active = false;
-                                        state.last_reason = Some(
-                                            "ended: session persistence became uncertain".into(),
-                                        );
-                                        let _ = runtime_event_tx.send(
-                                            CodingRuntimeEvent::LoopChanged(state.progress()),
-                                        );
-                                    }
-                                    if let Some(runtime) = resources.as_ref() {
-                                        runtime.loop_active.store(false, Ordering::Release);
                                     }
                                     let message = format!(
                                         "session persistence became uncertain; runtime stopped: {error}"
@@ -6531,7 +6190,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                         active_turn_root_message_id = None;
                                         terminal_reason = None;
                                         pending_requests.clear();
-                                        pending_wakeup = None;
                                         if let Some(mut state) = goal.take() {
                                             state.cancel.cancel();
                                             state.finish(
@@ -6541,22 +6199,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                             let _ = runtime_event_tx.send(
                                                 CodingRuntimeEvent::GoalChanged(state.progress()),
                                             );
-                                        }
-                                        if let Some(mut state) = loop_state.take() {
-                                            state.cancel.cancel();
-                                            state.active = false;
-                                            state.last_reason = Some(
-                                                "ended: kernel snapshot command delivery failed"
-                                                    .into(),
-                                            );
-                                            let _ = runtime_event_tx.send(
-                                                CodingRuntimeEvent::LoopChanged(state.progress()),
-                                            );
-                                        }
-                                        if let Some(runtime) = resources.as_ref() {
-                                            runtime
-                                                .loop_active
-                                                .store(false, Ordering::Release);
                                         }
                                         let error = RuntimeSnapshotError {
                                             message: "kernel snapshot command delivery failed".into(),
@@ -6811,36 +6453,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                         if !keep_goal_registered {
                                             goal = None;
                                         }
-                                    } else if let Some(state) = loop_state.as_mut().filter(|state| state.active) {
-                                        if reason == StopReason::Stopped {
-                                            if let Some(wakeup) = pending_wakeup.take() {
-                                                let cancel = state.cancel.clone();
-                                                let controller_id = state.id;
-                                                let tx = loop_fire_tx.clone();
-                                                let delay = std::time::Duration::from_secs(wakeup.delay_seconds as u64);
-                                                tokio::spawn(async move {
-                                                    tokio::select! {
-                                                        _ = tokio::time::sleep(delay) => { let _ = tx.send((generation, controller_id, wakeup)); }
-                                                        _ = cancel.cancelled() => {}
-                                                    }
-                                                });
-                                                held_turn.enter_controller_hold(
-                                                    (turn_id, reason, snapshot, stats),
-                                                    &runtime_event_tx,
-                                                );
-                                                continue;
-                                            }
-                                            state.active = false;
-                                            state.last_reason = Some("completed".into());
-                                        } else {
-                                            pending_wakeup = None;
-                                            state.active = false;
-                                            state.last_reason = Some(format!("ended: {reason:?}"));
-                                        }
-                                        state.cancel.cancel();
-                                        let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                                        if let Some(runtime) = resources.as_ref() { runtime.loop_active.store(false, Ordering::Release); }
-                                        loop_state = None;
                                     }
                                     if completion_reason == StopReason::Stopped {
                                         if let Some(coord) = resources
@@ -7033,7 +6645,6 @@ fn spawn_runtime_owner_with_optional_agent(
                             for waiter in snapshot_waiters.drain(..) {
                                 let _ = waiter.send(Err(unavailable.clone()));
                             }
-                            let _ = pending_wakeup.take();
                             if let Some(mut state) = goal.take() {
                                 state.cancel.cancel();
                                 state.finish(
@@ -7042,16 +6653,6 @@ fn spawn_runtime_owner_with_optional_agent(
                                 );
                                 let _ = runtime_event_tx
                                     .send(CodingRuntimeEvent::GoalChanged(state.progress()));
-                            }
-                            if let Some(mut state) = loop_state.take() {
-                                state.cancel.cancel();
-                                state.active = false;
-                                state.last_reason = Some("ended: kernel event stream closed".into());
-                                let _ = runtime_event_tx
-                                    .send(CodingRuntimeEvent::LoopChanged(state.progress()));
-                            }
-                            if let Some(runtime) = resources.as_ref() {
-                                runtime.loop_active.store(false, Ordering::Release);
                             }
                             if let Some(turn_id) = active_turn.take() {
                                 let reason = terminal_reason
@@ -7109,10 +6710,7 @@ fn spawn_runtime_owner_with_optional_agent(
             forced_shutdown = stop_report.forced;
             let _ = fail_close_after_stopped_persistence(
                 &stop_report,
-                resources.as_ref(),
                 &mut goal,
-                &mut loop_state,
-                &mut pending_wakeup,
                 &mut held_turn,
                 &mut active_turn,
                 &mut terminal_reason,
@@ -7237,9 +6835,7 @@ fn reject_runtime_control(
             let _ = done.send(Err(RuntimeError::Unavailable));
         }
         CodingRuntimeControl::StartGoal { done, .. }
-        | CodingRuntimeControl::StopGoal { done, .. }
-        | CodingRuntimeControl::StartLoop { done, .. }
-        | CodingRuntimeControl::StopLoop { done, .. } => {
+        | CodingRuntimeControl::StopGoal { done, .. } => {
             let _ = done.send(Err(RuntimeError::Unavailable));
         }
     }
@@ -7904,12 +7500,6 @@ fn build_goal_evaluator_provider(
 }
 
 fn assemble_runtime_resources(runtime: &mut RuntimeResources) -> Result<AgentHandle, String> {
-    runtime
-        .parts
-        .register_extra_tool(Arc::new(ScheduleWakeupTool::new(
-            runtime.wakeup_tx.clone(),
-            Arc::clone(&runtime.loop_active),
-        )));
     let session_id = runtime
         .parts
         .session
@@ -8595,7 +8185,7 @@ impl HeldTurnSlot {
         self.set_sleeping(true, tx);
     }
 
-    /// Hold turn for `/goal` evaluation or `/loop` wakeup timer without emitting task-sleep UI state.
+    /// Hold turn for `/goal` evaluation without emitting task-sleep UI state.
     fn enter_controller_hold(
         &mut self,
         value: (u64, StopReason, Arc<SessionSnapshot>, RuntimeTurnStats),
@@ -8622,10 +8212,7 @@ impl HeldTurnSlot {
 #[allow(clippy::too_many_arguments)]
 fn fail_close_after_stopped_persistence(
     report: &StopReport,
-    resources: Option<&RuntimeResources>,
     goal: &mut Option<GoalState>,
-    loop_state: &mut Option<LoopState>,
-    pending_wakeup: &mut Option<WakeupRequest>,
     held_turn: &mut HeldTurnSlot,
     active_turn: &mut Option<u64>,
     terminal_reason: &mut Option<StopReason>,
@@ -8641,7 +8228,7 @@ fn fail_close_after_stopped_persistence(
     held_turn.clear(runtime_event_tx);
     finish_stopped_native_turn(
         report,
-        resources,
+        None,
         active_turn,
         terminal_reason,
         turn_stats,
@@ -8657,16 +8244,6 @@ fn fail_close_after_stopped_persistence(
         );
         let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(current.progress()));
     }
-    if let Some(mut current) = loop_state.take() {
-        current.cancel.cancel();
-        current.active = false;
-        current.last_reason = Some("ended: session persistence became uncertain".into());
-        let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(current.progress()));
-    }
-    if let Some(runtime) = resources {
-        runtime.loop_active.store(false, Ordering::Release);
-    }
-    *pending_wakeup = None;
     *active_turn = None;
     *terminal_reason = None;
     *agent_available = false;
@@ -8688,10 +8265,7 @@ fn fail_close_after_stopped_persistence(
 #[allow(clippy::too_many_arguments)]
 fn fail_close_after_forced_provider_stop(
     message: &str,
-    resources: Option<&RuntimeResources>,
     goal: &mut Option<GoalState>,
-    loop_state: &mut Option<LoopState>,
-    pending_wakeup: &mut Option<WakeupRequest>,
     held_turn: &mut HeldTurnSlot,
     active_turn: &mut Option<u64>,
     terminal_reason: &mut Option<StopReason>,
@@ -8730,16 +8304,6 @@ fn fail_close_after_forced_provider_stop(
         );
         let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(current.progress()));
     }
-    if let Some(mut current) = loop_state.take() {
-        current.cancel.cancel();
-        current.active = false;
-        current.last_reason = Some("ended: active agent did not stop safely".into());
-        let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(current.progress()));
-    }
-    if let Some(runtime) = resources {
-        runtime.loop_active.store(false, Ordering::Release);
-    }
-    *pending_wakeup = None;
     *terminal_reason = None;
     *agent_available = false;
     state.store(
@@ -8756,34 +8320,21 @@ fn fail_close_after_forced_provider_stop(
 #[allow(clippy::too_many_arguments)]
 fn cancel_controllers_and_finish_held(
     goal: &mut Option<GoalState>,
-    loop_state: &mut Option<LoopState>,
-    pending_wakeup: &mut Option<WakeupRequest>,
     held_turn: &mut HeldTurnSlot,
     active_turn: &mut Option<u64>,
     terminal_reason: &mut Option<StopReason>,
-    loop_active: Option<&std::sync::atomic::AtomicBool>,
     state: &AtomicU64,
     generation: u64,
     phase_after_held: RuntimePhase,
     runtime_event_tx: &RuntimeEventEmitter,
     detail: &str,
 ) -> bool {
-    let had_controller = goal.is_some() || loop_state.is_some();
+    let had_controller = goal.is_some();
     if let Some(mut current) = goal.take() {
         current.cancel.cancel();
         current.finish(GoalTerminal::Failed, detail);
         let _ = runtime_event_tx.send(CodingRuntimeEvent::GoalChanged(current.progress()));
     }
-    if let Some(mut current) = loop_state.take() {
-        current.cancel.cancel();
-        current.active = false;
-        current.last_reason = Some(detail.into());
-        let _ = runtime_event_tx.send(CodingRuntimeEvent::LoopChanged(current.progress()));
-    }
-    if let Some(loop_active) = loop_active {
-        loop_active.store(false, Ordering::Release);
-    }
-    *pending_wakeup = None;
     if let Some((turn_id, _, snapshot, stats)) = held_turn.take(runtime_event_tx) {
         *active_turn = None;
         *terminal_reason = None;
@@ -9672,36 +9223,6 @@ mod tests {
             .event
     }
 
-    #[tokio::test]
-    async fn goal_and_loop_are_mutually_exclusive_runtime_controllers() {
-        let mut runtime = CodingRuntime::start(native_start(false)).await.unwrap();
-
-        runtime.handle.start_goal("tests pass").await.unwrap();
-        assert!(matches!(
-            next_native_event(&mut runtime).await,
-            CodingRuntimeEvent::GoalChanged(GoalProgress { active: true, condition, .. })
-                if condition == "tests pass"
-        ));
-
-        runtime.handle.start_loop("watch CI").await.unwrap();
-        assert!(matches!(
-            next_native_event(&mut runtime).await,
-            CodingRuntimeEvent::GoalChanged(GoalProgress { active: false, .. })
-        ));
-        assert!(matches!(
-            next_native_event(&mut runtime).await,
-            CodingRuntimeEvent::LoopChanged(LoopProgress { active: true, label, .. })
-                if label == "watch CI"
-        ));
-
-        runtime.handle.stop_loop().await.unwrap();
-        assert!(matches!(
-            next_native_event(&mut runtime).await,
-            CodingRuntimeEvent::LoopChanged(LoopProgress { active: false, .. })
-        ));
-        runtime.handle.shutdown().await.unwrap();
-    }
-
     fn fake_agent() -> (
         AgentHandle,
         mpsc::UnboundedReceiver<AgentCommand>,
@@ -9728,8 +9249,6 @@ mod tests {
         mpsc::UnboundedReceiver<AgentCommand>,
         mpsc::UnboundedSender<AgentEvent>,
         mpsc::UnboundedReceiver<CodingRuntimeEvent>,
-        mpsc::UnboundedSender<WakeupRequest>,
-        Arc<std::sync::atomic::AtomicBool>,
         KernelRuntimeAdapter,
     ) {
         let config = native_start(false).agent;
@@ -9744,14 +9263,11 @@ mod tests {
         mpsc::UnboundedReceiver<AgentCommand>,
         mpsc::UnboundedSender<AgentEvent>,
         mpsc::UnboundedReceiver<CodingRuntimeEvent>,
-        mpsc::UnboundedSender<WakeupRequest>,
-        Arc<std::sync::atomic::AtomicBool>,
         KernelRuntimeAdapter,
     ) {
         let (agent, kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             prepare,
             plugin_hooks,
@@ -9761,15 +9277,12 @@ mod tests {
             prepare_with_plugin_hook_source(&config, prepare.clone(), plugin_hooks.as_ref())
                 .await
                 .unwrap();
-        let loop_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resources = RuntimeResources {
             config,
             prepare,
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx: wakeup_tx.clone(),
-            loop_active: loop_active.clone(),
             image_preprocessor: None,
         };
         let adapter = spawn_runtime_owner_with_protocol(
@@ -9780,15 +9293,12 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
         (
             handle,
             kernel_commands,
             kernel_events,
             runtime_events,
-            wakeup_tx,
-            loop_active,
             adapter,
         )
     }
@@ -9849,7 +9359,6 @@ mod tests {
         let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let mut start = native_start(false);
         start.agent.working_dir = project.path().to_path_buf();
         start.prepare.session = crate::SessionMode::Fresh;
@@ -9870,8 +9379,6 @@ mod tests {
             provider_factory: start.provider_factory,
             plugin_hooks: start.plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let adapter = spawn_runtime_owner_with_protocol(
@@ -9882,7 +9389,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
         (handle, runtime_events, adapter, home, project)
     }
@@ -9998,7 +9504,6 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let mut start = native_start(false);
         start.agent.working_dir = project.path().to_path_buf();
         start.prepare.session = crate::SessionMode::Fresh;
@@ -10012,15 +9517,12 @@ mod tests {
         parts.report_snapshot_persistence_uncertain(
             "session commit failed and rollback was incomplete",
         );
-        let loop_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resources = RuntimeResources {
             config: start.agent,
             prepare: start.prepare,
             provider_factory: start.provider_factory,
             plugin_hooks: start.plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active,
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -10031,7 +9533,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle.submit(UserInput::from("turn")).await.unwrap();
@@ -10090,7 +9591,6 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let mut start = native_start(false);
         start.agent.working_dir = project.path().to_path_buf();
         start.prepare.session = crate::SessionMode::Fresh;
@@ -10110,8 +9610,6 @@ mod tests {
             provider_factory: start.provider_factory,
             plugin_hooks: start.plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -10122,7 +9620,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle.compact(None).unwrap();
@@ -10170,15 +9667,8 @@ mod tests {
 
     #[tokio::test]
     async fn met_goal_overrides_held_max_rounds_terminal() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(GoalMetProviderFactory)).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(GoalMetProviderFactory)).await;
 
         handle.start_goal("tests pass").await.unwrap();
         let _ = runtime_events.recv().await;
@@ -10229,15 +9719,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_waits_for_snapshot_and_rejects_a_racing_submit() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
 
         handle.start_goal("finish the task").await.unwrap();
         assert!(matches!(
@@ -10316,15 +9799,8 @@ mod tests {
 
     #[tokio::test]
     async fn pause_goal_cancels_only_the_turn_and_next_submit_resumes_goal() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
 
         handle.start_goal("finish the task").await.unwrap();
         let _ = runtime_events.recv().await;
@@ -10387,15 +9863,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_clears_a_paused_goal_without_an_active_turn() {
-        let (
-            handle,
-            _kernel_commands,
-            _kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
+        let (handle, _kernel_commands, _kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
 
         handle.start_goal("finish the task").await.unwrap();
         let _ = runtime_events.recv().await;
@@ -10424,15 +9893,8 @@ mod tests {
 
     #[tokio::test]
     async fn goal_evaluator_failure_stops_without_replaying_the_main_agent() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(TestProviderFactory { fail: true })).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(TestProviderFactory { fail: true })).await;
 
         handle.start_goal("tests pass").await.unwrap();
         let _ = runtime_events.recv().await;
@@ -10497,15 +9959,8 @@ mod tests {
 
     #[tokio::test]
     async fn recoverable_failures_resume_with_context_even_when_compact_fails() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(GoalNotMetProviderFactory::default())).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(GoalNotMetProviderFactory::default())).await;
 
         handle.start_goal("tests pass").await.unwrap();
         assert!(matches!(
@@ -10678,19 +10133,12 @@ mod tests {
     async fn goal_round_cap_reports_max_rounds() {
         let mut config = native_start(false).agent;
         config.goal_max_rounds = 1;
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime_with_config(
-            Arc::new(GoalNotMetProviderFactory::default()),
-            config,
-        )
-        .await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime_with_config(
+                Arc::new(GoalNotMetProviderFactory::default()),
+                config,
+            )
+            .await;
 
         handle.start_goal("tests pass").await.unwrap();
         let _ = runtime_events.recv().await;
@@ -10748,180 +10196,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loop_round_cap_reports_max_rounds() {
-        let mut config = native_start(false).agent;
-        config.loop_max_rounds = 1;
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime_with_config(
-            Arc::new(TestProviderFactory { fail: false }),
-            config,
-        )
-        .await;
-
-        handle.start_loop("watch CI").await.unwrap();
-        let _ = runtime_events.recv().await;
-        handle
-            .submit(UserInput::from("initial turn"))
-            .await
-            .unwrap();
-        let _ = kernel_commands.recv().await;
-
-        for attempt in 0..2 {
-            wakeup_tx
-                .send(WakeupRequest {
-                    delay_seconds: 0,
-                    reason: format!("round {attempt}"),
-                    prompt: "check CI".into(),
-                })
-                .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                loop {
-                    if matches!(
-                        runtime_events.recv().await,
-                        Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                            active: true,
-                            last_reason: Some(reason),
-                            ..
-                        })) if reason.starts_with("scheduled in")
-                    ) {
-                        break;
-                    }
-                }
-            })
-            .await
-            .expect("loop wakeup was not registered");
-            kernel_events
-                .send(AgentEvent::TurnComplete {
-                    reason: StopReason::Stopped,
-                })
-                .unwrap();
-            assert!(matches!(
-                kernel_commands.recv().await,
-                Some(AgentCommand::Snapshot)
-            ));
-            kernel_events
-                .send(AgentEvent::Snapshot {
-                    snapshot: SessionSnapshot::new(vec![Message::assistant("checked", vec![])]),
-                })
-                .unwrap();
-            if attempt == 0 {
-                assert!(matches!(
-                    tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        kernel_commands.recv()
-                    )
-                    .await
-                    .expect("first loop continuation was not dispatched"),
-                    Some(AgentCommand::SendMessage { text, .. }) if text == "check CI"
-                ));
-            }
-        }
-
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if let Some(CodingRuntimeEvent::TurnFinished(completion)) =
-                    runtime_events.recv().await
-                {
-                    break completion;
-                }
-            }
-        })
-        .await
-        .expect("loop round cap lost the held terminal");
-        assert!(matches!(
-            terminal,
-            TurnCompletion::Completed {
-                reason: StopReason::MaxRounds,
-                ..
-            }
-        ));
-
-        handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn loop_continuation_send_failure_reports_provider_error() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            wakeup_tx,
-            loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
-
-        handle.start_loop("watch CI").await.unwrap();
-        let _ = runtime_events.recv().await;
-        handle
-            .submit(UserInput::from("initial turn"))
-            .await
-            .unwrap();
-        let _ = kernel_commands.recv().await;
-        wakeup_tx
-            .send(WakeupRequest {
-                delay_seconds: 0,
-                reason: "retry".into(),
-                prompt: "check CI".into(),
-            })
-            .unwrap();
-        let _ = runtime_events.recv().await;
-        kernel_events
-            .send(AgentEvent::TurnComplete {
-                reason: StopReason::Stopped,
-            })
-            .unwrap();
-        assert!(matches!(
-            kernel_commands.recv().await,
-            Some(AgentCommand::Snapshot)
-        ));
-        drop(kernel_commands);
-        kernel_events
-            .send(AgentEvent::Snapshot {
-                snapshot: SessionSnapshot::new(vec![Message::assistant("checked", vec![])]),
-            })
-            .unwrap();
-
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if let Some(CodingRuntimeEvent::TurnFinished(completion)) =
-                    runtime_events.recv().await
-                {
-                    break completion;
-                }
-            }
-        })
-        .await
-        .expect("loop continuation failure lost the held terminal");
-        assert!(matches!(
-            terminal,
-            TurnCompletion::Completed {
-                reason: StopReason::ProviderError,
-                ..
-            }
-        ));
-        assert!(!loop_active.load(Ordering::Acquire));
-        assert_eq!(handle.status().phase, RuntimePhase::Failed);
-    }
-
-    #[tokio::test]
     async fn goal_snapshot_dispatch_failure_deactivates_controller() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
 
         handle.start_goal("tests pass").await.unwrap();
         let _ = runtime_events.recv().await;
@@ -10964,78 +10241,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loop_snapshot_dispatch_failure_clears_wakeup_and_active_state() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            wakeup_tx,
-            loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
-
-        handle.start_loop("watch CI").await.unwrap();
-        let _ = runtime_events.recv().await;
-        handle
-            .submit(UserInput::from("initial turn"))
-            .await
-            .unwrap();
-        let _ = kernel_commands.recv().await;
-        wakeup_tx
-            .send(WakeupRequest {
-                delay_seconds: 60,
-                reason: "wait for CI".into(),
-                prompt: "check CI".into(),
-            })
-            .unwrap();
-        let _ = runtime_events.recv().await;
-        drop(kernel_commands);
-        kernel_events
-            .send(AgentEvent::TurnComplete {
-                reason: StopReason::Stopped,
-            })
-            .unwrap();
-
-        let mut saw_inactive_loop = false;
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match runtime_events.recv().await {
-                    Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                        active: false, ..
-                    })) => saw_inactive_loop = true,
-                    Some(CodingRuntimeEvent::TurnFinished(completion)) => break completion,
-                    Some(_) => {}
-                    None => panic!("runtime events closed before snapshot failure terminal"),
-                }
-            }
-        })
-        .await
-        .expect("snapshot dispatch failure lost the loop terminal");
-        assert!(saw_inactive_loop, "snapshot failure must deactivate /loop");
-        assert!(!loop_active.load(Ordering::Acquire));
-        assert!(matches!(
-            terminal,
-            TurnCompletion::SnapshotUnavailable {
-                reason: StopReason::ProviderError,
-                ..
-            }
-        ));
-        assert_eq!(handle.status().phase, RuntimePhase::Failed);
-    }
-
-    #[tokio::test]
     async fn goal_evaluator_continuation_is_a_synthetic_turn() {
         let factory = Arc::new(GoalNotMetProviderFactory::default());
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(factory.clone()).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(factory.clone()).await;
 
         handle.start_goal("tests pass").await.unwrap();
         assert!(matches!(
@@ -11085,15 +10294,8 @@ mod tests {
     #[tokio::test]
     async fn max_rounds_goal_terminal_is_evaluated_before_continuing() {
         let factory = Arc::new(GoalNotMetProviderFactory::default());
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(factory.clone()).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(factory.clone()).await;
 
         handle.start_goal("tests pass").await.unwrap();
         assert!(matches!(
@@ -11147,15 +10349,8 @@ mod tests {
     #[tokio::test]
     async fn tool_loop_detected_terminates_goal_without_continuation() {
         let factory = Arc::new(GoalNotMetProviderFactory::default());
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(factory.clone()).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(factory.clone()).await;
 
         handle.start_goal("tests pass").await.unwrap();
         assert!(matches!(
@@ -11256,15 +10451,8 @@ mod tests {
 
     #[tokio::test]
     async fn goal_evaluator_panic_produces_turn_finished_and_allows_shutdown() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(PanicProviderFactory)).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(PanicProviderFactory)).await;
 
         handle.start_goal("tests pass").await.unwrap();
         handle
@@ -11319,81 +10507,6 @@ mod tests {
         );
 
         handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn loop_kernel_stream_failure_clears_wakeup_and_active_state() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            wakeup_tx,
-            loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(TestProviderFactory { fail: false })).await;
-
-        handle.start_loop("watch CI").await.unwrap();
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                active: true,
-                ..
-            }))
-        ));
-        assert!(loop_active.load(Ordering::Acquire));
-        handle
-            .submit(UserInput::from("initial turn"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            kernel_commands.recv().await,
-            Some(AgentCommand::SendMessage { text, .. }) if text == "initial turn"
-        ));
-        wakeup_tx
-            .send(WakeupRequest {
-                delay_seconds: 60,
-                reason: "wait for CI".into(),
-                prompt: "check CI".into(),
-            })
-            .unwrap();
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                active: true,
-                ..
-            }))
-        ));
-
-        drop(kernel_events);
-        let mut saw_inactive_loop = false;
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match runtime_events.recv().await {
-                    Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                        active: false, ..
-                    })) => saw_inactive_loop = true,
-                    Some(CodingRuntimeEvent::TurnFinished(completion)) => break completion,
-                    Some(_) => {}
-                    None => panic!("runtime event stream closed before loop terminal"),
-                }
-            }
-        })
-        .await
-        .expect("kernel stream failure lost the loop terminal");
-
-        assert!(saw_inactive_loop, "abnormal terminal must deactivate /loop");
-        assert!(
-            !loop_active.load(Ordering::Acquire),
-            "abnormal terminal must disable schedule_wakeup immediately"
-        );
-        assert!(matches!(
-            terminal,
-            TurnCompletion::SnapshotUnavailable {
-                reason: StopReason::ProviderError,
-                ..
-            }
-        ));
     }
 
     fn shutdown_reporting_agent(report_started: bool, report_compacted: bool) -> AgentHandle {
@@ -11798,9 +10911,8 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, _runtime_rx) = mpsc::unbounded_channel();
-        let adapter = spawn_runtime_owner_with_protocol(
-            agent, controls, runtime_tx, true, true, None, None, None,
-        );
+        let adapter =
+            spawn_runtime_owner_with_protocol(agent, controls, runtime_tx, true, true, None, None);
         let snapshot_task = {
             let handle = handle.clone();
             tokio::spawn(async move { handle.snapshot_with_revision().await.unwrap() })
@@ -12224,9 +11336,8 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let _adapter = spawn_runtime_owner_with_protocol(
-            agent, controls, runtime_tx, true, true, None, None, None,
-        );
+        let _adapter =
+            spawn_runtime_owner_with_protocol(agent, controls, runtime_tx, true, true, None, None);
 
         assert_eq!(
             handle.submit(UserInput::from("first")).await.unwrap(),
@@ -12292,9 +11403,8 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let _adapter = spawn_runtime_owner_with_protocol(
-            agent, controls, runtime_tx, true, true, None, None, None,
-        );
+        let _adapter =
+            spawn_runtime_owner_with_protocol(agent, controls, runtime_tx, true, true, None, None);
 
         assert!(matches!(
             handle.submit(UserInput::from("accepted")).await.unwrap(),
@@ -12326,7 +11436,6 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: config,
             prepare,
@@ -12344,8 +11453,6 @@ mod tests {
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -12356,7 +11463,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle.start_goal("tests pass").await.unwrap();
@@ -12527,7 +11633,6 @@ mod tests {
         let (agent, kernel_commands, _kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: config,
             prepare,
@@ -12546,8 +11651,6 @@ mod tests {
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: pp,
         };
         let adapter = spawn_runtime_owner_with_protocol(
@@ -12558,7 +11661,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
         (handle, kernel_commands, runtime_events, adapter)
     }
@@ -12759,7 +11861,6 @@ mod tests {
         let (agent, mut kernel_commands, _kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, _runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: mut config,
             prepare,
@@ -12778,8 +11879,6 @@ mod tests {
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -12790,7 +11889,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         let receipt1 = handle
@@ -12840,7 +11938,6 @@ mod tests {
         let (agent, mut kernel_commands, _kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, _runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: mut config,
             prepare,
@@ -12859,8 +11956,6 @@ mod tests {
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -12871,7 +11966,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         let receipt1 = handle
@@ -12921,7 +12015,6 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: config,
             prepare,
@@ -12939,8 +12032,6 @@ mod tests {
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -12951,7 +12042,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle.start_goal("tests pass").await.unwrap();
@@ -13015,7 +12105,6 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: mut config,
             prepare,
@@ -13034,8 +12123,6 @@ mod tests {
             provider_factory: factory.clone(),
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -13046,7 +12133,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle.submit(UserInput::from("cancel me")).await.unwrap();
@@ -13075,242 +12161,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replacing_loop_with_goal_finishes_held_turn_once() {
-        let (agent, mut kernel_commands, kernel_events) = fake_agent();
-        let (handle, controls) = coding_runtime_control_channel();
-        let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
-        let CodingRuntimeStart {
-            agent: config,
-            prepare,
-            provider_factory,
-            plugin_hooks,
-            ..
-        } = native_start(false);
-        let parts =
-            prepare_with_plugin_hook_source(&config, prepare.clone(), plugin_hooks.as_ref())
-                .await
-                .unwrap();
-        let resources = RuntimeResources {
-            config,
-            prepare,
-            provider_factory,
-            plugin_hooks,
-            parts,
-            wakeup_tx: wakeup_tx.clone(),
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            image_preprocessor: None,
-        };
-        let _adapter = spawn_runtime_owner_with_protocol(
-            agent,
-            controls,
-            runtime_tx,
-            true,
-            true,
-            None,
-            Some(resources),
-            Some(wakeup_rx),
-        );
-
-        handle.start_loop("watch CI").await.unwrap();
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                active: true,
-                ..
-            }))
-        ));
-        handle
-            .submit(UserInput::from("initial turn"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            kernel_commands.recv().await,
-            Some(AgentCommand::SendMessage { .. })
-        ));
-        wakeup_tx
-            .send(WakeupRequest {
-                delay_seconds: 60,
-                reason: "wait for CI".into(),
-                prompt: "check CI".into(),
-            })
-            .unwrap();
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                active: true,
-                ..
-            }))
-        ));
-        kernel_events
-            .send(AgentEvent::TurnComplete {
-                reason: StopReason::Stopped,
-            })
-            .unwrap();
-        assert!(matches!(
-            kernel_commands.recv().await,
-            Some(AgentCommand::Snapshot)
-        ));
-        kernel_events
-            .send(AgentEvent::Snapshot {
-                snapshot: SessionSnapshot::new(vec![Message::user("persisted")]),
-            })
-            .unwrap();
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match handle.start_goal("tests pass").await {
-                    Ok(()) => break,
-                    Err(RuntimeError::Busy) => tokio::task::yield_now().await,
-                    Err(error) => panic!("unexpected start_goal error: {error}"),
-                }
-            }
-        })
-        .await
-        .expect("snapshot never entered the held-turn state");
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                active: false,
-                ..
-            }))
-        ));
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::TurnFinished(
-                TurnCompletion::Completed {
-                    turn_id: 1,
-                    reason: StopReason::Cancelled,
-                    ..
-                }
-            ))
-        ));
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::GoalChanged(GoalProgress {
-                active: true,
-                ..
-            }))
-        ));
-        assert_eq!(handle.status().phase, RuntimePhase::Ready);
-
-        handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn replacing_goal_with_loop_finishes_held_turn_once() {
-        let (agent, mut kernel_commands, kernel_events) = fake_agent();
-        let (handle, controls) = coding_runtime_control_channel();
-        let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
-        let CodingRuntimeStart {
-            agent: config,
-            prepare,
-            plugin_hooks,
-            ..
-        } = native_start(false);
-        let parts =
-            prepare_with_plugin_hook_source(&config, prepare.clone(), plugin_hooks.as_ref())
-                .await
-                .unwrap();
-        let resources = RuntimeResources {
-            config,
-            prepare,
-            provider_factory: Arc::new(PendingProviderFactory),
-            plugin_hooks,
-            parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            image_preprocessor: None,
-        };
-        let _adapter = spawn_runtime_owner_with_protocol(
-            agent,
-            controls,
-            runtime_tx,
-            true,
-            true,
-            None,
-            Some(resources),
-            Some(wakeup_rx),
-        );
-
-        handle.start_goal("tests pass").await.unwrap();
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::GoalChanged(GoalProgress {
-                active: true,
-                ..
-            }))
-        ));
-        handle
-            .submit(UserInput::from("initial turn"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            kernel_commands.recv().await,
-            Some(AgentCommand::SendMessage { .. })
-        ));
-        kernel_events
-            .send(AgentEvent::TurnComplete {
-                reason: StopReason::Stopped,
-            })
-            .unwrap();
-        assert!(matches!(
-            kernel_commands.recv().await,
-            Some(AgentCommand::Snapshot)
-        ));
-        kernel_events
-            .send(AgentEvent::Snapshot {
-                snapshot: SessionSnapshot::new(vec![Message::user("persisted")]),
-            })
-            .unwrap();
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                match handle.start_loop("watch CI").await {
-                    Ok(()) => break,
-                    Err(RuntimeError::Busy) => tokio::task::yield_now().await,
-                    Err(error) => panic!("unexpected start_loop error: {error}"),
-                }
-            }
-        })
-        .await
-        .expect("snapshot never entered the held-turn state");
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::GoalChanged(GoalProgress {
-                active: false,
-                ..
-            }))
-        ));
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::TurnFinished(
-                TurnCompletion::Completed {
-                    turn_id: 1,
-                    reason: StopReason::Cancelled,
-                    ..
-                }
-            ))
-        ));
-        assert!(matches!(
-            runtime_events.recv().await,
-            Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
-                active: true,
-                ..
-            }))
-        ));
-        assert_eq!(handle.status().phase, RuntimePhase::Ready);
-
-        handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn session_transitions_are_rejected_before_preflight_while_turn_is_active() {
         let (agent, mut kernel_commands, _kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: config,
             prepare,
@@ -13328,8 +12182,6 @@ mod tests {
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -13340,7 +12192,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle
@@ -13374,15 +12225,13 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(jeikcode_home)]
-    async fn fresh_session_rejects_a_held_loop_without_cancelling_it() {
+    async fn fresh_session_rejects_a_held_goal_without_cancelling_it() {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: config,
             prepare,
-            provider_factory,
             plugin_hooks,
             ..
         } = native_start(false);
@@ -13393,11 +12242,9 @@ mod tests {
         let resources = RuntimeResources {
             config,
             prepare,
-            provider_factory,
+            provider_factory: Arc::new(PendingProviderFactory),
             plugin_hooks,
             parts,
-            wakeup_tx: wakeup_tx.clone(),
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -13408,24 +12255,15 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
-        handle.start_loop("watch CI").await.unwrap();
+        handle.start_goal("tests pass").await.unwrap();
         let _ = runtime_events.recv().await;
         handle
             .submit(UserInput::from("initial turn"))
             .await
             .unwrap();
         let _ = kernel_commands.recv().await;
-        wakeup_tx
-            .send(WakeupRequest {
-                delay_seconds: 60,
-                reason: "wait for CI".into(),
-                prompt: "check CI".into(),
-            })
-            .unwrap();
-        let _ = runtime_events.recv().await;
         kernel_events
             .send(AgentEvent::TurnComplete {
                 reason: StopReason::Stopped,
@@ -13440,16 +12278,17 @@ mod tests {
                 snapshot: SessionSnapshot::new(vec![Message::user("persisted")]),
             })
             .unwrap();
+        tokio::task::yield_now().await;
 
         assert_eq!(handle.fresh_session().await, Err(RuntimeError::Busy));
         assert_eq!(handle.status().phase, RuntimePhase::InTurn);
         assert!(runtime_events.try_recv().is_err());
         assert!(kernel_commands.try_recv().is_err());
 
-        handle.stop_loop().await.unwrap();
+        handle.stop_goal().await.unwrap();
         assert!(matches!(
             runtime_events.recv().await,
-            Some(CodingRuntimeEvent::LoopChanged(LoopProgress {
+            Some(CodingRuntimeEvent::GoalChanged(GoalProgress {
                 active: false,
                 ..
             }))
@@ -13480,7 +12319,6 @@ mod tests {
         let (agent, mut kernel_commands, _kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: config,
             mut prepare,
@@ -13499,8 +12337,6 @@ mod tests {
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -13511,7 +12347,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle.submit(UserInput::from("active")).await.unwrap();
@@ -13532,9 +12367,8 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let _adapter = spawn_runtime_owner_with_protocol(
-            agent, controls, runtime_tx, true, true, None, None, None,
-        );
+        let _adapter =
+            spawn_runtime_owner_with_protocol(agent, controls, runtime_tx, true, true, None, None);
 
         handle
             .submit(UserInput::from("needs approval"))
@@ -13582,7 +12416,6 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let start = native_start(false);
         let parts = prepare_with_plugin_hook_source(
             &start.agent,
@@ -13597,8 +12430,6 @@ mod tests {
             provider_factory: start.provider_factory,
             plugin_hooks: start.plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -13609,7 +12440,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle.set_mode(RuntimeMode::Auto).await.unwrap();
@@ -13686,7 +12516,6 @@ mod tests {
         let (agent, mut kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, mut runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let start = native_start(false);
         let parts = prepare_with_plugin_hook_source(
             &start.agent,
@@ -13701,8 +12530,6 @@ mod tests {
             provider_factory: start.provider_factory,
             plugin_hooks: start.plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let _adapter = spawn_runtime_owner_with_protocol(
@@ -13713,7 +12540,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
 
         handle.submit(UserInput::from("build turn")).await.unwrap();
@@ -13832,7 +12658,6 @@ mod tests {
         };
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let start = native_start(false);
         let parts = prepare_with_plugin_hook_source(
             &start.agent,
@@ -13847,8 +12672,6 @@ mod tests {
             provider_factory: start.provider_factory,
             plugin_hooks: start.plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let adapter = spawn_runtime_owner_with_protocol(
@@ -13859,7 +12682,6 @@ mod tests {
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
         (handle, runtime_events, adapter)
     }
@@ -15111,15 +13933,12 @@ mod tests {
         let parts = prepare_with_plugin_hook_source(&agent, prepare.clone(), plugin_hooks.as_ref())
             .await
             .unwrap();
-        let (wakeup_tx, _wakeup_rx) = mpsc::unbounded_channel();
         let mut resources = RuntimeResources {
             config: agent,
             prepare,
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor,
         };
 
@@ -15344,15 +14163,8 @@ anchored summary
     // (Submit-while-Satisfied), which can only succeed if `goal` is still set.
     #[tokio::test]
     async fn met_goal_keeps_goal_registered_with_phase_satisfied() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(GoalMetProviderFactory)).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(GoalMetProviderFactory)).await;
 
         handle.start_goal("tests pass").await.unwrap();
         let _ = runtime_events.recv().await; // GoalChanged(active=true)
@@ -15418,19 +14230,12 @@ anchored summary
     async fn cap_goal_keeps_goal_registered_with_phase_paused_at_cap() {
         let mut config = native_start(false).agent;
         config.goal_max_rounds = 1;
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime_with_config(
-            Arc::new(GoalNotMetProviderFactory::default()),
-            config,
-        )
-        .await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime_with_config(
+                Arc::new(GoalNotMetProviderFactory::default()),
+                config,
+            )
+            .await;
 
         handle.start_goal("tests pass").await.unwrap();
         let _ = runtime_events.recv().await; // GoalChanged(active=true)
@@ -15514,19 +14319,12 @@ anchored summary
     async fn submit_while_paused_at_cap_resumes_goal_and_delivers_message() {
         let mut config = native_start(false).agent;
         config.goal_max_rounds = 1;
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime_with_config(
-            Arc::new(GoalNotMetProviderFactory::default()),
-            config,
-        )
-        .await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime_with_config(
+                Arc::new(GoalNotMetProviderFactory::default()),
+                config,
+            )
+            .await;
 
         // --- Drive the goal to PausedAtCap ---
         handle.start_goal("tests pass").await.unwrap();
@@ -15635,15 +14433,8 @@ anchored summary
     // deliver the input as the resumed goal round's user message.
     #[tokio::test]
     async fn submit_while_satisfied_reengages_goal_and_delivers_message() {
-        let (
-            handle,
-            mut kernel_commands,
-            kernel_events,
-            mut runtime_events,
-            _wakeup_tx,
-            _loop_active,
-            _adapter,
-        ) = controller_test_runtime(Arc::new(GoalMetProviderFactory)).await;
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _adapter) =
+            controller_test_runtime(Arc::new(GoalMetProviderFactory)).await;
 
         // --- Drive the goal to Satisfied ---
         handle.start_goal("tests pass").await.unwrap();
@@ -15740,7 +14531,7 @@ anchored summary
     // condition to the follow-up (badge shows the NEW question · round 1).
     #[tokio::test]
     async fn submit_while_satisfied_new_goal_retasks_condition() {
-        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _w, _l, _a) =
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _a) =
             controller_test_runtime(Arc::new(ClassifierProviderFactory {
                 class_line: "Class: new-goal",
             }))
@@ -15828,7 +14619,7 @@ anchored summary
     // runs as an ordinary turn and no GoalChanged(Pursuing) is emitted.
     #[tokio::test]
     async fn submit_while_satisfied_not_a_goal_does_not_reengage() {
-        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _w, _l, _a) =
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _a) =
             controller_test_runtime(Arc::new(ClassifierProviderFactory {
                 class_line: "Class: not-a-goal",
             }))
@@ -15913,7 +14704,7 @@ anchored summary
     // classifier entirely and does NOT re-engage — no GoalChanged(Pursuing).
     #[tokio::test]
     async fn submit_while_satisfied_empty_input_skips_classifier() {
-        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _w, _l, _a) =
+        let (handle, mut kernel_commands, kernel_events, mut runtime_events, _a) =
             controller_test_runtime(Arc::new(GoalMetProviderFactory)).await;
 
         // --- Drive the goal to Satisfied ---
@@ -16005,15 +14796,12 @@ anchored summary
         )
         .await
         .unwrap();
-        let (wakeup_tx, _wakeup_rx) = mpsc::unbounded_channel();
         let mut runtime = RuntimeResources {
             config: start.agent,
             prepare: start.prepare,
             provider_factory: start.provider_factory,
             plugin_hooks: start.plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             image_preprocessor: None,
         };
         let agent = assemble_runtime_resources(&mut runtime).unwrap();
@@ -16228,7 +15016,6 @@ anchored summary
         let (agent, kernel_commands, kernel_events) = fake_agent();
         let (handle, controls) = coding_runtime_control_channel();
         let (runtime_tx, runtime_events) = mpsc::unbounded_channel();
-        let (wakeup_tx, wakeup_rx) = mpsc::unbounded_channel();
         let CodingRuntimeStart {
             agent: config,
             prepare,
@@ -16241,15 +15028,12 @@ anchored summary
                 .await
                 .unwrap();
         let coord = Arc::clone(&parts.task_coordinator);
-        let loop_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let resources = RuntimeResources {
             config,
             prepare,
             provider_factory,
             plugin_hooks,
             parts,
-            wakeup_tx,
-            loop_active,
             image_preprocessor: None,
         };
         let adapter = spawn_runtime_owner_with_protocol(
@@ -16260,7 +15044,6 @@ anchored summary
             true,
             None,
             Some(resources),
-            Some(wakeup_rx),
         );
         (
             handle,

@@ -1990,7 +1990,6 @@ dependencies = [
  "jeikcode-config",
  "jeikcode-daemon",
  "jeikcode-kernel",
- "jeikcode-telemetry",
  "jeikcode-tuix",
  "jeikcode-updater",
  "libc",
@@ -2023,7 +2022,6 @@ dependencies = [
  "anyhow",
  "fs2",
  "jeikcode-config",
- "jeikcode-telemetry",
  "libc",
  "reqwest",
  "serde",
@@ -2121,7 +2119,6 @@ dependencies = [
  "jeikcode-config",
  "jeikcode-kernel",
  "jeikcode-review",
- "jeikcode-telemetry",
  "serde",
  "serde_json",
  "tempfile",
@@ -2143,7 +2140,6 @@ dependencies = [
  "jeikcode-config",
  "jeikcode-kernel",
  "jeikcode-review",
- "jeikcode-telemetry",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2164,7 +2160,6 @@ dependencies = [
  "anyhow",
  "dirs",
  "fs2",
- "jeikcode-telemetry",
  "libc",
  "serde",
  "serde_json",
@@ -2196,7 +2191,6 @@ dependencies = [
  "jeikcode-coding",
  "jeikcode-config",
  "jeikcode-kernel",
- "jeikcode-telemetry",
  "jeikcode-updater",
  "jsonwebtoken",
  "memchr",
@@ -2263,28 +2257,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jeikcode-telemetry"
-version = "7.6.0"
-dependencies = [
- "anyhow",
- "chrono",
- "dirs",
- "flate2",
- "futures",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "url",
- "uuid",
- "wiremock",
-]
-
-[[package]]
 name = "jeikcode-tuix"
 version = "7.6.0"
 dependencies = [
@@ -2305,7 +2277,6 @@ dependencies = [
  "jeikcode-config",
  "jeikcode-daemon",
  "jeikcode-kernel",
- "jeikcode-telemetry",
  "jeikcode-updater",
  "libc",
  "objc2-app-kit",
@@ -4405,18 +4376,13 @@ version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e6559d53cc268e5031cd8429d05415bc4cb4aefc4aa5d6cc35fbf5b924a1f8"
 dependencies = [
- "async-compression",
  "bitflags 2.11.0",
  "bytes",
- "futures-core",
  "futures-util",
  "http",
  "http-body",
- "http-body-util",
  "iri-string",
  "pin-project-lite",
- "tokio",
- "tokio-util",
  "tower",
  "tower-layer",
  "tower-service",
@@ -4752,7 +4718,6 @@ checksum = "5ac8b6f42ead25368cf5b098aeb3dc8a1a2c05a3eee8a9a1a68c640edbfc79d9"
 dependencies = [
  "getrandom 0.4.2",
  "js-sys",
- "serde_core",
  "wasm-bindgen",
 ]
 

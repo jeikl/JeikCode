@@ -22,7 +22,6 @@ pub(super) fn es(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "Ver estado de los servidores MCP".into(),
         Msg::WelcomeTipPlan => "Cambiar o ver modo Plan".into(),
         Msg::WelcomeTipSession => "Iniciar una nueva sesión".into(),
-        Msg::WelcomeTipLoop => "Configurar una tarea periódica".into(),
         Msg::WelcomeTipGoal => "Activar modo orientado a objetivos".into(),
         Msg::WelcomeTipInit => "Inicializar configuración del proyecto".into(),
         Msg::WelcomeTipLanguage => "Cambiar idioma de la interfaz".into(),

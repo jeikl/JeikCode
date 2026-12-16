@@ -3,7 +3,7 @@ name = "jeikcode-auth"
 version.workspace = true
 edition = "2021"
 license.workspace = true
-description = "jeikcode OAuth login flow + secure (chmod-600) auth-token file. Leaf crate: depends only on jeikcode-config + jeikcode-telemetry + reqwest, so any stack layer can authenticate without an jeikcode-core dependency."
+description = "jeikcode OAuth login flow + secure (chmod-600) auth-token file. Leaf crate: depends only on jeikcode-config + reqwest, so any stack layer can authenticate without an jeikcode-core dependency."
 publish = false
 
 [dependencies]
@@ -18,7 +18,6 @@ uuid = { version = "1", features = ["v4"] }
 thiserror = "1"
 url = "2"
 jeikcode-config = { path = "../jeikcode-config" }
-jeikcode-telemetry = { path = "../jeikcode-telemetry" }
 
 [features]
 default = []

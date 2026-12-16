@@ -22,7 +22,6 @@ pub(super) fn ko(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "MCP 서버 상태 확인".into(),
         Msg::WelcomeTipPlan => "Plan 모드 확인 및 전환".into(),
         Msg::WelcomeTipSession => "새 대화 세션 시작".into(),
-        Msg::WelcomeTipLoop => "주기적 또는 반복 작업 설정".into(),
         Msg::WelcomeTipGoal => "목표 기반 에이전트 모드".into(),
         Msg::WelcomeTipInit => "프로젝트 구성 초기화".into(),
         Msg::WelcomeTipLanguage => "표시 언어 변경".into(),

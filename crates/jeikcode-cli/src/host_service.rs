@@ -138,7 +138,6 @@ pub struct HostServiceSetupOptions<'a> {
     pub fixed_token: Option<&'a str>,
     pub display_token: Option<&'a str>,
     pub yolo: bool,
-    pub no_telemetry: bool,
     pub banner: &'a str,
 }
 
@@ -161,7 +160,6 @@ pub fn prompt_host_service_setup(opts: &HostServiceSetupOptions<'_>) -> Result<b
                 opts.fixed_token,
                 opts.display_token,
                 opts.yolo,
-                opts.no_telemetry,
                 opts.banner,
             );
         }
@@ -176,7 +174,6 @@ pub fn prompt_host_service_setup(opts: &HostServiceSetupOptions<'_>) -> Result<b
             opts.fixed_token,
             opts.display_token,
             opts.yolo,
-            opts.no_telemetry,
             opts.banner,
         );
     }
@@ -241,9 +238,6 @@ fn serve_args(opts: &HostServiceSetupOptions<'_>) -> Vec<String> {
     }
     if opts.yolo {
         args.push("--yolo".to_string());
-    }
-    if opts.no_telemetry {
-        args.push("--no-telemetry".to_string());
     }
     args
 }
@@ -1259,7 +1253,6 @@ mod tests {
             fixed_token: Some("token with space"),
             display_token: None,
             yolo: true,
-            no_telemetry: true,
             banner: "banner",
         };
         assert_eq!(
@@ -1274,7 +1267,6 @@ mod tests {
                 "--token",
                 "token with space",
                 "--yolo",
-                "--no-telemetry",
             ]
         );
     }

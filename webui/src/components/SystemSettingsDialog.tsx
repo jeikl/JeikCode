@@ -2,42 +2,47 @@ import type { VNode } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import {
+  Activity,
   Blocks,
+  Check,
+  ChevronDown,
   Cpu,
   FileText,
   Info,
   Layers,
   Settings2,
+  ShieldCheck,
   SlidersHorizontal,
   Terminal,
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_GENERAL_CONFIG_SETTINGS,
   getDesktopSettings,
-  getNetworkSecurity,
+  getGeneralConfigSettings,
   postDesktopSettings,
-  postNetworkSecurity,
+  postGeneralConfigSettings,
   getHealth,
   getProjects,
   invalidateBootstrapCache,
   type ApprovalMode,
   type DesktopSettings,
-  type NetworkPolicyConfig,
-  type NetworkSecurityConfig,
-  type NetworkSecurityMode,
   type ProcessDisplayMode,
   type ProjectInfo,
 } from '../api';
 import { bakedAppVersion, normalizeAppVersion } from '../lib/appVersion';
 import { useBackdropDismiss } from '../lib/backdropDismiss';
 import { loadSettingsUiState, patchSettingsUiState, type SystemSettingsTabKey } from '../lib/settingsUiState';
-import { canSyncNetworkSecurity } from '../lib/networkSecurityState';
 import { normalizeProcessDisplayMode, useSettings } from '../settings';
+import type { MsgKey } from '../i18n';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ContextCompactionSettingsPane } from './ContextCompactionSettingsPane';
 import { ModelConfigView } from './SettingsDialogs';
 import { McpSkillsSettingsPane } from './McpSkillsSettingsPane';
+import { NetworkSettingsPane } from './NetworkSettingsPane';
+import { ProcessesSettingsPane } from './ProcessesSettingsPane';
 import { PromptsSettingsPane } from './PromptsSettingsPane';
+import { SettingsNumberInput, SettingsToggleSwitch } from './SettingsControls';
 import { ShortcutRecorder } from './ShortcutRecorder';
 import { TerminalCheckCard } from './TerminalCheckCard';
 
@@ -56,6 +61,118 @@ interface ModuleTab {
   labelKey: string;
   defaultLabel: string;
   icon: VNode;
+}
+
+const AGENT_MODE_OPTIONS: readonly { val: ApprovalMode; labelKey: MsgKey; descKey: MsgKey }[] = [
+  { val: 'build', labelKey: 'mode.build', descKey: 'mode.build.desc' },
+  { val: 'plan', labelKey: 'mode.plan', descKey: 'mode.plan.desc' },
+  { val: 'accept_edits', labelKey: 'mode.accept_edits', descKey: 'mode.accept_edits.desc' },
+  { val: 'bypass', labelKey: 'mode.auto', descKey: 'mode.auto.desc' },
+];
+
+/** 与分段器等高对齐的 Agent 模式自绘下拉选择框 */
+function AgentGlobalModeSelect({
+  value,
+  muted,
+  ariaLabel,
+  title,
+  onSelect,
+}: {
+  value: ApprovalMode;
+  muted: boolean;
+  ariaLabel: string;
+  title: string;
+  onSelect: (mode: ApprovalMode) => void;
+}) {
+  const { t } = useSettings();
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [open]);
+
+  const current = AGENT_MODE_OPTIONS.find((opt) => opt.val === value) ?? AGENT_MODE_OPTIONS[0];
+  const isBypass = value === 'bypass';
+
+  return (
+    <div class="ds-mode-dropdown" ref={rootRef}>
+      <button
+        type="button"
+        class={
+          'ds-mode-trigger' +
+          (muted ? ' is-muted' : '') +
+          (isBypass ? ' is-bypass' : '') +
+          (open ? ' is-open' : '')
+        }
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title={title}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+      >
+        <span class="ds-mode-trigger-label">{t(current.labelKey)}</span>
+        <ChevronDown
+          size={13}
+          strokeWidth={2}
+          class={'ds-mode-chevron' + (open ? ' is-open' : '')}
+          aria-hidden="true"
+        />
+      </button>
+      {open && (
+        <div class="ds-mode-menu" role="listbox" aria-label={ariaLabel}>
+          {AGENT_MODE_OPTIONS.map((opt) => {
+            const active = opt.val === value;
+            const optBypass = opt.val === 'bypass';
+            return (
+              <button
+                key={opt.val}
+                type="button"
+                role="option"
+                aria-selected={active}
+                class={
+                  'ds-mode-option' +
+                  (active ? ' active' : '') +
+                  (optBypass ? ' is-bypass' : '')
+                }
+                onClick={() => {
+                  onSelect(opt.val);
+                  setOpen(false);
+                }}
+              >
+                <div class="ds-mode-option-head">
+                  <span class="ds-mode-option-title">{t(opt.labelKey)}</span>
+                  {active && <Check size={13} strokeWidth={2.2} class="ds-mode-option-check" aria-hidden="true" />}
+                </div>
+                <span class="ds-mode-option-desc">{t(opt.descKey)}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function SystemSettingsDialog({
@@ -93,26 +210,19 @@ export function SystemSettingsDialog({
   const [hideTaskbarIcon, setHideTaskbarIcon] = useState(false);
   const [hideTaskbarIconSupported, setHideTaskbarIconSupported] = useState(true);
   const [toggleShortcut, setToggleShortcut] = useState('Ctrl+Alt+J');
-  const [networkSecurity, setNetworkSecurity] = useState<NetworkSecurityConfig>({
-    web_fetch: {
-      mode: 'strict',
-      allow_loopback: false,
-      allow_private: false,
-      allow_link_local: false,
-      allow_cgnat: false,
-    },
-    upstream_models: {
-      mode: 'local',
-      allow_loopback: true,
-      allow_private: true,
-      allow_link_local: false,
-      allow_cgnat: true,
-    },
-  });
-  const [networkSecurityLoaded, setNetworkSecurityLoaded] = useState(false);
-  const [networkSecurityDirty, setNetworkSecurityDirty] = useState(false);
-  const networkSecurityDirtyRef = useRef(false);
-  const networkSecuritySavingRef = useRef(false);
+  const [aiSessionNaming, setAiSessionNaming] = useState(
+    DEFAULT_GENERAL_CONFIG_SETTINGS.ai_session_naming,
+  );
+  const [githubLogoEnabled, setGithubLogoEnabled] = useState(
+    DEFAULT_GENERAL_CONFIG_SETTINGS.github_logo,
+  );
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(
+    DEFAULT_GENERAL_CONFIG_SETTINGS.auto_update,
+  );
+  const [autoUpdateIntervalMins, setAutoUpdateIntervalMins] = useState(
+    DEFAULT_GENERAL_CONFIG_SETTINGS.auto_update_interval_mins,
+  );
+  const [generalLoaded, setGeneralLoaded] = useState(false);
   const [desktopLoaded, setDesktopLoaded] = useState(false);
   const [aboutLoaded, setAboutLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -144,7 +254,13 @@ export function SystemSettingsDialog({
   const requestClose = () => runGuarded(onClose);
 
   useEffect(() => {
-    if (activeTab !== 'mcp_skills' && activeTab !== 'prompts' && activeTab !== 'context') {
+    if (
+      activeTab !== 'mcp_skills' &&
+      activeTab !== 'prompts' &&
+      activeTab !== 'context' &&
+      activeTab !== 'processes' &&
+      activeTab !== 'network'
+    ) {
       hasUnsavedChangesRef.current = () => false;
     }
   }, [activeTab]);
@@ -177,6 +293,12 @@ export function SystemSettingsDialog({
       icon: <Settings2 size={15} strokeWidth={1.8} aria-hidden="true" />,
     },
     {
+      key: 'prompts',
+      labelKey: 'settings.tabPrompts',
+      defaultLabel: '提示词',
+      icon: <FileText size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
+    {
       key: 'models',
       labelKey: 'settings.tabModels',
       defaultLabel: '提供商与模型',
@@ -189,16 +311,22 @@ export function SystemSettingsDialog({
       icon: <Layers size={15} strokeWidth={1.8} aria-hidden="true" />,
     },
     {
+      key: 'processes',
+      labelKey: 'settings.tabProcesses',
+      defaultLabel: '进程与工具',
+      icon: <Activity size={15} strokeWidth={1.8} aria-hidden="true" />,
+    },
+    {
       key: 'mcp_skills',
       labelKey: 'settings.tabMcpSkills',
       defaultLabel: 'MCP & Skills',
       icon: <Blocks size={15} strokeWidth={1.8} aria-hidden="true" />,
     },
     {
-      key: 'prompts',
-      labelKey: 'settings.tabPrompts',
-      defaultLabel: '提示词',
-      icon: <FileText size={15} strokeWidth={1.8} aria-hidden="true" />,
+      key: 'network',
+      labelKey: 'settings.tabNetwork',
+      defaultLabel: '网络与安全',
+      icon: <ShieldCheck size={15} strokeWidth={1.8} aria-hidden="true" />,
     },
     {
       key: 'terminal',
@@ -216,16 +344,14 @@ export function SystemSettingsDialog({
 
   // 仅当用户切换到桌面设置页签时再拉取，打开模型配置时零多余请求
   useEffect(() => {
-    if (activeTab !== 'desktop' || (desktopLoaded && networkSecurityLoaded)) return;
+    if (activeTab !== 'desktop' || (desktopLoaded && generalLoaded)) return;
     let cancelled = false;
     setLoading(true);
     Promise.all([
       desktopLoaded ? Promise.resolve(null) : getDesktopSettings(),
-      networkSecurityLoaded
-        ? Promise.resolve(null)
-        : getNetworkSecurity().catch(() => null),
+      generalLoaded ? Promise.resolve(null) : getGeneralConfigSettings().catch(() => null),
     ])
-      .then(([res, netSec]) => {
+      .then(([res, genRes]) => {
         if (cancelled) return;
         if (res) {
           if (res.close_action) setCloseAction(res.close_action);
@@ -247,13 +373,12 @@ export function SystemSettingsDialog({
           if (typeof res.toggle_shortcut === 'string') setToggleShortcut(res.toggle_shortcut);
           setDesktopLoaded(true);
         }
-        if (netSec) {
-          // 初始 GET 返回前用户可能已开始编辑；陈旧快照不能覆盖本地改动。
-          if (canSyncNetworkSecurity(networkSecurityDirtyRef.current, networkSecuritySavingRef.current)) {
-            setNetworkSecurity(netSec);
-            setNetworkSecurityDirty(false);
-          }
-          setNetworkSecurityLoaded(true);
+        if (genRes) {
+          setAiSessionNaming(genRes.ai_session_naming);
+          setGithubLogoEnabled(genRes.github_logo);
+          setAutoUpdateEnabled(genRes.auto_update);
+          setAutoUpdateIntervalMins(genRes.auto_update_interval_mins);
+          setGeneralLoaded(true);
         }
       })
       .finally(() => {
@@ -263,7 +388,7 @@ export function SystemSettingsDialog({
     return () => {
       cancelled = true;
     };
-  }, [activeTab, desktopLoaded, networkSecurityLoaded]);
+  }, [activeTab, desktopLoaded, generalLoaded]);
 
   // 从模式选择器齿轮跳转过来时，加载完成后自动定位到 Agent 模式设置区块
   useEffect(() => {
@@ -287,72 +412,32 @@ export function SystemSettingsDialog({
     };
   }, [activeTab, aboutLoaded]);
 
-  function applyNetworkMode(
-    scenario: 'web_fetch' | 'upstream_models',
-    mode: NetworkSecurityMode,
-  ) {
-    networkSecurityDirtyRef.current = true;
-    setNetworkSecurityDirty(true);
-    setNetworkSecurity((prev) => {
-      const current = prev[scenario];
-      const next: NetworkPolicyConfig =
-        mode === 'strict'
-          ? {
-              mode,
-              allow_loopback: false,
-              allow_private: false,
-              allow_link_local: false,
-              allow_cgnat: false,
-            }
-          : mode === 'local'
-            ? {
-                mode,
-                allow_loopback: true,
-                allow_private: true,
-                allow_link_local: false,
-                allow_cgnat: true,
-              }
-            : { ...current, mode: 'custom' };
-      return { ...prev, [scenario]: next };
-    });
-  }
-
-  function toggleNetworkFlag(
-    scenario: 'web_fetch' | 'upstream_models',
-    key: 'allow_loopback' | 'allow_private' | 'allow_link_local' | 'allow_cgnat',
-    checked: boolean,
-  ) {
-    networkSecurityDirtyRef.current = true;
-    setNetworkSecurityDirty(true);
-    setNetworkSecurity((prev) => ({
-      ...prev,
-      [scenario]: {
-        ...prev[scenario],
-        mode: 'custom',
-        [key]: checked,
-      },
-    }));
-  }
-
   async function handleSaveDesktopSettings() {
     if (saving) return;
-    networkSecuritySavingRef.current = true;
     setSaving(true);
     setSavedSuccess(false);
     setSaveError(null);
     const autostartChanged = savedAutostartRef.current !== autostart;
     try {
-      const saved = await postDesktopSettings({
-        close_action: closeAction,
-        agent_mode_policy: agentModePolicy,
-        agent_global_mode: agentGlobalMode,
-        process_display_mode: processDisplayMode,
-        github_coauthor: githubCoauthor,
-        runtime_model_switch: runtimeModelSwitch,
-        autostart,
-        hide_taskbar_icon: hideTaskbarIcon,
-        toggle_shortcut: toggleShortcut,
-      });
+      const [saved] = await Promise.all([
+        postDesktopSettings({
+          close_action: closeAction,
+          agent_mode_policy: agentModePolicy,
+          agent_global_mode: agentGlobalMode,
+          process_display_mode: processDisplayMode,
+          github_coauthor: githubCoauthor,
+          runtime_model_switch: runtimeModelSwitch,
+          autostart,
+          hide_taskbar_icon: hideTaskbarIcon,
+          toggle_shortcut: toggleShortcut,
+        }),
+        postGeneralConfigSettings({
+          ai_session_naming: aiSessionNaming,
+          github_logo: githubLogoEnabled,
+          auto_update: autoUpdateEnabled,
+          auto_update_interval_mins: autoUpdateIntervalMins,
+        }),
+      ]);
       if (saved) {
         if (typeof saved.autostart === 'boolean') {
           savedAutostartRef.current = saved.autostart;
@@ -385,13 +470,6 @@ export function SystemSettingsDialog({
             .catch(() => {});
         }, 1400);
       }
-      if (networkSecurityDirty) {
-        const savedNet = await postNetworkSecurity(networkSecurity);
-        setNetworkSecurity(savedNet);
-        setNetworkSecurityLoaded(true);
-        networkSecurityDirtyRef.current = false;
-        setNetworkSecurityDirty(false);
-      }
       invalidateBootstrapCache();
       window.dispatchEvent(
         new CustomEvent('jeikcode:desktop_settings_changed', {
@@ -422,9 +500,8 @@ export function SystemSettingsDialog({
       window.setTimeout(() => setSavedSuccess(false), 2000);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setSaveError(msg || t('settings.netSecSaveFailed'));
+      setSaveError(msg || t('settings.saveFailed'));
     } finally {
-      networkSecuritySavingRef.current = false;
       setSaving(false);
     }
   }
@@ -470,15 +547,13 @@ export function SystemSettingsDialog({
       setDesktopLoaded(true);
     };
     const onConfigReloaded = () => {
-      // 其他实例保存时，保留本地未保存编辑；GET 返回前也要再次检查，
-      // 避免请求期间产生的新编辑被陈旧响应覆盖。
-      if (!canSyncNetworkSecurity(networkSecurityDirtyRef.current, networkSecuritySavingRef.current)) return;
-      getNetworkSecurity()
-        .then((netSec) => {
-          if (!canSyncNetworkSecurity(networkSecurityDirtyRef.current, networkSecuritySavingRef.current)) return;
-          setNetworkSecurity(netSec);
-          setNetworkSecurityLoaded(true);
-          setNetworkSecurityDirty(false);
+      getGeneralConfigSettings()
+        .then((genRes) => {
+          setAiSessionNaming(genRes.ai_session_naming);
+          setGithubLogoEnabled(genRes.github_logo);
+          setAutoUpdateEnabled(genRes.auto_update);
+          setAutoUpdateIntervalMins(genRes.auto_update_interval_mins);
+          setGeneralLoaded(true);
         })
         .catch(() => {});
     };
@@ -584,6 +659,14 @@ export function SystemSettingsDialog({
                 }}
               />
             )}
+            {activeTab === 'processes' && (
+              <ProcessesSettingsPane
+                key="processes"
+                onRegisterDirtyCheck={(fn) => {
+                  hasUnsavedChangesRef.current = fn;
+                }}
+              />
+            )}
             {activeTab === 'mcp_skills' && (
               <McpSkillsSettingsPane
                 key="mcp_skills"
@@ -599,6 +682,14 @@ export function SystemSettingsDialog({
                 key="prompts"
                 projects={projects}
                 currentCwd={currentCwd}
+                onRegisterDirtyCheck={(fn) => {
+                  hasUnsavedChangesRef.current = fn;
+                }}
+              />
+            )}
+            {activeTab === 'network' && (
+              <NetworkSettingsPane
+                key="network"
                 onRegisterDirtyCheck={(fn) => {
                   hasUnsavedChangesRef.current = fn;
                 }}
@@ -709,28 +800,16 @@ export function SystemSettingsDialog({
                           <span>{t('settings.agentModeGlobal')}</span>
                         </label>
                       </div>
-                      <select
-                        class={
-                          'system-settings-mode-select ds-mode-select' +
-                          (agentModePolicy !== 'global' ? ' is-muted' : '')
-                        }
-                        aria-label={t('settings.agentModeGlobalSelectAria')}
-                        title={t('settings.agentModeGlobalTooltip')}
+                      <AgentGlobalModeSelect
                         value={agentGlobalMode}
-                        onMouseDown={(e) => {
+                        muted={agentModePolicy !== 'global'}
+                        ariaLabel={t('settings.agentModeGlobalSelectAria')}
+                        title={t('settings.agentModeGlobalTooltip')}
+                        onSelect={(mode) => {
                           setAgentModePolicy('global');
-                          e.stopPropagation();
+                          setAgentGlobalMode(mode);
                         }}
-                        onChange={(e) => {
-                          setAgentModePolicy('global');
-                          setAgentGlobalMode((e.target as HTMLSelectElement).value as ApprovalMode);
-                        }}
-                      >
-                        <option value="build">{t('mode.build')}</option>
-                        <option value="plan">{t('mode.plan')}</option>
-                        <option value="accept_edits">{t('mode.accept_edits')}</option>
-                        <option value="bypass">{t('mode.auto')}</option>
-                      </select>
+                      />
                     </div>
                   </div>
 
@@ -988,126 +1067,60 @@ export function SystemSettingsDialog({
                     </div>
                   </div>
 
-                  {/* 11. 网络与 SSRF 安全策略 */}
-                  <div class="ds-setting-row ds-netsec-row">
+                  {/* 11. AI 自动生成会话标题 */}
+                  <div class="ds-setting-row">
                     <div class="ds-setting-info">
-                      <span class="ds-setting-title">{t('settings.netSecTitle')}</span>
-                      <span class="ds-setting-desc">{t('settings.netSecDesc')}</span>
+                      <span class="ds-setting-title">{t('settings.aiSessionNamingTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.aiSessionNamingDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <SettingsToggleSwitch
+                        checked={aiSessionNaming}
+                        ariaLabel={t('settings.aiSessionNamingTitle')}
+                        onChange={setAiSessionNaming}
+                      />
                     </div>
                   </div>
 
-                  {(['web_fetch', 'upstream_models'] as const).map((scenario) => {
-                    const policy = networkSecurity[scenario];
-                    const titleKey =
-                      scenario === 'web_fetch'
-                        ? 'settings.netSecWebFetchTitle'
-                        : 'settings.netSecUpstreamTitle';
-                    const descKey =
-                      scenario === 'web_fetch'
-                        ? 'settings.netSecWebFetchDesc'
-                        : 'settings.netSecUpstreamDesc';
-                    return (
-                      <div key={scenario} class="ds-setting-row ds-netsec-scenario-row">
-                        <div class="ds-setting-info">
-                          <span class="ds-setting-title">{t(titleKey)}</span>
-                          <span class="ds-setting-desc">{t(descKey)}</span>
-                          {policy.mode === 'custom' && (
-                            <div class="ds-netsec-checks">
-                              <label class="ds-netsec-check">
-                                <input
-                                  type="checkbox"
-                                  disabled={saving}
-                                  checked={policy.allow_loopback}
-                                  onChange={(e) =>
-                                    toggleNetworkFlag(
-                                      scenario,
-                                      'allow_loopback',
-                                      (e.target as HTMLInputElement).checked,
-                                    )
-                                  }
-                                />
-                                <span>{t('settings.netSecAllowLoopback')}</span>
-                              </label>
-                              <label class="ds-netsec-check">
-                                <input
-                                  type="checkbox"
-                                  disabled={saving}
-                                  checked={policy.allow_private}
-                                  onChange={(e) =>
-                                    toggleNetworkFlag(
-                                      scenario,
-                                      'allow_private',
-                                      (e.target as HTMLInputElement).checked,
-                                    )
-                                  }
-                                />
-                                <span>{t('settings.netSecAllowPrivate')}</span>
-                              </label>
-                              <label class="ds-netsec-check">
-                                <input
-                                  type="checkbox"
-                                  disabled={saving}
-                                  checked={policy.allow_link_local}
-                                  onChange={(e) =>
-                                    toggleNetworkFlag(
-                                      scenario,
-                                      'allow_link_local',
-                                      (e.target as HTMLInputElement).checked,
-                                    )
-                                  }
-                                />
-                                <span>{t('settings.netSecAllowLinkLocal')}</span>
-                              </label>
-                              <label class="ds-netsec-check">
-                                <input
-                                  type="checkbox"
-                                  disabled={saving}
-                                  checked={policy.allow_cgnat}
-                                  onChange={(e) =>
-                                    toggleNetworkFlag(
-                                      scenario,
-                                      'allow_cgnat',
-                                      (e.target as HTMLInputElement).checked,
-                                    )
-                                  }
-                                />
-                                <span>{t('settings.netSecAllowCgnat')}</span>
-                              </label>
-                            </div>
-                          )}
-                        </div>
-                        <div class="ds-setting-control">
-                          <div class="ds-seg-group" role="radiogroup" aria-label={t(titleKey)}>
-                            {(['strict', 'local', 'custom'] as const).map((mode) => (
-                              <label
-                                key={mode}
-                                class={'ds-seg-item' + (policy.mode === mode ? ' active' : '')}
-                              >
-                                <input
-                                  type="radio"
-                                  disabled={saving}
-                                  class="ds-sr-only"
-                                  name={`netsec_${scenario}`}
-                                  value={mode}
-                                  checked={policy.mode === mode}
-                                  onChange={() => applyNetworkMode(scenario, mode)}
-                                />
-                                <span>
-                                  {t(
-                                    mode === 'strict'
-                                      ? 'settings.netSecModeStrict'
-                                      : mode === 'local'
-                                        ? 'settings.netSecModeLocal'
-                                        : 'settings.netSecModeCustom',
-                                  )}
-                                </span>
-                              </label>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {/* 12. GitHub 仓库标识 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.githubLogoTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.githubLogoDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control">
+                      <SettingsToggleSwitch
+                        checked={githubLogoEnabled}
+                        ariaLabel={t('settings.githubLogoTitle')}
+                        onChange={setGithubLogoEnabled}
+                      />
+                    </div>
+                  </div>
+
+                  {/* 13. 自动检查更新与间隔 */}
+                  <div class="ds-setting-row">
+                    <div class="ds-setting-info">
+                      <span class="ds-setting-title">{t('settings.autoUpdateTitle')}</span>
+                      <span class="ds-setting-desc">{t('settings.autoUpdateDesc')}</span>
+                    </div>
+                    <div class="ds-setting-control cfg-control-pair">
+                      {autoUpdateEnabled && (
+                        <SettingsNumberInput
+                          value={autoUpdateIntervalMins}
+                          min={5}
+                          max={1440}
+                          unit="m"
+                          ariaLabel={t('settings.autoUpdateIntervalAria')}
+                          onCommit={setAutoUpdateIntervalMins}
+                        />
+                      )}
+                      <SettingsToggleSwitch
+                        checked={autoUpdateEnabled}
+                        ariaLabel={t('settings.autoUpdateTitle')}
+                        onChange={setAutoUpdateEnabled}
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
             )}

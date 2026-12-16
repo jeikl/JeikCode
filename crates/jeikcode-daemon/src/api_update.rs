@@ -968,10 +968,7 @@ pub async fn check_update(
     let summary_only = query.summary.unwrap_or(false);
     let force_refresh = query.refresh.unwrap_or(false);
 
-    // 离线/内网隔离模式下，直接返回当前版本且无新版，绝不产生外网探测请求
-    if jeikcode_config::config::offline::is_offline_active()
-        || jeikcode_config::config::runtime_state::is_dead()
-    {
+    if jeikcode_config::config::runtime_state::is_dead() {
         return build_update_check_http_response(
             &headers,
             UpdateCheckResponse {
@@ -1040,9 +1037,7 @@ pub async fn check_update(
 /// Warm the update check cache once at server startup so the first WebUI badge
 /// request is a local cache hit instead of a 2~7s GitHub round trip.
 pub async fn prewarm_update_check() {
-    if jeikcode_config::config::runtime_state::is_dead()
-        || jeikcode_config::config::offline::is_offline_active()
-    {
+    if jeikcode_config::config::runtime_state::is_dead() {
         return;
     }
     let channel = UpdateChannel::default();

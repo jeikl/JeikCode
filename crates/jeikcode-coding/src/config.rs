@@ -125,8 +125,6 @@ pub struct CodingAgentConfig {
     /// Preferred language for natural-language commit subjects and bodies.
     /// `None` means follow the current conversation language.
     pub preferred_language: Option<Locale>,
-    /// Resolved `[tools.todo]` policy for this runtime generation.
-    pub todo: jeikcode_config::config::TodoToolConfig,
     /// Stable config/provider registry key exposed to drivers. This is distinct
     /// from `provider_type`, which selects the adapter implementation.
     pub provider_name: String,
@@ -152,12 +150,7 @@ pub struct CodingAgentConfig {
     pub request_timeout: Option<Duration>,
     /// Safety fuse: max edit-then-verify continuations per turn (kernel default is 50).
     pub max_continuations: u32,
-    /// Coarse safety fuse for LLM/tool rounds in one turn (`0` = unbounded).
-    /// This bounds varying-call runaways that the kernel's repetition guards cannot catch.
-    /// It is deliberately generous, produces an explicit incomplete terminal, and may be
-    /// overridden with `JEIKCODE_TURN_MAX_ROUNDS`.
-    pub max_rounds: u32,
-    /// When true, the kernel turns the `max_rounds` cap into an interactive
+    /// When true, the kernel turns any internal round cap into an interactive
     /// checkpoint (see AgentBuilder). Default false; only the TUI driver sets it.
     pub round_cap_checkpoint: bool,
     /// Generate an ephemeral next-prompt suggestion after a naturally completed
@@ -182,21 +175,10 @@ pub struct CodingAgentConfig {
     /// Goal-mode wall-clock cap in seconds (0 = unbounded). Override via
     /// `JEIKCODE_GOAL_MAX_DURATION_SECS`.
     pub goal_max_duration_secs: u64,
-    /// Self-paced `/loop` round cap. Default 100; the runtime overrides it from
-    /// `[loop_config] max_rounds`. Env override `JEIKCODE_LOOP_MAX_ROUNDS`.
-    pub loop_max_rounds: u32,
     /// Per-call provider options (reasoning effort / max_tokens / temperature).
     /// Default = no opinion. A respawn (re-`assemble` on the same parts) picks up
     /// changes — how a driver implements `/effort`.
     pub chat_options: jeikcode_kernel::provider::ChatOptions,
-    /// Optional telemetry sink. `Some` ⇒ `prepare` registers a [`TelemetryHook`]
-    /// that emits `LlmChat` per round (the kernel's neutral telemetry seam). `None`
-    /// (default) ⇒ no telemetry — the kernel stays zero-telemetry.
-    ///
-    /// [`TelemetryHook`]: crate::TelemetryHook
-    pub telemetry: Option<std::sync::Arc<jeikcode_telemetry::Telemetry>>,
-    /// Best-effort per-turn Markdown + per-round JSONL logging.
-    pub datalog: jeikcode_config::config::DatalogConfig,
     /// Provider `reasoning_history` override (`"include"` | `"exclude"`), passed
     /// through verbatim to the provider builder. `None`/empty (default) ⇒ the
     /// adapter's per-model auto-detect ([`ReasoningPolicy::derive`]). This is the
@@ -302,14 +284,11 @@ pub struct CodingRuntimeConfig {
     pub base_url: String,
     pub model: String,
     pub preferred_language: Option<Locale>,
-    pub todo: jeikcode_config::config::TodoToolConfig,
     pub provider_name: String,
     pub working_dir: PathBuf,
     pub context_window: u32,
     pub max_tokens: Option<u32>,
     pub mcp: bool,
-    pub telemetry: Option<Arc<jeikcode_telemetry::Telemetry>>,
-    pub datalog: jeikcode_config::config::DatalogConfig,
     pub reasoning_history: Option<String>,
     pub reasoning_effort: Option<String>,
     pub provider_type: String,
@@ -324,8 +303,6 @@ pub struct CodingRuntimeConfig {
     pub keep_interrupted_context: bool,
     pub user_agent: Option<String>,
     pub skip_tls_verify: bool,
-    pub loop_max_rounds: u32,
-    pub turn_max_rounds: u32,
     pub compact_threshold: f32,
     /// 前端「上下文与压缩」6 项配置快照（唯一基准）。
     pub compaction_config: jeikcode_kernel::message::ContextCompactionRuntimeConfig,
@@ -377,7 +354,6 @@ impl CodingRuntimeConfig {
         config: &jeikcode_config::config::Config,
         working_dir: &std::path::Path,
         provider_override: Option<&str>,
-        telemetry: Option<Arc<jeikcode_telemetry::Telemetry>>,
         dangerously_skip_permissions: bool,
         interactive: bool,
     ) -> Self {
@@ -409,14 +385,11 @@ impl CodingRuntimeConfig {
                 None,
                 config.language,
             )),
-            todo: config.tools.todo.clone(),
             provider_name: r.map(|r| r.selection_id.clone()).unwrap_or_default(),
             working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(working_dir),
             context_window: r.map(|r| r.context_window as u32).unwrap_or(128_000),
             max_tokens: r.and_then(|r| r.max_tokens).map(|value| value as u32),
             mcp: true,
-            telemetry,
-            datalog: config.datalog.clone(),
             reasoning_history: r.and_then(|r| r.reasoning_history.clone()),
             reasoning_effort: r.and_then(|r| r.reasoning_effort.clone()),
             provider_type: r
@@ -433,14 +406,6 @@ impl CodingRuntimeConfig {
             keep_interrupted_context: config.keep_interrupted_context,
             user_agent: r.and_then(|r| r.user_agent.clone()),
             skip_tls_verify: r.map(|r| r.skip_tls_verify).unwrap_or(false),
-            loop_max_rounds: resolve_loop_max_rounds(
-                config.loop_config.max_rounds,
-                std::env::var("JEIKCODE_LOOP_MAX_ROUNDS").ok().as_deref(),
-            ),
-            turn_max_rounds: resolve_turn_max_rounds(
-                config.coding.max_rounds,
-                std::env::var("JEIKCODE_TURN_MAX_ROUNDS").ok().as_deref(),
-            ),
             compact_threshold: {
                 let cc = runtime_compaction_config_from_settings(
                     config.coding.context_compaction_settings(),
@@ -491,11 +456,8 @@ impl CodingRuntimeConfig {
         );
         config.context_window = self.context_window;
         config.preferred_language = self.preferred_language;
-        config.todo = self.todo.clone();
         config.provider_name = self.provider_name.clone();
         config.chat_options.max_tokens = self.max_tokens;
-        config.telemetry = self.telemetry.clone();
-        config.datalog = self.datalog.clone();
         config.chat_options.reasoning_effort =
             if let Some(effort) = self.reasoning_effort.as_deref() {
                 jeikcode_kernel::provider::ReasoningEffort::from_config(Some(effort))
@@ -517,8 +479,6 @@ impl CodingRuntimeConfig {
         config.supports_vision = self.supports_vision;
         config.extra_system_append = self.extra_system_append.clone();
         config.session_display_name = self.session_display_name.clone();
-        config.loop_max_rounds = self.loop_max_rounds;
-        config.max_rounds = self.turn_max_rounds;
         config.compact_threshold = self.compact_threshold;
         config.compaction_config = self.compaction_config;
         config.shared_compaction_config = self.shared_compaction_config.clone();
@@ -698,12 +658,6 @@ pub fn derive_goal_max_rounds(env_override: Option<u32>, _call_limit: Option<i64
 fn default_goal_max_rounds() -> u32 {
     derive_goal_max_rounds(goal_max_rounds_env(), None)
 }
-fn default_turn_max_rounds() -> u32 {
-    std::env::var("JEIKCODE_TURN_MAX_ROUNDS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-}
 
 fn default_tool_loop_policy() -> Option<ToolLoopPolicy> {
     resolve_tool_loop_policy(
@@ -748,30 +702,6 @@ fn default_goal_max_duration_secs() -> u64 {
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0)
-}
-fn default_loop_max_rounds() -> u32 {
-    resolve_loop_max_rounds(0, std::env::var("JEIKCODE_LOOP_MAX_ROUNDS").ok().as_deref())
-}
-
-/// Resolve the product-level `/loop` round high-water mark.
-///
-/// Drivers with their own loop controller must use this resolver too so the
-/// `JEIKCODE_LOOP_MAX_ROUNDS` override, including `0 = unbounded`, has one
-/// meaning across runtime-owned and driver-owned loop modes.
-pub fn resolve_loop_max_rounds(configured: u32, env: Option<&str>) -> u32 {
-    env.and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(configured)
-}
-
-/// Resolve the per-turn round cap.
-///
-/// Env `JEIKCODE_TURN_MAX_ROUNDS` (if a valid u32) takes priority over the
-/// TOML `[coding] max_rounds` value. `0` is preserved (means unbounded).
-/// Non-parseable env values fall back to the TOML-configured value.
-/// Same shape as `resolve_loop_max_rounds`.
-pub fn resolve_turn_max_rounds(configured: u32, env: Option<&str>) -> u32 {
-    env.and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(configured)
 }
 
 /// Compute the model's watermark input budget (`window − min(20K, window / 4)`),
@@ -920,24 +850,19 @@ impl CodingAgentConfig {
             provider_name: model.clone(),
             model,
             preferred_language: None,
-            todo: Default::default(),
             working_dir: jeikcode_capabilities::pathnorm::strip_verbatim_path(&working_dir.into()),
             context_window: 128_000,
             timeouts: TimeoutPolicy::production(),
             first_token_timeout_retries: 6,
             request_timeout: Some(Duration::from_secs(300)),
             max_continuations: 50,
-            max_rounds: default_turn_max_rounds(),
             round_cap_checkpoint: false,
             next_prompt_suggestions: false,
             pricing: None,
             tool_loop_policy: default_tool_loop_policy(),
             goal_max_rounds: default_goal_max_rounds(),
             goal_max_duration_secs: default_goal_max_duration_secs(),
-            loop_max_rounds: default_loop_max_rounds(),
             chat_options: Default::default(),
-            telemetry: None,
-            datalog: jeikcode_config::config::DatalogConfig::default(),
             reasoning_history: None,
             provider_type: "openai".into(),
             thinking_enabled: None,
@@ -976,10 +901,8 @@ mod tests {
     #[test]
     fn round_caps_have_generous_defaults() {
         let c = CodingAgentConfig::new("k", "https://x/v1", "m", "/tmp");
-        assert_eq!(c.max_rounds, 0);
         // No explicit env override → 0 (unbounded) by default.
         assert_eq!(c.goal_max_rounds, 0);
-        assert_eq!(c.loop_max_rounds, 0);
         // The wall-clock cap is OFF by default (0 = disabled); the goal is bounded
         // by unproductive-round guard + evaluator instead. Re-enable via env if ever needed.
         assert_eq!(c.goal_max_duration_secs, 0);
@@ -1042,7 +965,6 @@ mod tests {
             &source,
             std::path::Path::new("/tmp"),
             None,
-            None,
             false,
             true,
         );
@@ -1051,54 +973,6 @@ mod tests {
         assert_eq!(
             runtime.agent_config().preferred_language,
             Some(Locale::ZhCn)
-        );
-    }
-
-    #[test]
-    fn runtime_config_passes_datalog_settings_to_agent() {
-        let mut source = jeikcode_config::config::Config::default();
-        source.datalog = jeikcode_config::config::DatalogConfig {
-            enabled: false,
-            dir: Some("/var/tmp/jeikcode-datalog".into()),
-            max_total_mb: 512,
-            max_days: 7,
-        };
-        let runtime = CodingRuntimeConfig::from_config(
-            &source,
-            std::path::Path::new("/tmp"),
-            None,
-            None,
-            false,
-            true,
-        );
-
-        assert!(!runtime.datalog.enabled);
-        assert_eq!(
-            runtime.agent_config().datalog.dir.as_deref(),
-            Some("/var/tmp/jeikcode-datalog")
-        );
-    }
-
-    #[test]
-    fn runtime_config_passes_todo_policy_to_agent() {
-        let mut source = jeikcode_config::config::Config::default();
-        source.tools.todo.enabled = false;
-        source.tools.todo.eager = jeikcode_config::config::TodoEagerness::Always;
-        let runtime = CodingRuntimeConfig::from_config(
-            &source,
-            std::path::Path::new("/tmp"),
-            None,
-            None,
-            false,
-            true,
-        );
-
-        assert!(!runtime.todo.enabled);
-        let agent = runtime.agent_config();
-        assert!(!agent.todo.enabled);
-        assert_eq!(
-            agent.todo.eager,
-            jeikcode_config::config::TodoEagerness::Always
         );
     }
 
@@ -1120,7 +994,6 @@ mod tests {
         let rt = CodingRuntimeConfig::from_config(
             &source,
             std::path::Path::new("/tmp"),
-            None,
             None,
             false,
             true,
@@ -1152,7 +1025,6 @@ mod tests {
             &source,
             std::path::Path::new("/tmp"),
             None,
-            None,
             false,
             true,
         );
@@ -1167,7 +1039,6 @@ mod tests {
             &source,
             std::path::Path::new("/tmp"),
             Some("acc/chat"),
-            None,
             false,
             true,
         );
@@ -1196,22 +1067,6 @@ mod tests {
         assert_eq!(pricing.input_per_million, 1.25);
         assert_eq!(pricing.output_per_million, 2.5);
         assert_eq!(pricing.cached_input_per_million, 0.5);
-    }
-
-    #[test]
-    fn turn_max_rounds_env_overrides_toml() {
-        assert_eq!(resolve_turn_max_rounds(200, Some("500")), 500);
-        assert_eq!(resolve_turn_max_rounds(200, Some("0")), 0); // 0 关闭保留
-        assert_eq!(resolve_turn_max_rounds(300, Some("bad")), 300); // 非法回退 TOML
-        assert_eq!(resolve_turn_max_rounds(300, None), 300);
-    }
-
-    #[test]
-    fn loop_round_env_override_wins_over_toml_and_preserves_zero() {
-        assert_eq!(resolve_loop_max_rounds(100, Some("250")), 250);
-        assert_eq!(resolve_loop_max_rounds(100, Some("0")), 0);
-        assert_eq!(resolve_loop_max_rounds(80, Some("invalid")), 80);
-        assert_eq!(resolve_loop_max_rounds(80, None), 80);
     }
 
     #[test]
@@ -1412,8 +1267,7 @@ mod tests {
     }
 }
 
-// Manual Debug: `jeikcode_telemetry::Telemetry` is not `Debug`. Skip it; redact the
-// api_key while we're here.
+// Manual Debug to keep secret fields redacted.
 impl std::fmt::Debug for CodingAgentConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CodingAgentConfig")
@@ -1425,13 +1279,11 @@ impl std::fmt::Debug for CodingAgentConfig {
             .field("timeouts", &self.timeouts)
             .field("request_timeout", &self.request_timeout)
             .field("max_continuations", &self.max_continuations)
-            .field("max_rounds", &self.max_rounds)
             .field("tool_loop_policy", &self.tool_loop_policy)
             .field("goal_max_rounds", &self.goal_max_rounds)
             .field("goal_max_duration_secs", &self.goal_max_duration_secs)
             .field("chat_options", &self.chat_options)
             .field("supports_vision", &self.supports_vision)
-            .field("telemetry", &self.telemetry.is_some())
             .finish_non_exhaustive()
     }
 }

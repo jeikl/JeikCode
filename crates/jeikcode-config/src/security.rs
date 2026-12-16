@@ -19,7 +19,7 @@ pub enum NetworkSecurityMode {
     /// keeping link-local and cloud metadata blocked.
     Local,
     /// Apply explicit per-range allowances (`allow_loopback`, `allow_private`,
-    /// `allow_link_local`, `allow_cgnat`). Metadata endpoints remain blocked.
+    /// `allow_link_local`, `allow_cgnat`, `allow_whitelist` / `whitelist`). Metadata endpoints remain blocked.
     Custom,
 }
 
@@ -33,13 +33,60 @@ impl NetworkSecurityMode {
     }
 }
 
-/// Resolved boolean allowances consumed by `jeikcode-capabilities::security::network`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Normalize a user-supplied IP or CIDR entry (`192.168.1.10` -> `192.168.1.10/32`,
+/// `::1` -> `::1/128`, `10.0.0.0/8` -> `10.0.0.0/8`). Returns `None` if invalid.
+pub fn normalize_whitelist_entry(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((addr_raw, prefix_raw)) = trimmed.split_once('/') {
+        if prefix_raw.contains('/') {
+            return None;
+        }
+        let addr_clean = addr_raw
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        let ip: std::net::IpAddr = addr_clean.parse().ok()?;
+        let prefix: u8 = prefix_raw.trim().parse().ok()?;
+        match (ip, prefix) {
+            (std::net::IpAddr::V4(v4), p) if p <= 32 => Some(format!("{v4}/{p}")),
+            (std::net::IpAddr::V6(v6), p) if p <= 128 => Some(format!("{v6}/{p}")),
+            _ => None,
+        }
+    } else {
+        let addr_clean = trimmed.trim_start_matches('[').trim_end_matches(']');
+        let ip: std::net::IpAddr = addr_clean.parse().ok()?;
+        Some(match ip {
+            std::net::IpAddr::V4(v4) => format!("{v4}/32"),
+            std::net::IpAddr::V6(v6) => format!("{v6}/128"),
+        })
+    }
+}
+
+/// Normalize and deduplicate a list of IP/CIDR whitelist entries while preserving order.
+pub fn normalize_whitelist(entries: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if let Some(norm) = normalize_whitelist_entry(entry) {
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+    out
+}
+
+/// Resolved allowances consumed by `jeikcode-capabilities::security::network`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveNetworkPolicy {
     pub allow_loopback: bool,
     pub allow_private: bool,
     pub allow_link_local: bool,
     pub allow_cgnat: bool,
+    pub allow_whitelist: bool,
+    pub whitelist: Vec<String>,
 }
 
 /// Policy configuration for one outbound network scenario (`web_fetch` or `upstream_models`).
@@ -51,6 +98,9 @@ pub struct NetworkPolicyConfig {
     pub allow_private: bool,
     pub allow_link_local: bool,
     pub allow_cgnat: bool,
+    pub allow_whitelist: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub whitelist: Vec<String>,
 }
 
 impl Default for NetworkPolicyConfig {
@@ -68,6 +118,8 @@ impl NetworkPolicyConfig {
             allow_private: false,
             allow_link_local: false,
             allow_cgnat: false,
+            allow_whitelist: false,
+            whitelist: Vec::new(),
         }
     }
 
@@ -80,10 +132,12 @@ impl NetworkPolicyConfig {
             allow_private: true,
             allow_link_local: false,
             allow_cgnat: true,
+            allow_whitelist: false,
+            whitelist: Vec::new(),
         }
     }
 
-    /// Compute the effective enforcement booleans for this policy.
+    /// Compute the effective enforcement flags & normalized whitelist for this policy.
     pub fn effective(&self) -> EffectiveNetworkPolicy {
         match self.mode {
             NetworkSecurityMode::Strict => EffectiveNetworkPolicy {
@@ -91,23 +145,33 @@ impl NetworkPolicyConfig {
                 allow_private: false,
                 allow_link_local: false,
                 allow_cgnat: false,
+                allow_whitelist: false,
+                whitelist: Vec::new(),
             },
             NetworkSecurityMode::Local => EffectiveNetworkPolicy {
                 allow_loopback: true,
                 allow_private: true,
                 allow_link_local: false,
                 allow_cgnat: true,
+                allow_whitelist: false,
+                whitelist: Vec::new(),
             },
             NetworkSecurityMode::Custom => EffectiveNetworkPolicy {
                 allow_loopback: self.allow_loopback,
                 allow_private: self.allow_private,
                 allow_link_local: self.allow_link_local,
                 allow_cgnat: self.allow_cgnat,
+                allow_whitelist: self.allow_whitelist,
+                whitelist: if self.allow_whitelist {
+                    normalize_whitelist(&self.whitelist)
+                } else {
+                    Vec::new()
+                },
             },
         }
     }
 
-    /// Canonicalize stored flags to match preset modes (`Strict` / `Local`).
+    /// Canonicalize stored flags to match preset modes (`Strict` / `Local`) and normalize CIDR entries.
     pub fn normalized(&self) -> Self {
         let eff = self.effective();
         Self {
@@ -116,6 +180,8 @@ impl NetworkPolicyConfig {
             allow_private: eff.allow_private,
             allow_link_local: eff.allow_link_local,
             allow_cgnat: eff.allow_cgnat,
+            allow_whitelist: eff.allow_whitelist,
+            whitelist: normalize_whitelist(&self.whitelist),
         }
     }
 }
@@ -169,6 +235,8 @@ mod tests {
                 allow_private: false,
                 allow_link_local: false,
                 allow_cgnat: false,
+                allow_whitelist: false,
+                whitelist: Vec::new(),
             }
         );
         assert_eq!(cfg.network.upstream_models.mode, NetworkSecurityMode::Local);
@@ -179,6 +247,8 @@ mod tests {
                 allow_private: true,
                 allow_link_local: false,
                 allow_cgnat: true,
+                allow_whitelist: false,
+                whitelist: Vec::new(),
             }
         );
     }
@@ -201,6 +271,8 @@ mode = "local"
                 allow_private: true,
                 allow_link_local: false,
                 allow_cgnat: true,
+                allow_whitelist: false,
+                whitelist: Vec::new(),
             }
         );
         assert_eq!(
@@ -215,5 +287,59 @@ mode = "local"
                 .effective()
                 .allow_private
         );
+    }
+
+    #[test]
+    fn whitelist_normalization_adds_host_masks_and_validates_cidrs() {
+        assert_eq!(
+            normalize_whitelist_entry(" 192.168.1.5 "),
+            Some("192.168.1.5/32".into())
+        );
+        assert_eq!(
+            normalize_whitelist_entry("10.0.0.0/8"),
+            Some("10.0.0.0/8".into())
+        );
+        assert_eq!(
+            normalize_whitelist_entry("172.16.0.0/16"),
+            Some("172.16.0.0/16".into())
+        );
+        assert_eq!(normalize_whitelist_entry("::1"), Some("::1/128".into()));
+        assert_eq!(
+            normalize_whitelist_entry("fd00::/8"),
+            Some("fd00::/8".into())
+        );
+        assert_eq!(normalize_whitelist_entry("192.168.1.1/33"), None);
+        assert_eq!(normalize_whitelist_entry("not-an-ip"), None);
+        assert_eq!(
+            normalize_whitelist(&[
+                "192.168.1.5".into(),
+                "192.168.1.5/32".into(),
+                "bad".into(),
+                "10.0.0.0/8".into(),
+            ]),
+            vec!["192.168.1.5/32", "10.0.0.0/8"]
+        );
+    }
+
+    #[test]
+    fn switching_out_of_custom_disables_effective_whitelist_but_preserves_saved_entries() {
+        let mut policy = NetworkPolicyConfig {
+            mode: NetworkSecurityMode::Custom,
+            allow_loopback: false,
+            allow_private: false,
+            allow_link_local: false,
+            allow_cgnat: false,
+            allow_whitelist: true,
+            whitelist: vec!["192.168.1.10".into(), "10.0.0.0/8".into()],
+        };
+        assert_eq!(
+            policy.effective().whitelist,
+            vec!["192.168.1.10/32", "10.0.0.0/8"]
+        );
+        policy.mode = NetworkSecurityMode::Strict;
+        let norm = policy.normalized();
+        assert!(!norm.effective().allow_whitelist);
+        assert!(norm.effective().whitelist.is_empty());
+        assert_eq!(norm.whitelist, vec!["192.168.1.10/32", "10.0.0.0/8"]);
     }
 }

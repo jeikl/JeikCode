@@ -453,7 +453,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "connect MCP tools".into(),
         Msg::WelcomeTipPlan => "read-only planning mode".into(),
         Msg::WelcomeTipSession => "start a fresh session".into(),
-        Msg::WelcomeTipLoop => "run a prompt on a recurring loop".into(),
         Msg::WelcomeTipGoal => "set a goal for the session".into(),
         Msg::WelcomeTipInit => "scan the codebase into AGENTS.md".into(),
         Msg::WelcomeTipLanguage => "switch the UI language".into(),
@@ -792,8 +791,6 @@ pub(super) fn en(msg: Msg<'_>) -> Cow<'static, str> {
             format!("updating marketplace `{name}`…").into(),
         Msg::PluginMarketplaceListFailed { error } =>
             format!("list marketplaces: {error}").into(),
-        Msg::OfflineModeActive =>
-            "Offline mode: web tools, telemetry, and auto-update are disabled.".into(),
         Msg::PluginHooksUntrusted { count, names } => format!(
             "{count} plugin(s) ship untrusted hooks ({names}) — they won't run. Trust: jeikcode plugin trust <name>"
         ).into(),
@@ -1136,21 +1133,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
             "  No active goal.\n  Usage: /goal <condition>   |   /goal help\n".into(),
         Msg::GoalCleared => "  Goal cleared.\n".into(),
 
-        // ── /loop ──
-        Msg::LoopStatus { label, round, mins, secs } =>
-            format!("  ↻ loop: {} · round {} · {}m {}s\n", label, round, mins, secs).into(),
-        Msg::LoopNoActive =>
-            "  No active /loop.\n  Usage: /loop <interval> <cmd>  or  /loop <prompt>\n".into(),
-        Msg::LoopCleared => "  /loop stopped.\n".into(),
-        Msg::LoopRound { round, stats } =>
-            format!("⚡ loop round {} · {}", round, stats).into(),
-        Msg::LoopStopped => "⚠ loop stopped (limit reached)\n".into(),
-        Msg::LoopEnded { reason } =>
-            format!("  ↻ Loop ended: {reason}\n").into(),
-        Msg::LoopNoPersistHint =>
-            "  (note: the loop won't survive a restart / resume)".into(),
-        Msg::CmdDescLoop =>
-            "Repeat a prompt/command on an interval, or let the model self-pace".into(),
         Msg::ModelNoImageSupport { model } => format!(
             "Current model \"{}\" does not support image input and no \
              vision_preprocessor_provider is configured. Use /model to \
@@ -1257,7 +1239,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliAboutAttach => {
             "Attach a local client to a running JeikCode server (open web UI)".into()
         }
-        Msg::CliAboutTelemetry => "Telemetry controls".into(),
         Msg::CliAboutPlugin => "Manage skill/command plugins".into(),
         Msg::CliAboutUninstall => "Uninstall JeikCode. With no arguments, ask whether to keep user configuration. `simple` removes only the program. `all` removes everything.".into(),
         Msg::CliAboutSetup => "Re-initialize JeikCode environment and bundled configurations to ~/.jeikcode/".into(),
@@ -1277,11 +1258,6 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliAboutMcpAddGithubOauth => "Add GitHub remote MCP server using OAuth".into(),
         Msg::CliAboutMcpLogin => "Complete OAuth login for a remote MCP server".into(),
         Msg::CliAboutMcpLogout => "Remove saved OAuth credentials for a remote MCP server".into(),
-        Msg::CliAboutTelemetryStatus => "Show current telemetry state and queue stats".into(),
-        Msg::CliAboutTelemetryEnable => "Enable telemetry".into(),
-        Msg::CliAboutTelemetryDisable => "Disable telemetry".into(),
-        Msg::CliAboutTelemetryDump => "Print pending queued events".into(),
-        Msg::CliAboutTelemetryClear => "Clear queued events".into(),
         Msg::CliHelpContinue => "Continue the previous session instead of starting a new one".into(),
         Msg::CliHelpProvider => "Provider to use (overrides config default)".into(),
         Msg::CliHelpModel => "Model to use (overrides config provider model)".into(),
@@ -1292,11 +1268,10 @@ Msg::CmdDescBackground => "Run a one-shot task in an isolated background context
         Msg::CliHelpPromptFile => "Read the prompt from a file".into(),
         Msg::CliHelpVerbose => "Show tool calls, token usage, and turn summary on stderr".into(),
         Msg::CliHelpDev => "Disable auto-update for this launch".into(),
-        Msg::CliHelpNoTelemetry => "Disable telemetry for this invocation".into(),
         Msg::CliHelpDangerouslySkipPermissions => "Skip all permission prompts -- auto-approve every tool call".into(),
         Msg::CliHelpForce => "Reinstall even when already on the latest version".into(),
         Msg::CliHelpPortDaemon => "Port to listen on (default: 13456)".into(),
-        Msg::CliHelpClient => "Client identifier for telemetry".into(),
+        Msg::CliHelpClient => "Client identifier".into(),
         Msg::CliHelpIdleTimeout => "Idle-shutdown timeout in seconds; 0 disables".into(),
         Msg::CliHelpPortWebui => "Port (default: 13457)".into(),
         Msg::CliHelpHost => "Bind address (default: 127.0.0.1)".into(),

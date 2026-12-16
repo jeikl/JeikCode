@@ -371,7 +371,6 @@ pub async fn run(
     working_dir: std::path::PathBuf,
     session_to_continue: Option<crate::session::Session>,
     startup_notice: Option<String>,
-    telemetry: std::sync::Arc<jeikcode_telemetry::Telemetry>,
     dangerously_skip_permissions: bool,
     is_admin: bool,
 ) -> Result<()> {
@@ -639,9 +638,7 @@ pub async fn run(
         }
     }
 
-    if !jeikcode_config::config::offline::is_offline_active()
-        && !jeikcode_config::config::runtime_state::is_dead()
-    {
+    if !jeikcode_config::config::runtime_state::is_dead() {
         let slot = update_hint.clone();
         let wake = wake_tx.clone();
         tokio::spawn(async move {
@@ -818,7 +815,6 @@ pub async fn run(
         plugin_job_tx,
         plugin_job_rx,
         pending_open_provider_wizard: false,
-        telemetry,
         worktree_original_dir: None,
         custom_commands,
         skill_registry,
@@ -853,7 +849,6 @@ pub async fn run(
         transient_hint: std::sync::Arc::new(std::sync::Mutex::new(None)),
         #[cfg(unix)]
         askpass_rx,
-        loop_ctrl: None,
     };
 
     crate::tuix_trace!(

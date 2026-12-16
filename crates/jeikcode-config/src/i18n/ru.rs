@@ -22,7 +22,6 @@ pub(super) fn ru(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "Проверить статус MCP-серверов".into(),
         Msg::WelcomeTipPlan => "Режим планирования (Plan)".into(),
         Msg::WelcomeTipSession => "Начать новую сессию".into(),
-        Msg::WelcomeTipLoop => "Настроить периодическую задачу".into(),
         Msg::WelcomeTipGoal => "Режим выполнения цели".into(),
         Msg::WelcomeTipInit => "Инициализировать конфигурацию проекта".into(),
         Msg::WelcomeTipLanguage => "Сменить язык интерфейса".into(),

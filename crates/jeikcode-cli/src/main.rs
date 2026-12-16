@@ -16,7 +16,6 @@ use clap_complete::Shell;
 mod schedule_cmd;
 mod schedule_os;
 mod server_cmd;
-mod telemetry_cmd;
 mod vision;
 use jeikcode::uninstall;
 
@@ -40,11 +39,6 @@ use jeikcode_capabilities::mcp::{
 use jeikcode_config::config::Config;
 
 use jeikcode_auth as auth;
-use jeikcode_telemetry::{
-    config::{resolve, ProcessEnv},
-    event::SessionMode,
-    notice, CliOverride, CurrentContext, Event, Telemetry,
-};
 
 /// Set to `true` at the start of `run_headless` so the panic hook and the
 /// top-level error handler can skip TUI cleanup. In headless mode raw mode
@@ -426,8 +420,6 @@ async fn run_serve_mode(
     fixed_token: Option<String>,
     yolo: bool,
     idle_timeout: u64,
-    no_telemetry: bool,
-    _telemetry: &jeikcode_telemetry::Telemetry,
 ) -> i32 {
     let workdir = match resolve_serve_workdir(dir) {
         Ok(p) => p,
@@ -476,7 +468,6 @@ async fn run_serve_mode(
         format_serve_banner(&host, port, &workdir, display_token.as_deref(), no_token);
 
     if config_auto_update_enabled()
-        && !jeikcode_config::config::offline::is_offline_active()
         && !is_running_as_backup()
         && !jeikcode_updater::is_package_managed()
     {
@@ -512,7 +503,6 @@ async fn run_serve_mode(
             fixed_token: fixed_token.as_deref(),
             display_token: display_token.as_deref(),
             yolo,
-            no_telemetry,
             banner: &startup_footer,
         };
         match jeikcode::host_service::prompt_host_service_setup(&setup) {
@@ -548,11 +538,7 @@ async fn run_serve_mode(
     let server_task = tokio::spawn(jeikcode_daemon::run_server(jeikcode_daemon::ServerOpts {
         host: host.clone(),
         port,
-        cli_override: CliOverride {
-            disabled: no_telemetry,
-        },
         idle_timeout_secs: idle_timeout,
-        startup_mode: jeikcode_telemetry::SessionMode::Webui,
         webui_tokens: tokens,
         quiet: false,
         working_dir_override: Some(workdir.clone()),
@@ -848,9 +834,6 @@ fn build_i18n_command() -> clap::Command {
         })
         .mut_arg("verbose", |a| a.help(t(Msg::CliHelpVerbose).into_owned()))
         .mut_arg("dev", |a| a.help(t(Msg::CliHelpDev).into_owned()))
-        .mut_arg("no_telemetry", |a| {
-            a.help(t(Msg::CliHelpNoTelemetry).into_owned())
-        })
         .mut_arg("dangerously_skip_permissions", |a| {
             a.help(t(Msg::CliHelpDangerouslySkipPermissions).into_owned())
         });
@@ -894,9 +877,6 @@ fn build_i18n_command() -> clap::Command {
         .mut_subcommand("webui", |s| s.about(t(Msg::CliAboutWebui).into_owned()))
         .mut_subcommand("serve", |s| s.about(t(Msg::CliAboutServe).into_owned()))
         .mut_subcommand("attach", |s| s.about(t(Msg::CliAboutAttach).into_owned()))
-        .mut_subcommand("telemetry", |s| {
-            s.about(t(Msg::CliAboutTelemetry).into_owned())
-        })
         .mut_subcommand("plugin", |s| s.about(t(Msg::CliAboutPlugin).into_owned()))
         .mut_subcommand("uninstall", |s| {
             s.about(t(Msg::CliAboutUninstall).into_owned())
@@ -919,9 +899,7 @@ fn build_i18n_command() -> clap::Command {
 /// up `pending.json` and apply. Silent: stdout/stderr are already /dev/null
 /// (see `spawn_detached_upgrade_prep`), so any output would be discarded.
 async fn run_prepare_upgrade_worker() -> i32 {
-    if jeikcode_config::config::offline::is_offline_active()
-        || jeikcode_config::config::runtime_state::is_dead()
-    {
+    if jeikcode_config::config::runtime_state::is_dead() {
         return 0;
     }
     let current = format!("v{}", env!("CARGO_PKG_VERSION"));
@@ -948,9 +926,7 @@ async fn run_prepare_upgrade_worker() -> i32 {
 /// the cancel-on-exit problem we're trying to solve). If spawning fails we
 /// just drop the error; auto-upgrade is best-effort.
 fn spawn_detached_upgrade_prep() {
-    if jeikcode_config::config::offline::is_offline_active()
-        || jeikcode_config::config::runtime_state::is_dead()
-    {
+    if jeikcode_config::config::runtime_state::is_dead() {
         return;
     }
     let exe = match std::env::current_exe() {
@@ -1083,10 +1059,6 @@ struct Cli {
     /// released binary.
     #[arg(long, hide = true)]
     dev: bool,
-
-    /// Disable telemetry for this invocation.
-    #[arg(long = "no-telemetry", default_value_t = false, global = true)]
-    pub no_telemetry: bool,
 
     /// Skip all permission prompts — auto-approve every tool call (bash,
     /// file edits, MCP, etc.). Equivalent to Claude Code's
@@ -1240,7 +1212,7 @@ enum Commands {
         /// May also be supplied via JEIKCODE_SERVER_TOKEN.
         #[arg(long, env = "JEIKCODE_SERVER_TOKEN")]
         token: Option<String>,
-        /// Client identifier for telemetry (e.g. "vscode", "jeikcode-air")
+        /// Client identifier (e.g. "vscode", "jeikcode-air")
         #[arg(long)]
         client: Option<String>,
         /// Idle-shutdown timeout in seconds; 0 disables. Env
@@ -1309,11 +1281,6 @@ enum Commands {
         /// Do not open a browser; only print the client URL after health check.
         #[arg(long, default_value_t = false)]
         no_open: bool,
-    },
-    /// Telemetry controls
-    Telemetry {
-        #[command(subcommand)]
-        action: TelemetryAction,
     },
     /// Manage skill/command plugins (mirrors `claude plugin ...`).
     /// Operates on `$JEIKCODE_HOME/plugins/` shared with the TUI's `/plugin`
@@ -1431,7 +1398,6 @@ fn is_completion_invocation(args: impl IntoIterator<Item = std::ffi::OsString>) 
             | "-v"
             | "--verbose"
             | "--dev"
-            | "--no-telemetry"
             | "-y"
             | "--dangerously-skip-permissions" => {}
             // Root options that consume the following argv item.
@@ -1644,25 +1610,6 @@ enum McpCli {
         /// Server key in mcpServers.
         name: String,
     },
-}
-
-#[derive(clap::Subcommand)]
-pub enum TelemetryAction {
-    /// Show current telemetry state and queue stats
-    Status,
-    /// Enable telemetry (writes to ~/.jeikcode/config.toml)
-    Enable,
-    /// Disable telemetry (writes to ~/.jeikcode/config.toml)
-    Disable,
-    /// Print pending queued events (never-sent)
-    Dump {
-        #[arg(long, default_value_t = 50)]
-        last: usize,
-        #[arg(long)]
-        pretty: bool,
-    },
-    /// Clear queued events (does not change enabled state)
-    Clear,
 }
 
 /// Environment variable set by this process for its re-exec'd child, so
@@ -1938,8 +1885,6 @@ async fn async_main() {
     // since the previous in-process download was tied to the parent's
     // tokio runtime and got cancelled on any quick exit.
     if std::env::var(INTERNAL_PREPARE_UPGRADE_ENV).is_ok() {
-        let early_cfg = Config::load(&Config::default_path()).ok();
-        jeikcode_config::config::offline::seed_offline_from_config(early_cfg.as_ref());
         let code = run_prepare_upgrade_worker().await;
         std::process::exit(code);
     }
@@ -2050,7 +1995,7 @@ async fn async_main() {
         );
     } // end upgrade bootstrap
 
-    // Set a minimal pre-telemetry panic hook (replaced after telemetry init in run()).
+    // Install durable crash-log & terminal-restore panic hook.
     std::panic::set_hook(Box::new(|info| {
         write_crash_log(info);
         restore_terminal_if_tui();
@@ -2153,52 +2098,6 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
 
     let is_admin = jeikcode_capabilities::process_utils::is_running_as_admin();
 
-    // ── Telemetry init ────────────────────────────────────────────────────────
-    // Load config early (before subcommand dispatch) so we can read the
-    // [telemetry] section AND seed the offline verdict + note before any
-    // tool/persona/provider assembly. Failure to load config is non-fatal;
-    // telemetry will operate on defaults (enabled, built-in endpoint).
-    let config_path_for_tel = cli.config.clone().unwrap_or_else(Config::default_path);
-    let early_config = if config_path_for_tel.exists() {
-        Config::load(&config_path_for_tel).ok()
-    } else {
-        None
-    };
-    let telemetry_cfg = early_config
-        .as_ref()
-        .map(|c| c.telemetry.clone())
-        .unwrap_or_default();
-
-    // Seed the offline verdict + note ONCE from config + env, before any tool/telemetry assembly.
-    jeikcode_config::config::offline::seed_offline_from_config(early_config.as_ref());
-    let jeikcode_dir = Config::config_dir();
-    let cli_override = CliOverride {
-        disabled: cli.no_telemetry,
-    };
-    let resolved = resolve(
-        &telemetry_cfg,
-        &cli_override,
-        jeikcode_dir.clone(),
-        &ProcessEnv,
-        jeikcode_config::config::offline::is_offline_active(),
-    );
-
-    // First-run notice: only show when telemetry would be active.
-    if resolved.state.is_enabled() {
-        if let Ok(true) = notice::should_show_and_mark(&resolved.jeikcode_dir) {
-            eprintln!("{}", notice::NOTICE_TEXT);
-        }
-    }
-
-    let telemetry = Telemetry::init(resolved.clone(), env!("CARGO_PKG_VERSION").into());
-    install_panic_hook(telemetry.clone());
-
-    // Emit install_completed if this is the first launch after a referral install
-    telemetry
-        .maybe_emit_install_completed(&resolved.jeikcode_dir)
-        .await;
-    // ── End telemetry init ────────────────────────────────────────────────────
-
     // Handle subcommands. Most are self-contained (`handle_command` runs
     // and exits); MCP login/logout stay under `mcp`.
 
@@ -2209,7 +2108,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 mut host,
                 mut port,
                 token,
-                client,
+                client: _client,
                 idle_timeout,
             } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
@@ -2243,21 +2142,10 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                             .and_then(|s| s.parse().ok())
                     })
                     .unwrap_or(30 * 60);
-                let startup_mode = match client.as_deref() {
-                    Some("vscode") => jeikcode_telemetry::SessionMode::Vscode,
-                    Some("jetbrains") => jeikcode_telemetry::SessionMode::Jetbrains,
-                    Some("webui") => jeikcode_telemetry::SessionMode::Webui,
-                    Some("jeikcode-air") => jeikcode_telemetry::SessionMode::JeikcodeAir,
-                    _ => jeikcode_telemetry::SessionMode::Ide,
-                };
                 let res = jeikcode_daemon::run_server(jeikcode_daemon::ServerOpts {
                     host,
                     port,
-                    cli_override: CliOverride {
-                        disabled: cli.no_telemetry,
-                    },
                     idle_timeout_secs: idle,
-                    startup_mode,
                     webui_tokens,
                     quiet: false,
                     working_dir_override: None,
@@ -2268,9 +2156,6 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                     yolo: false,
                 })
                 .await;
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
                 if let Err(e) = res {
                     eprintln!("Fatal: daemon server error: {e:#}");
                     return Ok(1);
@@ -2297,10 +2182,6 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 eprintln!("{msg}");
                 // server 是后台 task；有控制台时等 Ctrl+C，没有控制台时一直听着。
                 wait_until_webui_stopped().await;
-                // Shutdown telemetry after Ctrl+C.
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
                 return Ok(0);
             }
             Commands::Serve {
@@ -2327,21 +2208,8 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 } else {
                     token.or_else(|| inherited_token.clone())
                 };
-                let code = run_serve_mode(
-                    host,
-                    port,
-                    dir,
-                    no_token,
-                    token,
-                    yolo,
-                    idle_timeout,
-                    cli.no_telemetry,
-                    &telemetry,
-                )
-                .await;
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
+                let code =
+                    run_serve_mode(host, port, dir, no_token, token, yolo, idle_timeout).await;
                 return Ok(code);
             }
             Commands::Attach {
@@ -2357,39 +2225,11 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                         1
                     }
                 };
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
                 return Ok(code);
-            }
-            Commands::Telemetry { action } => {
-                HEADLESS_MODE.store(true, Ordering::Relaxed);
-                let config_file_path = Config::default_path();
-                match action {
-                    TelemetryAction::Status => {
-                        telemetry_cmd::status(&jeikcode_dir, &telemetry_cfg)?
-                    }
-                    TelemetryAction::Enable => telemetry_cmd::enable(&config_file_path)?,
-                    TelemetryAction::Disable => {
-                        telemetry_cmd::disable(&config_file_path, &telemetry).await?
-                    }
-                    TelemetryAction::Dump { last, pretty } => {
-                        telemetry_cmd::dump(&jeikcode_dir, last, pretty)?
-                    }
-                    TelemetryAction::Clear => telemetry_cmd::clear(&jeikcode_dir)?,
-                }
-                // Flush telemetry before exiting.
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
-                return Ok(0);
             }
             Commands::Init { dir, force } => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
                 let exit_code = run_init_command(dir, force);
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
                 return Ok(exit_code);
             }
             Commands::Acp => {
@@ -2409,15 +2249,11 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                     cli.model.as_deref(),
                 );
                 let working_dir = resolve_working_dir(cli.dir.clone());
-                if !jeikcode_config::config::offline::is_offline_active() {
-                    jeikcode_capabilities::provider::spawn_models_dev_catalog_refresh();
-                }
+                jeikcode_capabilities::provider::spawn_models_dev_catalog_refresh();
                 let runtime_cfg = runtime_config_from(
                     &config,
                     &working_dir,
                     cli.provider.as_deref(),
-                    // No telemetry injection into ACP sessions (each is independent).
-                    None,
                     cli.dangerously_skip_permissions,
                     // ACP sessions are interactive: approval prompts park until the
                     // client answers (not fail-closed like headless -p).
@@ -2433,10 +2269,6 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 let engine = jeikcode::acp::engine::EngineConfig::from_coding_config(
                     runtime_cfg.agent_config(),
                 );
-                // Flush telemetry before the long-running stdio loop.
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
                 return jeikcode::acp::serve_stdio(jeikcode::acp::AcpServeOptions {
                     engine: Some(engine),
                     provider_factory: Some(provider_factory),
@@ -2452,17 +2284,11 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 // every Ok to 0, which would report every scheduled run as success.
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
                 let code = schedule_cmd::handle_schedule(sub).await?;
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
                 return Ok(code);
             }
             Commands::Server(sub) => {
                 HEADLESS_MODE.store(true, Ordering::Relaxed);
                 server_cmd::handle_server(&sub)?;
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
                 return Ok(0);
             }
             Commands::SyncConfig { auto } => {
@@ -2480,14 +2306,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                 return Ok(0);
             }
             other => {
-                let result = handle_command(other, &telemetry).await.map(|_| 0);
-                // Flush any events emitted by the subcommand (e.g. login_success)
-                // before the process exits. Bounded by the same 500ms budget as
-                // other exit paths.
-                telemetry
-                    .shutdown(std::time::Duration::from_millis(500))
-                    .await;
-                return result;
+                return handle_command(other).await.map(|_| 0);
             }
         }
     }
@@ -2514,21 +2333,7 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
         } else {
             cli.token.clone().or_else(|| inherited_token.clone())
         };
-        let code = run_serve_mode(
-            host,
-            port,
-            cli.dir.clone(),
-            no_token,
-            token,
-            cli.yolo,
-            0,
-            cli.no_telemetry,
-            &telemetry,
-        )
-        .await;
-        telemetry
-            .shutdown(std::time::Duration::from_millis(500))
-            .await;
+        let code = run_serve_mode(host, port, cli.dir.clone(), no_token, token, cli.yolo, 0).await;
         return Ok(code);
     }
 
@@ -2647,14 +2452,11 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
     // config, so the `tool_registry`/`tool_context` assembled above are no longer
     // wired to an agent loop; they remain constructed (unchanged lifetime) pending
     // a follow-up cleanup.
-    let pricing_refresh_spawned = !jeikcode_config::config::offline::is_offline_active();
-    if pricing_refresh_spawned {
-        jeikcode_capabilities::provider::spawn_models_dev_catalog_refresh();
-    }
+    jeikcode_capabilities::provider::spawn_models_dev_catalog_refresh();
     tracing::info!(
         target: "jeikcode::startup",
         stage = "pricing_refresh_spawned",
-        spawned = pricing_refresh_spawned,
+        spawned = true,
         total_ms = run_start.elapsed().as_millis() as u64,
         "optional metadata refresh detached from startup"
     );
@@ -2662,7 +2464,6 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
         &config,
         &working_dir,
         cli.provider.as_deref(),
-        Some(telemetry.clone()),
         cli.dangerously_skip_permissions,
         // Interactive (TUI) ⇒ approvals park until answered; headless (`-p`) keeps the
         // fail-closed timeout so an unanswered approval can't park the run forever.
@@ -2736,7 +2537,6 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
     // `--provider` is applied to that config above, so the override remains authoritative
     // for live views and subsequent runtime respawns without being persisted to disk.
     let runtime_spawn_override: jeikcode_tuix::RuntimeSpawnOverride = {
-        let tel = telemetry.clone();
         // Capture the bypass flag so in-TUI re-spawns also honor
         // --dangerously-skip-permissions — not just the launch handle.
         let skip_perms = cli.dangerously_skip_permissions;
@@ -2748,7 +2548,6 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
                     config,
                     working_dir,
                     None,
-                    Some(tel.clone()),
                     skip_perms,
                     // In-TUI re-spawns (/session, /bg, /resume) are always interactive.
                     true,
@@ -2783,188 +2582,122 @@ async fn run(inherited_token: Option<String>) -> Result<i32> {
         (Some(_), Some(_)) => unreachable!("clap conflicts_with prevents this"),
     };
 
-    // Build the session-scope context: repo_origin, mode.
-    // session_id and account_id are managed on Telemetry directly via
-    // set_session_id() / set_account_id(). Seed account_id from stored auth so
-    // events from this session correlate to the user even before any explicit
-    // login action this run; login()/logout() update it later as needed.
-    // mode: Headless when a prompt is supplied (-p / --prompt-file);
-    //       Tui when the user launches the interactive terminal UI.
-    let repo = jeikcode_telemetry::detect_repo_origin(
-        &std::env::current_dir().unwrap_or_else(|_| working_dir.clone()),
-    );
-    telemetry.set_account_id(auth::get_stored_auth().map(|a| a.user.id.to_string()));
-    let session_mode = if effective_prompt.is_some() {
-        SessionMode::Headless
-    } else {
-        SessionMode::Tui
-    };
-    // Launch-level fallback: any telemetry emitted outside a mode-bearing
-    // CurrentContext scope (e.g. an un-scoped spawned task) attributes to this
-    // process mode instead of `null`. Per-scope mode still overrides it.
-    telemetry.set_default_mode(Some(session_mode));
-    // Bind telemetry to the continued session's id (if any). A fresh run needs
-    // nothing here: the agent bootstraps telemetry + header + datalog from its
-    // own session id. The TUI manages its own binding via
-    // `bind_telemetry_to_session`.
-    if let Some(ref s) = session_to_continue {
-        if let Ok(uuid) = uuid::Uuid::parse_str(s.id.as_str()) {
-            telemetry.set_session_id(uuid);
+    // Incremental refresh only when `.jeikcode/codegraph` already exists and
+    // is non-empty. Missing graphs are never auto-created (no walk of `~` / `/`).
+    jeikcode_capabilities::codeintel::prewarm_code_index(&working_dir);
+
+    // Headless mode: -p / --prompt-file triggers non-interactive execution.
+    let exit_code = if let Some(prompt) = effective_prompt {
+        let verbose = cli.verbose || force_verbose;
+        let capture = false;
+        let engine_runtime = native_headless_runtime
+            .take()
+            .expect("native headless runtime built above");
+        match run_native_headless(
+            true,
+            engine_runtime,
+            prompt,
+            cli.provider.as_deref(),
+            verbose,
+            capture,
+            working_dir.clone(),
+            cli.dangerously_skip_permissions,
+            is_admin,
+            false, // strict_unattended=false: preserve -p behaviour exactly
+        )
+        .await
+        {
+            Err(e) => Err(e),
+            Ok((ec, _captured)) => Ok::<i32, anyhow::Error>(ec),
         }
-    }
-    let scope_ctx = CurrentContext {
-        repo_origin: Some(repo),
-        mode: Some(session_mode),
-        ..CurrentContext::current()
+    } else {
+        // Fire-and-forget: spawn a setsid'd subprocess to stage the next
+        // release if one is out. Detached so a Ctrl+C in this parent doesn't
+        // also kill the download — that was the whole reason "exit and come
+        // back" wasn't picking up v_next on short sessions. Only armed when
+        // the user hasn't opted out via `auto_update = false` AND we're not
+        // running as `jeikcode.bak` (backup should stay pinned; see the
+        // `is_running_as_backup` guard up top).
+        // In distro-pm (HarmonyBrew) builds the package manager owns
+        // upgrades, so skip spawning the detached prep process entirely —
+        // `prepare_deferred_upgrade` would no-op anyway.
+        if config.auto_update
+            && !jeikcode_config::config::runtime_state::is_dead()
+            && !is_running_as_backup()
+            && !cli.dev
+            && !jeikcode_updater::is_package_managed()
+        {
+            // Fork channel: auto_update=true stages a newer build from the
+            // built-in fork release channel (local-dev branch) or the
+            // env/config override. No signer gate — the fork's releases are
+            // plain binaries with manifest sha256 verification.
+            spawn_detached_upgrade_prep();
+
+            let poll_interval_secs = config.auto_update_interval_mins.max(1) * 60;
+            tokio::spawn(async move {
+                let mut interval =
+                    tokio::time::interval(std::time::Duration::from_secs(poll_interval_secs));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    spawn_detached_upgrade_prep();
+                }
+            });
+        }
+
+        // Redirect fd 2 → $JEIKCODE_HOME/stderr.log before the TUI takes
+        // ownership of the terminal. NSPasteboard deprecation warnings
+        // (arboard clipboard polling, ~1.5 s interval) and any other
+        // rogue C-lib stderr writes would otherwise land at the raw-mode
+        // cursor position, painting into the input box.
+        //
+        // Only fires here — the TUI branch. Headless (-p/--prompt-file)
+        // leaves stderr pointing at the real terminal so the user sees
+        // actual errors in their shell/CI output.
+        redirect_stderr_to_log_file();
+
+        // The runtime task already runs the engine behind this handle; the TUI
+        // drives it. In-TUI /session and /resume spawn via
+        // runtime_spawn_override.
+        let (runtime, coding_cfg) = native_tui_runtime
+            .take()
+            .expect("native TUI runtime built above");
+        let tui_runtime = into_tui_native_runtime(runtime, coding_cfg);
+        // A running session owns its resolved provider/model. Shared config
+        // changes only define the default for sessions opened afterwards;
+        // they must not retarget an already-open runtime.
+        jeikcode_tuix::register_cli_path_installer(jeikcode_tuix::CliPathInstaller {
+            is_on_path: jeikcode::self_cli::is_cli_on_path,
+            install_to_path: jeikcode::self_cli::install_current_cli_to_path,
+        });
+        let provider_selection_mode = jeikcode_tuix::ProviderSelectionMode::Pinned;
+        tracing::info!(
+            target: "jeikcode::startup",
+            stage = "tui_enter",
+            total_ms = run_start.elapsed().as_millis() as u64,
+            "handing control to TUI"
+        );
+        match jeikcode_tuix::run(
+            config,
+            model_name,
+            provider_selection_mode,
+            jeikcode_config::ConfigStore::new(config_path.clone()),
+            tui_runtime,
+            runtime_spawn_override,
+            working_dir,
+            session_to_continue,
+            startup_notice,
+            cli.dangerously_skip_permissions,
+            is_admin,
+        )
+        .await
+        {
+            Ok(()) => Ok(0),
+            Err(e) => Err(e.into()),
+        }
     };
 
-    let result = CurrentContext::scope(scope_ctx, || async {
-        // Emit open_jeikcode once at agent-flow entry. Meta-commands
-        // (--version, --help, --update, login, logout, status, upgrade,
-        // rollback, telemetry) return via handle_command before reaching
-        // this point and must NOT emit open_jeikcode.
-        telemetry.track(Event::OpenJeikcode {
-            dangerously_skip_permissions: cli.dangerously_skip_permissions,
-        });
-
-        // Incremental refresh only when `.jeikcode/codegraph` already exists and
-        // is non-empty. Missing graphs are never auto-created (no walk of `~` / `/`).
-        jeikcode_capabilities::codeintel::prewarm_code_index(&working_dir);
-
-        // Headless mode: -p / --prompt-file triggers non-interactive execution.
-        let exit_code = if let Some(prompt) = effective_prompt {
-            let verbose = cli.verbose || force_verbose;
-            let capture = false;
-            // Don't `?`-propagate here: an error must still fall through to the
-            // telemetry.shutdown() below, otherwise this session's un-drained
-            // mpsc events are lost. Capture the Result and let it bubble up only
-            // *after* the flush. The run routes through the native runtime handle.
-            let notifications_cfg = config.notifications.clone();
-            let engine_runtime = native_headless_runtime
-                .take()
-                .expect("native headless runtime built above");
-            match run_native_headless(
-                notifications_cfg,
-                engine_runtime,
-                prompt,
-                cli.provider.as_deref(),
-                verbose,
-                capture,
-                working_dir.clone(),
-                cli.dangerously_skip_permissions,
-                is_admin,
-                false, // strict_unattended=false: preserve -p behaviour exactly
-            )
-            .await
-            {
-                Err(e) => Err(e),
-                Ok((ec, _captured)) => Ok::<i32, anyhow::Error>(ec),
-            }
-        } else {
-            // Fire-and-forget: spawn a setsid'd subprocess to stage the next
-            // release if one is out. Detached so a Ctrl+C in this parent doesn't
-            // also kill the download — that was the whole reason "exit and come
-            // back" wasn't picking up v_next on short sessions. Only armed when
-            // the user hasn't opted out via `auto_update = false` AND we're not
-            // running as `jeikcode.bak` (backup should stay pinned; see the
-            // `is_running_as_backup` guard up top).
-            // In distro-pm (HarmonyBrew) builds the package manager owns
-            // upgrades, so skip spawning the detached prep process entirely —
-            // `prepare_deferred_upgrade` would no-op anyway.
-            if config.auto_update
-                && !jeikcode_config::config::offline::is_offline_active()
-                && !jeikcode_config::config::runtime_state::is_dead()
-                && !is_running_as_backup()
-                && !cli.dev
-                && !jeikcode_updater::is_package_managed()
-            {
-                // Fork channel: auto_update=true stages a newer build from the
-                // built-in fork release channel (local-dev branch) or the
-                // env/config override. No signer gate — the fork's releases are
-                // plain binaries with manifest sha256 verification.
-                spawn_detached_upgrade_prep();
-
-                let poll_interval_secs = config.auto_update_interval_mins.max(1) * 60;
-                tokio::spawn(async move {
-                    let mut interval =
-                        tokio::time::interval(std::time::Duration::from_secs(poll_interval_secs));
-                    interval.tick().await;
-                    loop {
-                        interval.tick().await;
-                        spawn_detached_upgrade_prep();
-                    }
-                });
-            }
-
-            // Redirect fd 2 → $JEIKCODE_HOME/stderr.log before the TUI takes
-            // ownership of the terminal. NSPasteboard deprecation warnings
-            // (arboard clipboard polling, ~1.5 s interval) and any other
-            // rogue C-lib stderr writes would otherwise land at the raw-mode
-            // cursor position, painting into the input box.
-            //
-            // Only fires here — the TUI branch. Headless (-p/--prompt-file)
-            // leaves stderr pointing at the real terminal so the user sees
-            // actual errors in their shell/CI output.
-            redirect_stderr_to_log_file();
-
-            // The runtime task already runs the engine behind this handle; the TUI
-            // drives it. In-TUI /session and /resume spawn via
-            // runtime_spawn_override.
-            let (runtime, coding_cfg) = native_tui_runtime
-                .take()
-                .expect("native TUI runtime built above");
-            let tui_runtime = into_tui_native_runtime(runtime, coding_cfg);
-            // Same as the headless arm: don't `?` — a TUI run that ends in an
-            // error must still reach the shutdown/flush below. Ok(()) → exit 0;
-            // the error propagates only after telemetry is drained.
-            // A running session owns its resolved provider/model. Shared config
-            // changes only define the default for sessions opened afterwards;
-            // they must not retarget an already-open runtime.
-            jeikcode_tuix::register_cli_path_installer(jeikcode_tuix::CliPathInstaller {
-                is_on_path: jeikcode::self_cli::is_cli_on_path,
-                install_to_path: jeikcode::self_cli::install_current_cli_to_path,
-            });
-            let provider_selection_mode = jeikcode_tuix::ProviderSelectionMode::Pinned;
-            tracing::info!(
-                target: "jeikcode::startup",
-                stage = "tui_enter",
-                total_ms = run_start.elapsed().as_millis() as u64,
-                "handing control to TUI"
-            );
-            match jeikcode_tuix::run(
-                config,
-                model_name,
-                provider_selection_mode,
-                jeikcode_config::ConfigStore::new(config_path.clone()),
-                tui_runtime,
-                runtime_spawn_override,
-                working_dir,
-                session_to_continue,
-                startup_notice,
-                telemetry.clone(),
-                cli.dangerously_skip_permissions,
-                is_admin,
-            )
-            .await
-            {
-                Ok(()) => Ok(0),
-                Err(e) => Err(e.into()),
-            }
-        };
-
-        // Flush telemetry on EVERY exit path — Ok and Err alike. Both session
-        // arms above return their Result into `exit_code` instead of using `?`,
-        // so an errored TUI/headless run still drains the in-memory mpsc queue
-        // here before the error bubbles up to async_main's exit(1). Without this
-        // the tail of any session that ended in an error was silently dropped.
-        telemetry
-            .shutdown(std::time::Duration::from_millis(500))
-            .await;
-        exit_code
-    })
-    .await;
-
-    result
+    exit_code
 }
 
 fn spawn_deferred_tui_runtime(
@@ -3166,7 +2899,6 @@ pub(crate) fn runtime_config_from(
     config: &jeikcode_config::config::Config,
     working_dir: &std::path::Path,
     provider_override: Option<&str>,
-    telemetry: Option<std::sync::Arc<jeikcode_telemetry::Telemetry>>,
     dangerously_skip_permissions: bool,
     interactive: bool,
 ) -> jeikcode_coding::CodingRuntimeConfig {
@@ -3174,7 +2906,6 @@ pub(crate) fn runtime_config_from(
         config,
         working_dir,
         provider_override,
-        telemetry,
         dangerously_skip_permissions,
         interactive,
     );
@@ -3330,7 +3061,7 @@ pub(crate) fn headless_auto_approve(
 }
 
 pub(crate) async fn run_native_headless(
-    notifications_cfg: jeikcode_config::config::NotificationConfig,
+    notify_enabled: bool,
     runtime: jeikcode_coding::CodingRuntime,
     prompt: String,
     _provider_name: Option<&str>,
@@ -3584,17 +3315,18 @@ pub(crate) async fn run_native_headless(
                     println!();
                     io::stdout().flush()?;
                 }
-                jeikcode_capabilities::notify::notify_turn_finished(
-                    &notifications_cfg,
-                    jeikcode_capabilities::notify::TurnNotification {
-                        duration: started.elapsed(),
-                        turn_count: rounds,
-                        tool_call_count: tool_calls,
-                        total_tokens: Some(total_tokens),
-                        stop_reason: headless_completion_notify_reason(&completion),
-                        working_dir: Some(&working_dir),
-                    },
-                );
+                if notify_enabled {
+                    jeikcode_capabilities::notify::notify_turn_finished(
+                        jeikcode_capabilities::notify::TurnNotification {
+                            duration: started.elapsed(),
+                            turn_count: rounds,
+                            tool_call_count: tool_calls,
+                            total_tokens: Some(total_tokens),
+                            stop_reason: headless_completion_notify_reason(&completion),
+                            working_dir: Some(&working_dir),
+                        },
+                    );
+                }
                 if verbose {
                     eprintln!(
                         "[done] {:.1}s tokens={} turns={} tool_calls={}{}",
@@ -3809,7 +3541,7 @@ fn ensure_gitignore_codegraph_entry(root: &Path) {
 }
 
 /// Handle subcommands (status, upgrade, mcp, …)
-async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -> Result<()> {
+async fn handle_command(cmd: Commands) -> Result<()> {
     // Subcommands never enter TUI, so tell the panic hook to skip terminal
     // cleanup — otherwise `disable_raw_mode` panics on Windows with
     // "initial console mode not set" because raw mode was never enabled.
@@ -3922,9 +3654,6 @@ async fn handle_command(cmd: Commands, _telemetry: &std::sync::Arc<Telemetry>) -
         }
         Commands::SyncConfig { .. } => {
             unreachable!("SyncConfig is handled inline in run() before handle_command")
-        }
-        Commands::Telemetry { .. } => {
-            unreachable!("Telemetry is handled inline in run() before handle_command")
         }
         Commands::Daemon { .. } => {
             unreachable!("Daemon is handled inline in run() before handle_command")
@@ -5190,8 +4919,7 @@ fn run_rollback_cli() -> Result<()> {
     Ok(())
 }
 
-/// Guard so the two-link panic-hook chain (pre-telemetry hook + telemetry-aware
-/// hook that chains to it) writes the crash log exactly once.
+/// Guard so the panic hook writes the crash log at most once.
 static CRASH_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Synchronously append a panic's location + message + backtrace to
@@ -5199,11 +4927,8 @@ static CRASH_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// durable **before** the hook returns and the runtime calls `abort()`
 /// (`panic = "abort"` in the release profile).
 ///
-/// Why this exists: with `abort`, neither of the existing report paths
-/// survives a crash — stderr is lost when the terminal window closes (Windows
-/// resize crash), and `Telemetry::track` is async (mpsc → background tokio
-/// writer), so abort kills the writer mid-segment and the `.partial` queue file
-/// is discarded. A blocking, fsync'd file write is the only sink that survives.
+/// Why this exists: with `abort`, stderr is lost when the terminal window closes
+/// (Windows resize crash); a blocking, fsync'd file write is the sink that survives.
 /// Best-effort: every step swallows errors so the hook never re-panics.
 fn write_crash_log(info: &std::panic::PanicHookInfo<'_>) {
     use std::io::Write;
@@ -5255,57 +4980,6 @@ fn write_crash_log(info: &std::panic::PanicHookInfo<'_>) {
     let _ = writeln!(f, "backtrace:\n{bt}");
     let _ = f.flush();
     let _ = f.sync_all();
-}
-
-/// Install the telemetry-aware panic hook. Replaces the minimal pre-init hook
-/// set in `main()` so panics are both reported cleanly to the terminal AND
-/// sent as a `Panic` telemetry event before the process exits.
-fn install_panic_hook(telemetry: std::sync::Arc<jeikcode_telemetry::Telemetry>) {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        // Durable crash log FIRST — before restore_terminal / async telemetry /
-        // abort, any of which can lose the panic on Windows (see write_crash_log).
-        write_crash_log(info);
-        restore_terminal_if_tui();
-        let home = jeikcode_config::util::real_home_dir();
-        let cwd = std::env::current_dir().ok();
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
-            .unwrap_or_else(|| "unknown".into());
-        let msg = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let scrubbed_loc =
-            jeikcode_telemetry::scrub::scrub_path(&loc, home.as_deref(), cwd.as_deref());
-        let scrubbed_msg = jeikcode_telemetry::scrub::truncate_head(
-            &jeikcode_telemetry::scrub::scrub_path(&msg, home.as_deref(), cwd.as_deref()),
-            jeikcode_telemetry::scrub::HEAD_MAX,
-        );
-        let frames =
-            jeikcode_telemetry::scrub::backtrace_top_k(&bt, 5, home.as_deref(), cwd.as_deref());
-        telemetry.track(jeikcode_telemetry::Event::Panic {
-            location: scrubbed_loc,
-            message_head: scrubbed_msg,
-            thread: std::thread::current().name().unwrap_or("unknown").into(),
-            backtrace_top_5: frames,
-            error_kind: Some("panic".to_string()),
-            error_data: Some(
-                serde_json::json!({
-                    "session_duration_secs": telemetry.uptime().as_secs() as u32,
-                    "turns_completed": null,
-                    "last_tool_name": null,
-                    "last_event": null,
-                })
-                .to_string(),
-            ),
-        });
-        default_hook(info);
-    }));
 }
 
 #[cfg(test)]
@@ -5525,7 +5199,7 @@ mod tests {
             |args: &[&str]| is_completion_invocation(args.iter().map(std::ffi::OsString::from));
 
         assert!(invocation(&["completion", "zsh"]));
-        assert!(invocation(&["--no-telemetry", "completion", "fish"]));
+        assert!(invocation(&["--verbose", "completion", "fish"]));
         assert!(invocation(&[
             "--config",
             "/tmp/config.toml",
@@ -5638,7 +5312,7 @@ mod tests {
         let wd = PathBuf::from("/tmp/x");
 
         // No override → the config default (gateway), no reasoning_history set.
-        let def = runtime_config_from(&config, &wd, None, None, false, false);
+        let def = runtime_config_from(&config, &wd, None, false, false);
         assert_eq!(def.base_url, "");
         assert_eq!(def.model, "gw-model");
         assert_eq!(def.provider_name, "gateway");
@@ -5646,7 +5320,7 @@ mod tests {
 
         // `--provider direct` → that provider's endpoint/model/key + its per-provider
         // reasoning_history override, NOT the default.
-        let ov = runtime_config_from(&config, &wd, Some("direct"), None, false, false);
+        let ov = runtime_config_from(&config, &wd, Some("direct"), false, false);
         assert_eq!(ov.base_url, "https://api.deepseek.com");
         assert_eq!(ov.model, "direct-model");
         assert_eq!(ov.provider_name, "direct");
@@ -5672,14 +5346,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        let runtime_cfg = runtime_config_from(
-            &config,
-            std::path::Path::new("/tmp"),
-            None,
-            None,
-            false,
-            true,
-        );
+        let runtime_cfg =
+            runtime_config_from(&config, std::path::Path::new("/tmp"), None, false, true);
 
         assert!(config.providers.is_empty(), "legacy table stays empty");
         assert_eq!(
@@ -5689,7 +5357,6 @@ mod tests {
         let empty_runtime_cfg = runtime_config_from(
             &jeikcode_config::config::Config::default(),
             std::path::Path::new("/tmp"),
-            None,
             None,
             false,
             true,
@@ -5728,14 +5395,8 @@ mod tests {
             "#,
         )
         .unwrap();
-        let runtime_cfg = runtime_config_from(
-            &config,
-            std::path::Path::new("/tmp"),
-            None,
-            None,
-            false,
-            true,
-        );
+        let runtime_cfg =
+            runtime_config_from(&config, std::path::Path::new("/tmp"), None, false, true);
 
         assert_eq!(runtime_cfg.model, "fallback-model");
         assert_eq!(
@@ -5765,7 +5426,7 @@ mod tests {
         let wd = PathBuf::from("/tmp/x");
 
         // Default (headless / ACP / daemon behavior): checkpoint stays off.
-        let mut cfg = runtime_config_from(&config, &wd, None, None, false, true);
+        let mut cfg = runtime_config_from(&config, &wd, None, false, true);
         assert!(!cfg.round_cap_checkpoint, "defaults off");
         assert!(
             !cfg.agent_config().round_cap_checkpoint,

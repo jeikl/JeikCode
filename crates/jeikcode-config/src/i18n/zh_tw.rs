@@ -22,7 +22,6 @@ pub(super) fn zh_tw(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "檢視 MCP 伺服器狀態".into(),
         Msg::WelcomeTipPlan => "檢視或切換 Plan 模式".into(),
         Msg::WelcomeTipSession => "開始全新工作階段".into(),
-        Msg::WelcomeTipLoop => "設定定時或循環任務".into(),
         Msg::WelcomeTipGoal => "設定目標驅動模式".into(),
         Msg::WelcomeTipInit => "初始化專案配置".into(),
         Msg::WelcomeTipLanguage => "切換顯示語言".into(),

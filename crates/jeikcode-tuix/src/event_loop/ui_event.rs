@@ -149,13 +149,6 @@ pub enum UiEvent {
         condition: String,
         last_reason: Option<String>,
     },
-    LoopUpdate {
-        active: bool,
-        round: u32,
-        elapsed_secs: u64,
-        label: String,
-        last_reason: Option<String>,
-    },
     WorkingDirChanged(PathBuf),
     ProjectSwitched(PathBuf),
     RemoteSlashCommand(String),

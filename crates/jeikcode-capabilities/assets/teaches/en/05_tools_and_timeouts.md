@@ -9,7 +9,6 @@ Configuration file path: `~/.jeikcode/config.toml`.
 ```toml
 [tools.bash]
 max_timeout_secs = 3600         # Hard ceiling for child processes (seconds, default 3600 = 60 mins)
-default_timeout_secs = 120      # Default timeout when user omits timeout in !cmd (seconds)
 ```
 
 ---
@@ -50,21 +49,10 @@ no_fold_tools = [               # Allowlist: returned raw and never folded
 
 ---
 
-## 4. Task Checklist Policy (`[tools.todo]`)
-
-```toml
-[tools.todo]
-enabled = true                  # Enable task checklist mechanism (overridable via JEIKCODE_TODO env)
-eager = "auto"                  # Proactivity: "auto" (intent-based) | "preferred" (frequent prompts) | "always" (forced creation on turn 1)
-```
-
----
-
-## 5. Session Turn Caps & Streaming Timeouts (`[coding]`)
+## 4. Streaming Timeouts & Auto-Compaction (`[coding]`)
 
 ```toml
 [coding]
-max_rounds = 0                  # Maximum model interaction rounds per session (0 = unlimited by default; >0 triggers soft-landing summary)
 connect_timeout_secs = 10       # TCP/TLS connection timeout
 open_timeout_secs = 180         # HTTP response header (TTFB) timeout; does not truncate streaming body
 ttft_secs = 180                 # Time to first thinking/content/tool token (alias first_token_timeout_secs)
@@ -78,17 +66,16 @@ Environment variable overrides: `JEIKCODE_CONNECT_TIMEOUT_SECS`, `JEIKCODE_OPEN_
 
 ---
 
-## 6. Subagent Concurrency (`[subagent]`)
+## 5. Subagent Round Cap (`[subagent]`)
 
 ```toml
 [subagent]
-max_concurrent = 0              # Maximum concurrent subagents (0 = unlimited, the default; >0 caps it)
 max_rounds = 300                # Maximum interaction rounds per subagent (default 300; 0 = unlimited)
 ```
 
 ---
 
-## 7. Network Proxy (`[network.proxy]`)
+## 6. Network Proxy (`[network.proxy]`)
 
 ```toml
 [network.proxy]
@@ -99,7 +86,7 @@ mode = "follow_system"          # Proxy mode: "follow_system" (default) | "defau
 
 ---
 
-## 8. Interruption Preservation & UI Configuration
+## 7. Interruption Preservation & UI Configuration
 
 ```toml
 keep_interrupted_context = true # Preserve generated context upon Ctrl+C interruption for seamless continuation (always on for WebUI/HTTP turns)

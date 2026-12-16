@@ -9,10 +9,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use jeikcode_telemetry::{Event, Telemetry};
-
-use jeikcode_config::config::Config;
-
 /// Sanitize a user-supplied base URL: add `http://` if no scheme is present,
 /// and strip trailing `/` so path concatenation never produces `//`.
 fn sanitize_base_url(raw: &str) -> String {
@@ -139,13 +135,6 @@ fn blocking_client_with_tls12(force_tls12: bool) -> Result<reqwest::blocking::Cl
         .user_agent(crate::JEIKCODE_USER_AGENT)
         .build()
         .context("failed to build OAuth HTTP client")
-}
-
-fn pending_invite_for_login() -> (Option<String>, Option<uuid::Uuid>) {
-    match jeikcode_telemetry::pending_invite::load(&Config::config_dir()) {
-        Some(invite) => (Some(invite.invite_code), Some(invite.install_uuid)),
-        None => (None, None),
-    }
 }
 
 /// Stored authentication data
@@ -444,13 +433,12 @@ impl LoginSession {
         .map_err(|_| anyhow::anyhow!("poll_once thread panicked"))?
     }
 
-    /// Final step: `/auth/token` exchange + `LoginSuccess` telemetry.
+    /// Final step: `/auth/token` exchange.
     /// Consumes the session — only call after `poll_once` returned
     /// `Authorized`.
-    pub fn finish(mut self, tel: Option<&Arc<Telemetry>>) -> Result<AuthInfo> {
+    pub fn finish(mut self) -> Result<AuthInfo> {
         let client = self.client.take();
         let state = self.state.clone();
-        let tel = tel.cloned();
         std::thread::spawn(move || {
             let client = match client {
                 Some(c) => c,
@@ -492,27 +480,6 @@ impl LoginSession {
                     avatar_url: token_resp.user.avatar_url,
                 },
             };
-
-            if let Some(t) = tel.as_ref() {
-                // Push account_id onto the telemetry handle BEFORE emitting
-                // login_success so the event itself — and every subsequent event in
-                // this process — carries the id. The handle-level setter outlives
-                // any task-local scope, so events emitted outside the main scope
-                // (e.g. before scope is entered, or from spawned tasks) inherit it.
-                t.set_account_id(Some(auth_info.user.id.to_string()));
-                let (invite_code, install_uuid) = pending_invite_for_login();
-                let event = Event::LoginSuccess {
-                    invite_code,
-                    install_uuid,
-                };
-                if let Err(e) = t.track_durable_sync(event.clone()) {
-                    tracing::warn!(
-                        ?e,
-                        "login_success durable enqueue failed; falling back to async telemetry"
-                    );
-                    t.track(event);
-                }
-            }
 
             Ok(auth_info)
         })
@@ -613,9 +580,7 @@ fn strip_force_login(url: &str) -> String {
 /// `LoginSession::poll_once()` so the input box stays visible and ESC
 /// is captured through `input_rx` (no termios manipulation needed).
 ///
-/// `tel` is optional so non-CLI callers (tests, coding_plan setup) can
-/// pass `None` when they don't hold a telemetry handle.
-pub fn login(tel: Option<&Arc<Telemetry>>) -> Result<AuthInfo> {
+pub fn login() -> Result<AuthInfo> {
     let session = start_login()?;
 
     // Always print the URL — `xdg-open` on Linux/WSL silently fails
@@ -646,7 +611,7 @@ pub fn login(tel: Option<&Arc<Telemetry>>) -> Result<AuthInfo> {
         }
     }
 
-    session.finish(tel)
+    session.finish()
 }
 
 /// Extract state from a pasted callback URL (kept for potential future fallback use)

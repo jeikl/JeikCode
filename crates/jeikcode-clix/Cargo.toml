@@ -16,9 +16,6 @@ jeikcode-coding = { path = "../jeikcode-coding" }
 jeikcode-capabilities = { path = "../jeikcode-capabilities", features = ["provider", "tools", "session", "memory", "mcp"] }
 jeikcode-kernel = { path = "../jeikcode-kernel" }
 jeikcode-config = { path = "../jeikcode-config" }
-# Standalone telemetry sink (clix is core-decoupled, so it resolves + inits its own,
-# mirroring jeikcode-cli) — feeds LlmChat/ToolCall events for both subcommands.
-jeikcode-telemetry = { path = "../jeikcode-telemetry" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "signal", "time"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
@@ -28,7 +25,5 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
-# Capturable in-memory telemetry sink + a canned provider stream for the metering test.
-jeikcode-telemetry = { path = "../jeikcode-telemetry", features = ["test-util"] }
 futures = "0.3"
 async-trait = "0.1"

@@ -18,23 +18,6 @@
 /// snapshot, not embedded in the prompt. The rest is
 /// the language-agnostic coding discipline (workflow / tool-parallelism / doing-tasks /
 /// verification / output).
-/// The single source of truth for the todo switch across every production
-/// `coding_persona` call site (assemble, parts, model-swap reconcile) AND the
-/// `todowrite` tool/hook gate: `JEIKCODE_TODO` env (0/false/off) overrides the
-/// default-on config. Keeping ALL call sites on this one helper guarantees the
-/// system-prompt guidance and the mounted tool never disagree.
-#[cfg(test)]
-pub(crate) fn todo_switch_enabled() -> bool {
-    todo_switch_enabled_for(true)
-}
-
-pub(crate) fn todo_switch_enabled_for(configured: bool) -> bool {
-    jeikcode_config::config::todo_enabled_from_env(
-        std::env::var("JEIKCODE_TODO").ok().as_deref(),
-        configured,
-    )
-}
-
 /// Resolve the `request_user_input` tool-mount switch
 /// (`JEIKCODE_REQUEST_USER_INPUT` env, default ON — opt-out via `=0`/`false`/`off`).
 /// Delegates to `jeikcode_config::config::request_user_input_enabled_from_env` so the
@@ -49,26 +32,6 @@ pub(crate) fn request_user_input_switch_enabled() -> bool {
     jeikcode_config::config::request_user_input_enabled_from_env(
         std::env::var("JEIKCODE_REQUEST_USER_INPUT").ok().as_deref(),
     )
-}
-
-/// Injected only when `is_offline_active()`. States the ONE certain fact (no public
-/// internet) and defers dependency availability to configured internal mirrors — it does
-/// NOT ban package managers. `offline_note()` (from config) is appended at the call site.
-pub const OFFLINE_ENVIRONMENT: &str = "\n\n## OFFLINE ENVIRONMENT:\n\
-No public internet access. External CDNs and public registries (npm/PyPI/Maven Central \
-official sources, etc.) are unreachable. Use ONLY dependencies obtainable via the \
-configured internal mirrors/registries, or assets already vendored in the repo; do NOT \
-reference external CDNs in generated pages. When unsure whether a package or mirror is \
-reachable, prefer the configured internal mirror, or ask first.";
-
-/// The OFFLINE ENVIRONMENT block with the env-level `offline_note` appended (if set).
-pub fn offline_environment_block() -> String {
-    let mut s = OFFLINE_ENVIRONMENT.to_string();
-    if let Some(note) = jeikcode_config::config::offline::offline_note() {
-        s.push_str("\nThis environment provides: ");
-        s.push_str(&note);
-    }
-    s
 }
 
 pub fn commit_language_guidance(language: Option<jeikcode_config::locale::Locale>) -> &'static str {
@@ -457,10 +420,8 @@ pub(crate) fn coding_persona_blocks_with_context(
 ) -> (String, String, String, String) {
     crate::custom_prompts::seed_default_prompts();
     let block_1 = crate::custom_prompts::render_builtin_environment(working_dir);
-    let offline =
-        jeikcode_config::config::offline::is_offline_active().then(offline_environment_block);
     let (block_2, block_3, block_4) =
-        crate::custom_prompts::render_builtin_editable_system_triple(offline.as_deref());
+        crate::custom_prompts::render_builtin_editable_system_triple();
     (block_1, block_2, block_3, block_4)
 }
 
@@ -475,9 +436,7 @@ pub(crate) fn coding_persona_ordered_system_blocks(
     working_dir: Option<&std::path::Path>,
 ) -> Vec<String> {
     crate::custom_prompts::seed_default_prompts();
-    let offline =
-        jeikcode_config::config::offline::is_offline_active().then(offline_environment_block);
-    crate::custom_prompts::assemble_system_prompt_blocks(working_dir, offline.as_deref())
+    crate::custom_prompts::assemble_system_prompt_blocks(working_dir)
 }
 
 #[cfg(test)]
@@ -830,59 +789,6 @@ mod tests {
                 "{model} must not carry the extra execution block: {p}"
             );
         }
-    }
-
-    #[test]
-    #[serial_test::serial(offline_verdict)]
-    fn offline_block_present_when_offline() {
-        use jeikcode_config::config::offline::{
-            reset_offline_verdict_for_test, seed_offline_verdict, OfflineMode,
-        };
-        reset_offline_verdict_for_test();
-        seed_offline_verdict(OfflineMode::On, None);
-        let p = coding_persona("deepseek-v4-flash", true, false);
-        assert!(
-            p.contains("## OFFLINE ENVIRONMENT:"),
-            "offline block must appear when offline: {p}"
-        );
-        reset_offline_verdict_for_test();
-    }
-
-    #[test]
-    #[serial_test::serial(offline_verdict)]
-    fn offline_block_absent_when_online() {
-        use jeikcode_config::config::offline::{
-            reset_offline_verdict_for_test, seed_offline_verdict, OfflineMode,
-        };
-        reset_offline_verdict_for_test();
-        seed_offline_verdict(OfflineMode::Off, None);
-        let p = coding_persona("deepseek-v4-flash", true, false);
-        assert!(
-            !p.contains("## OFFLINE ENVIRONMENT:"),
-            "offline block must NOT appear when online: {p}"
-        );
-        reset_offline_verdict_for_test();
-    }
-
-    #[test]
-    #[serial_test::serial(offline_verdict)]
-    fn offline_note_appended_to_block() {
-        use jeikcode_config::config::offline::{
-            reset_offline_verdict_for_test, seed_offline_verdict, set_offline_note, OfflineMode,
-        };
-        reset_offline_verdict_for_test();
-        seed_offline_verdict(OfflineMode::On, None);
-        set_offline_note(Some("npm via nexus.internal".to_string()));
-        let p = coding_persona("deepseek-v4-flash", true, false);
-        assert!(
-            p.contains("## OFFLINE ENVIRONMENT:"),
-            "offline block header must appear: {p}"
-        );
-        assert!(
-            p.contains("npm via nexus.internal"),
-            "offline note must be appended: {p}"
-        );
-        reset_offline_verdict_for_test();
     }
 
     // request_user_input_switch_enabled() is now default ON: unset → true, =0/false/off → false.

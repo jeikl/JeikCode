@@ -524,7 +524,6 @@ mod tests {
         let res = tool.execute(r#"{"topic":"tools"}"#, &ctx).await;
         assert!(!res.is_error);
         assert!(res.content.contains("max_timeout_secs"));
-        assert!(res.content.contains("default_timeout_secs"));
         assert!(res.content.contains("skill_cmd_secs"));
         assert!(res.content.contains("tool_output"));
     }
@@ -719,6 +718,8 @@ mod tests {
                 "allow_private",
                 "allow_link_local",
                 "allow_cgnat",
+                "allow_whitelist",
+                "whitelist",
             ] {
                 assert!(
                     !doc.contains(forbidden),

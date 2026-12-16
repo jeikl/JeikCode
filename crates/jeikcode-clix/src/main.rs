@@ -12,7 +12,6 @@
 //! (some gateways need none).
 
 mod code;
-mod tel;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -78,9 +77,6 @@ struct ReviewArgs {
     /// Config file path (default: ~/.jeikcode/config.toml).
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Disable anonymous usage telemetry for this invocation.
-    #[arg(long = "no-telemetry")]
-    no_telemetry: bool,
     /// FULLY override the reviewer system prompt with this text (replaces the built-in
     /// persona entirely — you must then tell the model about its tools + report_finding).
     #[arg(long)]
@@ -373,14 +369,7 @@ async fn review(args: ReviewArgs) -> Result<()> {
     };
     let model_label = cfg.model.clone();
 
-    // Telemetry: the standalone reviewer runs its own kernel loop with NO turn-level
-    // TelemetryHook, so we wrap its provider with a metering decorator — otherwise its LLM
-    // rounds (the review's whole token spend) are invisible. A disabled sink no-ops; flushed
-    // to disk after the run.
-    let telemetry = tel::build_sink(args.config.as_deref(), args.no_telemetry);
-    tel::maybe_show_notice(telemetry.is_enabled());
-    let provider = tel::build_review_provider(&cfg).map_err(|e| anyhow::anyhow!(e))?;
-    let provider = tel::meter_provider(provider, &telemetry, &cfg.base_url, &cfg.model);
+    let provider = build_review_provider(&cfg).map_err(|e| anyhow::anyhow!(e))?;
 
     // ONE wall-clock cancel token + ONE timer shared by the first review pass AND the
     // coverage re-review pass. `--max-duration` is documented as the cap on the WHOLE
@@ -498,9 +487,6 @@ async fn review(args: ReviewArgs) -> Result<()> {
         );
     }
 
-    // Drain telemetry to disk AFTER all LLM work (first pass + any coverage re-review).
-    telemetry.shutdown(tel::FLUSH_TIMEOUT).await;
-
     sort_findings(&mut findings);
 
     if args.json {
@@ -535,6 +521,21 @@ async fn review(args: ReviewArgs) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Build the OpenAI-compatible provider for the standalone `review` agent.
+fn build_review_provider(
+    cfg: &ReviewAgentConfig,
+) -> std::result::Result<std::sync::Arc<dyn jeikcode_kernel::provider::LlmProvider>, String> {
+    use jeikcode_capabilities::provider::{OpenAiCompatConfig, OpenAiCompatProvider};
+    let mut pc = OpenAiCompatConfig::new(&cfg.api_key, &cfg.base_url, &cfg.model);
+    pc.context_window = cfg.context_window;
+    pc.idle_timeout = cfg.stream_timeout;
+    OpenAiCompatProvider::new(pc)
+        .map(|p| {
+            std::sync::Arc::new(p) as std::sync::Arc<dyn jeikcode_kernel::provider::LlmProvider>
+        })
+        .map_err(|e| e.message)
 }
 
 /// Whether a review was CUT SHORT rather than finishing on the model's own terms: a

@@ -1187,12 +1187,6 @@ pub struct UiState {
     /// Current phase of the goal loop — Pursuing / PausedAtCap / Satisfied.
     /// Ended is not stored: the goal row is hidden by clearing `goal_condition`.
     pub goal_phase: jeikcode_coding::GoalPhase,
-    /// Active loop label (prompt text), if a `/loop` is running.
-    pub loop_label: Option<String>,
-    /// Current round number of the running loop.
-    pub loop_round: u32,
-    /// When the loop was started, for elapsed-time display.
-    pub loop_started_at: Option<std::time::Instant>,
     /// Per-turn stats buffered from the most recent `TurnComplete`. The
     /// separator line is NOT rendered immediately so that — if the next
     /// event happens to be `GoalUpdate(active=false)` (the goal just
@@ -1229,9 +1223,6 @@ pub struct PendingSeparator {
     /// Whether the turn ran inside an active `/goal` (decides `↻` vs `✓`
     /// when flushed without a goal-end event).
     pub was_goal_round: bool,
-    /// Whether the turn ran inside an active `/loop` (decides `⚡ loop round N`
-    /// vs the normal summary when flushed mid-loop).
-    pub was_loop_round: bool,
     /// Whether the turn ended abnormally (error, cancellation, or a safety
     /// limit). Lets the deferred flush render the ✗ "stopped" summary instead
     /// of a celebratory ✓ for an incomplete turn.
@@ -1386,9 +1377,6 @@ impl UiState {
             goal_round: 0,
             goal_started_at: None,
             goal_phase: jeikcode_coding::GoalPhase::Pursuing,
-            loop_label: None,
-            loop_round: 0,
-            loop_started_at: None,
             pending_separator: None,
             pending_steers: std::collections::VecDeque::new(),
             build_badge_visible: false,

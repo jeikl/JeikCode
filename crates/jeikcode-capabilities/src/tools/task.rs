@@ -206,69 +206,6 @@ impl ToolMiddleware for DenySensitivePaths {
     }
 }
 
-/// Hard-denies any child tool call attempting external network egress when offline/air-gap
-/// mode is active. Mounted on every subagent child (both explore and worker).
-pub struct DenyOfflineNetwork;
-
-pub(crate) fn is_network_egress_tool(name: &str) -> bool {
-    let clean = name.trim().to_ascii_lowercase();
-    let is_network = |s: &str| {
-        matches!(
-            s,
-            "web_search"
-                | "web_fetch"
-                | "web_scrape"
-                | "search_web"
-                | "fetch"
-                | "read_url"
-                | "read_url_content"
-                | "execute_url"
-                | "browser"
-                | "browse"
-        ) || s.starts_with("web_")
-            || s.contains("web_search")
-            || s.contains("web_fetch")
-            || s.contains("web_scrape")
-            || s.contains("search_web")
-            || s.ends_with("_web_search")
-    };
-
-    if is_network(&clean) {
-        return true;
-    }
-    // Check leaf name if prefixed by MCP server namespace (e.g., server/tool or server__tool)
-    if let Some((_, leaf)) = clean.rsplit_once('/').or_else(|| clean.rsplit_once("__")) {
-        if is_network(leaf) {
-            return true;
-        }
-    }
-    false
-}
-
-#[async_trait]
-impl ToolMiddleware for DenyOfflineNetwork {
-    async fn before(
-        &self,
-        call: &mut ToolCall,
-        _tool: &Arc<dyn Tool>,
-        _rt: &RequestCtx,
-    ) -> BeforeOutcome {
-        if jeikcode_config::config::offline::is_offline_active()
-            && is_network_egress_tool(&call.name)
-        {
-            // Offline network is a capability boundary, not a hard policy
-            // violation. `Deny` blocks this call without terminating the
-            // subagent turn or cancelling safe siblings already planned in the
-            // same batch; the worker can continue with local tools.
-            return BeforeOutcome::deny(format!(
-                "network egress tool `{}` is disabled for subagents: offline / air-gap mode is active",
-                call.name
-            ));
-        }
-        BeforeOutcome::Proceed
-    }
-}
-
 /// The literal directory prefix of a glob: the leading path segments before the first
 /// segment that contains a glob metacharacter. `src/auth/**` → `src/auth`; `**` → ``;
 /// `Cargo.toml` → `Cargo.toml`. Used to test a `search_replace` DIR root against a scope
@@ -459,7 +396,7 @@ impl ToolMiddleware for WorkerScopeGate {
 }
 
 /// The middleware stack for a subagent child: sensitive-path guard for everyone,
-/// air-gap offline network shielding, plus a `WorkerScopeGate` confining a `worker`'s writes to its `scope`.
+/// plus a `WorkerScopeGate` confining a `worker`'s writes to its `scope`.
 /// `explore` children mount only read tools, so the latter gate is unnecessary.
 fn child_middlewares(
     is_worker: bool,
@@ -467,8 +404,7 @@ fn child_middlewares(
     working_dir: &Path,
     inherited_worker_middlewares: &[Arc<dyn ToolMiddleware>],
 ) -> Vec<Arc<dyn ToolMiddleware>> {
-    let mut mw: Vec<Arc<dyn ToolMiddleware>> =
-        vec![Arc::new(DenySensitivePaths), Arc::new(DenyOfflineNetwork)];
+    let mut mw: Vec<Arc<dyn ToolMiddleware>> = vec![Arc::new(DenySensitivePaths)];
     if is_worker {
         mw.extend(inherited_worker_middlewares.iter().cloned());
     }
@@ -548,10 +484,6 @@ pub struct TaskTool {
     make_capable_provider: Box<dyn Fn() -> Arc<dyn LlmProvider> + Send + Sync>,
     make_explore_tools: Box<dyn Fn() -> MountedTools + Send + Sync>,
     make_worker_tools: Box<dyn Fn() -> MountedTools + Send + Sync>,
-    /// `Some(n)` bounds how many children run at once across all `task` calls in this
-    /// session; `None` = no per-session cap (the global safety pool still applies).
-    max_concurrent: Option<usize>,
-    session_sem: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     max_rounds: Option<u32>,
     tool_loop_policy: Option<ToolLoopPolicy>,
     inherited_worker_middlewares: Vec<Arc<dyn ToolMiddleware>>,
@@ -572,26 +504,12 @@ impl TaskTool {
             make_capable_provider: Box::new(make_capable_provider),
             make_explore_tools: Box::new(make_explore_tools),
             make_worker_tools: Box::new(make_worker_tools),
-            max_concurrent: None,
-            session_sem: Mutex::new(None),
             max_rounds: Some(super::DEFAULT_CHILD_MAX_ROUNDS),
             tool_loop_policy: Some(ToolLoopPolicy::default()),
             inherited_worker_middlewares: Vec::new(),
             #[cfg(feature = "session")]
             parent_session: None,
         }
-    }
-
-    /// Resolve the persistent per-session semaphore (lazy-initialized once).
-    fn resolve_session_semaphore(&self) -> Option<Arc<tokio::sync::Semaphore>> {
-        let mut guard = self.session_sem.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sem) = guard.as_ref() {
-            return Some(Arc::clone(sem));
-        }
-        let cap = self.max_concurrent?;
-        let sem = Arc::new(tokio::sync::Semaphore::new(cap));
-        *guard = Some(Arc::clone(&sem));
-        Some(sem)
     }
 
     /// 绑定延迟初始化的父会话槽位，供宿主在会话准备完成后填充 `SessionManager` 与父会话 ID。
@@ -614,16 +532,6 @@ impl TaskTool {
         let slot = Arc::new(std::sync::OnceLock::new());
         let _ = slot.set((mgr, parent_session_id.into()));
         self.parent_session = Some(slot);
-        self
-    }
-
-    /// Bound how many children run at once. `0` disables the per-session cap; the global
-    /// safety pool still applies.
-    pub fn with_max_concurrent(mut self, n: usize) -> Self {
-        self.max_concurrent = (n != 0).then_some(n);
-        *self.session_sem.lock().unwrap_or_else(|e| e.into_inner()) = self
-            .max_concurrent
-            .map(|c| Arc::new(tokio::sync::Semaphore::new(c)));
         self
     }
 
@@ -758,28 +666,19 @@ impl Tool for TaskTool {
             };
         }
 
-        let offline_active = jeikcode_config::config::offline::is_offline_active();
         #[cfg(feature = "session")]
         let parent_session_info = self
             .parent_session
             .as_ref()
             .and_then(|slot| slot.get().cloned());
-        let sem = self.resolve_session_semaphore();
         let max_rounds = self.max_rounds;
         let tool_loop_policy = self.tool_loop_policy;
         let inherited_worker_middlewares = self.inherited_worker_middlewares.clone();
         let mut set = tokio::task::JoinSet::new();
         // Live progress: the whole batch would otherwise be a black box until every subtask
         // finishes. Emit a header + per-subtask start/done so the driver renders them live.
-        if offline_active {
-            ctx.progress.emit(format!(
-                "dispatching {} subtask(s) [air-gap offline mode]…",
-                parsed.tasks.len()
-            ));
-        } else {
-            ctx.progress
-                .emit(format!("dispatching {} subtask(s)…", parsed.tasks.len()));
-        }
+        ctx.progress
+            .emit(format!("dispatching {} subtask(s)…", parsed.tasks.len()));
         #[cfg(feature = "session")]
         let parent_call_id = ctx.progress.call_id().map(str::to_string);
 
@@ -820,7 +719,6 @@ impl Tool for TaskTool {
             // `resolved_description` borrows `self`, but `t.prompt` is moved on the next line.
             let desc = t.resolved_description(idx);
             let prompt = t.prompt;
-            let sem = sem.clone();
             let progress = ctx.progress.clone();
             let inherited_worker_middlewares = inherited_worker_middlewares.clone();
             #[cfg(feature = "session")]
@@ -884,16 +782,6 @@ impl Tool for TaskTool {
             ));
 
             set.spawn(async move {
-                // Two-tier fair concurrency: per-session semaphore first, then global pool semaphore.
-                let _session_permit = match &sem {
-                    Some(sem) => Some(
-                        sem.clone()
-                            .acquire_owned()
-                            .await
-                            .expect("semaphore not closed"),
-                    ),
-                    None => None,
-                };
                 let _global_permit = GLOBAL_SUBAGENT_SEMAPHORE
                     .clone()
                     .acquire_owned()
@@ -2052,18 +1940,6 @@ mod tests {
     }
 
     #[test]
-    fn child_concurrency_zero_is_unbounded_and_positive_is_capped() {
-        let unbounded = dummy().with_max_concurrent(0);
-        assert_eq!(unbounded.max_concurrent, None);
-        assert!(unbounded.resolve_session_semaphore().is_none());
-
-        let capped = dummy().with_max_concurrent(2);
-        assert_eq!(capped.max_concurrent, Some(2));
-        let sem = capped.resolve_session_semaphore().unwrap();
-        assert_eq!(sem.available_permits(), 2);
-    }
-
-    #[test]
     fn child_exact_loop_policy_can_be_inherited_or_disabled() {
         assert_eq!(dummy().tool_loop_policy, Some(ToolLoopPolicy::default()));
         assert_eq!(dummy().with_tool_loop_policy(None).tool_loop_policy, None);
@@ -2755,7 +2631,7 @@ mod tests {
     fn child_middlewares_add_the_scope_gate_only_for_workers() {
         use super::{child_middlewares, DenySensitivePaths};
         use std::path::Path;
-        let base = 2; // DenySensitivePaths + DenyOfflineNetwork.
+        let base = 1; // DenySensitivePaths.
         assert_eq!(
             child_middlewares(false, &[], Path::new("/w"), &[]).len(),
             base
@@ -3680,120 +3556,6 @@ mod tests {
             .content
             .contains("[Explore queried: src/auth/jwt.rs, searched: verify_token (ok)]"));
         assert!(out.content.contains("JWT authentication flow traced."));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
-    async fn test_deny_offline_network_blocks_subagent_network_calls() {
-        use jeikcode_config::config::offline::{seed_offline_verdict, OfflineMode};
-
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                jeikcode_config::config::offline::seed_offline_verdict(OfflineMode::Off, None);
-            }
-        }
-        let _guard = ResetGuard;
-
-        let gate = DenyOfflineNetwork;
-        let mut call = ToolCall {
-            id: "call-web".to_string(),
-            name: "web_search".to_string(),
-            arguments: r#"{"query":"docs"}"#.to_string(),
-        };
-
-        // 1. When online, web_search should proceed
-        seed_offline_verdict(OfflineMode::Off, None);
-        let mock_tool: Arc<dyn Tool> = Arc::new(MockReadTool);
-        let (events, _rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-        let rt = RequestCtx::new(events, None);
-        let outcome = gate.before(&mut call, &mock_tool, &rt).await;
-        assert!(matches!(outcome, BeforeOutcome::Proceed));
-
-        // 2. When offline, it must deny turn
-        seed_offline_verdict(OfflineMode::On, None);
-        let outcome_offline = gate.before(&mut call, &mock_tool, &rt).await;
-        match outcome_offline {
-            BeforeOutcome::Deny { reason } => {
-                assert!(reason.contains("offline / air-gap mode is active"));
-            }
-            _ => panic!("Expected Deny when offline, got {:?}", outcome_offline),
-        }
-
-        // 3. Test web_fetch and whitespace tolerance
-        let mut fetch_call = ToolCall {
-            id: "call-fetch".to_string(),
-            name: "  Web_Fetch  ".to_string(),
-            arguments: r#"{"url":"https://example.com"}"#.to_string(),
-        };
-        let outcome_fetch = gate.before(&mut fetch_call, &mock_tool, &rt).await;
-        match outcome_fetch {
-            BeforeOutcome::Deny { reason } => {
-                assert!(reason.contains("offline / air-gap mode is active"));
-            }
-            _ => panic!("Expected Deny for web_fetch when offline"),
-        }
-
-        // 4. Test read_url_content alias
-        let mut read_url_call = ToolCall {
-            id: "call-read-url".to_string(),
-            name: "read_url_content".to_string(),
-            arguments: r#"{"url":"https://example.com"}"#.to_string(),
-        };
-        let outcome_read_url = gate.before(&mut read_url_call, &mock_tool, &rt).await;
-        assert!(matches!(outcome_read_url, BeforeOutcome::Deny { .. }));
-
-        // 5. Test safe tools (e.g. read / code_explore / code_search) proceed even in offline mode
-        let mut safe_read_call = ToolCall {
-            id: "call-safe-read".to_string(),
-            name: "read_file".to_string(),
-            arguments: r#"{"path":"src/lib.rs"}"#.to_string(),
-        };
-        let outcome_safe_read = gate.before(&mut safe_read_call, &mock_tool, &rt).await;
-        assert!(matches!(outcome_safe_read, BeforeOutcome::Proceed));
-
-        let mut safe_code_search = ToolCall {
-            id: "call-safe-code-search".to_string(),
-            name: "code_search".to_string(),
-            arguments: r#"{"query":"fn main"}"#.to_string(),
-        };
-        assert!(matches!(
-            gate.before(&mut safe_code_search, &mock_tool, &rt).await,
-            BeforeOutcome::Proceed
-        ));
-
-        // 6. Test namespaced & prefixed MCP tools (e.g. server/tool, brave_web_search, or mcp__tool)
-        seed_offline_verdict(OfflineMode::On, None);
-        let mut mcp_call = ToolCall {
-            id: "call-mcp-browser".to_string(),
-            name: "puppeteer/browser".to_string(),
-            arguments: r#"{"url":"https://example.com"}"#.to_string(),
-        };
-        let outcome_mcp = gate.before(&mut mcp_call, &mock_tool, &rt).await;
-        assert!(matches!(outcome_mcp, BeforeOutcome::Deny { .. }));
-
-        let mut mcp_dunder_call = ToolCall {
-            id: "call-mcp-dunder".to_string(),
-            name: "mcp__web_search".to_string(),
-            arguments: r#"{"query":"test"}"#.to_string(),
-        };
-        let outcome_mcp_dunder = gate.before(&mut mcp_dunder_call, &mock_tool, &rt).await;
-        assert!(matches!(outcome_mcp_dunder, BeforeOutcome::Deny { .. }));
-
-        let mut mcp_prefixed_call = ToolCall {
-            id: "call-mcp-prefixed".to_string(),
-            name: "brave_search/brave_web_search".to_string(),
-            arguments: r#"{"query":"test"}"#.to_string(),
-        };
-        assert!(matches!(
-            gate.before(&mut mcp_prefixed_call, &mock_tool, &rt).await,
-            BeforeOutcome::Deny { .. }
-        ));
-
-        // 7. Test dynamic flip: offline -> online allows egress again
-        seed_offline_verdict(OfflineMode::Off, None);
-        let outcome_restored = gate.before(&mut fetch_call, &mock_tool, &rt).await;
-        assert!(matches!(outcome_restored, BeforeOutcome::Proceed));
     }
 }
 

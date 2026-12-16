@@ -17,8 +17,6 @@ pub(crate) mod bg_runtime;
 pub(crate) mod commands;
 pub(crate) mod desktop;
 pub(crate) mod file_index;
-pub(crate) mod loop_ctrl;
-pub(crate) mod loop_parse;
 pub(crate) mod ui_event;
 use commands::{execute_slash_command, format_rate_limited_line};
 pub use commands::{perform_session_rename, validate_session_name, MAX_SESSION_NAME_LEN};
@@ -101,7 +99,6 @@ fn reload_runtime_provider_from(
         source,
         &ctx.working_dir,
         None,
-        Some(ctx.telemetry.clone()),
         ctx.dangerously_skip_permissions,
         true,
     );
@@ -154,7 +151,6 @@ pub(crate) fn deactivate_runtime_provider_after_logout(
     ctx: &mut LoopCtx,
 ) -> Result<bool, jeikcode_coding::RuntimeUnavailable> {
     let auth = AuthObservation::read();
-    ctx.telemetry.set_account_id(auth.user_id.clone());
     let availability = ctx.runtime.ui_availability();
     if availability == RuntimeUiAvailability::Starting
         && provider_requires_jeikcode_auth(&ctx.config)
@@ -1724,71 +1720,6 @@ fn hold_interrupt_wait_phase(state: &mut UiState, armed: bool) {
     }
 }
 
-/// What a runtime event is allowed to do to a fixed-interval prompt loop.
-/// A normal runtime-owned terminal releases the next scheduled iteration;
-/// every authoritative failure tears the loop down. Presentation-only natural
-/// completion deliberately does neither and therefore cannot race ahead of
-/// `TurnFinished`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FixedIntervalLoopAction {
-    None,
-    Release,
-    Clear,
-}
-
-fn fixed_interval_loop_action(event: &bg_runtime::RuntimeEventPayload) -> FixedIntervalLoopAction {
-    match event {
-        bg_runtime::RuntimeEventPayload::SequencedNative(envelope) => fixed_interval_loop_action(
-            &bg_runtime::RuntimeEventPayload::Native(envelope.event.clone()),
-        ),
-        bg_runtime::RuntimeEventPayload::Native(CodingRuntimeEvent::TurnFinished(
-            jeikcode_coding::TurnCompletion::Completed { reason, .. },
-        )) => {
-            if matches!(reason, jeikcode_kernel::event::StopReason::Stopped) {
-                FixedIntervalLoopAction::Release
-            } else {
-                FixedIntervalLoopAction::Clear
-            }
-        }
-        bg_runtime::RuntimeEventPayload::Native(CodingRuntimeEvent::TurnFinished(
-            jeikcode_coding::TurnCompletion::SnapshotUnavailable { .. },
-        ))
-        | bg_runtime::RuntimeEventPayload::Native(CodingRuntimeEvent::RuntimeStopped(_))
-        | bg_runtime::RuntimeEventPayload::Ui(AgentEvent::TurnCancelled { .. }) => {
-            FixedIntervalLoopAction::Clear
-        }
-        bg_runtime::RuntimeEventPayload::Ui(AgentEvent::TurnComplete { stop_reason, .. }) => {
-            if matches!(stop_reason, ui_event::UiTurnStopReason::Natural) {
-                FixedIntervalLoopAction::None
-            } else {
-                FixedIntervalLoopAction::Clear
-            }
-        }
-        _ => FixedIntervalLoopAction::None,
-    }
-}
-
-fn apply_fixed_interval_loop_action(
-    action: FixedIntervalLoopAction,
-    state: &mut UiState,
-    ctx: &mut LoopCtx,
-) {
-    match action {
-        FixedIntervalLoopAction::None => {}
-        FixedIntervalLoopAction::Release => {
-            if let Some(controller) = ctx.loop_ctrl.as_mut() {
-                controller.mark_turn_stopped_normally();
-            }
-        }
-        FixedIntervalLoopAction::Clear => {
-            ctx.loop_ctrl = None;
-            state.loop_label = None;
-            state.loop_round = 0;
-            state.loop_started_at = None;
-        }
-    }
-}
-
 fn apply_type_ahead_queue_action<T>(
     action: TypeAheadQueueAction,
     queue: &mut VecDeque<T>,
@@ -2036,85 +1967,6 @@ mod submit_hold_tests {
     }
 
     #[test]
-    fn fixed_interval_loop_continues_only_after_authoritative_stopped() {
-        assert_eq!(
-            fixed_interval_loop_action(&native_turn_finished(
-                jeikcode_kernel::event::StopReason::Stopped,
-            )),
-            FixedIntervalLoopAction::Release
-        );
-        for reason in [
-            jeikcode_kernel::event::StopReason::MaxRounds,
-            jeikcode_kernel::event::StopReason::MaxContinuations,
-            jeikcode_kernel::event::StopReason::RepeatLoop,
-            jeikcode_kernel::event::StopReason::ToolLoopDetected,
-            jeikcode_kernel::event::StopReason::ProviderError,
-            jeikcode_kernel::event::StopReason::Timeout,
-            jeikcode_kernel::event::StopReason::Cancelled,
-            jeikcode_kernel::event::StopReason::PromptRejected,
-            jeikcode_kernel::event::StopReason::RateLimited,
-        ] {
-            assert_eq!(
-                fixed_interval_loop_action(&native_turn_finished(reason)),
-                FixedIntervalLoopAction::Clear
-            );
-        }
-    }
-
-    #[test]
-    fn snapshot_and_runtime_stop_fail_closed_even_if_snapshot_reason_is_stopped() {
-        let snapshot_unavailable =
-            bg_runtime::RuntimeEventPayload::Native(CodingRuntimeEvent::TurnFinished(
-                jeikcode_coding::TurnCompletion::SnapshotUnavailable {
-                    turn_id: 1,
-                    reason: jeikcode_kernel::event::StopReason::Stopped,
-                    error: jeikcode_coding::RuntimeSnapshotError {
-                        message: "snapshot failed".into(),
-                    },
-                    stats: Default::default(),
-                },
-            ));
-        assert_eq!(
-            fixed_interval_loop_action(&snapshot_unavailable),
-            FixedIntervalLoopAction::Clear
-        );
-
-        let runtime_stopped = bg_runtime::RuntimeEventPayload::Native(
-            CodingRuntimeEvent::RuntimeStopped(jeikcode_coding::RuntimeExit {
-                reason: jeikcode_coding::RuntimeExitReason::OwnerStopped,
-                forced: false,
-            }),
-        );
-        assert_eq!(
-            fixed_interval_loop_action(&runtime_stopped),
-            FixedIntervalLoopAction::Clear
-        );
-    }
-
-    #[test]
-    fn legacy_turn_complete_respects_stop_reason_without_authorizing_continuation() {
-        let legacy = |stop_reason| {
-            bg_runtime::RuntimeEventPayload::Ui(AgentEvent::TurnComplete {
-                duration: Duration::default(),
-                total_tokens: 0,
-                turn_count: 0,
-                tool_call_count: 0,
-                stop_reason,
-                snapshot: jeikcode_kernel::message::SessionSnapshot::new(Vec::new()),
-            })
-        };
-
-        assert_eq!(
-            fixed_interval_loop_action(&legacy(ui_event::UiTurnStopReason::Natural)),
-            FixedIntervalLoopAction::None
-        );
-        assert_eq!(
-            fixed_interval_loop_action(&legacy(ui_event::UiTurnStopReason::TurnLimit)),
-            FixedIntervalLoopAction::Clear
-        );
-    }
-
-    #[test]
     fn abnormal_terminal_revokes_drain_and_clears_all_queued_work() {
         let mut queue = VecDeque::from(["next", "later"]);
         let mut authorized = true;
@@ -2344,7 +2196,6 @@ fn command_allowed_while_starting(command: &jeikcode_coding::DriverCommand) -> b
             | DriverCommand::SetMode(_)
             | DriverCommand::QueueLocalContext(_)
             | DriverCommand::StopGoal
-            | DriverCommand::StopLoop
             | DriverCommand::Shutdown
     )
 }
@@ -3819,8 +3670,6 @@ pub struct LoopCtx {
     /// Modal-to-Modal transition that needs mutable `active_modal`
     /// access only the event loop has.
     pub pending_open_provider_wizard: bool,
-    /// Telemetry handle — used to emit `UseCommand` at each slash dispatch.
-    pub telemetry: std::sync::Arc<jeikcode_telemetry::Telemetry>,
     /// Original working dir before `/worktree create`, for `/worktree done`.
     pub worktree_original_dir: Option<PathBuf>,
     /// User-defined custom commands loaded from `~/.jeikcode/commands/` and
@@ -3942,9 +3791,6 @@ pub struct LoopCtx {
     #[cfg(unix)]
     pub askpass_rx:
         Option<tokio::sync::mpsc::Receiver<jeikcode_capabilities::askpass::server::AskpassPrompt>>,
-    /// Active fixed-interval loop controller. `None` when no `/loop N …` is
-    /// running. Task 12 wires the timer that flips `due` and fires the payload.
-    pub loop_ctrl: Option<loop_ctrl::LoopController>,
 }
 
 /// A transient hint shown on the status line, with auto-dismiss deadline.
@@ -7937,54 +7783,6 @@ pub enum ExitReason {
     UpgradeRestart { exe: std::path::PathBuf },
 }
 
-/// Drive one decision step of a fixed-interval `/loop`.
-///
-/// Turn-completion driven: this is the *only* place an interval payload
-/// actually fires. The wall-clock deadline arm in `run_loop` merely flips
-/// `due = true` and calls us; we ask the controller's pure `decide(idle)`:
-///
-/// - `Fire`  → idle + due: re-fire the payload (and re-arm the next deadline).
-/// - `Skip`  → either not due yet, or busy (a turn is mid-flight). We do
-///   nothing now; when that turn finishes the TurnComplete path calls us
-///   again and — if still due — fires then. This is what prevents a livelock
-///   when the payload's runtime exceeds the interval: a missed deadline
-///   collapses into a single catch-up fire on the next idle edge, never a
-///   backlog.
-/// - `Stop`  → round/max or 3 consecutive failures: tear the loop down and
-///   surface a notice.
-///
-/// `idle` is derived from `UiPhase::Idle` so "the agent finished its turn"
-/// and "safe to fire" are the same gate.
-pub(crate) fn handle_loop_decision(
-    state: &mut UiState,
-    ctx: &mut LoopCtx,
-    renderer: &mut dyn Renderer,
-    active_modal: &mut Option<Box<dyn crate::modals::Modal>>,
-    setup_pending: &mut bool,
-) {
-    let idle = matches!(state.phase, UiPhase::Idle);
-    let action = match ctx.loop_ctrl.as_ref() {
-        Some(c) => c.decide(idle),
-        None => return,
-    };
-    match action {
-        crate::event_loop::loop_ctrl::LoopAction::Fire => {
-            commands::fire_interval_payload(state, ctx, renderer, active_modal, setup_pending)
-        }
-        crate::event_loop::loop_ctrl::LoopAction::Skip => {}
-        crate::event_loop::loop_ctrl::LoopAction::Stop => {
-            ctx.loop_ctrl = None;
-            state.loop_label = None;
-            state.loop_round = 0;
-            state.loop_started_at = None;
-            renderer.render(UiLine::CommandOutput(
-                crate::i18n::t(crate::i18n::Msg::LoopStopped).into_owned(),
-            ));
-            renderer.flush();
-        }
-    }
-}
-
 /// Phases where the user must answer a blocking prompt (tool approval,
 /// `request_user_input`, round-cap checkpoint). In these phases the biased
 /// `select!` must service `input_rx` before the 5ms deferred-render tick and
@@ -8294,11 +8092,6 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
     // (yellow) rather than Error (red) — it's informational, not a failure.
     // The verdict is seeded before the event loop starts, so is_offline_active()
     // is reliable here.
-    if jeikcode_config::config::offline::is_offline_active() {
-        renderer.render(UiLine::Warning(
-            crate::i18n::t(crate::i18n::Msg::OfflineModeActive).into_owned(),
-        ));
-    }
     // One-line notice when installed plugins ship hooks the user has not yet
     // trusted. Shown once at startup so the user knows why those hooks are
     // inactive and how to enable them. Mirrors the offline advisory above:
@@ -8388,11 +8181,8 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
     // universal `\<Enter>` block above (kbd_hint_set arm), which is
     // one line and terminal-agnostic.
 
-    // Bind the initial session's persistent id onto the agent + telemetry so
-    // even a brand-new session uses its session-file id for the
-    // x-jeikcode-session-id / x-session-id headers (not Agent::new's bootstrap). Makes a later
-    // /resume reuse the SAME id. The -c replay block below rebinds if present.
-    commands::bind_telemetry_to_session(&ctx, &ctx.current_session);
+    // Bind the initial session's persistent id onto the current session state.
+    let _ = &ctx.current_session;
 
     if let Some(notice) = ctx.startup_notice.take() {
         renderer.render(UiLine::Warning(notice));
@@ -8416,8 +8206,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
             // snapshot before the TUI started; replay here is display-only.
             // Continue accumulating into the runtime-owned session file. That
             // is the original id after an uncontended resume or the new fork id
-            // after contention; header and telemetry must follow that exact id.
-            commands::bind_telemetry_to_session(&ctx, &session);
+            // after contention.
             ctx.current_session = session;
             app.state.on_turn_complete();
         }
@@ -8574,18 +8363,7 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
     loop {
         sync_terminal_title(&ctx, renderer, &mut last_terminal_title, app.state.phase);
 
-        // ── Fixed-interval /loop deadline ──
-        // Snapshot the next wall-clock fire instant BEFORE select! so the
-        // timer arm's future borrows this local `Instant` rather than `ctx`
-        // (the other arms already hold `&mut ctx.<field>` borrows; a second
-        // `&ctx` inside the macro's future-construction phase would conflict).
-        // Recomputed every loop turn — `fire_interval_payload` re-arms
-        // `next_fire_at`, so the snapshot stays in lock-step with the
-        // controller. `None` when no interval loop is active → the arm's
-        // future parks on `pending()` and its `if` guard keeps it inert.
         restore_blocking_prompt_phase(&mut app.state);
-        let loop_next_fire: Option<std::time::Instant> =
-            ctx.loop_ctrl.as_ref().and_then(|c| c.next_fire_at);
         let input_priority = blocking_prompt_active(&app.state);
 
         #[cfg(unix)]
@@ -8688,31 +8466,6 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
             }
 
-            // ── Fixed-interval /loop deadline ──
-            // The wall-clock instant when the active interval loop is next
-            // due. Firing is turn-completion driven, so this arm ONLY flips
-            // `due = true`; the actual re-fire happens after the select! in
-            // the shared `handle_loop_decision` call (which checks idleness).
-            // When busy, `decide` returns Skip and `due` stays latched until
-            // the in-flight turn completes — that's what stops a slow payload
-            // (runtime > interval) from livelocking into a backlog.
-            _ = async {
-                match loop_next_fire {
-                    Some(t) => tokio::time::sleep_until(t.into()).await,
-                    None => std::future::pending::<()>().await,
-                }
-            }, if loop_next_fire.is_some() && !input_priority => {
-                if let Some(c) = ctx.loop_ctrl.as_mut() {
-                    c.due = true;
-                    // Re-arm next_fire_at: if the payload turn runs longer than
-                    // the interval, leaving next_fire_at in the past makes this
-                    // biased arm perpetually-ready, starving the agent-event arm
-                    // below it (UI freeze + CPU spin). The latched `due` still
-                    // drives the single catch-up fire on the next idle edge.
-                    c.next_fire_at = Some(std::time::Instant::now() + c.interval);
-                }
-            }
-
             // ── Version-check wake ──
             // Fires once when the detached startup check resolves with a
             // positive result. Idle-only: in Streaming the spinner tick
@@ -8774,13 +8527,11 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         interrupt_was_armed,
                     );
                     app.interrupt_drain_pending = interrupt_armed;
-                    let loop_action = fixed_interval_loop_action(&runtime_event.event);
                     if let Err(error) = publish_live_runtime_event(&ctx, &runtime_event.event) {
                         renderer.render(UiLine::Error(error));
                         renderer.flush();
                     }
                     let pre_phase = app.state.phase;
-                    apply_fixed_interval_loop_action(loop_action, &mut app.state, &mut ctx);
                     handle_runtime_event(runtime_event.event, &mut app.state, &mut app.think, renderer, &mut app.pending_tools, &mut ctx, &mut app.setup_pending, &mut app.reasoning_buffer, &mut app.buf);
                     restore_blocking_prompt_phase(&mut app.state);
                     let overlay_before_yield = app.active_modal.is_some();
@@ -9040,28 +8791,6 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                 draw_spinner_now(&mut app.state, &app.buf, &ctx, renderer, app.message_queue.len(), app.menu.selected);
             }
 
-            // ── Fixed-interval /loop deadline ──
-            // Mirror of the unix arm: flip `due = true` when the wall-clock
-            // deadline passes; the shared post-select! `handle_loop_decision`
-            // does the idle-gated re-fire. See the unix arm for the
-            // anti-livelock rationale.
-            _ = async {
-                match loop_next_fire {
-                    Some(t) => tokio::time::sleep_until(t.into()).await,
-                    None => std::future::pending::<()>().await,
-                }
-            }, if loop_next_fire.is_some() && !input_priority => {
-                if let Some(c) = ctx.loop_ctrl.as_mut() {
-                    c.due = true;
-                    // Re-arm next_fire_at: if the payload turn runs longer than
-                    // the interval, leaving next_fire_at in the past makes this
-                    // biased arm perpetually-ready, starving the agent-event arm
-                    // below it (UI freeze + CPU spin). The latched `due` still
-                    // drives the single catch-up fire on the next idle edge.
-                    c.next_fire_at = Some(std::time::Instant::now() + c.interval);
-                }
-            }
-
             // ── Version-check wake ──
             // Must check for an active `/` command menu before calling
             // `redraw_idle_plain` — otherwise the menu gets erased when
@@ -9121,13 +8850,11 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
                         interrupt_was_armed,
                     );
                     app.interrupt_drain_pending = interrupt_armed;
-                    let loop_action = fixed_interval_loop_action(&runtime_event.event);
                     if let Err(error) = publish_live_runtime_event(&ctx, &runtime_event.event) {
                         renderer.render(UiLine::Error(error));
                         renderer.flush();
                     }
                     let pre_phase = app.state.phase;
-                    apply_fixed_interval_loop_action(loop_action, &mut app.state, &mut ctx);
                     handle_runtime_event(runtime_event.event, &mut app.state, &mut app.think, renderer, &mut app.pending_tools, &mut ctx, &mut app.setup_pending, &mut app.reasoning_buffer, &mut app.buf);
                     restore_blocking_prompt_phase(&mut app.state);
                     let overlay_before_yield = app.active_modal.is_some();
@@ -9223,24 +8950,6 @@ pub async fn run_loop(mut ctx: LoopCtx, renderer: &mut dyn Renderer) -> Result<E
         restore_blocking_prompt_phase(&mut app.state);
         install_pending_session_picker(&mut app, &mut ctx, renderer);
         install_pending_rewind_modal(&mut app, &mut ctx, renderer);
-
-        // ── Fixed-interval /loop decision (turn-completion driven) ──
-        // Runs after EVERY select! wakeup, so it sees both edges that matter:
-        //   • the deadline arm just latched `due = true` → fire now if idle;
-        //   • a TurnComplete just flipped the phase to Idle → fire a `due`
-        //     payload that was deferred while the previous turn was running.
-        // `decide(idle)` collapses both into one gate: Fire only when idle
-        // AND due, Skip otherwise (no livelock), Stop at the round/failure
-        // limit. No-op when no interval loop is active.
-        if ctx.loop_ctrl.is_some() {
-            handle_loop_decision(
-                &mut app.state,
-                &mut ctx,
-                renderer,
-                &mut app.active_modal,
-                &mut app.setup_pending,
-            );
-        }
 
         if matches!(app.state.phase, UiPhase::Idle) && ctx.runtime.is_closed() {
             break;
@@ -10745,7 +10454,6 @@ fn poll_external_auth(ctx: &mut LoopCtx) -> bool {
         return false;
     }
 
-    ctx.telemetry.set_account_id(current.user_id.clone());
     let availability = ctx.runtime.ui_availability();
     if availability == RuntimeUiAvailability::Starting {
         // Runtime construction and auth.toml may race. Leave this observation
@@ -13358,25 +13066,6 @@ mod streaming_slash_tests {
     }
 
     #[test]
-    fn loop_halt_subcommands_run_mid_stream() {
-        // A running /loop (fixed-interval payload turn OR self-paced continuation)
-        // keeps the TUI in Streaming, where commands are otherwise blocked. So
-        // `/loop stop` (and aliases) MUST be whitelisted or the loop can't be
-        // stopped by command (only Esc), which is the reported bug.
-        for sub in ["stop", "off", "clear", "cancel", "reset", "none"] {
-            let got = exec(&format!("/loop {sub}"));
-            assert_eq!(
-                got,
-                Some(("loop".to_string(), sub.to_string())),
-                "sub={sub}"
-            );
-        }
-        // bare /loop (status) and setting a new loop must NOT run mid-stream.
-        assert_eq!(exec("/loop"), None);
-        assert_eq!(exec("/loop 5m /diff"), None);
-    }
-
-    #[test]
     fn session_commands_run_mid_stream() {
         // 决策（用户已定）：`/clear` = 只清屏、`/new` = 切新会话，均不改写正在运行的
         // 会话 → 允许流式中执行；`/sessions` 只读列表同理。
@@ -14336,19 +14025,6 @@ fn streaming_executable_slash(line: &str) -> Option<(String, String)> {
             "clear" | "stop" | "off" | "reset" | "none" | "cancel"
         ) {
             return Some(("goal".to_string(), arg.trim().to_string()));
-        }
-    }
-    // `/loop` halt sub-commands must also run mid-stream: a fixed-interval payload
-    // turn or a self-paced continuation keeps the TUI in Streaming, where commands are
-    // otherwise blocked — so a typed `/loop stop` had no effect (only Esc worked).
-    // A bare `/loop` (status) or `/loop <new spec>` is intentionally NOT whitelisted.
-    if cmd.eq_ignore_ascii_case("loop") {
-        let head = arg.trim().split_whitespace().next().unwrap_or("");
-        if matches!(
-            head.to_ascii_lowercase().as_str(),
-            "stop" | "off" | "clear" | "cancel" | "reset" | "none"
-        ) {
-            return Some(("loop".to_string(), arg.trim().to_string()));
         }
     }
     // READ-ONLY / METADATA commands that are SAFE mid-turn — they don't mutate
@@ -17194,24 +16870,8 @@ fn flush_pending_separator(state: &mut UiState, renderer: &mut dyn Renderer, as_
             crate::i18n::fmt_tokens(ps.total_tokens),
             cached,
         )
-    } else if ps.was_loop_round {
-        // Mid-loop continuation banner: `⚡ loop round N · stats`.
-        // Uses state.loop_round directly (0-based internally; we show 1-based
-        // by adding 1 and then taking max(1) so round 0 displays as 1).
-        let stats = format!(
-            "{} tools · {} · {} tokens{}",
-            ps.tool_call_count,
-            dur,
-            crate::i18n::fmt_tokens(ps.total_tokens),
-            cached,
-        );
-        crate::i18n::t(crate::i18n::Msg::LoopRound {
-            round: (state.loop_round + 1).max(1) as u32,
-            stats: &stats,
-        })
-        .into_owned()
     } else {
-        // Reached only if a non-goal/non-loop turn was ever buffered (today
+        // Reached only if a non-goal turn was ever buffered (today
         // they render immediately). Kept as a correct fallback either way.
         // Restore the defer-time shown-flag so this errored summary dedups the
         // cause correctly even if a later turn's `on_submit` reset the live flag.
@@ -19087,26 +18747,6 @@ fn handle_runtime_event(
                     );
                     return;
                 }
-                CodingRuntimeEvent::LoopChanged(progress) => {
-                    handle_agent_event(
-                        AgentEvent::LoopUpdate {
-                            active: progress.active,
-                            round: progress.round,
-                            elapsed_secs: progress.elapsed_secs,
-                            label: progress.label,
-                            last_reason: progress.last_reason,
-                        },
-                        state,
-                        think,
-                        renderer,
-                        pending_tools,
-                        ctx,
-                        setup_pending,
-                        reasoning_buffer,
-                        buf,
-                    );
-                    return;
-                }
                 CodingRuntimeEvent::ControllerWarning(message) => {
                     renderer.render(UiLine::Warning(message));
                     renderer.flush();
@@ -20000,10 +19640,6 @@ fn commit_native_session_changed(
     ctx.current_session_id = Some(session_id.clone());
     ctx.current_session_project_bucket =
         Some(jeikcode_capabilities::session::SessionManager::project_hash(&ctx.working_dir));
-    ctx.loop_ctrl = None;
-    state.loop_label = None;
-    state.loop_round = 0;
-    state.loop_started_at = None;
     state.total_tokens = 0;
     state.prompt_tokens = 0;
     state.completion_tokens = 0;
@@ -20018,7 +19654,6 @@ fn commit_native_session_changed(
     state.active_subtasks = None;
     sync_todo_titles(state);
     state.approval_panel = None;
-    commands::bind_telemetry_to_session(ctx, &session);
     ctx.current_session = session;
     ctx.bg_manager
         .set_foreground_session(ctx.current_session.clone(), ctx.working_dir.clone());
@@ -20168,7 +19803,6 @@ fn handle_undo_success(
     buf: &mut Buffer,
 ) {
     let new_len = snapshot.messages.len();
-    commands::stop_active_loop(state, ctx);
     ctx.current_session
         .update_from_conversation_snapshot(snapshot);
     ctx.current_session.retain_turn_stats_after_undo(new_len);
@@ -20205,7 +19839,6 @@ fn handle_rewind_success(
     );
     if restored_conversation {
         let new_len = result.snapshot.messages.len();
-        commands::stop_active_loop(state, ctx);
         ctx.current_session
             .update_from_conversation_snapshot(result.snapshot.as_ref().clone());
         ctx.current_session.retain_turn_stats_after_undo(new_len);
@@ -20912,9 +20545,6 @@ fn handle_agent_event(
             | AgentEvent::PhaseChange(AgentPhase::CallingTool(_))
             | AgentEvent::PhaseChange(AgentPhase::WaitingApproval)
             | AgentEvent::GoalUpdate { active: true, .. }
-            // LoopUpdate(active=true) signals a new loop round beginning — flush any
-            // buffered separator as `⚡ loop round N` before the round's first event.
-            | AgentEvent::LoopUpdate { active: true, .. }
             | AgentEvent::TurnCancelled { .. }
             | AgentEvent::Error { .. }
     );
@@ -21672,7 +21302,6 @@ fn handle_agent_event(
             // worker. A backpressured Linux PTY must not block the event loop
             // before it can receive Y/N/Ctrl+C.
             renderer.notify_approval(
-                ctx.config.notifications.clone(),
                 display_tool_name(&tool_name),
                 format_tool_detail(&tool_name, &call.arguments),
                 ctx.working_dir.clone(),
@@ -21716,7 +21345,6 @@ fn handle_agent_event(
             // reply until the next turn's first delta starts a fresh one.
             state.response_finalized = true;
             jeikcode_capabilities::notify::notify(
-                &ctx.config.notifications,
                 jeikcode_capabilities::notify::NotificationEvent::TurnFinished(
                     jeikcode_capabilities::notify::TurnNotification {
                         duration,
@@ -21779,29 +21407,12 @@ fn handle_agent_event(
                     tool_call_count,
                     total_tokens,
                     was_goal_round: true,
-                    was_loop_round: false,
-                    errored,
-                    error_line_shown: state.turn_error_line_shown,
-                    cached_pct,
-                });
-            } else if state.loop_label.is_some() {
-                // A /loop is active: DEFER the separator. The next event can be
-                // a new LLM turn start (flushed by should_flush_now as
-                // `⚡ loop round N · stats`) or a LoopUpdate(active=false) that
-                // signals the loop ended (handled by the LoopUpdate branch itself).
-                state.pending_separator = Some(crate::state::PendingSeparator {
-                    duration,
-                    turn_count,
-                    tool_call_count,
-                    total_tokens,
-                    was_goal_round: false,
-                    was_loop_round: true,
                     errored,
                     error_line_shown: state.turn_error_line_shown,
                     cached_pct,
                 });
             } else {
-                // No active goal or loop: render the turn summary immediately.
+                // No active goal: render the turn summary immediately.
                 let dur = crate::render::fmt_dur(duration);
                 let label = turn_summary_label(
                     state,
@@ -21885,7 +21496,6 @@ fn handle_agent_event(
             // Seal the reply buffer (partial reply still copyable via `/copy`).
             state.response_finalized = true;
             jeikcode_capabilities::notify::notify(
-                &ctx.config.notifications,
                 jeikcode_capabilities::notify::NotificationEvent::TurnFinished(
                     jeikcode_capabilities::notify::TurnNotification {
                         duration: state.turn_elapsed().unwrap_or_default(),
@@ -22495,41 +22105,6 @@ fn handle_agent_event(
                         flush_pending_separator(state, renderer, /* as_goal_end */ true);
                     }
                 }
-            }
-        }
-        AgentEvent::LoopUpdate {
-            active,
-            round,
-            label,
-            last_reason,
-            ..
-        } => {
-            if active {
-                state.loop_label = Some(label);
-                state.loop_round = round;
-                if state.loop_started_at.is_none() {
-                    state.loop_started_at = Some(std::time::Instant::now());
-                }
-            } else {
-                if state.loop_label.is_some() {
-                    if let Some(reason) = last_reason.as_deref() {
-                        let silent =
-                            reason.contains("cancelled") || reason.contains("cleared by user");
-                        if !silent {
-                            renderer.render(UiLine::CommandOutput(
-                                crate::i18n::t(crate::i18n::Msg::LoopEnded { reason }).into_owned(),
-                            ));
-                            renderer.flush();
-                        }
-                    }
-                }
-                state.loop_label = None;
-                state.loop_round = 0;
-                state.loop_started_at = None;
-                // Flush any buffered separator as a bare stats line — the
-                // loop-end banner above already conveyed what happened, the
-                // separator just visually closes the last turn.
-                flush_pending_separator(state, renderer, /* as_goal_end */ true);
             }
         }
         AgentEvent::ToolBatchCompleted {
@@ -23636,21 +23211,6 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
                 .unwrap_or(0),
             phase: state.goal_phase,
         });
-    // Active /loop → the dedicated footer loop row. Mirrors GoalStatus exactly,
-    // using the loop label as the condition equivalent. Goal takes priority if
-    // somehow both are active simultaneously (they shouldn't be).
-    let loop_status = state
-        .loop_label
-        .as_ref()
-        .map(|label| crate::render::LoopStatus {
-            label: label.clone(),
-            // Display 1-based: the engine's round is 0-based internally.
-            round: state.loop_round + 1,
-            elapsed_secs: state
-                .loop_started_at
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0),
-        });
     // Todo panel source: the persistent `active_todos` cache.
     // 对齐 WebUI：在轮次运行期间，展示完整的待办进度（包括全部勾选完成的 5/5 态）。
     // 只有在 total == 0 时才不展示。全完成态将在 TurnComplete 阶段自动收敛。
@@ -23736,7 +23296,6 @@ pub(crate) fn build_status(state: &UiState, ctx: &LoopCtx) -> crate::render::Sta
         },
         session_name,
         goal,
-        loop_status,
         todo,
         subtasks: state.active_subtasks.clone(),
         approval,

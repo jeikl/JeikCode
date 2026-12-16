@@ -15,7 +15,6 @@ Global root directory path: `~/.jeikcode/` (or `$JEIKCODE_HOME`).
 | **`plugins/`** | Installed plugin marketplaces and extensions | Requires manual reload trigger (`jeikcode_config(action="reload")`) |
 | **`sessions/`** | Persisted session state, checkpoints, and incremental traces (`*.trace.jsonl` / `*.toolmetrics.jsonl`) | Historical session transcripts |
 | **`eval/`** | SHA-256 deduplicated upstream request context bundles (`bundles/`, auto-pruned) | Safe to prune |
-| **`datalog/`** | Structured audit logs | Can be pruned periodically |
 | **`cache/`** | AST syntax tree and symbol index temporary caches | Safe to delete (automatically rebuilt) |
 | **`image-cache/`** | Temporary image preprocessing cache for vision models | Safe to delete |
 | **`logs/`** | Runtime daemon/CLI logs and diagnostics | Safe to delete |

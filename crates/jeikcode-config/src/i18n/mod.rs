@@ -1011,7 +1011,6 @@ mod tests {
         check!(Msg::WelcomeTipsHeading);
         check!(Msg::WelcomeTipProvider);
         check!(Msg::WelcomeTipGoal);
-        check!(Msg::WelcomeTipLoop);
         check!(Msg::WelcomeTipSession);
         check!(Msg::WelcomeTipInit);
     }

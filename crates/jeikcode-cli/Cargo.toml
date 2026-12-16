@@ -30,7 +30,6 @@ jeikcode-config = { path = "../jeikcode-config" }
 # Self-update mechanics (leaf crate, extracted from core).
 jeikcode-updater = { path = "../jeikcode-updater" }
 jeikcode-tuix = { path = "../jeikcode-tuix" }
-jeikcode-telemetry = { path = "../jeikcode-telemetry" }
 jeikcode-daemon = { path = "../jeikcode-daemon" }
 # ACP (Agent Client Protocol) stdio server — the `jeikcode acp` subcommand's engine
 # lives in `src/acp/`. It composes the v2 stack directly, so cli pulls the layers acp

@@ -6,7 +6,6 @@ use jeikcode_coding::{
     CodingRuntime, CodingRuntimeConfig, DriverCommand, RuntimeMode, RuntimePhase, UserInput,
 };
 use jeikcode_kernel::message::SessionSnapshot;
-use jeikcode_telemetry::Telemetry;
 use tokio::sync::Mutex;
 
 use crate::live_hub::{HubError, LiveBinding, LiveJoin, LiveRuntimeControl, LiveViewHub};
@@ -411,7 +410,6 @@ pub async fn wait_for_existing_runner_handle(
 /// LiveHub binding — used when the hub/TUI is already bound to another session.
 pub async fn ensure_registry_runner(
     working_dir: PathBuf,
-    telemetry: Arc<Telemetry>,
     provider_name: String,
     mode: RuntimeMode,
     session_id: String,
@@ -433,7 +431,6 @@ pub async fn ensure_registry_runner(
         &provider_name,
         &working_dir,
         Some(&session_id),
-        telemetry,
     );
 
     let session_mode = if let Ok(snapshot) = load_snapshot(&working_dir, &session_id) {
@@ -1297,7 +1294,6 @@ where
 
 pub async fn ensure_headless_runtime(
     working_dir: PathBuf,
-    telemetry: Arc<Telemetry>,
     provider_name: String,
     mode: RuntimeMode,
     requested_session_id: Option<String>,
@@ -1365,7 +1361,6 @@ pub async fn ensure_headless_runtime(
         &provider_name,
         &working_dir,
         requested_session_id.as_deref(),
-        telemetry,
     );
     let (session_mode, initial_snapshot) = match requested_session_id {
         Some(id) => {

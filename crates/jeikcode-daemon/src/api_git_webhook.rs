@@ -20,7 +20,6 @@ use crate::git_adapter::{
     GitAdapterConfig, GitEventKind, GitPlatformAdapter, NormalizedGitEvent,
 };
 use crate::{process_chat_request, AppState, ChatEvent, ChatRequest};
-use jeikcode_telemetry::{CurrentContext, SessionMode};
 
 #[derive(Debug, Deserialize)]
 pub struct BindingQuery {
@@ -595,41 +594,30 @@ pub(crate) async fn execute_git_workflow(
     let cleanup_op = operation_id.clone();
     let terminal_sent_inner = terminal_sent.clone();
     let mcp_pool = state.mcp_pool.clone();
-    let telemetry = state.telemetry.clone();
     let pending_permissions = state.pending_permissions.clone();
     let pending_user_inputs = state.pending_user_inputs.clone();
     let op_for_proc = operation_id.clone();
     let cancel_for_proc = cancel_token.clone();
     let active_chats_for_proc = state.active_chats.clone();
 
-    let ctx = CurrentContext {
-        mode: Some(SessionMode::Channel),
-        session_id: uuid::Uuid::parse_str(&session_id).ok(),
-        ..CurrentContext::current()
-    };
-
     tokio::spawn(async move {
-        let result = CurrentContext::scope(ctx, || async move {
-            process_chat_request(
-                chat_req,
-                fan_tx,
-                cancel_for_proc,
-                op_for_proc,
-                active_chats_for_proc,
-                mcp_pool,
-                telemetry,
-                pending_permissions,
-                pending_user_inputs,
-                false, // interactive_permission
-                false, // interactive_user_input
-                terminal_sent_inner,
-                true, // keep_raw_markdown
-                // Webhook-driven automation is API-owned: forced Auto, never the
-                // interactive global mode switch.
-                Some(crate::approval_mode::ApprovalMode::Auto),
-            )
-            .await
-        })
+        let result = process_chat_request(
+            chat_req,
+            fan_tx,
+            cancel_for_proc,
+            op_for_proc,
+            active_chats_for_proc,
+            mcp_pool,
+            pending_permissions,
+            pending_user_inputs,
+            false, // interactive_permission
+            false, // interactive_user_input
+            terminal_sent_inner,
+            true, // keep_raw_markdown
+            // Webhook-driven automation is API-owned: forced Auto, never the
+            // interactive global mode switch.
+            Some(crate::approval_mode::ApprovalMode::Auto),
+        )
         .await;
         if let Err(e) = result {
             tracing::error!("[git_webhook] process_chat_request failed: {e}");

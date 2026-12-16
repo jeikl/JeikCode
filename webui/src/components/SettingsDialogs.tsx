@@ -20,6 +20,8 @@ import {
   deleteProvider,
   fetchUpstreamModels,
   fetchModelCapabilities,
+  getGeneralConfigSettings,
+  postGeneralConfigSettings,
   probeUpstreamModel,
   ModelCapabilities,
   UpstreamModel,
@@ -465,6 +467,19 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
   const [editAccountTarget, setEditAccountTarget] = useState<AccountInfo | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
   const [deleteAccountTarget, setDeleteAccountTarget] = useState<string | null>(null);
+  const [visionRole, setVisionRole] = useState<string>('');
+  const [evaluatorRole, setEvaluatorRole] = useState<string>('');
+  const [roleSaving, setRoleSaving] = useState(false);
+  const [roleSaved, setRoleSaved] = useState(false);
+
+  const loadAuxiliaryRoles = () => {
+    getGeneralConfigSettings()
+      .then((res) => {
+        setVisionRole(res.vision_preprocessor_provider || '');
+        setEvaluatorRole(res.evaluator_provider || '');
+      })
+      .catch(() => {});
+  };
 
   const reload = (notify = false) => {
     setLoadError(null);
@@ -487,7 +502,10 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
       });
   };
 
-  useEffect(() => { void reload(); }, []);
+  useEffect(() => {
+    void reload();
+    loadAuxiliaryRoles();
+  }, []);
 
   // Another instance may change the model catalog / default selection. The
   // server already broadcasts `config_reloaded`; re-read this pane in place so
@@ -501,10 +519,28 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
           setConfig(cfg);
         })
         .catch(() => {});
+      loadAuxiliaryRoles();
     };
     window.addEventListener('jeikcode:config-reloaded', refresh);
     return () => window.removeEventListener('jeikcode:config-reloaded', refresh);
   }, []);
+
+  const updateAuxiliaryRoles = async (nextVision: string, nextEvaluator: string) => {
+    setVisionRole(nextVision);
+    setEvaluatorRole(nextEvaluator);
+    setRoleSaving(true);
+    setRoleSaved(false);
+    try {
+      await postGeneralConfigSettings({
+        vision_preprocessor_provider: nextVision || null,
+        evaluator_provider: nextEvaluator || null,
+      });
+      setRoleSaved(true);
+      window.setTimeout(() => setRoleSaved(false), 1800);
+    } finally {
+      setRoleSaving(false);
+    }
+  };
 
   const toggleCollapse = (accId: string) => {
     setCollapsedAccounts((prev) => ({ ...prev, [accId]: !prev[accId] }));
@@ -919,6 +955,75 @@ export function ModelConfigView({ onDone }: { onDone?: () => void }) {
                   </div>
                 );
               })}
+            </div>
+
+            {/* Auxiliary Model Roles (vision_preprocessor_provider & evaluator_provider) */}
+            <div class="system-settings-card-box model-roles-card">
+              <div class="model-roles-header">
+                <div>
+                  <div class="system-settings-box-title">{t('settings.modelRolesTitle')}</div>
+                  <div class="ds-setting-desc">{t('settings.modelRolesDesc')}</div>
+                </div>
+                {roleSaved && (
+                  <span class="system-settings-saved-hint" role="status">
+                    ✓ {t('settings.savedSuccess')}
+                  </span>
+                )}
+              </div>
+              <div class="ds-settings-list">
+                <div class="ds-setting-row">
+                  <div class="ds-setting-info">
+                    <span class="ds-setting-title">{t('settings.modelRoleVisionTitle')}</span>
+                    <span class="ds-setting-desc">{t('settings.modelRoleVisionDesc')}</span>
+                  </div>
+                  <div class="ds-setting-control">
+                    <select
+                      class="system-settings-mode-select cfg-role-select"
+                      aria-label={t('settings.modelRoleVisionTitle')}
+                      disabled={roleSaving}
+                      value={visionRole}
+                      onChange={(e) => {
+                        const val = (e.target as HTMLSelectElement).value;
+                        void updateAuxiliaryRoles(val, evaluatorRole);
+                      }}
+                    >
+                      <option value="">{t('settings.modelRoleUnset')}</option>
+                      {(config.providers || [])
+                        .filter((p) => p.supports_vision)
+                        .map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.account && p.display_name ? `${p.account} / ${providerDisplayName(p)}` : providerDisplayName(p)}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                </div>
+                <div class="ds-setting-row">
+                  <div class="ds-setting-info">
+                    <span class="ds-setting-title">{t('settings.modelRoleEvaluatorTitle')}</span>
+                    <span class="ds-setting-desc">{t('settings.modelRoleEvaluatorDesc')}</span>
+                  </div>
+                  <div class="ds-setting-control">
+                    <select
+                      class="system-settings-mode-select cfg-role-select"
+                      aria-label={t('settings.modelRoleEvaluatorTitle')}
+                      disabled={roleSaving}
+                      value={evaluatorRole}
+                      onChange={(e) => {
+                        const val = (e.target as HTMLSelectElement).value;
+                        void updateAuxiliaryRoles(visionRole, val);
+                      }}
+                    >
+                      <option value="">{t('settings.modelRoleFollowDefault')}</option>
+                      {(config.providers || []).map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.account && p.display_name ? `${p.account} / ${providerDisplayName(p)}` : providerDisplayName(p)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
             </div>
           </>
         )}

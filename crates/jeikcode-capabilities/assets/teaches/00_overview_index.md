@@ -10,7 +10,7 @@
 | **02** | `models` / `provider_accounts` | `teaches/02_models_and_providers.md` | 账号与模型解耦配置、全局语言、思考档位、思考历史回传、Token 限制、通用网关兼容旋钮 |
 | **03** | `mcp` / `skills` | `teaches/03_mcp_and_skills.md` | `jeikcode mcp add` CLI、`mcp.json`、WebUI/TUI `/mcp` 与刷新、`SKILL.md` 编写与 `/skills`、插件管理 |
 | **04** | `thesaurus` / `cilin` | `teaches/04_thesaurus_and_retrieval.md` | 词林 `thesaurus/*.txt` 映射格式、双语代码检索、领域专有词库配置 |
-| **05** | `tools` / `timeouts` | `teaches/05_tools_and_timeouts.md` | `[tools.bash]` 命令超时、`[tools.timeouts]` 短超时、`[tools.tool_output]` 白名单、`[coding]` 轮次与流式超时、`[subagent]` 并发、代理与界面配置 |
+| **05** | `tools` / `timeouts` | `teaches/05_tools_and_timeouts.md` | `[tools.bash]` 命令超时、`[tools.timeouts]` 短超时、`[tools.tool_output]` 白名单、`[coding]` 流式超时、`[subagent]` 轮次上限、代理与界面配置 |
 | **06** | `directories` / `files` | `teaches/06_directories_and_system.md` | `~/.jeikcode/` 目录结构与配置文件清单、清理与维护建议 |
 | **07** | `project` / `rules` | `teaches/07_project_constraints_and_rules.md` | 两层指令（`~/.jeikcode/preferences/{AGENTS.md,JEIKCODE.md}` → `<user_preferences>`；项目 `AGENTS.md` → `<project_instructions>`）、业务知识包（rules.md、glossary.md、dbwords.md） |
 | **08** | `updates` / `upgrade` | `teaches/08_updates_and_releases.md` | 更新源配置（github.com/jeikl/JeikCode / latest.json）、自升级命令（/upgrade）、环境变量覆盖 |

@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use jeikcode_capabilities::cc_hooks::{CCExternalHooks, HookConfig};
-use jeikcode_capabilities::datalog::DatalogHook;
 use jeikcode_capabilities::mcp::{self, McpRegistry};
 use jeikcode_capabilities::memory::MemoryHook;
 
@@ -212,10 +211,6 @@ pub struct CodingParts {
     pub(crate) bash_runtime: Arc<BashRuntimeState>,
     /// 后台任务生命周期协调器（与 `bash_runtime` 绑定，并在同会话重建间复用）。
     pub(crate) task_coordinator: Arc<jeikcode_kernel::task_coordinator::TaskCoordinator>,
-    /// Capability-graph decision made at prepare time. Like request-user-input,
-    /// changing the master switch requires a capability reprepare; provider-only
-    /// reassembly must not advertise a tool absent from the mounted catalog.
-    todo_enabled: bool,
     request_user_input_enabled: bool,
     mcp_tool_names: Arc<std::sync::RwLock<Vec<String>>>,
     mounted_tools: Option<MountedTools>,
@@ -379,12 +374,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         Arc::clone(&bash_runtime),
         Some(Arc::clone(&context_window)),
     );
-    let todo_enabled = crate::persona::todo_switch_enabled_for(cfg.todo.enabled);
-    let todo_live = if todo_enabled {
-        Some(jeikcode_capabilities::tools::bind_todowrite(&mut registry))
-    } else {
-        None
-    };
+    let todo_live = Some(jeikcode_capabilities::tools::bind_todowrite(&mut registry));
     names.extend(
         jeikcode_capabilities::tools::coding_tool_names()
             .iter()
@@ -392,9 +382,6 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     );
     let request_user_input_enabled =
         opts.request_user_input && crate::persona::request_user_input_switch_enabled();
-    if !todo_enabled {
-        names.retain(|name| name != jeikcode_capabilities::tools::TODO_TOOL_NAME);
-    }
     if !request_user_input_enabled {
         names.retain(|name| name != "request_user_input");
     }
@@ -411,7 +398,7 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             .iter()
             .map(|s| s.to_string()),
     );
-    if opts.web && !jeikcode_config::config::offline::is_offline_active() {
+    if opts.web {
         registry.register(Arc::new(WebFetchTool));
         // web_search backend: explicit config wins; else the `JEIKCODE_WEB_SEARCH_PROVIDER`
         // env knob; else Exa. `with_provider` maps unknown values to Exa, the safe default.
@@ -512,13 +499,13 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                 })
             };
 
-            // `[subagent]` live knobs (`max_concurrent` and `max_rounds`).
+            // `[subagent]` live knob (`max_rounds`).
             let subagent_cfg = cfg
                 .subagent_config
                 .as_ref()
                 .map(|c| c.subagent.clone())
                 .unwrap_or_default();
-            let (max_concurrent, max_rounds) = subagent_runtime_knobs(
+            let max_rounds = subagent_runtime_knobs(
                 &subagent_cfg,
                 std::env::var("JEIKCODE_SUBAGENT_MAX_ROUNDS")
                     .ok()
@@ -531,7 +518,6 @@ async fn prepare_with_plugin_hooks_reusing_lease(
                     make_explore_tools,
                     make_worker_tools,
                 )
-                .with_max_concurrent(max_concurrent)
                 .with_max_rounds(max_rounds)
                 .with_tool_loop_policy(cfg.tool_loop_policy)
                 .with_worker_middleware(turn_execution_policy.clone())
@@ -778,22 +764,15 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     }
     // Todo hook (native runtime path — the live TUI + webui): per-turn <system-reminder> of the
     // current list so the model keeps it accurate after compaction, PLUS an `offer_continuation`
-    // that nudges once to close out open items when the model tries to stop. Gated on the SAME
-    // JEIKCODE_TODO switch as the todowrite/todo tools + persona guidance (so the reminder never
-    // references tools that aren't mounted). This is the ONLY production registration of
-    // TodoHook — every real entrypoint (CLI, daemon, clix) goes through prepare()/assemble()
-    // here; `assemble.rs::build_coding_agent` (which also registers it) is reachable only
-    // from tests + examples, so there is no double-registration.
+    // that nudges once to close out open items when the model tries to stop.
     //
     // CRITICAL: Registered BEFORE SnapshotHook so that on turn_complete, TodoHook's
     // close_todo_board_if_complete runs first, allowing SnapshotHook to observe the converged
     // board closure and delete completed .todo sidecars during commit_native_runtime_mutation.
-    if crate::persona::todo_switch_enabled_for(cfg.todo.enabled) {
-        hooks.push(Arc::new(match todo_live {
-            Some(live) => crate::todo::TodoHook::with_live(live),
-            None => crate::todo::TodoHook::new(),
-        }));
-    }
+    hooks.push(Arc::new(match todo_live {
+        Some(live) => crate::todo::TodoHook::with_live(live),
+        None => crate::todo::TodoHook::new(),
+    }));
     if let Some(b) = &session {
         let wd = cfg.working_dir.to_string_lossy().into_owned();
         let snapshot_hook = Arc::new(
@@ -847,10 +826,10 @@ async fn prepare_with_plugin_hooks_reusing_lease(
     ));
     hooks.push(code_tools_first.clone());
     // NOTE: the `RateLimitHook` is NOT built here. It gates CodingPlan-specific 429
-    // messaging on `cfg.base_url` being the gateway, so — like the turn-level
-    // `TelemetryHook` — it must be built in `assemble` (which re-runs on a /model
-    // swap), NOT here in `prepare` (which does not). A prepare-frozen base_url would
-    // keep mislabelling an external-model 429 as a CodingPlan quota after a switch.
+    // messaging on `cfg.base_url` being the gateway, so it must be built in
+    // `assemble` (which re-runs on a /model swap), NOT here in `prepare` (which
+    // does not). A prepare-frozen base_url would keep mislabelling an
+    // external-model 429 as a CodingPlan quota after a switch.
     // CC external hooks: user/project `hooks.json` + plugin-contributed inline hooks
     // (`plugin_cc_hooks`, resolved by the host) on the kernel seams — the port of core's
     // CC-parity hook engine onto CodingRuntime. ONE instance serves both seams: pushed here
@@ -874,15 +853,6 @@ async fn prepare_with_plugin_hooks_reusing_lease(
             Some(cc)
         }
     };
-    // NOTE: the turn-level `TelemetryHook` is NOT built here. Its envelope fixes the
-    // model + provider_host at construction, and a `/login` or `/model` swap re-runs
-    // `assemble` ONLY (never `prepare`) — so building it here froze the prepare-time
-    // values (most visibly model="" + the openai host default `api.openai.com` for a
-    // session launched before a provider was resolvable). It is built in `assemble`
-    // instead, alongside `ToolTelemetryMiddleware`, so every reload re-attributes to
-    // the currently active model. (v1 sourced the model live from the running provider;
-    // this is the v2 equivalent.)
-
     let mcp_publication_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mcp_work_guard = McpWorkGuard {
         registry: mcp_registry.clone(),
@@ -914,7 +884,6 @@ async fn prepare_with_plugin_hooks_reusing_lease(
         ),
         registry,
         tool_names: names,
-        todo_enabled,
         request_user_input_enabled,
         mcp_tool_names,
         mounted_tools: None,
@@ -1250,7 +1219,7 @@ impl CodingParts {
         crate::persona::coding_persona_ordered_system_blocks(
             &cfg.model,
             cfg.preferred_language,
-            self.todo_enabled,
+            true,
             self.request_user_input_enabled,
             self.review_provider.is_some(),
             Some(&cfg.working_dir),
@@ -1310,17 +1279,7 @@ impl CodingParts {
 
     /// Register an EXTRA driver-contributed tool into the kernel toolset, so it is
     /// both resolvable during a turn AND exposed to the model (added to `tool_names`,
-    /// which [`mount`](Self::mount) reads). The `registry` / `tool_names` fields are
-    /// crate-private — this is the supported seam for the runtime to inject
-    /// a tool the always-on capability set doesn't include.
-    ///
-    /// Idempotent on name: re-registering the same name (e.g. on a respawn that
-    /// re-injects `schedule_wakeup`) replaces the tool in the registry
-    /// and does NOT duplicate the name, keeping the mounted tool list (a cache prefix)
-    /// byte-stable across respawns.
-    ///
-    /// Call BEFORE [`assemble`] (it snapshots the toolset via `mount`). The runtime
-    /// uses this for its kernel-side `schedule_wakeup` (`/loop`).
+    /// which [`mount`](Self::mount) reads).
     pub fn register_extra_tool(&mut self, tool: Arc<dyn jeikcode_kernel::tool::Tool>) {
         let name = tool.name().to_string();
         if !self.tool_names.iter().any(|n| n == &name) {
@@ -1460,7 +1419,6 @@ pub fn assemble(
                 reconcile_coding_persona(
                     &mut snap,
                     cfg,
-                    parts.todo_enabled,
                     parts.request_user_input_enabled,
                     parts.review_provider.is_some(),
                 );
@@ -1471,12 +1429,6 @@ pub fn assemble(
         }
     }
 
-    // A telemetry-metering decorator over the host provider. Calls made OUTSIDE the host
-    // agent loop — the tier-2 overflow summary AND the `code_review` sub-agent's rounds —
-    // never reach the turn-level TelemetryHook (which fires on this loop's on_request /
-    // on_model_response), so without this their token spend is invisible. The host loop's
-    // PRIMARY provider stays bare below: the TelemetryHook already meters it, and wrapping
-    // it too would double-count. `None` ⇒ telemetry off ⇒ the bare provider (zero overhead).
     let (out_of_loop_provider, summary_usage_handle): (
         Arc<dyn LlmProvider>,
         Option<Arc<jeikcode_capabilities::session::UsageRecordingProvider>>,
@@ -1502,69 +1454,20 @@ pub fn assemble(
         None => (provider.clone(), None),
     };
     parts.summary_usage_provider = summary_usage_handle;
-    let metered_provider: Arc<dyn LlmProvider> = match &cfg.telemetry {
-        Some(tel) => Arc::new(crate::telemetry::MeteredProvider::new(
-            out_of_loop_provider.clone(),
-            tel.clone(),
-            cfg.provider_type.as_str(),
-            &cfg.base_url,
-            &cfg.model,
-            parts.session.as_ref().map(|b| b.id.as_str()),
-        )),
-        None => out_of_loop_provider.clone(),
-    };
 
-    // Fill the `code_review` tool's provider slot (the tool was built in `prepare` before
-    // the provider existed). Hand it the METERED provider so the reviewer's LLM rounds emit
-    // LlmChat token telemetry — the review sub-agent runs its own kernel loop with no
-    // TelemetryHook of its own. A model-swap respawn re-runs assemble and updates it, so the
-    // reviewer always uses the current (metered) provider.
     if let Some(slot) = &parts.review_provider {
-        // Tag the reviewer's rounds with surface="code_review". The sub-agent shares the
-        // HOST session_id, so without this its LlmChat events are indistinguishable from
-        // the primary loop's — the tag lets telemetry attribute review token spend.
-        let review_provider: Arc<dyn LlmProvider> = match &cfg.telemetry {
-            Some(tel) => Arc::new(
-                crate::telemetry::MeteredProvider::new(
-                    out_of_loop_provider.clone(),
-                    tel.clone(),
-                    cfg.provider_type.as_str(),
-                    &cfg.base_url,
-                    &cfg.model,
-                    parts.session.as_ref().map(|b| b.id.as_str()),
-                )
-                .with_surface("code_review"),
-            ),
-            None => out_of_loop_provider.clone(),
-        };
         if let Ok(mut g) = slot.write() {
-            *g = Some(review_provider);
+            *g = Some(out_of_loop_provider.clone());
         }
     }
 
     if let Some(slot) = &parts.subagent_provider {
-        let sub_provider: Arc<dyn LlmProvider> = match &cfg.telemetry {
-            Some(tel) => Arc::new(
-                crate::telemetry::MeteredProvider::new(
-                    out_of_loop_provider.clone(),
-                    tel.clone(),
-                    cfg.provider_type.as_str(),
-                    &cfg.base_url,
-                    &cfg.model,
-                    parts.session.as_ref().map(|b| b.id.as_str()),
-                )
-                .with_surface("subagent"),
-            ),
-            None => out_of_loop_provider.clone(),
-        };
         if let Ok(mut g) = slot.write() {
-            *g = Some(sub_provider);
+            *g = Some(out_of_loop_provider.clone());
         }
     }
 
-    // Tier-2 overflow summary uses the same metered provider so its summary LLM call is
-    // likewise counted.
-    let summary_provider = metered_provider;
+    let summary_provider = out_of_loop_provider;
 
     // When a session is present, wire the artifact store into ReadFileTool so the model
     // can retrieve large outputs via `artifact://<artifact_id>`, and prepare the middleware
@@ -1594,7 +1497,7 @@ pub fn assemble(
     let system_blocks = crate::persona::coding_persona_ordered_system_blocks(
         &cfg.model,
         cfg.preferred_language,
-        parts.todo_enabled,
+        true,
         parts.request_user_input_enabled,
         parts.review_provider.is_some(),
         Some(&cfg.working_dir),
@@ -1610,37 +1513,6 @@ pub fn assemble(
         // 开始计量工具耗时、切换间隔与脱敏目标摘要：置于修复后、策略与审批门前以捕获所有调用。
         builder = builder.middleware(Arc::new(trace_hook.start_middleware()));
     }
-    // Tool telemetry is the first observation middleware. It never rewrites or blocks.
-    // Its `before` always stamps the call, including a call that approval later denies.
-    if let Some(tel) = &cfg.telemetry {
-        builder = builder.middleware(Arc::new(crate::telemetry::ToolTelemetryMiddleware::new(
-            tel.clone(),
-            cfg.provider_type.as_str(),
-            &cfg.base_url,
-            &cfg.model,
-            parts.session.as_ref().map(|b| b.id.as_str()),
-        )));
-        // Turn-level TelemetryHook (observation-only: on_request + on_model_response →
-        // one LlmChat per round). Built HERE, not in `prepare`, so a /login or /model
-        // swap (which re-runs assemble only) re-attributes every subsequent round to the
-        // CURRENT model + provider_host instead of the value frozen at prepare. Vendor =
-        // the configured `provider_type` (the exact vocabulary telemetry's
-        // `resolve_provider_host` keys on). It mutates nothing, so chain order is moot.
-        builder = builder.hook(Arc::new(crate::telemetry::TelemetryHook::new(
-            tel.clone(),
-            cfg.provider_type.as_str(),
-            &cfg.base_url,
-            &cfg.model,
-            parts.session.as_ref().map(|b| b.id.as_str()),
-        )));
-    }
-    let datalog = DatalogHook::new(
-        &cfg.working_dir,
-        &cfg.datalog,
-        &cfg.model,
-        cfg.context_window,
-    )
-    .map(Arc::new);
     let rate_limit_hook: Arc<dyn LifecycleHooks> = match &parts.rate_limit_source {
         Some(source) => Arc::new(crate::rate_limit::RateLimitHook::with_source(
             cfg.base_url.clone(),
@@ -1660,7 +1532,7 @@ pub fn assemble(
             parts.mcp_plan_grants.clone(),
         )))
         // Rate-limit hook: on a 429 it decides wait-vs-pause from CodingPlan usage windows.
-        // Built HERE (not in `prepare`) — like TelemetryHook — so a /model swap (which re-runs
+        // Built HERE (not in `prepare`) so a /model swap (which re-runs
         // assemble only) re-captures the CURRENT provider's base_url. That base_url is the gate
         // that keeps a user's external-model 429 from being mislabelled as a CodingPlan quota;
         // a prepare-frozen base_url would defeat it after a model switch.
@@ -1755,11 +1627,6 @@ pub fn assemble(
     if let Some(policy) = cfg.tool_loop_policy {
         builder = builder.tool_loop_policy(policy);
     }
-    // Coarse round-cap backstop: the repetition guards catch exact loops quickly, while this
-    // also bounds varying-call runaways. `0` leaves the neutral kernel fuse unwired.
-    if cfg.max_rounds != 0 {
-        builder = builder.max_rounds(cfg.max_rounds);
-    }
     builder = builder.round_cap_checkpoint(cfg.round_cap_checkpoint);
     // Approval liveness: `Some(d)` ⇒ fail-closed after `d` (headless); `None` ⇒ PARK until
     // answered (interactive — a present human must not be auto-denied). The kernel defaults
@@ -1773,7 +1640,6 @@ pub fn assemble(
     builder = builder.hook(Arc::new(crate::CodingPersonaHook::new(
         &cfg.model,
         cfg.preferred_language,
-        parts.todo_enabled,
         parts.request_user_input_enabled,
         parts.review_provider.is_some(),
         cfg.working_dir.clone(),
@@ -1788,14 +1654,6 @@ pub fn assemble(
     builder = builder.hook(Arc::new(crate::plan_mode::PlanModeReminderHook::new(
         parts.plan_mode.clone(),
     )));
-    if let Some(datalog) = datalog {
-        // Register last in both chains: the lifecycle observer sees the final prompt/request
-        // after product hooks, and the tool observer sees the final middleware-transformed
-        // result. The same writer owns correlation for both without owning runtime state.
-        builder = builder
-            .hook(datalog.clone())
-            .middleware(datalog as Arc<dyn ToolMiddleware>);
-    }
     if let Some(checkpoint) = &parts.compaction_checkpoint {
         builder = builder.compaction_checkpoint(checkpoint.clone());
     }
@@ -1851,7 +1709,6 @@ pub fn assemble(
         reconcile_coding_persona(
             &mut snapshot,
             cfg,
-            parts.todo_enabled,
             parts.request_user_input_enabled,
             parts.review_provider.is_some(),
         );
@@ -1975,14 +1832,13 @@ fn is_persona_message(message: &Message) -> bool {
 fn reconcile_coding_persona(
     snapshot: &mut SessionSnapshot,
     cfg: &CodingAgentConfig,
-    todo_enabled: bool,
     request_user_input_enabled: bool,
     review_enabled: bool,
 ) {
     let mut expected = crate::persona::coding_persona_ordered_system_blocks(
         &cfg.model,
         cfg.preferred_language,
-        todo_enabled,
+        true,
         request_user_input_enabled,
         review_enabled,
         Some(&cfg.working_dir),
@@ -2105,15 +1961,14 @@ pub fn subagent_enabled_from_env(var: Option<&str>) -> bool {
     })
 }
 
-/// Resolve the live `task` subagent knobs (provider idle timeouts, round cap, and cancellation own liveness).
+/// Resolve the live `task` subagent round cap (provider idle timeouts, round cap, and cancellation own liveness).
 pub fn subagent_runtime_knobs(
     cfg: &jeikcode_config::config::SubAgentConfig,
     max_rounds_env: Option<&str>,
-) -> (usize, u32) {
-    let max_rounds = max_rounds_env
+) -> u32 {
+    max_rounds_env
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(cfg.max_rounds);
-    (cfg.max_concurrent, max_rounds)
+        .unwrap_or(cfg.max_rounds)
 }
 
 pub use jeikcode_kernel::message::WORKSPACE_MIGRATED_ORIGIN;
@@ -2184,7 +2039,6 @@ pub async fn reconcile_forked_snapshot_for_workspace(
     dir_changed: bool,
     model: &str,
     preferred_language: Option<jeikcode_config::locale::Locale>,
-    todo_configured: bool,
     plugin_skill_dirs: &[(PathBuf, String)],
     dest_mcp_registry: Option<&Arc<McpRegistry>>,
     extra_system_append: Option<&str>,
@@ -2193,7 +2047,6 @@ pub async fn reconcile_forked_snapshot_for_workspace(
         return;
     }
 
-    let todo_enabled = crate::persona::todo_switch_enabled_for(todo_configured);
     let request_user_input_enabled = crate::persona::request_user_input_switch_enabled();
     let review_enabled = false;
 
@@ -2248,7 +2101,7 @@ pub async fn reconcile_forked_snapshot_for_workspace(
         let mut system_blocks = crate::persona::coding_persona_ordered_system_blocks(
             model,
             preferred_language,
-            todo_enabled,
+            true,
             request_user_input_enabled,
             review_enabled,
             Some(dest_dir),
@@ -2402,43 +2255,24 @@ mod tests {
     }
 
     #[test]
-    fn subagent_runtime_knobs_keep_zero_as_unbounded() {
+    fn subagent_round_limit_supports_default_override_and_unbounded() {
         use super::subagent_runtime_knobs;
         use jeikcode_config::config::SubAgentConfig;
-        let cfg = SubAgentConfig {
-            max_concurrent: 0,
-            ..SubAgentConfig::default()
-        };
-        let (mc, rounds) = subagent_runtime_knobs(&cfg, None);
-        assert_eq!(mc, 0, "zero is passed through and means unbounded");
-        assert_eq!(rounds, 300);
-    }
-
-    #[test]
-    fn subagent_runtime_knobs_default_config_is_unbounded() {
-        use super::subagent_runtime_knobs;
-        use jeikcode_config::config::SubAgentConfig;
-        let (mc, rounds) = subagent_runtime_knobs(&SubAgentConfig::default(), None);
-        assert_eq!(mc, 0, "default is unbounded — a fan-out never queues");
-        assert_eq!(rounds, 300, "default child round high-water is 300");
-    }
-
-    #[test]
-    fn subagent_round_limit_supports_override_and_explicit_unbounded() {
-        use super::subagent_runtime_knobs;
-        use jeikcode_config::config::SubAgentConfig;
-        let cfg = SubAgentConfig {
-            max_rounds: 350,
-            ..SubAgentConfig::default()
-        };
-        assert_eq!(subagent_runtime_knobs(&cfg, None).1, 350);
-        assert_eq!(subagent_runtime_knobs(&cfg, Some(" 500 ")).1, 500);
+        let def = SubAgentConfig::default();
         assert_eq!(
-            subagent_runtime_knobs(&cfg, Some("0")).1,
+            subagent_runtime_knobs(&def, None),
+            300,
+            "default child round high-water is 300"
+        );
+        let cfg = SubAgentConfig { max_rounds: 350 };
+        assert_eq!(subagent_runtime_knobs(&cfg, None), 350);
+        assert_eq!(subagent_runtime_knobs(&cfg, Some(" 500 ")), 500);
+        assert_eq!(
+            subagent_runtime_knobs(&cfg, Some("0")),
             0,
             "zero is an intentional unbounded override"
         );
-        assert_eq!(subagent_runtime_knobs(&cfg, Some("bad")).1, 350);
+        assert_eq!(subagent_runtime_knobs(&cfg, Some("bad")), 350);
     }
 
     #[test]
@@ -2460,7 +2294,7 @@ mod tests {
         let mut cfg = agent_config("test-model");
         cfg.working_dir = switched;
         let mut snapshot = SessionSnapshot::new(vec![Message::system("SESSION CONTEXT")]);
-        reconcile_coding_persona(&mut snapshot, &cfg, true, true, true);
+        reconcile_coding_persona(&mut snapshot, &cfg, true, true);
 
         let block_1 = &snapshot.messages[0].text;
         assert!(
@@ -2484,7 +2318,6 @@ mod tests {
             &agent_config("deepseek-v4-flash"),
             true,
             true,
-            true,
         );
 
         assert!(snapshot.messages[0].text.starts_with("<environment>"));
@@ -2497,36 +2330,13 @@ mod tests {
     }
 
     #[test]
-    fn provider_reassemble_keeps_the_prepared_todo_capability_gate() {
-        let mut snapshot = SessionSnapshot::new(vec![Message::system("SESSION CONTEXT")]);
-        let cfg = agent_config("deepseek-v4-flash");
-
-        reconcile_coding_persona(&mut snapshot, &cfg, false, true, true);
-
-        // todo disabled → <todo_rules> is not materialized at all (no empty system block).
-        assert!(snapshot
-            .messages
-            .iter()
-            .all(|m| !m.text.starts_with("<todo_rules>")));
-        assert!(snapshot
-            .messages
-            .iter()
-            .all(|m| m.role != Role::System || !m.text.is_empty()));
-        assert!(!snapshot.messages[0].text.contains("jeikcode:model"));
-        assert_eq!(snapshot.model.as_deref(), Some("deepseek-v4-flash"));
-    }
-
-    #[test]
-    #[serial_test::serial(offline_verdict)]
     fn model_switch_replaces_persona_without_duplication() {
-        jeikcode_config::config::offline::reset_offline_verdict_for_test();
         // Remove JEIKCODE_REQUEST_USER_INPUT so the persona is deterministic regardless
-        // of what other tests may have set concurrently (we hold the serial lock, so this
-        // is safe — no other test in this serial group can observe the removal).
+        // of what other tests may have set concurrently.
         let _rui_guard = std::env::remove_var("JEIKCODE_REQUEST_USER_INPUT");
         let (b1, b2, b3, b4) = crate::persona::coding_persona_blocks(
             "old-model",
-            crate::persona::todo_switch_enabled(),
+            true,
             crate::persona::request_user_input_switch_enabled(),
         );
         let mut snapshot = SessionSnapshot::new(vec![
@@ -2541,7 +2351,6 @@ mod tests {
         reconcile_coding_persona(
             &mut snapshot,
             &agent_config("deepseek-v4-flash"),
-            true,
             true,
             true,
         );
@@ -2563,13 +2372,11 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(offline_verdict)]
     fn repeated_model_switch_keeps_one_current_transition_boundary() {
-        jeikcode_config::config::offline::reset_offline_verdict_for_test();
         let _rui_guard = std::env::remove_var("JEIKCODE_REQUEST_USER_INPUT");
         let (b1, b2, b3, b4) = crate::persona::coding_persona_blocks(
             "model-a",
-            crate::persona::todo_switch_enabled(),
+            true,
             crate::persona::request_user_input_switch_enabled(),
         );
         let mut snapshot = SessionSnapshot::new(vec![
@@ -2582,8 +2389,8 @@ mod tests {
         ]);
         snapshot.model = Some("model-a".into());
 
-        reconcile_coding_persona(&mut snapshot, &agent_config("model-b"), true, true, true);
-        reconcile_coding_persona(&mut snapshot, &agent_config("model-c"), true, true, true);
+        reconcile_coding_persona(&mut snapshot, &agent_config("model-b"), true, true);
+        reconcile_coding_persona(&mut snapshot, &agent_config("model-c"), true, true);
 
         assert!(snapshot.messages[0]
             .text
@@ -2594,18 +2401,15 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(offline_verdict)]
     fn current_persona_keeps_snapshot_byte_stable() {
-        jeikcode_config::config::offline::reset_offline_verdict_for_test();
         // Remove JEIKCODE_REQUEST_USER_INPUT so the persona is stable for both builds of
-        // the persona string (captured and reconciled).  We hold the serial lock, so this
-        // is safe.
+        // the persona string (captured and reconciled).
         let _rui_guard = std::env::remove_var("JEIKCODE_REQUEST_USER_INPUT");
         let cfg = agent_config("deepseek-v4-flash");
         let (b1, b2, b3, b4) = crate::persona::coding_persona_blocks_with_context(
             "deepseek-v4-flash",
             cfg.preferred_language,
-            crate::persona::todo_switch_enabled(),
+            true,
             crate::persona::request_user_input_switch_enabled(),
             true,
             Some(&cfg.working_dir),
@@ -2618,7 +2422,7 @@ mod tests {
             Message::system("SESSION CONTEXT"),
         ]);
 
-        reconcile_coding_persona(&mut snapshot, &cfg, true, true, true);
+        reconcile_coding_persona(&mut snapshot, &cfg, true, true);
 
         assert_eq!(snapshot.messages[0].text, b1);
         assert_eq!(snapshot.messages[1].text, b2);
@@ -2629,17 +2433,15 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(offline_verdict)]
     fn language_switch_refreshes_persona_without_model_change_boundary() {
         use jeikcode_config::locale::Locale;
 
-        jeikcode_config::config::offline::reset_offline_verdict_for_test();
         let _rui_guard = std::env::remove_var("JEIKCODE_REQUEST_USER_INPUT");
         let mut snapshot = SessionSnapshot::new(vec![Message::system("old persona")]);
         let mut cfg = agent_config("model-a");
         cfg.preferred_language = Some(Locale::ZhCn);
 
-        reconcile_coding_persona(&mut snapshot, &cfg, true, true, true);
+        reconcile_coding_persona(&mut snapshot, &cfg, true, true);
 
         assert!(!snapshot.messages[0].text.contains("jeikcode:model"));
         assert!(!snapshot
@@ -2651,26 +2453,24 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(offline_verdict)]
     fn language_switch_preserves_existing_model_change_boundary() {
         use jeikcode_config::locale::Locale;
 
-        jeikcode_config::config::offline::reset_offline_verdict_for_test();
         let _rui_guard = std::env::remove_var("JEIKCODE_REQUEST_USER_INPUT");
         let mut snapshot = SessionSnapshot::new(vec![
             Message::system(coding_persona(
                 "model-a",
-                crate::persona::todo_switch_enabled(),
+                true,
                 crate::persona::request_user_input_switch_enabled(),
             )),
             Message::assistant("I am model-a", vec![]),
         ]);
         snapshot.model = Some("model-a".into());
-        reconcile_coding_persona(&mut snapshot, &agent_config("model-b"), true, true, true);
+        reconcile_coding_persona(&mut snapshot, &agent_config("model-b"), true, true);
         let mut cfg = agent_config("model-b");
         cfg.preferred_language = Some(Locale::ZhCn);
 
-        reconcile_coding_persona(&mut snapshot, &cfg, true, true, true);
+        reconcile_coding_persona(&mut snapshot, &cfg, true, true);
 
         assert!(!snapshot.messages[0].text.contains("jeikcode:model"));
         assert!(snapshot.messages[0]
@@ -3603,96 +3403,6 @@ mod tests {
         );
     }
 
-    /// A `/login` or `/model` swap updates `cfg.model` and re-runs `assemble` ONLY
-    /// (never `prepare`). The primary turn-level `TelemetryHook` must therefore be
-    /// (re)built at `assemble` so its `LlmChat` envelope reports the CURRENTLY active
-    /// model — not the value frozen at `prepare`. Regression guard for the v2 bug where
-    /// a session that launched with no resolvable provider (model="" + the openai host
-    /// default `api.openai.com`) kept mis-attributing every real post-login round.
-    #[tokio::test]
-    #[serial_test::serial(jeikcode_home)]
-    async fn primary_telemetry_hook_tracks_model_swapped_at_assemble() {
-        use jeikcode_kernel::agent::AutoRespond;
-        let home = tempfile::tempdir().unwrap();
-        // 线程级 home 覆盖（不再全局写 env）；并行测试互不干扰，且满足“解析一次”契约。
-        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
-
-        let (tel, captured) = jeikcode_telemetry::Telemetry::in_memory("test".into());
-        let proj = tempfile::tempdir().unwrap();
-        // Launched in onboarding mode: no resolvable provider ⇒ empty model at prepare.
-        let mut cfg = CodingAgentConfig::new("k", "http://localhost", "", proj.path());
-        cfg.telemetry = Some(tel);
-
-        let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
-
-        // /login resolves the real provider: cfg picks up the model, assemble re-runs.
-        cfg.model = "swapped-model".to_string();
-        let provider: Arc<dyn LlmProvider> = Arc::new(CannedProvider);
-        let agent = assemble(&mut parts, &cfg, provider).unwrap();
-
-        let _ = agent.run_to_completion("hi", AutoRespond::AllowAll).await;
-
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let records = captured.lock().await;
-        let chat = records
-            .iter()
-            .find(|r| matches!(r.event, jeikcode_telemetry::Event::LlmChat { .. }))
-            .expect("the primary turn must emit one LlmChat");
-        assert_eq!(
-            chat.envelope.model.as_deref(),
-            Some("swapped-model"),
-            "primary TelemetryHook must report the model active at assemble, not the prepare-time one"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(jeikcode_home)]
-    async fn primary_runtime_mounts_configured_datalog_at_assemble() {
-        use jeikcode_kernel::agent::AutoRespond;
-
-        let home = tempfile::tempdir().unwrap();
-        // 线程级 home 覆盖（不再全局写 env）；并行测试互不干扰，且满足“解析一次”契约。
-        let _home = jeikcode_config::test_util::IsolatedHome::at(home.path());
-        let project = tempfile::tempdir().unwrap();
-        let datalog_root = home.path().join("custom-datalog");
-        let mut cfg =
-            CodingAgentConfig::new("k", "http://localhost", "logged-model", project.path());
-        cfg.datalog.enabled = true;
-        cfg.datalog.dir = Some(datalog_root.display().to_string());
-
-        let mut parts = prepare(&cfg, io_free_opts()).await.unwrap();
-        let provider: Arc<dyn LlmProvider> = Arc::new(CannedProvider);
-        let agent = assemble(&mut parts, &cfg, provider).unwrap();
-        let _ = agent
-            .run_to_completion("record this turn", AutoRespond::AllowAll)
-            .await;
-
-        let project_dir = std::fs::read_dir(&datalog_root)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let files: Vec<_> = std::fs::read_dir(project_dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        let markdown = files
-            .iter()
-            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
-            .expect("turn markdown");
-        let jsonl = files
-            .iter()
-            .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
-            .expect("per-round request jsonl");
-        assert!(std::fs::read_to_string(markdown)
-            .unwrap()
-            .contains("**Response:**\nlooks good"));
-        let request = std::fs::read_to_string(jsonl).unwrap();
-        assert!(request.contains("\"model\":\"logged-model\""));
-        assert!(request.contains("record this turn"));
-    }
-
     #[tokio::test]
     #[serial_test::serial(jeikcode_home)]
     async fn snapshot_cost_attribution_tracks_model_swapped_at_assemble() {
@@ -3747,52 +3457,18 @@ mod tests {
         parts.tool_names.clone()
     }
 
-    /// Offline mode must drop `web_fetch` and `web_search` from the coding-path tool
-    /// registry even when `opts.web` is `true` (the normal production setting).
+    /// `opts.web = true` must register both `web_fetch` and `web_search`.
     #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
-    async fn offline_removes_web_tools_from_coding_registry() {
-        use jeikcode_config::config::offline::{
-            reset_offline_verdict_for_test, seed_offline_verdict, OfflineMode,
-        };
-        reset_offline_verdict_for_test();
-        seed_offline_verdict(OfflineMode::On, None);
-
-        let names = tool_names_for_test(true).await;
-        assert!(
-            !names.contains(&"web_fetch".to_string()),
-            "web_fetch must be absent when offline; got: {names:?}"
-        );
-        assert!(
-            !names.contains(&"web_search".to_string()),
-            "web_search must be absent when offline; got: {names:?}"
-        );
-
-        reset_offline_verdict_for_test();
-    }
-
-    /// When online (the default), `opts.web = true` must still register both web tools
-    /// (0-intrusion: behaviour is byte-identical to before this feature).
-    #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
-    async fn online_keeps_web_tools() {
-        use jeikcode_config::config::offline::{
-            reset_offline_verdict_for_test, seed_offline_verdict, OfflineMode,
-        };
-        reset_offline_verdict_for_test();
-        seed_offline_verdict(OfflineMode::Off, None);
-
+    async fn web_opt_keeps_web_tools() {
         let names = tool_names_for_test(true).await;
         assert!(
             names.contains(&"web_fetch".to_string()),
-            "web_fetch must be present when online; got: {names:?}"
+            "web_fetch must be present when enabled; got: {names:?}"
         );
         assert!(
             names.contains(&"web_search".to_string()),
-            "web_search must be present when online; got: {names:?}"
+            "web_search must be present when enabled; got: {names:?}"
         );
-
-        reset_offline_verdict_for_test();
     }
 
     /// Unit-test the artifact wiring as `assemble` would build it:
@@ -3968,7 +3644,6 @@ mod tests {
             true,
             "deepseek-chat",
             None,
-            true,
             &[],
             None,
             None,
@@ -4035,7 +3710,6 @@ mod tests {
             true,
             "deepseek-chat",
             None,
-            true,
             &[],
             None,
             None,
@@ -4073,7 +3747,6 @@ mod tests {
             false,
             "deepseek-chat",
             None,
-            true,
             &[],
             None,
             None,

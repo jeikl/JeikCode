@@ -62,24 +62,6 @@ fn list_round(id: &str, path: &str) -> Vec<StreamEvent> {
 }
 
 #[tokio::test]
-async fn coding_assembly_enables_the_round_fuse() {
-    let project = tempfile::tempdir().unwrap();
-    let provider = Arc::new(MockProvider::new(vec![
-        list_round("1", "."),
-        list_round("2", "./"),
-    ]));
-    let mut cfg = CodingAgentConfig::new("k", "http://localhost:0", "mock-model", project.path());
-    cfg.max_rounds = 2;
-
-    let outcome = build_coding_agent_with(&cfg, provider)
-        .run_to_completion("inspect using varied calls", AutoRespond::AllowAll)
-        .await;
-
-    assert_eq!(outcome.stop, StopReason::MaxRounds);
-    assert_eq!(outcome.tool_results.len(), 2);
-}
-
-#[tokio::test]
 async fn coding_assembly_enables_exact_stable_loop_detection() {
     let project = tempfile::tempdir().unwrap();
     let provider = Arc::new(MockProvider::new(vec![
@@ -88,8 +70,7 @@ async fn coding_assembly_enables_exact_stable_loop_detection() {
         list_round("3", "."),
         list_round("4", "."),
     ]));
-    let mut cfg = CodingAgentConfig::new("k", "http://localhost:0", "mock-model", project.path());
-    cfg.max_rounds = 20;
+    let cfg = CodingAgentConfig::new("k", "http://localhost:0", "mock-model", project.path());
 
     let outcome = build_coding_agent_with(&cfg, provider)
         .run_to_completion("repeat the same inspection", AutoRespond::AllowAll)
@@ -113,7 +94,6 @@ async fn coding_assembly_can_disable_exact_guard_for_intentional_repetition() {
         ],
     ]));
     let mut cfg = CodingAgentConfig::new("k", "http://localhost:0", "mock-model", project.path());
-    cfg.max_rounds = 20;
     cfg.tool_loop_policy = None;
 
     let outcome = build_coding_agent_with(&cfg, provider)

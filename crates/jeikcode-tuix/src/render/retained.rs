@@ -319,70 +319,6 @@ fn format_goal_row_phase(
     format!("{marker}{body}{meta}")
 }
 
-/// Loop marker: `⚡` (Lightning, U+26A1, Miscellaneous Symbols) when unicode is
-/// available, `*` fallback for legacy terminals. Width-1 + trailing space,
-/// matching the layout contract of `goal_marker`.
-fn loop_marker(unicode: bool) -> &'static str {
-    if unicode {
-        "⚡ "
-    } else {
-        "* "
-    }
-}
-
-/// The three display segments of the dedicated footer loop row, width-fitted:
-/// `(marker, label, meta)`. Mirrors `goal_row_parts` exactly — marker in Brand
-/// color, label in normal text, meta (` · round N · elapsed`) muted.
-///
-/// `round` is shown verbatim (callers pass a 1-based value). Elapsed `13s`
-/// under a minute else `2m13s`. The meta is RESERVED; label fills the rest and
-/// is truncated with `…`. CJK/width-safe via `crate::width`.
-fn loop_row_parts(
-    label: &str,
-    round: u32,
-    elapsed_secs: u64,
-    max_cols: usize,
-    unicode: bool,
-) -> (&'static str, String, String) {
-    let marker = loop_marker(unicode);
-    let m = elapsed_secs / 60;
-    let s = elapsed_secs % 60;
-    let elapsed = if m == 0 {
-        format!("{s}s")
-    } else {
-        format!("{m}m{s}s")
-    };
-    let icon_w = crate::width::display_width(marker);
-    let meta = format!(" · round {round} · {elapsed}");
-    let meta_w = crate::width::display_width(&meta);
-    let label_budget = max_cols.saturating_sub(icon_w).saturating_sub(meta_w);
-    if label_budget == 0 {
-        // Too narrow for any label — drop it, keep marker + round/elapsed.
-        let bare = format!("round {round} · {elapsed}");
-        let meta_only = crate::width::truncate_to_width(&bare, max_cols.saturating_sub(icon_w));
-        return (marker, String::new(), meta_only);
-    }
-    let lbl = crate::width::truncate_with_ellipsis(label, label_budget);
-    (marker, lbl, meta)
-}
-
-/// Full loop-row text joined. Thin wrapper over [`loop_row_parts`] for tests.
-#[cfg(test)]
-fn format_loop_row(
-    label: &str,
-    round: u32,
-    elapsed_secs: u64,
-    max_cols: usize,
-    unicode: bool,
-) -> String {
-    let (marker, lbl, meta) = loop_row_parts(label, round, elapsed_secs, max_cols, unicode);
-    format!("{marker}{lbl}{meta}")
-}
-
-/// Max rows the footer todo panel may occupy, INCLUDING the spacer + header. The
-/// panel is additionally clamped against screen height by the caller. When the whole
-/// list fits within the budget it renders every item; otherwise it folds (see
-/// `todo_panel_rows`). No blank padding — a short list shows short.
 const MAX_TODO_PANEL_ROWS: usize = 7;
 /// Header + at most three live children + one folded terminal/pending summary.
 const MAX_SUBTASK_PANEL_ROWS: usize = 6;
@@ -2956,20 +2892,6 @@ impl<W: Write + Send> RetainedRenderer<W> {
         self.build_marker_row(marker, &body, &meta)
     }
 
-    /// Build the dedicated loop row (one full-width line, shown only while a
-    /// `/loop` is active). Sits in the same slot as the goal row — goal and loop
-    /// are mutually exclusive in practice. `⚡` marker, label, ` · round N · elapsed`.
-    fn build_loop_row(&self, ls: &crate::render::LoopStatus, rule_width: usize) -> Vec<Cell> {
-        let (marker, label, meta) = loop_row_parts(
-            &scrub_controls(&ls.label),
-            ls.round,
-            ls.elapsed_secs,
-            rule_width.max(1),
-            self.caps.unicode_symbols,
-        );
-        self.build_marker_row(marker, &label, &meta)
-    }
-
     /// Effective panel height cap: `MAX_TODO_PANEL_ROWS`, clamped so the panel
     /// never claims more than the screen can spare (rules + one input + status).
     fn todo_panel_cap(&self) -> usize {
@@ -3007,8 +2929,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 || !self.status.cwd.is_empty()
                 || self.status.hint.is_some(),
         );
-        let goal_rows =
-            usize::from(self.status.goal.is_some() || self.status.loop_status.is_some());
+        let goal_rows = usize::from(self.status.goal.is_some());
         let input_chrome = if hide_input_box {
             1 // shared top rule
         } else {
@@ -4360,14 +4281,9 @@ impl<W: Write + Send> RetainedRenderer<W> {
             || !self.status.cwd.is_empty()
             || self.status.hint.is_some();
         let status_rows = if has_status { 1 } else { 0 };
-        // Dedicated goal/loop row: one full-width line above the status row, shown
-        // while a `/goal` OR `/loop` is active (they are mutually exclusive in
-        // practice, so at most one row is ever reserved here).
-        let goal_rows = if self.status.goal.is_some() || self.status.loop_status.is_some() {
-            1
-        } else {
-            0
-        };
+        // Dedicated goal row: one full-width line above the status row, shown
+        // while a `/goal` is active.
+        let goal_rows = if self.status.goal.is_some() { 1 } else { 0 };
         // Modal input always wins the scarce interactive footer area. While a
         // Task fan-out is active it owns the expanded top-panel slot and the
         // standing TodoWrite panel collapses completely until Task finishes.
@@ -4491,15 +4407,10 @@ impl<W: Write + Send> RetainedRenderer<W> {
         } else {
             None
         };
-        // Goal and loop rows occupy the same slot (at most one is shown at a
-        // time).  Goal takes priority if somehow both are set.
-        let goal_cells: Option<Vec<Cell>> = if let Some(g) = status_clone.goal.as_ref() {
-            Some(self.build_goal_row(g, rule_width))
-        } else if let Some(ls) = status_clone.loop_status.as_ref() {
-            Some(self.build_loop_row(ls, rule_width))
-        } else {
-            None
-        };
+        let goal_cells: Option<Vec<Cell>> = status_clone
+            .goal
+            .as_ref()
+            .map(|g| self.build_goal_row(g, rule_width));
         let todo_cells: Vec<Vec<Cell>> = status_clone
             .todo
             .as_ref()
@@ -5172,11 +5083,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
             || !self.status.cwd.is_empty()
             || self.status.hint.is_some();
         let status_rows = if has_status { 1 } else { 0 };
-        let goal_rows = if self.status.goal.is_some() || self.status.loop_status.is_some() {
-            1
-        } else {
-            0
-        };
+        let goal_rows = if self.status.goal.is_some() { 1 } else { 0 };
         let approval_rows = self.modal_panel_rows();
         let subtask_rows = if approval_rows == 0 {
             self.status
@@ -5272,8 +5179,7 @@ impl<W: Write + Send> RetainedRenderer<W> {
                 || !self.status.cwd.is_empty()
                 || self.status.hint.is_some(),
         );
-        let goal_rows =
-            usize::from(self.status.goal.is_some() || self.status.loop_status.is_some());
+        let goal_rows = usize::from(self.status.goal.is_some());
         let modal_rows = self.modal_panel_rows();
         let subtask_rows = if modal_rows == 0 {
             self.status
@@ -9534,38 +9440,6 @@ mod tests {
     }
 
     #[test]
-    fn loop_row_shows_label_round_and_elapsed() {
-        let row = format_loop_row("检查构建状态", 3, 133, 80, true);
-
-        assert!(row.starts_with("⚡ "), "lightning marker present: {row}");
-        assert!(row.contains("检查构建状态"), "full label kept: {row}");
-        assert!(
-            row.contains("· round 3 · 2m13s"),
-            "round/elapsed shown: {row}"
-        );
-    }
-
-    #[test]
-    fn loop_row_uses_ascii_marker_when_unicode_is_disabled() {
-        let row = format_loop_row("check", 2, 9, 80, false);
-
-        assert!(row.starts_with("* "), "ascii marker present: {row}");
-        assert!(!row.contains('⚡'), "unicode marker omitted: {row}");
-    }
-
-    #[test]
-    fn loop_row_truncates_label_without_dropping_metadata() {
-        let row = format_loop_row(&"x".repeat(200), 7, 5, 40, true);
-
-        assert!(
-            crate::width::display_width(&row) <= 40,
-            "row fits width: {row}"
-        );
-        assert!(row.contains("· round 7 · 5s"), "metadata survives: {row}");
-        assert!(row.contains('…'), "label uses an ellipsis: {row}");
-    }
-
-    #[test]
     fn ctx_usage_keeps_round_window_clean() {
         // 128k window is the common default — render as `128k`, not `128.0k`.
         assert_eq!(format_ctx_usage(50_000, 128_000), "50.0k/128k tok (39%)");
@@ -9787,7 +9661,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,
@@ -10158,7 +10031,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,
@@ -10214,7 +10086,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,
@@ -10289,7 +10160,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,
@@ -10340,7 +10210,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,
@@ -10395,7 +10264,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,
@@ -10450,7 +10318,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,
@@ -10489,7 +10356,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,
@@ -22067,7 +21933,6 @@ mod tests {
             session_name: None,
             reasoning_effort: None,
             goal: None,
-            loop_status: None,
             todo: None,
             subtasks: None,
             approval: None,

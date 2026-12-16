@@ -2298,6 +2298,14 @@ export function Chat({
       return;
     }
     void refreshSessionTasks(sessionId);
+    const onConfigReload = () => {
+      const targetSid = activeIdRef.current ?? sessionId;
+      if (targetSid) void refreshSessionTasks(targetSid);
+    };
+    window.addEventListener('jeikcode:config-reloaded', onConfigReload);
+    return () => {
+      window.removeEventListener('jeikcode:config-reloaded', onConfigReload);
+    };
   }, [sessionId, refreshSessionTasks]);
   /** Last applied server snapshot stamp per session (daemon instance + revision). */
   const todoStampBySessionRef = useRef(new Map<string, RevisionStamp>());

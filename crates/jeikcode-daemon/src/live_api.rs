@@ -17,7 +17,6 @@ use jeikcode_capabilities::tools::PermissionDecision;
 use jeikcode_coding::runtime::{CodingRuntimeEvent, CompactionCompletion};
 use jeikcode_config::config::Config;
 use jeikcode_kernel::message::{ImageContent, Message as KernelMessage, SessionSnapshot};
-use jeikcode_telemetry::Telemetry;
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -953,7 +952,6 @@ pub(crate) fn chat_runtime_config(
     config: &Config,
     provider_name: &str,
     working_dir: &Path,
-    telemetry: Arc<Telemetry>,
 ) -> jeikcode_coding::CodingRuntimeConfig {
     // Resolve through the boundary so a new-schema / folded-CodingPlan selection
     // (which no longer lives in `config.providers`) still builds a runtime.
@@ -967,14 +965,11 @@ pub(crate) fn chat_runtime_config(
             None,
             config.language,
         )),
-        todo: config.tools.todo.clone(),
         provider_name: provider_name.to_string(),
         working_dir: working_dir.to_path_buf(),
         context_window: p.map(|p| p.context_window as u32).unwrap_or(128_000),
         max_tokens: p.and_then(|p| p.max_tokens).map(|m| m as u32),
         mcp: true,
-        telemetry: Some(telemetry),
-        datalog: config.datalog.clone(),
         reasoning_history: p.and_then(|p| p.reasoning_history.clone()),
         reasoning_effort: p.and_then(|p| p.reasoning_effort.clone()),
         provider_type: p
@@ -1000,16 +995,6 @@ pub(crate) fn chat_runtime_config(
         keep_interrupted_context: true,
         user_agent: p.and_then(|p| p.user_agent.clone()),
         skip_tls_verify: p.map(|p| p.skip_tls_verify).unwrap_or(false),
-        loop_max_rounds: jeikcode_coding::resolve_loop_max_rounds(
-            config.loop_config.max_rounds,
-            std::env::var("JEIKCODE_LOOP_MAX_ROUNDS").ok().as_deref(),
-        ),
-        // Turn-level round cap. Reuse the canonical resolver (env > TOML) instead
-        // of re-implementing the parse — same pattern as loop_max_rounds above.
-        turn_max_rounds: jeikcode_coding::resolve_turn_max_rounds(
-            config.coding.max_rounds,
-            std::env::var("JEIKCODE_TURN_MAX_ROUNDS").ok().as_deref(),
-        ),
         compact_threshold: {
             let shared = crate::api_config::shared_context_compaction_config();
             let val = shared
@@ -1067,9 +1052,8 @@ pub(crate) fn live_runtime_config(
     config: &Config,
     provider_name: &str,
     working_dir: &Path,
-    telemetry: Arc<Telemetry>,
 ) -> jeikcode_coding::CodingRuntimeConfig {
-    let mut runtime = chat_runtime_config(config, provider_name, working_dir, telemetry);
+    let mut runtime = chat_runtime_config(config, provider_name, working_dir);
     runtime.interactive = true;
     runtime
 }
@@ -1167,9 +1151,8 @@ pub(crate) fn session_chat_runtime_config(
     provider_name: &str,
     working_dir: &Path,
     session_id: Option<&str>,
-    telemetry: Arc<Telemetry>,
 ) -> jeikcode_coding::CodingRuntimeConfig {
-    let mut runtime = chat_runtime_config(config, provider_name, working_dir, telemetry);
+    let mut runtime = chat_runtime_config(config, provider_name, working_dir);
     apply_session_effort_override(&mut runtime, working_dir, session_id);
     runtime
 }
@@ -1180,9 +1163,8 @@ pub(crate) fn session_live_runtime_config(
     provider_name: &str,
     working_dir: &Path,
     session_id: Option<&str>,
-    telemetry: Arc<Telemetry>,
 ) -> jeikcode_coding::CodingRuntimeConfig {
-    let mut runtime = live_runtime_config(config, provider_name, working_dir, telemetry);
+    let mut runtime = live_runtime_config(config, provider_name, working_dir);
     apply_session_effort_override(&mut runtime, working_dir, session_id);
     runtime
 }
@@ -3006,7 +2988,6 @@ pub(crate) async fn live_stream(
     let mode = live_session_approval_mode_async(sid.as_deref()).await;
     let join = match crate::native_live::ensure_headless_runtime(
         wd.clone(),
-        state.telemetry.clone(),
         live_current_provider(),
         native_runtime_mode(mode),
         sid,
@@ -3430,7 +3411,6 @@ pub(crate) async fn preprocess_image_caption(
     config: &Config,
     active_model: &str,
     working_dir: &std::path::Path,
-    telemetry: std::sync::Arc<jeikcode_telemetry::Telemetry>,
     session_id: Option<&str>,
     message: &str,
     images: &[ImageContent],
@@ -3491,7 +3471,6 @@ pub(crate) async fn preprocess_image_caption(
         config,
         &vl_name,
         working_dir,
-        telemetry,
     ));
     let factory = crate::runtime_host::coding_provider_factory();
     let sid = session_id.filter(|s| !s.is_empty()).map(|s| s.to_string());
@@ -3609,7 +3588,6 @@ async fn preprocess_live_caption(
     provider_name: Option<&str>,
     session_id: Option<&str>,
     working_dir: &std::path::Path,
-    telemetry: std::sync::Arc<jeikcode_telemetry::Telemetry>,
 ) -> String {
     if images.is_empty() {
         return message.to_string();
@@ -3629,7 +3607,6 @@ async fn preprocess_live_caption(
         &config,
         &active_model,
         working_dir,
-        telemetry,
         session_id,
         message,
         images,
@@ -3639,7 +3616,7 @@ async fn preprocess_live_caption(
 
 pub(crate) async fn live_message(
     State(state): State<AppState>,
-    Extension(_client_mode): Extension<jeikcode_telemetry::SessionMode>,
+    Extension(_client_mode): Extension<crate::SessionMode>,
     Json(req): Json<LiveMessageReq>,
 ) -> impl IntoResponse {
     let working_dir = { state.project.read().await.working_dir.clone() };
@@ -3688,7 +3665,6 @@ pub(crate) async fn live_message(
                 let mode = live_session_approval_mode_async(Some(&session_id)).await;
                 if let Err(error) = crate::native_live::ensure_registry_runner(
                     wd.clone(),
-                    state.telemetry.clone(),
                     bootstrap_provider.clone(),
                     native_runtime_mode(mode),
                     session_id.clone(),
@@ -3758,7 +3734,6 @@ pub(crate) async fn live_message(
                             requested,
                             &wd,
                             Some(&session_id),
-                            state.telemetry.clone(),
                         );
                         let next =
                             crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
@@ -3798,7 +3773,6 @@ pub(crate) async fn live_message(
                     Some(&provider_name),
                     Some(&session_id),
                     &wd,
-                    state.telemetry.clone(),
                 )
                 .await;
                 stash_vl_display_images_async(&wd, &session_id, &runtime_text, &original_images)
@@ -3843,7 +3817,6 @@ pub(crate) async fn live_message(
     let mode = live_session_approval_mode_async(sid.as_deref()).await;
     let join = match crate::native_live::ensure_headless_runtime(
         live_current_working_dir(&working_dir),
-        state.telemetry.clone(),
         bootstrap_provider,
         native_runtime_mode(mode),
         sid,
@@ -3895,7 +3868,6 @@ pub(crate) async fn live_message(
                 &requested_provider,
                 &join.binding.working_dir,
                 Some(&join.binding.session_id),
-                state.telemetry.clone(),
             );
             let next = crate::kernel_runtime::coding_config_from_runtime(&runtime_config);
             if let Err(error) =
@@ -3929,7 +3901,6 @@ pub(crate) async fn live_message(
         Some(&provider_name),
         Some(&join.binding.session_id),
         &join.binding.working_dir,
-        state.telemetry.clone(),
     )
     .await;
     // VL preprocessing produced a caption ⇒ the runtime strips the image from the
@@ -4143,7 +4114,6 @@ async fn try_queue_runtime_switch(
     provider_selection: &str,
     working_dir: &std::path::Path,
     session_id: Option<&str>,
-    telemetry: Arc<crate::Telemetry>,
     registry_managed: bool,
     hub_binding: Option<&crate::live_hub::LiveBinding>,
 ) -> QueueRuntimeSwitchOutcome {
@@ -4154,21 +4124,9 @@ async fn try_queue_runtime_switch(
         return QueueRuntimeSwitchOutcome::Deferred;
     };
     let runtime_config = if registry_managed {
-        session_live_runtime_config(
-            config,
-            provider_selection,
-            working_dir,
-            Some(sid),
-            telemetry,
-        )
+        session_live_runtime_config(config, provider_selection, working_dir, Some(sid))
     } else {
-        session_chat_runtime_config(
-            config,
-            provider_selection,
-            working_dir,
-            Some(sid),
-            telemetry,
-        )
+        session_chat_runtime_config(config, provider_selection, working_dir, Some(sid))
     };
     if let Ok((requested_at, provider_name, model, reasoning_effort)) =
         queue_runtime_model_switch(handle, &runtime_config).await
@@ -4217,7 +4175,6 @@ pub(crate) async fn reload_or_queue_session_provider(
                 target,
                 &join.binding.working_dir,
                 Some(session_id),
-                state.telemetry.clone(),
             );
             let fingerprint = crate::native_live::session_provider_fingerprint(
                 config,
@@ -4254,7 +4211,6 @@ pub(crate) async fn reload_or_queue_session_provider(
                         target,
                         &join.binding.working_dir,
                         Some(session_id),
-                        state.telemetry.clone(),
                         registry_managed,
                         Some(&join.binding),
                     )
@@ -4283,21 +4239,9 @@ pub(crate) async fn reload_or_queue_session_provider(
         if let Some(handle) = handle {
             use jeikcode_coding::runtime::RuntimePhase;
             let runtime_config = if registry_managed {
-                session_live_runtime_config(
-                    config,
-                    target,
-                    session_wd,
-                    Some(session_id),
-                    state.telemetry.clone(),
-                )
+                session_live_runtime_config(config, target, session_wd, Some(session_id))
             } else {
-                session_chat_runtime_config(
-                    config,
-                    target,
-                    session_wd,
-                    Some(session_id),
-                    state.telemetry.clone(),
-                )
+                session_chat_runtime_config(config, target, session_wd, Some(session_id))
             };
             if matches!(
                 handle.status().phase,
@@ -4309,7 +4253,6 @@ pub(crate) async fn reload_or_queue_session_provider(
                     target,
                     session_wd,
                     Some(session_id),
-                    state.telemetry.clone(),
                     registry_managed,
                     None,
                 )
@@ -4343,7 +4286,6 @@ pub(crate) async fn reload_or_queue_session_provider(
                             target,
                             session_wd,
                             Some(session_id),
-                            state.telemetry.clone(),
                             registry_managed,
                             None,
                         )
@@ -4370,7 +4312,6 @@ async fn try_queue_active_runtime_switch(
     requested_provider: &str,
     working_dir: &std::path::Path,
     session_id: Option<&str>,
-    telemetry: Arc<crate::Telemetry>,
     registry_managed: bool,
     hub_binding: Option<&crate::live_hub::LiveBinding>,
 ) -> Json<serde_json::Value> {
@@ -4380,7 +4321,6 @@ async fn try_queue_active_runtime_switch(
         provider_selection,
         working_dir,
         session_id,
-        telemetry,
         registry_managed,
         hub_binding,
     )
@@ -4543,7 +4483,6 @@ pub(crate) async fn live_provider(
             &req.provider,
             &join.binding.working_dir,
             requested_session_id.as_deref(),
-            state.telemetry.clone(),
         );
         match crate::native_live::reload_provider(
             &join.binding,
@@ -4590,7 +4529,6 @@ pub(crate) async fn live_provider(
                             &requested_provider,
                             &join.binding.working_dir,
                             Some(sid),
-                            state.telemetry.clone(),
                             registry_managed,
                             Some(&join.binding),
                         )
@@ -4668,7 +4606,6 @@ pub(crate) async fn live_provider(
                 &requested_provider,
                 &session_wd,
                 requested_session_id.as_deref(),
-                state.telemetry.clone(),
                 registry_managed,
                 None,
             )
@@ -4681,7 +4618,6 @@ pub(crate) async fn live_provider(
         &req.provider,
         &session_wd,
         requested_session_id.as_deref(),
-        state.telemetry.clone(),
     );
     match handle
         .reassemble_provider(crate::kernel_runtime::coding_config_from_runtime(
@@ -4711,7 +4647,6 @@ pub(crate) async fn live_provider(
                 &requested_provider,
                 &session_wd,
                 requested_session_id.as_deref(),
-                state.telemetry.clone(),
                 registry_managed,
                 None,
             )
@@ -5673,7 +5608,6 @@ pub(crate) async fn live_reasoning_effort(
                 &target,
                 &binding.working_dir,
                 Some(&binding.session_id),
-                state.telemetry.clone(),
             );
             let reload_result = match crate::native_live::session_provider_fingerprint(
                 &config,
@@ -5709,7 +5643,6 @@ pub(crate) async fn live_reasoning_effort(
                                 &target,
                                 &binding.working_dir,
                                 Some(&binding.session_id),
-                                state.telemetry.clone(),
                                 registry_managed,
                                 Some(&binding),
                             )
@@ -7005,43 +6938,17 @@ mod tests {
     // （有图的 VL 流式路径覆盖在 jeikcode_coding::vision::run_vl_caption 的单测里。）
     #[tokio::test]
     async fn preprocess_live_caption_is_passthrough_without_images() {
-        // Disabled telemetry + throwaway dir: empty images short-circuit BEFORE
-        // any provider build, so neither is exercised — just needed to type-check.
-        let telemetry = jeikcode_telemetry::Telemetry::init(
-            jeikcode_telemetry::config::ResolvedConfig {
-                state: jeikcode_telemetry::config::TelemetryState::Disabled("test"),
-                endpoint: String::new(),
-                jeikcode_dir: std::env::temp_dir(),
-            },
-            "test".into(),
-        );
-        let out = preprocess_live_caption(
-            "看下这个图片",
-            &[],
-            None,
-            None,
-            &std::env::temp_dir(),
-            telemetry,
-        )
-        .await;
+        let out =
+            preprocess_live_caption("看下这个图片", &[], None, None, &std::env::temp_dir()).await;
         assert_eq!(out, "看下这个图片");
     }
 
     #[test]
     fn live_runtime_config_parks_interactive_requests_without_timeout() {
-        let telemetry = jeikcode_telemetry::Telemetry::init(
-            jeikcode_telemetry::config::ResolvedConfig {
-                state: jeikcode_telemetry::config::TelemetryState::Disabled("test"),
-                endpoint: String::new(),
-                jeikcode_dir: std::env::temp_dir(),
-            },
-            "test".into(),
-        );
         let runtime = live_runtime_config(
             &jeikcode_config::config::Config::default(),
             "missing-test-provider",
             &std::env::temp_dir(),
-            telemetry,
         );
         assert!(runtime.interactive);
         assert_eq!(
@@ -7190,7 +7097,6 @@ mod tests {
         let mut runtime_cfg = jeikcode_coding::CodingRuntimeConfig::from_config(
             &config,
             std::path::Path::new("."),
-            None,
             None,
             false,
             false,
@@ -7806,7 +7712,6 @@ mod tests {
             &config,
             dir.path(),
             None,
-            None,
             false,
             false,
         );
@@ -7818,14 +7723,12 @@ mod tests {
             &config,
             dir.path(),
             None,
-            None,
             false,
             false,
         );
         let mut rt_s2 = jeikcode_coding::CodingRuntimeConfig::from_config(
             &config,
             dir.path(),
-            None,
             None,
             false,
             false,
@@ -7868,7 +7771,6 @@ mod tests {
         let mut runtime = jeikcode_coding::CodingRuntimeConfig::from_config(
             &config,
             dir.path(),
-            None,
             None,
             false,
             false,

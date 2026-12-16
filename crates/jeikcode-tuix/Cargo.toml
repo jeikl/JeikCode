@@ -24,7 +24,6 @@ jeikcode-coding = { path = "../jeikcode-coding" }
 jeikcode-kernel = { path = "../jeikcode-kernel" }
 zeroize = "1"
 jeikcode-daemon = { path = "../jeikcode-daemon" }
-jeikcode-telemetry = { path = "../jeikcode-telemetry" }
 anyhow = "1"
 uuid = { version = "1", features = ["v4"] }
 crossterm = "0.29"

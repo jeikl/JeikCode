@@ -22,7 +22,6 @@ pub(super) fn ja(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "MCP サーバー状態を表示".into(),
         Msg::WelcomeTipPlan => "Plan モードの表示・切替".into(),
         Msg::WelcomeTipSession => "新しいセッションを開始".into(),
-        Msg::WelcomeTipLoop => "定期実行・ループタスクの設定".into(),
         Msg::WelcomeTipGoal => "目標駆動モードの設定".into(),
         Msg::WelcomeTipInit => "プロジェクト設定を初期化".into(),
         Msg::WelcomeTipLanguage => "表示言語を切り替える".into(),

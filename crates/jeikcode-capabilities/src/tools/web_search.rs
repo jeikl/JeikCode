@@ -21,17 +21,6 @@ fn web_request_secs() -> u64 {
     super::tool_timeouts().web_request_secs
 }
 
-/// Flip the offline verdict toward offline on a transport failure (offline_mode="auto"
-/// self-correction). No-op unless the `offline` feature is enabled (which pulls the
-/// config leaf) AND the verdict is currently Auto-optimistic. Called ONLY on genuine
-/// connection failures (reqwest send() error), never on a completed HTTP response.
-#[cfg(feature = "offline")]
-fn note_network_unreachable() {
-    jeikcode_config::config::offline::mark_network_unreachable();
-}
-#[cfg(not(feature = "offline"))]
-fn note_network_unreachable() {}
-
 /// Which backend `web_search` queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchProvider {
@@ -145,10 +134,6 @@ impl Tool for WebSearchTool {
     }
     // read-only search → Safe.
     async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
-        if jeikcode_config::config::offline::is_offline_active() {
-            return err("web_search is disabled: offline / air-gap mode is active");
-        }
-
         let a: Args = match serde_json::from_str(args) {
             Ok(a) => a,
             Err(e) => {
@@ -209,7 +194,6 @@ impl WebSearchTool {
         {
             Ok(r) => r,
             Err(e) => {
-                note_network_unreachable();
                 return fail(format!(
                     "Exa web search could not reach mcp.exa.ai for '{query}': {e}"
                 ));
@@ -251,7 +235,6 @@ impl WebSearchTool {
         {
             Ok(r) => r,
             Err(e) => {
-                note_network_unreachable();
                 return fail(format!("web_search: request failed for '{query}': {e}."));
             }
         };
@@ -564,50 +547,5 @@ mod tests {
     #[test]
     fn strip_html_tags_decodes_entities() {
         assert_eq!(strip_html_tags("<b>a</b> &amp; <i>b</i>"), "a & b");
-    }
-
-    #[cfg(feature = "offline")]
-    #[test]
-    #[serial_test::serial(offline_verdict)]
-    fn auto_flips_offline_on_transport_failure() {
-        use jeikcode_config::config::offline::{
-            is_offline_active, reset_offline_verdict_for_test, seed_offline_verdict, OfflineMode,
-        };
-        reset_offline_verdict_for_test();
-        seed_offline_verdict(OfflineMode::Auto, None);
-        assert!(!is_offline_active());
-        note_network_unreachable();
-        assert!(
-            is_offline_active(),
-            "auto flips offline after a web_search transport failure"
-        );
-        reset_offline_verdict_for_test();
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
-    async fn test_web_search_denied_in_offline_mode() {
-        use jeikcode_config::config::offline::{seed_offline_verdict, OfflineMode};
-        use tokio_util::sync::CancellationToken;
-
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                jeikcode_config::config::offline::seed_offline_verdict(OfflineMode::Off, None);
-            }
-        }
-        let _guard = ResetGuard;
-
-        seed_offline_verdict(OfflineMode::On, None);
-        let tool = WebSearchTool::duckduckgo();
-        let ctx = ToolContext {
-            working_dir: std::path::PathBuf::from("."),
-            cancel: CancellationToken::new(),
-            progress: jeikcode_kernel::tool::ProgressSink::noop(),
-            requester: None,
-        };
-        let res = tool.execute(r#"{"query":"rust async"}"#, &ctx).await;
-        assert!(res.is_error);
-        assert!(res.content.contains("offline / air-gap mode is active"));
     }
 }

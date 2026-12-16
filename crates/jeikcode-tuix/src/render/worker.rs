@@ -93,7 +93,6 @@ enum RenderCmd {
     SetTitle(String),
     /// Approval notification terminal I/O, serialized with renderer output.
     NotifyApproval {
-        config: jeikcode_config::config::NotificationConfig,
         tool_name: String,
         detail: String,
         working_dir: std::path::PathBuf,
@@ -246,13 +245,11 @@ impl Renderer for TaskRenderer {
 
     fn notify_approval(
         &mut self,
-        config: jeikcode_config::config::NotificationConfig,
         tool_name: String,
         detail: String,
         working_dir: std::path::PathBuf,
     ) {
         let _ = self.cmd_tx.send(RenderCmd::NotifyApproval {
-            config,
             tool_name,
             detail,
             working_dir,
@@ -463,13 +460,12 @@ fn run_worker(
                 inner.scroll_to_next_user_message();
             }
             RenderCmd::NotifyApproval {
-                config,
                 tool_name,
                 detail,
                 working_dir,
             } => {
                 crate::tuix_trace!("APV", "stage=notification_worker_begin");
-                inner.notify_approval(config, tool_name, detail, working_dir);
+                inner.notify_approval(tool_name, detail, working_dir);
                 crate::tuix_trace!("APV", "stage=notification_worker_end");
             }
             RenderCmd::UnstickInputParser => {
@@ -659,7 +655,6 @@ mod tests {
         }
         fn notify_approval(
             &mut self,
-            _config: jeikcode_config::config::NotificationConfig,
             _tool_name: String,
             _detail: String,
             _working_dir: std::path::PathBuf,
@@ -734,7 +729,6 @@ mod tests {
         let (mut r, counts) = setup();
         r.render(UiLine::User("approval card painted first".into()));
         r.notify_approval(
-            jeikcode_config::config::NotificationConfig::default(),
             "Bash".into(),
             "rm /tmp/example".into(),
             std::path::PathBuf::from("/tmp"),

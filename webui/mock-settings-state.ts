@@ -343,6 +343,97 @@ export class MockSettingsStore {
     image_compression_mode: 'auto' as ImageCompressionMode,
   };
 
+  /** 进程与工具执行设置 Mock 状态（对应 RuntimeSettingsConfig）。 */
+  runtimeSettings = {
+    bash: {
+      max_timeout_secs: 3600,
+    },
+    tool_timeouts: {
+      search_secs: 20,
+      web_connect_secs: 12,
+      web_request_secs: 72,
+      mcp_secs: 180,
+      skill_cmd_secs: 40,
+      hook_secs: 30,
+      fs_gate_secs: 36,
+    },
+    mcp_session_idle_ttl_secs: 600,
+    coding: {
+      connect_timeout_secs: 10,
+      open_timeout_secs: 180,
+      ttft_secs: 180,
+      transition_secs: 360,
+      streaming_sliding_secs: 360,
+      first_token_timeout_retries: 6,
+    },
+    subagent: {
+      max_rounds: 300,
+    },
+    tool_output_no_fold_tools: ['code_explore', 'web_search'],
+    web_search: {
+      provider: 'exa' as 'exa' | 'duckduckgo',
+      has_api_key: false,
+    },
+  };
+  private webSearchApiKey = '';
+
+  /** 网络代理 Mock 状态。 */
+  networkSettings = {
+    proxy: {
+      mode: 'follow_system' as 'follow_system' | 'default_proxy' | 'no_proxy',
+      http: '',
+      https: '',
+      all: '',
+      no_proxy: '',
+    },
+  };
+
+  /** SSRF 与出站网络安全边界 Mock 状态。 */
+  networkSecurity = {
+    web_fetch: {
+      mode: 'strict' as 'strict' | 'local' | 'custom',
+      allow_loopback: false,
+      allow_private: false,
+      allow_link_local: false,
+      allow_cgnat: false,
+      allow_whitelist: false,
+      whitelist: [] as string[],
+    },
+    upstream_models: {
+      mode: 'local' as 'strict' | 'local' | 'custom',
+      allow_loopback: true,
+      allow_private: true,
+      allow_link_local: false,
+      allow_cgnat: true,
+      allow_whitelist: false,
+      whitelist: [] as string[],
+    },
+  };
+
+  /** 常规项与辅助模型角色 Mock 状态。 */
+  generalConfigSettings = {
+    ai_session_naming: true,
+    github_logo: true,
+    auto_update: false,
+    auto_update_interval_mins: 30,
+    vision_preprocessor_provider: 'claude-3-7-sonnet' as string | null,
+    evaluator_provider: null as string | null,
+  };
+
+  updateWebSearchKey(apiKey?: string | null, clearApiKey?: boolean) {
+    if (clearApiKey) {
+      this.webSearchApiKey = '';
+      this.runtimeSettings.web_search.has_api_key = false;
+      return;
+    }
+    if (typeof apiKey === 'string' && apiKey.trim()) {
+      this.webSearchApiKey = apiKey.trim();
+      this.runtimeSettings.web_search.has_api_key = true;
+    } else {
+      this.runtimeSettings.web_search.has_api_key = Boolean(this.webSearchApiKey);
+    }
+  }
+
   private globalMcp: MockMcpScopeDoc;
   private workspaceMcp = new Map<string, MockMcpScopeDoc>();
 

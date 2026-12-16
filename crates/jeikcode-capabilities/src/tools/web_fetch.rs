@@ -93,10 +93,6 @@ impl Tool for WebFetchTool {
     }
     // read-only fetch; SSRF guards block the dangerous targets → Safe.
     async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
-        if jeikcode_config::config::offline::is_offline_active() {
-            return err("web_fetch is disabled: offline / air-gap mode is active");
-        }
-
         let a: Args = match serde_json::from_str(args) {
             Ok(a) => a,
             Err(e) => {
@@ -119,7 +115,8 @@ impl Tool for WebFetchTool {
         let response = loop {
             // Validate the host AND capture its safe IPs, then dial a client PINNED to
             // exactly those IPs so reqwest does no second (rebindable) DNS lookup.
-            let pinned = match crate::security::network::validate_and_pin_host(&url, policy).await {
+            let pinned = match crate::security::network::validate_and_pin_host(&url, &policy).await
+            {
                 Ok(p) => p,
                 Err(e) => return err(format!("web_fetch blocked: {e}")),
             };
@@ -1107,7 +1104,7 @@ mod tests {
     #[test]
     fn ssrf_blocks_loopback_private_and_metadata() {
         let strict = jeikcode_config::security::NetworkPolicyConfig::strict_default().effective();
-        let is_safe_ip = |ip| crate::security::network::check_ip_allowed(ip, strict);
+        let is_safe_ip = |ip| crate::security::network::check_ip_allowed(ip, &strict);
         assert!(is_safe_ip("127.0.0.1".parse().unwrap()).is_err());
         assert!(is_safe_ip("10.0.0.5".parse().unwrap()).is_err());
         assert!(is_safe_ip("192.168.1.1".parse().unwrap()).is_err());
@@ -1142,7 +1139,7 @@ mod tests {
         let strict = jeikcode_config::security::NetworkPolicyConfig::strict_default().effective();
         let pinned = crate::security::network::validate_and_pin_host(
             &Url::parse("http://1.1.1.1/x").unwrap(),
-            strict,
+            &strict,
         )
         .await
         .unwrap();
@@ -1291,10 +1288,10 @@ mod tests {
     #[test]
     fn scheme_only_http_https() {
         let strict = jeikcode_config::security::NetworkPolicyConfig::strict_default().effective();
-        assert!(crate::security::network::validate_url("https://example.com", strict).is_ok());
-        assert!(crate::security::network::validate_url("http://example.com", strict).is_ok());
-        assert!(crate::security::network::validate_url("file:///etc/passwd", strict).is_err());
-        assert!(crate::security::network::validate_url("ftp://x/y", strict).is_err());
+        assert!(crate::security::network::validate_url("https://example.com", &strict).is_ok());
+        assert!(crate::security::network::validate_url("http://example.com", &strict).is_ok());
+        assert!(crate::security::network::validate_url("file:///etc/passwd", &strict).is_err());
+        assert!(crate::security::network::validate_url("ftp://x/y", &strict).is_err());
     }
 
     #[tokio::test]
@@ -1302,7 +1299,7 @@ mod tests {
         let strict = jeikcode_config::security::NetworkPolicyConfig::strict_default().effective();
         let e = crate::security::network::validate_and_pin_host(
             &Url::parse("http://127.0.0.1/x").unwrap(),
-            strict,
+            &strict,
         )
         .await;
         assert!(e.is_err(), "literal loopback host must be blocked");
@@ -1416,32 +1413,5 @@ mod tests {
         let md = html_to_markdown("<p>a &amp; b</p>\n\n\n<p>c</p>");
         assert!(md.contains("a & b"), "entity decoded: {md}");
         assert!(!md.contains("\n\n\n"), "no triple blank lines: {md:?}");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
-    async fn test_web_fetch_denied_in_offline_mode() {
-        use jeikcode_config::config::offline::{seed_offline_verdict, OfflineMode};
-        use tokio_util::sync::CancellationToken;
-
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                jeikcode_config::config::offline::seed_offline_verdict(OfflineMode::Off, None);
-            }
-        }
-        let _guard = ResetGuard;
-
-        seed_offline_verdict(OfflineMode::On, None);
-        let tool = WebFetchTool;
-        let ctx = ToolContext {
-            working_dir: std::path::PathBuf::from("."),
-            cancel: CancellationToken::new(),
-            progress: jeikcode_kernel::tool::ProgressSink::noop(),
-            requester: None,
-        };
-        let res = tool.execute(r#"{"url":"https://example.com"}"#, &ctx).await;
-        assert!(res.is_error);
-        assert!(res.content.contains("offline / air-gap mode is active"));
     }
 }

@@ -295,7 +295,6 @@ function bumpAllFiles(newVersion, targetRoot = root) {
     'jeikcode-daemon',
     'jeikcode-kernel',
     'jeikcode-review',
-    'jeikcode-telemetry',
     'jeikcode-tuix',
     'jeikcode-updater',
   ];

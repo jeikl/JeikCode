@@ -14,7 +14,7 @@ CODING 特化层。它把中性内核（[`jeikcode_kernel`]）+ 能力层
 plugin hook 同样通过 `PluginHookSource` 注入。
 
 直接依赖的 workspace crate 是 `jeikcode-kernel`、`jeikcode-capabilities`、
-`jeikcode-config`、`jeikcode-telemetry` 和 `jeikcode-review`。CLI、TUI、daemon 使用
+`jeikcode-config` 和 `jeikcode-review`。CLI、TUI、daemon 使用
 kernel/coding 中立类型；历史 session 仅由 daemon 私有 DTO 单向导入。
 
 ---
@@ -56,7 +56,6 @@ println!("{}", outcome.text);
 - `session_title` —— 会话自动命名。
 - `plan_mode` —— plan 模式。
 - `parts` / `persona` / `discipline` —— 两阶段装配、persona、verify 纪律（均 `pub mod`）。
-- `telemetry` —— 遥测上报。
 - `subagent_tiers` —— 子 agent 分层（task 子 agent 等）。
 - `TodoHook`（`pub use todo::TodoHook`）—— todo 跟踪钩子。
 
@@ -74,6 +73,6 @@ println!("{}", outcome.text);
 ## Cargo features
 
 以 `["provider", "tools", "web", "codeintel", "skills", "mcp", "session",
-"memory", "cc-hooks", "offline"]` 引入 **coding 默认装配所需的能力集**（注意：
+"memory", "cc-hooks"]` 引入 **coding 默认装配所需的能力集**（注意：
 未启用 `notify` / `setup` / `plugin` 等 L1 feature —— 该集合是有选择的，并非覆盖
 L1 全部 feature）。L2 是带观点的一方装配，生产 coding agent 默认把这些接好。

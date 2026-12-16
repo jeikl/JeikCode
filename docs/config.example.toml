@@ -18,19 +18,6 @@ auto_commit = false
 # Ctrl-C / 取消回合时保留已产生的部分上下文（true=保留，false=回滚该回合）
 keep_interrupted_context = true
 
-# ---- 离线 / 内网无公网环境开关（顶层键）----
-# offline_mode: 离线 / 内网无公网环境开关。
-#   "off"  (默认) — 正常联网行为，一切不变。
-#   "on"   — 移除 web_fetch/web_search，停用遥测与自动更新，并告知模型处于离线环境
-#            （优先离线友好写法：不引外部 CDN、不做联网安装）。
-#   "auto" — 乐观联网；观察到一次联网失败后自动转为离线。
-# 环境变量 JEIKCODE_OFFLINE=1|0|auto 覆盖此项（优先级更高）。
-offline_mode = "off"
-
-# offline_note (可选): 声明本机内网可用的镜像/私服，会拼接进离线系统提示，
-# 让模型知道哪些私服可用（如 npm 私服），避免过度保守。留空则不拼接。
-# offline_note = "npm 私服 registry=http://nexus.internal:8081（可正常 npm install）；Maven 走内部仓库；pip index 已配"
-
 # =============================================================================
 # Provider 示例
 # =============================================================================
@@ -132,27 +119,6 @@ max_tokens = 384000
 # 输入 /model 在当前 provider 下切换模型
 
 # =============================================================================
-# 数据日志（每轮对话写入 Markdown 摘要 + 每次 LLM 请求 JSONL）
-# 日志包含未经脱敏的提示词、响应、工具输入和输出，请按敏感数据保护。
-# =============================================================================
-[datalog]
-enabled = false
-dir = "~/.jeikcode/datalog"
-max_total_mb = 512
-max_days = 7
-
-# =============================================================================
-# 通知
-# =============================================================================
-[notifications]
-enabled = true
-min_duration_secs = 8
-terminal = true
-system = true
-bell = true
-background_only = true
-
-# =============================================================================
 # 网络代理
 # =============================================================================
 [network.proxy]
@@ -198,12 +164,9 @@ mode = "follow_system"
 # =============================================================================
 # Agent 循环保险（环境变量）
 # =============================================================================
-# 普通 coding 回合默认最多 200 个模型轮次；这只是变化型 runaway 的高水位，
-# 不是“任务完成”的判定。需要更长任务时可提高，设为 0 表示不设轮次上限：
-#   JEIKCODE_TURN_MAX_ROUNDS=200
 # 精确无进展防护比较“实际工具名 + 规范化参数 + 有效 cwd + 模型可见结果 + 错误状态”；
 # 默认第 3 次提醒、第 4 次完成真实工具结果后停止。合法任务若明确需要重复相同调用和
-# 相同结果，可提高这两个阈值；STOP 设为 0 可关闭。关闭后仍建议保留粗粒度轮次/时间上限：
+# 相同结果，可提高这两个阈值；STOP 设为 0 可关闭。
 #   JEIKCODE_TOOL_LOOP_WARNING_THRESHOLD=3
 #   JEIKCODE_TOOL_LOOP_STOP_THRESHOLD=4
 # 更快的“回声”熔断（内核常开，不可关）：思考原文优先；没有思考通道时用可见正文。
@@ -213,18 +176,14 @@ mode = "follow_system"
 # goal 另有独立轮次/墙钟上限（默认 200 轮、7200 秒；0 均表示不设上限）：
 #   JEIKCODE_GOAL_MAX_ROUNDS=200
 #   JEIKCODE_GOAL_MAX_DURATION_SECS=7200
-# /loop 使用 [loop_config] 的 max_rounds，并可由 JEIKCODE_LOOP_MAX_ROUNDS 覆盖；0 表示不设上限。
 # 内嵌 code_review 在父回合等待期间有自己的默认保险（200 轮/900 秒），均可覆盖，0 为关闭：
 #   JEIKCODE_REVIEW_MAX_ROUNDS=200
 #   JEIKCODE_REVIEW_MAX_DURATION_SECS=900
-[loop_config]
-max_rounds = 0
 
 # =============================================================================
 # Coding 运行时、请求超时与自动压缩阈值
 # =============================================================================
 [coding]
-max_rounds = 0
 connect_timeout_secs = 10
 open_timeout_secs = 180
 ttft_secs = 180
@@ -237,12 +196,6 @@ compact_threshold = 0.88
 # 可选：固定 token 上限（如 350000，相当于 350k）。设置后与 compact_threshold 取更严格（更早触发）的一方。
 # compact_max_tokens = 350000
 
-# Todo 任务跟踪。JEIKCODE_TODO 环境变量仍可覆盖 enabled；修改 enabled 后需重启当前 runtime。
-# eager: auto（DeepSeek V4 Flash 自动增强）| preferred（复杂任务优先提醒）| always（provider 支持时强制先建表）
-[tools.todo]
-enabled = true
-eager = "auto"
-
 # 工具输出由模型上下文窗口自适应动态预算控制，超出阈值时自动折叠并存成 artifact，
 # 模型可用 read(path="artifact://<id>") 工具按行/关键词取回全文（全量不丢失）。
 # 动态预算规律（以 256K 扣 20K 安全预留后的有效输入预算 W = 236K 为锚点，已移除单批并发软预算）：
@@ -251,13 +204,12 @@ eager = "auto"
 #   终端 bash 与 grep 目录直通线：保持保守双档（<= 64K 为 16 KiB，其余 20 KiB）
 # 环境变量 JEIKCODE_TOOL_OUTPUT_THRESHOLD_BYTES 可在需要时显式覆盖折叠字节阈值。
 # 命令类工具共用硬寿命：bash / git clone / web_fetch curl 回退 / parallel_edit 构建探测。
-# 模型 bash 不传 timeout。max_timeout_secs = 从启动算子进程最长活多久，到点才杀（bash 保留已有输出）。
-# default_timeout 只给用户 !cmd。silent_kill_secs 是短命令复查间隔（默认 60）：
+# max_timeout_secs = 从启动算子进程最长活多久，到点才杀（bash 保留已有输出）。
+# silent_kill_secs 是短命令复查间隔（默认 60）：
 # 到点只体检，pager/REPL/TUI 与前台常驻服务才杀；安静等待一直跑到退出或 max_timeout_secs。
 # 编译/测试族跳过复查，等到 max_timeout_secs；0 关闭复查。
 [tools.bash]
-default_timeout_secs = 120
-max_timeout_secs = 1800
+max_timeout_secs = 3600
 silent_kill_secs = 60
 second_levell_secs = 120        # 自动升档后的空闲窗口
 long_bash_command_keyword = []  # 额外长任务关键字；覆盖内置短分类；actions 默认会话 sidecar，global=true 才写盘
@@ -295,8 +247,7 @@ no_fold_tools = [
 # 总开关是环境变量 JEIKCODE_SUBAGENT（默认关闭，子代理仍处于实验阶段）——设置 `JEIKCODE_SUBAGENT=1` 显式开启。
 # max_rounds 可由 JEIKCODE_SUBAGENT_MAX_ROUNDS 覆盖。
 [subagent]
-max_concurrent = 0      # 并发子 agent 上限（0 = 不限制，默认；>0 表示上限）
-max_rounds = 300        # 单个子任务模型轮次高水位（0 = 不设上限；继承上面的精确防护策略）
+max_rounds = 300        # 控制子代理在一轮任务的工具轮次上限，超过强制总结（0 = 不设上限；继承上面的精确防护策略）
 
 # =============================================================================
 # 插件

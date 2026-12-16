@@ -442,7 +442,6 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "接入 MCP 工具".into(),
         Msg::WelcomeTipPlan => "只读规划模式".into(),
         Msg::WelcomeTipSession => "开始新会话".into(),
-        Msg::WelcomeTipLoop => "循环执行提示词".into(),
         Msg::WelcomeTipGoal => "为本次会话设定目标".into(),
         Msg::WelcomeTipInit => "扫描代码库生成 AGENTS.md".into(),
         Msg::WelcomeTipLanguage => "切换界面语言".into(),
@@ -781,8 +780,6 @@ pub(super) fn zh_cn(msg: Msg<'_>) -> Cow<'static, str> {
             format!("正在更新 marketplace `{name}`…").into(),
         Msg::PluginMarketplaceListFailed { error } =>
             format!("列出 marketplace 失败：{error}").into(),
-        Msg::OfflineModeActive =>
-            "离线模式：已停用联网工具、遥测与自动更新。".into(),
         Msg::PluginHooksUntrusted { count, names } => format!(
             "{count} 个插件带未信任的 hook（{names}）—— 不会运行。运行 jeikcode plugin trust <name> 授权。"
         ).into(),
@@ -1115,21 +1112,6 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
             "  当前没有进行中的目标。\n  用法：/goal <条件>   |   /goal help\n".into(),
         Msg::GoalCleared => "  已清除目标。\n".into(),
 
-        // ── /loop ──
-        Msg::LoopStatus { label, round, mins, secs } =>
-            format!("  ↻ loop：{} · 第 {} 轮 · {}分 {}秒\n", label, round, mins, secs).into(),
-        Msg::LoopNoActive =>
-            "  当前没有进行中的 /loop。\n  用法：/loop <间隔> <命令>  或  /loop <任务>\n".into(),
-        Msg::LoopCleared => "  已停止 /loop。\n".into(),
-        Msg::LoopRound { round, stats } =>
-            format!("⚡ loop 第 {} 轮 · {}", round, stats).into(),
-        Msg::LoopStopped => "⚠ loop 已停止（达到次数上限）\n".into(),
-        Msg::LoopEnded { reason } =>
-            format!("  ↻ Loop 已结束：{reason}\n").into(),
-        Msg::LoopNoPersistHint =>
-            "  （提示：重启 / 恢复会话后该 loop 不会保留）".into(),
-        Msg::CmdDescLoop =>
-            "按固定间隔重复执行提示/命令，或让模型自主决定节奏".into(),
         Msg::ModelNoImageSupport { model } => format!(
             "当前模型 \"{}\" 不支持图片输入，且未配置 vision_preprocessor_provider。\
              请用 /model 切换到支持视觉的模型，或在配置中设置 vision_preprocessor_provider。",
@@ -1233,7 +1215,6 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CliAboutAttach => {
             "连接正在运行的 JeikCode 服务端（打开 Web UI）".into()
         }
-        Msg::CliAboutTelemetry => "遥测控制".into(),
         Msg::CliAboutPlugin => "管理技能/命令插件".into(),
         Msg::CliAboutUninstall => "卸载 JeikCode。无参数时交互询问是否保留用户配置；simple 只删程序；all 全部删除。".into(),
         Msg::CliAboutSetup => "重新初始化 JeikCode 环境与内置配置到 ~/.jeikcode/".into(),
@@ -1253,11 +1234,6 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CliAboutMcpAddGithubOauth => "使用 OAuth 添加 GitHub 远程 MCP 服务器".into(),
         Msg::CliAboutMcpLogin => "完成远程 MCP 服务器的 OAuth 登录".into(),
         Msg::CliAboutMcpLogout => "删除远程 MCP 服务器的已保存 OAuth 凭证".into(),
-        Msg::CliAboutTelemetryStatus => "查看当前遥测状态和队列统计".into(),
-        Msg::CliAboutTelemetryEnable => "启用遥测".into(),
-        Msg::CliAboutTelemetryDisable => "禁用遥测".into(),
-        Msg::CliAboutTelemetryDump => "打印待发送的队列事件".into(),
-        Msg::CliAboutTelemetryClear => "清除队列事件".into(),
         Msg::CliHelpContinue => "继续上一次会话而不是启动新会话".into(),
         Msg::CliHelpProvider => "指定使用的 Provider（覆盖配置默认值）".into(),
         Msg::CliHelpModel => "指定使用的模型（覆盖配置中的 Provider 模型）".into(),
@@ -1268,11 +1244,10 @@ Msg::CmdDescBackground => "在隔离的后台上下文中运行一次性任务�
         Msg::CliHelpPromptFile => "从文件读取提示".into(),
         Msg::CliHelpVerbose => "在 stderr 上显示工具调用、token 用量和回合摘要".into(),
         Msg::CliHelpDev => "禁用本次启动的自动更新".into(),
-        Msg::CliHelpNoTelemetry => "禁用本次调用的遥测".into(),
         Msg::CliHelpDangerouslySkipPermissions => "跳过所有权限提示 -- 自动批准每个工具调用".into(),
         Msg::CliHelpForce => "即使已是最新版本也重新安装".into(),
         Msg::CliHelpPortDaemon => "监听端口（默认：13456）".into(),
-        Msg::CliHelpClient => "遥测客户端标识".into(),
+        Msg::CliHelpClient => "客户端标识".into(),
         Msg::CliHelpIdleTimeout => "空闲关闭超时（秒）；0 禁用".into(),
         Msg::CliHelpPortWebui => "端口（默认：13457）".into(),
         Msg::CliHelpHost => "绑定地址（默认：127.0.0.1）".into(),

@@ -23,7 +23,6 @@ jeikcode-capabilities = { path = "../jeikcode-capabilities", features = ["plugin
 # Unified native runtime used by daemon live/chat/session paths.
 jeikcode-kernel = { path = "../jeikcode-kernel" }
 jeikcode-coding = { path = "../jeikcode-coding" }
-jeikcode-telemetry = { path = "../jeikcode-telemetry" }
 jeikcode-updater = { path = "../jeikcode-updater" }
 sysinfo = "0.33"
 
@@ -80,13 +79,11 @@ x509-parser = "0.16"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
-jeikcode-telemetry = { path = "../jeikcode-telemetry", features = ["test-util"] }
 # Redirect JEIKCODE_HOME to a throwaway temp dir before any test runs (via a
 # #[ctor] in the lib's #[cfg(test)] module) so tests never persist into the
 # developer's real ~/.jeikcode.
 jeikcode-kernel = { path = "../jeikcode-kernel", features = ["test-support"] }
-# test-util unlocks reset_offline_verdict_for_test / seed_offline_verdict for
-# the daemon parity test (offline block in build_api_system_prompt).
+# test-util unlocks IsolatedHome for daemon tests.
 jeikcode-config = { path = "../jeikcode-config", features = ["test-util"] }
 serial_test = "3"
 ctor = "0.2"

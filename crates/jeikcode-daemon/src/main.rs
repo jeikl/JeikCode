@@ -12,7 +12,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use jeikcode_daemon::{run_server, ServerOpts};
-use jeikcode_telemetry::{CliOverride, SessionMode};
 
 /// Default idle timeout in seconds (30 minutes) before the daemon self-shuts
 /// down when no client activity is observed.
@@ -22,15 +21,13 @@ fn parse_daemon_args_from(
     args: impl IntoIterator<Item = String>,
     env_idle_timeout: Option<String>,
     env_token: Option<String>,
-) -> (String, u16, CliOverride, u64, SessionMode, Option<String>) {
+) -> (String, u16, u64, Option<String>) {
     const DEFAULT_HOST: &str = "127.0.0.1";
     const DEFAULT_PORT: u16 = 13456;
 
     let mut host: Option<String> = None;
     let mut port: Option<u16> = None;
-    let mut no_telemetry = false;
     let mut idle_timeout: Option<u64> = None;
-    let mut client_mode: Option<String> = None;
     let mut token: Option<String> = None;
 
     let mut args = args.into_iter();
@@ -71,11 +68,6 @@ fn parse_daemon_args_from(
             continue;
         }
 
-        if arg == "--no-telemetry" {
-            no_telemetry = true;
-            continue;
-        }
-
         if arg == "--idle-timeout" {
             if let Some(value) = args.next() {
                 idle_timeout = value.parse().ok();
@@ -89,23 +81,14 @@ fn parse_daemon_args_from(
         }
 
         if arg == "--client" {
-            if let Some(value) = args.next() {
-                client_mode = Some(value);
-            }
+            let _ = args.next();
             continue;
         }
 
-        if let Some(value) = arg.strip_prefix("--client=") {
-            client_mode = Some(value.to_string());
+        if arg.strip_prefix("--client=").is_some() {
             continue;
         }
     }
-
-    let cli_override = if no_telemetry {
-        CliOverride { disabled: true }
-    } else {
-        CliOverride::default()
-    };
 
     // Allow env var override: JEIKCODE_DAEMON_IDLE_TIMEOUT=<seconds>
     // 0 = disabled; non-zero values are clamped to a minimum of 60s to prevent
@@ -119,25 +102,15 @@ fn parse_daemon_args_from(
         raw_timeout.max(60)
     };
 
-    let mode = match client_mode.as_deref() {
-        Some("vscode") => SessionMode::Vscode,
-        Some("jetbrains") => SessionMode::Jetbrains,
-        Some("webui") => SessionMode::Webui,
-        Some("jeikcode-air") => SessionMode::JeikcodeAir,
-        _ => SessionMode::Ide,
-    };
-
     (
         host.unwrap_or_else(|| DEFAULT_HOST.to_string()),
         port.unwrap_or(DEFAULT_PORT),
-        cli_override,
         timeout,
-        mode,
         token.or(env_token),
     )
 }
 
-fn parse_daemon_args() -> (String, u16, CliOverride, u64, SessionMode, Option<String>) {
+fn parse_daemon_args() -> (String, u16, u64, Option<String>) {
     parse_daemon_args_from(
         std::env::args().skip(1),
         std::env::var("JEIKCODE_DAEMON_IDLE_TIMEOUT").ok(),
@@ -178,7 +151,7 @@ async fn main() {
         tracing::warn!("[session] Failed to migrate legacy sessions: {error}");
     }
 
-    let (host, port, cli_override, idle_timeout_secs, startup_mode, token) = parse_daemon_args();
+    let (host, port, idle_timeout_secs, token) = parse_daemon_args();
     let webui_tokens =
         match jeikcode_daemon::auth_token::standalone_daemon_tokens(&host, token.as_deref()) {
             Ok(tokens) => tokens,
@@ -191,9 +164,7 @@ async fn main() {
     if let Err(e) = run_server(ServerOpts {
         host,
         port,
-        cli_override,
         idle_timeout_secs,
-        startup_mode,
         webui_tokens,
         // 独立二进制：保留完整启动横幅。
         quiet: false,
@@ -224,7 +195,7 @@ mod tests {
             None,
             env_token.map(str::to_string),
         );
-        parsed.5
+        parsed.3
     }
 
     #[test]

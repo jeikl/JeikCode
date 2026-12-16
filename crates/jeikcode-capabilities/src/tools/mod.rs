@@ -184,24 +184,10 @@ pub fn register_coding_tools_with_vision_bash_and_window(
     reg.register(Arc::new(GrepTool::new()));
     reg.register(Arc::new(GlobTool));
     reg.register(Arc::new(JeikcodeConfigTool::new()));
-    // Gate on JEIKCODE_TODO env var (0/false/off → skip; anything else or absent → register).
-    // Mirrors jeikcode_core::config::todo_enabled_from_env but inlined here because
-    // jeikcode-capabilities must NOT depend on jeikcode-core (layering constraint).
-    let todo_env_off = std::env::var("JEIKCODE_TODO")
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off"
-            )
-        })
-        .unwrap_or(false);
-    if !todo_env_off {
-        // Single `todo_write` tool: accepts the full-list plan shape AND the incremental
-        // `{action}` shape (merged — was a separate `todo` tool). One tool = no plan-vs-patch
-        // tool-choice confusion for the model; the reducer distinguishes by arg SHAPE.
-        reg.register(Arc::new(TodoTool::new()));
-    }
+    // Single `todo_write` tool: accepts the full-list plan shape AND the incremental
+    // `{action}` shape (merged — was a separate `todo` tool). One tool = no plan-vs-patch
+    // tool-choice confusion for the model; the reducer distinguishes by arg SHAPE.
+    reg.register(Arc::new(TodoTool::new()));
     // Gate on JEIKCODE_REQUEST_USER_INPUT (default ON — opt-out via 0/false/off/empty).
     // Register UNLESS the env var is explicitly set to a falsy value.
     //

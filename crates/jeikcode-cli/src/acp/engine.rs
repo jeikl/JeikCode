@@ -136,7 +136,6 @@ mod tests {
         original.thinking_type = Some("enabled".into());
         original.thinking_keep = Some("all".into());
         original.keep_interrupted_context = true;
-        original.loop_max_rounds = 41;
 
         let cfg = EngineConfig::from_coding_config(original)
             .to_coding_config(std::path::PathBuf::from("/session"));
@@ -152,7 +151,6 @@ mod tests {
         assert_eq!(cfg.thinking_type.as_deref(), Some("enabled"));
         assert_eq!(cfg.thinking_keep.as_deref(), Some("all"));
         assert!(cfg.keep_interrupted_context);
-        assert_eq!(cfg.loop_max_rounds, 41);
         assert_eq!(cfg.working_dir, std::path::PathBuf::from("/session"));
         assert_eq!(cfg.request_timeout, None);
     }

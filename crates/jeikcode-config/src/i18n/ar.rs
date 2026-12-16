@@ -22,7 +22,6 @@ pub(super) fn ar(msg: Msg<'_>) -> Cow<'static, str> {
         Msg::WelcomeTipMcp => "التحقق من حالة خوادم MCP".into(),
         Msg::WelcomeTipPlan => "التبديل إلى وضع الخطة (Plan)".into(),
         Msg::WelcomeTipSession => "بدء جلسة جديدة".into(),
-        Msg::WelcomeTipLoop => "إعداد مهمة دورية أو متكررة".into(),
         Msg::WelcomeTipGoal => "تفعيل وضع الأهداف".into(),
         Msg::WelcomeTipInit => "تهيئة تكوين المشروع".into(),
         Msg::WelcomeTipLanguage => "تغيير لغة العرض".into(),

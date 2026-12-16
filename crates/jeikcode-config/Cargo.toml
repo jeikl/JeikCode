@@ -3,7 +3,7 @@ name = "jeikcode-config"
 version.workspace = true
 edition = "2021"
 license.workspace = true
-description = "jeikcode disk/TOML config system (Config + sub-configs + loader). Leaf crate: depends only on jeikcode-telemetry + serde/toml/anyhow, so every stack layer can read config without an jeikcode-core dependency."
+description = "jeikcode disk/TOML config system (Config + sub-configs + loader). Leaf crate: depends only on serde/toml/anyhow, so every stack layer can read config without an jeikcode-core dependency."
 publish = false
 
 [dependencies]
@@ -12,7 +12,6 @@ toml = "0.8"
 toml_edit = "0.22"
 anyhow = "1"
 url = "2"
-jeikcode-telemetry = { path = "../jeikcode-telemetry" }
 # `real_home_dir` (config_dir resolution): home dir + sudo-aware passwd lookup.
 dirs = "6"
 # Shared config is mutated by TUI and IDE daemon processes concurrently.

@@ -501,7 +501,7 @@ async fn run_task(id: &str) -> Result<i32> {
     //    out-of-workspace bash regardless of permission_mode — no human is present.
     let mode = mode_from_str(&task.permission_mode);
     let runtime_cfg = crate::runtime_config_from(
-        &config, &cwd, None, None,  // no per-task telemetry arc needed
+        &config, &cwd, None,
         false, // dangerously_skip_permissions=false — scheduled: never full bypass
         false, // headless: fail-closed approval timeout
     );
@@ -543,16 +543,8 @@ async fn run_task(id: &str) -> Result<i32> {
         .await
         .map_err(anyhow::Error::new)?;
 
-    // 9. Build notification config.
-    //    "off" → disabled config; anything else → use the user's config.
-    let notifications_cfg = if task.notify == "off" {
-        jeikcode_config::config::NotificationConfig {
-            enabled: false,
-            ..Default::default()
-        }
-    } else {
-        config.notifications.clone()
-    };
+    // 9. Resolve per-task notification flag ("off" disables completion alerts).
+    let notify_enabled = task.notify != "off";
 
     // 10. Run headless with strict unattended approver.
     //    skip_permissions=false: scheduled tasks never do full bypass.
@@ -560,7 +552,7 @@ async fn run_task(id: &str) -> Result<i32> {
     //    is available to vet destructive or out-of-workspace commands.
     //    auto permission_mode is equivalent to accept-edits + strict bash gating.
     let (exit_code, _captured) = crate::run_native_headless(
-        notifications_cfg,
+        notify_enabled,
         runtime,
         task.prompt.clone(),
         None,

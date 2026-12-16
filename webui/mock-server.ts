@@ -12,6 +12,7 @@ import {
   normalizeMaxSingleRequestImages,
 } from './src/lib/contextCompaction.ts';
 import { extractSessionSearchMatches } from './src/lib/canvasSearch.ts';
+import { clonePolicyShape } from './src/lib/networkSecurityState.ts';
 
 const mockSettingsStore = new MockSettingsStore();
 
@@ -2544,7 +2545,7 @@ export function mockApiPlugin(): Plugin {
           pathname === '/events' ||
           pathname === '/health' ||
           pathname === '/config' ||
-          pathname === '/config/reload' ||
+          pathname.startsWith('/config/') ||
           pathname === '/models' ||
           pathname === '/skills';
 
@@ -2776,6 +2777,8 @@ export function mockApiPlugin(): Plugin {
               },
             ],
             language: 'zh',
+            github_logo: mockSettingsStore.generalConfigSettings.github_logo,
+            auto_git_sync: true,
           });
         }
 
@@ -3305,6 +3308,109 @@ export function mockApiPlugin(): Plugin {
             return;
           }
           return sendJson(mockSettingsStore.contextSettings);
+        }
+
+        if (pathname === '/config/security/network') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              if (body?.web_fetch) {
+                mockSettingsStore.networkSecurity.web_fetch = clonePolicyShape(
+                  { ...mockSettingsStore.networkSecurity.web_fetch, ...body.web_fetch },
+                  mockSettingsStore.networkSecurity.web_fetch,
+                );
+              }
+              if (body?.upstream_models) {
+                mockSettingsStore.networkSecurity.upstream_models = clonePolicyShape(
+                  { ...mockSettingsStore.networkSecurity.upstream_models, ...body.upstream_models },
+                  mockSettingsStore.networkSecurity.upstream_models,
+                );
+              }
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(mockSettingsStore.networkSecurity);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.networkSecurity);
+        }
+
+        if (pathname === '/config/runtime') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              const cur = mockSettingsStore.runtimeSettings;
+              if (body?.bash && typeof body.bash.max_timeout_secs === 'number') {
+                cur.bash = {
+                  max_timeout_secs: Math.max(10, Number(body.bash.max_timeout_secs) || cur.bash.max_timeout_secs),
+                };
+              }
+              if (body?.tool_timeouts) {
+                cur.tool_timeouts = { ...cur.tool_timeouts, ...body.tool_timeouts };
+              }
+              if (typeof body?.mcp_session_idle_ttl_secs === 'number') {
+                cur.mcp_session_idle_ttl_secs = Math.max(0, Math.round(body.mcp_session_idle_ttl_secs));
+              }
+              if (body?.coding) {
+                const { max_rounds: _drop, ...restCoding } = body.coding;
+                cur.coding = { ...cur.coding, ...restCoding };
+              }
+              if (body?.subagent && typeof body.subagent.max_rounds === 'number') {
+                cur.subagent = {
+                  max_rounds: Math.max(0, Math.round(body.subagent.max_rounds)),
+                };
+              }
+              if (Array.isArray(body?.tool_output_no_fold_tools)) {
+                cur.tool_output_no_fold_tools = body.tool_output_no_fold_tools
+                  .map((s: unknown) => String(s).trim())
+                  .filter(Boolean);
+              }
+              if (body?.web_search) {
+                if (body.web_search.provider === 'exa' || body.web_search.provider === 'duckduckgo') {
+                  cur.web_search.provider = body.web_search.provider;
+                }
+                mockSettingsStore.updateWebSearchKey(body.web_search.api_key, body.web_search.clear_api_key);
+              }
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(cur);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.runtimeSettings);
+        }
+
+        if (pathname === '/config/network') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              const cur = mockSettingsStore.networkSettings;
+              if (body?.proxy) cur.proxy = { ...cur.proxy, ...body.proxy };
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(cur);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.networkSettings);
+        }
+
+        if (pathname === '/config/general') {
+          if (req.method === 'POST') {
+            void readJsonBody(req).then((body) => {
+              const cur = mockSettingsStore.generalConfigSettings;
+              if (typeof body?.ai_session_naming === 'boolean') cur.ai_session_naming = body.ai_session_naming;
+              if (typeof body?.github_logo === 'boolean') cur.github_logo = body.github_logo;
+              if (typeof body?.auto_update === 'boolean') cur.auto_update = body.auto_update;
+              if (typeof body?.auto_update_interval_mins === 'number') {
+                cur.auto_update_interval_mins = Math.max(5, Math.min(1440, Math.round(body.auto_update_interval_mins)));
+              }
+              if ('vision_preprocessor_provider' in (body || {})) {
+                cur.vision_preprocessor_provider = body.vision_preprocessor_provider || null;
+              }
+              if ('evaluator_provider' in (body || {})) {
+                cur.evaluator_provider = body.evaluator_provider || null;
+              }
+              broadcastMockGlobalEvent({ type: 'config_reloaded' });
+              sendJson(cur);
+            });
+            return;
+          }
+          return sendJson(mockSettingsStore.generalConfigSettings);
         }
 
         if (pathname === '/terminal-cli/status') {
@@ -3978,18 +4084,10 @@ export function mockApiPlugin(): Plugin {
           if (tasksMatch) {
             const targetSid = decodeURIComponent(tasksMatch[1]);
             const nowMs = Date.now();
-            let configuredTimeoutSecs = 3600;
-            try {
-              const cfgPath = pathMod.join(os.homedir(), '.jeikcode', 'config.toml');
-              if (fs.existsSync(cfgPath)) {
-                const rawCfg = fs.readFileSync(cfgPath, 'utf8');
-                const bashSection = rawCfg.match(/\[tools\.bash\]([\s\S]*?)(?=\r?\n\[|$)/);
-                const m = bashSection?.[1]?.match(/^\s*max_timeout_secs\s*=\s*(\d+)/m);
-                if (m && Number(m[1]) > 0) {
-                  configuredTimeoutSecs = Number(m[1]);
-                }
-              }
-            } catch {}
+            const configuredTimeoutSecs = Math.max(
+              10,
+              Number(mockSettingsStore.runtimeSettings.bash.max_timeout_secs) || 3600,
+            );
             const liveTasks =
               targetSid === 'sess_ag_stream'
                 ? [

@@ -161,7 +161,6 @@ language = "en"                 # 界面语言。未选择时默认 en；选中�
 auto_update = false             # 自动无感后台更新（true=开启, false=关闭）
 auto_update_mins = 30           # 自动更新轮询间隔（单位：分钟，默认 30 分钟）
 keep_interrupted_context = true # 中断时保留模型已输出的部分上下文（WebUI / HTTP 回合始终开启）
-offline_mode = "off"            # 离线环境："off" (联网), "on" (纯离线), "auto" (自动降级)
 
 # =============================================================================
 # 视觉预处理代答 (主模型为纯文本时，转发图片给 VL 模型解析)
@@ -171,12 +170,7 @@ offline_mode = "off"            # 离线环境："off" (联网), "on" (纯离线
 # =============================================================================
 # 工具链控制 [tools.*]
 # =============================================================================
-[tools.todo]
-enabled = true                  # 是否开启任务清单跟踪
-eager = "auto"                  # auto | preferred | always
-
 [tools.bash]
-default_timeout_secs = 120      # 仅 !cmd 默认墙钟
 max_timeout_secs = 3600         # 所有 spawn 命令的工具共用硬寿命（秒，默认 3600 = 60 分钟）
 
 [tools.timeouts]
@@ -203,13 +197,6 @@ no_fold_tools = ["code_explore", "web_search"]
 mode = "follow_system"          # "follow_system" | "default_proxy" | "no_proxy"
 # http = "http://127.0.0.1:7890"
 # https = "http://127.0.0.1:7890"
-
-# =============================================================================
-# 会话日志 [datalog]
-# =============================================================================
-[datalog]
-enabled = true
-dir = "~/.jeikcode/datalog"
 
 # =============================================================================
 # 终端 UI [ui]

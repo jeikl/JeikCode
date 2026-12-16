@@ -1,7 +1,6 @@
 //! `POST /command`: 无状态斜杠命令执行器（对已持久化会话/记忆施加一次性变更）。
 use axum::{extract::State, response::IntoResponse, Json};
 use std::path::Path;
-use std::sync::Arc;
 
 use crate::AppState;
 #[cfg(test)]
@@ -382,7 +381,6 @@ async fn exec_native_compact(
     arg: &str,
     session: NativeCommandSession,
     working_dir: &std::path::Path,
-    telemetry: Arc<jeikcode_telemetry::Telemetry>,
     cancellation: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<NativeCompactOutcome> {
     let config =
@@ -407,7 +405,6 @@ async fn exec_native_compact(
             &resolved,
             working_dir,
             Some(sid_for_notice.as_str()),
-            telemetry,
         ),
     );
     let factory = crate::runtime_host::coding_provider_factory();
@@ -666,7 +663,6 @@ async fn exec_compact(
     session_id: Option<String>,
     provider: Option<String>,
     arg: String,
-    telemetry: Arc<jeikcode_telemetry::Telemetry>,
     active_chats: crate::ActiveChatRegistry,
 ) -> anyhow::Result<CommandResult> {
     let sid = session_id.ok_or_else(|| anyhow::anyhow!("session_id required for compact"))?;
@@ -749,7 +745,6 @@ async fn exec_compact(
                 &arg,
                 native,
                 &working_dir,
-                telemetry,
                 admission.cancellation,
             )
             .await
@@ -1162,7 +1157,6 @@ pub(crate) async fn run_command(
                 req.session_id.clone(),
                 req.provider.clone(),
                 req.arg.clone(),
-                state.telemetry.clone(),
                 state.active_chats.clone(),
             ));
             match task.await {

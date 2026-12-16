@@ -177,7 +177,7 @@ function currentWebuiToken(): string {
 }
 
 function authHeaders(): Record<string, string> {
-  // X-JeikCode-Client lets the daemon tag telemetry as webui-originated
+  // X-JeikCode-Client lets the daemon identify webui-originated requests
   // (resolve_client_mode → SessionMode::Webui); sent regardless of token.
   const h: Record<string, string> = { 'X-JeikCode-Client': 'webui' };
   const token = currentWebuiToken();
@@ -1489,19 +1489,7 @@ export async function getRuntimeSessions(): Promise<RuntimeSessionInfo[]> {
   return (body as RuntimeSessionInfo[]).map(normalizeRuntimeRow);
 }
 
-/** Session id and event version from a clicked OS toast, or null when unavailable. */
-export async function pollNotifyFocus(): Promise<{ version: number; sessionId: string | null } | null> {
-  const resp = await apiFetch('/notify-focus', { headers: authHeaders() });
-  if (!resp.ok) return null;
-  const body = (await resp.json()) as { version?: number; session_id?: string | null };
-  const id = body.session_id?.trim();
-  return {
-    version: body.version ?? 0,
-    sessionId: id || null,
-  };
-}
-
-/** Detached OS toast. The daemon spawns the notifier and returns immediately. */
+/** Trigger built-in backend alert sound on background notification events. */
 export async function postSystemNotify(input: {
   title: string;
   body: string;
@@ -2936,6 +2924,8 @@ export interface NetworkPolicyConfig {
   allow_private: boolean;
   allow_link_local: boolean;
   allow_cgnat: boolean;
+  allow_whitelist: boolean;
+  whitelist: string[];
 }
 
 export interface NetworkSecurityConfig {
@@ -2965,6 +2955,187 @@ export async function postNetworkSecurity(
   }
   invalidateConfigCache();
   return resp.json();
+}
+
+// --- Extended System Config Modules (Processes/Tools, Network, Notifications/Logs, General) ---
+
+export type WebSearchProviderMode = 'exa' | 'duckduckgo';
+export type ProxyMode = 'follow_system' | 'default_proxy' | 'no_proxy';
+
+export interface RuntimeSettingsConfig {
+  bash: {
+    max_timeout_secs: number;
+  };
+  tool_timeouts: {
+    search_secs: number;
+    web_connect_secs: number;
+    web_request_secs: number;
+    mcp_secs: number;
+    skill_cmd_secs: number;
+    hook_secs: number;
+    fs_gate_secs: number;
+  };
+  mcp_session_idle_ttl_secs: number;
+  coding: {
+    connect_timeout_secs: number;
+    open_timeout_secs: number;
+    ttft_secs: number;
+    transition_secs: number;
+    streaming_sliding_secs: number;
+    first_token_timeout_retries: number;
+  };
+  subagent: {
+    max_rounds: number;
+  };
+  tool_output_no_fold_tools: string[];
+  web_search: {
+    provider: WebSearchProviderMode;
+    has_api_key: boolean;
+  };
+}
+
+export interface RuntimeSettingsUpdatePayload extends Omit<RuntimeSettingsConfig, 'web_search'> {
+  web_search: {
+    provider: WebSearchProviderMode;
+    api_key?: string | null;
+    clear_api_key?: boolean;
+  };
+}
+
+export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettingsConfig = {
+  bash: {
+    max_timeout_secs: 3600,
+  },
+  tool_timeouts: {
+    search_secs: 20,
+    web_connect_secs: 12,
+    web_request_secs: 72,
+    mcp_secs: 180,
+    skill_cmd_secs: 40,
+    hook_secs: 30,
+    fs_gate_secs: 36,
+  },
+  mcp_session_idle_ttl_secs: 600,
+  coding: {
+    connect_timeout_secs: 10,
+    open_timeout_secs: 180,
+    ttft_secs: 180,
+    transition_secs: 360,
+    streaming_sliding_secs: 360,
+    first_token_timeout_retries: 6,
+  },
+  subagent: {
+    max_rounds: 300,
+  },
+  tool_output_no_fold_tools: ['code_explore', 'web_search'],
+  web_search: {
+    provider: 'exa',
+    has_api_key: false,
+  },
+};
+
+export interface NetworkSettingsConfig {
+  proxy: {
+    mode: ProxyMode;
+    http: string;
+    https: string;
+    all: string;
+    no_proxy: string;
+  };
+}
+
+export const DEFAULT_NETWORK_SETTINGS: NetworkSettingsConfig = {
+  proxy: {
+    mode: 'follow_system',
+    http: '',
+    https: '',
+    all: '',
+    no_proxy: '',
+  },
+};
+
+export interface GeneralConfigSettings {
+  ai_session_naming: boolean;
+  github_logo: boolean;
+  auto_update: boolean;
+  auto_update_interval_mins: number;
+  vision_preprocessor_provider: string | null;
+  evaluator_provider: string | null;
+}
+
+export const DEFAULT_GENERAL_CONFIG_SETTINGS: GeneralConfigSettings = {
+  ai_session_naming: true,
+  github_logo: true,
+  auto_update: false,
+  auto_update_interval_mins: 30,
+  vision_preprocessor_provider: null,
+  evaluator_provider: null,
+};
+
+async function getJsonEndpoint<T>(url: string, label: string): Promise<T> {
+  const resp = await apiFetch(url, { headers: authHeaders() });
+  if (!resp.ok) {
+    throw new Error(`failed to load ${label}: ${resp.status}`);
+  }
+  return resp.json();
+}
+
+async function postJsonEndpoint<TReq, TRes>(url: string, payload: TReq, label: string): Promise<TRes> {
+  const resp = await apiFetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    throw new Error(text || `failed to save ${label}: ${resp.status}`);
+  }
+  invalidateConfigCache();
+  invalidateBootstrapCache();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('jeikcode:config-reloaded'));
+  }
+  return resp.json();
+}
+
+export function getRuntimeSettings(): Promise<RuntimeSettingsConfig> {
+  return getJsonEndpoint<RuntimeSettingsConfig>('/api/config/runtime', 'runtime settings');
+}
+
+export function postRuntimeSettings(
+  payload: RuntimeSettingsUpdatePayload,
+): Promise<RuntimeSettingsConfig> {
+  return postJsonEndpoint<RuntimeSettingsUpdatePayload, RuntimeSettingsConfig>(
+    '/api/config/runtime',
+    payload,
+    'runtime settings',
+  );
+}
+
+export function getNetworkSettings(): Promise<NetworkSettingsConfig> {
+  return getJsonEndpoint<NetworkSettingsConfig>('/api/config/network', 'network settings');
+}
+
+export function postNetworkSettings(payload: NetworkSettingsConfig): Promise<NetworkSettingsConfig> {
+  return postJsonEndpoint<NetworkSettingsConfig, NetworkSettingsConfig>(
+    '/api/config/network',
+    payload,
+    'network settings',
+  );
+}
+
+export function getGeneralConfigSettings(): Promise<GeneralConfigSettings> {
+  return getJsonEndpoint<GeneralConfigSettings>('/api/config/general', 'general settings');
+}
+
+export function postGeneralConfigSettings(
+  payload: Partial<GeneralConfigSettings>,
+): Promise<GeneralConfigSettings> {
+  return postJsonEndpoint<Partial<GeneralConfigSettings>, GeneralConfigSettings>(
+    '/api/config/general',
+    payload,
+    'general settings',
+  );
 }
 
 // --- Projects types ---

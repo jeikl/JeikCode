@@ -478,8 +478,6 @@ pub enum Msg<'a> {
     WelcomeTipPlan,
     /// Welcome tip: /session command description.
     WelcomeTipSession,
-    /// Welcome tip: /loop command description.
-    WelcomeTipLoop,
     /// Welcome tip: /goal command description.
     WelcomeTipGoal,
     /// Welcome tip: /init command description.
@@ -873,9 +871,6 @@ pub enum Msg<'a> {
     PluginMarketplaceListFailed {
         error: &'a str,
     },
-    /// Calm one-line advisory shown once at startup when offline mode is active.
-    /// Informs the user that web tools, telemetry, and auto-update are disabled.
-    OfflineModeActive,
     /// Startup advisory: `count` installed plugins ship UNTRUSTED hooks that will
     /// not run until the user grants trust. `names` is a comma-joined plugin-name list.
     PluginHooksUntrusted {
@@ -1395,42 +1390,6 @@ pub enum Msg<'a> {
     /// Confirmation line after `/goal clear` (and its aliases).
     GoalCleared,
 
-    // ── /loop ──
-    /// `/loop` / `/loop status` while a loop is active. `label` is the loop
-    /// description (e.g. "30s · /foo"), `round`/`mins`/`secs` are counters.
-    LoopStatus {
-        label: &'a str,
-        round: u32,
-        mins: u64,
-        secs: u64,
-    },
-    /// `/loop status` (or bare `/loop`) when no loop is active.
-    LoopNoActive,
-    /// Confirmation line after `/loop stop` (and its aliases).
-    LoopCleared,
-    /// Mid-loop turn-separator banner: `⚡ loop round N · stats`.
-    /// `round` is the 1-based round number; `stats` is the pre-formatted
-    /// stats string (tools · duration · tokens · cached%).
-    LoopRound {
-        round: u32,
-        stats: &'a str,
-    },
-    /// Emitted by `handle_loop_decision` when the consecutive-failure limit
-    /// is reached and the interval loop auto-stops.
-    LoopStopped,
-    /// End-of-loop banner emitted by the `LoopUpdate { active: false }` handler
-    /// when the loop ends with a non-cancellation reason.
-    /// `reason` is the internal English identifier from CodingRuntime's loop controller
-    /// (e.g. "completed", "round limit (10)") — kept English as-is.
-    LoopEnded {
-        reason: &'a str,
-    },
-    /// One-line hint shown when a `/loop` is armed: the loop is a live-only
-    /// construct and does NOT survive a restart/resume (persistence deferred).
-    LoopNoPersistHint,
-    /// Description for the `/loop` slash command (shown in `/help`).
-    CmdDescLoop,
-
     /// Surfaced when the user pastes/attaches an image but the active
     /// model can't accept images AND no `vision_preprocessor_provider`
     /// is configured. `model` is the current model identifier.
@@ -1618,7 +1577,6 @@ pub enum Msg<'a> {
     CliAboutWebui,
     CliAboutServe,
     CliAboutAttach,
-    CliAboutTelemetry,
     CliAboutPlugin,
     CliAboutUninstall,
     CliAboutSetup,
@@ -1638,11 +1596,6 @@ pub enum Msg<'a> {
     CliAboutMcpAddGithubOauth,
     CliAboutMcpLogin,
     CliAboutMcpLogout,
-    CliAboutTelemetryStatus,
-    CliAboutTelemetryEnable,
-    CliAboutTelemetryDisable,
-    CliAboutTelemetryDump,
-    CliAboutTelemetryClear,
     CliHelpContinue,
     CliHelpProvider,
     CliHelpModel,
@@ -1653,7 +1606,6 @@ pub enum Msg<'a> {
     CliHelpPromptFile,
     CliHelpVerbose,
     CliHelpDev,
-    CliHelpNoTelemetry,
     CliHelpDangerouslySkipPermissions,
     CliHelpForce,
     CliHelpPortDaemon,

@@ -45,6 +45,10 @@ pub(crate) struct NetworkPolicyPatch {
     pub allow_link_local: Option<bool>,
     #[serde(default)]
     pub allow_cgnat: Option<bool>,
+    #[serde(default)]
+    pub allow_whitelist: Option<bool>,
+    #[serde(default)]
+    pub whitelist: Option<Vec<String>>,
 }
 
 fn apply_policy_patch(
@@ -66,6 +70,12 @@ fn apply_policy_patch(
     }
     if let Some(v) = patch.allow_cgnat {
         next.allow_cgnat = v;
+    }
+    if let Some(v) = patch.allow_whitelist {
+        next.allow_whitelist = v;
+    }
+    if let Some(ref entries) = patch.whitelist {
+        next.whitelist = jeikcode_config::security::normalize_whitelist(entries);
     }
     next.normalized()
 }
@@ -132,6 +142,8 @@ mod tests {
                 allow_private: Some(false),
                 allow_link_local: Some(false),
                 allow_cgnat: Some(true),
+                allow_whitelist: Some(true),
+                whitelist: Some(vec!["192.168.1.10".into(), "10.0.0.0/8".into()]),
             }),
             upstream_models: Some(NetworkPolicyPatch {
                 mode: Some(NetworkSecurityMode::Strict),
@@ -147,17 +159,25 @@ mod tests {
         assert_eq!(updated_json["web_fetch"]["allow_loopback"], true);
         assert_eq!(updated_json["web_fetch"]["allow_private"], false);
         assert_eq!(updated_json["web_fetch"]["allow_cgnat"], true);
+        assert_eq!(updated_json["web_fetch"]["allow_whitelist"], true);
+        assert_eq!(
+            updated_json["web_fetch"]["whitelist"],
+            serde_json::json!(["192.168.1.10/32", "10.0.0.0/8"])
+        );
         assert_eq!(updated_json["upstream_models"]["mode"], "strict");
         assert_eq!(updated_json["upstream_models"]["allow_loopback"], false);
+        assert_eq!(updated_json["upstream_models"]["allow_whitelist"], false);
 
         // Restore defaults cleanly so isolated JEIKCODE_HOME stays pristine.
         let restored = post_network_security(Json(NetworkSecurityPatch {
             web_fetch: Some(NetworkPolicyPatch {
                 mode: Some(NetworkSecurityMode::Strict),
+                whitelist: Some(Vec::new()),
                 ..Default::default()
             }),
             upstream_models: Some(NetworkPolicyPatch {
                 mode: Some(NetworkSecurityMode::Local),
+                whitelist: Some(Vec::new()),
                 ..Default::default()
             }),
         }))

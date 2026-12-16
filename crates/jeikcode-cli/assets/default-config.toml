@@ -9,18 +9,12 @@
 language = "en"
 auto_update = false
 keep_interrupted_context = true
-offline_mode = "off"
 
 [subagent]
-# max_concurrent: 0 = unbounded (no queueing); max_rounds: per-subtask round cap.
-max_concurrent = 0
+# max_rounds: per-subtask round cap.
 max_rounds = 300
 
-[loop_config]
-max_rounds = 0
-
 [coding]
-max_rounds = 0
 connect_timeout_secs = 10
 open_timeout_secs = 180
 ttft_secs = 180
@@ -28,14 +22,8 @@ transition_secs = 360
 streaming_sliding_secs = 360
 first_token_timeout_retries = 6
 
-[tools.todo]
-enabled = true
-eager = "auto"
-
 [tools.bash]
 # Shared hard lifetime for spawned commands (bash, git clone, web_fetch curl fallback).
-# Agent bash has no timeout argument; default_timeout_secs applies to !cmd.
-default_timeout_secs = 120
 max_timeout_secs = 3600
 
 [tools.timeouts]
@@ -72,20 +60,6 @@ truncate_resumed_history = true
 
 [web_search]
 provider = "exa"
-
-[datalog]
-enabled = false
-dir = "~/.jeikcode/datalog"
-max_total_mb = 512
-max_days = 7
-
-[notifications]
-enabled = true
-min_duration_secs = 8
-terminal = true
-system = true
-bell = true
-background_only = true
 
 [network.proxy]
 mode = "follow_system"

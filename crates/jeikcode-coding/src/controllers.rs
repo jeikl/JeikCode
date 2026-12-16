@@ -1,21 +1,15 @@
-//! Runtime-owned autonomous controllers used by `/goal` and `/loop`.
+//! Runtime-owned autonomous controller used by `/goal`.
 //!
 //! These types live below every driver.  A controller may hold a foreground turn
 //! across several kernel turns, but it never owns an agent or a driver channel.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use futures::StreamExt;
 use jeikcode_kernel::message::{Message, Role};
 use jeikcode_kernel::provider::{ChatOptions, LlmProvider, ToolChoice};
 use jeikcode_kernel::stream::{StreamEvent, TokenUsage};
-use jeikcode_kernel::tool::{Tool, ToolContext, ToolResult};
-use serde::Deserialize;
-use serde_json::json;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) const MAX_UNPRODUCTIVE: u32 = 5;
@@ -78,22 +72,6 @@ pub enum GoalPhase {
     /// row disappears when this is reached.  Satisfies the invariant that
     /// `active == (phase == Pursuing)` on all exit paths from `finish()`.
     Ended,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoopProgress {
-    pub active: bool,
-    pub round: u32,
-    pub elapsed_secs: u64,
-    pub label: String,
-    pub last_reason: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WakeupRequest {
-    pub delay_seconds: u32,
-    pub prompt: String,
-    pub reason: String,
 }
 
 #[derive(Debug)]
@@ -317,49 +295,6 @@ pub fn goal_cap_stop_note(why: &str, max_rounds: Option<u32>) -> String {
         },
         "time limit" => "已达时间上限 · 继续对话即推进".to_string(),
         other => format!("已停止（{other}）· 继续对话即推进"),
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct LoopState {
-    pub id: u64,
-    pub label: String,
-    pub active: bool,
-    pub round: u32,
-    pub max_rounds: u32,
-    started_at: Instant,
-    pub last_reason: Option<String>,
-    pub cancel: CancellationToken,
-}
-
-impl LoopState {
-    pub fn new(id: u64, label: String, max_rounds: u32) -> Self {
-        Self {
-            id,
-            label,
-            active: true,
-            round: 0,
-            max_rounds,
-            started_at: Instant::now(),
-            last_reason: None,
-            cancel: CancellationToken::new(),
-        }
-    }
-
-    pub fn progress(&self) -> LoopProgress {
-        LoopProgress {
-            active: self.active,
-            round: self.round,
-            elapsed_secs: self.started_at.elapsed().as_secs(),
-            label: self.label.clone(),
-            last_reason: self.last_reason.clone(),
-        }
-    }
-
-    /// `0` deliberately opts out of the coarse iteration cap. Exact no-progress
-    /// tool-loop detection remains active inside each coding turn.
-    pub fn round_limit_reached(&self) -> bool {
-        self.max_rounds != 0 && self.round >= self.max_rounds
     }
 }
 
@@ -748,105 +683,6 @@ pub(crate) async fn classify_followup(
     parse_followup_class(&text)
 }
 
-#[derive(Deserialize)]
-struct WakeupArgs {
-    delay_seconds: u32,
-    reason: String,
-    prompt: String,
-}
-
-pub(crate) struct ScheduleWakeupTool {
-    tx: UnboundedSender<WakeupRequest>,
-    active: Arc<AtomicBool>,
-}
-
-impl ScheduleWakeupTool {
-    pub fn new(tx: UnboundedSender<WakeupRequest>, active: Arc<AtomicBool>) -> Self {
-        Self { tx, active }
-    }
-}
-
-#[async_trait]
-impl Tool for ScheduleWakeupTool {
-    fn name(&self) -> &str {
-        "schedule_wakeup"
-    }
-    fn description(&self) -> &str {
-        "Schedule when to resume work in a self-paced /loop. ONLY call inside an active /loop."
-    }
-    fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "delay_seconds": {
-                    "type": "integer",
-                    "minimum": 60,
-                    "maximum": 3600,
-                    "description": "Delay before resuming the loop in seconds."
-                },
-                "reason": {
-                    "type": "string",
-                    "description": "Reason for scheduling the next wakeup."
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Instruction prompt for the next turn."
-                }
-            },
-            "required": ["delay_seconds", "reason", "prompt"]
-        })
-    }
-    async fn execute(&self, args: &str, _ctx: &ToolContext) -> ToolResult {
-        if !self.active.load(Ordering::Acquire) {
-            return ToolResult {
-                call_id: String::new(),
-                content: "schedule_wakeup is only available inside an active /loop turn".into(),
-                is_error: true,
-                images: vec![],
-                exit_status: None,
-                background_meta: None,
-            };
-        }
-        let args: WakeupArgs = match serde_json::from_str(args) {
-            Ok(args) => args,
-            Err(error) => {
-                return ToolResult {
-                    call_id: String::new(),
-                    content: format!("schedule_wakeup: invalid arguments: {error}."),
-                    is_error: true,
-                    images: vec![],
-                    exit_status: None,
-                    background_meta: None,
-                }
-            }
-        };
-        let delay_seconds = args.delay_seconds.clamp(60, 3600);
-        let request = WakeupRequest {
-            delay_seconds,
-            prompt: args.prompt,
-            reason: args.reason.clone(),
-        };
-        match self.tx.send(request) {
-            Ok(()) => ToolResult {
-                call_id: String::new(),
-                content: format!("Will resume in {delay_seconds}s: {}", args.reason),
-                is_error: false,
-                images: vec![],
-                exit_status: None,
-                background_meta: None,
-            },
-            Err(_) => ToolResult {
-                call_id: String::new(),
-                content: "schedule_wakeup runtime channel is closed".into(),
-                is_error: true,
-                images: vec![],
-                exit_status: None,
-                background_meta: None,
-            },
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -992,17 +828,6 @@ mod tests {
 
         state.finish(GoalTerminal::Met, "done");
         assert_eq!(state.progress().terminal, Some(GoalTerminal::Met));
-    }
-
-    #[test]
-    fn loop_zero_round_limit_is_explicitly_unbounded() {
-        let mut state = LoopState::new(1, "watch CI".into(), 0);
-        state.round = u32::MAX;
-        assert!(!state.round_limit_reached());
-
-        let mut bounded = LoopState::new(2, "watch CI".into(), 3);
-        bounded.round = 3;
-        assert!(bounded.round_limit_reached());
     }
 
     #[test]

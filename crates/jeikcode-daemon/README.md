@@ -26,9 +26,8 @@ jeikcode daemon --host 127.0.0.1 --port 13456 --token sk-your-secret
 | `--host` | `127.0.0.1` | 绑定地址；`0.0.0.0` 可供局域网访问 |
 | `--port` | `13456` | 监听端口 |
 | `--token` | 无 | 固定访问 token；绑定非 loopback 地址时必需 |
-| `--no-telemetry` | 关闭 | 本次进程禁用遥测 |
 | `--idle-timeout` | `1800` | 无活动自动退出秒数；`0` 禁用，非零值最小 60 |
-| `--client` | `ide` | 遥测客户端标识（`vscode` / `jetbrains` / `webui` / `jeikcode-air`） |
+| `--client` | `ide` | 客户端标识（`vscode` / `jetbrains` / `webui` / `jeikcode-air`） |
 
 ### 环境变量
 

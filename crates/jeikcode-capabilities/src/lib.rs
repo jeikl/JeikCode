@@ -38,11 +38,6 @@ pub mod config_reload;
 /// is always available regardless of which capability features are enabled.
 pub mod hooks;
 
-/// Best-effort native-runtime datalog writer. It observes the final kernel request and
-/// records the historical per-turn Markdown + per-round JSONL layout.
-#[cfg(feature = "session")]
-pub mod datalog;
-
 /// The `<system-reminder>` convention — one constructor ([`reminder::system_reminder`]) so
 /// every runtime-context injector wraps consistently and the wrapper can't be forgotten.
 /// Dependency-free, so it is always available regardless of capability features.
@@ -180,12 +175,12 @@ pub mod image_pipeline;
 #[cfg(all(unix, feature = "tools"))]
 pub mod askpass;
 
-/// Desktop / terminal notifications: fires an OS-native or terminal-protocol notification
-/// (kitty OSC 99, OSC 777, iTerm2 OSC 9, `notify-send`, `terminal-notifier`/`osascript`)
-/// when a turn finishes or an approval is pending. A host (TUI/cli) feeds terminal-focus
+/// Built-in terminal / system-sound notifications: fires terminal-protocol alerts
+/// (kitty OSC 99, OSC 777, iTerm2 OSC 9), BEL, or platform alert sound fallback
+/// when a turn finishes or an approval is pending. A host (TUI/CLI) feeds terminal-focus
 /// state via [`notify::set_terminal_focus_state`] and maps its turn-stop reason
-/// into [`notify::NotifyStopReason`] before calling [`notify::notify`]. Reads
-/// `NotificationConfig` from the config leaf; carries no dependency on any engine crate.
+/// into [`notify::NotifyStopReason`] before calling [`notify::notify`]. Carries no
+/// dependency on config or engine crates.
 #[cfg(feature = "notify")]
 pub mod notify;
 

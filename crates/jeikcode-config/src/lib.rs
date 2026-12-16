@@ -1,6 +1,6 @@
 //! JeikCode disk/TOML config system.
 //!
-//! Leaf crate — depends only on `jeikcode-telemetry` + serde/toml/anyhow, so every
+//! Leaf crate — depends only on serde/toml/anyhow, so every
 //! stack layer can read `config.toml` without depending on a runtime/driver crate. See
 //! `docs/superpowers/plans/2026-07-11-extract-jeikcode-config.md`.
 

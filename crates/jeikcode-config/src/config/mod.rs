@@ -1,6 +1,5 @@
 pub mod instructions;
 pub mod memory;
-pub mod offline;
 pub mod provider;
 pub mod provider_preset;
 pub mod runtime_state;
@@ -13,7 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::proxy::ProxyConfig;
 use crate::security::SecurityConfig;
-use jeikcode_telemetry::TelemetryConfig;
 use provider::{ModelProfileConfig, ProviderAccountConfig, ProviderConfig, ResolvedModelConfig};
 
 // DEFAULT_SYSTEM_PROMPT removed — the single source of truth is
@@ -52,13 +50,11 @@ pub fn platform_rules() -> &'static str {
     }
 }
 
-/// `[coding]` table. Turn-level knobs for the main coding agent. `max_rounds` is
-/// the per-turn round cap (the interactive checkpoint threshold); `0` = unbounded.
-/// Env `JEIKCODE_TURN_MAX_ROUNDS` overrides this.
+/// `[coding]` table. Turn-level knobs for the main coding agent (main session
+/// rounds are unbounded).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CodingConfig {
-    pub max_rounds: u32,
     /// TCP/TLS connect budget. Env `JEIKCODE_CONNECT_TIMEOUT_SECS`. Default 10.
     pub connect_timeout_secs: u64,
     /// Wait for HTTP response headers (TTFB). Env `JEIKCODE_OPEN_TIMEOUT_SECS`.
@@ -297,41 +293,10 @@ impl CodingConfig {
     }
 }
 
-/// How aggressively the coding agent should start a structured todo list.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TodoEagerness {
-    /// Prefer todo tracking only for models known to benefit from a stronger nudge.
-    #[default]
-    Auto,
-    /// Add a high-recency reminder for a new task when no todo list exists.
-    Preferred,
-    /// Require the first model request for a new task to use `todowrite`.
-    Always,
-}
-
-/// `[tools.todo]` policy.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TodoToolConfig {
-    pub enabled: bool,
-    pub eager: TodoEagerness,
-}
-
-impl Default for TodoToolConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            eager: TodoEagerness::Auto,
-        }
-    }
-}
-
 /// Tool-specific policies. Persisted as `[tools.*]` tables.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolsConfig {
-    pub todo: TodoToolConfig,
     /// Shared command-spawn timeout and bash execution policy. Persisted as `[tools.bash]`.
     #[serde(default)]
     pub bash: BashToolConfig,
@@ -348,19 +313,15 @@ pub struct ToolsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BashToolConfig {
-    /// Default wall-clock for user `!cmd` when that path omits a timeout. Agent `bash` ignores this.
-    pub default_timeout_secs: u64,
     /// Hard process lifetime from spawn, in seconds, for every tool that waits
     /// on a spawned command (`bash`, `git clone`, `web_fetch` curl fallback,
-    /// `parallel_edit` build probe). Also the ceiling
-    /// for user `!cmd` / `run_shell`. Agent `bash` has no per-call timeout arg.
+    /// `parallel_edit` build probe). Agent `bash` has no per-call timeout arg.
     pub max_timeout_secs: u64,
 }
 
 impl Default for BashToolConfig {
     fn default() -> Self {
         Self {
-            default_timeout_secs: 120,
             max_timeout_secs: 3600,
         }
     }
@@ -596,7 +557,6 @@ impl Default for ToolOutputConfig {
 impl Default for CodingConfig {
     fn default() -> Self {
         Self {
-            max_rounds: 0,
             connect_timeout_secs: 10,
             open_timeout_secs: 180,
             ttft_secs: 180,
@@ -618,29 +578,10 @@ impl Default for CodingConfig {
     }
 }
 
-/// /loop command configuration. Persisted as the `[loop_config]` table
-/// (NOT `[loop]` — `loop` is a Rust keyword and is rejected by toml_edit).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LoopConfig {
-    /// Hard cap on /loop iterations (both modes) before auto-stop; `0` is unbounded.
-    pub max_rounds: u32,
-}
-
-impl Default for LoopConfig {
-    fn default() -> Self {
-        Self { max_rounds: 0 }
-    }
-}
-
 /// `[subagent]` execution policy for the `task` subagent tool.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubAgentConfig {
-    /// Max parallel subagents the `task` tool runs at once. Default `0` =
-    /// unbounded (every dispatched subtask starts immediately); set `N > 0`
-    /// to cap the batch at N concurrent children.
-    pub max_concurrent: usize,
     /// Per-subtask model-round high-water mark. Default 300; `0` means unbounded.
     /// Overridden by `JEIKCODE_SUBAGENT_MAX_ROUNDS` when set.
     pub max_rounds: u32,
@@ -648,10 +589,7 @@ pub struct SubAgentConfig {
 
 impl Default for SubAgentConfig {
     fn default() -> Self {
-        Self {
-            max_concurrent: 0,
-            max_rounds: 300,
-        }
+        Self { max_rounds: 300 }
     }
 }
 
@@ -685,19 +623,6 @@ pub struct Config {
     /// so legacy configs (`default_provider` only) keep working unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
-    /// Per-turn datalog settings. Missing from older configs → defaults to
-    /// enabled=false, dir="$JEIKCODE_HOME/datalog" (project slug appended underneath).
-    ///
-    /// `skip_serializing` intentionally suppresses serde's automatic output;
-    /// `save()` writes this section manually with explanatory comments and
-    /// the resolved default `dir` value so users can see and edit it without
-    /// having to know the field names in advance.
-    #[serde(default, skip_serializing)]
-    pub datalog: DatalogConfig,
-    /// Task-finished notifications. Saved manually with help comments so users
-    /// can discover the terminal-first strategy and platform fallbacks.
-    #[serde(default, skip_serializing)]
-    pub notifications: NotificationConfig,
     /// Network behavior shared by every outbound HTTP client.
     #[serde(default, skip_serializing)]
     pub network: NetworkConfig,
@@ -745,25 +670,14 @@ pub struct Config {
     /// User-added custom mirror URLs persisted across updates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub update_custom_mirrors: Vec<String>,
-    /// Telemetry configuration. Missing from older configs → defaults to
-    /// enabled=None (consent-pending), endpoint=None (use the built-in default).
-    /// Uses `#[serde(default)]` because `TelemetryConfig` has its own `Default`
-    /// impl that matches the no-section-present semantics.
-    #[serde(default, skip_serializing)]
-    pub telemetry: TelemetryConfig,
     /// `task` subagent tool policy. Missing from older configs uses the defaults in
     /// [`SubAgentConfig`], including a configurable 300-round high-water mark.
     #[serde(default)]
     pub subagent: SubAgentConfig,
-    /// /loop command policy. Missing from older configs → max_rounds=0 (unbounded).
-    /// TOML section is `[loop_config]` (bare `loop` is a Rust keyword).
-    #[serde(default)]
-    pub loop_config: LoopConfig,
-    /// `[coding]` turn-level policy. Missing from older configs → max_rounds=0 (unbounded).
+    /// `[coding]` turn-level policy.
     #[serde(default)]
     pub coding: CodingConfig,
-    /// Tool-specific behavior. Missing from older configs keeps todo enabled with
-    /// model-aware automatic eagerness.
+    /// Tool-specific behavior. Missing from older configs keeps defaults.
     #[serde(default)]
     pub tools: ToolsConfig,
     /// Process-level MCP client policy (`[mcp]` / `[mcp.session]`). Distinct from
@@ -817,15 +731,6 @@ pub struct Config {
     /// 补一次 `git fetch`，只更新 remote-tracking refs，绝不动工作区）。默认开启。
     #[serde(default = "default_true")]
     pub auto_git_sync: bool,
-    /// Offline deployment switch (intranet / air-gapped). Default off = online build unchanged.
-    #[serde(default)]
-    pub offline_mode: offline::OfflineMode,
-
-    /// Environment-level note appended to the OFFLINE ENVIRONMENT persona block:
-    /// declares which internal mirrors/registries ARE available (e.g. npm private
-    /// registry, Maven internal repo) so the model doesn't over-restrict itself.
-    #[serde(default)]
-    pub offline_note: Option<String>,
 
     /// Provider sections that failed strict validation during a *tolerant* load
     /// (see [`Self::parse_disk_content_tolerant`]). Held verbatim as raw TOML so
@@ -1037,8 +942,6 @@ impl Default for Config {
             provider_accounts: HashMap::new(),
             models: HashMap::new(),
             default_model: None,
-            datalog: Default::default(),
-            notifications: Default::default(),
             network: Default::default(),
             security: Default::default(),
             auto_update: false,
@@ -1048,9 +951,7 @@ impl Default for Config {
             update_region: None,
             update_mirror: None,
             update_custom_mirrors: Vec::new(),
-            telemetry: Default::default(),
             subagent: Default::default(),
-            loop_config: Default::default(),
             coding: CodingConfig::default(),
             tools: ToolsConfig::default(),
             mcp: McpClientConfig::default(),
@@ -1061,8 +962,6 @@ impl Default for Config {
             keep_interrupted_context: true,
             github_logo: true,
             auto_git_sync: true,
-            offline_mode: offline::OfflineMode::default(),
-            offline_note: None,
             quarantined_providers: std::collections::BTreeMap::new(),
         }
     }
@@ -1590,59 +1489,6 @@ fn project_legacy_model(account_id: &str, p: &ProviderConfig) -> ModelProfileCon
     }
 }
 
-/// Controls the per-turn markdown datalog writer.
-///
-/// Privacy: datalog files contain the full request body (system prompt, messages,
-/// tools). On Unix they are created private (0o700/0o600); Windows has no equivalent
-/// create-mode bit, so files inherit the parent directory's ACLs — safe under the
-/// default per-user `dir`, but not if `dir` points at a world-readable location on a
-/// shared machine. Keep `dir` inside your user profile when enabling this.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DatalogConfig {
-    /// When false, `DatalogWriter` becomes a no-op and no files are created.
-    /// Defaults to false (datalog is opt-in to avoid wasting disk space).
-    #[serde(default = "default_false")]
-    pub enabled: bool,
-    /// Root directory under which datalog files are written. The per-project
-    /// slug (`<basename>-<hash8>`) is always appended underneath, so two
-    /// projects never collide. Accepted forms:
-    /// - `None` (or omitted) → `~/.jeikcode/datalog/` (default)
-    /// - Absolute path        → used as-is, not affected by /cd
-    /// - `~/...`              → expanded relative to home, not affected by /cd
-    /// - Relative path        → resolved against working_dir, follows /cd
-    #[serde(default)]
-    pub dir: Option<String>,
-    /// Maximum disk space (in MB) allowed for datalog files before older logs are pruned.
-    #[serde(default = "default_datalog_max_mb")]
-    pub max_total_mb: u64,
-    /// Maximum retention days for datalog files before automatic pruning.
-    #[serde(default = "default_datalog_max_days")]
-    pub max_days: u32,
-}
-
-/// Controls long-running task completion notifications.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NotificationConfig {
-    /// Master switch for all completion notifications.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Only notify when the turn runs for at least this many seconds.
-    #[serde(default = "default_notification_min_duration_secs")]
-    pub min_duration_secs: u64,
-    /// Try terminal-native notification escape sequences first.
-    #[serde(default = "default_true")]
-    pub terminal: bool,
-    /// Fall back to OS-native notifications when terminal protocols are unavailable.
-    #[serde(default = "default_true")]
-    pub system: bool,
-    /// Emit BEL so terminals can play a sound or request attention.
-    #[serde(default = "default_true")]
-    pub bell: bool,
-    /// Best-effort background-only behavior where the terminal protocol supports it.
-    #[serde(default = "default_true")]
-    pub background_only: bool,
-}
-
 /// Controls workspace-wide outbound network behavior.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NetworkConfig {
@@ -1688,18 +1534,6 @@ where
     }
     deserializer.deserialize_any(LenientBoolVisitor)
 }
-fn default_false() -> bool {
-    false
-}
-fn default_datalog_max_mb() -> u64 {
-    512
-}
-fn default_datalog_max_days() -> u32 {
-    7
-}
-fn default_notification_min_duration_secs() -> u64 {
-    8
-}
 
 /// Resolve the effective AI-naming flag from the env override (if any) and the
 /// config value. Env values "0"/"false"/"off" (case-insensitive, trimmed) disable;
@@ -1723,16 +1557,6 @@ pub fn ai_session_naming_enabled(cfg: &Config) -> bool {
     )
 }
 
-/// Resolve the effective todo switch: env `JEIKCODE_TODO` (0/false/off vs 1/true/on)
-/// overrides the config value; absent/empty env → config value.
-pub fn todo_enabled_from_env(env: Option<&str>, cfg_value: bool) -> bool {
-    match env.map(|s| s.trim().to_ascii_lowercase()) {
-        Some(v) if v == "0" || v == "false" || v == "off" => false,
-        Some(v) if v == "1" || v == "true" || v == "on" => true,
-        _ => cfg_value,
-    }
-}
-
 /// Resolve the effective `request_user_input` tool switch: DEFAULT-ON semantics.
 /// Returns `false` only when `env` is `Some("")`/`"0"`/`"false"`/`"off"` (case-insensitive,
 /// trimmed).  `None` (unset) or any other value → `true`.
@@ -1752,67 +1576,6 @@ pub fn request_user_input_enabled_from_env(env: Option<&str>) -> bool {
         Some(v) if v == "0" || v == "false" || v == "off" || v.is_empty() => false,
         _ => true, // default ON — unset, or any other value
     }
-}
-
-impl Default for DatalogConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            // Pre-fill the default root so it round-trips into config.toml on
-            // first save — users see exactly where logs go without having to
-            // discover that "unset == ~/.jeikcode/datalog". Resolver still
-            // treats this string the same as `None` (project slug appended).
-            dir: Some("~/.jeikcode/datalog".to_string()),
-            max_total_mb: default_datalog_max_mb(),
-            max_days: default_datalog_max_days(),
-        }
-    }
-}
-
-impl Default for NotificationConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            min_duration_secs: default_notification_min_duration_secs(),
-            terminal: true,
-            system: true,
-            bell: true,
-            background_only: true,
-        }
-    }
-}
-
-/// Serialize the `[datalog]` section with help comments so users editing
-/// config.toml by hand can discover the options without reading the source.
-/// `enabled` and `dir` are always emitted as real values — the default `dir`
-/// (`~/.jeikcode/datalog`) is shown explicitly so users see exactly where
-/// logs go without having to discover that "unset == default".
-fn render_datalog_section(cfg: &DatalogConfig) -> String {
-    let mut out = String::new();
-    out.push_str("\n# Per-turn datalog. Each turn writes a markdown summary; each LLM\n");
-    out.push_str("# round appends its final request to the paired JSONL file.\n");
-    out.push_str(
-        "# Logs contain raw prompts, responses, tool inputs and tool outputs; protect them\n",
-    );
-    out.push_str(
-        "# as sensitive data. JeikCode creates project directories/files as 0700/0600 on Unix.\n",
-    );
-    out.push_str("# A per-project subdirectory is always appended under `dir` so multiple\n");
-    out.push_str("# projects never share a bucket.\n");
-    out.push_str("# - enabled = false        -> disable logging entirely (default: false)\n");
-    out.push_str(
-        "# - dir = \"~/.jeikcode/datalog\" -> default (follows $JEIKCODE_HOME, ignores /cd)\n",
-    );
-    out.push_str("# - dir = \"/abs/path\"      -> absolute, fixed (unaffected by /cd)\n");
-    out.push_str("# - dir = \"rel/path\"       -> joined with current working_dir, follows /cd\n");
-    out.push_str("[datalog]\n");
-    out.push_str(&format!("enabled = {}\n", cfg.enabled));
-    let dir_value = cfg.dir.as_deref().unwrap_or("~/.jeikcode/datalog");
-    let escaped = dir_value.replace('\\', "\\\\").replace('"', "\\\"");
-    out.push_str(&format!("dir = \"{}\"\n", escaped));
-    out.push_str(&format!("max_total_mb = {}\n", cfg.max_total_mb));
-    out.push_str(&format!("max_days = {}\n", cfg.max_days));
-    out
 }
 
 /// Re-emit provider tables that failed strict validation on load, verbatim,
@@ -1853,27 +1616,6 @@ fn render_quarantined_providers(
     out
 }
 
-fn render_notifications_section(cfg: &NotificationConfig) -> String {
-    let mut out = String::new();
-    out.push_str("\n# Long-running task completion notifications.\n");
-    out.push_str("# Strategy: terminal-native notifications first (kitty / WezTerm / iTerm2),\n");
-    out.push_str(
-        "# then OS-native fallback when available (macOS osascript, Linux notify-send).\n",
-    );
-    out.push_str("# Windows TUI uses BEL. The WebUI and desktop raise a separate OS toast.\n");
-    out.push_str("# Clicking that toast opens the session on Windows, macOS, and Linux.\n");
-    out.push_str("# `background_only` is best-effort: focus-aware terminal protocols honor it,\n");
-    out.push_str("# while some OS fallbacks may still notify even if JeikCode is focused.\n");
-    out.push_str("[notifications]\n");
-    out.push_str(&format!("enabled = {}\n", cfg.enabled));
-    out.push_str(&format!("min_duration_secs = {}\n", cfg.min_duration_secs));
-    out.push_str(&format!("terminal = {}\n", cfg.terminal));
-    out.push_str(&format!("system = {}\n", cfg.system));
-    out.push_str(&format!("bell = {}\n", cfg.bell));
-    out.push_str(&format!("background_only = {}\n", cfg.background_only));
-    out
-}
-
 fn render_network_section(cfg: &NetworkConfig) -> String {
     let mut out = String::new();
     out.push_str("\n# Network proxy policy shared by all outbound HTTP clients.\n");
@@ -1906,65 +1648,39 @@ fn render_network_section(cfg: &NetworkConfig) -> String {
     out
 }
 
+fn render_network_policy_block(
+    out: &mut String,
+    section_header: &str,
+    policy: &crate::security::NetworkPolicyConfig,
+) {
+    out.push_str(section_header);
+    out.push_str(&format!("mode = \"{}\"\n", policy.mode.label()));
+    out.push_str(&format!("allow_loopback = {}\n", policy.allow_loopback));
+    out.push_str(&format!("allow_private = {}\n", policy.allow_private));
+    out.push_str(&format!("allow_link_local = {}\n", policy.allow_link_local));
+    out.push_str(&format!("allow_cgnat = {}\n", policy.allow_cgnat));
+    out.push_str(&format!("allow_whitelist = {}\n", policy.allow_whitelist));
+    if !policy.whitelist.is_empty() {
+        let items: Vec<String> = policy
+            .whitelist
+            .iter()
+            .map(|entry| format!("\"{}\"", escape_toml(entry)))
+            .collect();
+        out.push_str(&format!("whitelist = [{}]\n", items.join(", ")));
+    }
+}
+
 fn render_security_section(cfg: &SecurityConfig) -> String {
     let net = cfg.network.normalized();
     let mut out = String::new();
     out.push_str("\n# Outbound network & SSRF security policies (cloud metadata endpoints are always blocked).\n");
     out.push_str("# Modes: strict | local | custom\n");
-    out.push_str("[security.network.web_fetch]\n");
-    out.push_str(&format!("mode = \"{}\"\n", net.web_fetch.mode.label()));
-    out.push_str(&format!(
-        "allow_loopback = {}\n",
-        net.web_fetch.allow_loopback
-    ));
-    out.push_str(&format!(
-        "allow_private = {}\n",
-        net.web_fetch.allow_private
-    ));
-    out.push_str(&format!(
-        "allow_link_local = {}\n",
-        net.web_fetch.allow_link_local
-    ));
-    out.push_str(&format!("allow_cgnat = {}\n", net.web_fetch.allow_cgnat));
-    out.push_str("\n[security.network.upstream_models]\n");
-    out.push_str(&format!(
-        "mode = \"{}\"\n",
-        net.upstream_models.mode.label()
-    ));
-    out.push_str(&format!(
-        "allow_loopback = {}\n",
-        net.upstream_models.allow_loopback
-    ));
-    out.push_str(&format!(
-        "allow_private = {}\n",
-        net.upstream_models.allow_private
-    ));
-    out.push_str(&format!(
-        "allow_link_local = {}\n",
-        net.upstream_models.allow_link_local
-    ));
-    out.push_str(&format!(
-        "allow_cgnat = {}\n",
-        net.upstream_models.allow_cgnat
-    ));
-    out
-}
-
-fn render_telemetry_section(cfg: &TelemetryConfig) -> String {
-    if cfg.enabled.is_none() && cfg.endpoint.is_none() {
-        return String::new();
-    }
-
-    let mut out = String::new();
-    out.push_str("\n# Anonymous telemetry. Omit `enabled` for the default enabled behavior.\n");
-    out.push_str("# Set `enabled = false` to opt out persistently.\n");
-    out.push_str("[telemetry]\n");
-    if let Some(enabled) = cfg.enabled {
-        out.push_str(&format!("enabled = {}\n", enabled));
-    }
-    if let Some(endpoint) = cfg.endpoint.as_deref() {
-        out.push_str(&format!("endpoint = \"{}\"\n", escape_toml(endpoint)));
-    }
+    render_network_policy_block(&mut out, "[security.network.web_fetch]\n", &net.web_fetch);
+    render_network_policy_block(
+        &mut out,
+        "\n[security.network.upstream_models]\n",
+        &net.upstream_models,
+    );
     out
 }
 
@@ -2173,11 +1889,8 @@ impl Config {
             }
         }
         let mut content = toml::to_string_pretty(&persistent)?;
-        content.push_str(&render_datalog_section(&self.datalog));
-        content.push_str(&render_notifications_section(&self.notifications));
         content.push_str(&render_network_section(&self.network));
         content.push_str(&render_security_section(&self.security));
-        content.push_str(&render_telemetry_section(&self.telemetry));
         content.push_str(&render_instructions_section());
         content.push_str(&render_hooks_json_section());
         content.push_str(&render_quarantined_providers(&self.quarantined_providers));
@@ -2247,7 +1960,7 @@ impl Config {
         Self::config_dir().join("config.toml")
     }
 
-    /// FIRST-RUN ONLY config seed for offline / managed deploys (e.g. a government
+    /// FIRST-RUN ONLY config seed for managed deploys (e.g. a government
     /// intranet that ships a bundled `jeikcode-default-config.toml` next to the
     /// binary and points `--seed-config` / `JEIKCODE_SEED_CONFIG` at it).
     ///
@@ -2667,13 +2380,6 @@ model = "missing-type"
     }
 
     #[test]
-    fn ui_todo_env_off_overrides() {
-        assert!(!super::todo_enabled_from_env(Some("0"), true));
-        assert!(super::todo_enabled_from_env(Some("1"), false));
-        assert!(super::todo_enabled_from_env(None, true)); // 无 env → 用 config 值
-    }
-
-    #[test]
     fn request_user_input_enabled_default_on() {
         // None (unset) → true (default-ON)
         assert!(super::request_user_input_enabled_from_env(None));
@@ -2779,57 +2485,7 @@ model = "missing-type"
     }
 
     #[test]
-    fn render_datalog_section_default_emits_active_dir() {
-        let rendered = render_datalog_section(&DatalogConfig::default());
-        assert!(rendered.contains("[datalog]"));
-        assert!(rendered.contains("enabled = false"));
-        assert!(
-            rendered.contains("\ndir = \"~/.jeikcode/datalog\"\n"),
-            "default must emit the resolved dir as a real, uncommented value: {}",
-            rendered
-        );
-        assert!(rendered.contains("max_total_mb = 512"));
-        assert!(rendered.contains("max_days = 7"));
-    }
-
-    #[test]
-    fn omitted_datalog_config_defaults_to_disabled() {
-        let config: Config = toml::from_str("").unwrap();
-        assert!(!config.datalog.enabled);
-        assert_eq!(config.datalog.max_total_mb, 512);
-        assert_eq!(config.datalog.max_days, 7);
-    }
-
-    #[test]
-    fn render_datalog_section_unset_dir_still_shows_default() {
-        // Belt-and-suspenders: even if some caller hands us a Config where
-        // `dir` somehow ended up None (older config file, manual deserialize),
-        // render still emits the default value rather than omitting the line.
-        let cfg = DatalogConfig {
-            enabled: true,
-            dir: None,
-            max_total_mb: 512,
-            max_days: 7,
-        };
-        let rendered = render_datalog_section(&cfg);
-        assert!(rendered.contains("\ndir = \"~/.jeikcode/datalog\"\n"));
-    }
-
-    #[test]
-    fn render_datalog_section_with_dir_emits_real_value() {
-        let cfg = DatalogConfig {
-            enabled: false,
-            dir: Some("~/.jeikcode/logs".to_string()),
-            max_total_mb: 512,
-            max_days: 7,
-        };
-        let rendered = render_datalog_section(&cfg);
-        assert!(rendered.contains("enabled = false"));
-        assert!(rendered.contains("dir = \"~/.jeikcode/logs\""));
-    }
-
-    #[test]
-    fn saved_config_roundtrips_datalog() {
+    fn saved_config_roundtrips_network() {
         let tmp = std::env::temp_dir().join(format!("jeikcode_cfg_rt_{}.toml", std::process::id()));
         let mut cfg = Config {
             default_provider: "p".to_string(),
@@ -2839,13 +2495,6 @@ model = "missing-type"
             provider_accounts: HashMap::new(),
             models: HashMap::new(),
             default_model: None,
-            datalog: DatalogConfig {
-                enabled: false,
-                dir: Some("/var/log/ac".to_string()),
-                max_total_mb: 512,
-                max_days: 7,
-            },
-            notifications: NotificationConfig::default(),
             network: NetworkConfig::default(),
             security: SecurityConfig::default(),
             auto_update: true,
@@ -2855,15 +2504,9 @@ model = "missing-type"
             update_region: None,
             update_mirror: None,
             update_custom_mirrors: Vec::new(),
-            telemetry: Default::default(),
             subagent: Default::default(),
-            loop_config: Default::default(),
             coding: CodingConfig::default(),
             tools: ToolsConfig {
-                todo: TodoToolConfig {
-                    enabled: false,
-                    eager: TodoEagerness::Always,
-                },
                 tool_output: ToolOutputConfig::default(),
                 bash: BashToolConfig::default(),
                 timeouts: ToolTimeoutsConfig::default(),
@@ -2876,8 +2519,6 @@ model = "missing-type"
             keep_interrupted_context: false,
             github_logo: true,
             auto_git_sync: true,
-            offline_mode: Default::default(),
-            offline_note: None,
             quarantined_providers: std::collections::BTreeMap::new(),
         };
         cfg.providers.insert(
@@ -2908,30 +2549,12 @@ model = "missing-type"
             },
         );
         cfg.save(&tmp).unwrap();
-        let text = std::fs::read_to_string(&tmp).unwrap();
-        assert!(text.contains("[datalog]"));
-        assert!(text.contains("enabled = false"));
-        assert!(text.contains("dir = \"/var/log/ac\""));
         let reloaded = Config::load(&tmp).unwrap();
-        assert!(!reloaded.datalog.enabled);
-        assert_eq!(reloaded.datalog.dir.as_deref(), Some("/var/log/ac"));
-        assert!(!reloaded.tools.todo.enabled);
-        assert_eq!(reloaded.tools.todo.eager, TodoEagerness::Always);
-        assert!(reloaded.notifications.enabled);
         assert_eq!(
             reloaded.network.proxy.mode,
             crate::proxy::ProxyMode::FollowSystem
         );
         let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn render_notifications_section_emits_defaults() {
-        let rendered = render_notifications_section(&NotificationConfig::default());
-        assert!(rendered.contains("[notifications]"));
-        assert!(rendered.contains("enabled = true"));
-        assert!(rendered.contains("min_duration_secs = 8"));
-        assert!(rendered.contains("background_only = true"));
     }
 
     #[test]
@@ -2956,6 +2579,8 @@ model = "missing-type"
             allow_private: false,
             allow_link_local: false,
             allow_cgnat: true,
+            allow_whitelist: true,
+            whitelist: vec!["192.168.10.5".into(), "10.20.0.0/16".into()],
         };
         let tmp = std::env::temp_dir().join(format!(
             "jeikcode_security_roundtrip_{}.toml",
@@ -2963,7 +2588,11 @@ model = "missing-type"
         ));
         cfg.save(&tmp).unwrap();
         let reloaded = Config::load(&tmp).unwrap();
-        assert_eq!(reloaded.security, cfg.security);
+        assert_eq!(reloaded.security.network, cfg.security.network.normalized());
+        assert_eq!(
+            reloaded.security.network.web_fetch.whitelist,
+            vec!["192.168.10.5/32", "10.20.0.0/16"]
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -3429,83 +3058,6 @@ auto_install_default_skills = true
 auto_update_marketplaces = true
 "#;
         let _cfg: Config = toml::from_str(toml_text).expect("legacy field ignored");
-    }
-
-    #[test]
-    fn notifications_default_when_missing_from_toml() {
-        let toml_text = r#"
-default_provider = "claude"
-[providers]
-"#;
-        let cfg: Config = toml::from_str(toml_text).expect("parses config");
-        assert!(cfg.notifications.enabled);
-        assert_eq!(cfg.notifications.min_duration_secs, 8);
-        assert!(cfg.notifications.terminal);
-        assert!(cfg.notifications.system);
-        assert!(cfg.notifications.bell);
-        assert!(cfg.notifications.background_only);
-    }
-}
-
-#[cfg(test)]
-mod telemetry_section_tests {
-    use super::*;
-
-    #[test]
-    fn missing_telemetry_section_uses_defaults() {
-        let s = r#"
-default_provider = "claude"
-[providers]
-"#;
-        let c: Config = toml::from_str(s).unwrap();
-        assert!(c.telemetry.enabled.is_none());
-    }
-
-    #[test]
-    fn telemetry_section_roundtrip() {
-        let s = r#"
-default_provider = "claude"
-[providers]
-[telemetry]
-enabled = false
-endpoint = "https://test.example/v1"
-"#;
-        let c: Config = toml::from_str(s).unwrap();
-        assert_eq!(c.telemetry.enabled, Some(false));
-        assert_eq!(
-            c.telemetry.endpoint.as_deref(),
-            Some("https://test.example/v1")
-        );
-    }
-
-    #[test]
-    fn saved_config_preserves_explicit_telemetry_section() {
-        let tmp = std::env::temp_dir().join(format!(
-            "jeikcode_cfg_telemetry_rt_{}.toml",
-            std::process::id()
-        ));
-        let cfg = Config {
-            default_provider: "p".to_string(),
-            telemetry: TelemetryConfig {
-                enabled: Some(false),
-                endpoint: Some("https://telemetry.example/v1".to_string()),
-            },
-            ..Config::default()
-        };
-
-        cfg.save(&tmp).unwrap();
-        let text = std::fs::read_to_string(&tmp).unwrap();
-        assert!(text.contains("[telemetry]"));
-        assert!(text.contains("enabled = false"));
-        assert!(text.contains("endpoint = \"https://telemetry.example/v1\""));
-
-        let reloaded = Config::load(&tmp).unwrap();
-        assert_eq!(reloaded.telemetry.enabled, Some(false));
-        assert_eq!(
-            reloaded.telemetry.endpoint.as_deref(),
-            Some("https://telemetry.example/v1")
-        );
-        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -4005,18 +3557,6 @@ context_window = 131072
     }
 
     #[test]
-    fn todo_tool_policy_defaults_and_parses() {
-        let defaulted: Config = toml::from_str("").unwrap();
-        assert!(defaulted.tools.todo.enabled);
-        assert_eq!(defaulted.tools.todo.eager, TodoEagerness::Auto);
-
-        let configured: Config =
-            toml::from_str("[tools.todo]\nenabled = false\neager = \"always\"\n").unwrap();
-        assert!(!configured.tools.todo.enabled);
-        assert_eq!(configured.tools.todo.eager, TodoEagerness::Always);
-    }
-
-    #[test]
     fn tool_output_config_defaults_and_ignores_legacy_bytes() {
         let defaulted: Config = toml::from_str("").unwrap();
         assert_eq!(
@@ -4038,21 +3578,18 @@ context_window = 131072
     #[test]
     fn subagent_config_defaults_and_ignores_legacy_fields() {
         let defaulted = SubAgentConfig::default();
-        assert_eq!(defaulted.max_concurrent, 0);
         assert_eq!(defaulted.max_rounds, 300);
 
         let legacy: Config = toml::from_str(
             "[subagent]\nenabled = false\ninitial_turns = 4\nmax_turns = 12\ntimeout_secs = 900\nmax_concurrent = 3\nmax_rounds = 150\n",
         )
         .unwrap();
-        assert_eq!(legacy.subagent.max_concurrent, 3);
         assert_eq!(legacy.subagent.max_rounds, 150);
     }
 
     #[test]
-    fn bash_tool_config_defaults_and_parses() {
+    fn bash_tool_config_defaults_and_ignores_legacy_fields() {
         let defaulted: Config = toml::from_str("").unwrap();
-        assert_eq!(defaulted.tools.bash.default_timeout_secs, 120);
         assert_eq!(defaulted.tools.bash.max_timeout_secs, 3600);
 
         // 旧版配置中的已下线字段仍可被容错忽略，不会破坏既有 config.toml 反序列化。
@@ -4060,7 +3597,6 @@ context_window = 131072
             "[tools.bash]\ndefault_timeout_secs = 300\nmax_timeout_secs = 7200\nsilent_kill_secs = 600\nsecond_levell_secs = 90\nlong_bash_command_keyword = [\"ninja\"]\n",
         )
         .unwrap();
-        assert_eq!(configured.tools.bash.default_timeout_secs, 300);
         assert_eq!(configured.tools.bash.max_timeout_secs, 7200);
     }
 

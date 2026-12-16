@@ -270,9 +270,7 @@ export function samePermissionInstance(
 }
 
 /**
- * Dispatch an OS notification through the backend system-notify endpoint
- * (Windows WinRT Toast / macOS UserNotifications / Linux notify-send).
- * Browser Web Notifications are deliberately excluded to avoid duplicate toasts.
+ * Trigger the built-in backend alert sound through /system-notify.
  */
 export function dispatchSystemNotification(opts: SystemNotificationOptions): void {
   const { title, body, sessionId, tag, approvalId, postSystemNotifyFn } = opts;

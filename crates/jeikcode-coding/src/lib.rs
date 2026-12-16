@@ -50,7 +50,6 @@ pub mod runtime;
 pub mod session_runtime_registry;
 pub mod session_title;
 pub mod steer_prompt;
-pub mod telemetry;
 pub mod vision;
 
 mod assemble;
@@ -66,13 +65,12 @@ mod todo;
 pub(crate) use assemble::CodingPersonaHook;
 pub use assemble::{build_coding_agent, build_coding_agent_with, try_build_coding_agent_with};
 pub use config::{
-    apply_provider_config, effective_compact_threshold_for, resolve_loop_max_rounds,
-    resolve_provider_pricing, resolve_resolved_pricing, resolve_timeout_policy,
-    resolve_turn_max_rounds, runtime_compaction_config_from_settings,
+    apply_provider_config, effective_compact_threshold_for, resolve_provider_pricing,
+    resolve_resolved_pricing, resolve_timeout_policy, runtime_compaction_config_from_settings,
     settings_from_runtime_compaction_config, watermark_input_budget, CodingAgentConfig,
     CodingRuntimeConfig, SubagentProvider, TierProvider,
 };
-pub use controllers::{GoalPhase, GoalProgress, GoalTerminal, LoopProgress};
+pub use controllers::{GoalPhase, GoalProgress, GoalTerminal};
 pub use init_prompt::INIT_PROMPT;
 /// The image type carried by [`UserInput`] / [`ImagePreprocessor`], re-exported
 /// so driver crates can implement the hook without naming `jeikcode_kernel`.
@@ -105,7 +103,6 @@ pub use session_runtime_registry::{
     OpenOutcome, RegistryError, RuntimeActivity, SequencedSessionEvent, SessionKey,
     SessionRuntimeEntry, SessionRuntimeRegistry, SessionViewEvent, MAX_LIVE_SESSIONS,
 };
-pub use telemetry::{TelemetryHook, ToolTelemetryMiddleware};
 pub use todo::TodoHook;
 pub use vision::{run_vl_caption, should_skip, vl_model_display, PreprocessOutcome};
 

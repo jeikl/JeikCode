@@ -373,13 +373,11 @@ pub trait Renderer: Send {
     /// block the event loop exactly when it must begin receiving approval keys.
     fn notify_approval(
         &mut self,
-        config: jeikcode_config::config::NotificationConfig,
         tool_name: String,
         detail: String,
         working_dir: std::path::PathBuf,
     ) {
         jeikcode_capabilities::notify::notify(
-            &config,
             jeikcode_capabilities::notify::NotificationEvent::ApprovalNeeded(
                 jeikcode_capabilities::notify::ApprovalNotification {
                     tool_name: &tool_name,
@@ -705,10 +703,6 @@ pub struct StatusLine {
     /// condition text — so users couldn't reliably see the goal while tool
     /// output scrolled. Its own row fixes that.
     pub goal: Option<GoalStatus>,
-    /// When a `/loop` is active, this carries its live status for the dedicated
-    /// footer loop row (its own full-width line, shown instead of the goal row
-    /// — only one of goal/loop is active at a time). `None` ⇒ no loop running.
-    pub loop_status: Option<LoopStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -901,20 +895,6 @@ pub struct GoalStatus {
     /// (the goal row is hidden by clearing `goal_condition` before this is
     /// constructed).
     pub phase: jeikcode_coding::GoalPhase,
-}
-
-/// Live status of an active `/loop`, rendered on the dedicated footer loop row.
-/// Mirrors `GoalStatus` exactly: the renderer width-truncates `label` to fit,
-/// while `round` and elapsed always survive.
-#[derive(Debug, Clone)]
-pub struct LoopStatus {
-    /// The loop label text (truncated with `…` to fit the row width).
-    pub label: String,
-    /// Round number AS DISPLAYED — 1-based (the first attempt reads `round 1`).
-    /// The caller adds 1 to the engine's 0-based internal round.
-    pub round: u32,
-    /// Wall-clock seconds since the loop was started.
-    pub elapsed_secs: u64,
 }
 
 /// The role of a diff line: an addition (`+`), a deletion (`-`), or unchanged

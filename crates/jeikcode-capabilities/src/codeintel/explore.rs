@@ -5537,20 +5537,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(offline_verdict)]
-    async fn test_code_explore_works_offline_with_air_gap() {
-        use jeikcode_config::config::offline::{seed_offline_verdict, OfflineMode};
+    async fn test_code_explore_works_on_local_index() {
         use tokio_util::sync::CancellationToken;
-
-        struct ResetGuard;
-        impl Drop for ResetGuard {
-            fn drop(&mut self) {
-                jeikcode_config::config::offline::seed_offline_verdict(OfflineMode::Off, None);
-            }
-        }
-        let _guard = ResetGuard;
-
-        seed_offline_verdict(OfflineMode::On, None);
 
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("src")).unwrap();

@@ -25,7 +25,6 @@ pub struct SystemdServiceOpts {
     pub no_token: bool,
     pub fixed_token: Option<String>,
     pub yolo: bool,
-    pub no_telemetry: bool,
 }
 
 /// Captured environment from the current user session.
@@ -203,9 +202,6 @@ pub fn render_systemd_unit(opts: &SystemdServiceOpts, env: &CapturedEnv) -> Stri
 
     if opts.yolo {
         args.push("--yolo".to_string());
-    }
-    if opts.no_telemetry {
-        args.push("--no-telemetry".to_string());
     }
 
     let workdir_str = opts.workdir.display().to_string();
@@ -458,7 +454,6 @@ pub fn prompt_systemd_setup(
     fixed_token: Option<&str>,
     display_token: Option<&str>,
     yolo: bool,
-    no_telemetry: bool,
     banner: &str,
 ) -> Result<bool> {
     if !cfg!(target_os = "linux") || !io::stdin().is_terminal() || !is_systemd_available() {
@@ -533,7 +528,6 @@ pub fn prompt_systemd_setup(
         no_token,
         fixed_token: unit_token,
         yolo,
-        no_telemetry,
     };
 
     let unit_content = render_systemd_unit(&opts, &env);
@@ -649,7 +643,6 @@ mod tests {
             no_token: false,
             fixed_token: Some("tok".to_string()),
             yolo: false,
-            no_telemetry: false,
         };
         let env = capture_current_environment();
         let unit = render_systemd_unit(&opts, &env);

@@ -103,17 +103,6 @@ test('resolveDoneConfirmation handles idle, stop guard, controllers, new turns, 
 
   assert.equal(
     resolveDoneConfirmation({
-      runtime: { running: true, source: 'loop' },
-      completedOperationId: 'op-1',
-      expectedOperationId: 'op-1',
-      attemptsLeft: 4,
-      inManualStopGuard: false,
-    }),
-    'wait_controller',
-  );
-
-  assert.equal(
-    resolveDoneConfirmation({
       runtime: { running: true, source: 'goal' },
       completedOperationId: 'op-1',
       expectedOperationId: 'op-1',
